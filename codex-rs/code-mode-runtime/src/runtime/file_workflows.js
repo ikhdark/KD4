@@ -33,6 +33,12 @@
     p.trim() === p && !/[\r\n\0]/.test(p);
   const patchHash = h => typeof h === "string" && /^[a-f0-9]{64}$/.test(h);
   const patchLimit = 64;
+  const fileOptions = (name, options, allowed) => {
+    if (!options || typeof options !== "object" || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(key => !allowed.includes(key)))
+      throw new TypeError(`${name} expects only these options: ${allowed.join(", ")}`);
+    return options;
+  };
   const apply = body => tools.apply_patch("*** Begin Patch\n" + body + "*** End Patch");
   const exactTextAdd = (path, content) => {
     if (!content.isWellFormed()) throw new TypeError("expected well-formed UTF-8 text");
@@ -57,7 +63,9 @@
   });
 
   Object.defineProperty(globalThis, "apply_patch_plan", {
-    value: async function apply_patch_plan({ update = [], replace = [], add = [], remove = [], guard = [] }) {
+    value: async function apply_patch_plan(options) {
+      const { update = [], replace = [], add = [], remove = [], guard = [] } =
+        fileOptions("apply_patch_plan", options, ["update", "replace", "add", "remove", "guard"]);
       if (![update, replace, add, remove, guard].every(Array.isArray) ||
           (!update.length && !replace.length && !add.length && !remove.length) ||
           update.length + replace.length + add.length + 2 * remove.length + guard.length > patchLimit)
@@ -132,9 +140,8 @@
       throw new TypeError("expected at most 64 KiB of UTF-8 text or bytes");
     return expected;
   };
-  const readRawHex = (path, end, environment_id) =>
-    tools.read_file({ path, ...(environment_id === undefined ? {} : { environment_id }),
-      encoding: "hex", selectors: [{kind:"bytes", start:0, end}] });
+  const readRawHex = (path, end) =>
+    tools.read_file({ path, encoding: "hex", selectors: [{kind:"bytes", start:0, end}] });
   const coversRawHex = (r, size) => {
     const row = r.results?.[0];
     return r.read_mode === "byte_ranges" && r.selector_coordinate_space === "source_bytes" &&
@@ -146,11 +153,11 @@
   const completeRawHex = (r, size) => r.file_bytes === size && coversRawHex(r, size);
   const rawIdentity = r => ({ path: r.path, environment_id: r.environment_id, bytes: r.file_bytes,
     file_revision: r.file_revision, readback_sha256: r.readback_sha256 });
-  const verifyBytes = async (path, bytes, helper, branch, environment_id) => {
+  const verifyBytes = async (path, bytes, helper, branch) => {
     // Capture the expectation before yielding; callers may mutate a Uint8Array.
     const size = bytes.length;
     const hex = Uint8Array.prototype.toHex.call(bytes);
-    const r = await nativeCall(helper, branch, () => readRawHex(path, Math.max(1, size), environment_id));
+    const r = await nativeCall(helper, branch, () => readRawHex(path, Math.max(1, size)));
     const end = Math.min(r.file_bytes, Math.max(1, size));
     if (!coversRawHex(r, end))
       throw Object.assign(new Error("complete file bytes did not match"), { evidence: r });
@@ -176,12 +183,14 @@
     return rawIdentity(r);
   };
   Object.defineProperty(globalThis, "read_verified_prefix", {
-    value: owned(async (helper, path, {source_sha256, length = 3, environment_id} = {}) => {
+    value: owned(async (helper, path, options = {}) => {
+      const { source_sha256, length = 3 } =
+        fileOptions("read_verified_prefix", options, ["source_sha256", "length"]);
       if (typeof path !== "string" || !path || !patchHash(source_sha256) ||
           !Number.isSafeInteger(length) || length < 1 || length > 64)
         throw new TypeError("expected a file path, full original-byte source SHA-256 and 1–64 prefix bytes");
       // Only a complete encoded range has a native full-original-byte digest.
-      const r = await nativeCall(helper, 0, () => readRawHex(path, rawByteLimit, environment_id));
+      const r = await nativeCall(helper, 0, () => readRawHex(path, rawByteLimit));
       if (!completeRawHex(r, r.file_bytes) || r.readback_sha256 !== source_sha256)
         throw Object.assign(new Error("raw prefix could not be bound to the expected source SHA-256"),
           { evidence: r });
@@ -191,18 +200,16 @@
   // A matched native absence probe observes the exact directory entry. A
   // timeout, cancellation or error is unknown, never a proof of absence.
   Object.defineProperty(globalThis, "verify_paths_absent", {
-    value: async function verify_paths_absent(paths, { timeout_ms = 1000, environment_id } = {}) {
+    value: async function verify_paths_absent(paths, options = {}) {
+      const { timeout_ms = 1000 } = fileOptions("verify_paths_absent", options, ["timeout_ms"]);
       if (!Array.isArray(paths) || paths.length < 1 || paths.length > 32 ||
           !Array.from(paths).every(p => typeof p === "string" && p && !p.includes("\0")) ||
           !Number.isSafeInteger(timeout_ms) || timeout_ms < 1 || timeout_ms > 300000)
         throw new TypeError("expected 1–32 exact local paths and a bounded observation timeout");
-      if (environment_id !== undefined && (typeof environment_id !== "string" || !environment_id.trim()))
-        throw new TypeError("environment_id must be a nonempty string");
       const names = Array.from(paths);
       const observed = await Promise.allSettled(names.map(async path => {
         const result = await tools.inspect_files({operation: "wait",
-          arguments: {path, condition: "absent", timeout_ms,
-            ...(environment_id === undefined ? {} : { environment_id })}});
+          arguments: {path, condition: "absent", timeout_ms}});
         if (result.path !== path || result.status !== "matched")
           throw Object.assign(new Error("absence not established for " + path + ": " + result.status), { evidence: result });
         return result;
@@ -299,10 +306,10 @@
         });
 
       // The caller awaited the patch. Each branch reads the matched native
-      // endpoint in that patch's environment, never a guessed lookup path.
+      // resolved local endpoint, never a guessed lookup path.
       const settled = await Promise.allSettled(files.map(async (file, branch) => {
         const change = changes.get(file.key);
-        const readback = await verifyBytes(change.path, file.bytes, helper, branch, patch.environment_id);
+        const readback = await verifyBytes(change.path, file.bytes, helper, branch);
         if (readback.environment_id !== patch.environment_id || publishedPathKey(readback.path) !== file.key)
           throw Object.assign(new Error("readback endpoint differs from the committed endpoint"), { evidence: readback });
         if (readback.bytes !== change.write_receipt.bytes || readback.readback_sha256 !== change.write_receipt.sha256)
@@ -389,7 +396,7 @@
           const limit = Math.min(offset + rawByteLimit, bytes.length);
           const expected = Uint8Array.prototype.toHex.call(bytes.subarray(offset, limit));
           readback = await nativeCall(helper, 0, () => tools.read_file({
-            path: change.path, environment_id: patch.environment_id, encoding: "hex",
+            path: change.path, encoding: "hex",
             ...(revision === undefined ? {} : { if_file_revision: revision }),
             selectors: [{ kind: "bytes", start: offset, end: Math.max(1, limit) }],
           }));

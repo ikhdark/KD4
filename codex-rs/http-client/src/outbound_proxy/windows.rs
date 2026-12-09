@@ -11,15 +11,12 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::OutboundProxyRoute;
-use super::ParsedProxyListDecision;
 use super::RequestOrigin;
 use super::RouteFailureClass;
 use super::SystemProxyDecision;
 use super::parse_static_proxy_list;
-use super::validate_native_proxy_url;
+use super::native_proxy_decision;
 use super::wildcard_host_match;
-use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Foundation::FALSE;
@@ -95,57 +92,23 @@ pub(super) fn resolve(
         }
     };
 
-    // Preserve the first specific failure in configuration preference order;
-    // a generic discovery failure must not erase a PAC TLS/timeout diagnostic.
-    let mut failure = RouteFailureClass::ProxyResolutionUnavailable;
+    // Select exactly one configured source before resolution. Failure from that
+    // source never activates a lower-priority configuration.
     if let Some(pac_url) = ie_config.auto_config_url.as_deref() {
-        match resolve_with_pac_url(request_url, pac_url, is_cancelled) {
-            SystemProxyDecision::Unavailable { failure: reason } => failure = reason,
-            decision => return decision,
-        }
-    }
-
-    if is_cancelled() {
-        return cancelled_decision();
+        return resolve_with_pac_url(request_url, pac_url, is_cancelled);
     }
     if ie_config.auto_detect {
-        match resolve_with_auto_detect(request_url, is_cancelled) {
-            SystemProxyDecision::Unavailable { failure: reason } => {
-                if failure == RouteFailureClass::ProxyResolutionUnavailable {
-                    failure = reason;
-                }
-            }
-            decision => return decision,
-        }
+        return resolve_with_auto_detect(request_url, is_cancelled);
     }
-
-    if is_cancelled() {
-        return cancelled_decision();
-    }
-
     if let Some(proxy) = ie_config.static_proxy.as_deref() {
-        if ie_config
-            .proxy_bypass
-            .as_deref()
+        if ie_config.proxy_bypass.as_deref()
             .is_some_and(|bypass| proxy_bypass_matches_origin(bypass, origin))
         {
             return SystemProxyDecision::Direct;
         }
-        return match proxy_list_result_decision(parse_static_proxy_list(proxy, &origin.scheme)) {
-            SystemProxyDecision::Unavailable { .. }
-                if failure != RouteFailureClass::ProxyResolutionUnavailable =>
-            {
-                SystemProxyDecision::Unavailable { failure }
-            }
-            decision => decision,
-        };
+        return parse_static_proxy_list(proxy, &origin.scheme);
     }
-
-    if ie_config.auto_config_url.is_some() || ie_config.auto_detect {
-        SystemProxyDecision::Unavailable { failure }
-    } else {
-        SystemProxyDecision::Direct
-    }
+    SystemProxyDecision::Direct
 }
 
 fn cancelled_decision() -> SystemProxyDecision {
@@ -320,62 +283,41 @@ struct ProxyResult(WINHTTP_PROXY_RESULT);
 impl ProxyResult {
     fn decision(&self) -> SystemProxyDecision {
         if self.0.cEntries == 0 || self.0.pEntries.is_null() {
-            return proxy_list_result_decision(ParsedProxyListDecision::Unavailable);
+            return SystemProxyDecision::Unavailable {
+                failure: RouteFailureClass::ProxyResolutionUnavailable,
+            };
         }
-        // SAFETY: a successful WinHttpGetProxyResult owns this many entries
-        // until WinHttpFreeProxyResult is called in Drop.
-        let entries = unsafe {
-            std::slice::from_raw_parts(self.0.pEntries, self.0.cEntries as usize)
+        // SAFETY: a successful WinHttpGetProxyResult owns at least the first
+        // entry until WinHttpFreeProxyResult is called in Drop.
+        let entry = unsafe { &*self.0.pEntries };
+        // Only the first system result is authoritative, even if invalid or
+        // unsupported. Later PAC entries are never connection alternatives.
+        if entry.fProxy == FALSE {
+            return SystemProxyDecision::Direct;
+        }
+        let scheme = match entry.ProxyScheme {
+            WINHTTP_INTERNET_SCHEME_HTTP => "http",
+            WINHTTP_INTERNET_SCHEME_HTTPS => "https",
+            _ => return SystemProxyDecision::Unavailable {
+                failure: RouteFailureClass::UnsupportedProxyScheme,
+            },
         };
-        let mut routes = Vec::new();
-        let mut saw_unsupported = false;
-        for entry in entries {
-            if entry.fProxy == FALSE {
-                // Both an exception (fBypass) and a DIRECT PAC candidate mean
-                // direct routing; preserve their order relative to proxies.
-                routes.push(OutboundProxyRoute::Direct);
-                continue;
-            }
-            let scheme = match entry.ProxyScheme {
-                WINHTTP_INTERNET_SCHEME_HTTP => "http",
-                WINHTTP_INTERNET_SCHEME_HTTPS => "https",
-                _ => {
-                    saw_unsupported = true;
-                    continue;
-                }
-            };
-            if entry.pwszProxy.is_null() {
-                continue;
-            }
-            // SAFETY: the entry's terminated string belongs to the live result.
-            let host = unsafe { wide_ptr_to_string(entry.pwszProxy) };
-            if host.is_empty() {
-                continue;
-            }
-            let host = if host.contains(':') && !host.starts_with('[') {
-                format!("[{host}]")
-            } else {
-                host
-            };
-            let url = if entry.ProxyPort != 0 {
-                format!("{scheme}://{host}:{}", entry.ProxyPort)
-            } else {
-                format!("{scheme}://{host}")
-            };
-            if validate_native_proxy_url(&url).is_ok() {
-                routes.push(OutboundProxyRoute::Proxy { url, no_proxy: None });
-            }
+        if entry.pwszProxy.is_null() {
+            return SystemProxyDecision::Unavailable { failure: RouteFailureClass::InvalidProxyConfig };
         }
-        match routes.as_slice() {
-            [] => proxy_list_result_decision(if saw_unsupported {
-                ParsedProxyListDecision::UnsupportedScheme
-            } else {
-                ParsedProxyListDecision::Unavailable
-            }),
-            [OutboundProxyRoute::Direct] => SystemProxyDecision::Direct,
-            [OutboundProxyRoute::Proxy { url, .. }] => SystemProxyDecision::Proxy { url: url.clone() },
-            _ => SystemProxyDecision::Fallback { routes },
-        }
+        // SAFETY: the entry's terminated string belongs to the live result.
+        let host = unsafe { wide_ptr_to_string(entry.pwszProxy) };
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        let url = if entry.ProxyPort != 0 {
+            format!("{scheme}://{host}:{}", entry.ProxyPort)
+        } else {
+            format!("{scheme}://{host}")
+        };
+        native_proxy_decision(url)
     }
 }
 
@@ -383,19 +325,6 @@ impl Drop for ProxyResult {
     fn drop(&mut self) {
         // SAFETY: this owner exists only after a successful WinHttpGetProxyResult.
         unsafe { WinHttpFreeProxyResult(&mut self.0) };
-    }
-}
-
-fn proxy_list_result_decision(decision: ParsedProxyListDecision) -> SystemProxyDecision {
-    match decision {
-        ParsedProxyListDecision::Direct => SystemProxyDecision::Direct,
-        ParsedProxyListDecision::Proxy(url) => SystemProxyDecision::Proxy { url },
-        ParsedProxyListDecision::UnsupportedScheme => SystemProxyDecision::Unavailable {
-            failure: RouteFailureClass::UnsupportedProxyScheme,
-        },
-        ParsedProxyListDecision::Unavailable => SystemProxyDecision::Unavailable {
-            failure: RouteFailureClass::ProxyResolutionUnavailable,
-        },
     }
 }
 
@@ -410,15 +339,7 @@ fn current_user_ie_proxy_config() -> Result<IeProxyConfig, RouteFailureClass> {
     // returned strings are transferred to GlobalWideString for one-time freeing.
     let ok = unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut raw) };
     if ok == FALSE {
-        let error = last_error();
-        if error == ERROR_FILE_NOT_FOUND {
-            // Match WinHTTP's fallback by attempting WPAD when no IE proxy settings exist.
-            return Ok(IeProxyConfig {
-                auto_detect: true,
-                ..Default::default()
-            });
-        }
-        return Err(classify_winhttp_error(error));
+        return Err(classify_winhttp_error(last_error()));
     }
 
     let auto_config_url = GlobalWideString::from_raw(raw.lpszAutoConfigUrl).into_string();
@@ -433,7 +354,6 @@ fn current_user_ie_proxy_config() -> Result<IeProxyConfig, RouteFailureClass> {
     })
 }
 
-#[derive(Debug, Default)]
 struct IeProxyConfig {
     auto_detect: bool,
     auto_config_url: Option<String>,

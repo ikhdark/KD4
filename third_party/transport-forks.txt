@@ -2,8 +2,7 @@ KD4 transport diagnostic forks -- upstream production sources
 
 reqwest 0.13.5; hyper-util 0.1.21; hyper-rustls 0.27.10.
 These three were imported from the Cargo registry at the locked releases.
-The Cargo patch graph also selects the maintained aws-smithy-http-client
-checkout. Check the workspace Cargo.toml and Cargo.lock for effective sources
+Check the workspace Cargo.toml and Cargo.lock for effective sources
 and versions when upgrading; release numbers alone do not identify these patches.
 Original license files, Cargo manifests and production sources are retained.
 Standalone upstream test, example, and benchmark targets for those three
@@ -28,12 +27,7 @@ Maintained deltas:
   HTTP/3 pool idle deadlines. An absolute request deadline can bound
   response-head and body work across attempts.
   The read timeout separately covers each response head and pending body reads.
-- aws-smithy-http-client: buffered CONNECT transport support; partition-aware
-  connection pool with partition-owned drivers and maintenance, configurable
-  reuse scope and per-origin capacity, and lifecycle/attempt observations.
-  Connector-call timing defaults to a monotonic elapsed clock when no runtime
-  clock was supplied. Cancellation or an invalid sampling clock reports a
-  censored monotonic interval in tracing, not a complete Smithy duration.
+
 
 Keep these source-matched diagnostic patches when upgrading those releases. Never label
 connection-scoped setup or raw socket activity as a particular HTTP/2 stream,
@@ -54,8 +48,7 @@ panics, expiry, suppression during unwind, and unsettled intervals per registere
 physical attempt. A preconnected WebSocket's health remains connection-scoped.
 These counters describe only the observed callback window, not total activity;
 an observation loss does not change a request's result.
-Observer callbacks are synchronous; AWS pool listeners run after pool locks
-are released. Keep callbacks short and nonblocking.
+Observer callbacks are synchronous. Keep callbacks short and nonblocking.
 TLS verification, proxy routing, retry policy, scheduling and cancellation stay
 with their existing owners. Abandoned phase futures record censored outcomes.
 

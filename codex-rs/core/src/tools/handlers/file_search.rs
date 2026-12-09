@@ -186,7 +186,6 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             let argv = args.argv().map_err(settled)?;
             let environment = wait_for_tool_environment(
                 &invocation.step_context.environments,
-                None,
                 &invocation.cancellation_token,
             )
             .await;
@@ -198,8 +197,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 .ok_or_else(|| {
                     settled(FunctionCallError::RespondToModel("file_search requires an environment".into()))
                 })?;
-            if environment.environment.is_remote()
-                || !invocation
+            if !invocation
                     .step_context
                     .turn
                     .file_system_sandbox_policy()

@@ -3,22 +3,6 @@
   "oneOf": [
     {
       "properties": {
-        "type": {
-          "enum": [
-            "apiKey"
-          ],
-          "title": "ApiKeyv2::LoginAccountResponseType",
-          "type": "string"
-        }
-      },
-      "required": [
-        "type"
-      ],
-      "title": "ApiKeyv2::LoginAccountResponse",
-      "type": "object"
-    },
-    {
-      "properties": {
         "authUrl": {
           "description": "HTTP(S) URL the client should open in a browser to initiate the OAuth flow.",
           "format": "uri",
@@ -82,22 +66,6 @@
         "verificationUrl"
       ],
       "title": "ChatgptDeviceCodev2::LoginAccountResponse",
-      "type": "object"
-    },
-    {
-      "properties": {
-        "type": {
-          "enum": [
-            "chatgptAuthTokens"
-          ],
-          "title": "ChatgptAuthTokensv2::LoginAccountResponseType",
-          "type": "string"
-        }
-      },
-      "required": [
-        "type"
-      ],
-      "title": "ChatgptAuthTokensv2::LoginAccountResponse",
       "type": "object"
     }
   ],

@@ -289,7 +289,7 @@ impl Session {
     /// not participate in this key or gate this work.
     pub(crate) async fn schedule_startup_transport_preconnect(self: &Arc<Self>) {
         let cancellation = self.startup_cancellation.clone();
-        if !self.services.model_client.startup_websocket_enabled() {
+        if !self.services.model_client.startup_attestation_ready_hint() {
             let model_client = self.services.model_client.clone();
             let task = tokio::spawn(async move {
                 let auth = tokio::select! {
@@ -327,9 +327,16 @@ impl Session {
             let _preconnect = startup_timing.begin_phase(StartupPhase::TransportPreconnect);
             // Resolve routing without building a turn context or waiting for tool discovery.
             // Unpinned workers use the same root preference as actual sampling.
-            let model_info = models_manager
-                .get_model_info(&thread_config.model, &config.to_models_manager_config())
-                .await;
+            let models_config = config.to_models_manager_config();
+            let model_info = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted.into()),
+                result = models_manager.get_model_info(
+                    &thread_config.model,
+                    &models_config,
+                    config.http_client_factory(),
+                ) => result?,
+            };
             let service_tier = crate::session::get_service_tier(
                 configured_service_tier,
                 config.features.enabled(Feature::FastMode),
@@ -406,11 +413,10 @@ impl Session {
     /// Warms the code-mode host in the background so the first cell of the
     /// first turn does not wait for isolate and host startup. This is
     /// independent of tool-router and model prewarm above.
-    pub(crate) fn schedule_code_mode_prewarm(
-        self: &Arc<Self>,
-        turn: &crate::session::turn_context::TurnContext,
-    ) {
-        if !code_mode_prewarm_enabled(turn) {
+    pub(crate) fn schedule_code_mode_prewarm(self: &Arc<Self>) {
+        // An unavailable or prohibited host is reported once by the turn
+        // warning; starting it here could only fail or bypass the prohibition.
+        if !self.services.code_mode_service.is_available() {
             return;
         }
         let session = Arc::clone(self);
@@ -428,17 +434,11 @@ impl Session {
                 Some(status),
             );
             if let Err(error) = result {
-                warn!(%error, "code-mode host prewarm failed; the first cell will start it");
+                warn!(%error, "code-mode host prewarm failed; the first cell will retry startup");
             }
         });
     }
 
-}
-
-fn code_mode_prewarm_enabled(turn: &crate::session::turn_context::TurnContext) -> bool {
-    turn.code_mode_available
-        && crate::tools::effective_tool_mode(turn)
-            != codex_protocol::openai_models::ToolMode::Direct
 }
 
 async fn schedule_startup_prewarm_inner(
@@ -450,10 +450,10 @@ async fn schedule_startup_prewarm_inner(
     let prewarm_started_at = Instant::now();
     let startup_turn_context = session
         .new_startup_prewarm_turn_with_sub_id(INITIAL_SUBMIT_ID.to_owned())
-        .await;
-    // Reuse the exact resolved model used for startup planning; feature flags
-    // alone do not determine whether the model exposes code-mode execution.
-    session.schedule_code_mode_prewarm(startup_turn_context.as_ref());
+        .await?;
+    // Every model executes tools through Code Mode, so the host is warmed
+    // whenever it is available, independent of the resolved model.
+    session.schedule_code_mode_prewarm();
     startup_turn_context.session_telemetry.record_startup_phase(
         "startup_prewarm_create_turn_context",
         prewarm_started_at.elapsed(),

@@ -4,10 +4,6 @@ use crate::LoadableToolSpec;
 use crate::ResponsesApiNamespace;
 use crate::ResponsesApiTool;
 use crate::ToolName;
-use codex_protocol::config_types::WebSearchContextSize;
-use codex_protocol::config_types::WebSearchFilters as ConfigWebSearchFilters;
-use codex_protocol::config_types::WebSearchUserLocation as ConfigWebSearchUserLocation;
-use codex_protocol::config_types::WebSearchUserLocationType;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -25,27 +21,6 @@ pub enum ToolSpec {
         execution: String,
         description: String,
         parameters: JsonSchema,
-    },
-    // TODO: Understand why we get an error on web_search although the API docs
-    // say it's supported.
-    // https://platform.openai.com/docs/guides/tools-web-search?api-mode=responses#:~:text=%7B%20type%3A%20%22web_search%22%20%7D%2C
-    // `external_web_access` distinguishes cached from live-capable search, while
-    // `indexed_web_access` restricts live fetches to indexed URLs.
-    // https://platform.openai.com/docs/guides/tools-web-search#live-internet-access
-    #[serde(rename = "web_search")]
-    WebSearch {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        external_web_access: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        indexed_web_access: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        filters: Option<ResponsesApiWebSearchFilters>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        user_location: Option<ResponsesApiWebSearchUserLocation>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        search_context_size: Option<WebSearchContextSize>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        search_content_types: Option<Vec<String>>,
     },
     #[serde(rename = "custom")]
     Freeform(FreeformTool),
@@ -209,7 +184,6 @@ impl ToolSpec {
             ToolSpec::Function(tool) => tool.name.as_str(),
             ToolSpec::Namespace(namespace) => namespace.name.as_str(),
             ToolSpec::ToolSearch { .. } => "tool_search",
-            ToolSpec::WebSearch { .. } => "web_search",
             ToolSpec::Freeform(tool) => tool.name.as_str(),
         }
     }
@@ -218,7 +192,7 @@ impl ToolSpec {
     ///
     /// Namespace containers declare one callable identity per nested tool. A
     /// registered runtime is expected to expose exactly one of these names,
-    /// while hosted and merged specs may expose more than one.
+    /// while merged specs may expose more than one.
     pub fn callable_tool_names(&self) -> Vec<ToolName> {
         match self {
             ToolSpec::Function(tool) => vec![ToolName::plain(tool.name.clone())],
@@ -232,7 +206,6 @@ impl ToolSpec {
                 })
                 .collect(),
             ToolSpec::ToolSearch { .. } => vec![ToolName::plain("tool_search")],
-            ToolSpec::WebSearch { .. } => vec![ToolName::plain("web_search")],
             ToolSpec::Freeform(tool) => vec![ToolName::plain(tool.name.clone())],
         }
     }
@@ -275,47 +248,4 @@ pub fn create_tools_json_for_responses_api(
     }
 
     Ok(tools_json)
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct ResponsesApiWebSearchFilters {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_domains: Option<Vec<String>>,
-}
-
-impl From<ConfigWebSearchFilters> for ResponsesApiWebSearchFilters {
-    fn from(filters: ConfigWebSearchFilters) -> Self {
-        let mut allowed_domains = filters.allowed_domains;
-        if let Some(domains) = &mut allowed_domains {
-            // This is an allowlist, not a ranking. Preserve entries as authored.
-            domains.sort_unstable();
-        }
-        Self { allowed_domains }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct ResponsesApiWebSearchUserLocation {
-    #[serde(rename = "type")]
-    pub r#type: WebSearchUserLocationType,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub country: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub region: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub city: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timezone: Option<String>,
-}
-
-impl From<ConfigWebSearchUserLocation> for ResponsesApiWebSearchUserLocation {
-    fn from(user_location: ConfigWebSearchUserLocation) -> Self {
-        Self {
-            r#type: user_location.r#type,
-            country: user_location.country,
-            region: user_location.region,
-            city: user_location.city,
-            timezone: user_location.timezone,
-        }
-    }
 }

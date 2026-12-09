@@ -1,13 +1,10 @@
 use super::AskForApproval;
-use super::SandboxPolicy;
 use super::Turn;
 use crate::RequestId;
 use codex_experimental_api_macros::ExperimentalApi;
-use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::models::ImageDetail;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::plan_tool::PlanItemArg as CorePlanItemArg;
 use codex_protocol::plan_tool::StepStatus as CorePlanStepStatus;
@@ -17,7 +14,6 @@ use codex_protocol::user_input::ByteRange as CoreByteRange;
 use codex_protocol::user_input::TextElement as CoreTextElement;
 use codex_protocol::user_input::UserInput as CoreUserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_path_uri::LegacyAppPathString;
 use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -31,10 +27,6 @@ use ts_rs::TS;
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub enum TurnStatus {
-    // Stable clients (including the native Desktop) know only these statuses,
-    // so imported history closes as `completed`. The alias still decodes the
-    // `imported` value earlier builds emitted; it is never serialized.
-    #[serde(alias = "imported")]
     Completed,
     Interrupted,
     Failed,
@@ -42,14 +34,6 @@ pub enum TurnStatus {
 }
 
 // Turn APIs
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct TurnEnvironmentParams {
-    pub environment_id: String,
-    pub cwd: LegacyAppPathString,
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(rename_all = "lowercase")]
@@ -89,16 +73,7 @@ pub struct TurnStartParams {
     /// Optional client-provided context fragments keyed by an opaque source identifier.
     #[ts(optional = nullable)]
     pub additional_context: Option<IndexMap<String, AdditionalContextEntry>>,
-    /// Optional environments for this turn and subsequent turns.
-    ///
-    /// Omitted preserves the thread's environment selection. Empty disables
-    /// environment access; non-empty selects the first environment as current.
-    /// Explicit selections persist for subsequent turns until replaced.
-    #[ts(optional = nullable)]
-    pub environments: Option<Vec<TurnEnvironmentParams>>,
-    /// Override the legacy host working directory for this and subsequent turns.
-    /// When `environments` is omitted, only a selected local environment is
-    /// retargeted; remote cwd values and an explicitly empty selection are preserved.
+    /// Override the local working directory for this and subsequent turns.
     #[ts(optional = nullable)]
     pub cwd: Option<PathBuf>,
     /// Replace the thread's runtime workspace roots for this turn and
@@ -108,17 +83,7 @@ pub struct TurnStartParams {
     /// Override the approval policy for this turn and subsequent turns.
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
-    /// Legacy compatibility selection; KD4 always executes with full access.
-    #[ts(optional = nullable)]
-    pub sandbox_policy: Option<SandboxPolicy>,
-    /// Compatibility permission profile, normalized to full access by KD4.
-    /// Does not bypass the independent approval policy.
-    #[serde(default)]
-    #[schemars(schema_with = "super::permissions::optional_input_permission_profile_schema")]
-    #[ts(optional = nullable)]
-    pub permission_profile: Option<PermissionProfile>,
-    /// Select a named permissions profile id for this turn and subsequent
-    /// turns. Cannot be combined with `sandboxPolicy` or `permissionProfile`.
+    /// Select a named permissions profile id for this turn and subsequent turns.
     #[ts(optional = nullable)]
     pub permissions: Option<String>,
     /// Override the model for this turn and subsequent turns.
@@ -153,14 +118,6 @@ pub struct TurnStartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub allow_no_prose: Option<bool>,
-
-    /// EXPERIMENTAL - Set a pre-set collaboration mode.
-    /// Takes precedence over model, reasoning_effort, and developer instructions if set.
-    ///
-    /// For `collaboration_mode.settings.developer_instructions`, `null` means
-    /// "use the built-in instructions for the selected mode".
-    #[ts(optional = nullable)]
-    pub collaboration_mode: Option<CollaborationMode>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

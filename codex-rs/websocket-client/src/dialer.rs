@@ -11,12 +11,14 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
 
+use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyRoute;
 use codex_http_client::TransportIntervalObservation;
 use codex_http_client::TransportIntervalObserver;
+use codex_http_client::build_rustls_client_config_with_custom_ca;
 use codex_http_client::current_transport_interval_observer;
-use codex_http_client::proxy_bypasses_url;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use rustls::ClientConfig;
@@ -37,7 +39,9 @@ use tokio_tungstenite::tungstenite::error::TlsError;
 use tokio_tungstenite::tungstenite::error::UrlError;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::Uri;
+use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::proxy::ProxyConfig;
 
@@ -46,7 +50,6 @@ use crate::ConnectionInner;
 use crate::TcpNodelay;
 
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
-const FALLBACK_TRANSPORT_MAX_TIME: Duration = Duration::from_secs(5);
 
 /// Pre-established transport streams (TCP, any proxy CONNECT and destination TLS) that await a
 /// WebSocket upgrade. No upgrade bytes have been written to them: each upgrade sends its own
@@ -108,9 +111,6 @@ fn warm_stream_key(
     tcp_nodelay: TcpNodelay,
 ) -> Option<WarmStreamKey> {
     if std::env::var_os(WARM_STREAM_POOL_ENV).is_some_and(|value| value == "0") {
-        return None;
-    }
-    if !matches!(route, OutboundProxyRoute::Direct | OutboundProxyRoute::Proxy { .. }) {
         return None;
     }
     let uri = request.uri();
@@ -273,7 +273,7 @@ pub(crate) async fn connect(
     tls_config: Arc<ClientConfig>,
     proxy_route: OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
-    direct_route_only: bool,
+    local_authorization: Option<HeaderValue>,
     deadline: Instant,
 ) -> Result<(ConnectionInner, bool, Response), WebSocketError> {
     connect_route(
@@ -282,7 +282,7 @@ pub(crate) async fn connect(
         tls_config,
         proxy_route,
         tcp_nodelay,
-        direct_route_only,
+        local_authorization,
         deadline,
     )
     .await
@@ -291,104 +291,64 @@ pub(crate) async fn connect(
 
 /// The returned flag is true when the first TCP peer is a proxy.
 async fn connect_route(
-    request: Request,
+    mut request: Request,
     config: WebSocketConfig,
     tls_config: Arc<ClientConfig>,
     proxy_route: OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
-    direct_route_only: bool,
+    local_authorization: Option<HeaderValue>,
     deadline: Instant,
 ) -> Result<(ConnectionInner, bool, Response), WebSocketError> {
-    // Resolve the default environment path without rediscovering system policy.
-    // Snapshot bypass matching below preserves the WebSocket transport contract.
-    let proxy_route = match proxy_route {
-        OutboundProxyRoute::TransportDefault => codex_http_client::websocket_environment_proxy_route(
-            &request.uri().to_string(),
-        ),
-        route => route,
-    };
-    let routes = match proxy_route {
-        OutboundProxyRoute::Fallback { routes } => routes,
-        route => vec![route],
-    };
+    let proxied = matches!(&proxy_route, OutboundProxyRoute::Proxy { .. });
+    if local_authorization.is_some() && proxied {
+        return Err(local_peer_required());
+    }
+    if Instant::now() >= deadline {
+        return Err(dial_timeout("WebSocket transport setup timed out"));
+    }
 
     let observer = current_transport_interval_observer();
     let runtime = Handle::current();
-    let mut routes = routes.into_iter().peekable();
-    let (stream, proxied, warm_key) = loop {
-        let route = routes.next().ok_or_else(invalid_proxy_config)?;
-        let proxied = matches!(&route, OutboundProxyRoute::Proxy { no_proxy, .. }
-            if !no_proxy.as_deref().is_some_and(|bypass| {
-                proxy_bypasses_url(bypass, &request.uri().to_string())
-            }));
-        if direct_route_only {
-            let direct = match &route {
-                OutboundProxyRoute::Direct => true,
-                OutboundProxyRoute::Proxy { no_proxy, .. } => no_proxy
-                    .as_deref()
-                    .is_some_and(|bypass| proxy_bypasses_url(bypass, &request.uri().to_string())),
-                OutboundProxyRoute::Fallback { .. } | OutboundProxyRoute::TransportDefault => false,
-            };
-            if !direct {
-                // Do not skip a mandatory/PAC proxy to try a later DIRECT alternative.
-                // No TCP or CONNECT operation for this route has started.
-                return Err(WebSocketError::Io(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "credential-bound WebSocket requires an explicitly direct or bypassed route; use a permitted local route or private stdio",
-                )));
-            }
+    let warm_key = warm_stream_key(runtime.id(), &request, &tls_config, &proxy_route, tcp_nodelay);
+    let warm_acquire = observer
+        .as_ref()
+        .zip(warm_key.as_ref())
+        .map(|(observer, _)| (observer, std::time::Instant::now()));
+    let stream = if let Some(stream) = warm_key.as_ref().and_then(take_warm_stream) {
+        if let Some((observer, started_at)) = warm_acquire {
+            observer(TransportIntervalObservation {
+                phase: "websocket_warm_transport_acquire",
+                started_at,
+                completed_at: std::time::Instant::now(),
+                wire_bytes: None,
+                provenance: "websocket_warm_stream_pool",
+                connection_id: None,
+                connection_scoped: true,
+                outcome: "success",
+            });
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(dial_timeout("WebSocket transport setup timed out"));
-        }
-        let warm_key = warm_stream_key(runtime.id(), &request, &tls_config, &route, tcp_nodelay);
-        let warm_acquire = observer
-            .as_ref()
-            .zip(warm_key.as_ref())
-            .map(|(observer, _)| (observer, std::time::Instant::now()));
-        if let Some(stream) = warm_key.as_ref().and_then(take_warm_stream) {
-            if let Some((observer, started_at)) = warm_acquire {
-                observer(TransportIntervalObservation {
-                    phase: "websocket_warm_transport_acquire",
-                    started_at,
-                    completed_at: std::time::Instant::now(),
-                    wire_bytes: None,
-                    provenance: "websocket_warm_stream_pool",
-                    connection_id: None,
-                    connection_scoped: true,
-                    outcome: "success",
-                });
-            }
-            // Transport setup only; the upgrade below still carries this request's headers.
-            break (stream, proxied, warm_key);
-        }
-
-        let remaining_routes = routes.len();
-        let candidate_deadline = if remaining_routes == 0 {
-            deadline
-        } else {
-            // A stalled candidate must leave time both for later routes and for the upgrade.
-            let shares = u32::try_from(remaining_routes + 2).unwrap_or(u32::MAX);
-            now + FALLBACK_TRANSPORT_MAX_TIME.min((deadline - now) / shares)
-        };
-        match timeout_at(
-            candidate_deadline,
-            connect_routed_stream(&request, &tls_config, route, tcp_nodelay, observer.as_ref()),
+        stream
+    } else {
+        timeout_at(
+            deadline,
+            connect_routed_stream(&request, &tls_config, proxy_route, tcp_nodelay, observer.as_ref()),
         )
         .await
-        .unwrap_or_else(|_| Err(dial_timeout("WebSocket transport setup timed out")))
-        {
-            Ok(stream) => break (stream, proxied, warm_key),
-            Err(error) if routes.peek().is_some()
-                && !codex_http_client::is_permanent_connection_error(&error) => continue,
-            Err(error) => return Err(error),
-        }
+        .unwrap_or_else(|_| Err(dial_timeout("WebSocket transport setup timed out")))?
     };
 
-    // TCP, CONNECT and destination TLS have all succeeded before leaving the
-    // candidate loop. Send the HTTP upgrade exactly once; never fail over on
-    // an authorization/policy rejection or an ambiguous upgrade write.
+    // Do not put local credentials on the wire unless the exact connected peer
+    // is loopback. This also covers a stream claimed from the warm pool.
+    if let Some(authorization) = local_authorization {
+        let peer = stream.tcp_stream().peer_addr().map_err(WebSocketError::Io)?;
+        if !peer.ip().is_loopback() {
+            return Err(local_peer_required());
+        }
+        request.headers_mut().insert(AUTHORIZATION, authorization);
+    }
+
+    // Send the HTTP upgrade only once, after transport establishment and any
+    // local credential check have succeeded.
     if Instant::now() >= deadline {
         return Err(dial_timeout("WebSocket upgrade timed out"));
     }
@@ -410,6 +370,13 @@ async fn connect_route(
     Ok((stream, proxied, response))
 }
 
+fn local_peer_required() -> WebSocketError {
+    WebSocketError::Io(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "credential-bound WebSocket requires a direct loopback peer; use a loopback IP address or private stdio",
+    ))
+}
+
 fn dial_timeout(message: &'static str) -> WebSocketError {
     WebSocketError::Io(io::Error::new(io::ErrorKind::TimedOut, message))
 }
@@ -421,31 +388,102 @@ async fn connect_routed_stream(
     tcp_nodelay: TcpNodelay,
     observer: Option<&TransportIntervalObserver>,
 ) -> Result<Box<dyn AsyncIo>, WebSocketError> {
+    let host = websocket_host(request)?;
+    let port = websocket_port(request)?;
+    let stream = connect_route_transport(
+        host,
+        port,
+        route,
+        || Ok(Arc::clone(tls_config)),
+        tcp_nodelay,
+        observer,
+    )
+    .await?;
+
+    if request.uri().scheme_str() == Some("wss") {
+        let server_name = proxy_server_name(host)?;
+        let stream = observe_dial_interval(
+            observer,
+            "tls_handshake",
+            "websocket_destination_tls",
+            TlsConnector::from(Arc::clone(tls_config)).connect(server_name, stream),
+        )
+        .await
+        .map_err(WebSocketError::Io)?;
+        Ok(Box::new(stream))
+    } else {
+        Ok(stream)
+    }
+}
+
+/// Open an HTTP(S) byte stream through the mandatory outbound resolver.
+///
+/// The destination protocol owns its own TLS handshake after CONNECT. An HTTPS
+/// proxy uses shared system/custom roots and receives no destination identity or metadata.
+pub async fn connect_http_transport(
+    factory: HttpClientFactory,
+    uri: Uri,
+    deadline: Option<Instant>,
+) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin, WebSocketError> {
+    let default_port = match uri.scheme_str() {
+        Some("http") => 80,
+        Some("https") => 443,
+        _ => return Err(WebSocketError::Url(UrlError::UnsupportedUrlScheme)),
+    };
+    let authority = uri
+        .authority()
+        .ok_or(WebSocketError::Url(UrlError::NoHostName))?;
+    let host = authority.host();
+    let host_port = authority.as_str().rsplit('@').next().unwrap_or_default();
+    let port = if host_port == host {
+        default_port
+    } else {
+        uri.port_u16()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid explicit HTTP port"))?
+    };
+
+    let route = factory
+        .resolve_proxy_route_with_deadline(uri.to_string(), deadline)
+        .await?;
+    let connect = connect_route_transport(
+        host,
+        port,
+        route,
+        || {
+            build_rustls_client_config_with_custom_ca()
+                .map_err(io::Error::from)
+                .map_err(WebSocketError::Io)
+        },
+        TcpNodelay::Enabled,
+        None,
+    );
+    let result = match deadline {
+        Some(deadline) => timeout_at(deadline, connect)
+            .await
+            .unwrap_or_else(|_| Err(dial_timeout("HTTP transport setup timed out"))),
+        None => connect.await,
+    };
+    result.map_err(redact_proxy_config_error)
+}
+
+async fn connect_route_transport(
+    host: &str,
+    port: u16,
+    route: OutboundProxyRoute,
+    proxy_tls_config: impl FnOnce() -> Result<Arc<ClientConfig>, WebSocketError>,
+    tcp_nodelay: TcpNodelay,
+    observer: Option<&TransportIntervalObserver>,
+) -> Result<Box<dyn AsyncIo>, WebSocketError> {
     let proxy_url = match route {
         OutboundProxyRoute::Direct => None,
-        OutboundProxyRoute::Proxy { url, no_proxy } => {
-            let bypass = no_proxy.as_deref().is_some_and(|no_proxy| {
-                proxy_bypasses_url(no_proxy, &request.uri().to_string())
-            });
-            (!bypass).then_some(url)
-        }
-        // Resolved PAC plans are flat and never rediscover ambient policy.
-        OutboundProxyRoute::Fallback { .. } | OutboundProxyRoute::TransportDefault => return Err(invalid_proxy_config()),
+        OutboundProxyRoute::Proxy { url } => Some(url),
     };
-    let stream: Box<dyn AsyncIo> = match proxy_url {
-        None => {
-            let host = websocket_host(request)?;
-            let port = websocket_port(request)?;
-            Box::new(
-                connect_tcp(host_port(host, port), tcp_nodelay, observer)
-                    .await
-                    .map_err(WebSocketError::Io)?,
-            )
-        }
+    match proxy_url {
+        None => Ok(Box::new(
+            connect_tcp(host_port(host, port), tcp_nodelay, observer).await?,
+        )),
         Some(url) => {
             let proxy = ProxyEndpoint::parse(&url)?;
-            let host = websocket_host(request)?;
-            let port = websocket_port(request)?;
             let stream = connect_tcp(proxy.config.authority(), tcp_nodelay, observer)
                 .await
                 .map_err(WebSocketError::Io)?;
@@ -455,7 +493,7 @@ async fn connect_routed_stream(
                     observer,
                     "tls_handshake",
                     "websocket_proxy_tls",
-                    TlsConnector::from(Arc::clone(tls_config)).connect(server_name, stream),
+                    TlsConnector::from(proxy_tls_config()?).connect(server_name, stream),
                 )
                 .await
                 .map_err(WebSocketError::Io)?;
@@ -477,28 +515,13 @@ async fn connect_routed_stream(
                 )
                 .await?)
             };
-            tunnel
+            Ok(tunnel)
         }
-    };
-
-    if request.uri().scheme_str() == Some("wss") {
-        let server_name = proxy_server_name(websocket_host(request)?)?;
-        let stream = observe_dial_interval(
-            observer,
-            "tls_handshake",
-            "websocket_destination_tls",
-            TlsConnector::from(Arc::clone(tls_config)).connect(server_name, stream),
-        )
-        .await
-        .map_err(WebSocketError::Io)?;
-        Ok(Box::new(stream))
-    } else {
-        Ok(stream)
     }
 }
 
-/// Proxy settings can carry credentials, and Tungstenite's environment parser echoes the value it
-/// rejected, so no route may surface it.
+
+/// Proxy settings can carry credentials. Never surface rejected configuration values.
 fn redact_proxy_config_error(error: WebSocketError) -> WebSocketError {
     match error {
         WebSocketError::Url(UrlError::InvalidProxyConfig(_)) => invalid_proxy_config(),
@@ -769,10 +792,9 @@ mod tests {
             Arc::new(config),
             OutboundProxyRoute::Proxy {
                 url: format!("http://{proxy}"),
-                no_proxy: None,
             },
             TcpNodelay::Enabled,
-            false,
+            None,
             deadline,
         );
         let server = async {

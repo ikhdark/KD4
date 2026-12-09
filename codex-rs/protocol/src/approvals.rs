@@ -50,7 +50,6 @@ pub enum NetworkApprovalProtocol {
     // TODO(viyatb): Add websocket protocol variants when managed proxy policy
     // decisions expose websocket traffic as a distinct approval context.
     Http,
-    #[serde(alias = "https_connect", alias = "http-connect")]
     Https,
     Socks5Tcp,
     Socks5Udp,
@@ -94,7 +93,6 @@ pub struct ExecApprovalRequestEvent {
     #[serde(
         default,
         rename = "environmentId",
-        alias = "environment_id",
         skip_serializing_if = "Option::is_none"
     )]
     #[ts(optional)]
@@ -434,6 +432,14 @@ pub struct ElicitationRequestEvent {
     #[ts(type = "string | number")]
     pub id: RequestId,
     pub request: ElicitationRequest,
+}
+
+/// App-server settlement when no usable client decision was received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElicitationReplyFailure {
+    ClientUnavailable,
+    MissingResponse,
+    InvalidResponse,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]

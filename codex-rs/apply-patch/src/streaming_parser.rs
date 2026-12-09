@@ -23,8 +23,6 @@ use crate::SourceHashRef;
 use Hunk::*;
 use ParseError::*;
 
-const ENVIRONMENT_ID_MARKER: &str = "*** Environment ID:";
-
 fn diagnostic_excerpt(text: &str) -> Cow<'_, str> {
     const MAX_EXCERPT_BYTES: usize = 256;
     if text.len() <= MAX_EXCERPT_BYTES {
@@ -34,11 +32,11 @@ fn diagnostic_excerpt(text: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{}… ({} bytes total)", &text[..end], text.len()))
 }
 
-/// A finished patch's hunks, environment id and revision guards.
-pub(crate) type PatchParts = (Vec<Hunk>, Option<String>, Vec<FileRevisionGuard>);
+/// A finished patch's hunks and revision guards.
+pub(crate) type PatchParts = (Vec<Hunk>, Vec<FileRevisionGuard>);
 
 #[derive(Debug, Default, Clone)]
-pub struct StreamingPatchParser {
+pub(crate) struct StreamingPatchParser {
     line_buffer: String,
     // An indented end marker in an update is also valid context. Retain it
     // and any following whitespace until more content disambiguates it.
@@ -52,7 +50,6 @@ pub struct StreamingPatchParser {
 struct StreamingParserState {
     mode: StreamingParserMode,
     hunks: Vec<Hunk>,
-    environment_id: Option<String>,
     revision_guards: Vec<FileRevisionGuard>,
     pending_guard: Option<PathBuf>,
 }
@@ -73,14 +70,6 @@ enum StreamingParserMode {
 }
 
 impl StreamingPatchParser {
-    pub fn environment_id(&self) -> Option<&str> {
-        self.state.environment_id.as_deref()
-    }
-
-    pub fn hunks(&self) -> &[Hunk] {
-        &self.state.hunks
-    }
-
     fn ensure_update_hunk_is_not_empty(&self, line: &str) -> Result<(), ParseError> {
         if let Some(UpdateFile {
             path,
@@ -131,26 +120,6 @@ impl StreamingPatchParser {
             self.state.mode = StreamingParserMode::GuardFile;
             return Ok(true);
         }
-        if matches!(self.state.mode, StreamingParserMode::StartedPatch)
-            && let Some(environment_id) = trimmed.strip_prefix(ENVIRONMENT_ID_MARKER)
-        {
-            if !self.state.revision_guards.is_empty() {
-                return Err(InvalidPatchError("Environment ID must precede revision guards".into()));
-            }
-            if self.state.environment_id.is_some() {
-                return Err(InvalidPatchError(
-                    "apply_patch environment_id cannot be specified more than once".to_string(),
-                ));
-            }
-            let environment_id = environment_id.trim();
-            if environment_id.is_empty() {
-                return Err(InvalidPatchError(
-                    "apply_patch environment_id cannot be empty".to_string(),
-                ));
-            }
-            self.state.environment_id = Some(environment_id.to_string());
-            return Ok(true);
-        }
         if trimmed == END_PATCH_MARKER {
             self.ensure_update_hunk_is_not_empty(trimmed)?;
             self.state.mode = StreamingParserMode::EndedPatch;
@@ -190,7 +159,7 @@ impl StreamingPatchParser {
 
     /// Extend one patch, retaining its parsed hunks for borrowed access via
     /// [Self::hunks]. The cumulative byte cap also bounds any unfinished line.
-    pub fn push_delta_in_place(&mut self, delta: &str) -> Result<(), ParseError> {
+    pub(crate) fn push_delta_in_place(&mut self, delta: &str) -> Result<(), ParseError> {
         // Reject the whole fragment before appending even part of it.
         if delta.len() > MAX_PATCH_INPUT_BYTES - self.input_bytes {
             return Err(patch_input_limit_error());
@@ -214,12 +183,7 @@ impl StreamingPatchParser {
 
     /// Returns an owned snapshot, cloning all hunks parsed so far. Prefer
     /// [Self::push_delta_in_place] and [Self::hunks] when repeatedly feeding deltas.
-    pub fn push_delta(&mut self, delta: &str) -> Result<Vec<Hunk>, ParseError> {
-        self.push_delta_in_place(delta)?;
-        Ok(self.hunks().to_vec())
-    }
-
-    pub fn finish_in_place(&mut self) -> Result<(), ParseError> {
+    fn finish_in_place(&mut self) -> Result<(), ParseError> {
         if !self.line_buffer.is_empty() {
             let line = std::mem::take(&mut self.line_buffer);
             self.accept_line(&line)?;
@@ -240,15 +204,10 @@ impl StreamingPatchParser {
 
     /// Returns an owned snapshot. Use [Self::finish_in_place] and
     /// [Self::hunks] to inspect the result without cloning it.
-    pub fn finish(&mut self) -> Result<Vec<Hunk>, ParseError> {
-        self.finish_in_place()?;
-        Ok(self.hunks().to_vec())
-    }
-
     /// Finalize a batch parse without cloning the completed patch payload.
     pub(crate) fn into_parts(mut self) -> Result<PatchParts, ParseError> {
         self.finish_in_place()?;
-        Ok((self.state.hunks, self.state.environment_id, self.state.revision_guards))
+        Ok((self.state.hunks, self.state.revision_guards))
     }
 
     fn accept_line(&mut self, line: &str) -> Result<(), ParseError> {

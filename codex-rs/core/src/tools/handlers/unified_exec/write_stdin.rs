@@ -806,10 +806,7 @@ async fn stdin_failure(
     };
     reference["owner_thread_id"] = session.thread_id.to_string().into();
     failure.details = Some(serde_json::json!({"output_reference": reference}));
-    failure.live_operations.push(ToolOperationHandle {
-        tool: "write_stdin".to_string(),
-        arguments: serde_json::json!({"session_id":session_id,"incarnation":incarnation,"chars":""}),
-    });
+    failure.live_operations.push(ToolOperationHandle::process_collection(session_id, incarnation));
     failure.safe_next_actions.push(
         "Use the originating handle with empty chars to inspect/collect the existing operation; do not resend input or launch a replacement command. A retired handle is not proof of rollback.".into(),
     );

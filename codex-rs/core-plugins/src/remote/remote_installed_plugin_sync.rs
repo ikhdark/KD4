@@ -74,7 +74,6 @@ struct RemotePluginCacheState {
 #[derive(PartialEq, Eq)]
 struct RemoteInstalledPluginBundleSyncAuthority {
     chatgpt_base_url: String,
-    proxy_policy: codex_http_client::OutboundProxyPolicy,
     auth_mode: AuthMode,
     account_id: Option<String>,
     chatgpt_user_id: Option<String>,
@@ -327,8 +326,7 @@ fn enqueue_remote_installed_plugin_bundle_sync(mut request: SyncRequest) {
     let root = cache_root_state(&request.inputs.codex_home);
     let authority = RemoteInstalledPluginBundleSyncAuthority {
         chatgpt_base_url: request.inputs.config.chatgpt_base_url.clone(),
-        proxy_policy: request.inputs.config.outbound_proxy_policy(),
-        auth_mode: request.inputs.auth.api_auth_mode(),
+        auth_mode: request.inputs.auth.auth_mode(),
         account_id: request.inputs.auth.get_account_id(),
         chatgpt_user_id: request.inputs.auth.get_chatgpt_user_id(),
         lifecycle_id: request.inputs.auth.lifecycle_id(),
@@ -987,14 +985,6 @@ impl RemotePluginCacheRoot {
         Ok(Some(RemotePluginCachePublicationGuard {
             _publication: publication,
         }))
-    }
-}
-
-impl RemoteInstalledPluginBundleSyncGuard {
-    fn lock_for_publication(&self) -> Result<RemotePluginCachePublicationGuard<'_>, PluginStoreError> {
-        self.root
-            .lock_for_publication(Some(self), None)
-            .map(|guard| guard.expect("unconditional publication after generation check"))
     }
 }
 

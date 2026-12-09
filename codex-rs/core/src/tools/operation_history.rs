@@ -27,10 +27,8 @@ pub(crate) async fn capture(
         };
         let backend = serde_json::json!({
             "provider_authority": provider_authority,
-            "configured_environments": invocation.step_context.environments.turn_environments
-                .iter().map(|environment| serde_json::json!({
+            "configured_environments": invocation.step_context.environments.primary().into_iter().map(|environment| serde_json::json!({
                     "id": environment.environment_id,
-                    "remote": environment.environment.is_remote(),
                 })).collect::<Vec<_>>(),
             // The requested route is in the exact input identity. This layer
             // cannot certify which physical server handled an external call.
@@ -112,9 +110,10 @@ pub(crate) fn record_process_collection(attempt: &mut OperationAttempt, output: 
         && receipt["tool_failure"].is_null()
         && let Some(exit_code) = receipt["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok())
     {
-        attempt.record_process_collection(digest(serde_json::json!({
-            "session_id": session_id, "incarnation": incarnation, "chars": "",
-        })), exit_code);
+        let handle = codex_protocol::tool_failure::ToolOperationHandle::process_collection(
+            session_id, incarnation,
+        );
+        attempt.record_process_collection(digest(handle.arguments), exit_code);
     }
 }
 

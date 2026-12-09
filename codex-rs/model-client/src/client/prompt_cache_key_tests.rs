@@ -1,10 +1,5 @@
 use super::*;
 use crate::responses_metadata::CodexResponsesRequestKind;
-use codex_client::HttpTransport;
-use codex_client::Request;
-use codex_client::Response;
-use codex_client::StreamResponse;
-use codex_http_client::OutboundProxyPolicy;
 use codex_model_provider_info::ProviderKind;
 use serde_json::Value;
 use std::process::Command;
@@ -73,10 +68,9 @@ async fn kdr_cache_key_wire_child() {
             SessionSource::Exec,
             "kdr-test".to_owned(),
             None,
-            false,
             None,
             None,
-            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+            HttpClientFactory::new(),
         );
         // Preserve the existing named key on fallback; the KDR key must win on the
         // built-in ChatGPT route without changing named-group prompt construction.
@@ -163,40 +157,6 @@ async fn kdr_cache_key_wire_child() {
             assert_body(&websocket_body, expected_key, session_id, thread_id);
             assert_eq!(websocket_body["type"], "response.create");
 
-            let options = client
-                .new_session()
-                .build_responses_options(
-                    &metadata,
-                    transport_session_id,
-                    Compression::None,
-                    lite,
-                    false,
-                )
-                .await
-                .unwrap();
-            let captured = StdMutex::new(None);
-            let http = ApiResponsesClient::new(
-                CaptureHttp(&captured),
-                setup.api_provider.clone(),
-                setup.api_auth.clone(),
-            );
-            let stream = http.stream_request(request, options).await.unwrap();
-            drop(stream);
-            let http = captured.into_inner().unwrap().unwrap();
-            assert_eq!(http.url, format!("{base_url}/responses"));
-            assert_eq!(http.method, http::Method::POST);
-            let body = http.prepare_body_for_send().unwrap().body_bytes();
-            let http_body: Value = serde_json::from_slice(&body).unwrap();
-            assert_headers(&http.headers, expected_session_header, thread_id);
-            assert_body(&http_body, expected_key, session_id, thread_id);
-            assert_eq!(http_body["instructions"], websocket_body["instructions"]);
-            assert_eq!(http_body["input"], websocket_body["input"]);
-            if lite {
-                assert!(http_body.get("instructions").is_none());
-                assert_eq!(http_body["input"][0]["content"][0]["text"], instructions);
-            } else {
-                assert_eq!(http_body["instructions"], instructions);
-            }
         }
     }
 }
@@ -229,7 +189,7 @@ async fn capture_websocket(
         (received_headers.unwrap(), serde_json::from_str(&frame).unwrap())
     };
     let sender = async {
-        let factory = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault);
+        let factory = HttpClientFactory::new();
         let connection = ApiWebSocketResponsesClient::new(provider, setup.api_auth.clone())
             .connect(&factory, headers, ApiHeaderMap::new(), None, None)
             .await
@@ -258,24 +218,4 @@ fn assert_body(body: &Value, key: &str, session_id: &str, thread_id: &str) {
     let turn: Value = serde_json::from_str(turn_json).unwrap();
     assert_eq!(turn["session_id"], session_id);
     assert_eq!(turn["thread_id"], thread_id);
-}
-
-struct CaptureHttp<'a>(&'a StdMutex<Option<Request>>);
-
-impl HttpTransport for CaptureHttp<'_> {
-    async fn execute(&self, _: Request) -> std::result::Result<Response, TransportError> {
-        unreachable!("Responses must use the streaming transport");
-    }
-
-    async fn stream(
-        &self,
-        request: Request,
-    ) -> std::result::Result<StreamResponse, TransportError> {
-        assert!(self.0.lock().unwrap().replace(request).is_none());
-        Ok(StreamResponse {
-            status: StatusCode::OK,
-            headers: ApiHeaderMap::new(),
-            bytes: Box::pin(futures::stream::empty()),
-        })
-    }
 }

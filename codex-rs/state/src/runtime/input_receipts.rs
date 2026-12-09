@@ -25,7 +25,7 @@ impl StateRuntime {
     async fn input_receipts_pool(&self) -> anyhow::Result<sqlx::SqlitePool> {
         let mut pool = self.input_receipts_pool.lock().await;
         anyhow::ensure!(
-            !self.pool.is_closed() && !*self.agent_job_runner_heartbeat_shutdown.borrow(),
+            !self.pool.is_closed() && !self.is_closing(),
             "state runtime is closing"
         );
         if let Some(pool) = pool.as_ref() {

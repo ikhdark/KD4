@@ -3,7 +3,6 @@ use std::sync::Arc;
 use super::EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT;
 use super::session::Session;
 use super::step_context::StepContext;
-use crate::connectors;
 use crate::context::world_state::AgentsMdState;
 use crate::context::world_state::AppsInstructionsState;
 use crate::context::world_state::EnvironmentTimeState;
@@ -11,7 +10,8 @@ use crate::context::world_state::EnvironmentsState;
 use crate::context::world_state::PluginsInstructionsState;
 use crate::context::world_state::SubagentsState;
 use crate::context::world_state::WorldState;
-use crate::context::world_state::WorldStateSnapshot;
+use codex_conversation::context::world_state::EnvironmentState;
+use codex_extension_api::TurnInputEnvironment;
 use codex_extension_api::WorldStateContributionInput;
 use futures::StreamExt;
 use futures::stream::FuturesOrdered;
@@ -114,26 +114,9 @@ impl Session {
                 .as_ref()
                 .is_some_and(|state| state.section(id).is_some())
         };
-        if turn_context.model_info.include_apps_usage_instructions || tracked("apps_instructions") {
-            let apps_available =
-                if turn_context.apps_enabled() {
-                    if step_context.mcp_tool_snapshot().await.temporarily_unavailable {
-                        // A timed-out capture advertises no tools by construction; it
-                        // is no evidence that Apps disappeared, so keep the delivered state.
-                        apps_availability_for_unavailable_capture(previous_world_state.as_ref())
-                    } else {
-                        let tools = step_context.mcp_tools().await;
-                        connectors::with_app_enabled_state(
-                            connectors::accessible_connectors_from_mcp_tools(tools),
-                            &turn_context.config,
-                        )
-                        .into_iter()
-                        .any(|connector| connector.is_accessible && connector.is_enabled)
-                    }
-                } else {
-                    false
-                };
-            world_state.add_section(AppsInstructionsState::new(apps_available));
+        // Send a removal only on threads that previously received Apps guidance.
+        if tracked("apps_instructions") {
+            world_state.add_section(AppsInstructionsState);
         }
         if turn_context.model_info.include_plugin_usage_instructions
             || tracked("plugins_instructions")
@@ -142,22 +125,22 @@ impl Session {
                 step_context.mcp.plugins_available(),
             ));
         }
-        let environments = step_context.environments.to_selections();
         let ready_selected_capability_roots = step_context
             .selected_capability_roots
             .iter()
             .map(|root| root.selected_root().clone())
             .collect::<Vec<_>>();
-        let file_system_sandboxes = step_context
-            .environments
-            .turn_environments
-            .iter()
-            .map(|environment| codex_extension_api::EnvironmentFileSystemSandbox {
+        let local_environment = step_context.environments.primary().map(|environment| {
+            TurnInputEnvironment {
                 environment_id: environment.environment_id.clone(),
-                sandbox: turn_context
-                    .file_system_sandbox_context(/*additional_permissions*/ None, environment.cwd()),
-            })
-            .collect::<Vec<_>>();
+                cwd: environment.native_cwd().clone(),
+                file_system_sandbox: codex_file_system::FileSystemSandboxContext::default(),
+            }
+        });
+        let cwd = step_context
+            .environments
+            .cwd()
+            .unwrap_or_else(|| turn_context.cwd());
         // World-state contributors are independent. Poll them concurrently while preserving
         // registration order, and do not let an optional contributor block the model request.
         let deadline = tokio::time::Instant::now() + EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT;
@@ -174,12 +157,12 @@ impl Session {
                 contribution_deadline: deadline.into_std(),
                 thread_id: self.thread_id(),
                 turn_id: turn_context.sub_id.as_str(),
-                environments: &environments,
+                cwd,
+                local_environment: local_environment.as_ref(),
                 ready_selected_capability_roots: &ready_selected_capability_roots,
                 bound_selected_capability_roots: &step_context.selected_capability_roots,
                 selected_capability_roots_complete: step_context.selected_capability_roots.len()
                     == self.services.selected_capability_roots.len(),
-                file_system_sandboxes: &file_system_sandboxes,
                 session_store: &self.services.session_extension_data,
                 thread_store: &self.services.thread_extension_data,
                 turn_store: turn_context.extension_data.as_ref(),
@@ -266,12 +249,6 @@ impl Session {
 /// Apps availability for a step whose MCP capture timed out. The placeholder
 /// catalog is empty, so reuse the delivered state rather than retracting
 /// guidance; a session that never received the guidance stays unavailable.
-fn apps_availability_for_unavailable_capture(previous: Option<&WorldStateSnapshot>) -> bool {
-    previous
-        .and_then(|state| state.section("apps_instructions"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-}
 
 
 pub(crate) fn agents_md_state(
@@ -291,67 +268,35 @@ pub(crate) fn agents_md_state(
 
 fn environment_state(
     turn_context: &crate::session::turn_context::TurnContext,
-    environments: &crate::environment_selection::TurnEnvironmentSnapshot,
+    snapshot: &crate::environment_selection::TurnEnvironmentSnapshot,
 ) -> EnvironmentsState {
     use codex_conversation::context::environment_context::FileSystemContext;
-    let filesystem = turn_context.model_filesystem_context.get_or_init(|| {
-        Arc::from(
-            FileSystemContext::from_permission_profile(
-                &turn_context.permission_profile,
-                turn_context.effective_workspace_roots(),
+
+    let local_environment = if let Some(environment) = snapshot.primary() {
+        let filesystem = turn_context.model_filesystem_context.get_or_init(|| {
+            Arc::from(
+                FileSystemContext::from_permission_profile(
+                    &turn_context.permission_profile,
+                    turn_context.effective_workspace_roots(),
+                )
+                .without_session_visualizations(&turn_context.config.codex_home)
+                .render(),
             )
-            .without_session_visualizations(&turn_context.config.codex_home)
-            .render(),
-        )
-    });
-    EnvironmentsState::from_rendered_filesystem(
-        environment_states(environments),
-        environments.to_selections().first().map(|selection| selection.environment_id.clone()),
-        Some(Arc::clone(filesystem)),
-    )
+        });
+        EnvironmentState::Available {
+            cwd: environment.native_cwd().clone(),
+            os: std::env::consts::OS.to_owned(),
+            shell: environment.shell.name().to_string(),
+            filesystem: Arc::clone(filesystem),
+        }
+    } else {
+        match snapshot.starting() {
+            Some(starting) if starting.has_failed() => {
+                EnvironmentState::Failed(starting.cwd.clone())
+            }
+            Some(starting) => EnvironmentState::Starting(starting.cwd.clone()),
+            None => EnvironmentState::Unavailable,
+        }
+    };
+    EnvironmentsState::new(local_environment)
 }
-
-use codex_conversation::context::world_state::{EnvironmentState, EnvironmentStatus};
-use std::collections::BTreeMap;
-fn environment_states(snapshot: &crate::environment_selection::TurnEnvironmentSnapshot) -> BTreeMap<String, EnvironmentState> {
-    let mut environments = snapshot
-        .turn_environments
-        .iter()
-        .map(|environment| {
-            (
-                environment.environment_id.clone(),
-                EnvironmentState {
-                    owner_id: Some(environment.owner_id()),
-                    cwd: environment.cwd().clone(),
-                    os: environment.operating_system.clone(),
-                    status: EnvironmentStatus::Available,
-                    shell: environment
-                        .shell
-                        .as_ref()
-                        .map(|shell| shell.name().to_string()),
-                },
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    for environment in &snapshot.starting {
-        // Failed futures remain selected for dispatch. Preserve their identity:
-        // dropping them can hide the surviving secondary's explicit ID behind
-        // the legacy single-environment rendering, although it is not primary.
-        environments
-            .entry(environment.selection.environment_id.clone())
-            .or_insert_with(|| EnvironmentState {
-                owner_id: None,
-                cwd: environment.selection.cwd.clone(),
-                os: None,
-                status: if environment.has_failed() {
-                    EnvironmentStatus::Failed
-                } else {
-                    EnvironmentStatus::Starting
-                },
-                shell: None,
-            });
-    }
-    environments
-}
-
-

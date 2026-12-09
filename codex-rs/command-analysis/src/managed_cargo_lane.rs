@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::argv_commands;
-use super::infer_direct_shell_type;
+use super::CommandSyntax;
+use super::direct_shell_syntax;
 use super::program_name;
-use codex_shell_command::shell_detect::ShellType;
 
 fn rejected(detail: &str) -> String {
     format!(
@@ -96,7 +96,7 @@ pub async fn check_managed_cargo_admission(
 ) -> Result<(), CargoAdmissionError> {
     // Decode identity before taking the non-Cargo path: shell quoting and
     // EncodedCommand can hide even a literal Cargo program from a raw scan.
-    if infer_direct_shell_type(command).is_none()
+    if direct_shell_syntax(command).is_none()
         && command.first().is_none_or(|program| {
             !matches!(
                 program_name(program).to_ascii_lowercase().as_str(),
@@ -153,8 +153,8 @@ fn check(
             "Cannot resolve Cargo's target through a process-launching shell builtin; use standalone argv.",
         ));
     }
-    if let Some(shell) = infer_direct_shell_type(command) {
-        if shell == ShellType::PowerShell
+    if let Some(shell) = direct_shell_syntax(command) {
+        if shell == CommandSyntax::PowerShell
             && let Some(index) = args
                 .iter()
                 .take_while(|arg| {
@@ -191,7 +191,7 @@ fn check(
         // A flattened command list cannot model assignments, cd, functions or
         // expansion. Only a standalone literal command proves its environment.
         let standalone = match shell {
-            ShellType::PowerShell => codex_shell_command::powershell::extract_powershell_command(
+            CommandSyntax::PowerShell => codex_shell_command::powershell::extract_powershell_command(
                 command,
             )
             .and_then(|(_, script)| {
@@ -199,12 +199,12 @@ fn check(
             }),
             // Only the exact `shell -c script` shape names the script. A later
             // positional parameter is $0/$1 data, not the command that runs.
-            ShellType::Bash | ShellType::Sh | ShellType::Zsh => {
+            CommandSyntax::Posix => {
                 codex_shell_command::bash::extract_bash_command(command).and_then(|(_, script)| {
                     codex_shell_command::validation::standalone_argv(script)
                 })
             }
-            ShellType::Cmd => parsed()
+            CommandSyntax::Cmd => parsed()
                 .as_ref()
                 .filter(|stages| stages.len() == 1)
                 .and_then(|stages| stages.first().cloned())
@@ -1594,14 +1594,14 @@ fn potential_build(argv: &[String]) -> bool {
 /// span those arguments. POSIX source uses its AST owner, which sees through
 /// prefix assignments and command substitutions; the established word scan
 /// still applies, so source the AST cannot recover keeps its rejection.
-fn shell_visibly_builds(command: &[String], shell: ShellType, depth: usize) -> bool {
+fn shell_visibly_builds(command: &[String], shell: CommandSyntax, depth: usize) -> bool {
     let args = command.get(1..).unwrap_or(&[]);
     match shell {
-        ShellType::Cmd => super::extract_cmd_command(command).map_or_else(
+        CommandSyntax::Cmd => super::extract_cmd_command(command).map_or_else(
             || args.iter().any(|script| visibly_builds_cmd(script, depth)),
             |script| visibly_builds_cmd(script.as_ref(), depth),
         ),
-        ShellType::Bash | ShellType::Sh | ShellType::Zsh => {
+        CommandSyntax::Posix => {
             let builds = |script: &str| {
                 codex_shell_command::bash::possible_command_argvs(script)
                     .iter()
@@ -1613,7 +1613,7 @@ fn shell_visibly_builds(command: &[String], shell: ShellType, depth: usize) -> b
                 |(_, script)| builds(script),
             )
         }
-        ShellType::PowerShell => args
+        CommandSyntax::PowerShell => args
             .iter()
             .any(|script| visibly_builds_at_depth(script, depth)),
     }
@@ -1647,7 +1647,7 @@ fn visibly_builds_argv(argv: &[String], depth: usize) -> bool {
     }
     // A nested shell hides its own assignments and cd from the outer
     // flattening, so a build inside it is as visible as one outside it.
-    if let Some(shell) = infer_direct_shell_type(argv) {
+    if let Some(shell) = direct_shell_syntax(argv) {
         return shell_visibly_builds(argv, shell, depth + 1);
     }
     let Some((program, args)) = argv.split_first() else {

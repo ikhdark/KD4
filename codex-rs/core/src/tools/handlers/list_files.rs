@@ -164,7 +164,6 @@ enum PathStyle {
 #[serde(deny_unknown_fields)]
 struct ListFilesArgs {
     path: String,
-    environment_id: Option<String>,
     max_depth: Option<usize>,
     max_entries: Option<usize>,
     max_directories: Option<usize>,
@@ -209,7 +208,6 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("path".into(), JsonSchema::string(Some("Directory path, relative to the environment cwd or absolute.".into()))),
-                ("environment_id".into(), JsonSchema::string(Some("Omit to use the primary environment.".into()))),
                 ("path_style".into(), JsonSchema::string_enum(
                     vec![json!("cwd_relative"), json!("root_relative")],
                     Some("With root_relative, nonabsolute entry, error and cutoff paths use the response's absolute path as their base, not cwd. Join them to that base in the selected environment before passing them to read_file or list_files; '.' denotes the root. Paths that cannot be shortened losslessly are left unchanged. Default cwd_relative.".into()),
@@ -274,7 +272,6 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
             }
             let environment = wait_for_tool_environment(
                 &invocation.step_context.environments,
-                args.environment_id.as_deref(),
                 &invocation.cancellation_token,
             )
             .await?
@@ -287,10 +284,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 .cwd()
                 .join(&args.path)
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-            let sandbox = invocation
-                .step_context
-                .turn
-                .file_system_sandbox_context(None, environment.cwd());
+            let sandbox = codex_file_system::FileSystemSandboxContext::default();
             let filesystem = environment.environment.get_filesystem();
             let options = WalkOptions {
                 max_depth,
@@ -315,7 +309,6 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 Err(error) => {
                     let mut message = format!("unable to list {}: {error}", path.inferred_native_path_string());
                     if error.kind() == std::io::ErrorKind::NotFound
-                        && !environment.environment.is_remote()
                         && !invocation.cancellation_token.is_cancelled()
                         && invocation.step_context.turn.file_system_sandbox_policy().has_full_disk_read_access()
                         && let (Ok(missing), Ok(cwd)) = (path.to_abs_path(), environment.cwd().to_abs_path())

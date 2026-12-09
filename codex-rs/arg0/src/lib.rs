@@ -1,22 +1,12 @@
 use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::fs::File;
 use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 
-use codex_apply_patch::CODEX_CORE_APPLY_PATCH_ARG1;
 use codex_install_context::InstallContext;
 use codex_utils_home_dir::find_codex_home;
-use tempfile::TempDir;
 
-const APPLY_PATCH_ARG0: &str = "apply_patch";
-const MISSPELLED_APPLY_PATCH_ARG0: &str = "applypatch";
-const LOCK_FILENAME: &str = ".lock";
-const JANITOR_LOCK_FILENAME: &str = ".janitor.lock";
-const JANITOR_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-const CLAIMABLE_SESSION_DIR_PREFIX: &str = "codex-arg0-claimable-";
-const UNPUBLISHED_DIR_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const TOKIO_WORKER_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
 // Tokio performs Windows child-pipe reads on this runtime's blocking pool, so
 // each idle child pipe (stdio MCP servers, piped commands, hosts) holds one
@@ -39,83 +29,20 @@ pub struct Arg0DispatchPaths {
     pub codex_self_exe: Option<PathBuf>,
 }
 
-/// Keeps the per-session PATH entry alive and locked for the process lifetime.
-pub struct Arg0PathEntryGuard {
-    temp_dir: TempDir,
-    _lock_file: File,
-}
-
-/// Runs the helper selected by this executable's name or its hidden argv[1]
-/// flag; a helper never returns. Returns only when this process is not a
-/// helper invocation.
-///
-/// Helpers run with the environment they inherit, before `.env` values or
-/// PATH aliases are applied.
-pub fn arg0_dispatch_helper() {
-    let mut args = std::env::args_os();
-    let argv0 = args.next().unwrap_or_default();
-    let exe_name = Path::new(&argv0)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-
-    if is_apply_patch_executable(exe_name) {
-        codex_apply_patch::main();
-    }
-
-    let argv1 = args.next().unwrap_or_default();
-    if argv1 == CODEX_CORE_APPLY_PATCH_ARG1 {
-        std::process::exit(codex_apply_patch::run_main_with_args(args));
-    }
-}
-
-fn is_apply_patch_executable(name: &str) -> bool {
-    if cfg!(windows) {
-        let name = name.to_ascii_lowercase();
-        let name = name.strip_suffix(".exe").unwrap_or(&name);
-        name == APPLY_PATCH_ARG0 || name == MISSPELLED_APPLY_PATCH_ARG0
-    } else {
-        name == APPLY_PATCH_ARG0 || name == MISSPELLED_APPLY_PATCH_ARG0
-    }
-}
-
-
 /// The caller must exclude concurrent environment access on Unix.
-unsafe fn prepare_path_aliases() -> Option<Arg0PathEntryGuard> {
-    let (path_entry_guard, updated_path_env_var) = prepare_path_env_var_with_aliases(
+unsafe fn prepare_package_path() {
+    if let Some(updated_path) = path_env_with_package_path_dir(
         InstallContext::current(),
-        std::env::var_os("PATH"),
-        prepare_path_entry_for_codex_aliases,
-    );
-    if let Some(updated_path_env_var) = updated_path_env_var {
+        std::env::var_os("PATH").as_deref(),
+    ) {
         // SAFETY: The caller guarantees exclusive access during PATH setup.
         unsafe {
-            std::env::set_var("PATH", updated_path_env_var);
-        }
-    }
-    path_entry_guard
-}
-
-fn prepare_path_env_var_with_aliases(
-    install_context: &InstallContext,
-    existing_path: Option<OsString>,
-    prepare_aliases: impl FnOnce(Option<&OsStr>) -> std::io::Result<(Arg0PathEntryGuard, OsString)>,
-) -> (Option<Arg0PathEntryGuard>, Option<OsString>) {
-    let package_path = path_env_with_package_path_dir(install_context, existing_path.as_deref());
-    let path_for_aliases = package_path.as_deref().or(existing_path.as_deref());
-
-    match prepare_aliases(path_for_aliases) {
-        Ok((path_entry, updated_path_env_var)) => (Some(path_entry), Some(updated_path_env_var)),
-        Err(err) => {
-            // It is possible that Codex will proceed successfully even if
-            // creating helper aliases fails, so warn the user and move on.
-            eprintln!("WARNING: proceeding, even though we could not create PATH aliases: {err}");
-            (None, package_path)
+            std::env::set_var("PATH", updated_path);
         }
     }
 }
 
-/// Prepares the helper aliases and dispatches the async entry point.
+/// Prepares the package PATH and dispatches the async entry point.
 ///
 /// 1.  Load `.env` values from `~/.codex/.env` before creating any threads.
 /// 2.  Spawn a main runtime thread with a controlled stack size.
@@ -124,9 +51,6 @@ fn prepare_path_env_var_with_aliases(
 ///     error. Note that `main_fn` receives [`Arg0DispatchPaths`], which
 ///     contains the current executable path needed to construct
 ///     [`codex_core::config::Config`].
-///
-/// This function should be used to wrap any `main()` function in binary crates
-/// in this workspace that depends on these helper CLIs.
 ///
 /// # Safety
 ///
@@ -144,7 +68,7 @@ where
 }
 
 /// Like [`arg0_dispatch_or_else`], but prepares the async entry point after
-/// helper dispatch and dotenv loading, before creating any runtime threads.
+/// dotenv loading, before creating any runtime threads.
 ///
 /// # Safety
 ///
@@ -152,23 +76,19 @@ where
 /// exclude concurrent environment access, including native readers outside
 /// Rust's environment lock, until dotenv and PATH setup have completed.
 /// In particular, `prepare_main` must not start threads: it runs before
-/// PATH setup so help/version can exit without creating alias files.
+/// PATH setup so help/version can exit without modifying PATH.
 pub unsafe fn arg0_dispatch_or_else_with_pre_runtime<P, F, Fut>(prepare_main: P) -> anyhow::Result<()>
 where
     P: FnOnce() -> F,
     F: FnOnce(Arg0DispatchPaths) -> Fut + Send + 'static,
     Fut: Future<Output = anyhow::Result<()>>,
 {
-    // Retain the TempDir so it exists for the lifetime of the invocation of
-    // this executable. Admittedly, we could invoke `keep()` on it, but it
-    // would be nice to avoid leaving temporary directories behind, if possible.
-    arg0_dispatch_helper();
     // SAFETY: The caller guarantees exclusive access during dotenv and PATH setup.
     unsafe { load_dotenv() };
     let main_fn = prepare_main();
     // SAFETY: The preparation callback has not started any threads, and the
     // caller still excludes concurrent environment access.
-    let path_entry_guard = unsafe { prepare_path_aliases() };
+    unsafe { prepare_package_path() };
     let current_exe = std::env::current_exe().ok();
 
     if let Err(error) = codex_process_hardening::disable_execution_speed_throttling() {
@@ -191,11 +111,6 @@ where
         .spawn(move || {
             match std::panic::catch_unwind(build_runtime) {
                 Ok(Ok(runtime)) => {
-                    if let Some(guard) = &path_entry_guard {
-                        // Alias setup and environment mutation are complete. Cleanup
-                        // must not delay main or enter Tokio's blocking-work retirement.
-                        start_arg0_janitor(guard);
-                    }
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         runtime.block_on(async move {
                             main_fn(Arg0DispatchPaths {
@@ -218,8 +133,6 @@ where
                     drop(main_fn);
                 }
             }
-            // Runtime-owned cleanup may still execute PATH aliases.
-            drop(path_entry_guard);
         })?;
     let result = main_result_rx.recv().ok();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -390,120 +303,6 @@ where
     }
 }
 
-/// Creates per-session aliases for this executable: symlinks on Unix and
-/// native executable aliases on Windows.
-///
-/// Returns the temporary directory guard and the PATH value that prepends the
-/// temporary directory so `apply_patch` can be on the PATH without requiring the
-/// user to install a separate executable, simplifying the deployment of Codex
-/// CLI.
-/// Debug builds permit CODEX_HOME under the system temporary directory.
-///
-/// IMPORTANT: Callers must update the environment before multiple threads are spawned.
-fn prepare_path_entry_for_codex_aliases(
-    existing_path: Option<&OsStr>,
-) -> std::io::Result<(Arg0PathEntryGuard, OsString)> {
-    let codex_home = find_codex_home()?;
-    #[cfg(not(debug_assertions))]
-    {
-        // Guard against placing helpers in system temp directories outside debug builds.
-        let temp_root = std::env::temp_dir();
-        if codex_home.starts_with(&temp_root) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Refusing to create helper binaries under temporary dir {temp_root:?} (codex_home: {codex_home:?})"
-                ),
-            ));
-        }
-    }
-
-    std::fs::create_dir_all(&codex_home)?;
-    // Use a CODEX_HOME-scoped temp root to avoid cluttering the top-level directory.
-    // Windows and WSL can share CODEX_HOME without sharing a lock namespace.
-    // Keep each OS outside the legacy `tmp/arg0` root so the janitor never
-    // retires another platform's live helpers, and older clients cannot
-    // delete these helpers while their owning process is still running.
-    let temp_root = codex_home
-        .join("tmp")
-        .join(format!("arg0-{}", std::env::consts::OS));
-    std::fs::create_dir_all(&temp_root)?;
-    let guard = create_session_dir(&temp_root)?;
-    let path = guard.temp_dir.path();
-    let exe = std::env::current_exe()?;
-    let updated_path_env_var = path_env_with_entry(path, existing_path)?;
-
-    #[cfg(unix)]
-    for filename in [APPLY_PATCH_ARG0, MISSPELLED_APPLY_PATCH_ARG0] {
-        // Let the kernel preserve argv[0], arguments and stdin; no shell quoting.
-        std::os::unix::fs::symlink(&exe, path.join(filename))?;
-    }
-
-    #[cfg(windows)]
-    write_windows_patch_aliases(path, &exe)?;
-
-    Ok((guard, updated_path_env_var))
-}
-
-#[cfg(windows)]
-fn write_windows_patch_aliases(path: &Path, exe: &Path) -> std::io::Result<()> {
-    // Native aliases dispatch by executable name. No CMD hop is needed, so
-    // native callers keep their argument budget, Unicode paths, inherited cwd,
-    // and standard handles. Prefer links so launching Codex need not copy the
-    // executable. CODEX_HOME and the installation may be on different volumes
-    // or on filesystems where neither kind of link is available.
-    let mut source = exe.to_path_buf();
-    for filename in [APPLY_PATCH_ARG0, MISSPELLED_APPLY_PATCH_ARG0] {
-        let alias = path.join(format!("{filename}.exe"));
-        if std::fs::hard_link(&source, &alias).is_err()
-            && std::os::windows::fs::symlink_file(&source, &alias).is_err()
-        {
-            std::fs::copy(&source, &alias)?;
-            // If the original is on a different volume, the sibling alias can
-            // still hard-link to the copy on this volume.
-            source = alias;
-        }
-    }
-    Ok(())
-}
-
-fn create_session_dir(temp_root: &Path) -> std::io::Result<Arg0PathEntryGuard> {
-    let create = || {
-        let temp_dir = tempfile::Builder::new()
-            .prefix(CLAIMABLE_SESSION_DIR_PREFIX)
-            .tempdir_in(temp_root)?;
-        let lock_file = lock_session_dir(temp_dir.path())?;
-        Ok(Arg0PathEntryGuard {
-            temp_dir,
-            _lock_file: lock_file,
-        })
-    };
-    match create() {
-        // If setup was suspended through the grace period, the janitor can win
-        // publication and retire that directory. Retry before exposing any PATH entry.
-        Err(err) if lock_publication_raced(&err) => create(),
-        result => result,
-    }
-}
-
-fn lock_publication_raced(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
-    )
-}
-
-fn lock_session_dir(path: &Path) -> std::io::Result<File> {
-    // Publish only an already locked handle so concurrent janitors cannot
-    // acquire a newly created session's lock before its owner does. Do not
-    // replace a janitor's claim if it won publication.
-    let pending_lock = tempfile::NamedTempFile::new_in(path)?;
-    pending_lock.as_file().try_lock()?;
-    pending_lock
-        .persist_noclobber(path.join(LOCK_FILENAME))
-        .map_err(|err| err.error)
-}
-
 fn path_env_with_package_path_dir(
     install_context: &InstallContext,
     existing_path: Option<&OsStr>,
@@ -527,14 +326,6 @@ fn path_env_with_package_path_dir(
     }
 }
 
-fn path_env_with_entry(path_entry: &Path, existing_path: Option<&OsStr>) -> std::io::Result<OsString> {
-    // Preserve other PATH entries, in particular aliases owned by live parents.
-    join_path_with_entry(
-        path_entry,
-        existing_path.into_iter().flat_map(std::env::split_paths),
-    )
-}
-
 fn join_path_with_entry(
     path_entry: &Path,
     entries: impl Iterator<Item = PathBuf>,
@@ -542,158 +333,3 @@ fn join_path_with_entry(
     std::env::join_paths(std::iter::once(path_entry.to_path_buf()).chain(entries))
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
 }
-
-fn start_arg0_janitor(guard: &Arg0PathEntryGuard) {
-    let Some(temp_root) = guard.temp_dir.path().parent().map(Path::to_path_buf) else {
-        return;
-    };
-    if let Err(err) = std::thread::Builder::new()
-        .name("codex-arg0-janitor".to_owned())
-        .spawn(move || {
-            if let Err(err) = janitor_cleanup(&temp_root) {
-                eprintln!("WARNING: failed to clean up stale arg0 temp dirs: {err}");
-            }
-        })
-    {
-        eprintln!("WARNING: could not start arg0 temp dir cleanup: {err}");
-    }
-}
-
-fn janitor_cleanup(temp_root: &Path) -> std::io::Result<()> {
-    // Coordinate only janitors; no launcher waits or needs this lock to set up aliases.
-    // Leave the lock file in place so all sweeps keep using the same lock identity.
-    let scan_lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(temp_root.join(JANITOR_LOCK_FILENAME))?;
-    let Some(mut scan_lock) = try_lock_file(scan_lock)? else {
-        return Ok(());
-    };
-    // A nonempty lock file means a full sweep completed; its modification time
-    // marks completion. New or interrupted scans never set the marker.
-    let last_sweep = scan_lock
-        .metadata()
-        .ok()
-        .filter(|metadata| metadata.len() > 0);
-    if last_sweep
-        .as_ref()
-        .and_then(|metadata| metadata.modified().ok())
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age < JANITOR_SWEEP_INTERVAL)
-    {
-        return Ok(());
-    }
-    let entries = match std::fs::read_dir(temp_root) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-
-    let mut sweep_completed = true;
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                sweep_completed = false;
-                eprintln!("WARNING: could not enumerate stale arg0 directory in {temp_root:?}: {err}");
-                continue;
-            }
-        };
-        let path = entry.path();
-        match entry.file_type() {
-            Ok(file_type) if file_type.is_dir() => {}
-            Ok(_) => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                sweep_completed = false;
-                eprintln!("WARNING: could not inspect stale arg0 directory {path:?}: {err}");
-                continue;
-            }
-        }
-
-        // Skip the directory if locking fails or the lock is currently held.
-        let _lock_file = match try_lock_dir(&entry) {
-            Ok(Some(file)) => file,
-            Ok(None) => continue,
-            Err(err) => {
-                sweep_completed = false;
-                eprintln!("WARNING: could not lock stale arg0 directory {path:?}: {err}");
-                continue;
-            }
-        };
-
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => {}
-            // Expected TOCTOU race: directory can disappear after read_dir/lock checks.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                sweep_completed = false;
-                eprintln!("WARNING: could not remove stale arg0 directory {path:?}: {err}");
-            }
-        }
-    }
-
-    if sweep_completed {
-        // Only update the marker under the existing janitor lock and after
-        // ownership-checked removals finish. Do not delay retry after errors.
-        if last_sweep.is_none() {
-            use std::io::Write;
-            scan_lock.write_all(b"1")?;
-        }
-        scan_lock.set_modified(std::time::SystemTime::now())?;
-    }
-    Ok(())
-}
-
-fn try_lock_dir(entry: &std::fs::DirEntry) -> std::io::Result<Option<File>> {
-    let dir = entry.path();
-    match File::options()
-        .read(true)
-        .write(true)
-        .open(dir.join(LOCK_FILENAME))
-    {
-        Ok(file) => return try_lock_file(file),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-
-    // A legacy lockless directory has no ownership proof: older writers can
-    // overwrite a lock and have no retry protocol. Preserve it regardless of age.
-    if !entry
-        .file_name()
-        .as_encoded_bytes()
-        .starts_with(CLAIMABLE_SESSION_DIR_PREFIX.as_bytes())
-    {
-        return Ok(None);
-    }
-    let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
-        Ok(modified) => modified,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    if !modified
-        .elapsed()
-        .is_ok_and(|age| age >= UNPUBLISHED_DIR_GRACE)
-    {
-        return Ok(None);
-    }
-
-    // Atomically claim the same lock name a writer must publish before it can
-    // expose any aliases. A concurrent winner owns the directory instead.
-    match lock_session_dir(&dir) {
-        Ok(file) => Ok(Some(file)),
-        Err(err) if lock_publication_raced(&err) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-fn try_lock_file(lock_file: File) -> std::io::Result<Option<File>> {
-    match lock_file.try_lock() {
-        Ok(()) => Ok(Some(lock_file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-

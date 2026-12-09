@@ -12,6 +12,6 @@ export type PluginListParams = {
 cwds?: Array<AbsolutePathBuf> | null,
 /**
  * Optional marketplace kind filter. When omitted, only local marketplaces are queried, plus
- * the default remote catalog when enabled by feature flag.
+ * the default remote catalog when backend authentication is available.
  */
 marketplaceKinds?: Array<PluginListMarketplaceKind> | null, };

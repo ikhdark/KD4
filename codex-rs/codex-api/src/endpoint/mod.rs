@@ -1,6 +1,5 @@
 pub(crate) mod images;
 pub(crate) mod models;
-pub(crate) mod responses;
 pub(crate) mod responses_websocket;
 mod responses_websocket_probe;
 pub(crate) mod responses_websocket_silence;
@@ -10,8 +9,6 @@ mod session;
 pub use images::ImagesClient;
 pub use models::ModelsClient;
 pub use models::ModelsListResult;
-pub use responses::ResponsesClient;
-pub use responses::ResponsesOptions;
 pub use responses_websocket::ResponsesWebsocketClient;
 pub use responses_websocket::ResponsesWebsocketClose;
 pub use responses_websocket::ResponsesWebsocketConnection;

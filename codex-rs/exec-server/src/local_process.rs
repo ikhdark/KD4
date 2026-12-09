@@ -7,16 +7,13 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use codex_exec_server_protocol::JSONRPCErrorError;
-use codex_protocol::config_types::EnvironmentVariablePattern;
-use codex_protocol::config_types::ShellEnvironmentPolicy;
 use codex_protocol::shell_environment;
-use codex_sandboxing::SandboxType;
 use codex_utils_pty::ExecCommandSession;
 use codex_utils_pty::ProcessSignal as PtyProcessSignal;
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::ExecBackend;
 use crate::ExecBackendFuture;
@@ -25,37 +22,22 @@ use crate::ExecProcessEvent;
 use crate::ExecProcessEventReceiver;
 use crate::ExecProcessFuture;
 use crate::ExecServerError;
-use crate::ExecServerRuntimePaths;
 use crate::ProcessId;
 use crate::StartedExecProcess;
 use crate::process::ExecProcessEventLog;
 use crate::process_sandbox::prepare_exec_request_cancellable;
-use crate::protocol::EXEC_CLOSED_METHOD;
-use crate::protocol::ExecClosedNotification;
-use crate::protocol::ExecEnvPolicy;
-use crate::protocol::ExecExitedNotification;
 use crate::protocol::ExecOutputStream;
 use crate::protocol::ExecParams;
-use crate::protocol::ExecResponse;
 use crate::protocol::ProcessCaptureGap;
 use crate::protocol::ProcessOutputChunk;
 use crate::protocol::ProcessOutputGap;
 use crate::protocol::ProcessSignal;
-use crate::protocol::ReadParams;
 use crate::protocol::ReadResponse;
-use crate::protocol::SignalParams;
-use crate::protocol::SignalResponse;
-use crate::protocol::TerminateParams;
-use crate::protocol::TerminateResponse;
-use crate::protocol::WriteParams;
 use crate::protocol::WriteResponse;
 use crate::protocol::WriteStatus;
-use crate::rpc::RpcNotificationSender;
-use crate::rpc::internal_error;
-use crate::rpc::invalid_params;
-use crate::rpc::invalid_request;
-use crate::telemetry::ExecServerTelemetry;
-use crate::telemetry::ProcessMetricGuard;
+use crate::error::internal_error;
+use crate::error::invalid_params;
+use crate::error::invalid_request;
 
 const RETAINED_OUTPUT_BYTES_PER_PROCESS: usize = 1024 * 1024;
 // Keep replay metadata bounded independently of the advertised payload budget.
@@ -64,24 +46,24 @@ const PROCESS_EVENT_CHANNEL_CAPACITY: usize = 256;
 const RETAINED_STDIN_WRITE_IDS_PER_PROCESS: usize = 4096;
 // Accepted but unwritten stdin is bounded by the writer's byte custody in
 // `codex_utils_pty` (8 MiB per process, 32 MiB across processes), not by the
-// writer queue length. IDs retain at most 2 MiB.
-pub(crate) const MAX_STDIN_CHUNK_BYTES: usize = 1024 * 1024;
+// writer queue length.
+/// Maximum bytes admitted by one executor process write.
+pub const MAX_STDIN_CHUNK_BYTES: usize = 1024 * 1024;
 const PENDING_STDIN_BYTES: usize = 32 * 1024 * 1024;
 static PENDING_STDIN: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(PENDING_STDIN_BYTES);
 
 /// Charge executor-owned pre-admission payload retention, separately from
 /// the PTY's accepted bytes. Never block an ingress/control task on capacity.
-pub(crate) fn reserve_pending_stdin(
+fn reserve_pending_stdin(
     bytes: usize,
-) -> Result<tokio::sync::SemaphorePermit<'static>, JSONRPCErrorError> {
+) -> Result<tokio::sync::SemaphorePermit<'static>, ExecServerError> {
     let rejected = || {
         invalid_request("stdin staging capacity is busy; input was not accepted".to_string())
     };
     let bytes = u32::try_from(bytes).map_err(|_| rejected())?;
     PENDING_STDIN.try_acquire_many(bytes).map_err(|_| rejected())
 }
-const MAX_STDIN_WRITE_ID_BYTES: usize = 256;
 const PROCESS_TERMINATION_TIMEOUT: Duration = Duration::from_secs(30);
 static NEXT_LOCAL_STDIN_WRITE_ID: AtomicU64 = AtomicU64::new(1);
 const EXITED_PROCESS_RETENTION: Duration = Duration::from_secs(30);
@@ -120,45 +102,25 @@ struct RunningProcess {
     open_streams: usize,
     signals_in_flight: usize,
     closed: bool,
-    termination_requested: Arc<std::sync::atomic::AtomicBool>,
     failure: Option<String>,
-    sandbox: SandboxType,
     sandbox_denied: bool,
 }
 
-/// Bounded cache of stdin write ids that have already been accepted for one process.
-///
-/// A remote client can retry `process/write` after reconnecting. Remembering accepted
-/// ids lets the server acknowledge the retried request without writing the same bytes
-/// to child stdin twice.
-/// Sequenced IDs (canonical decimal for remote writers, `local-<decimal>` for
-/// local writers) remain retired after eviction. Opaque IDs retain the legacy
-/// bounded deduplication window; they cannot provide an ordered retirement floor.
+/// Bounded cache and retirement floor for local stdin write IDs.
 #[derive(Default)]
 struct AcceptedStdinWriteIds {
     closed: bool,
-    ids: HashSet<String>,
-    order: VecDeque<String>,
-    retired_through: [Option<u64>; 2],
+    ids: HashSet<u64>,
+    order: VecDeque<u64>,
+    retired_through: Option<u64>,
 }
 
 impl AcceptedStdinWriteIds {
-    fn sequence(write_id: &str) -> Option<(usize, u64)> {
-        let (writer, digits) = match write_id.strip_prefix("local-") {
-            Some(digits) => (1, digits),
-            None => (0, write_id),
-        };
-        let sequence = digits.parse::<u64>().ok()?;
-        (digits == sequence.to_string()).then_some((writer, sequence))
-    }
-
-    fn already_accepted(&self, write_id: &str) -> Result<bool, JSONRPCErrorError> {
-        if self.ids.contains(write_id) {
+    fn already_accepted(&self, write_id: u64) -> Result<bool, ExecServerError> {
+        if self.ids.contains(&write_id) {
             return Ok(true);
         }
-        if let Some((writer, sequence)) = Self::sequence(write_id)
-            && self.retired_through[writer].is_some_and(|floor| sequence <= floor)
-        {
+        if self.retired_through.is_some_and(|floor| write_id <= floor) {
             // Do not acknowledge an unknown gap or turn an expired retry into
             // a new write. The caller must reconcile, not retry with a new ID.
             return Err(invalid_params(
@@ -169,8 +131,8 @@ impl AcceptedStdinWriteIds {
         Ok(false)
     }
 
-    fn remember(&mut self, write_id: String) {
-        if !self.ids.insert(write_id.clone()) {
+    fn remember(&mut self, write_id: u64) {
+        if !self.ids.insert(write_id) {
             return;
         }
 
@@ -180,24 +142,20 @@ impl AcceptedStdinWriteIds {
                 break;
             };
             self.ids.remove(&evicted);
-            if let Some((writer, sequence)) = Self::sequence(&evicted) {
-                let floor = &mut self.retired_through[writer];
-                *floor = Some(floor.map_or(sequence, |previous| previous.max(sequence)));
-            }
+            self.retired_through = Some(self.retired_through.map_or(evicted, |floor| floor.max(evicted)));
         }
     }
 }
 
 #[derive(Default)]
 struct ProcessStart {
-    incarnation: Option<String>,
     preparation_cancelled: tokio_util::sync::CancellationToken,
 }
 
-// Release the exact provisional entry if a connection disappears during spawn.
+// Release the exact provisional entry if a caller drops an unfinished start.
 // Capture the runtime at admission: an already-polled start future can be
 // dropped outside an entered runtime. Cleanup still requires that runtime alive.
-pub(crate) struct ProcessStartReservation {
+struct ProcessStartReservation {
     inner: Arc<Inner>,
     process_id: ProcessId,
     start: Arc<ProcessStart>,
@@ -206,7 +164,7 @@ pub(crate) struct ProcessStartReservation {
 }
 
 #[derive(Clone)]
-pub(crate) struct ProcessStartIdentity(Arc<ProcessStart>);
+struct ProcessStartIdentity(Arc<ProcessStart>);
 
 impl ProcessStartIdentity {
     fn matches(&self, entry: &ProcessEntry) -> bool {
@@ -217,13 +175,10 @@ impl ProcessStartIdentity {
         Arc::ptr_eq(current, &self.0)
     }
 
-    pub(crate) fn has_incarnation(&self, incarnation: &str) -> bool {
-        self.0.incarnation.as_deref() == Some(incarnation)
-    }
 }
 
 impl ProcessStartReservation {
-    pub(crate) fn identity(&self) -> ProcessStartIdentity {
+    fn identity(&self) -> ProcessStartIdentity {
         ProcessStartIdentity(Arc::clone(&self.start))
     }
 }
@@ -255,17 +210,12 @@ enum ProcessEntry {
 }
 
 struct Inner {
-    notifications: std::sync::RwLock<Option<RpcNotificationSender>>,
-    forwards_notifications: bool,
-    notification_shutdown: tokio_util::sync::CancellationToken,
     processes: Mutex<HashMap<ProcessId, ProcessEntry>>,
-    telemetry: ExecServerTelemetry,
 }
 
 #[derive(Clone)]
 pub(crate) struct LocalProcess {
     inner: Arc<Inner>,
-    runtime_paths: Option<ExecServerRuntimePaths>,
 }
 
 struct LocalExecProcess {
@@ -276,131 +226,21 @@ struct LocalExecProcess {
     events: ExecProcessEventLog,
 }
 
-impl Default for LocalProcess {
-    fn default() -> Self {
-        Self::with_runtime_paths(None, ExecServerTelemetry::default(), None)
-    }
-}
-
 impl LocalProcess {
-    pub(crate) fn with_local_runtime_paths(runtime_paths: ExecServerRuntimePaths) -> Self {
-        Self::with_runtime_paths(None, ExecServerTelemetry::default(), Some(runtime_paths))
-    }
-
-    pub(crate) fn new(
-        notifications: RpcNotificationSender,
-        telemetry: ExecServerTelemetry,
-        runtime_paths: ExecServerRuntimePaths,
-    ) -> Self {
-        Self::with_runtime_paths(Some(notifications), telemetry, Some(runtime_paths))
-    }
-
-    fn with_runtime_paths(
-        notifications: Option<RpcNotificationSender>,
-        telemetry: ExecServerTelemetry,
-        runtime_paths: Option<ExecServerRuntimePaths>,
-    ) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(Inner {
-                forwards_notifications: notifications.is_some(),
-                notifications: std::sync::RwLock::new(notifications),
-                notification_shutdown: tokio_util::sync::CancellationToken::new(),
                 processes: Mutex::new(HashMap::new()),
-                telemetry,
             }),
-            runtime_paths,
         }
     }
 
-    pub(crate) async fn shutdown(&self, session_id: &str) {
-        self.inner.notification_shutdown.cancel();
-        let remaining = {
-            let mut processes = self.inner.processes.lock().await;
-            processes.retain(|_, entry| match entry {
-                ProcessEntry::Starting(start) => {
-                    start.preparation_cancelled.cancel();
-                    false
-                }
-                ProcessEntry::Running(_) => true,
-            });
-            processes
-                .iter()
-                .filter_map(|(process_id, entry)| {
-                    let ProcessEntry::Running(process) = entry else {
-                        return None;
-                    };
-                    if process.closed && !process.termination_requested.load(Ordering::Acquire) {
-                        return None;
-                    }
-                    // Replay expiry can remove the map entry while shutdown
-                    // waits. Take the exact native owner now, not just its ID.
-                    process.termination_requested.store(true, Ordering::Release);
-                    Some((
-                        process_id.clone(),
-                        Arc::clone(&process.session),
-                        process.wake_tx.subscribe(),
-                    ))
-                })
-                .collect::<Vec<_>>()
-        };
-        futures::future::join_all(remaining.into_iter().map(|(process_id, session, mut wake)| async move {
-            let deadline = tokio::time::Instant::now() + PROCESS_TERMINATION_TIMEOUT;
-            // Join the native attempt even if the root observation deadline
-            // elapses. Native errors keep the terminator; they are not closure.
-            if let Err(error) = self
-                .terminate_session(process_id.clone(), Arc::clone(&session))
-                .await
-            {
-                let message = error.message;
-                tracing::error!(%session_id, %process_id, %message, cleanup_outcome = "shutdown_uncertain", "process tree cleanup not confirmed");
-                return;
-            }
-            let root_exited = session.has_exited()
-                || tokio::time::timeout_at(deadline, async {
-                    while !session.has_exited() && wake.changed().await.is_ok() {}
-                    session.has_exited()
-                })
-                .await
-                .unwrap_or(false);
-            if root_exited {
-                tracing::info!(%session_id, %process_id, cleanup_outcome = "shutdown_confirmed", "process tree cleanup and root exit confirmed");
-            } else {
-                tracing::error!(%session_id, %process_id, cleanup_outcome = "shutdown_uncertain", "process tree cleanup confirmed but root exit not observed");
-            }
-        })).await;
-    }
-
-    pub(crate) fn set_notification_sender(&self, notifications: Option<RpcNotificationSender>) {
-        let mut notification_sender = self
-            .inner
-            .notifications
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *notification_sender = notifications;
-    }
-
-    pub(crate) async fn reserve_start(
+    async fn reserve_start(
         &self,
         process_id: &ProcessId,
-    ) -> Result<ProcessStartReservation, JSONRPCErrorError> {
-        self.reserve_start_owned(process_id, None).await
-    }
-
-    pub(crate) async fn reserve_start_owned(
-        &self,
-        process_id: &ProcessId,
-        incarnation: Option<String>,
-    ) -> Result<ProcessStartReservation, JSONRPCErrorError> {
-        if incarnation
-            .as_ref()
-            .is_some_and(|value| value.is_empty() || value.len() > 256)
-        {
-            return Err(invalid_params(
-                "incarnation must contain 1..=256 bytes".into(),
-            ));
-        }
+    ) -> Result<ProcessStartReservation, ExecServerError> {
         let process_id = process_id.clone();
-        let start = Arc::new(ProcessStart { incarnation, ..Default::default() });
+        let start = Arc::new(ProcessStart::default());
         let mut reservation = ProcessStartReservation {
             inner: Arc::clone(&self.inner),
             process_id: process_id.clone(),
@@ -410,11 +250,8 @@ impl LocalProcess {
         };
         {
             let mut process_map = self.inner.processes.lock().await;
-            if self.inner.notification_shutdown.is_cancelled() {
-                return Err(invalid_request("process backend is shutting down".into()));
-            }
             if process_map.contains_key(&process_id) {
-                return Err(crate::rpc::process_start_refused(format!(
+                return Err(crate::error::process_start_refused(format!(
                     "process {process_id} already exists"
                 )));
             }
@@ -428,52 +265,13 @@ impl LocalProcess {
         Ok(reservation)
     }
 
-    pub(crate) async fn process_start_identity(
-        &self,
-        process_id: &ProcessId,
-    ) -> Option<ProcessStartIdentity> {
-        self.inner
-            .processes
-            .lock()
-            .await
-            .get(process_id)
-            .map(|entry| match entry {
-                ProcessEntry::Starting(start) => ProcessStartIdentity(Arc::clone(start)),
-                ProcessEntry::Running(process) => {
-                    ProcessStartIdentity(Arc::clone(&process.start_generation))
-                }
-            })
-    }
-
-    pub(crate) async fn owned_identity(
-        &self,
-        process_id: &ProcessId,
-        incarnation: Option<&str>,
-    ) -> Result<Option<ProcessStartIdentity>, JSONRPCErrorError> {
-        let Some(incarnation) = incarnation else {
-            return Ok(None);
-        };
-        let identity = self
-            .process_start_identity(process_id)
-            .await
-            .filter(|identity| identity.0.incarnation.as_deref() == Some(incarnation))
-            .ok_or_else(|| invalid_request("process handle has expired or was replaced".into()))?;
-        Ok(Some(identity))
-    }
-
-    async fn start_process(
-        &self,
-        params: ExecParams,
-    ) -> Result<(ExecResponse, watch::Sender<u64>, ExecProcessEventLog), JSONRPCErrorError> {
-        let reservation = self.reserve_start(&params.process_id).await?;
-        self.start_process_reserved(params, reservation).await
-    }
-
     async fn start_process_reserved(
         &self,
         params: ExecParams,
         mut reservation: ProcessStartReservation,
-    ) -> Result<(ExecResponse, watch::Sender<u64>, ExecProcessEventLog), JSONRPCErrorError> {
+        deadline: Option<Instant>,
+    ) -> Result<(ProcessId, watch::Sender<u64>, ExecProcessEventLog), ExecServerError> {
+        let start_expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
         let process_id = params.process_id.clone();
         let start = Arc::clone(&reservation.start);
         if process_id != reservation.process_id || !Arc::ptr_eq(&self.inner, &reservation.inner) {
@@ -483,15 +281,14 @@ impl LocalProcess {
         }
         // Sandbox preparation can walk filesystem trees to resolve deny globs.
         // Reserve the process ID first so termination can cancel queued preparation.
-        let runtime_paths = self.runtime_paths.clone();
         let preparation_cancelled = start.preparation_cancelled.clone();
         let preparation = tokio::task::spawn_blocking(move || {
             if preparation_cancelled.is_cancelled() {
-                return Err(crate::rpc::process_start_cancelled_before_launch(format!(
+                return Err(crate::error::process_start_cancelled_before_launch(format!(
                     "process {} start was cancelled", params.process_id,
                 )));
             }
-            prepare_exec_request_cancellable(&params, child_env(&params), runtime_paths.as_ref(), &preparation_cancelled)
+            prepare_exec_request_cancellable(&params, child_env(&params), &preparation_cancelled)
                 .map(|prepared| (prepared, params.tty, params.pipe_stdin))
         })
         .await
@@ -511,19 +308,23 @@ impl LocalProcess {
                 return Err(err);
             }
         };
-        let sandbox = prepared.sandbox;
         {
             let process_map = self.inner.processes.lock().await;
             if !matches!(
                 process_map.get(&process_id),
                 Some(ProcessEntry::Starting(current)) if Arc::ptr_eq(current, &start)
             ) {
-                return Err(crate::rpc::process_start_cancelled_before_launch(format!(
+                return Err(crate::error::process_start_cancelled_before_launch(format!(
                     "process {process_id} start was cancelled"
                 )));
             }
         }
 
+        if start_expired() {
+            return Err(crate::error::process_start_cancelled_before_launch(format!(
+                "process {process_id} start deadline expired before launch"
+            )));
+        }
         let spawned_result = prepared.spawn(tty, pipe_stdin).await;
         let spawned = match spawned_result {
             Ok(spawned) => spawned,
@@ -546,10 +347,15 @@ impl LocalProcess {
             PROCESS_EVENT_CHANNEL_CAPACITY,
             RETAINED_OUTPUT_BYTES_PER_PROCESS,
         );
-        let termination_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let metrics;
         {
             let mut process_map = self.inner.processes.lock().await;
+            if start_expired() {
+                // The unpublished session still owns native cleanup on drop;
+                // the reservation removes only its own provisional entry.
+                return Err(invalid_request(format!(
+                    "process {process_id} start deadline expired before publication"
+                )));
+            }
             if !matches!(
                 process_map.get(&process_id),
                 Some(ProcessEntry::Starting(current)) if Arc::ptr_eq(current, &start)
@@ -559,7 +365,7 @@ impl LocalProcess {
                 let cleanup_process_id = process_id.clone();
                 let cleanup = tokio::task::spawn_blocking(move || {
                     // This exact never-published session owns native custody.
-                    // Running cleanup remains owned if the RPC waiter is dropped.
+                    // Running cleanup remains owned if the awaiting caller is dropped.
                     if let Err(error) = spawned.session.terminate() {
                         tracing::warn!(process_id = %cleanup_process_id, %error,
                             "termination of a cancelled process start could not be confirmed");
@@ -572,7 +378,6 @@ impl LocalProcess {
                     "process {process_id} start was cancelled"
                 )));
             }
-            metrics = self.inner.telemetry.process_started();
             process_map.insert(
                 process_id.clone(),
                 ProcessEntry::Running(Box::new(RunningProcess {
@@ -596,19 +401,11 @@ impl LocalProcess {
                     open_streams: 2,
                     signals_in_flight: 0,
                     closed: false,
-                    termination_requested: Arc::clone(&termination_requested),
                     failure: None,
-                    sandbox,
                     sandbox_denied: false,
                 })),
             );
             reservation.active = false;
-        }
-        if self.inner.forwards_notifications {
-            tokio::spawn(forward_process_notifications(
-                process_id.clone(), events.clone(), events.subscribe(), Arc::downgrade(&self.inner),
-                self.inner.notification_shutdown.clone(),
-            ));
         }
         tokio::spawn(stream_output(
             process_id.clone(),
@@ -637,47 +434,32 @@ impl LocalProcess {
             spawned.exit_rx,
             Arc::clone(&self.inner),
             output_notify,
-            metrics,
-            termination_requested,
         ));
 
-        Ok((ExecResponse { process_id }, wake_tx, events))
+        Ok((process_id, wake_tx, events))
     }
 
-    pub(crate) async fn exec(&self, params: ExecParams) -> Result<ExecResponse, JSONRPCErrorError> {
-        self.start_process(params)
-            .await
-            .map(|(response, _, _)| response)
-    }
-
-    pub(crate) async fn exec_reserved(
+    async fn exec_read_bound(
         &self,
-        params: ExecParams,
-        reservation: ProcessStartReservation,
-    ) -> Result<ExecResponse, JSONRPCErrorError> {
-        self.start_process_reserved(params, reservation)
-            .await
-            .map(|(response, _, _)| response)
-    }
-
-
-    pub(crate) async fn exec_read_bound(
-        &self,
-        params: ReadParams,
-        identity: Option<&ProcessStartIdentity>,
-    ) -> Result<ReadResponse, JSONRPCErrorError> {
-        let after_seq = params.after_seq.unwrap_or(0);
-        let max_bytes = params.max_bytes.unwrap_or(usize::MAX);
-        let wait = Duration::from_millis(params.wait_ms.unwrap_or(0));
+        process_id: &ProcessId,
+        identity: &ProcessStartIdentity,
+        after_seq: Option<u64>,
+        max_bytes: Option<usize>,
+        wait_ms: Option<u64>,
+    ) -> Result<ReadResponse, ExecServerError> {
+        let after_seq = after_seq.unwrap_or(0);
+        let unbounded = max_bytes.is_none();
+        let max_bytes = max_bytes.unwrap_or(usize::MAX);
+        let wait = Duration::from_millis(wait_ms.unwrap_or(0));
         let deadline = tokio::time::Instant::now() + wait;
 
         loop {
             let (mut response, output_notify, chunks) = {
                 let process_map = self.inner.processes.lock().await;
-                let process = process_map.get(&params.process_id).ok_or_else(|| {
-                    invalid_request(format!("unknown process id {}", params.process_id))
+                let process = process_map.get(process_id).ok_or_else(|| {
+                    invalid_request(format!("unknown process id {}", process_id))
                 })?;
-                if identity.is_some_and(|identity| !identity.matches(process)) {
+                if !identity.matches(process) {
                     return Err(invalid_request(
                         "process handle has expired or was replaced".into(),
                     ));
@@ -685,14 +467,14 @@ impl LocalProcess {
                 let ProcessEntry::Running(process) = process else {
                     return Err(invalid_request(format!(
                         "process id {} is starting",
-                        params.process_id
+                        process_id
                     )));
                 };
                 if after_seq >= process.next_seq {
                     return Err(invalid_params(format!(
                         "afterSeq {after_seq} exceeds the last available sequence {} for process {}",
                         process.next_seq - 1,
-                        params.process_id
+                        process_id
                     )));
                 }
 
@@ -714,7 +496,7 @@ impl LocalProcess {
                         break;
                     }
                 }
-                if params.max_bytes.is_none() {
+                if unbounded {
                     next_seq = process.next_seq;
                 }
                 let capture_incomplete = process
@@ -781,17 +563,14 @@ impl LocalProcess {
 
 
 
-    pub(crate) async fn exec_write_bound(
+    async fn exec_write_bound(
         &self,
-        params: WriteParams,
-        identity: Option<&ProcessStartIdentity>,
-    ) -> Result<WriteResponse, JSONRPCErrorError> {
-        if params.write_id.is_empty() || params.write_id.len() > MAX_STDIN_WRITE_ID_BYTES {
-            return Err(invalid_params(
-                "writeId must contain 1..=256 bytes; input was not accepted".to_string(),
-            ));
-        }
-        if params.chunk.0.len() > MAX_STDIN_CHUNK_BYTES {
+        process_id: &ProcessId,
+        identity: &ProcessStartIdentity,
+        chunk: Vec<u8>,
+        write_id: u64,
+    ) -> Result<WriteResponse, ExecServerError> {
+        if chunk.len() > MAX_STDIN_CHUNK_BYTES {
             return Err(invalid_params(
                 "stdin chunk exceeds the 1 MiB limit; input was not accepted".to_string(),
             ));
@@ -799,12 +578,12 @@ impl LocalProcess {
 
         let (writer_tx, accepted_stdin_write_ids) = {
             let process_map = self.inner.processes.lock().await;
-            let Some(process) = process_map.get(&params.process_id) else {
+            let Some(process) = process_map.get(process_id) else {
                 return Ok(WriteResponse {
                     status: WriteStatus::UnknownProcess,
                 });
             };
-            if identity.is_some_and(|identity| !identity.matches(process)) {
+            if !identity.matches(process) {
                 return Err(invalid_request(
                     "process handle has expired or was replaced".into(),
                 ));
@@ -827,7 +606,7 @@ impl LocalProcess {
 
         {
             let accepted = accepted_stdin_write_ids.lock().await;
-            if accepted.already_accepted(&params.write_id)? {
+            if accepted.already_accepted(write_id)? {
                 return Ok(WriteResponse { status: WriteStatus::Accepted });
             }
             if accepted.closed {
@@ -836,11 +615,11 @@ impl LocalProcess {
         }
 
         let permit = writer_tx
-            .reserve(params.chunk.into_inner())
+            .reserve(chunk)
             .await
             .map_err(|_| invalid_request("stdin is closed; input was not accepted".to_string()))?;
         let mut accepted_stdin_write_ids = accepted_stdin_write_ids.lock().await;
-        if accepted_stdin_write_ids.already_accepted(&params.write_id)? {
+        if accepted_stdin_write_ids.already_accepted(write_id)? {
             return Ok(WriteResponse {
                 status: WriteStatus::Accepted,
             });
@@ -853,24 +632,24 @@ impl LocalProcess {
         // Otherwise a cancelled RPC handler could retry and write the same bytes again.
         // The shared stdin owner trims spare capacity and retains byte custody.
         permit.send();
-        accepted_stdin_write_ids.remember(params.write_id.into_boxed_str().into_string());
+        accepted_stdin_write_ids.remember(write_id);
 
         Ok(WriteResponse {
             status: WriteStatus::Accepted,
         })
     }
 
-    pub(crate) async fn close_stdin_bound(
+    async fn close_stdin_bound(
         &self,
-        params: crate::protocol::CloseStdinParams,
-        identity: Option<&ProcessStartIdentity>,
-    ) -> Result<WriteResponse, JSONRPCErrorError> {
+        process_id: &ProcessId,
+        identity: &ProcessStartIdentity,
+    ) -> Result<WriteResponse, ExecServerError> {
         let (session, accepted) = {
             let processes = self.inner.processes.lock().await;
-            let Some(process) = processes.get(&params.process_id) else {
+            let Some(process) = processes.get(process_id) else {
                 return Ok(WriteResponse { status: WriteStatus::UnknownProcess });
             };
-            if identity.is_some_and(|identity| !identity.matches(process)) {
+            if !identity.matches(process) {
                 return Err(invalid_request("process handle has expired or was replaced".into()));
             }
             let ProcessEntry::Running(process) = process else {
@@ -893,35 +672,35 @@ impl LocalProcess {
         Ok(WriteResponse { status: WriteStatus::Accepted })
     }
 
-    pub(crate) async fn signal_process_bound(
+    async fn signal_process_bound(
         &self,
-        params: SignalParams,
-        identity: Option<&ProcessStartIdentity>,
-    ) -> Result<SignalResponse, JSONRPCErrorError> {
+        process_id: &ProcessId,
+        identity: &ProcessStartIdentity,
+        signal: ProcessSignal,
+    ) -> Result<(), ExecServerError> {
         let session = {
             let mut process_map = self.inner.processes.lock().await;
-            if identity.is_some_and(|identity| {
-                !process_map
-                    .get(&params.process_id)
-                    .is_some_and(|entry| identity.matches(entry))
-            }) {
+            if !process_map
+                .get(process_id)
+                .is_some_and(|entry| identity.matches(entry))
+            {
                 return Err(invalid_request(
                     "process handle has expired or was replaced".into(),
                 ));
             }
-            match process_map.get_mut(&params.process_id) {
+            match process_map.get_mut(process_id) {
                 Some(ProcessEntry::Running(process)) if process.exit_code.is_none() => {
                     process.signals_in_flight += 1;
                     Arc::clone(&process.session)
                 }
-                _ => return Ok(SignalResponse {}),
+                _ => return Ok(()),
             }
         };
-        // Keep admission through native completion, including when the RPC
-        // waiter disappears. Native control can wait on termination off-map.
+        // Keep admission through native completion, including when the
+        // awaiting caller drops the future. Native control can wait on termination off-map.
         let inner = Arc::clone(&self.inner);
-        let process_id = params.process_id;
-        let signal = pty_process_signal(params.signal);
+        let process_id = process_id.clone();
+        let signal = pty_process_signal(signal);
         tokio::spawn(async move {
             let worker_session = Arc::clone(&session);
             let result = tokio::task::spawn_blocking(move || worker_session.signal(signal)).await;
@@ -929,53 +708,43 @@ impl LocalProcess {
             result
                 .map_err(|error| internal_error(format!("process signal worker failed: {error}")))?
                 .map_err(|err| internal_error(format!("failed to signal process: {err}")))?;
-            Ok(SignalResponse {})
+            Ok(())
         })
         .await
         .map_err(|error| internal_error(format!("process signal task failed: {error}")))?
     }
 
 
-    pub(crate) async fn terminate_admitted(
+    async fn terminate_admitted(
         &self,
-        params: TerminateParams,
-        identity: Option<ProcessStartIdentity>,
-    ) -> Result<TerminateResponse, JSONRPCErrorError> {
+        process_id: &ProcessId,
+        identity: &ProcessStartIdentity,
+    ) -> Result<bool, ExecServerError> {
         let session = {
             let mut process_map = self.inner.processes.lock().await;
-            if let Some(identity) = identity {
-                let matches = match process_map.get(&params.process_id) {
-                    Some(ProcessEntry::Starting(start)) => Arc::ptr_eq(start, &identity.0),
-                    Some(ProcessEntry::Running(process)) => {
-                        Arc::ptr_eq(&process.start_generation, &identity.0)
-                    }
-                    None => false,
-                };
-                if !matches {
-                    return Ok(TerminateResponse { running: false });
-                }
+            if !process_map.get(process_id).is_some_and(|entry| identity.matches(entry)) {
+                return Ok(false);
             }
-            match process_map.get_mut(&params.process_id) {
+            match process_map.get_mut(process_id) {
                 Some(ProcessEntry::Running(process)) => {
-                    process.termination_requested.store(true, Ordering::Release);
                     Arc::clone(&process.session)
                 }
                 Some(ProcessEntry::Starting(start)) => {
                     start.preparation_cancelled.cancel();
-                    process_map.remove(&params.process_id);
-                    return Ok(TerminateResponse { running: true });
+                    process_map.remove(process_id);
+                    return Ok(true);
                 }
-                None => return Ok(TerminateResponse { running: false }),
+                None => return Ok(false),
             }
         };
-        self.terminate_session(params.process_id, session).await
+        self.terminate_session(process_id.clone(), session).await
     }
 
     async fn terminate_session(
         &self,
         process_id: ProcessId,
         session: Arc<ExecCommandSession>,
-    ) -> Result<TerminateResponse, JSONRPCErrorError> {
+    ) -> Result<bool, ExecServerError> {
         // Once native termination starts, the process owner must also recheck
         // closure after confirmation, even if the RPC or local caller goes away.
         let inner = Arc::clone(&self.inner);
@@ -1002,7 +771,7 @@ impl LocalProcess {
             if closed {
                 session.finish();
             }
-            Ok(TerminateResponse { running })
+            Ok(running)
         })
         .await
         .map_err(|error| internal_error(format!("shutdown uncertain: termination task failed: {error}")))?
@@ -1010,53 +779,36 @@ impl LocalProcess {
 }
 
 fn child_env(params: &ExecParams) -> HashMap<String, String> {
-    let mut env = params
-        .env_policy
-        .as_ref()
-        .map_or_else(HashMap::new, |env_policy| {
-            shell_environment::create_env(
-                &shell_environment_policy(env_policy),
-                /*thread_id*/ None,
-            )
-        });
+    let mut env = HashMap::new();
+    // Preserve Windows name folding for the caller's complete local environment.
     shell_environment::apply_env_overlay(&mut env, params.env.clone());
     env
 }
 
-fn shell_environment_policy(env_policy: &ExecEnvPolicy) -> ShellEnvironmentPolicy {
-    ShellEnvironmentPolicy {
-        inherit: env_policy.inherit.clone(),
-        ignore_default_excludes: env_policy.ignore_default_excludes,
-        exclude: env_policy
-            .exclude
-            .iter()
-            .map(|pattern| EnvironmentVariablePattern::new_case_insensitive(pattern))
-            .collect(),
-        r#set: env_policy.r#set.clone(),
-        include_only: env_policy
-            .include_only
-            .iter()
-            .map(|pattern| EnvironmentVariablePattern::new_case_insensitive(pattern))
-            .collect(),
-        use_profile: false,
-    }
-}
-
 impl LocalProcess {
-    async fn start(&self, params: ExecParams) -> Result<StartedExecProcess, ExecServerError> {
+    async fn start(
+        &self,
+        params: ExecParams,
+        deadline: Option<Instant>,
+    ) -> Result<StartedExecProcess, ExecServerError> {
         let reservation = self
             .reserve_start(&params.process_id)
-            .await
-            .map_err(map_handler_error)?;
+            .await?;
         let identity = reservation.identity();
-        let (response, wake_tx, events) = self
-            .start_process_reserved(params, reservation)
+        let (process_id, wake_tx, events) = self
+            .start_process_reserved(params, reservation, deadline)
             .await
-            .map_err(map_handler_error)?;
+            .map_err(|error| {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    ExecServerError::ProcessStartTimedOut
+                } else {
+                    error
+                }
+            })?;
         Ok(StartedExecProcess {
             process: Arc::new(LocalExecProcess {
                 identity,
-                process_id: response.process_id,
+                process_id,
                 backend: self.clone(),
                 wake_tx,
                 events,
@@ -1067,16 +819,28 @@ impl LocalProcess {
 
 impl ExecBackend for LocalProcess {
     fn start(&self, params: ExecParams) -> ExecBackendFuture<'_> {
-        Box::pin(LocalProcess::start(self, params))
+        Box::pin(LocalProcess::start(self, params, /*deadline*/ None))
+    }
+
+    fn start_before(&self, params: ExecParams, deadline: Instant) -> ExecBackendFuture<'_> {
+        Box::pin(async move {
+            if Instant::now() >= deadline {
+                return Err(ExecServerError::ProcessStartTimedOut);
+            }
+            // Prefer expiry over a ready start result. Dropping the inline
+            // future cancels the reservation and the checked native spawn.
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => Err(ExecServerError::ProcessStartTimedOut),
+                result = LocalProcess::start(self, params, Some(deadline)) => result,
+            }
+        })
     }
 }
 
 impl LocalExecProcess {
     async fn close_stdin(&self) -> Result<WriteResponse, ExecServerError> {
-        self.backend.close_stdin_bound(
-            crate::protocol::CloseStdinParams { process_id: self.process_id.clone() },
-            Some(&self.identity),
-        ).await.map_err(map_handler_error)
+        self.backend.close_stdin_bound(&self.process_id, &self.identity).await
     }
 
     async fn read(
@@ -1086,71 +850,39 @@ impl LocalExecProcess {
         wait_ms: Option<u64>,
     ) -> Result<ReadResponse, ExecServerError> {
         self.backend
-            .exec_read_bound(
-                ReadParams {
-                    process_id: self.process_id.clone(),
-                    after_seq,
-                    max_bytes,
-                    wait_ms,
-                },
-                Some(&self.identity),
-            )
+            .exec_read_bound(&self.process_id, &self.identity, after_seq, max_bytes, wait_ms)
             .await
-            .map_err(map_handler_error)
     }
 
     async fn write(&self, chunk: Vec<u8>) -> Result<WriteResponse, ExecServerError> {
         let _staging = if chunk.len() <= MAX_STDIN_CHUNK_BYTES {
-            Some(reserve_pending_stdin(chunk.capacity()).map_err(map_handler_error)?)
+            Some(reserve_pending_stdin(chunk.capacity())?)
         } else {
             // Keep the handler's existing invalid-parameter result.
             None
         };
         self.backend
             .exec_write_bound(
-                WriteParams {
-                    process_id: self.process_id.clone(),
-                    chunk: chunk.into(),
-                    write_id: format!(
-                        "local-{}",
-                        NEXT_LOCAL_STDIN_WRITE_ID.fetch_add(1, Ordering::Relaxed)
-                    ),
-                },
-                Some(&self.identity),
+                &self.process_id,
+                &self.identity,
+                chunk,
+                NEXT_LOCAL_STDIN_WRITE_ID.fetch_add(1, Ordering::Relaxed),
             )
             .await
-            .map_err(map_handler_error)
     }
 
     async fn signal(&self, signal: ProcessSignal) -> Result<(), ExecServerError> {
-        self.backend
-            .signal_process_bound(
-                SignalParams {
-                    process_id: self.process_id.clone(),
-                    signal,
-                },
-                Some(&self.identity),
-            )
-            .await
-            .map_err(map_handler_error)?;
-        Ok(())
+        self.backend.signal_process_bound(&self.process_id, &self.identity, signal).await
     }
 
     async fn terminate(&self) -> Result<(), ExecServerError> {
         tokio::time::timeout(PROCESS_TERMINATION_TIMEOUT, async {
             let mut wake = self.wake_tx.subscribe();
             loop {
-                let response = self
-                    .backend
-                    .terminate_admitted(
-                        TerminateParams {
-                            process_id: self.process_id.clone(),
-                        },
-                        Some(self.identity.clone()),
-                    )
-                    .await
-                    .map_err(map_handler_error)?;
-                if !response.running {
+                let running = self.backend
+                    .terminate_admitted(&self.process_id, &self.identity)
+                    .await?;
+                if !running {
                     return Ok(());
                 }
                 let _ = wake.changed().await;
@@ -1215,14 +947,6 @@ fn pty_process_signal(signal: ProcessSignal) -> PtyProcessSignal {
     }
 }
 
-fn map_handler_error(error: JSONRPCErrorError) -> ExecServerError {
-    ExecServerError::Server {
-        code: error.code,
-        message: error.message,
-        data: error.data,
-    }
-}
-
 async fn stream_output(
     process_id: ProcessId,
     stream: ExecOutputStream,
@@ -1277,11 +1001,8 @@ async fn watch_exit(
     exit_rx: tokio::sync::oneshot::Receiver<i32>,
     inner: Arc<Inner>,
     output_notify: Arc<Notify>,
-    metrics: ProcessMetricGuard,
-    termination_requested: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let exit = exit_rx.await;
-    let observed_at = std::time::Instant::now();
     let exit_code = match exit {
         Ok(exit_code) => exit_code,
         Err(_) => {
@@ -1294,14 +1015,12 @@ async fn watch_exit(
                         .events
                         .publish(ExecProcessEvent::Failed(message.clone()));
                     let _ = process.wake_tx.send(process.next_seq);
-                    process.termination_requested.store(true, Ordering::Release);
                     Some(Arc::clone(&process.session))
                 } else {
                     None
                 }
             };
             output_notify.notify_waiters();
-            drop(metrics);
             if let Some(owner) = owner {
                 let worker_owner = Arc::clone(&owner);
                 // Native control is joined separately from exit observation.
@@ -1327,27 +1046,11 @@ async fn watch_exit(
             return;
         }
     };
-    let (tty, requested) = {
-        let mut processes = inner.processes.lock().await;
-        let tty = match processes.get_mut(&process_id) {
-            Some(ProcessEntry::Running(process)) => process.tty,
-            Some(ProcessEntry::Starting(_)) | None => false,
-        };
-        (tty, termination_requested.load(Ordering::Acquire))
-    };
-    metrics.finish(
-        if requested {
-            "terminated"
-        } else if exit_code == 0 {
-            "success"
-        } else {
-            "error"
-        },
-        observed_at,
-    );
-    if tty {
+    {
         let processes = inner.processes.lock().await;
-        if let Some(ProcessEntry::Running(process)) = processes.get(&process_id) {
+        if let Some(ProcessEntry::Running(process)) = processes.get(&process_id)
+            && process.tty
+        {
             process.session.release_pty_after_exit();
         }
     }
@@ -1362,7 +1065,7 @@ async fn watch_exit(
             process.events.publish(ExecProcessEvent::Exited {
                 seq,
                 exit_code,
-                sandbox_denied: (process.sandbox == SandboxType::None).then_some(false),
+                sandbox_denied: Some(false),
             });
         }
     }
@@ -1490,175 +1193,3 @@ async fn maybe_emit_closed(
     });
 
 }
-
-// A blocked transport owns only bounded replay, never native draining/closure.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BorrowedOutputDelta<'a> {
-    process_id: &'a ProcessId,
-    seq: u64,
-    stream: ExecOutputStream,
-    chunk: &'a crate::protocol::ByteChunk,
-}
-
-async fn forward_process_notifications(
-    process_id: ProcessId,
-    events: ExecProcessEventLog,
-    mut receiver: ExecProcessEventReceiver,
-    inner: std::sync::Weak<Inner>,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
-    // Local draining/closure never waits for this sink. Bound the independent
-    // delivery task too, so a live but non-draining RPC connection cannot retain
-    // a finished process's replay log indefinitely.
-    const SEND_TIMEOUT: Duration = Duration::from_secs(30);
-    let mut last_seq = 0;
-    let mut pending = VecDeque::new();
-    // Resume rebinds the sink. A failed delivery retires only that sink; the
-    // resumed client's recovery read replays the events it skipped.
-    let mut failed_notifications: Option<RpcNotificationSender> = None;
-    loop {
-        let event = if let Some(event) = pending.pop_front() {
-            event
-        } else {
-            let event = tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                event = receiver.recv_shared() => event,
-            };
-            match event {
-                Ok(event) => event,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    let Some(owner) = inner.upgrade() else { return; };
-                    let processes = tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => return,
-                        processes = owner.processes.lock() => processes,
-                    };
-                    let Some(ProcessEntry::Running(process)) = processes.get(&process_id) else { return; };
-                    if !events.same_instance(&process.events) {
-                        return; // Never mix a reused process ID into this stream.
-                    }
-                    receiver = events.subscribe();
-                    // The output replay is byte-bounded. Root exit is retained
-                    // separately because later output can evict it from the
-                    // event-count-bounded live log. Restore both in seq order.
-                    let retained = process.output.iter().rev()
-                        .filter(|chunk| chunk.seq > last_seq.max(process.last_evicted_seq))
-                        .take(PROCESS_EVENT_CHANNEL_CAPACITY)
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    let notification_gap = retained.iter().map(|chunk| chunk.seq.saturating_sub(1))
-                        .min().unwrap_or(0).max(process.last_evicted_seq);
-                    let mut replay = process.capture_gaps.iter()
-                        .filter(|gap| gap.seq > last_seq)
-                        .map(|gap| (gap.seq, ExecProcessEvent::OutputGap {
-                            through_seq: gap.seq,
-                            capture_incomplete: Some(gap.stream),
-                        }))
-                        .collect::<Vec<_>>();
-                    if let (Some(seq), Some(exit_code)) = (process.exit_seq, process.exit_code)
-                        && seq > last_seq
-                    {
-                        replay.push((seq, ExecProcessEvent::Exited {
-                            seq, exit_code,
-                            sandbox_denied: (process.sandbox == SandboxType::None).then_some(false),
-                        }));
-                    }
-                    if process.closed {
-                        let seq = process.next_seq.saturating_sub(1);
-                        let assessment = if process.sandbox_denied { Some(true) }
-                            else if process.sandbox == SandboxType::None { Some(false) }
-                            else { None };
-                        replay.push((seq, ExecProcessEvent::Closed { seq, sandbox_denied: assessment }));
-                    } else if let Some(failure) = &process.failure {
-                        replay.push((process.next_seq, ExecProcessEvent::Failed(failure.clone())));
-                    }
-                    drop(processes);
-                    let mut replay = replay.into_iter().map(|(seq, event)| (seq, Arc::new(event))).collect::<Vec<_>>();
-                    replay.extend(retained.into_iter().map(|chunk| (chunk.seq, chunk.event)));
-                    replay.sort_by_key(|(seq, _)| *seq);
-                    // Emit missing intervals without crossing known events.
-                    // In particular the cursor must not skip a retained exit
-                    // or a capture-loss position when earlier bytes were evicted.
-                    let mut cursor = last_seq;
-                    for (seq, event) in replay {
-                        let through_seq = notification_gap.min(seq.saturating_sub(1));
-                        if through_seq > cursor {
-                            pending.push_back(Arc::new(ExecProcessEvent::OutputGap {
-                                through_seq, capture_incomplete: None,
-                            }));
-                        }
-                        pending.push_back(event);
-                        cursor = cursor.max(seq);
-                    }
-                    if notification_gap > cursor {
-                        pending.push_back(Arc::new(ExecProcessEvent::OutputGap {
-                            through_seq: notification_gap, capture_incomplete: None,
-                        }));
-                    }
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-            }
-        };
-        let seq = event.seq();
-        if seq.is_some_and(|seq| seq <= last_seq) { continue; }
-        let terminal = matches!(event.as_ref(), ExecProcessEvent::Closed { .. } | ExecProcessEvent::Failed(_));
-        let Some(owner) = inner.upgrade() else { return; };
-        let notifications = notification_sender(&owner).filter(|notifications| {
-            failed_notifications
-                .as_ref()
-                .is_none_or(|failed| !failed.same_channel(notifications))
-        });
-        drop(owner);
-        let Some(notifications) = notifications else {
-            if let Some(seq) = seq { last_seq = seq; }
-            if terminal { return; }
-            continue;
-        };
-        let (method, params) = match event.as_ref() {
-            ExecProcessEvent::Output(chunk) => (crate::protocol::EXEC_OUTPUT_DELTA_METHOD,
-                serde_json::to_value(BorrowedOutputDelta { process_id: &process_id,
-                    seq: chunk.seq, stream: chunk.stream, chunk: &chunk.chunk })),
-            ExecProcessEvent::OutputGap { through_seq, capture_incomplete } => (crate::protocol::EXEC_OUTPUT_GAP_METHOD,
-                serde_json::to_value(crate::protocol::ExecOutputGapNotification { process_id: process_id.clone(), through_seq: *through_seq,
-                    capture_incomplete: *capture_incomplete })),
-            ExecProcessEvent::Exited { seq, exit_code, sandbox_denied } => (crate::protocol::EXEC_EXITED_METHOD,
-                serde_json::to_value(ExecExitedNotification { process_id: process_id.clone(), seq: *seq, exit_code: *exit_code, sandbox_denied: *sandbox_denied })),
-            ExecProcessEvent::Closed { seq, sandbox_denied } => (EXEC_CLOSED_METHOD,
-                serde_json::to_value(ExecClosedNotification { process_id: process_id.clone(), seq: *seq, sandbox_denied: *sandbox_denied })),
-            ExecProcessEvent::Failed(message) => (crate::protocol::EXEC_FAILED_METHOD,
-                serde_json::to_value(crate::protocol::ExecFailedNotification { process_id: process_id.clone(), message: message.clone() })),
-        };
-        let Ok(params) = params else { return; };
-        {
-            let result = tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                result = tokio::time::timeout(SEND_TIMEOUT, notifications.notify_value(method, params)) => result,
-            };
-            if !matches!(result, Ok(Ok(()))) {
-                tracing::warn!(%process_id, ?result, last_seq, replay_required = true,
-                    "process notification delivery failed; retained reads remain authoritative");
-                // Without a connection transition this client has no reason
-                // to read retained events and may wait forever for close.
-                // Cancel only the sink that missed the event; a rebind owns
-                // another child token and recovers through ordered replay.
-                notifications.disconnect_for_replay();
-                failed_notifications = Some(notifications);
-            }
-        }
-        if let Some(seq) = seq { last_seq = seq; }
-        if terminal { return; }
-    }
-}
-
-fn notification_sender(inner: &Inner) -> Option<RpcNotificationSender> {
-    inner
-        .notifications
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-}
-

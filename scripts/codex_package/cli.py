@@ -41,7 +41,7 @@ from .layout import validate_package_dir
 from .layout import validate_package_input_roles
 from .ripgrep import resolve_rg_bin
 from .targets import PACKAGE_VARIANTS
-from .targets import PATCH_ALIAS_EXE, REPO_ROOT
+from .targets import REPO_ROOT
 from .targets import SUPPORTED_TARGETS
 from .targets import SUPPORTED_VARIANTS
 from .targets import TARGET_SPECS
@@ -136,14 +136,6 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Optional prebuilt codex-code-mode-host executable. If omitted, "
             "the host is built with Cargo."
-        ),
-    )
-    parser.add_argument(
-        "--patch-alias-bin",
-        type=Path,
-        help=(
-            "Prebuilt codex-windows-patch-alias.exe. Required when both runtime "
-            "binaries are prebuilt; otherwise Cargo builds the default alias."
         ),
     )
     parser.add_argument(
@@ -956,7 +948,6 @@ def resolve_package_inputs(
         PackageInputs(
             entrypoint_bin=source_outputs.entrypoint_bin,
             code_mode_host_bin=source_outputs.code_mode_host_bin,
-            patch_alias_bin=source_outputs.patch_alias_bin,
             rg_bin=rg_bin,
         ),
     )
@@ -977,7 +968,6 @@ def validate_cli_request(
                     "--code-mode-host-bin",
                     getattr(args, "code_mode_host_bin", None),
                 ),
-                ("--patch-alias-bin", getattr(args, "patch_alias_bin", None)),
             ]
             if value is not None
         ]
@@ -990,13 +980,6 @@ def validate_cli_request(
             raise RuntimeError(
                 "--skip-build-if-present cannot be combined with --force-source-rebuild."
             )
-
-    if (
-        getattr(args, "entrypoint_bin", None) is not None
-        and getattr(args, "code_mode_host_bin", None) is not None
-        and getattr(args, "patch_alias_bin", None) is None
-    ):
-        raise RuntimeError("Prebuilt Windows packages require --patch-alias-bin")
 
     force = bool(getattr(args, "force", False))
     reuse_package_dir = bool(getattr(args, "reuse_package_dir", False))
@@ -1107,11 +1090,6 @@ def resolve_source_outputs(
             "prebuilt code-mode host executable",
             "--code-mode-host-bin",
         ),
-        patch_alias_bin=resolve_optional_input_path(
-            getattr(args, "patch_alias_bin", None),
-            "prebuilt native apply-patch alias",
-            "--patch-alias-bin",
-        ),
         force_rebuild=getattr(args, "force_source_rebuild", False),
         release_version=getattr(args, "release_version", None),
     )
@@ -1205,7 +1183,6 @@ def source_outputs_from_existing(
     return SourceBuildOutputs(
         entrypoint_bin=output_dir / variant.entrypoint_name(spec),
         code_mode_host_bin=output_dir / spec.code_mode_host_name,
-        patch_alias_bin=output_dir / PATCH_ALIAS_EXE,
     )
 
 

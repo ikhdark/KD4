@@ -74,12 +74,8 @@ pub enum CodexErr {
     #[error("turn aborted")]
     TurnAborted,
 
-    /// Returned by ResponsesClient when the SSE stream disconnects or errors out **after** the HTTP
-    /// handshake has succeeded but **before** it finished emitting `response.completed`.
-    ///
-    /// The Session loop treats this as a transient error and will automatically retry the turn.
-    ///
-    /// Optionally includes the original server deadline before retrying the turn.
+    /// A stream ended before completion or reported a retryable failure.
+    /// The error and any server deadline do not establish replay safety.
     #[error("stream disconnected before completion: {0}")]
     Stream(String, Option<RetryAfter>),
     #[error("websocket request rejected: {message}")]
@@ -90,6 +86,9 @@ pub enum CodexErr {
     },
     #[error("{0}")]
     IncompleteResponse(Box<IncompleteResponse>),
+    /// The request may have reached the provider, but no terminal outcome was observed.
+    #[error("The model request may have been dispatched; its outcome is unknown. Automatic replay was stopped: {source}")]
+    ResponseDispatchOutcomeUnknown { source: Box<CodexErr> },
     /// Terminal provider accounting is independent of the outcome's retry class.
     #[error("{source}")]
     TerminalResponse {
@@ -110,11 +109,6 @@ pub enum CodexErr {
     /// malformed request data, so outer response-stream loops must not retry this error.
     #[error("request could not be built: {0}")]
     RequestBuild(String),
-    /// The prepared MCP surface no longer belongs to the current auth scope.
-    /// The sampling owner must recapture the step and rebuild advertised tools;
-    /// replaying the unchanged prompt cannot repair this pre-dispatch refusal.
-    #[error("MCP authentication changed while preparing tools")]
-    McpAuthScopeChanged,
     #[error(
         "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."
     )]
@@ -240,14 +234,6 @@ impl CodexErr {
         }
     }
 
-    /// A peer size rejection before any text can only recover on HTTP, not another socket.
-    pub fn requires_http_fallback(&self) -> bool {
-        matches!(self, Self::WebsocketRejected {
-            reason: WebsocketRecoveryReason::MessageTooLarge,
-            ..
-        })
-    }
-
     pub fn retry_after(&self) -> Option<RetryAfter> {
         match self {
             Self::TerminalResponse { source, .. } => source.retry_after(),
@@ -294,7 +280,10 @@ impl CodexErr {
 
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::TerminalResponse { source, .. } => source.is_retryable(),
+            Self::TerminalResponse { .. } | Self::ResponseDispatchOutcomeUnknown { .. } => false,
+            Self::WebsocketRejected { reason, .. } => {
+                *reason != WebsocketRecoveryReason::MessageTooLarge
+            }
             CodexErr::TurnAborted
             | CodexErr::Interrupted
             | CodexErr::EnvVar(_)
@@ -325,24 +314,17 @@ impl CodexErr {
             | CodexErr::TokioJoin(_) => false,
             CodexErr::UnexpectedStatus(error) => {
                 let status = error.status;
-                // These statuses report an unsupported request or protocol, not
-                // temporary service failure. An upgrade rejection can still
-                // recover through the bounded WebSocket-to-HTTP fallback.
-                let unsupported = matches!(
-                    status,
-                    StatusCode::NOT_IMPLEMENTED | StatusCode::HTTP_VERSION_NOT_SUPPORTED
-                );
-                let websocket_upgrade = error.url.as_deref().is_some_and(|url| {
-                    url.starts_with("ws://") || url.starts_with("wss://")
-                });
+                // An unsupported protocol or endpoint is not a transient outage.
                 status == StatusCode::TOO_MANY_REQUESTS
-                    || (status.is_server_error() && (!unsupported || websocket_upgrade))
+                    || (status.is_server_error()
+                        && !matches!(
+                            status,
+                            StatusCode::NOT_IMPLEMENTED | StatusCode::HTTP_VERSION_NOT_SUPPORTED
+                        ))
             }
             CodexErr::Io(error) => is_retryable_io_kind(error.kind()),
             CodexErr::Json(error) => error.io_error_kind().is_some_and(is_retryable_io_kind),
             CodexErr::Stream(..)
-            | CodexErr::McpAuthScopeChanged
-            | CodexErr::WebsocketRejected { .. }
             | CodexErr::Timeout
             | CodexErr::RequestTimeout
             | CodexErr::ResponseStreamFailed(_)
@@ -365,7 +347,8 @@ impl CodexErr {
     /// Translate core error to client-facing protocol error.
     pub fn to_codex_protocol_error(&self) -> CodexErrorInfo {
         match self {
-            Self::TerminalResponse { source, .. } => source.to_codex_protocol_error(),
+            Self::TerminalResponse { source, .. }
+            | Self::ResponseDispatchOutcomeUnknown { source } => source.to_codex_protocol_error(),
             CodexErr::ContextWindowExceeded => CodexErrorInfo::ContextWindowExceeded,
             CodexErr::UsageLimitReached(_)
             | CodexErr::QuotaExceeded
@@ -416,7 +399,7 @@ impl CodexErr {
     }
 
     pub fn http_status_code_value(&self) -> Option<u16> {
-        if let Self::TerminalResponse { source, .. } = self {
+        if let Self::TerminalResponse { source, .. } | Self::ResponseDispatchOutcomeUnknown { source } = self {
             return source.http_status_code_value();
         }
         let http_status_code = match self {
@@ -469,21 +452,13 @@ pub struct ResponseStreamFailed {
     pub message: String,
     pub status: Option<StatusCode>,
     pub request_id: Option<String>,
-    /// The provider went silent (an idle or model-progress timeout) rather
-    /// than the stream breaking. Classification only: a post-dispatch stall is
-    /// not evidence of an offline connection, so retry routing charges it to
-    /// the bounded provider retry budget. Connection-recovery waits apply only
-    /// to `ConnectionFailed`.
+    /// The provider went silent beyond the idle or model-progress deadline.
+    /// Silence provides no evidence that a dispatched request can be retried.
     pub idle_timeout: bool,
-    /// The provider closed the stream with a code that invites another
-    /// connection (load shedding, a node restart) rather than rejecting this
-    /// request. Retry routing rebuilds the transport once before abandoning it,
-    /// so one such close cannot degrade the rest of the session.
+    /// The close code invites another connection. This describes the socket,
+    /// not whether the model request was accepted or is safe to repeat.
     pub reconnectable_close: bool,
-    /// RFC 6455 connection close code when the provider sent a close frame
-    /// (1005 when that frame carried no code). Retry routing keeps using
-    /// `reconnectable_close`; only the reconnect delay distinguishes a normal
-    /// or going-away close (1000/1001) from a restart or overload close.
+    /// RFC 6455 connection close code (1005 when the frame carried none).
     pub close_code: Option<u16>,
 }
 

@@ -122,11 +122,6 @@ pub(crate) fn cloud_config_layers_from_inputs_for_tier<R: AsRef<str> + Into<Arc<
                 message: err.to_string(),
             })?;
         let source_name = format!("{name} ({id})");
-        let value = crate::loader::migrate_config_toml_for_source(value, &source_name)
-            .map_err(|err| CloudConfigLayerError::Invalid {
-                fragment: source_ref(),
-                message: err.to_string(),
-            })?;
         if strict_config {
             let _guard = AbsolutePathBufGuard::new(base_dir.as_path());
             if let Some(config_error) =

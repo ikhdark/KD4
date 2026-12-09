@@ -17,6 +17,8 @@ use anyhow::Result;
 use anyhow::anyhow;
 use codex_http_client::BlockingHttpClient;
 use codex_http_client::BlockingHttpClientBuilder;
+use codex_http_client::ClientRouteClass;
+use codex_http_client::HttpClientFactory;
 use codex_login::AuthEnvTelemetry;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
@@ -180,12 +182,7 @@ pub fn emit_feedback_request_tags_with_auth_env(
         auth_error_code = snapshot.auth_error_code,
         auth_recovery_followup_success = &snapshot.auth_recovery_followup_success,
         auth_recovery_followup_status = &snapshot.auth_recovery_followup_status,
-        auth_env_openai_api_key_present = auth_env.openai_api_key_env_present,
-        auth_env_codex_api_key_present = auth_env.codex_api_key_env_present,
-        auth_env_codex_api_key_enabled = auth_env.codex_api_key_env_enabled,
         // Custom provider `env_key` is arbitrary config text, so emit only a safe bucket.
-        auth_env_provider_key_name = bounded_feedback_tag(auth_env.provider_env_key_name.as_deref().unwrap_or("")),
-        auth_env_provider_key_present = auth_env.provider_env_key_present.map_or_else(String::new, |value| value.to_string()),
         auth_env_refresh_token_url_override_present = auth_env.refresh_token_url_override_present,
     );
 }
@@ -574,7 +571,7 @@ impl FeedbackSnapshot {
             .parse()
             .map_err(|e| anyhow!("invalid DSN: {e}"))?;
         let client = BlockingHttpClientBuilder::new()
-            .build_with_transport_default_proxy()
+            .build(HttpClientFactory::new(), ClientRouteClass::Other)
             .map_err(|err| anyhow!("failed to build feedback upload client: {err}"))?;
         let body = self.encode_envelope(options, unexamined_candidates, collection_omissions)?;
         let deadline = upload_deadline(body.len());
@@ -1184,12 +1181,11 @@ fn send_envelope(
 ) -> Result<()> {
     let user_agent = sentry::ClientOptions::default().user_agent;
     let auth = dsn.to_auth(Some(&user_agent)).to_string();
+    let mut auth = http::HeaderValue::from_str(&auth)
+        .map_err(|err| anyhow!("invalid feedback upload auth header: {err}"))?;
+    auth.set_sensitive(true);
     let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::HeaderName::from_static("x-sentry-auth"),
-        http::HeaderValue::from_str(&auth)
-            .map_err(|err| anyhow!("invalid feedback upload auth header: {err}"))?,
-    );
+    headers.insert(http::HeaderName::from_static("x-sentry-auth"), auth);
     let response = client
         .post(dsn.envelope_api_url())
         .headers(headers)

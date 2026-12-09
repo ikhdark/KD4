@@ -1,9 +1,14 @@
+use std::sync::LazyLock;
+
 use crate::ExecServerRuntimePaths;
 use crate::protocol::CapabilityManifest;
-use crate::protocol::EnvironmentInfo;
 use sha2::Digest;
 
-/// Shared fingerprint owner for native and RPC-backed environments.
+// Stable for this process without probing shell or filesystem availability.
+static LOCAL_RESOURCE_ID: LazyLock<String> =
+    LazyLock::new(|| codex_protocol::ThreadId::new().to_string());
+
+/// Fingerprint the current native execution capabilities.
 pub(crate) fn manifest(
     runtime_paths: &ExecServerRuntimePaths,
     backend: &str,
@@ -21,7 +26,7 @@ pub(crate) fn manifest(
     let mut manifest = CapabilityManifest {
         schema_version: crate::protocol::CAPABILITY_MANIFEST_VERSION,
         backend: backend.into(),
-        backend_id: EnvironmentInfo::local_resource_id(),
+        backend_id: LOCAL_RESOURCE_ID.clone(),
         backend_version: env!("CARGO_PKG_VERSION").into(),
         configuration_revision: revision(&configuration)?,
         revision: String::new(),

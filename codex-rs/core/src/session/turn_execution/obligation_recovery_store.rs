@@ -8,7 +8,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionDiagnosticsItem;
 use codex_rollout::RolloutRecorder;
-use codex_thread_store::InMemoryThreadStore;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -61,95 +60,55 @@ pub(super) async fn save(session: &Session, state: &Value) -> io::Result<()> {
     if load_locked(session, &mut cache).await?.as_ref() == Some(state) {
         return Ok(());
     }
-    if session.live_thread().is_some() {
-        let mut observation = serde_json::Map::new();
-        observation.insert(
-            RECORD_KEY.into(),
-            serde_json::to_value(Checkpoint {
-                version: SCHEMA_VERSION,
-                sha256,
-                state,
-            })
-            .map_err(io::Error::other)?,
-        );
-        let row = RolloutItem::SessionDiagnostics(SessionDiagnosticsItem {
-            schema_version: SCHEMA_VERSION,
-            thread_id: session.thread_id,
-            startup_id: Uuid::new_v4(),
-            first_observation_index: 0,
-            observations: vec![Value::Object(observation)],
-            runtime_journal: None,
-        });
-        *cache = Cache::NeedsBarrier;
-        session.persist_rollout_items_then_sync(&[row]).await?;
-    }
-    // The only writerless success is an explicitly ephemeral Session. In that
-    // case load_locked already established that there is no rollout to write.
+    let mut observation = serde_json::Map::new();
+    observation.insert(
+        RECORD_KEY.into(),
+        serde_json::to_value(Checkpoint {
+            version: SCHEMA_VERSION,
+            sha256,
+            state,
+        })
+        .map_err(io::Error::other)?,
+    );
+    let row = RolloutItem::SessionDiagnostics(SessionDiagnosticsItem {
+        schema_version: SCHEMA_VERSION,
+        thread_id: session.thread_id,
+        startup_id: Uuid::new_v4(),
+        first_observation_index: 0,
+        observations: vec![Value::Object(observation)],
+        runtime_journal: None,
+    });
+    *cache = Cache::NeedsBarrier;
+    session.persist_rollout_items_then_sync(&[row]).await?;
     *cache = Cache::Loaded(Some(state.clone()));
     Ok(())
 }
 
 async fn load_locked<'a>(session: &Session, cache: &'a mut Cache) -> io::Result<&'a Option<Value>> {
     if !matches!(cache, Cache::Loaded(_)) {
-        let state = match session.live_thread() {
-            Some(thread) => {
-                if matches!(cache, Cache::NeedsBarrier) {
-                    thread.flush_durable().await.map_err(io::Error::other)?;
-                } else {
-                    // Materialize a lazily created rollout and settle the
-                    // existing writer before treating absence as an old thread.
-                    thread.persist().await.map_err(io::Error::other)?;
-                }
-                let mut latest = None;
-                if let Some(path) = thread.local_rollout_path().await.map_err(io::Error::other)? {
-                    // Use the native reader for both rollout representations;
-                    // it streams decoded rows and reports unreadable gaps.
-                    let (thread_id, skipped) =
-                        RolloutRecorder::try_for_each_rollout_item(&path, |row| {
-                            observe(&mut latest, session.thread_id, row);
-                            ready(Ok(()))
-                        })
-                        .await?;
-                    if thread_id != Some(session.thread_id) {
-                        return Err(invalid_checkpoint("the rollout identity did not match"));
-                    }
-                    if skipped != 0 {
-                        return Err(invalid_checkpoint(
-                            "the rollout has unreadable records; the latest checkpoint cannot be established",
-                        ));
-                    }
-                } else if session
-                    .services
-                    .thread_store
-                    .as_any()
-                    .is::<InMemoryThreadStore>()
-                {
-                    // This explicit process-local backend can reconnect in
-                    // the same process but cannot retain state across restart.
-                    let history = thread.load_history(true).await.map_err(io::Error::other)?;
-                    if history.thread_id != session.thread_id {
-                        return Err(invalid_checkpoint(
-                            "the in-memory rollout identity did not match",
-                        ));
-                    }
-                    for row in history.items {
-                        observe(&mut latest, session.thread_id, row);
-                    }
-                } else {
-                    return Err(io::Error::other(
-                        "obligation recovery cannot verify history completeness for this rollout backend",
-                    ));
-                }
-                latest.map(decode).transpose()?
-            }
-            None if session.thread_config_snapshot().await.ephemeral => None,
-            None => {
-                return Err(io::Error::other(
-                    "obligation recovery rollout writer is unavailable",
-                ));
-            }
-        };
-        *cache = Cache::Loaded(state);
+        let thread = session.live_thread();
+        if matches!(cache, Cache::NeedsBarrier) {
+            thread.flush_durable().await.map_err(io::Error::other)?;
+        } else {
+            // Settle a lazily created rollout before checking its retained history.
+            thread.persist().await.map_err(io::Error::other)?;
+        }
+        let path = thread.local_rollout_path().await.map_err(io::Error::other)?;
+        let mut latest = None;
+        // Stream native rollout rows and reject incomplete history.
+        let (thread_id, skipped) = RolloutRecorder::try_for_each_rollout_item(&path, |row| {
+            observe(&mut latest, session.thread_id, row);
+            ready(Ok(()))
+        }).await?;
+        if thread_id != Some(session.thread_id) {
+            return Err(invalid_checkpoint("the rollout identity did not match"));
+        }
+        if skipped != 0 {
+            return Err(invalid_checkpoint(
+                "the rollout has unreadable records; the latest checkpoint cannot be established",
+            ));
+        }
+        *cache = Cache::Loaded(latest.map(decode).transpose()?);
     }
     let Cache::Loaded(state) = cache else {
         unreachable!("load either initializes the cache or returns an error")

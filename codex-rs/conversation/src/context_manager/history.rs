@@ -348,14 +348,6 @@ struct HypotheticalSamplingEstimate {
     items: Arc<[ResponseItem]>,
 }
 
-#[derive(Clone, Debug)]
-struct LocalCompactionItemsCacheEntry {
-    source_items: Weak<Vec<ResponseItem>>,
-    projection_revision: u64,
-    policy: PreparedHistoryPolicy,
-    items: Arc<[ResponseItem]>,
-}
-
 /// Keep measurement state with the exact projection it describes. A verified
 /// continuation can extend it without hashing or classifying the sent prefix.
 #[derive(Clone, Debug)]
@@ -509,7 +501,6 @@ pub struct ContextManager {
     prepared_history: Arc<StdMutex<Option<PreparedHistoryCacheEntry>>>,
     hypothetical_sampling_estimate: Arc<StdMutex<Option<HypotheticalSamplingEstimate>>>,
     /// One items-only normalization result; never supplies sampling provenance.
-    local_compaction_items: Arc<StdMutex<Option<LocalCompactionItemsCacheEntry>>>,
     /// The tool-history projection sent by the latest sampling request of the
     /// current turn. Continuation requests extend it so their input keeps the
     /// previous request as an exact prefix; compaction,
@@ -558,7 +549,6 @@ impl ContextManager {
             tool_call_classes: Default::default(),
             prepared_history: Arc::new(StdMutex::new(None)),
             hypothetical_sampling_estimate: Arc::new(StdMutex::new(None)),
-            local_compaction_items: Arc::new(StdMutex::new(None)),
             sampling_projection_anchor: Arc::new(StdMutex::new(None)),
             item_token_estimates: Arc::new(StdMutex::new(HashMap::new())),
             tool_result_token_counts: Default::default(),
@@ -756,7 +746,6 @@ impl ContextManager {
         }
         // The cache is keyed to a complete transcript, so it cannot extend
         // across appends. Leave older snapshots' slots alone.
-        self.local_compaction_items = Default::default();
         index.source = Weak::new();
         // Two writable snapshots can append different items at the same raw
         // position. A reader can only contribute counts for the shared prefix.
@@ -886,6 +875,7 @@ impl ContextManager {
         }
         let repaired_pairing = self.normalize_history();
         let mut normalized_items = Arc::unwrap_or_clone(self.items);
+        crate::stable_context::retain_current_multi_agent_policy(&mut normalized_items);
         let omitted_restored_user_images = !policy.supports_images
             && project_restored_user_images(&mut normalized_items);
         if stable_context_target == StableContextTarget::Sampling {
@@ -910,7 +900,6 @@ impl ContextManager {
             if normalized_items.iter().rev().any(|item| {
                 matches!(item, ResponseItem::Message { role, .. } if role == "user")
                     && is_user_turn_boundary(item)
-                    && !crate::compact::is_compaction_summary_item(item)
                     && !crate::stable_context::is_trusted_stable_context_item(item)
             }) {
                 crate::stable_context::project_sampling_history_with_receipt(normalized_items)
@@ -1007,82 +996,6 @@ impl ContextManager {
             git_workspace,
             false,
         )
-    }
-
-    /// The local summarizer cannot recover artifacts. Keep acquired evidence
-    /// in its request without substituting receipts.
-    pub fn for_local_compaction_prompt(
-        self,
-        input_modalities: &[InputModality],
-        workspace_identity: Option<&WorkspaceEvidenceIdentity>,
-        git_workspace: &impl Sync,
-    ) -> Arc<[ResponseItem]> {
-        let tool_history = Arc::clone(&self.tool_history);
-        let items = self.prepare_local_compaction_items(input_modalities);
-        tool_history
-            .project_workspace_freshness_with_cache(
-                items,
-                workspace_identity,
-                git_workspace,
-            )
-            .items
-    }
-
-    /// Local summarizer input with phase-checkpoint pins applied, as sampling
-    /// and the compaction trigger measured it. Only for an exact input that
-    /// cannot fit the model window: retired outputs stay exactly recoverable
-    /// through their pins and the compaction source archive.
-    pub fn for_local_compaction_prompt_with_checkpoint_pins(
-        self,
-        input_modalities: &[InputModality],
-        workspace_identity: Option<&WorkspaceEvidenceIdentity>,
-        git_workspace: &impl Sync,
-    ) -> Arc<[ResponseItem]> {
-        let tool_history = Arc::clone(&self.tool_history);
-        let items = self.prepare_local_compaction_items(input_modalities);
-        tool_history
-            .project_sampling_with_workspace_cache(
-                items,
-                workspace_identity,
-                git_workspace,
-            )
-            .items
-    }
-
-    fn prepare_local_compaction_items(mut self, input_modalities: &[InputModality]) -> Arc<[ResponseItem]> {
-        let policy = PreparedHistoryPolicy {
-            version: PREPARED_HISTORY_POLICY_VERSION,
-            supports_images: input_modalities.contains(&InputModality::Image),
-            stable_context_target: StableContextTarget::FailOpen,
-            pressure_reasoning_retirement: false,
-        };
-        let source_items = Arc::downgrade(&self.items);
-        if let Some(items) = self.local_compaction_items.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
-            .filter(|entry| weak_ptr_eq_arc(&entry.source_items, &self.items)
-                && entry.projection_revision == self.projection_revision && entry.policy == policy)
-            .map(|entry| Arc::clone(&entry.items))
-        {
-            return items;
-        }
-        // Exactly the FailOpen normalization used by generic preparation.
-        // FailOpen stable-context projection leaves these items unchanged;
-        // its manifest, provenance and fingerprint are not local-model input.
-        evict_resolved_reasoning(Arc::make_mut(&mut self.items));
-        project_update_plan_history(Arc::make_mut(&mut self.items));
-        self.normalize_history();
-        let mut items = Arc::unwrap_or_clone(self.items);
-        retire_expired_turn_advice(&mut items);
-        project_mcp_catalog_notices(&mut items, /*reset*/ true);
-        if !policy.supports_images {
-            project_restored_user_images(&mut items);
-        }
-        let items: Arc<[ResponseItem]> = items.into();
-        *self.local_compaction_items.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LocalCompactionItemsCacheEntry {
-                source_items, projection_revision: self.projection_revision, policy, items: Arc::clone(&items),
-            });
-        items
     }
 
     fn prepare_for_prompt_with_completed_tool_projection_target(
@@ -2086,17 +1999,14 @@ impl ContextManager {
             | ResponseItem::Message { .. }
             | ResponseItem::AgentMessage { .. }
             | ResponseItem::Reasoning { .. }
-            | ResponseItem::LocalShellCall { .. }
             | ResponseItem::FunctionCall { .. }
             | ResponseItem::ToolSearchCall { .. }
             | ResponseItem::ToolSearchOutput { .. }
-            | ResponseItem::WebSearchCall { .. }
             | ResponseItem::ImageGenerationCall { .. }
             | ResponseItem::CustomToolCall { .. }
             | ResponseItem::Compaction { .. }
             | ResponseItem::ConfigurationUpdate { .. }
             | ResponseItem::CompactionTrigger { .. }
-            | ResponseItem::ContextCompaction { .. }
             | ResponseItem::Other => item.clone(),
         }
     }
@@ -2345,7 +2255,6 @@ impl PendingPreparedAppend {
                         // Sampling preserves earlier plan receipts.
                         || policy.stable_context_target == StableContextTarget::Sampling => {}
                 ResponseItem::CustomToolCall { .. }
-                | ResponseItem::LocalShellCall { call_id: Some(_), .. }
                 | ResponseItem::ToolSearchCall { .. }
                 | ResponseItem::ToolSearchOutput { .. } => {}
                 ResponseItem::FunctionCallOutput { output, .. }
@@ -2560,7 +2469,6 @@ impl ContextManager {
         // this revision's caches instead of waiting for that snapshot's cache locks
         // while a tool dispatch holds the session state lock.
         self.prepared_history = Arc::new(StdMutex::new(None));
-        self.local_compaction_items = Default::default();
         self.hypothetical_sampling_estimate = Default::default();
         self.item_token_estimates = Arc::new(StdMutex::new(HashMap::new()));
         self.tool_result_token_counts = Default::default();
@@ -2769,13 +2677,10 @@ fn is_api_message(message: &ResponseItem) -> bool {
         | ResponseItem::ToolSearchOutput { .. }
         | ResponseItem::CustomToolCall { .. }
         | ResponseItem::CustomToolCallOutput { .. }
-        | ResponseItem::LocalShellCall { .. }
         | ResponseItem::Reasoning { .. }
-        | ResponseItem::WebSearchCall { .. }
         | ResponseItem::ImageGenerationCall { .. }
         | ResponseItem::Compaction { .. }
-        | ResponseItem::ConfigurationUpdate { .. }
-        | ResponseItem::ContextCompaction { .. } => true,
+        | ResponseItem::ConfigurationUpdate { .. } => true,
         ResponseItem::CompactionTrigger { .. } => false,
         ResponseItem::Other => false,
     }
@@ -2863,10 +2768,6 @@ fn estimate_response_item_model_visible_bytes(item: &ResponseItem) -> i64 {
         | ResponseItem::Compaction {
             encrypted_content: content,
             ..
-        }
-        | ResponseItem::ContextCompaction {
-            encrypted_content: Some(content),
-            ..
         } => i64::try_from(estimate_reasoning_length(content.len())).unwrap_or(i64::MAX),
         ResponseItem::FunctionCall {
             name,
@@ -2897,10 +2798,6 @@ fn estimate_response_item_model_visible_bytes(item: &ResponseItem) -> i64 {
         ResponseItem::AdditionalTools { tools, .. } => json_content_bytes(tools.as_ref()),
         ResponseItem::ToolSearchOutput { tools, .. } => json_content_bytes(tools),
         ResponseItem::ToolSearchCall { arguments, .. } => json_content_bytes(arguments),
-        ResponseItem::LocalShellCall { action, .. } => json_content_bytes(action),
-        ResponseItem::WebSearchCall { action, .. } => {
-            action.as_ref().map(json_content_bytes).unwrap_or_default()
-        }
         ResponseItem::ImageGenerationCall {
             revised_prompt,
             result,
@@ -2913,11 +2810,7 @@ fn estimate_response_item_model_visible_bytes(item: &ResponseItem) -> i64 {
             },
         ),
         // Plaintext reasoning and bookkeeping-only items are not replay content.
-        ResponseItem::ContextCompaction {
-            encrypted_content: None,
-            ..
-        }
-        | ResponseItem::Reasoning {
+        ResponseItem::Reasoning {
             encrypted_content: None,
             ..
         }
@@ -3135,12 +3028,9 @@ fn is_model_generated_item(item: &ResponseItem) -> bool {
         ResponseItem::Reasoning { .. }
         | ResponseItem::FunctionCall { .. }
         | ResponseItem::ToolSearchCall { .. }
-        | ResponseItem::WebSearchCall { .. }
         | ResponseItem::ImageGenerationCall { .. }
         | ResponseItem::CustomToolCall { .. }
-        | ResponseItem::LocalShellCall { .. }
-        | ResponseItem::Compaction { .. }
-        | ResponseItem::ContextCompaction { .. } => true,
+        | ResponseItem::Compaction { .. } => true,
         ResponseItem::ConfigurationUpdate { .. } | ResponseItem::CompactionTrigger { .. } => false,
         ResponseItem::AdditionalTools { .. }
         | ResponseItem::FunctionCallOutput { .. }

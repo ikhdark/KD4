@@ -73,7 +73,7 @@ const JSON_V1_ALLOWLIST: &[&str] = &["InitializeParams", "InitializeResponse"];
 // variants. Shared enums used by responses must not be filtered this way.
 const LOGIN_ACCOUNT_PARAMS: &str = "LoginAccountParams";
 const LOGIN_ACCOUNT_TAG: &str = "type";
-const EXPERIMENTAL_LOGIN_ACCOUNT_TAGS: &[&str] = &["chatgptAuthTokens"];
+const EXPERIMENTAL_LOGIN_ACCOUNT_TAGS: &[&str] = &[];
 
 #[derive(Clone)]
 pub(crate) struct GeneratedSchema {

@@ -14,14 +14,13 @@ use codex_api::ImageEditRequest;
 use codex_api::ImageGenerationRequest;
 use codex_api::ImageQuality;
 use codex_api::ImageUrl;
-use codex_conversation::compact::COMPACTION_SUMMARY_ITEM_ID_PREFIX;
 use codex_conversation::context::extension_image_generation_output_hint;
 use codex_tool_artifacts::image_generation_artifact_path;
 use codex_exec_server::CreateDirectoryOptions;
 use codex_exec_server::ExecutorFileSystem;
+use codex_exec_server::FileSystemSandboxContext;
 use codex_exec_server::LOCAL_FS;
 use codex_extension_api::ConversationHistoryRequirement;
-use codex_extension_api::ExtensionTurnItem;
 use codex_extension_api::FunctionCallError;
 use codex_extension_api::ToolCall;
 use codex_extension_api::ToolEnvironment;
@@ -42,9 +41,6 @@ use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ImageGenerationBeginEvent;
-use codex_protocol::protocol::ImageGenerationEndEvent;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ResponsesApiTool;
@@ -154,24 +150,6 @@ impl ImagegenArgs {
     }
 }
 
-fn legacy_end_event(item: &ImageGenerationItem) -> EventMsg {
-    EventMsg::ImageGenerationEnd(ImageGenerationEndEvent {
-        call_id: item.id.clone(),
-        status: item.status.clone(),
-        revised_prompt: item.revised_prompt.clone(),
-        result: item.result.clone(),
-        error: item.error.clone(),
-        saved_path: item.saved_path.clone(),
-    })
-}
-
-fn extension_turn_item(item: ImageGenerationItem, legacy_event: EventMsg) -> ExtensionTurnItem {
-    ExtensionTurnItem {
-        item: ExtensionItem::ImageGeneration(item),
-        legacy_events: vec![legacy_event],
-    }
-}
-
 struct ImageCompletion<F: Future + Send + 'static> {
     call_id: String,
     pending: Option<Pin<Box<F>>>,
@@ -267,11 +245,10 @@ async fn publish_image_completion(
     item: ImageGenerationItem,
 ) -> bool {
     let call_id = item.id.clone();
-    let legacy_event = legacy_end_event(&item);
     let published = bounded_image_phase(
         "publish_terminal",
         IMAGE_EVENT_TIMEOUT,
-        emitter.emit_completed(extension_turn_item(item, legacy_event)),
+        emitter.emit_completed(ExtensionItem::ImageGeneration(item)),
     )
     .await
     .is_ok();
@@ -326,8 +303,7 @@ impl ImageGenerationTool {
                 request_for_call_args(
                     &args,
                     call.conversation_history.items(),
-                    call.primary_environment_id.as_deref(),
-                    &call.environments,
+                    &call.local_environment,
                 ),
             ))
             .await
@@ -350,7 +326,7 @@ impl ImageGenerationTool {
             None::<std::future::Ready<()>>,
             Some(drop_notice),
             async move {
-                let mut start = emitter.emit_started(extension_turn_item(
+                let mut start = emitter.emit_started(ExtensionItem::ImageGeneration(
                     ImageGenerationItem {
                         id: call_id.clone(),
                         status: "in_progress".to_string(),
@@ -360,9 +336,6 @@ impl ImageGenerationTool {
                         saved_path: None,
                         provider_usage: None,
                     },
-                    EventMsg::ImageGenerationBegin(ImageGenerationBeginEvent {
-                        call_id: call_id.clone(),
-                    }),
                 ));
                 let mut polled = false;
                 let attempted = tokio::select! {
@@ -745,7 +718,7 @@ async fn persist_generated_image(
             {
                 Ok(Ok(path)) => (
                     Some(path),
-                    "The generated image was saved on the Codex host filesystem. This path may not be accessible in a remote primary environment; use conversation-image selection for subsequent edits there.",
+                    "The generated image was saved on the local filesystem. If the saved path is not readable, use conversation-image selection for subsequent edits.",
                 ),
                 Ok(Err(error)) => {
                     let output_path = image_generation_artifact_path(save_root, thread_id, call_id);
@@ -806,8 +779,7 @@ enum ImageRequest {
 async fn request_for_call_args(
     args: &ImagegenArgs,
     history: &[ResponseItem],
-    primary_environment_id: Option<&str>,
-    environments: &[ToolEnvironment],
+    local_environment: &ToolEnvironment,
 ) -> Result<ImageRequest, FunctionCallError> {
     let images = match args.references()? {
         ImageReferences::None => {
@@ -821,25 +793,30 @@ async fn request_for_call_args(
             }));
         }
         ImageReferences::Paths(paths) => {
-            let Some(primary_environment_id) = primary_environment_id else {
-                return Err(FunctionCallError::RespondToModel(
-                    "referenced image paths are unavailable in this session".to_string(),
-                ));
-            };
-            let Some(environment) = environments
-                .iter()
-                .find(|environment| environment.environment_id == primary_environment_id)
-            else {
-                return Err(FunctionCallError::RespondToModel(
-                    "referenced image paths are unavailable because the primary environment is not extension-readable"
-                        .to_string(),
-                ));
-            };
+            let (cwd, file_system, sandbox) = match local_environment {
+                ToolEnvironment::Ready {
+                    cwd,
+                    file_system,
+                    file_system_sandbox_context,
+                } => Ok((
+                    cwd,
+                    file_system.as_ref(),
+                    file_system_sandbox_context.as_ref(),
+                )),
+                ToolEnvironment::Starting => Err("was not ready when this action was sampled"),
+                ToolEnvironment::Failed => Err("failed to start"),
+                ToolEnvironment::Unavailable => Err("is unavailable"),
+            }
+            .map_err(|reason| {
+                FunctionCallError::RespondToModel(format!(
+                    "Referenced image paths cannot be read: the local execution environment {reason}. No provider request was sent."
+                ))
+            })?;
             // references() bounds this queue. Keep argument order without carrying a
             // closure that returns a borrowing future across the await.
             let mut pending = FuturesOrdered::new();
             for path in paths {
-                pending.push_back(image_url(path, environment));
+                pending.push_back(image_url(path, cwd, file_system, sandbox));
             }
             pending.try_collect().await?
         }
@@ -872,14 +849,7 @@ async fn request_for_call_args(
 }
 
 fn is_image_history_boundary(item: &ResponseItem) -> bool {
-    matches!(
-        item,
-        ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-    ) || matches!(
-        item,
-        ResponseItem::Message { id: Some(id), role, .. }
-            if role == "user" && id.as_str().starts_with(COMPACTION_SUMMARY_ITEM_ID_PREFIX)
-    )
+    matches!(item, ResponseItem::Compaction { .. })
 }
 
 fn recent_images(history: &[ResponseItem], count: usize) -> Vec<ImageUrl> {
@@ -978,17 +948,17 @@ fn output_image_urls(output: &FunctionCallOutputPayload) -> impl Iterator<Item =
 
 async fn image_url(
     path: &str,
-    environment: &ToolEnvironment,
+    cwd: &PathUri,
+    file_system: &dyn ExecutorFileSystem,
+    sandbox: &FileSystemSandboxContext,
 ) -> Result<ImageUrl, FunctionCallError> {
-    let path_uri = environment.cwd.join(path).map_err(|error| {
+    let path_uri = cwd.join(path).map_err(|error| {
         FunctionCallError::RespondToModel(format!(
             "invalid referenced image path `{path}`: {error}"
         ))
     })?;
-    let sandbox = environment.file_system_sandbox_context.clone();
-    let bytes = environment
-        .file_system
-        .read_file_bounded(&path_uri, MAX_PROMPT_IMAGE_SOURCE_BYTES, Some(&sandbox))
+    let bytes = file_system
+        .read_file_bounded(&path_uri, MAX_PROMPT_IMAGE_SOURCE_BYTES, Some(sandbox))
         .await
         .map_err(|error| {
             FunctionCallError::RespondToModel(format!(
@@ -999,7 +969,7 @@ async fn image_url(
             "referenced image at `{path}` changed while being read or exceeds the {MAX_PROMPT_IMAGE_SOURCE_BYTES} byte limit"
         )))?;
     // Decoder diagnostics may use a presentation path; filesystem admission must
-    // use the selected environment's URI, never a host-native absolute path.
+    // use the captured local executor's filesystem and sandbox.
     let image_path = path_uri.to_path_buf();
     let image = process_image(move || {
         load_for_prompt_bytes(image_path.as_path(), bytes, PromptImageMode::Original)
@@ -1052,7 +1022,7 @@ fn imagegen_tool_spec() -> ToolSpec {
                  Do not reconfirm unless required inputs are unavailable. Omit both selectors for \
                  text-only generation; references for a new composition also use the edit endpoint. \
                  Inspect unseen local images with `view_image`. Use `referenced_image_paths` when \
-                 all targets have paths readable in the primary environment (relative to its cwd). \
+                 all targets have paths readable by the local executor (relative to the captured cwd). \
                  Otherwise use the smallest `num_last_images_to_include` covering all targets since \
                  the latest compaction checkpoint, or since session start if there is no checkpoint. \
                  Use one selector, up to {MAX_EDIT_IMAGES} images, without dropping targets. \

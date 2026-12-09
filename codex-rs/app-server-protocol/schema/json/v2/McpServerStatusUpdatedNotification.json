@@ -1,12 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
-    "McpServerStartupFailureReason": {
-      "enum": [
-        "reauthenticationRequired"
-      ],
-      "type": "string"
-    },
     "McpServerStartupState": {
       "enum": [
         "starting",
@@ -24,17 +18,6 @@
         "string",
         "null"
       ]
-    },
-    "failureReason": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/McpServerStartupFailureReason"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Typed reason for the failed state, when known."
     },
     "name": {
       "type": "string"

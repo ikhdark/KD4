@@ -35,13 +35,17 @@
     return size;
   };
   const capability = (name) => {
-    // Discovery omits compatibility aliases; resolve against the admitted catalog,
-    // just as direct dispatch does. Hidden/disabled tools still cannot resolve.
+    // Use the admitted public catalog, just as direct dispatch does.
     const tool = globalThis.resolve_tool(name);
     if (typeof tool !== "function")
       throw new TypeError(`required tool unavailable: ${name}`);
     return tool;
   };
+  const processInteraction = () => {
+    const manage = capability("manage_process");
+    return (arguments_, options) => manage({ operation: "interact", arguments: arguments_ }, options);
+  };
+
 
   // Snapshot caller-owned receipts and give observers separate progress
   // views. Account for immutable, privately owned packets only once.
@@ -122,20 +126,6 @@
     }
     return visit(packet);
   }
-
-  Object.defineProperty(globalThis, "read_status", {
-    value: async function read_status(paths, options = {}) {
-      if (
-        !Array.isArray(paths) ||
-        paths.length < 1 ||
-        paths.length > 32 ||
-        paths.some((path) => typeof path !== "string" || !path.trim())
-      ) {
-        throw new TypeError("read_status requires 1–32 nonempty paths");
-      }
-      return capability("read_status")({ ...options, paths: [...paths] });
-    },
-  });
 
   // The same path goes to native read and into the patch's unquoted, trimmed
   // header. Reject ambiguous and non-local spellings, but leave resolution
@@ -910,11 +900,17 @@
     value: (() => {
       const implementation = async function read_files(
       paths,
-      { concurrency = 4, full = false, revision, source_hashes, refresh_hashes, environment_id, line_ranges, selectors_by_path } = {},
+      options = {},
       helper,
     ) {
+      if (!options || typeof options !== "object" || nativeIsArray(options) ||
+          Reflect.ownKeys(options).some(key => ![
+            "concurrency", "full", "revision", "source_hashes", "refresh_hashes", "line_ranges", "selectors_by_path",
+          ].includes(key)))
+        throw new TypeError("read_files expects local read options");
+      const { concurrency = 4, full = false, revision, source_hashes, refresh_hashes, line_ranges, selectors_by_path } = options;
       // Repeated exact paths share one observation within this batch; paths
-      // are not canonicalized across aliases or environments.
+      // are not canonicalized across aliases.
       if (
         !Array.isArray(paths) ||
         paths.length > 32 ||
@@ -968,9 +964,6 @@
       if (revision !== undefined &&
           (typeof revision !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(revision)))
         throw new TypeError("revision must be a full immutable Git commit OID");
-      if (environment_id !== undefined &&
-          (typeof environment_id !== "string" || !environment_id.trim()))
-        throw new TypeError("environment_id must be a nonempty string");
       const expected = new Map();
       if (source_hashes !== undefined) {
         if (!source_hashes || typeof source_hashes !== "object" || Array.isArray(source_hashes))
@@ -1064,7 +1057,7 @@
           let initial;
           try {
             initial = await schedule(() => read({
-              path, revision, environment_id, ...(scriptPage ? { full_snapshot: true } : {}),
+              path, revision, ...(scriptPage ? { full_snapshot: true } : {}),
               ...(selectors ? { selectors } : {}),
               ...(prior === undefined ? {} : { if_source_hash: prior }),
             }), branch);
@@ -1436,8 +1429,8 @@
       } = {},
       paged = false,
     ) {
-      // ripgrep through the argv command shape: patterns and paths are never
-      // shell-parsed, and structured results stay in the cell until printed.
+      // The native search operation uses fixed ripgrep argv, never a shell.
+      // Structured results stay in the cell until printed.
       const multi = Array.isArray(pattern);
       const semantics = __codex_search_semantics(pattern, { fixed, ignore_case, overlapping });
       const patterns = (multi ? pattern : [pattern]).map((value, index) => {
@@ -1553,9 +1546,7 @@
       // previews: one bounded read per file, normalized/deduplicated selectors,
       // whole-source hashes and immutable recovery for oversized selections.
       const read = hydrate ? capability("read_file") : undefined;
-      const nativeSearch = typeof globalThis.resolve_tool === "function"
-        ? globalThis.resolve_tool("file_search") : undefined;
-      const run = typeof nativeSearch === "function" ? nativeSearch : capability("exec_command");
+      const inspect = capability("inspect_files");
       // Fixed flags keep the record format independent of user configuration:
       // Search NUL-containing files as text: otherwise rg can silently stop at
       // a NUL without a per-file JSON event, even for a negative result.
@@ -1586,32 +1577,18 @@
         ...(paged ? { page_size: null } : {}) };
       const evidence = { program: "rg", args, semantics,
         coverage: { complete: false, scope: __codex_search_scope(scopeOptions) } };
-      // The host advertises this contract in its existing tool metadata. Older
-      // hosts (or implicit-ignore searches) retain the safe fresh-execution path.
-      const typedReplay =
-        typeof nativeSearch !== "function" && no_ignore &&
-        (typeof globalThis.resolve_tool === "function"
-          ? globalThis.resolve_tool("exec_command")?.description?.includes("(search_miss_v1)")
-          : typeof ALL_TOOLS !== "undefined" && ALL_TOOLS.some(
-          (tool) =>
-            tool.name === "exec_command" &&
-            tool.description?.includes("(search_miss_v1)"),
-        ));
       try {
-        evidence.result = await run(typeof nativeSearch === "function" ? {
-          paths: [...new Set(paths)], patterns: patterns.map(item => item.pattern), globs,
-          fixed, ignore_case, ascii_case: literal && ignore_case, hidden, no_ignore,
-          json: jsonSearch, ...(lines && !paged && jsonSearch ? { max_count: max_per_file + 1 } : {}),
-        } : {
-          program: "rg",
-          args,
-          force_fresh: force_fresh || !typedReplay,
+        evidence.result = await inspect({
+          operation: "search", arguments: {
+            paths: [...new Set(paths)], patterns: patterns.map(item => item.pattern), globs,
+            fixed, ignore_case, ascii_case: literal && ignore_case, hidden, no_ignore,
+            json: jsonSearch, ...(lines && !paged && jsonSearch ? { max_count: max_per_file + 1 } : {}),
+          },
         });
       } catch (cause) {
         evidence.cause = cause;
         const capture = cause?.tool_failure?.details;
-        if (typeof nativeSearch === "function" &&
-            capture?.search_backend === "native_file_search" &&
+        if (capture?.search_backend === "native_file_search" &&
             capture.capture_failure === "exact_capture_overflow") {
           evidence.result = capture;
           evidence.coverage = { ...capture.coverage,
@@ -1625,52 +1602,9 @@
           evidence,
         );
       }
-      let result = evidence.result;
-      if (
-        result?.execution_suppressed === true &&
-        (force_fresh ||
-          !typedReplay ||
-          result.retained_search_miss_version !== 1 ||
-          result.executed !== false ||
-          result.reused !== true ||
-          !result.evidence_id ||
-          !result.original_execution_id ||
-          !result.validity_scope_fingerprint ||
-          result.exit_code !== 1 ||
-          result.search_no_match !== true ||
-          typeof result.stderr !== "string")
-      ) {
-        fail("search replay lacks verified typed evidence", evidence);
-      }
-      if (result?.session_id != null) {
-        try {
-          const drained = await globalThis.await_command(result);
-          evidence.observations = drained.observations;
-          result = drained.streams_complete === true ? {
-            ...drained.terminal, stdout: drained.stdout, stderr: drained.stderr, streams_complete: true,
-          } : drained.terminal;
-        } catch (cause) {
-          const terminal = cause?.evidence?.terminal;
-          // await_command deliberately rejects failed commands. rg's 1 and 2
-          // still carry useful search evidence, but only after a normal drain.
-          if (
-            cause?.message?.startsWith("command did not succeed (") &&
-            terminal?.execution_state === "exited" &&
-            terminal.process_exited === true &&
-            terminal.session_id == null &&
-            [1, 2].includes(terminal.exit_code)
-          ) {
-            evidence.observations = cause.evidence.observations;
-            result = cause.evidence.streams_complete === true ? {
-              ...terminal, stdout: cause.evidence.stdout, stderr: cause.evidence.stderr, streams_complete: true,
-            } : terminal;
-          } else {
-            evidence.cause = cause;
-            fail("search observation needs a decision; resume only its retained handle", evidence);
-          }
-        }
-        evidence.result = result;
-      }
+      const result = evidence.result;
+      if (result?.execution_suppressed === true || result?.session_id != null)
+        fail("native search did not return a fresh search receipt", evidence);
       // 1 is ripgrep's no-match status; 2 reports errors, possibly beside partial results.
       const code = result?.exit_code;
       const scope = __codex_search_scope(scopeOptions, result);
@@ -2072,7 +2006,7 @@
           launch.tool_failure != null || !Number.isSafeInteger(launch.session_id) ||
           !caps?.stdin || !caps.close_stdin || typeof caps.incarnation !== "string" || !caps.incarnation)
         throw new TypeError("expected an owned running stdin pipe and well-formed UTF-8 text");
-      const write = capability("write_stdin");
+      const write = processInteraction();
       const handle = { session_id: launch.session_id, incarnation: caps.incarnation };
       const evidence = { launch };
       try {
@@ -2154,10 +2088,12 @@
             typeof current.session_capabilities.incarnation === "string") {
           const arguments_ = { session_id: current.session_id,
             incarnation: current.session_capabilities.incarnation, chars: "" };
-          if (!handles.some(handle => handle.tool === "write_stdin" &&
-              handle.arguments?.session_id === arguments_.session_id &&
-              handle.arguments?.incarnation === arguments_.incarnation))
-            handles.push({ tool: "write_stdin", arguments: arguments_ });
+          if (!handles.some(handle => handle.tool === "manage_process" &&
+              handle.arguments?.operation === "interact" &&
+              handle.arguments.arguments?.session_id === arguments_.session_id &&
+              handle.arguments.arguments?.incarnation === arguments_.incarnation))
+            handles.push({ tool: "manage_process",
+              arguments: { operation: "interact", arguments: arguments_ } });
         }
         error.tool_failure = {
           ...inherited,
@@ -2374,7 +2310,7 @@
             // Record the expired collection budget with the native owner.
             // This acknowledgement does not poll, drain, or touch the process.
             try {
-              const acknowledgement = await capability("write_stdin")({
+              const acknowledgement = await processInteraction()({
                 session_id: session,
                 incarnation,
                 status_only: true,
@@ -2394,11 +2330,11 @@
               evidence, "timed_out",
             );
           }
-          // The nested deadline caps observation even when native write_stdin
+          // The nested deadline caps observation even when the native interact operation
           // floors the requested yield at five seconds. Its NESTED_POLL_MARGIN
           // (2 seconds) is reserved for returning the receipt, not polling.
           // Keep the owner attached; a passive wait or a race could lose it.
-          current = await capability("write_stdin")({
+          current = await processInteraction()({
             session_id: session,
             incarnation,
             wait_for_output: false,
@@ -2418,7 +2354,7 @@
 
   // Own a single noninteractive launch through terminal collection. Leave
   // interactive input, readiness-driven work and explicitly split lifecycles
-  // on their existing exec_command/write_stdin handles.
+  // on their existing exec_command or manage_process/interact handles.
   Object.defineProperty(globalThis, "run_command", {
     value: async function run_command(args) {
       if (!args || typeof args !== "object" || nativeIsArray(args))

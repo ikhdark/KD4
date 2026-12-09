@@ -23,12 +23,10 @@ use tokio::time::Instant;
 
 use crate::BuildRouteAwareHttpClientError;
 use crate::ClientRouteClass;
-use crate::HttpClient;
+use crate::client::ResolvedHttpClient;
 use crate::HttpClientBuilder;
 use crate::HttpClientFactory;
-use crate::OutboundProxyPolicy;
 use crate::OutboundProxyRoute;
-use crate::outbound_proxy::ProxyDecisionToken;
 use crate::transport::TransportPreparationPhase;
 use crate::route_aware_redirect::MAX_REDIRECTS;
 use crate::route_aware_redirect::PreparedRedirect;
@@ -50,12 +48,10 @@ pub struct RouteAwareClientPool {
     http_client_factory: HttpClientFactory,
     route_class: ClientRouteClass,
     client_builder: HttpClientBuilder,
-    force_direct: bool,
     clients: RouteClientCache,
 }
 
-/// A transport cache is private to one set of effective client settings. Only
-/// concrete routes enter it; ordered plans are cheap facades over this cache.
+/// Concrete transports are cached only within their effective client settings.
 #[derive(Clone)]
 pub(crate) struct RouteClientCache {
     settings: Arc<RouteClientSettings>,
@@ -70,19 +66,19 @@ struct RouteClientSettings {
 
 #[derive(Debug, Default)]
 struct CachedRouteClients {
-    clients: HashMap<OutboundProxyRoute, HttpClient>,
+    clients: HashMap<OutboundProxyRoute, ResolvedHttpClient>,
     recency: VecDeque<OutboundProxyRoute>,
     builds: HashMap<OutboundProxyRoute, Weak<tokio::sync::Mutex<()>>>,
 }
 
 impl CachedRouteClients {
-    fn get(&mut self, route: &OutboundProxyRoute) -> Option<HttpClient> {
+    fn get(&mut self, route: &OutboundProxyRoute) -> Option<ResolvedHttpClient> {
         let client = self.clients.get(route)?.clone();
         self.touch(route);
         Some(client)
     }
 
-    fn insert(&mut self, route: OutboundProxyRoute, client: HttpClient) {
+    fn insert(&mut self, route: OutboundProxyRoute, client: ResolvedHttpClient) {
         if self.clients.contains_key(&route) {
             self.clients.insert(route.clone(), client);
             self.touch(&route);
@@ -121,12 +117,10 @@ impl RouteClientCache {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Also used for the first route of a synchronously built fixed facade,
-    /// before that private cache is exposed to any requests.
-    pub(crate) fn build_concrete(
+    fn build_concrete(
         &self,
         route: &OutboundProxyRoute,
-    ) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
+    ) -> Result<ResolvedHttpClient, BuildRouteAwareHttpClientError> {
         let settings = &self.settings;
         let client = settings.builder.clone().build_for_resolved_route(
             &settings.factory,
@@ -141,7 +135,7 @@ impl RouteClientCache {
         &self,
         route: &OutboundProxyRoute,
         deadline: Option<Instant>,
-    ) -> Result<HttpClient, RouteAwareRequestError> {
+    ) -> Result<ResolvedHttpClient, RouteAwareRequestError> {
         TransportPreparationPhase::ClientPoolSelection
             .start()
             .observe(self.select_inner(route, deadline))
@@ -152,7 +146,7 @@ impl RouteClientCache {
         &self,
         route: &OutboundProxyRoute,
         deadline: Option<Instant>,
-    ) -> Result<HttpClient, RouteAwareRequestError> {
+    ) -> Result<ResolvedHttpClient, RouteAwareRequestError> {
         let started = std::time::Instant::now();
         check_deadline(deadline)?;
         let build_lock = {
@@ -266,9 +260,6 @@ impl RouteAwareRequestError {
             Self::Route(RouteAwareClientPoolError::Build(
                 BuildRouteAwareHttpClientError::InvalidProxyConfig { .. },
             )) => "local_proxy_configuration",
-            Self::Route(RouteAwareClientPoolError::Build(
-                BuildRouteAwareHttpClientError::OrderedProxyRoutesRequireFacade,
-            )) => "local_proxy_configuration",
             Self::Route(RouteAwareClientPoolError::BuildTask(_)) => "local_client_construction",
             Self::Build(_) => "request_validation",
             Self::UnsupportedRedirectScheme(_) | Self::RedirectRefused | Self::TooManyRedirects => {
@@ -291,6 +282,10 @@ impl RouteAwareRequestError {
             | Self::TooManyRedirects
             | Self::Timeout => None,
         }
+    }
+
+    pub fn is_builder(&self) -> bool {
+        matches!(self, Self::Build(_)) || matches!(self, Self::Request(error) if error.is_builder())
     }
 
     pub fn is_timeout(&self) -> bool {
@@ -411,6 +406,19 @@ impl RouteAwareRequestBuilder {
         self
     }
 
+    pub fn bearer_auth(mut self, token: impl std::fmt::Display) -> Self {
+        if let Ok(request) = &mut self.request {
+            match HeaderValue::from_str(&format!("Bearer {token}")) {
+                Ok(mut value) => {
+                    value.set_sensitive(true);
+                    request.headers_mut().append(http::header::AUTHORIZATION, value);
+                }
+                Err(error) => self.request = Err(RouteAwareRequestError::Build(error.to_string())),
+            }
+        }
+        self
+    }
+
     /// Sets a timeout for the request as a whole.
     ///
     /// The budget starts before outbound-route resolution and covers selecting or constructing a
@@ -517,17 +525,13 @@ impl RouteAwareRequestBuilder {
 }
 
 impl RouteAwareClientPool {
-    /// Effective routing policy shared with non-HTTP transports owned by this pool's component.
+    /// Scoped factory shared with non-HTTP transports owned by this pool's component.
     pub fn http_client_factory(&self) -> &HttpClientFactory {
         &self.http_client_factory
     }
 
     pub(crate) fn configured_timeout(&self) -> Option<Duration> {
         self.client_builder.configured_timeout()
-    }
-
-    pub fn outbound_proxy_policy(&self) -> OutboundProxyPolicy {
-        self.http_client_factory.outbound_proxy_policy()
     }
 
     /// Creates a pool with the shared default HTTP transport settings.
@@ -537,8 +541,6 @@ impl RouteAwareClientPool {
 
     /// Creates a pool that returns redirect responses without following them.
     ///
-    /// This applies both when reqwest owns redirect handling and when the pool follows redirects
-    /// manually so each hop can receive its own proxy-route decision.
     pub fn new_without_redirects(
         http_client_factory: HttpClientFactory,
         route_class: ClientRouteClass,
@@ -597,15 +599,8 @@ impl RouteAwareClientPool {
             http_client_factory,
             route_class,
             client_builder,
-            force_direct: false,
             clients,
         }
-    }
-
-    /// Forces direct routing without native or environment discovery (for sandboxed owners).
-    pub fn with_direct_routing(mut self) -> Self {
-        self.force_direct = true;
-        self
     }
 
     /// Creates a pool with the shared defaults but without URL or response-header diagnostics.
@@ -683,6 +678,13 @@ impl RouteAwareClientPool {
         self.request(Method::GET, url)
     }
 
+    pub fn head<U>(&self, url: U) -> RouteAwareRequestBuilder
+    where
+        U: IntoUrl,
+    {
+        self.request(Method::HEAD, url)
+    }
+
     pub fn post<U>(&self, url: U) -> RouteAwareRequestBuilder
     where
         U: IntoUrl,
@@ -711,17 +713,13 @@ impl RouteAwareClientPool {
         RouteAwareRequestBuilder::new(self.clone(), method, url)
     }
 
-    /// Resolves and caches the concrete transport client for an endpoint URL.
-    ///
-    /// This is intended for higher-level API clients that own request encoding but still need
-    /// the configured outbound-proxy route and thread-scoped transport reuse.
-    pub async fn client_for_url(&self, url: &str) -> Result<HttpClient, RouteAwareRequestError> {
+    /// Prepares a destination asynchronously without exposing a pinned transport.
+    pub async fn client_for_url(&self, url: &str) -> Result<Self, RouteAwareRequestError> {
         validate_request_url(&into_reqwest_url(url)?)?;
-        let (route, _) = self.resolve_route(url, None, None).await?;
-        self.client_for_route(&route, None).await
+        let route = self.resolve_route(url, None).await?;
+        self.clients.select(&route, None).await?;
+        Ok(self.clone())
     }
-
-
 
     async fn send(
         &self,
@@ -748,28 +746,17 @@ impl RouteAwareClientPool {
         // request/body deadline set on the concrete reqwest operation.
         let preparation_deadline = timeout_deadline.into_iter().chain(header_deadline).min();
         let mut redirects = 0;
-        let mut refreshed_failed_route = false;
-        let mut refreshed_route = None;
-        let mut previous_route = None;
         loop {
             check_deadline(preparation_deadline)?;
             let current_url = request.url().clone();
             validate_request_url(&current_url)?;
-            let (current_route, decision) = match refreshed_route.take() {
-                Some(fresh) => fresh,
-                None => self.resolve_route(current_url.as_str(), preparation_deadline, None).await?,
-            };
-            let client = self.client_for_route(&current_route, preparation_deadline).await?;
-            if previous_route
-                .as_ref()
-                .is_some_and(|previous_route| previous_route != &current_route)
-            {
-                request.headers_mut().remove(PROXY_AUTHORIZATION);
-            }
-            previous_route = Some(current_route.clone());
+            let current_route = self.resolve_route(current_url.as_str(), preparation_deadline).await?;
+            let client = self.clients.select(&current_route, preparation_deadline).await?;
+            // Only the transport may inject credentials from the selected proxy
+            // authority. Caller headers cannot attest where they would be safe.
+            request.headers_mut().remove(PROXY_AUTHORIZATION);
             let redirect_state = follows_redirects_manually
                 .then(|| PreparedRedirect::capture(&request));
-            let route_replay = (!refreshed_failed_route).then(|| request.try_clone()).flatten();
             // Only final headers are recorded by the owning transport boundary.
             // Every concrete physical attempt is admitted after preparation.
             check_deadline(preparation_deadline)?;
@@ -778,34 +765,6 @@ impl RouteAwareClientPool {
             let response = match response {
                 Ok(response) => response,
                 Err(RouteAwareRequestError::Request(error)) => {
-                    // is_connect proves this hop failed before HTTP dispatch.
-                    // Retain permanent TLS/configuration errors for the caller.
-                    // Refresh OS/PAC authority once after a network change, and
-                    // retry only a different route with a replayable body.
-                    if error.is_connect()
-                        && !crate::is_permanent_connection_error(&error)
-                        && !refreshed_failed_route
-                        && !self.force_direct
-                        && self.http_client_factory.outbound_proxy_policy()
-                            == OutboundProxyPolicy::RespectSystemProxy
-                    {
-                        refreshed_failed_route = true;
-                        if let Some(replay) = route_replay {
-                            let fresh = self.resolve_route(
-                                current_url.as_str(),
-                                preparation_deadline,
-                                decision,
-                            ).await?;
-                            if fresh.0 != current_route {
-                                refreshed_route = Some(fresh);
-                                request = replay;
-                                continue;
-                            }
-                        } else if let Some(decision) = decision {
-                            self.http_client_factory
-                                .invalidate_cached_proxy_route_if_current(decision);
-                        }
-                    }
                     if follows_redirects_manually {
                         client.log_error_summary(&request_method, &request_url, &error);
                     } else {
@@ -869,23 +828,15 @@ impl RouteAwareClientPool {
         &self,
         request_url: &str,
         deadline: Option<Instant>,
-        failed_decision: Option<ProxyDecisionToken>,
-    ) -> Result<(OutboundProxyRoute, Option<ProxyDecisionToken>), RouteAwareRequestError> {
+    ) -> Result<OutboundProxyRoute, RouteAwareRequestError> {
         let start = std::time::Instant::now();
         let result = TransportPreparationPhase::ProxyResolution
             .start()
             .observe(async {
                 check_deadline(deadline)?;
-                if self.force_direct {
-                    return Ok((OutboundProxyRoute::Direct, None));
-                }
-                if let Some(decision) = failed_decision {
-                    self.http_client_factory.invalidate_cached_proxy_route_if_current(decision);
-                }
                 self.http_client_factory
                     .resolve_proxy_route_with_deadline(request_url.to_string(), deadline)
                     .await
-                    .map(|(route, token)| (route, Some(token)))
                     .map_err(|error| {
                         if error.kind() == io::ErrorKind::TimedOut {
                             RouteAwareRequestError::Timeout
@@ -895,39 +846,21 @@ impl RouteAwareClientPool {
                     })
             })
             .await;
-        if let Ok((route, _)) = &result {
+        if let Ok(route) = &result {
             tracing::debug!(
                 event.name = "codex.http.proxy_resolution",
-                policy = ?self.http_client_factory.outbound_proxy_policy(),
                 route = ?route,
                 destination_port = reqwest::Url::parse(request_url).ok().and_then(|url| url.port_or_known_default()),
                 duration_us = start.elapsed().as_micros() as u64,
-                refreshed = failed_decision.is_some(),
                 provenance = "route_resolver_boundary",
             );
         }
         result
     }
 
-    async fn client_for_route(
-        &self,
-        route: &OutboundProxyRoute,
-        deadline: Option<Instant>,
-    ) -> Result<HttpClient, RouteAwareRequestError> {
-        let OutboundProxyRoute::Fallback { routes } = route else {
-            return self.clients.select(route, deadline).await;
-        };
-        let (primary, remaining) = crate::client_builder::split_fallback_routes(
-            routes, self.route_class,
-        ).map_err(RouteAwareClientPoolError::Build)?;
-        let client = self.clients.select(primary, deadline).await?;
-        Ok(client.with_fallbacks(
-            primary, remaining, self.clients.clone(), self.client_builder.configured_timeout(),
-        ))
-    }
 }
 
-fn into_reqwest_url(url: impl IntoUrl) -> reqwest::Result<reqwest::Url> {
+pub(crate) fn into_reqwest_url(url: impl IntoUrl) -> reqwest::Result<reqwest::Url> {
     url.into_url()
 }
 

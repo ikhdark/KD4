@@ -7,24 +7,15 @@ use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-const SHELL_SCRIPT_DESCRIPTION: &str = "Explicit source for the selected shell (the session default when omitted), for pipelines, redirection, expansion, compound statements, or builtins. Use `program`/`args` for executables; never concatenate executable arguments into shell source.";
-const EXECUTABLE_DESCRIPTION: &str = "Executable to launch directly through the existing process owner with `args`; shell builtins and Windows batch files require explicit shell source instead. Prefer this for executables. Normal approval and policy checks still apply.";
+const SHELL_SCRIPT_DESCRIPTION: &str = "Explicit source for the environment's PowerShell 7 executable, for pipelines, redirection, expansion, compound statements, or builtins. Use `program`/`args` for executables; never concatenate executable arguments into shell source.";
+const EXECUTABLE_DESCRIPTION: &str = "Executable to launch directly through the existing process owner with `args`; PowerShell cmdlets and Windows batch files require explicit PowerShell source instead. Prefer this for executables. Normal approval and policy checks still apply.";
 const ARGUMENTS_DESCRIPTION: &str = "Literal arguments for `program`, excluding the program name. Pass each argument separately without shell quoting; the process owner handles Windows argument serialization. Shell operators and expansions remain literal data unless a shell is explicitly invoked.";
 
 const DEPENDENT_LAUNCH_GUIDANCE: &str = "For dependent launches, require successful prerequisite receipts (Code Mode: declare run_graph deps or check receipts before calling). A failed required patch, build or configuration change blocks its workload. Verify the selected entrypoint or executable contains the safeguard. Resolve explicit config path/home overrides and the selected process's effective environment before probing default homes. Model access, offline operation and disposable homes do not authorize provisioning or account, firewall, ACL, proxy or trust changes. If setup is prohibited, stop the dependent launch; do not change routes.";
 
-fn shell_parameter() -> JsonSchema {
-    JsonSchema::string(Some("Shell executable for this command only (pwsh.exe, powershell.exe, or cmd.exe, including an explicit path). Omit to use the session default. No session or machine configuration is changed. Invalid selections fail without falling back; not valid with program/args.".into()))
-}
-
-fn login_parameter(allow_login_shell: bool, allow_argv_false: bool) -> JsonSchema {
-    let scope = if allow_argv_false {
-        "With program/args, false is an accepted no-op; true requires a shell script."
-    } else {
-        "Shell-script startup semantics only; omit this field with program/args, including login=false."
-    };
+fn login_parameter(allow_login_shell: bool) -> JsonSchema {
     JsonSchema::boolean(Some(format!(
-        "{scope} PowerShell: true loads profiles; false adds -NoProfile. cmd.exe always uses /d /c (AutoRun disabled); login=true is unsupported. Defaults to {allow_login_shell}; true is allowed only when login shells are permitted. Final shell executable/startup_flags/profile_loading appear in environment_receipt."
+        "With program/args, false is an accepted no-op; true requires a shell script. PowerShell 7: true loads profiles; false adds -NoProfile. Defaults to {allow_login_shell}; true is allowed only when login shells are permitted. Final shell executable/startup_flags/profile_loading appear in environment_receipt."
     )))
 }
 
@@ -36,10 +27,7 @@ fn bounded_integer(description: String, minimum: u64, maximum: u64) -> JsonSchem
     }
 }
 
-fn command_parameters_schema(
-    properties: BTreeMap<String, JsonSchema>,
-    script_field: &str,
-) -> JsonSchema {
+fn command_parameters_schema(properties: BTreeMap<String, JsonSchema>) -> JsonSchema {
     // The runtime decoder (`CommandInvocation::from_parts`) infers the branch
     // from whichever command field is populated, so `kind` only ever restates
     // what the arguments already say. Advertising it made every call carry a
@@ -48,7 +36,7 @@ fn command_parameters_schema(
     // leave conflicting combinations to the decoder's field-level messages.
     JsonSchema {
         any_of: Some(
-            [script_field, "program", "script_body"]
+            ["cmd", "program", "script_body"]
                 .into_iter()
                 .map(|field| JsonSchema {
                     required: Some(vec![field.to_string()]),
@@ -73,22 +61,19 @@ fn stall_timeout_schema() -> JsonSchema {
 
 fn quiet_on_success_schema() -> JsonSchema {
     JsonSchema::boolean(Some(
-        "Opt in to a compact, explicit success receipt only after exit code 0, complete capture and recoverable output. Defaults to false. Failures, signals, running/unknown outcomes and retention failures keep normal diagnostics. Applies to this call only; request it again on write_stdin when collecting a long-running command.".to_string(),
+        "Opt in to a compact, explicit success receipt only after exit code 0, complete capture and recoverable output. Defaults to false. Failures, signals, running/unknown outcomes and retention failures keep normal diagnostics. Applies to this call only; request it again on manage_process/interact when collecting a long-running command.".to_string(),
     ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandToolOptions {
     pub allow_login_shell: bool,
-    pub exec_permission_approvals_enabled: bool,
 }
 
 
 
 pub(crate) fn create_exec_command_tool_for_policy(
     options: CommandToolOptions,
-    include_environment_id: bool,
-    include_shell_parameter: bool,
     allow_escalated_sandbox_permissions: bool,
 ) -> ToolSpec {
     let mut properties = BTreeMap::from([
@@ -112,7 +97,7 @@ pub(crate) fn create_exec_command_tool_for_policy(
         (
             "script_body".to_string(),
             JsonSchema::string(Some(
-                "Explicit PowerShell source that Codex encodes at runtime. Prefer this for multiline PowerShell; use `program`/`args` for executables."
+                "Explicit PowerShell 7 source that Codex encodes at runtime, for multiline scripts or nested quoting. Use `program`/`args` for executables."
                     .to_string(),
             )),
         ),
@@ -146,7 +131,7 @@ pub(crate) fn create_exec_command_tool_for_policy(
         ),
         (
             "pipe_stdin".to_string(),
-            JsonSchema::boolean(Some("Keep piped stdin open for write_stdin; requires tty=false. Defaults to false (immediate EOF). Finish input with write_stdin close_stdin=true, not a terminal control character.".into())),
+            JsonSchema::boolean(Some("Keep piped stdin open for manage_process/interact; requires tty=false. Defaults to false (immediate EOF). Finish input with manage_process/interact close_stdin=true, not a terminal control character.".into())),
         ),
         ("stall_timeout_ms".to_string(), stall_timeout_schema()),
         ("artifact_only_on_success".into(), JsonSchema::boolean(Some("Code Mode: omit inline streams only for completely retained terminal success. Otherwise return the ordinary receipt.".into()))),
@@ -154,7 +139,7 @@ pub(crate) fn create_exec_command_tool_for_policy(
         (
             "yield_time_ms".to_string(),
             bounded_integer(
-                format!("Wait before yielding output; inside `exec`, noninteractive commands default to {} ms so the host finishes them without model polling (a plain rg search returns its live handle and partial output after {} ms), so omit it unless the command must outlive the cell. To overlap it with other work, start it alongside the other calls with Promise.all in the same cell, and shorten the wait only when the command must outlive the cell. Otherwise defaults to 30000 ms for recognized validation, build, install, and discovery commands (including command chains), and 2000 ms for other commands ({} ms for interactive commands inside `exec`). Explicit values are clamped to 250-{} ms. On Windows, the first command in an environment may wait up to {} ms despite a shorter request, only while it has shown no output or is still printing; a command that finished, or went quiet after output, returns at the requested time. Nested calls may yield up to 2000 ms before their wrapper deadline to return a live session handle.", super::unified_exec::NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS, super::unified_exec::NESTED_SEARCH_EXEC_YIELD_TIME_MS, super::unified_exec::NESTED_EXEC_YIELD_TIME_MS, crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS, crate::unified_exec::WINDOWS_INITIAL_EXEC_YIELD_TIME_FLOOR_MS),
+                format!("Wait before yielding output; inside `exec`, noninteractive commands default to {} ms so the host finishes them without model polling (a plain rg search returns its live handle and partial output after {} ms), so omit it unless the command must outlive the cell. To overlap it with other work, start it alongside the other calls with Promise.all in the same cell, and shorten the wait only when the command must outlive the cell. Otherwise defaults to 30000 ms for recognized validation, build, install, and discovery commands (including command chains), and 2000 ms for other commands ({} ms for interactive commands inside `exec`). Explicit values are clamped to 250-{} ms. On Windows, the session's first command may wait up to {} ms despite a shorter request, only while it has shown no output or is still printing; a command that finished, or went quiet after output, returns at the requested time. Nested calls may yield up to 2000 ms before their wrapper deadline to return a live session handle.", super::unified_exec::NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS, super::unified_exec::NESTED_SEARCH_EXEC_YIELD_TIME_MS, super::unified_exec::NESTED_EXEC_YIELD_TIME_MS, crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS, crate::unified_exec::WINDOWS_INITIAL_EXEC_YIELD_TIME_FLOOR_MS),
                 crate::unified_exec::MIN_YIELD_TIME_MS,
                 crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS,
             ),
@@ -166,73 +151,26 @@ pub(crate) fn create_exec_command_tool_for_policy(
                 0, usize::MAX as u64),
         ),
     ]);
-    if include_shell_parameter {
-        properties.insert("shell".to_string(), shell_parameter());
-    }
     properties.insert(
         "login".to_string(),
-        login_parameter(options.allow_login_shell, true),
+        login_parameter(options.allow_login_shell),
     );
-    if include_environment_id {
-        properties.insert(
-            "environment_id".to_string(),
-            JsonSchema::string(Some(
-                "Environment id from <environment_context>. Omit to use the primary environment."
-                    .to_string(),
-            )),
-        );
-    }
     properties.extend(create_approval_parameters(
-        options.exec_permission_approvals_enabled,
         allow_escalated_sandbox_permissions,
     ));
     ToolSpec::Function(ResponsesApiTool {
         name: "exec_command".to_string(),
         description: format!(
-            "Runs an executable through `program`/`args`, or explicit shell source through `cmd` or `script_body`, returning output or a session ID for ongoing interaction. Resume a returned session_id with write_stdin; do not restart the command while it is live or its effects are uncertain.\n\n{}\n\n{}\n\n{}",
+            "Runs an executable through `program`/`args`, or explicit PowerShell 7 source through `cmd` or `script_body`, returning output or a session ID for ongoing interaction. Resume a returned session_id with manage_process/interact; do not restart the command while it is live or its effects are uncertain.\n\n{}\n\n{}\n\n{}",
             rg_search_admission_guidance(),
             filesystem_safety_guidance(),
             DEPENDENT_LAUNCH_GUIDANCE,
         ),
         strict: false,
         defer_loading: None,
-        parameters: command_parameters_schema(properties, "cmd"),
+        parameters: command_parameters_schema(properties),
         output_schema: Some(unified_exec_output_schema().into()),
     })
-}
-
-#[expect(
-    clippy::expect_used,
-    reason = "create_exec_command_tool_for_policy always constructs command properties containing cmd"
-)]
-pub(crate) fn create_foreign_shell_command_tool(
-    options: CommandToolOptions,
-    allow_escalated_sandbox_permissions: bool,
-) -> ToolSpec {
-    let ToolSpec::Function(mut tool) = create_exec_command_tool_for_policy(
-        options,
-        false,
-        true,
-        allow_escalated_sandbox_permissions,
-    ) else {
-        unreachable!("exec_command has a function schema")
-    };
-    tool.name = "shell_command".to_string();
-    tool.description = tool.description.replace("`cmd`", "`command`");
-    let mut properties = tool
-        .parameters
-        .properties
-        .take()
-        .expect("command properties");
-    let command = properties.remove("cmd").expect("script command");
-    properties.insert("command".to_string(), command);
-    for property in properties.values_mut() {
-        if let Some(description) = &mut property.description {
-            *description = description.replace("`cmd`", "`command`");
-        }
-    }
-    tool.parameters = command_parameters_schema(properties, "command");
-    ToolSpec::Function(tool)
 }
 
 fn process_output_cursor_schema() -> JsonSchema {
@@ -375,7 +313,7 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
     ToolSpec::Function(ResponsesApiTool {
         name: "write_stdin".to_string(),
         description:
-            "Writes characters to an existing unified exec session and returns recent output. Use only a session_id returned by exec_command or its shell_command compatibility route. Inspect session_capabilities first: send characters only with stdin=true, Ctrl-C by sending `chars: \"\\u0003\"` only when session_capabilities.interrupt=true, and empty input to poll with polling=true. `interrupt` is a returned capability, not an input parameter. Use terminate=true with empty chars to stop a process when session_capabilities.cancellation=true, including non-PTY Windows sessions. Stop when no session_id is returned. Poll again only for an identified pending transition; do not restart the command while it is live or its effects are uncertain."
+            "Writes characters to an existing unified exec session and returns recent output. Use only a session_id returned by exec_command. Inspect session_capabilities first: send characters only with stdin=true, Ctrl-C by sending `chars: \"\\u0003\"` only when session_capabilities.interrupt=true, and empty input to poll with polling=true. `interrupt` is a returned capability, not an input parameter. Use terminate=true with empty chars to stop a process when session_capabilities.cancellation=true, including non-PTY Windows sessions. Stop when no session_id is returned. Poll again only for an identified pending transition; do not restart the command while it is live or its effects are uncertain."
                 .to_string(),
         strict: false,
         defer_loading: None,
@@ -426,7 +364,7 @@ fn process_status_output_schema() -> Value {
 fn process_event_output_schema() -> Value {
     json!({
         "type":"object",
-        "description":"Read-only conditional observation, not command completion collection. Retained stdout/stderr are replayed unless event_filter.after is supplied, then only new bytes are examined. Reuse output_cursor as after to avoid old matches across waits; a split literal ending after the cursor still matches. No normal output is consumed. Exit/failure always end the wait, even without a match; a literal wait first drains output still open at exit, up to the timeout. history_complete=false means bytes a literal wait would examine were lost, or output was still open. At most 20 events and 16 literals (256 UTF-8 bytes each); failure messages cap at 1024 Unicode characters. Collect final output with ordinary write_stdin.",
+        "description":"Read-only conditional observation, not command completion collection. Retained stdout/stderr are replayed unless event_filter.after is supplied, then only new bytes are examined. Reuse output_cursor as after to avoid old matches across waits; a split literal ending after the cursor still matches. No normal output is consumed. Exit/failure always end the wait, even without a match; a literal wait first drains output still open at exit, up to the timeout. history_complete=false means bytes a literal wait would examine were lost, or output was still open. At most 20 events and 16 literals (256 UTF-8 bytes each); failure messages cap at 1024 Unicode characters. Collect final output with ordinary manage_process/interact.",
         "properties":{
             "session_id":{"type":"integer"}, "incarnation":{"type":"string"},
             "exit_status":{"enum":["exited","timed_out","unavailable","not_observed"], "description":"Confirmed process exit, subscription timeout, unavailable lifecycle ownership/evidence, or a literal event without confirmed exit. Exit does not certify command success or output delivery."},
@@ -449,99 +387,6 @@ fn process_event_output_schema() -> Value {
         },
         "required":["session_id","incarnation","exit_status","subscription_closed","subscription_end","history_complete","output_cursor","events"],
         "additionalProperties":false
-    })
-}
-
-pub(crate) fn create_shell_command_tool_for_policy(
-    options: CommandToolOptions,
-    allow_escalated_sandbox_permissions: bool,
-) -> ToolSpec {
-    let mut properties = BTreeMap::from([
-        ("quiet_on_success".to_string(), quiet_on_success_schema()),
-        (
-            "command".to_string(),
-            JsonSchema::string(Some(SHELL_SCRIPT_DESCRIPTION.to_string())),
-        ),
-        (
-            "program".to_string(),
-            JsonSchema::string(Some(
-                EXECUTABLE_DESCRIPTION.to_string(),
-            )),
-        ),
-        (
-            "args".to_string(),
-            JsonSchema::array(
-                JsonSchema::string(/*description*/ None),
-                Some(ARGUMENTS_DESCRIPTION.to_string()),
-            ),
-        ),
-        (
-            "script_body".to_string(),
-            JsonSchema::string(Some(
-                "Explicit PowerShell source that Codex encodes at runtime. Prefer this for multiline PowerShell; use `program`/`args` for executables."
-                    .to_string(),
-            )),
-        ),
-        (
-            "workdir".to_string(),
-            JsonSchema::string(Some(
-                "Working directory; defaults to the session cwd, so omit it when working there.".to_string(),
-            )),
-        ),
-        (
-            "max_output_tokens".to_string(),
-            bounded_integer(
-                format!(
-                    "Output token budget. {}; larger requests may be capped by policy. Zero requests a zero-token text budget; command lifecycle and recovery metadata are still returned.",
-                    adaptive_output_budget_description()
-                ),
-                0,
-                usize::MAX as u64,
-            ),
-        ),
-        (
-            "timeout_ms".to_string(),
-            bounded_integer(
-                "Maximum command runtime. Defaults to 300000 ms for recognized validation commands and 10000 ms otherwise. This is a hard deadline; use exec_command for resumable long-running work. Zero sets an immediate deadline; it does not disable the timeout.".to_string(),
-                0,
-                u64::MAX,
-            ),
-        ),
-        (
-            "stall_timeout_ms".to_string(),
-            bounded_integer(
-                format!(
-                    "Maximum time without stdout or stderr before cancelling the command. Defaults to {} ms for ordinary commands; recognized validation commands disable this default. Set zero to disable this silence timeout; timeout_ms still applies. This native route does not return a resumable session; use exec_command for a non-terminating stall observation.",
-                    crate::exec::DEFAULT_COMMAND_STALL_TIMEOUT_MS,
-                ),
-                0,
-                u64::MAX,
-            ),
-        ),
-    ]);
-    properties.insert("shell".to_string(), shell_parameter());
-    properties.insert(
-        "login".to_string(),
-        login_parameter(options.allow_login_shell, false),
-    );
-    properties.extend(create_approval_parameters(
-        options.exec_permission_approvals_enabled,
-        allow_escalated_sandbox_permissions,
-    ));
-
-    let description = format!(
-        "Runs an executable through `program`/`args`, or explicit shell source through `command` or `script_body`, and returns its output. The native route returns text with command status and output, or structured validation evidence, without a resumable session_id. Use max_output_tokens to request a smaller output budget; larger requests are capped by policy. Use syntax supported by the selected shell for explicit shell source.\n\n{}\n\n{}",
-        rg_search_admission_guidance(),
-        filesystem_safety_guidance(),
-    );
-
-    ToolSpec::Function(ResponsesApiTool {
-        name: "shell_command".to_string(),
-        description,
-        strict: false,
-        defer_loading: None,
-        parameters: command_parameters_schema(properties, "command"),
-        output_schema: None,
     })
 }
 
@@ -865,7 +710,7 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": u32::MAX,
-                        "description": "Present while the process runs, or after exit while output remains unread: pass the whole result to await_command, or use it with write_stdin."
+                        "description": "Present while the process runs, or after exit while output remains unread: pass the whole result to await_command, or use it with manage_process/interact."
                     },
                     "recovery": {
                         "type": "object",
@@ -888,13 +733,11 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
 }
 
 fn create_approval_parameters(
-    _exec_permission_approvals_enabled: bool,
     allow_escalated_sandbox_permissions: bool,
 ) -> BTreeMap<String, JsonSchema> {
     // KD4 runs every command with full access, so per-command sandbox
-    // overrides and additional-permission requests are not advertised. Legacy
-    // values are still accepted by the argument decoders and ignored. Approval
-    // hints remain when the active policy can prompt for a command.
+    // overrides and additional-permission requests are not advertised.
+    // Approval hints remain when the active policy can prompt for a command.
     if !allow_escalated_sandbox_permissions {
         return BTreeMap::new();
     }
@@ -923,7 +766,7 @@ fn windows_shell_guidance() -> &'static str {
     r#"Filesystem safety: keep destructive operations in one shell, resolve recursive delete or move targets inside the intended directory first, and avoid unresolved variables or globs.
 
 Windows safety rules (apply when executing in a Windows environment, regardless of the host OS):
-- PowerShell and cmd do not expand wildcard paths for native `rg`. Search a literal parent directory with `--glob` instead, for example `rg -n "default_prompt:" skills --glob "**/agents/openai.yaml"`.
+- PowerShell does not expand wildcard paths for native `rg`. Search a literal parent directory with `--glob` instead, for example `rg -n "default_prompt:" skills --glob "**/agents/openai.yaml"`.
 - PowerShell `foreach` statements cannot feed a pipeline directly. Collect first: `$rows = foreach ($item in $items) { $item }; $rows | Out-String`.
 - In a multi-step PowerShell script, a failed native command or non-terminating cmdlet error does not stop later steps, and a final zero exit does not prove earlier ones succeeded: use `-ErrorAction Stop` on required cmdlets and check `$LASTEXITCODE` before dependent steps. Guard genuinely optional paths explicitly rather than ignoring required failures. A single command needs no guard; exit_code reports it.
 - For multiline Python or other interpreter code, pass it as one literal argument (`program` with `args:["-c", code]`), which needs no shell quoting. In shell source, prefer a literal PowerShell here-string piped to the selected interpreter's stdin over nested `-c` quoting. Keep diagnostic projections in named steps rather than deeply nested expressions.
@@ -953,12 +796,12 @@ fn filesystem_safety_guidance() -> &'static str {
 /// resolve_tool serves as sections.
 pub(crate) fn eager_exec_command_description(windows_environment: bool) -> String {
     let windows = if windows_environment {
-        "\nWindows: PowerShell and cmd do not expand wildcards for native `rg`, so use --glob. Use `-LiteralPath` for deletes and moves, and `Start-Process -WindowStyle Hidden` for background helpers. Pass multiline interpreter code as one literal argument: `program` with `args:[\"-c\", code]`. In a multi-step PowerShell script a failed native command does not stop later steps: check `$LASTEXITCODE` before dependent steps. A single command needs no guard; exit_code reports it."
+        "\nWindows: PowerShell does not expand wildcards for native `rg`, so use --glob. Use `-LiteralPath` for deletes and moves, and `Start-Process -WindowStyle Hidden` for background helpers. Pass multiline interpreter code as one literal argument: `program` with `args:[\"-c\", code]`. In a multi-step PowerShell script a failed native command does not stop later steps: check `$LASTEXITCODE` before dependent steps. A single command needs no guard; exit_code reports it."
     } else {
         ""
     };
     format!(
-        "Runs an executable through `program`/`args`, or explicit shell source through `cmd` or `script_body`, and returns when it finishes; one that outlives its wait returns a live session_id, which can remain after process exit while output is unread. A silence observation can return earlier: ordinary commands default to 60000 ms without stdout/stderr; recognized validation commands disable that default. This observation does not terminate the process. Do not restart a command while it is live or its effects are uncertain.\nWith a live session_id: `await await_command(r)` collects it to completion. To interact with the same live handle, use `await tools.write_stdin({{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, ...}})`: chars sends input, empty chars with yield_time_ms polls, terminate:true requests owned cancellation (shutdown_confirmed is the owner disposition, not proof of descendant cleanup; see write_stdin section `shutdown`), and event_filter:{{contains:[\"READY\"],timeout_ms:5000}} waits for a literal. In event_filter mode omit input, yield and output-budget options; inspect subscription_end, exit_status, events, history_complete and output_cursor, not output/exit_code. A subscription timeout does not settle the command. Collect final output with ordinary write_stdin. Stop ordinary polling when a result has no session_id.\nSearch: read a known path directly. Find unknown filenames with `rg --files <literal-root> --glob '<pattern>'`, then use the returned paths; `rg -l` lists matching files and scoped `rg -n` shows matches. rg skips hidden and ignored files unless told otherwise; exit 1 means no matches, 2 a failed search. Prefer read_file selectors over shell paging.\nFilesystem safety: keep destructive operations in one shell, resolve recursive delete or move targets inside the intended directory first, and avoid unresolved variables or globs.{windows}\n{DEPENDENT_LAUNCH_GUIDANCE}\nThis covers launches, polling, readiness, cancellation and resume with no contract lookup; for piped input launch with pipe_stdin:true and a short yield, send chars with stdin capability (use acknowledge_only:true if output requires EOF), then close separately with close_stdin:true and empty chars on the same close-capable handle (details: exec_command `piped_input`; write_stdin `stdin_acknowledgement` and `pipe_eof`). For exact stdout/stderr and completeness fields, ask either tool for `separate_streams`. For observation-only waits or status, see write_stdin sections `event_filter` / `event_result` and `status_only` / `status_result`; retained-output identity, capture and delivery: `resolve_tool(\"exec_command\").section(\"output_custody\")`. For tty, login and stall_timeout_ms use `section(\"arguments\")`."
+        "Runs an executable through `program`/`args`, or explicit PowerShell 7 source through `cmd` or `script_body`, and returns when it finishes; one that outlives its wait returns a live session_id, which can remain after process exit while output is unread. A silence observation can return earlier: ordinary commands default to 60000 ms without stdout/stderr; recognized validation commands disable that default. This observation does not terminate the process. Do not restart a command while it is live or its effects are uncertain.\nWith a live session_id: `await await_command(r)` collects it to completion. To interact with the same live handle, use `await tools.manage_process({{operation:\"interact\", arguments:{{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, ...}}}})`: chars sends input, empty chars with yield_time_ms polls, terminate:true requests owned cancellation (shutdown_confirmed is the owner disposition, not proof of descendant cleanup; see the `interact` shutdown contract), and event_filter:{{contains:[\"READY\"],timeout_ms:5000}} waits for a literal. In event_filter mode omit input, yield and output-budget options; inspect subscription_end, exit_status, events, history_complete and output_cursor, not output/exit_code. A subscription timeout does not settle the command. Collect final output with ordinary process interaction. Stop ordinary polling when a result has no session_id.\nSearch: read a known path directly. Find unknown filenames with `rg --files <literal-root> --glob '<pattern>'`, then use the returned paths; `rg -l` lists matching files and scoped `rg -n` shows matches. rg skips hidden and ignored files unless told otherwise; exit 1 means no matches, 2 a failed search. Prefer read_file selectors over shell paging.\nFilesystem safety: keep destructive operations in one shell, resolve recursive delete or move targets inside the intended directory first, and avoid unresolved variables or globs.{windows}\n{DEPENDENT_LAUNCH_GUIDANCE}\nThis covers launches, polling, readiness, cancellation and resume with no contract lookup; for piped input launch with pipe_stdin:true and a short yield, send chars with stdin capability (use acknowledge_only:true if output requires EOF), then close separately with close_stdin:true and empty chars on the same close-capable handle (details: exec_command `piped_input`; `manage_process` operation `interact`). For exact stdout/stderr and completeness fields, ask either tool for `separate_streams`. For observation-only waits or status, see the `manage_process` `interact` contract; retained-output identity, capture and delivery: `resolve_tool(\"exec_command\").section(\"output_custody\")`. For tty, login and stall_timeout_ms use `section(\"arguments\")`."
     )
 }
 

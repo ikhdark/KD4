@@ -169,14 +169,10 @@ impl LocalAgentTaskStore {
         if criteria.next().is_some() {
             return Err(invalid("criterion is ambiguous in the current attempt contract"));
         }
-        let requirement = criterion
-            .evidence_policy
-            .as_ref()
-            .filter(|policy| {
-                policy.kind == CriterionEvidenceRequirement::SourceInspection
-                    && policy.freshness == EvidenceFreshness::Current
-            })
-            .and_then(|policy| policy.required_evidence.as_ref())
+        let policy = &criterion.evidence_policy;
+        let requirement = policy.required_evidence.as_ref()
+            .filter(|_| policy.kind == CriterionEvidenceRequirement::SourceInspection
+                && policy.freshness == EvidenceFreshness::Current)
             .ok_or_else(|| invalid("plan worker proof requires current source_inspection evidence"))?;
         let mut results = receipt
             .criterion_results
@@ -337,9 +333,9 @@ impl AcceptanceSubscription {
             }
             let criteria = effective_criteria(&assignment, attempt.amendment.as_ref());
             for id in &target.criterion_ids {
-                if !criteria.iter().any(|criterion| criterion.id == *id && criterion.evidence_policy.is_some()) {
+                if !criteria.iter().any(|criterion| criterion.id == *id) {
                     return Err(StoreError::InvalidAssignment(format!(
-                        "acceptance criterion {id:?} must exist and have an explicit evidence policy"
+                        "acceptance criterion {id:?} is not in the current attempt contract"
                     )));
                 }
             }

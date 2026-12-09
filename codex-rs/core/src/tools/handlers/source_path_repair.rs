@@ -1,7 +1,6 @@
 //! Reconcile operation-local dependencies using guarded native patches.
 //!
-//! The native patch owner, including shell-intercepted patches, runs this
-//! automatically before publishing its result. Explicit moves and unique,
+//! The native patch owner runs this automatically before publishing its result. Explicit moves and unique,
 //! nonempty byte-identical add/delete pairs prove file transitions. A directory
 //! redirect requires a checkout inventory proving the corresponding complete
 //! subtree transition. Only unambiguous checkout-local text references are
@@ -34,7 +33,6 @@ use std::time::Duration;
 
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
-use codex_apply_patch::MaybeApplyPatchVerified;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use serde_json::json;
@@ -196,7 +194,7 @@ pub(super) async fn prepare(
         biased;
         _ = cancellation.cancelled() => Err("turn cancelled before reconciliation"),
         analysis = tokio::time::timeout(NATIVE_DEADLINE, async {
-            let root = checkout(&action, ctx, environment).await?;
+            let root = checkout(&action, ctx).await?;
             let impact = transitions::derive(&root, &action, managed)?;
             Ok((root, impact))
         }) => analysis.unwrap_or(Err("checkout or operation analysis timed out")),
@@ -325,7 +323,6 @@ fn has_patch_pre_hook(ctx: &ToolCtx) -> bool {
     let hooks = ctx.session.hooks();
     let handler = match ctx.tool_name.to_string().as_str() {
         "exec_command" => HookToolName::exec_command(),
-        "shell_command" => HookToolName::shell_command(),
         "apply_patch" => HookToolName::apply_patch(),
         _ => HookToolName::bash(),
     };
@@ -337,12 +334,10 @@ fn has_patch_pre_hook(ctx: &ToolCtx) -> bool {
 async fn checkout(
     action: &ApplyPatchAction,
     ctx: &ToolCtx,
-    environment: &TurnEnvironment,
 ) -> Result<PathBuf, &'static str> {
     let turn = &ctx.turn;
     let policy = turn.file_system_sandbox_policy();
     if !cfg!(windows)
-        || environment.environment.is_remote()
         || !policy.has_full_disk_read_access()
         || matches!(
             turn.permission_profile(),
@@ -413,10 +408,8 @@ async fn plan(
 ) -> Result<(Option<ApplyPatchAction>, bool), &'static str> {
     let turn = &ctx.turn;
     let policy = turn.file_system_sandbox_policy();
-    // The planner is a local read-only child, not a route around executor
-    // visibility or a way to launch host code on a remote turn's behalf.
+    // The planner is a local read-only child, not a route around executor visibility.
     if !cfg!(windows)
-        || environment.environment.is_remote()
         || !policy.has_full_disk_read_access()
         || matches!(
             turn.permission_profile(),
@@ -428,7 +421,6 @@ async fn plan(
     let hooks = ctx.session.hooks();
     let handler = match ctx.tool_name.to_string().as_str() {
         "exec_command" => HookToolName::exec_command(),
-        "shell_command" => HookToolName::shell_command(),
         "apply_patch" => HookToolName::apply_patch(),
         _ => HookToolName::bash(),
     };
@@ -585,11 +577,8 @@ async fn append_edits(
 ) -> Result<ApplyPatchAction, &'static str> {
     let turn = &ctx.turn;
     let policy = turn.file_system_sandbox_policy();
-    let sandbox = turn.file_system_sandbox_context(None, environment.cwd());
-    let permission_cwd = environment
-        .cwd()
-        .to_abs_path()
-        .map_err(|_| "local environment working directory unavailable")?;
+    let sandbox = codex_file_system::FileSystemSandboxContext::default();
+    let permission_cwd = environment.native_cwd();
     let write_access = policy.prepare_access_with_cwd(permission_cwd.as_path());
     let fs = environment.environment.get_filesystem();
     let case = inventory::CaseKeys::new(root);
@@ -687,7 +676,7 @@ async fn append_edits(
             .map_err(|_| "cannot encode repair patch")?;
         }
     }
-    if !ApplyPatchRuntime::automatic_updates_authorized(ctx, environment, endpoints).await {
+    if !ApplyPatchRuntime::automatic_updates_authorized(ctx, endpoints).await {
         return Err("repair endpoints are outside the active assignment");
     }
 
@@ -696,8 +685,8 @@ async fn append_edits(
         .trim_end()
         .strip_suffix("\n*** End Patch")
         .ok_or("patch cannot be extended")?;
-    // Native revision guards belong after the submitted header (including
-    // environment and any user guards), but before the first file hunk.
+    // Native revision guards belong after the submitted header and any user
+    // guards, but before the first file hunk.
     let mut hunk_start = 0;
     for line in body.split_inclusive('\n') {
         if ["*** Add File: ", "*** Delete File: ", "*** Update File: "]
@@ -718,7 +707,7 @@ async fn append_edits(
     let verified =
         codex_apply_patch::verify_apply_patch_args(args, &action.cwd, fs.as_ref(), Some(&sandbox))
             .await;
-    let MaybeApplyPatchVerified::Body(candidate) = verified else {
+    let Ok(candidate) = verified else {
         return Err("repair guards or native patch verification did not match");
     };
     if !action

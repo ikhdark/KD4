@@ -17,11 +17,10 @@ use super::ThreadDeleteResponse;
 use super::ThreadDeletedNotification;
 use super::ThreadId;
 use super::ThreadRequestProcessor;
+use super::ThreadStore;
 use super::ThreadStoreError;
-use super::error;
 use super::internal_error;
 use super::invalid_request;
-use super::warn;
 
 impl ThreadRequestProcessor {
     #[expect(
@@ -208,101 +207,39 @@ impl ThreadRequestProcessor {
             }
         }
 
-        if let Some(local_store) = self
+        let staged_delete = self
             .thread_store
-            .as_any()
-            .downcast_ref::<codex_thread_store::LocalThreadStore>()
+            .stage_thread_deletes(delete_order.as_slice())
+            .await
+            .map_err(thread_store_delete_error)?;
+        if let Some(state_db) = self.state_db.as_ref()
+            && let Err(err) = state_db
+                .delete_thread_subtree_strict(thread_id, delete_order.as_slice())
+                .await
         {
-            let staged_delete = local_store
-                .stage_thread_deletes(delete_order.as_slice())
-                .await
-                .map_err(thread_store_delete_error)?;
-            if let Some(state_db) = self.state_db.as_ref()
-                && let Err(err) = state_db
-                    .delete_thread_subtree_strict(thread_id, delete_order.as_slice())
-                    .await
-            {
-                staged_delete.rollback().await;
-                return Err(internal_error(format!(
-                    "failed to delete app-server state for {thread_id}: {err}"
-                )));
-            }
-            let database_committed = self.state_db.is_some();
-            if database_committed {
-                // The primary transaction is already irreversible. Carry
-                // its receipt even if finishing the filesystem stage fails.
-                removal_guard.commit(delete_order.as_slice());
-                deleted_thread_ids.extend(delete_order.iter().copied());
-            }
-            staged_delete
-                .commit(database_committed)
-                .await
-                .map_err(thread_store_delete_error)?;
-            if !database_committed {
-                // A failed filesystem commit restored the staged rollouts and
-                // must not retire their in-process ownership.
-                removal_guard.commit(delete_order.as_slice());
-                deleted_thread_ids.extend(delete_order);
-            }
-            return Ok(ThreadDeleteResponse {});
+            staged_delete.rollback().await;
+            return Err(internal_error(format!(
+                "failed to delete app-server state for {thread_id}: {err}"
+            )));
         }
-
-        let mut completed_thread_ids = Vec::new();
-        for thread_id_to_delete in delete_order.iter().copied() {
-            match self
-                .thread_store
-                .delete_thread(StoreDeleteThreadParams {
-                    thread_id: thread_id_to_delete,
-                })
-                .await
-            {
-                Ok(()) => {}
-                Err(ThreadStoreError::ThreadNotFound { .. }) => {
-                    warn!(
-                        "thread {thread_id_to_delete} was already missing while deleting {thread_id}"
-                    );
-                }
-                Err(err) => {
-                    self.cleanup_deleted_thread_state(completed_thread_ids.as_slice(), thread_id)
-                        .await;
-                    return Err(thread_store_delete_error(err));
-                }
-            }
-            removal_guard.commit_thread(thread_id_to_delete);
-            completed_thread_ids.push(thread_id_to_delete);
-            deleted_thread_ids.push(thread_id_to_delete);
+        let database_committed = self.state_db.is_some();
+        if database_committed {
+            // The primary transaction is already irreversible. Carry
+            // its receipt even if finishing the filesystem stage fails.
+            removal_guard.commit(delete_order.as_slice());
+            deleted_thread_ids.extend(delete_order.iter().copied());
         }
-
-        if let Some(state_db) = self.state_db.as_ref() {
-            state_db
-                .delete_threads_strict(completed_thread_ids.as_slice())
-                .await
-                .map_err(|err| {
-                    internal_error(format!(
-                        "failed to delete app-server state for {thread_id}: {err}"
-                    ))
-                })?;
+        staged_delete
+            .commit(database_committed)
+            .await
+            .map_err(thread_store_delete_error)?;
+        if !database_committed {
+            // A failed filesystem commit restored the staged rollouts and
+            // must not retire their in-process ownership.
+            removal_guard.commit(delete_order.as_slice());
+            deleted_thread_ids.extend(delete_order);
         }
-
         Ok(ThreadDeleteResponse {})
-    }
-
-    async fn cleanup_deleted_thread_state(
-        &self,
-        thread_ids: &[ThreadId],
-        root_thread_id: ThreadId,
-    ) {
-        if thread_ids.is_empty() {
-            return;
-        }
-        let Some(state_db) = self.state_db.as_ref() else {
-            return;
-        };
-        if let Err(err) = state_db.delete_threads_strict(thread_ids).await {
-            error!(
-                "failed to clean up app-server state for partially deleted subtree {root_thread_id}: {err}"
-            );
-        }
     }
 
     async fn send_thread_deleted_notifications(&self, deleted_thread_ids: Vec<ThreadId>) {
@@ -322,13 +259,8 @@ impl ThreadRequestProcessor {
         thread_id: ThreadId,
         has_descendants: bool,
     ) -> Result<(), JSONRPCErrorError> {
-        if let Ok(thread) = self.thread_manager.get_thread(thread_id).await {
-            if !thread.config_snapshot().await.ephemeral {
-                return Ok(());
-            }
-            return Err(invalid_request(format!(
-                "thread is not persisted and cannot be deleted: {thread_id}"
-            )));
+        if self.thread_manager.get_thread(thread_id).await.is_ok() {
+            return Ok(());
         }
         match self
             .thread_store

@@ -3,29 +3,23 @@ mod fork_history;
 mod removal;
 use crate::agent::AgentControl;
 use crate::agent::AgentRegistry;
-use crate::agent::control::AgentExecutionGuard;
 use crate::attestation::AttestationProvider;
 use crate::codex_thread::CodexThread;
 use crate::codex_thread::StoppedThreadRetirement;
 use crate::config::Config;
 use crate::config::PermissionProfileSnapshot;
-use crate::config::ThreadStoreConfig;
 use crate::environment_selection::TurnEnvironmentSnapshot;
-use crate::environment_selection::default_thread_environment_selections;
 use crate::mcp::McpManager;
 use crate::session::Codex;
 use crate::session::CodexSpawnArgs;
 use crate::session::CodexSpawnOk;
 use crate::session::INITIAL_SUBMIT_ID;
-use crate::session::resolve_multi_agent_version;
 use crate::session::session::SessionSettingsUpdate;
 use crate::tasks::InterruptedTurnHistoryMarker;
-use crate::windows_sandbox::WindowsSandboxLevelExt;
 use codex_agent_graph_store::AgentGraphStore;
 use codex_agent_graph_store::LocalAgentGraphStore;
 use codex_analytics::AnalyticsEventsClient;
 use codex_code_mode::CodeModeSessionProvider;
-use codex_code_mode::DisabledCodeModeSessionProvider;
 use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
 use codex_config::types::WindowsSandboxModeToml;
 use codex_core_plugins::PluginsManager;
@@ -34,19 +28,16 @@ use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::ExtensionRegistry;
 use codex_extension_api::LoadedUserInstructions;
 use codex_extension_api::UserInstructionsProvider;
-use codex_features::Feature;
 use codex_login::AuthManager;
 use codex_login::default_client::CODEX_INTERNAL_ORIGINATOR_OVERRIDE_ENV_VAR;
 use codex_login::default_client::originator;
 use codex_model_provider::create_model_provider;
-use codex_model_provider_info::ModelProviderInfo;
 use codex_models_manager::manager::SharedModelsManager;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettings;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettingsOverrideMask;
 use codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings;
@@ -55,23 +46,17 @@ use codex_protocol::protocol::DiagnosticOrigins;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InitialHistory;
 use codex_protocol::protocol::McpServerRefreshConfig;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ResumedHistory;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSource;
-use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::protocol::W3cTraceContext;
 use codex_rollout::state_integration::StateDbHandle;
-use codex_thread_store::DeleteThreadParams;
-use codex_thread_store::InMemoryThreadStore;
 use codex_thread_store::LocalThreadStore;
 use codex_thread_store::LocalThreadStoreConfig;
-use codex_thread_store::ReadThreadByRolloutPathParams;
 use codex_thread_store::ReadThreadParams;
 use codex_thread_store::StoredThread;
 use codex_thread_store::ThreadMetadataPatch;
@@ -378,15 +363,12 @@ impl ThreadCreatedThreadGuard {
 
 pub struct StartThreadOptions {
     pub config: Config,
-    pub allow_provider_model_fallback: bool,
     pub initial_history: InitialHistory,
-    pub history_mode: Option<ThreadHistoryMode>,
     pub session_source: Option<SessionSource>,
     pub thread_source: Option<ThreadSource>,
     pub dynamic_tools: Vec<codex_protocol::dynamic_tools::DynamicToolSpec>,
     pub metrics_service_name: Option<String>,
     pub parent_trace: Option<W3cTraceContext>,
-    pub environments: Vec<TurnEnvironmentSelection>,
     pub thread_extension_init: ExtensionDataInit,
     pub supports_openai_form_elicitation: bool,
 }
@@ -427,7 +409,6 @@ fn effective_originator_value(
 
 struct ResumedRuntimeSetup {
     settings: PersistedThreadSettings,
-    explicit_overrides: PersistedThreadSettingsOverrideMask,
     recover_descendants: bool,
 }
 
@@ -459,7 +440,6 @@ pub(crate) struct ThreadManagerState {
     threads: Arc<RwLock<HashMap<ThreadId, Arc<CodexThread>>>>,
     pub(crate) spawn_graph_revision: Arc<std::sync::atomic::AtomicU64>,
     loaded_spawn_graph: std::sync::Mutex<Option<Arc<LoadedSpawnGraph>>>,
-    pub(crate) model_http_clients: Arc<crate::client::SharedModelHttpClients>,
     root_service_tiers: std::sync::Mutex<
         HashMap<codex_protocol::SessionId, std::sync::Weak<arc_swap::ArcSwapOption<String>>>,
     >,
@@ -470,10 +450,6 @@ pub(crate) struct ThreadManagerState {
     thread_created_instances: std::sync::Mutex<HashMap<ThreadId, std::sync::Weak<CodexThread>>>,
     auth_manager: Arc<AuthManager>,
     models_manager: SharedModelsManager,
-    models_manager_provider_id: String,
-    models_manager_provider: ModelProviderInfo,
-    startup_model_catalog: Option<ModelsResponse>,
-    startup_model_catalog_path: Option<String>,
     environment_manager: Arc<EnvironmentManager>,
     skills_service: Arc<SkillsService>,
     plugins_manager: Arc<PluginsManager>,
@@ -481,7 +457,7 @@ pub(crate) struct ThreadManagerState {
     code_mode_session_provider: Arc<dyn CodeModeSessionProvider>,
     extensions: Arc<ExtensionRegistry<Config>>,
     user_instructions_provider: Arc<dyn UserInstructionsProvider>,
-    thread_store: Arc<dyn ThreadStore>,
+    thread_store: Arc<LocalThreadStore>,
     agent_graph_store: Option<Arc<dyn AgentGraphStore>>,
     attestation_provider: Option<Arc<dyn AttestationProvider>>,
     session_source: SessionSource,
@@ -493,76 +469,26 @@ pub fn build_models_manager(
     config: &Config,
     auth_manager: Arc<AuthManager>,
 ) -> SharedModelsManager {
-    let provider = create_model_provider(config.model_provider.clone(), Some(auth_manager));
-    provider.models_manager(
-        &config.model_provider_id,
-        config.codex_home.to_path_buf(),
-        config.model_catalog.clone(),
+    create_model_provider(Some(auth_manager))
+        .models_manager(config.codex_home.to_path_buf())
+}
+
+pub fn local_thread_store(config: &Config, state_db: Option<StateDbHandle>) -> Arc<LocalThreadStore> {
+    Arc::new(
+        LocalThreadStore::new(LocalThreadStoreConfig::from_config(config), state_db)
+            .with_archive_retention()
+            .with_git_compatibility_recovery(),
     )
 }
 
-fn models_manager_for_config(
-    shared_models_manager: &SharedModelsManager,
-    shared_provider_id: &str,
-    shared_provider: &ModelProviderInfo,
-    config: &Config,
-    auth_manager: Arc<AuthManager>,
-) -> SharedModelsManager {
-    if config.model_provider_id == shared_provider_id && config.model_provider == *shared_provider {
-        Arc::clone(shared_models_manager)
-    } else {
-        build_models_manager(config, auth_manager)
-    }
-}
-
-pub fn thread_store_from_config(
-    config: &Config,
-    state_db: Option<StateDbHandle>,
-) -> Arc<dyn ThreadStore> {
-    match &config.experimental_thread_store {
-        ThreadStoreConfig::Local => {
-            let store =
-                LocalThreadStore::new(LocalThreadStoreConfig::from_config(config), state_db)
-                    .with_archive_retention()
-                    .with_git_compatibility_recovery();
-            Arc::new(
-                if config
-                    .features
-                    .enabled(Feature::LocalThreadStoreCompression)
-                {
-                    store.with_compression_worker()
-                } else {
-                    store
-                },
-            )
-        }
-        ThreadStoreConfig::InMemory { id } => InMemoryThreadStore::for_id(id),
-    }
-}
-
 pub(crate) async fn rollback_created_thread_persistence(
-    thread_store: &Arc<dyn ThreadStore>,
+    thread_store: &LocalThreadStore,
     thread_id: ThreadId,
 ) -> bool {
-    if let Some(local_store) = thread_store.as_any().downcast_ref::<LocalThreadStore>() {
-        return match local_store.rollback_created_thread(thread_id).await {
-            Ok(()) => true,
-            Err(err) => {
-                warn!(
-                    "failed to remove local persistence for rolled-back thread {thread_id}: {err}"
-                );
-                false
-            }
-        };
-    }
-
-    match thread_store
-        .delete_thread(DeleteThreadParams { thread_id })
-        .await
-    {
-        Ok(()) | Err(ThreadStoreError::ThreadNotFound { .. }) => true,
+    match thread_store.rollback_created_thread(thread_id).await {
+        Ok(()) => true,
         Err(err) => {
-            warn!("failed to remove persistence for rolled-back thread {thread_id}: {err}");
+            warn!("failed to remove local persistence for rolled-back thread {thread_id}: {err}");
             false
         }
     }
@@ -579,8 +505,7 @@ async fn apply_reconstructed_settings_to_config_async(
     settings: &PersistedThreadSettings,
 ) -> CodexResult<Config> {
     let settings = settings.clone();
-    // Legacy permissions resolve worktree metadata from disk. Keep that complete
-    // read-only reconstruction off the runtime before publishing a resumed thread.
+    // Reconstruct the saved settings before publishing the resumed thread.
     tokio::task::spawn_blocking(move || {
         apply_reconstructed_settings_to_config(&mut config, &settings)?;
         Ok(config)
@@ -595,19 +520,6 @@ fn apply_reconstructed_settings_to_config(
     config: &mut Config,
     settings: &PersistedThreadSettings,
 ) -> CodexResult<()> {
-    if let Some(model_provider_id) = settings.model_provider_id.as_ref() {
-        let model_provider = config
-            .model_providers
-            .get(model_provider_id)
-            .cloned()
-            .ok_or_else(|| {
-                CodexErr::InvalidRequest(format!(
-                    "persisted model provider `{model_provider_id}` is not configured"
-                ))
-            })?;
-        config.model_provider_id = model_provider_id.clone();
-        config.model_provider = model_provider;
-    }
     if let Some(model) = settings.model.as_ref() {
         config.model = Some(model.clone());
     }
@@ -628,8 +540,8 @@ fn apply_reconstructed_settings_to_config(
     }
 
     let previous_cwd = config.cwd.clone();
-    if let Some(environments) = settings.environments.as_ref() {
-        config.cwd = environments.legacy_fallback_cwd.clone();
+    if let Some(cwd) = settings.cwd.as_ref() {
+        config.cwd = cwd.clone();
     }
 
     let workspace_roots = if let Some(workspace_roots) = settings.workspace_roots.as_ref() {
@@ -677,16 +589,11 @@ fn apply_reconstructed_settings_to_config(
                     profile_workspace_roots,
                 )
             }
-            None => PermissionProfileSnapshot::legacy(permission_profile.clone()),
+            None => PermissionProfileSnapshot::from_session_snapshot(permission_profile.clone(), None),
         };
         config
             .permissions
             .set_permission_profile_from_session_snapshot(snapshot)
-            .map_err(invalid_reconstructed_setting)?;
-        config.explicit_permission_profile_mode = true;
-    } else if let Some(sandbox_policy) = settings.sandbox_policy.as_ref() {
-        config
-            .set_legacy_sandbox_policy(sandbox_policy.clone())
             .map_err(invalid_reconstructed_setting)?;
     }
 
@@ -702,43 +609,20 @@ fn apply_reconstructed_settings_to_config(
             .windows_sandbox_mode
             .can_set(&windows_sandbox_mode)
             .map_err(invalid_reconstructed_setting)?;
-        config.permissions.windows_sandbox_mode = windows_sandbox_mode;
-    }
-
-    // Reconstruction can change both the backend and the permission profile
-    // after Config's startup validation. Reject unusable restored combinations
-    // before spawning a model turn, rather than failing every native tool later.
-    if let Some(error) = crate::config::legacy_windows_sandbox_unusable_warning(
-        config,
-        WindowsSandboxLevel::from_config(config),
-    ) {
-        return Err(invalid_reconstructed_setting(error));
     }
 
     Ok(())
 }
 
 fn remove_explicit_overrides_and_retarget_roots(
-    config: &mut Config,
+    config: &Config,
     settings: &mut PersistedThreadSettings,
     mask: &PersistedThreadSettingsOverrideMask,
-) -> CodexResult<()> {
+) {
     let explicit_cwd = config.cwd.clone();
-    let persisted_cwd = settings
-        .environments
-        .as_ref()
-        .map(|environments| environments.legacy_fallback_cwd.clone());
-    if mask.model_provider_id
-        && !mask.model
-        && settings.model.is_some()
-        && settings.model_provider_id.as_deref() != Some(config.model_provider_id.as_str())
-    {
-        return Err(CodexErr::InvalidRequest(
-            "model must be supplied when changing model_provider on resume or fork".to_string(),
-        ));
-    }
+    let persisted_cwd = settings.cwd.clone();
     settings.remove_explicit_overrides(mask);
-    if mask.environments
+    if mask.cwd
         && !mask.workspace_roots
         && let Some(persisted_cwd) = persisted_cwd
         && let Some(workspace_roots) = settings.workspace_roots.as_mut()
@@ -751,7 +635,6 @@ fn remove_explicit_overrides_and_retarget_roots(
         let mut seen = HashSet::new();
         workspace_roots.retain(|root| seen.insert(root.clone()));
     }
-    Ok(())
 }
 
 /// Construct the default SQLite-backed agent graph store when local state is available.
@@ -773,7 +656,7 @@ impl ThreadManager {
         extensions: Arc<ExtensionRegistry<Config>>,
         user_instructions_provider: Arc<dyn UserInstructionsProvider>,
         analytics_events_client: Option<AnalyticsEventsClient>,
-        thread_store: Arc<dyn ThreadStore>,
+        thread_store: Arc<LocalThreadStore>,
         agent_graph_store: Option<Arc<dyn AgentGraphStore>>,
         installation_id: String,
         attestation_provider: Option<Arc<dyn AttestationProvider>>,
@@ -788,7 +671,7 @@ impl ThreadManager {
         let plugins_manager = Arc::new(PluginsManager::new_with_options(
             codex_home.to_path_buf(),
             restriction_product,
-            auth_manager.get_api_auth_mode(),
+            auth_manager.auth_mode(),
         ));
         let mcp_manager = Arc::new(McpManager::new_with_extensions(
             Arc::clone(&plugins_manager),
@@ -804,7 +687,6 @@ impl ThreadManager {
                 threads: Arc::new(RwLock::new(HashMap::new())),
                 spawn_graph_revision: Default::default(),
                 loaded_spawn_graph: Default::default(),
-                model_http_clients: Default::default(),
                 root_service_tiers: Default::default(),
                 thread_registry_leases: Default::default(),
                 resume_leases: Default::default(),
@@ -812,24 +694,11 @@ impl ThreadManager {
                 thread_created_instances: std::sync::Mutex::new(HashMap::new()),
                 removing_threads: Default::default(),
                 models_manager: build_models_manager(config, auth_manager.clone()),
-                models_manager_provider_id: config.model_provider_id.clone(),
-                models_manager_provider: config.model_provider.clone(),
-                startup_model_catalog: config.model_catalog.clone(),
-                startup_model_catalog_path: config.model_catalog.as_ref().and_then(|_| {
-                    config.config_layer_stack.effective_config()
-                        .get("model_catalog_json")
-                        .and_then(toml::Value::as_str)
-                        .map(str::to_owned)
-                }),
                 environment_manager,
                 skills_service,
                 plugins_manager,
                 mcp_manager,
-                code_mode_session_provider: if config.features.enabled(Feature::CodeModeHost) {
-                    Arc::new(ProcessOwnedCodeModeSessionProvider::default())
-                } else {
-                    Arc::new(DisabledCodeModeSessionProvider)
-                },
+                code_mode_session_provider: Arc::new(ProcessOwnedCodeModeSessionProvider::default()),
                 extensions,
                 user_instructions_provider,
                 thread_store,
@@ -865,38 +734,6 @@ impl ThreadManager {
 
     pub fn environment_manager(&self) -> Arc<EnvironmentManager> {
         self.state.environment_manager.clone()
-    }
-
-    pub fn default_environment_selections(
-        &self,
-        cwd: &AbsolutePathBuf,
-    ) -> Vec<TurnEnvironmentSelection> {
-        default_thread_environment_selections(self.state.environment_manager.as_ref(), cwd)
-    }
-
-    pub fn validate_environment_selections(
-        &self,
-        environments: &[TurnEnvironmentSelection],
-    ) -> CodexResult<()> {
-        let mut environment_ids = HashSet::with_capacity(environments.len());
-        for environment in environments {
-            if !environment_ids.insert(environment.environment_id.as_str()) {
-                return Err(CodexErr::InvalidRequest(format!(
-                    "duplicate turn environment id `{}`",
-                    environment.environment_id
-                )));
-            }
-            self.state
-                .environment_manager
-                .get_environment(&environment.environment_id)
-                .ok_or_else(|| {
-                    CodexErr::InvalidRequest(format!(
-                        "unknown turn environment id `{}`",
-                        environment.environment_id
-                    ))
-                })?;
-        }
-        Ok(())
     }
 
     pub fn get_models_manager(&self) -> SharedModelsManager {
@@ -943,32 +780,11 @@ impl ThreadManager {
         thread_id: ThreadId,
         include_archived: bool,
     ) -> CodexResult<Option<PathBuf>> {
-        if let Some(local_store) = self
-            .state
+        self.state
             .thread_store
-            .as_any()
-            .downcast_ref::<LocalThreadStore>()
-        {
-            return local_store
-                .resolve_existing_rollout_path(thread_id, include_archived)
-                .await
-                .map_err(|err| stored_thread_read_error(thread_id, err));
-        }
-
-        match self
-            .state
-            .thread_store
-            .read_thread(ReadThreadParams {
-                thread_id,
-                include_archived,
-                include_history: false,
-            })
+            .resolve_existing_rollout_path(thread_id, include_archived)
             .await
-        {
-            Ok(thread) => Ok(thread.rollout_path),
-            Err(ThreadStoreError::ThreadNotFound { .. }) => Ok(None),
-            Err(err) => Err(stored_thread_read_error(thread_id, err)),
-        }
+            .map_err(|err| stored_thread_read_error(thread_id, err))
     }
 
     /// Atomically replaces the pending MCP refresh config for a set of threads.
@@ -1035,11 +851,6 @@ impl ThreadManager {
         include_archived: bool,
     ) -> CodexResult<StoredThread> {
         if let Ok(thread) = self.get_thread(thread_id).await {
-            if thread.config_snapshot().await.ephemeral {
-                return Err(CodexErr::InvalidRequest(format!(
-                    "ephemeral thread does not support metadata updates: {thread_id}"
-                )));
-            }
             return thread
                 .update_thread_metadata(patch, include_archived)
                 .await
@@ -1106,21 +917,14 @@ impl ThreadManager {
     /// Callers that need specialized startup behavior can modify the returned
     /// options before passing them to [`Self::start_thread_with_options`].
     pub fn start_thread_options(&self, config: Config) -> StartThreadOptions {
-        let environments = default_thread_environment_selections(
-            self.state.environment_manager.as_ref(),
-            &config.cwd,
-        );
         StartThreadOptions {
             config,
-            allow_provider_model_fallback: false,
             initial_history: InitialHistory::New,
-            history_mode: None,
             session_source: None,
             thread_source: None,
             dynamic_tools: Vec::new(),
             metrics_service_name: None,
             parent_trace: None,
-            environments,
             thread_extension_init: ExtensionDataInit::default(),
             supports_openai_form_elicitation: false,
         }
@@ -1150,7 +954,7 @@ impl ThreadManager {
         forked_from_thread_id: Option<ThreadId>,
         diagnostic_origins: DiagnosticOrigins,
     ) -> CodexResult<NewThread> {
-        let agent_control = self.agent_control();
+        let agent_control = self.agent_control(&options.config);
         let (resumed_session_source, resumed_thread_source) = options
             .initial_history
             .get_resumed_session_sources()
@@ -1161,8 +965,6 @@ impl ThreadManager {
             options.config,
             options.initial_history,
             diagnostic_origins,
-            options.history_mode,
-            options.allow_provider_model_fallback,
             Arc::clone(&self.state.auth_manager),
             agent_control,
             session_source,
@@ -1174,62 +976,14 @@ impl ThreadManager {
             /*inherited_environments*/ None,
             /*inherited_exec_policy*/ None,
             options.parent_trace,
-            options.environments,
             options.thread_extension_init,
             options.supports_openai_form_elicitation,
-            /*user_shell_override*/ None,
             /*resume_setup*/ None,
         ))
         .await
     }
 
     // TODO(jif) merge with fork_agent
-    /// Spawn a subagent by forking persisted history from `forked_from_thread_id`.
-    pub async fn spawn_subagent(
-        &self,
-        forked_from_thread_id: ThreadId,
-        mut options: StartThreadOptions,
-    ) -> CodexResult<NewThread> {
-        let fork_source = self.get_thread(forked_from_thread_id).await?;
-        // Persist queued rollout updates before reading the fork snapshot.
-        fork_source.ensure_rollout_materialized().await;
-        fork_source.flush_rollout().await?;
-        let stored_thread = fork_source
-            .read_thread(
-                /*include_archived*/ true, /*include_history*/ true,
-            )
-            .await
-            .map_err(|err| {
-                CodexErr::Fatal(format!(
-                    "failed to read subagent fork source {forked_from_thread_id}: {err}"
-                ))
-            })?;
-        let mut history = stored_thread_to_initial_history(stored_thread, fork_source.rollout_path())?;
-        let mut fork_origins = match &mut history {
-            InitialHistory::Resumed(resumed) => std::mem::take(&mut resumed.diagnostic_origins),
-            _ => DiagnosticOrigins::new(),
-        };
-        let inherited_multi_agent_version = fork_source
-            .multi_agent_version()
-            .unwrap_or(MultiAgentVersion::V2)
-            .runtime_version();
-        options.initial_history = fork_history_from_snapshot(
-            ForkSnapshot::TruncateToLastSamplingBoundary,
-            history,
-            InterruptedTurnHistoryMarker::from_config_and_version(
-                &options.config,
-                inherited_multi_agent_version,
-            ),
-            &mut fork_origins,
-        );
-        self.start_thread_with_options_and_fork_source(
-            options,
-            Some(forked_from_thread_id),
-            fork_origins,
-        )
-        .await
-    }
-
     pub async fn resume_thread_from_rollout(
         &self,
         config: Config,
@@ -1253,14 +1007,12 @@ impl ThreadManager {
         &self,
         new_thread: &NewThread,
         settings: &PersistedThreadSettings,
-        explicit_overrides: PersistedThreadSettingsOverrideMask,
         persist_snapshot: bool,
     ) -> CodexResult<()> {
         self.state
             .restore_reconstructed_runtime_settings(
                 new_thread,
                 settings,
-                explicit_overrides,
                 persist_snapshot,
             )
             .await
@@ -1330,23 +1082,12 @@ impl ThreadManager {
         let mut persisted_settings =
             resolve_persisted_thread_settings(&initial_history, &mut reconstruction);
         remove_explicit_overrides_and_retarget_roots(
-            &mut config,
+            &config,
             &mut persisted_settings,
             &reconstruction.explicit_overrides,
-        )?;
+        );
         config = apply_reconstructed_settings_to_config_async(config, &persisted_settings).await?;
-        let environments = persisted_settings
-            .environments
-            .as_ref()
-            .map(|environments| environments.environments.clone())
-            .unwrap_or_else(|| {
-                default_thread_environment_selections(
-                    self.state.environment_manager.as_ref(),
-                    &config.cwd,
-                )
-            });
-        self.validate_environment_selections(&environments)?;
-        let agent_control = self.agent_control();
+        let agent_control = self.agent_control(&config);
         let (session_source, thread_source) = initial_history
             .get_resumed_session_sources()
             .unwrap_or_else(|| (self.state.session_source.clone(), None));
@@ -1354,8 +1095,6 @@ impl ThreadManager {
             config,
             initial_history,
             DiagnosticOrigins::new(),
-            /*history_mode*/ None,
-            /*allow_provider_model_fallback*/ false,
             auth_manager,
             agent_control,
             session_source,
@@ -1367,13 +1106,10 @@ impl ThreadManager {
             /*inherited_environments*/ None,
             /*inherited_exec_policy*/ None,
             parent_trace,
-            environments,
             /*thread_extension_init*/ ExtensionDataInit::default(),
             supports_openai_form_elicitation,
-            /*user_shell_override*/ None,
             Some(ResumedRuntimeSetup {
                 settings: persisted_settings,
-                explicit_overrides: reconstruction.explicit_overrides,
                 recover_descendants: true,
             }),
         ))
@@ -1632,19 +1368,15 @@ impl ThreadManager {
         &self,
         rollout_path: PathBuf,
     ) -> CodexResult<InitialHistory> {
-        let requested_rollout_path = if self.state.thread_store.as_any().is::<LocalThreadStore>() {
-            codex_rollout::plain_rollout_path(&rollout_path)
-        } else {
-            rollout_path.clone()
-        };
+        let requested_rollout_path = codex_rollout::plain_rollout_path(&rollout_path);
         let stored_thread = self
             .state
             .thread_store
-            .read_thread_by_rollout_path(ReadThreadByRolloutPathParams {
+            .read_thread_by_rollout_path(
                 rollout_path,
-                include_archived: true,
-                include_history: true,
-            })
+                /*include_archived*/ true,
+                /*include_history*/ true,
+            )
             .await
             .map_err(thread_store_rollout_read_error)?;
         stored_thread_to_initial_history(stored_thread, Some(requested_rollout_path))
@@ -1723,18 +1455,7 @@ impl ThreadManager {
             InitialHistory::Forked(_) => history.forked_from_id(),
             InitialHistory::New | InitialHistory::Cleared => None,
         };
-        let multi_agent_version = self
-            .state
-            .effective_multi_agent_version_for_spawn(
-                &history,
-                /*session_source*/ None,
-                /*parent_thread_id*/ None,
-                source_thread_id,
-                &config,
-            )
-            .await;
-        let interrupted_marker =
-            InterruptedTurnHistoryMarker::from_config_and_version(&config, multi_agent_version);
+        let interrupted_marker = InterruptedTurnHistoryMarker::from_config(&config);
         let mut fork_origins = match &mut history {
             InitialHistory::Resumed(resumed) => std::mem::take(&mut resumed.diagnostic_origins),
             _ => DiagnosticOrigins::new(),
@@ -1745,23 +1466,12 @@ impl ThreadManager {
         let mut persisted_settings =
             resolve_persisted_thread_settings(&history, &mut reconstruction);
         remove_explicit_overrides_and_retarget_roots(
-            &mut config,
+            &config,
             &mut persisted_settings,
             &reconstruction.explicit_overrides,
-        )?;
+        );
         config = apply_reconstructed_settings_to_config_async(config, &persisted_settings).await?;
-        let environments = persisted_settings
-            .environments
-            .as_ref()
-            .map(|environments| environments.environments.clone())
-            .unwrap_or_else(|| {
-                default_thread_environment_selections(
-                    self.state.environment_manager.as_ref(),
-                    &config.cwd,
-                )
-            });
-        self.validate_environment_selections(&environments)?;
-        let agent_control = self.agent_control();
+        let agent_control = self.agent_control(&config);
         let new_thread = Box::pin(self.state.spawn_thread(
             config,
             history,
@@ -1774,17 +1484,14 @@ impl ThreadManager {
             Vec::new(),
             /*metrics_service_name*/ None,
             parent_trace,
-            environments,
             /*thread_extension_init*/ ExtensionDataInit::default(),
             supports_openai_form_elicitation,
-            /*user_shell_override*/ None,
         ))
         .await?;
         if let Err(err) = self
             .restore_reconstructed_runtime_settings(
                 &new_thread,
                 &persisted_settings,
-                reconstruction.explicit_overrides,
                 /*persist_snapshot*/ true,
             )
             .await
@@ -1796,8 +1503,11 @@ impl ThreadManager {
         Ok(new_thread)
     }
 
-    pub(crate) fn agent_control(&self) -> AgentControl {
-        AgentControl::new(Arc::downgrade(&self.state))
+    fn agent_control(&self, config: &Config) -> AgentControl {
+        AgentControl::new(
+            Arc::downgrade(&self.state),
+            config.multi_agent_v2.child_capacity(),
+        )
     }
 
 }
@@ -1839,33 +1549,6 @@ impl ThreadManagerState {
             crate::agent_communication::emit_agent_communication_receive(&id);
         }
         Ok(id)
-    }
-
-    pub(crate) async fn fork_context_token_limit(
-        &self,
-        config: &Config,
-    ) -> CodexResult<Option<i64>> {
-        let manager = models_manager_for_config(
-            &self.models_manager,
-            &self.models_manager_provider_id,
-            &self.models_manager_provider,
-            config,
-            Arc::clone(&self.auth_manager),
-        );
-        let model = manager
-            .get_default_model(
-                &config.model,
-                false,
-                codex_models_manager::manager::RefreshStrategy::Offline,
-                config.http_client_factory(),
-            )
-            .await?;
-        let info = manager
-            .get_model_info(&model, &config.to_models_manager_config())
-            .await;
-        Ok(info
-            .auto_compact_token_limit()
-            .or(info.resolved_context_window()))
     }
 
     pub(crate) fn agent_graph_store(&self) -> Option<Arc<dyn AgentGraphStore>> {
@@ -1912,22 +1595,6 @@ impl ThreadManagerState {
         extra_registry: Option<&Arc<AgentRegistry>>,
     ) -> CodexResult<Vec<ThreadId>> {
         self.agent_subtree(root, extra_registry, false).await
-    }
-
-    /// Retain loaded usage owners before publishing a completion that can
-    /// trigger subtree teardown. This uses local membership only; durable graph
-    /// reconciliation remains in the accounting branch.
-    pub(crate) async fn loaded_agent_subtree_snapshot(
-        &self,
-        root: ThreadId,
-        extra_registry: Option<&Arc<AgentRegistry>>,
-    ) -> CodexResult<HashMap<ThreadId, Arc<CodexThread>>> {
-        let ids = self.retained_agent_subtree(root, extra_registry).await?;
-        let threads = self.threads.read().await;
-        Ok(ids
-            .into_iter()
-            .filter_map(|id| threads.get(&id).map(|thread| (id, Arc::clone(thread))))
-            .collect())
     }
 
     async fn agent_subtree(
@@ -2039,7 +1706,10 @@ impl ThreadManagerState {
             extra_children.entry(parent).or_default().push(child);
         }
         let mut children = HashMap::<ThreadId, Vec<ThreadId>>::new();
-        if use_durable_graph && let Some(store) = self.agent_graph_store() {
+        if use_durable_graph {
+            let store = self.agent_graph_store().ok_or_else(|| {
+                CodexErr::Fatal("durable agent graph backend unavailable".into())
+            })?;
             let edges = store.list_indexed_reconciled_thread_spawn_edges(
                 root, &graph.children, &extra_children,
             )
@@ -2185,19 +1855,6 @@ impl ThreadManagerState {
         op: Op,
     ) -> CodexResult<String> {
         thread.submit(op).await
-    }
-
-    pub(crate) async fn send_op_with_execution_guard(
-        &self,
-        thread_id: ThreadId,
-        op: Op,
-        execution_guard: Option<AgentExecutionGuard>,
-    ) -> CodexResult<(Arc<CodexThread>, CodexResult<String>)> {
-        let thread = self.get_thread(thread_id).await?;
-        let result = thread
-            .submit_with_preacquired_execution_guard(op, execution_guard)
-            .await;
-        Ok((thread, result))
     }
 
     /// Remove a thread from the manager by ID, returning it when present.
@@ -2495,52 +2152,6 @@ impl ThreadManagerState {
         }
     }
 
-    pub(crate) async fn effective_multi_agent_version_for_spawn(
-        &self,
-        initial_history: &InitialHistory,
-        session_source: Option<&SessionSource>,
-        parent_thread_id: Option<ThreadId>,
-        forked_from_thread_id: Option<ThreadId>,
-        config: &Config,
-    ) -> MultiAgentVersion {
-        self.initial_multi_agent_version_for_spawn(
-            initial_history,
-            session_source,
-            parent_thread_id,
-            forked_from_thread_id,
-        )
-        .await
-        .unwrap_or_else(|| config.multi_agent_version_from_features())
-    }
-
-    async fn initial_multi_agent_version_for_spawn(
-        &self,
-        initial_history: &InitialHistory,
-        session_source: Option<&SessionSource>,
-        parent_thread_id: Option<ThreadId>,
-        forked_from_thread_id: Option<ThreadId>,
-    ) -> Option<MultiAgentVersion> {
-        let inherited_thread_id = match session_source {
-            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id, ..
-            })) => Some(*parent_thread_id),
-            _ => match initial_history {
-                InitialHistory::Resumed(resumed) => Some(resumed.conversation_id),
-                InitialHistory::Forked(_) => forked_from_thread_id.or(parent_thread_id),
-                InitialHistory::New | InitialHistory::Cleared => parent_thread_id,
-            },
-        };
-        let inherited_multi_agent_version = match inherited_thread_id {
-            Some(thread_id) => self
-                .get_thread(thread_id)
-                .await
-                .ok()
-                .and_then(|thread| thread.multi_agent_version()),
-            None => None,
-        };
-        resolve_multi_agent_version(initial_history, inherited_multi_agent_version)
-    }
-
     /// Resolves the provider snapshot for a newly spawned runtime.
     ///
     /// Loads a fresh provider snapshot for:
@@ -2677,27 +2288,7 @@ impl ThreadManagerState {
         )
     }
 
-    /// Spawn a new thread with no history using a provided config.
-    pub(crate) async fn spawn_new_thread(
-        &self,
-        config: Config,
-        agent_control: AgentControl,
-    ) -> CodexResult<NewThread> {
-        Box::pin(self.spawn_new_thread_with_source(
-            config,
-            agent_control,
-            self.session_source.clone(),
-            /*parent_thread_id*/ None,
-            /*forked_from_thread_id*/ None,
-            /*thread_source*/ None,
-            /*metrics_service_name*/ None,
-            /*inherited_environments*/ None,
-            /*inherited_exec_policy*/ None,
-            /*environments*/ None,
-        ))
-        .await
-    }
-
+    /// Start a new agent thread without conversational history.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn spawn_new_thread_with_source(
         &self,
@@ -2705,37 +2296,29 @@ impl ThreadManagerState {
         agent_control: AgentControl,
         session_source: SessionSource,
         parent_thread_id: Option<ThreadId>,
-        forked_from_thread_id: Option<ThreadId>,
         thread_source: Option<ThreadSource>,
         metrics_service_name: Option<String>,
         inherited_environments: Option<TurnEnvironmentSnapshot>,
         inherited_exec_policy: Option<Arc<crate::exec_policy::ExecPolicyManager>>,
-        environments: Option<Vec<TurnEnvironmentSelection>>,
+        thread_extension_init: ExtensionDataInit,
     ) -> CodexResult<NewThread> {
-        let environments = environments.unwrap_or_else(|| {
-            default_thread_environment_selections(self.environment_manager.as_ref(), &config.cwd)
-        });
         Box::pin(self.spawn_thread_with_source(
             config,
             InitialHistory::New,
             DiagnosticOrigins::new(),
-            /*history_mode*/ None,
-            /*allow_provider_model_fallback*/ false,
             Arc::clone(&self.auth_manager),
             agent_control,
             session_source,
             parent_thread_id,
-            forked_from_thread_id,
+            /*forked_from_thread_id*/ None,
             thread_source,
             Vec::new(),
             metrics_service_name,
             inherited_environments,
             inherited_exec_policy,
             /*parent_trace*/ None,
-            environments,
-            /*thread_extension_init*/ ExtensionDataInit::default(),
+            thread_extension_init,
             /*supports_openai_form_elicitation*/ false,
-            /*user_shell_override*/ None,
             /*resume_setup*/ None,
         ))
         .await
@@ -2745,26 +2328,14 @@ impl ThreadManagerState {
         &self,
         new_thread: &NewThread,
         settings: &PersistedThreadSettings,
-        explicit_overrides: PersistedThreadSettingsOverrideMask,
         persist_snapshot: bool,
     ) -> CodexResult<()> {
-        let current = new_thread.thread.config_snapshot().await;
-        let collaboration_mode = settings.collaboration_mode.as_ref().map(|mode| {
-            mode.with_updates(
-                explicit_overrides.model.then(|| current.model.clone()),
-                explicit_overrides
-                    .reasoning_effort
-                    .then(|| current.reasoning_effort.clone()),
-                /*developer_instructions*/ None,
-            )
-        });
-        if collaboration_mode.is_some() || settings.windows_sandbox_level.is_some() {
+        if settings.windows_sandbox_level.is_some() {
             new_thread
                 .thread
                 .codex
                 .session
                 .update_settings(SessionSettingsUpdate {
-                    collaboration_mode,
                     windows_sandbox_level: settings.windows_sandbox_level,
                     ..Default::default()
                 })
@@ -2838,38 +2409,11 @@ impl ThreadManagerState {
                 config.cwd.display(),
             )));
         }
-        let environments = persisted
-            .environments
-            .as_ref()
-            .map(|settings| settings.environments.clone())
-            // Legacy histories have no saved selection; only those use defaults.
-            .unwrap_or_else(|| {
-                default_thread_environment_selections(
-                    self.environment_manager.as_ref(),
-                    &config.cwd,
-                )
-            });
-        let mut seen = HashSet::new();
-        for selection in &environments {
-            if !seen.insert(&selection.environment_id)
-                || self
-                    .environment_manager
-                    .get_environment(&selection.environment_id)
-                    .is_none()
-            {
-                return Err(CodexErr::InvalidRequest(format!(
-                    "invalid persisted child environment `{}`",
-                    selection.environment_id,
-                )));
-            }
-        }
         let thread_source = initial_history.get_resumed_thread_source();
         Box::pin(self.spawn_thread_with_source(
             config,
             initial_history,
             DiagnosticOrigins::new(),
-            /*history_mode*/ None,
-            /*allow_provider_model_fallback*/ false,
             Arc::clone(&self.auth_manager),
             agent_control,
             session_source,
@@ -2881,60 +2425,12 @@ impl ThreadManagerState {
             /*inherited_environments*/ None,
             /*inherited_exec_policy*/ None,
             /*parent_trace*/ None,
-            environments,
             /*thread_extension_init*/ ExtensionDataInit::default(),
             /*supports_openai_form_elicitation*/ false,
-            /*user_shell_override*/ None,
             Some(ResumedRuntimeSetup {
                 settings: persisted,
-                explicit_overrides: PersistedThreadSettingsOverrideMask::default(),
                 recover_descendants: false,
             }),
-        ))
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn fork_thread_with_source(
-        &self,
-        config: Config,
-        initial_history: InitialHistory,
-        fork_origins: DiagnosticOrigins,
-        agent_control: AgentControl,
-        session_source: SessionSource,
-        thread_source: Option<ThreadSource>,
-        parent_thread_id: Option<ThreadId>,
-        forked_from_thread_id: Option<ThreadId>,
-        inherited_environments: Option<TurnEnvironmentSnapshot>,
-        inherited_exec_policy: Option<Arc<crate::exec_policy::ExecPolicyManager>>,
-        environments: Option<Vec<TurnEnvironmentSelection>>,
-        thread_extension_init: ExtensionDataInit,
-    ) -> CodexResult<NewThread> {
-        let environments = environments.unwrap_or_else(|| {
-            default_thread_environment_selections(self.environment_manager.as_ref(), &config.cwd)
-        });
-        Box::pin(self.spawn_thread_with_source(
-            config,
-            initial_history,
-            fork_origins,
-            /*history_mode*/ None,
-            /*allow_provider_model_fallback*/ false,
-            Arc::clone(&self.auth_manager),
-            agent_control,
-            session_source,
-            parent_thread_id,
-            forked_from_thread_id,
-            thread_source,
-            Vec::new(),
-            /*metrics_service_name*/ None,
-            inherited_environments,
-            inherited_exec_policy,
-            /*parent_trace*/ None,
-            environments,
-            thread_extension_init,
-            /*supports_openai_form_elicitation*/ false,
-            /*user_shell_override*/ None,
-            /*resume_setup*/ None,
         ))
         .await
     }
@@ -2954,17 +2450,13 @@ impl ThreadManagerState {
         dynamic_tools: Vec<codex_protocol::dynamic_tools::DynamicToolSpec>,
         metrics_service_name: Option<String>,
         parent_trace: Option<W3cTraceContext>,
-        environments: Vec<TurnEnvironmentSelection>,
         thread_extension_init: ExtensionDataInit,
         supports_openai_form_elicitation: bool,
-        user_shell_override: Option<crate::shell::Shell>,
     ) -> CodexResult<NewThread> {
         Box::pin(self.spawn_thread_with_source(
             config,
             initial_history,
             fork_origins,
-            /*history_mode*/ None,
-            /*allow_provider_model_fallback*/ false,
             auth_manager,
             agent_control,
             self.session_source.clone(),
@@ -2976,10 +2468,8 @@ impl ThreadManagerState {
             /*inherited_environments*/ None,
             /*inherited_exec_policy*/ None,
             parent_trace,
-            environments,
             thread_extension_init,
             supports_openai_form_elicitation,
-            user_shell_override,
             /*resume_setup*/ None,
         ))
         .await
@@ -2988,11 +2478,9 @@ impl ThreadManagerState {
     #[allow(clippy::too_many_arguments)]
     async fn spawn_thread_with_source(
         &self,
-        mut config: Config,
+        config: Config,
         initial_history: InitialHistory,
         fork_origins: DiagnosticOrigins,
-        history_mode: Option<ThreadHistoryMode>,
-        allow_provider_model_fallback: bool,
         auth_manager: Arc<AuthManager>,
         mut agent_control: AgentControl,
         mut session_source: SessionSource,
@@ -3004,14 +2492,23 @@ impl ThreadManagerState {
         inherited_environments: Option<TurnEnvironmentSnapshot>,
         inherited_exec_policy: Option<Arc<crate::exec_policy::ExecPolicyManager>>,
         parent_trace: Option<W3cTraceContext>,
-        environments: Vec<TurnEnvironmentSelection>,
         thread_extension_init: ExtensionDataInit,
         supports_openai_form_elicitation: bool,
-        user_shell_override: Option<crate::shell::Shell>,
         resume_setup: Option<ResumedRuntimeSetup>,
     ) -> CodexResult<NewThread> {
+        // Session metadata predates the cwd-typed settings records. Empty metadata
+        // is absence, but a supplied non-native cwd must not select the host default.
+        if let Some(cwd) = initial_history.get_rollout_items().iter().find_map(|item| match item {
+            RolloutItem::SessionMeta(meta) => Some(&meta.meta.cwd),
+            _ => None,
+        }) && !cwd.as_os_str().is_empty() && !cwd.is_absolute() {
+            return Err(CodexErr::InvalidRequest(format!(
+                "thread history cwd is not an absolute native path: {}",
+                cwd.display(),
+            )));
+        }
         let is_resumed_thread = matches!(&initial_history, InitialHistory::Resumed(_));
-        let rollback_persistence_on_finalize_error = !is_resumed_thread && !config.ephemeral;
+        let rollback_persistence_on_finalize_error = !is_resumed_thread;
         if let InitialHistory::Resumed(resumed) = &initial_history {
             let thread_registry_lease = self
                 .acquire_thread_registry_lease(resumed.conversation_id)
@@ -3104,14 +2601,6 @@ impl ThreadManagerState {
             .user_instructions_for_spawn(&initial_history, &session_source, parent_thread_id, forked_from_thread_id)
             .await?;
         let tracked_session_source = session_source.clone();
-        let multi_agent_version = self
-            .initial_multi_agent_version_for_spawn(
-                &initial_history,
-                Some(&session_source),
-                parent_thread_id,
-                forked_from_thread_id,
-            )
-            .await;
         let originator = self
             .effective_originator(
                 &initial_history,
@@ -3121,30 +2610,17 @@ impl ThreadManagerState {
                 forked_from_thread_id,
             )
             .await;
-        let models_manager = models_manager_for_config(
-            &self.models_manager,
-            &self.models_manager_provider_id,
-            &self.models_manager_provider,
-            &config,
-            Arc::clone(&auth_manager),
-        );
-        if Arc::ptr_eq(&models_manager, &self.models_manager)
-            && config.model_catalog != self.startup_model_catalog
-        {
-            let effective_catalog = match &self.startup_model_catalog_path {
-                Some(path) => format!("the startup snapshot of `{path}`"),
-                None if self.startup_model_catalog.is_some() => "the startup catalog snapshot".to_owned(),
-                None => "the provider's default catalog".to_owned(),
-            };
-            config.startup_warnings.push(format!(
-                "The thread's `model_catalog_json` override was not applied; this thread uses {effective_catalog}."
-            ));
-        }
+        // Explicit resume auth may differ from the manager's startup auth.
+        // Resolve model metadata with the same account as inference.
+        let models_manager = if Arc::ptr_eq(&auth_manager, &self.auth_manager) {
+            Arc::clone(&self.models_manager)
+        } else {
+            build_models_manager(&config, Arc::clone(&auth_manager))
+        };
         let CodexSpawnOk {
             codex, thread_id, ..
         } = Box::pin(Codex::spawn_with_fork_origins(CodexSpawnArgs {
             config,
-            allow_provider_model_fallback,
             user_instructions,
             installation_id: self.installation_id.clone(),
             auth_manager,
@@ -3156,7 +2632,6 @@ impl ThreadManagerState {
             code_mode_session_provider: Arc::clone(&self.code_mode_session_provider),
             extensions: Arc::clone(&self.extensions),
             conversation_history: initial_history,
-            requested_history_mode: history_mode,
             session_source,
             forked_from_thread_id,
             parent_thread_id,
@@ -3167,15 +2642,12 @@ impl ThreadManagerState {
             metrics_service_name,
             inherited_environments,
             inherited_exec_policy,
-            user_shell_override,
             parent_trace,
-            environment_selections: environments,
             thread_extension_init,
             supports_openai_form_elicitation,
             analytics_events_client: self.analytics_events_client.clone(),
             thread_store: Arc::clone(&self.thread_store),
             attestation_provider: self.attestation_provider.clone(),
-            inherited_multi_agent_version: multi_agent_version,
         }, fork_origins))
         .await?;
         let new_thread = self
@@ -3245,10 +2717,10 @@ impl ThreadManagerState {
             let restored = async {
                 // Historical resume is runtime-only until the first turn.
                 self.restore_reconstructed_runtime_settings(
-                    &new_thread, &setup.settings, setup.explicit_overrides, false,
+                    &new_thread, &setup.settings, false,
                 ).await?;
                 if setup.recover_descendants
-                    && thread.multi_agent_version() == Some(MultiAgentVersion::V2)
+                    && !thread.session_source.is_non_root_agent()
                     && thread.session_source.parent_thread_id().is_none()
                 {
                     let control = &thread.codex.session.services.agent_control;
@@ -3280,17 +2752,15 @@ impl ThreadManagerState {
             if !removal_blocked && !agent_close_blocked
                 && let std::collections::hash_map::Entry::Vacant(e) = threads.entry(thread_id)
             {
-                if thread.multi_agent_version() == Some(MultiAgentVersion::V2) {
-                    thread
-                        .codex
-                        .session
-                        .services
-                        .agent_control
-                        .remember_input_queue(
-                            thread_id,
-                            Arc::clone(&thread.codex.session.input_queue),
-                        );
-                }
+                thread
+                    .codex
+                    .session
+                    .services
+                    .agent_control
+                    .remember_input_queue(
+                        thread_id,
+                        Arc::clone(&thread.codex.session.input_queue),
+                    );
                 e.insert(Arc::clone(&thread));
                 return Ok(new_thread);
             }

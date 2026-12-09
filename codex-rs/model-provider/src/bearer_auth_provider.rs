@@ -11,17 +11,6 @@ pub struct BearerAuthProvider {
     pub is_fedramp_account: bool,
 }
 
-impl BearerAuthProvider {
-    pub fn new(token: String) -> Self {
-        Self {
-            token: Some(token),
-            account_id: None,
-            is_fedramp_account: false,
-        }
-    }
-
-}
-
 impl AuthProvider for BearerAuthProvider {
     fn add_auth_headers(&self, headers: &mut HeaderMap) {
         let _ = self.try_add_auth_headers(headers);

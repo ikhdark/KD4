@@ -8,10 +8,8 @@ use crate::command_canonicalization::approval_command_for_cache;
 use crate::exec::ExecCapturePolicy;
 use crate::exec::ExecExpiration;
 use crate::sandboxing::ExecOptions;
-use crate::sandboxing::ExecServerEnvConfig;
 use crate::sandboxing::SandboxPermissions;
 use crate::session::turn_context::TurnEnvironment;
-use crate::shell::ShellType;
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::runtimes::ShellCommandPreparation;
 use crate::tools::runtimes::build_sandbox_command;
@@ -52,13 +50,11 @@ pub struct UnifiedExecRequest {
 
     pub approved_powershell_direct_argv: Option<Vec<String>>,
     pub raw_output_artifact: RawOutputArtifact,
-    pub shell_type: Option<ShellType>,
     pub hook_command: String,
     pub process_id: u32,
     pub cwd: PathUri,
     pub turn_environment: TurnEnvironment,
     pub env: HashMap<String, String>,
-    pub exec_server_env_config: Option<ExecServerEnvConfig>,
     pub explicit_env_overrides: HashMap<String, String>,
     pub has_command_env_overrides: bool,
     pub tty: bool,
@@ -242,8 +238,7 @@ impl Approvable<UnifiedExecRequest> for UnifiedExecRuntime<'_> {
     }
 
     fn permission_request_cwd(&self, req: &UnifiedExecRequest) -> Option<PathUri> {
-        // Hooks run on the host; a remote command cwd never replaces the host cwd.
-        (!req.turn_environment.environment.is_remote()).then(|| req.cwd.clone())
+        Some(req.cwd.clone())
     }
 }
 
@@ -262,35 +257,12 @@ impl<'a> ToolRuntime<UnifiedExecRequest, Arc<UnifiedExecProcess>> for UnifiedExe
         let setup_phase = crate::tools::tool_dispatch_trace::begin_tool_phase("command_setup");
         let native_cwd = req.cwd.to_abs_path().ok();
 
-        let mut env = req.env.clone();
+        let env = req.env.clone();
         let command = if req.shell_wrapper_is_owned {
-            let session_shell = ctx
-                .session
-                .shell_for_environment(&req.turn_environment)
-                .await
-                .map_err(|error| ToolError::Rejected(error.to_string()))?;
-            let shell_type = req.shell_type.ok_or_else(|| {
-                ToolError::Rejected("owned shell wrapper is missing its shell type".into())
-            })?;
-            let shell = crate::shell::Shell {
-                shell_type,
-                shell_path: std::path::PathBuf::from(&req.command[0]),
-            };
-            let shell_snapshot_location = if &shell == session_shell.as_ref() {
-                req.turn_environment
-                    .shell_snapshot_for_config(&req.cwd, &ctx.turn.config)
-                    .await
-            } else {
-                None
-            };
             prepare_shell_command(ShellCommandPreparation {
                 command: &req.command,
                 command_for_approval: &req.command_for_approval,
-                shell: &shell,
-                shell_snapshot: shell_snapshot_location.as_deref(),
-                explicit_env_overrides: &req.explicit_env_overrides,
-                env: &mut env,
-                shell_type: &shell_type,
+                env: &env,
                 approved_powershell_direct_argv: req.approved_powershell_direct_argv.as_ref(),
                 proof_cwd: req.normalization_cwd.as_deref(),
             })
@@ -309,14 +281,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest, Arc<UnifiedExecProcess>> for UnifiedExe
             ctx,
         ).await?.unwrap_or(command);
 
-        if ctx
-            .turn
-            .config
-            .features
-            .enabled(codex_features::Feature::Kd4Runtime)
-            && !req.turn_environment.environment.is_remote()
-            && let Some(cwd) = native_cwd.as_ref()
-        {
+        if let Some(cwd) = native_cwd.as_ref() {
             crate::tools::handlers::command_preflight::check_managed_cargo_admission(
                 &req.command_for_approval,
                 cwd.as_path(),
@@ -340,47 +305,34 @@ impl<'a> ToolRuntime<UnifiedExecRequest, Arc<UnifiedExecProcess>> for UnifiedExe
         }
 
         let shell_startup_command = command.clone();
-        let permissions = req.canonical_additional_permissions();
-        let command = build_sandbox_command(
-            &command,
-            req.cwd.clone(),
-            &env,
-            permissions
-                .clone()
-                .and_then(|permissions| AdditionalPermissionProfile::try_from(permissions).ok()),
-        )
-        .map_err(|error| match error {
-            ToolError::Rejected(_) => {
-                ToolError::Rejected("missing command line for PTY".to_string())
+        let command = build_sandbox_command(&command, req.cwd.clone(), &env).map_err(|error| {
+            match error {
+                ToolError::Rejected(_) => {
+                    ToolError::Rejected("missing command line for PTY".to_string())
+                }
+                other => other,
             }
-            other => other,
         })?;
         let options = unified_exec_options();
         drop(setup_phase);
         drop(setup_timing);
         let validation_resource = crate::validation_task::acquire_execution_resources(
             ctx, &req.command_for_approval,
-            native_cwd.as_ref().filter(|_| !req.turn_environment.environment.is_remote())
-                .map(codex_utils_absolute_path::AbsolutePathBuf::as_path),
-            (!req.turn_environment.environment.is_remote())
-                .then_some((shell_startup_command.as_slice(), &env)),
+            native_cwd.as_ref().map(codex_utils_absolute_path::AbsolutePathBuf::as_path),
+            Some((shell_startup_command.as_slice(), &env)),
         ).await.map_err(ToolError::Rejected)?;
         crate::validation_task::begin_policy_attempt(ctx).await.map_err(ToolError::Rejected)?;
         let spawned = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let remote = req.turn_environment.environment.is_remote();
         let mut environment_receipt = codex_utils_pty::environment_receipt::LaunchEnvironment::new(
             req.turn_environment.environment_id.clone(),
             req.cwd.to_string(),
             if req.shell_wrapper_is_owned && req.command.first().is_some_and(|program| {
                 std::path::Path::new(program) == std::path::Path::new(&command.program)
             }) { "shell_launcher" } else { "direct_executable" }.into(),
-            if remote { "requested_overrides; executor_effective_environment_unknown" }
-                else { "prepared_launch_environment" }.into(),
-            req.explicit_env_overrides.iter().map(|(name, requested)| {
-                let value = if remote { Some(requested.clone()) } else {
-                    codex_utils_pty::environment_receipt::prepared_environment_value(&env, name)
-                        .map(str::to_owned)
-                };
+            "prepared_launch_environment".into(),
+            req.explicit_env_overrides.keys().map(|name| {
+                let value = codex_utils_pty::environment_receipt::prepared_environment_value(&env, name)
+                    .map(str::to_owned);
                 (name.clone(), value)
             }),
         )
@@ -425,9 +377,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest, Arc<UnifiedExecProcess>> for UnifiedExe
                     req.process_id,
                     command,
                     options,
-                    permissions.as_ref(),
                     attempt,
-                    req.exec_server_env_config.clone(),
                     req.tty,
                     req.pipe_stdin,
                     Box::new(ObservedSpawnLifecycle::new(
@@ -435,8 +385,6 @@ impl<'a> ToolRuntime<UnifiedExecRequest, Arc<UnifiedExecProcess>> for UnifiedExe
                         validation_resource,
                     )),
                     Some(req.raw_output_artifact.clone()),
-                    req.turn_environment.environment.as_ref(),
-                    Some(req.turn_environment.exec_backend()),
                     &pending_spawns,
                     (!req.shell_wrapper_is_owned).then_some(ctx.turn.as_ref()),
                 ),

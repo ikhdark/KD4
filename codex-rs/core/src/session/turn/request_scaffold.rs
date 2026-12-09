@@ -21,7 +21,6 @@ use crate::session::step_context::StepContext;
 use crate::stable_context::RequestScaffoldPrefix;
 use crate::stable_context::StableContextKind;
 use crate::tools::ToolRouter;
-use codex_features::Feature;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::protocol::SessionSource;
 
@@ -149,16 +148,6 @@ impl RequestScaffold {
                 ),
                 exec_policy,
                 step_context.turn.cwd(),
-                step_context
-                    .turn
-                    .config
-                    .features
-                    .enabled(Feature::ExecPermissionApprovals),
-                step_context
-                    .turn
-                    .config
-                    .features
-                    .enabled(Feature::RequestPermissionsTool),
             )
             .render();
             exact_provenance_fragments
@@ -169,7 +158,7 @@ impl RequestScaffold {
             &step_context.turn.session_source,
         ) {
             exact_provenance_fragments
-                .push((role_policy.to_string(), PromptContextCategory::AgentRole));
+                .push((role_policy.into_owned(), PromptContextCategory::AgentRole));
         }
         if matches!(step_context.turn.session_source, SessionSource::VSCode)
             && let Some(desktop_context) = step_context.turn.developer_instructions.as_deref()
@@ -474,7 +463,6 @@ pub(super) fn build_projected_prompt_from_scaffold(
         prompt_provenance,
         digests,
         tools: Arc::clone(&scaffold.prefix.tools),
-        parallel_tool_calls: step_context.turn.model_info.supports_parallel_tool_calls,
         tool_calls_disabled: false,
         tool_ban_local_only: false,
         soft_limit_waiver: false,
@@ -486,6 +474,5 @@ pub(super) fn build_projected_prompt_from_scaffold(
             .map(|schema| Arc::clone(schema.request_schema())),
         output_schema_strict: true,
         stream_progress_timeout: None,
-        http_response_header_timeout: None,
     }
 }

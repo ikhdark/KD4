@@ -53,7 +53,6 @@ use codex_git_utils::collect_git_info;
 use codex_git_utils::get_git_repo_root;
 use codex_protocol::protocol::CURRENT_ROLLOUT_FORMAT_VERSION;
 use codex_protocol::protocol::InitialHistory;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::ResumedHistory;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::DiagnosticOrigin;
@@ -63,14 +62,12 @@ use codex_protocol::protocol::SessionContextWindow;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSource;
 
 const RECONSTRUCTION_NOTICE_ID_BASE: &str = "msg_rollout_gap";
 
 #[cfg(windows)]
 mod direct_append;
-mod listing;
 
 /// Reserved loader-owned identity; provider output must not claim this namespace.
 pub fn is_rollout_reconstruction_notice_id(id: &str) -> bool {
@@ -91,8 +88,8 @@ pub fn ensure_rollout_source_integrity(items: &[RolloutItem]) -> std::io::Result
         RolloutItem::ResponseItem(item) => is_rollout_reconstruction_notice(item),
         RolloutItem::Compacted(item) => item
             .replacement_history
-            .as_ref()
-            .is_some_and(|items| items.iter().any(is_rollout_reconstruction_notice)),
+            .iter()
+            .any(is_rollout_reconstruction_notice),
         _ => false,
     });
     if partial {
@@ -133,8 +130,6 @@ pub enum RolloutRecorderParams {
         base_instructions: BaseInstructions,
         dynamic_tools: Vec<DynamicToolSpec>,
         selected_capability_roots: Vec<SelectedCapabilityRoot>,
-        multi_agent_version: Option<MultiAgentVersion>,
-        history_mode: ThreadHistoryMode,
         initial_window_id: Option<String>,
     },
     Resume {
@@ -583,8 +578,6 @@ impl RolloutRecorderParams {
             base_instructions,
             dynamic_tools,
             selected_capability_roots: Vec::new(),
-            multi_agent_version: None,
-            history_mode: Default::default(),
             initial_window_id: None,
         }
     }
@@ -606,30 +599,6 @@ impl RolloutRecorderParams {
         } = &mut self
         {
             *roots = selected_capability_roots;
-        }
-        self
-    }
-
-    pub fn with_multi_agent_version(
-        mut self,
-        multi_agent_version: Option<MultiAgentVersion>,
-    ) -> Self {
-        if let Self::Create {
-            multi_agent_version: version,
-            ..
-        } = &mut self
-        {
-            *version = multi_agent_version;
-        }
-        self
-    }
-
-    pub fn with_history_mode(mut self, history_mode: ThreadHistoryMode) -> Self {
-        if let Self::Create {
-            history_mode: mode, ..
-        } = &mut self
-        {
-            *mode = history_mode;
         }
         self
     }
@@ -934,8 +903,6 @@ impl RolloutRecorder {
                 base_instructions,
                 dynamic_tools,
                 selected_capability_roots,
-                multi_agent_version,
-                history_mode,
                 initial_window_id,
             } => {
                 let log_file_info = precompute_log_file_info(config, conversation_id)?;
@@ -968,7 +935,7 @@ impl RolloutRecorder {
                     agent_path: source.get_agent_path().map(Into::into),
                     source: *source,
                     thread_source,
-                    model_provider: Some(config.model_provider_id().to_string()),
+                    model_provider: Some(codex_model_provider_info::OPENAI_PROVIDER_ID.to_string()),
                     base_instructions: Some(base_instructions),
                     dynamic_tools: if dynamic_tools.is_empty() {
                         None
@@ -976,8 +943,6 @@ impl RolloutRecorder {
                         Some(dynamic_tools)
                     },
                     selected_capability_roots,
-                    history_mode,
-                    multi_agent_version,
                     context_window: initial_window_id.map(SessionContextWindow::new),
                 };
 
@@ -1619,8 +1584,7 @@ impl RolloutRecorder {
         Ok((errors, dependencies))
     }
 
-    /// Visit each valid typed rollout item without retaining the full rollout in memory.
-    /// Retired diagnostics remain in the source but have no typed item to visit.
+    /// Visit each decoded rollout item without retaining the full rollout in memory.
     pub async fn for_each_rollout_item<F>(
         path: &Path,
         mut visit: F,
@@ -1878,11 +1842,7 @@ impl RolloutRecorder {
                 continue;
             }
             let Ok(rollout_line) = serde_json::from_str::<RolloutLine>(line.trim()) else {
-                if !serde_json::from_str::<Value>(line.trim())
-                    .is_ok_and(|value| is_retired_terminalization_receipt(&value))
-                {
-                    parse_errors = parse_errors.saturating_add(1);
-                }
+                parse_errors = parse_errors.saturating_add(1);
                 continue;
             };
             match rollout_line.item {
@@ -2025,9 +1985,7 @@ impl RolloutRecorder {
     }
 }
 
-/// Canonical decoding of one rollout JSONL record at a time, with its compatibility
-/// migrations and unsupported-format errors. Stateful so every reader, async or
-/// blocking, reports the same record numbers and thread identity.
+/// Decode current rollout JSONL records with a stable record ordinal and thread identity.
 #[derive(Default)]
 pub(crate) struct RolloutRecordDecoder {
     thread_id: Option<ThreadId>,
@@ -2039,89 +1997,9 @@ pub(crate) struct RolloutRecordDecoder {
     diagnostic_origin: Option<DiagnosticOrigin>,
 }
 
-// The retired receipt has no live or typed replay representation. Match its
-// historical v1 wire shape here; additional fields were ignored by its decoder.
-fn is_retired_terminalization_receipt(value: &Value) -> bool {
-    if value.get("format_version").and_then(Value::as_u64) != Some(1)
-        || value.get("timestamp").and_then(Value::as_str).is_none()
-        || value.get("type").and_then(Value::as_str) != Some("event_msg")
-    {
-        return false;
-    }
-    let Some(payload) = value.get("payload").and_then(Value::as_object) else {
-        return false;
-    };
-    if payload.get("type").and_then(Value::as_str) != Some("turn_terminalization_complete")
-        || payload.get("turn_id").and_then(Value::as_str).is_none()
-    {
-        return false;
-    }
-    let Some(receipt) = payload.get("receipt").and_then(Value::as_object) else {
-        return false;
-    };
-    if receipt.get("terminalIdentity").and_then(Value::as_str).is_none()
-        || !matches!(
-            receipt.get("deliveryState").and_then(Value::as_str),
-            Some("not_attempted" | "claimed" | "delivered" | "delivery_failed")
-        )
-        || !matches!(
-            receipt.get("recoveryState").and_then(Value::as_str),
-            Some("none" | "pending" | "recovered")
-        )
-        || receipt.get("activeTurnDetached").and_then(Value::as_bool).is_none()
-        || receipt.get("terminalInteractionReleased").and_then(Value::as_bool).is_none()
-        || !matches!(
-            receipt.get("deadlineExhaustedPhase"),
-            None | Some(Value::Null | Value::String(_))
-        )
-    {
-        return false;
-    }
-    let Some(timing) = receipt.get("terminalization").and_then(Value::as_object) else {
-        return false;
-    };
-    ["validationProcessNs", "completionGateNs"]
-        .iter()
-        .all(|field| timing.get(*field).and_then(Value::as_u64).is_some())
-        && [
-            "finalMutationToSealNs",
-            "validationAggregateNs",
-            "reviewPreflightNs",
-            "reviewNs",
-            "checkpointTokens",
-            "preparationNs",
-            "hooksQuiescenceNs",
-            "fenceNs",
-            "freshnessNs",
-            "gateNs",
-            "durableCommitNs",
-            "deliveryAttemptNs",
-            "interactionReleaseNs",
-            "postCleanupNs",
-            "unclassifiedNs",
-        ]
-        .iter()
-        .all(|field| timing.get(*field).is_none_or(|value| value.as_u64().is_some()))
-        && [
-            "validationLaunchCount",
-            "validationAggregateCount",
-            "terminalMemoHitCount",
-            "diffReuseCount",
-            "diffRefreshCount",
-            "reviewerInfrastructureMemoHitCount",
-            "reviewsPreventedByCorrectnessCount",
-        ]
-        .iter()
-        .all(|field| {
-            timing.get(*field).is_none_or(|value| {
-                value.as_u64().is_some_and(|count| u32::try_from(count).is_ok())
-            })
-        })
-}
-
 fn discard_verified_replay_capture(value: &mut Value) {
     if value["format_version"].as_u64()
-        != Some(u64::from(codex_protocol::protocol::CURRENT_ROLLOUT_FORMAT_VERSION))
+        != Some(u64::from(CURRENT_ROLLOUT_FORMAT_VERSION))
         || value["type"].as_str() != Some("context_replay")
     {
         return;
@@ -2142,7 +2020,7 @@ fn discard_verified_replay_capture(value: &mut Value) {
     // The artifact reader has verified length/hash/type and fully parsed the
     // capture as Value, the exact unconstrained type of this field. Avoid
     // rematerializing that discarded tree through RolloutLine and the tagged
-    // enum. The canonical decoder still validates the whole typed envelope.
+    // enum. The canonical decoder still validates the whole current envelope.
     // Reserved serde_json map keys can change meaning during re-deserialization;
     // leave those and unusual numeric representations on the original path.
     if is_plain_replay_json(capture) {
@@ -2159,15 +2037,6 @@ fn is_plain_replay_json(value: &Value) -> bool {
         Value::Number(number) => number.is_i64() || number.is_u64() || number.as_f64().is_some(),
         _ => true,
     }
-}
-
-fn typed_rollout_error(record: usize, error: serde_json::Error) -> IoError {
-    let kind = if error.to_string().starts_with("unknown variant `") {
-        ErrorKind::Unsupported
-    } else {
-        ErrorKind::InvalidData
-    };
-    IoError::new(kind, format!("cannot decode typed rollout record {record}: {error}"))
 }
 
 impl RolloutRecordDecoder {
@@ -2198,27 +2067,6 @@ impl RolloutRecordDecoder {
         terminated: bool,
     ) -> std::io::Result<Option<RolloutItem>> {
         self.begin_record();
-        if let Some(typed) = RolloutLine::try_decode_typed_json(line) {
-            return match typed {
-                Ok(line) => Ok(Some(line.item)),
-                Err(error) if error.is_eof() => {
-                    // Append preflight preserves the fragment and may add its
-                    // missing newline. The delimiter must not turn the same
-                    // incomplete JSON into a fatal record on the next replay.
-                    // Other syntax, unsupported variants, and semantic errors
-                    // remain fatal; this record never becomes a valid item.
-                    warn!(
-                        record = self.record_number,
-                        bytes = line.len(),
-                        "incomplete typed rollout record: {error}"
-                    );
-                    self.parse_errors = self.parse_errors.saturating_add(1);
-                    self.last_record_partial = !terminated;
-                    Ok(None)
-                }
-                Err(error) => Err(typed_rollout_error(self.record_number, error)),
-            };
-        }
         let v: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(e) => {
@@ -2237,54 +2085,28 @@ impl RolloutRecordDecoder {
 
     fn decode_value(&mut self, mut v: Value) -> std::io::Result<Option<RolloutItem>> {
         let record_number = self.record_number;
-        let is_v0 = match v.get("format_version") {
-            None => true,
-            Some(Value::Number(version)) => version.as_u64() == Some(0),
-            Some(_) => false,
-        };
-        let typed_version = v.get("format_version").and_then(Value::as_u64)
-            == Some(u64::from(codex_protocol::protocol::TYPED_ROLLOUT_FORMAT_VERSION));
-        if let Some(version) = v.get("format_version")
-            && !typed_version
-            && version.as_u64() != Some(0)
-            && version.as_u64()
-                != Some(u64::from(
-                    codex_protocol::protocol::CURRENT_ROLLOUT_FORMAT_VERSION,
-                ))
-        {
-            return Err(IoError::new(
-                ErrorKind::Unsupported,
-                format!("unsupported rollout format version {version} at record {record_number}"),
-            ));
+        if let Some(fields) = v.as_object() {
+            crate::compression::validate_rollout_version(fields.get("format_version"), record_number)?;
         }
-        if !typed_version && is_retired_terminalization_receipt(&v) {
-            // Keep the physical ordinal; only the typed projection omits this
-            // diagnostic. It is not a missing turn boundary or a history gap.
-            return Ok(None);
-        }
-        if is_v0 && migrate_v0_ghost_snapshot_rollout_line(&mut v) {
-            trace!("skipping legacy ghost_snapshot rollout line");
-            return Ok(None);
-        }
-
-        if self.thread_id.is_none() {
-            // Validate the small compatibility discriminator before consuming the JSON value.
-            // This preserves the unknown-mode guard without cloning the whole rollout line.
-            reject_unknown_thread_history_mode(&v)?;
-        }
-
         // Secondary session metadata is provenance for a fork source, not
         // the canonical thread's schema/operational history. Preserve the
         // existing recoverable-gap treatment for that optional provenance.
         let secondary_metadata =
             self.thread_id.is_some() && v.get("type").and_then(Value::as_str) == Some("session_meta");
-        // This metadata is optional and never participates in canonical payload
-        // decoding or legacy migration. Malformed provenance isn't a history gap.
-        let origin = if self.capture_origins && !is_v0 && !typed_version {
+        // Malformed optional provenance isn't a history gap.
+        let origin = if self.capture_origins {
             v.as_object_mut().and_then(|fields| fields.remove("diagnostic_origin"))
         } else {
             None
         };
+        let record_type = v.get("type").and_then(Value::as_str);
+        let compacted = record_type == Some("compacted");
+        // Skipping incompatible settings can replay historical developer context
+        // under different semantics. Preserve the file, but refuse the resume.
+        let settings_record = record_type == Some("turn_context")
+            || (record_type == Some("event_msg")
+                && v.pointer("/payload/type").and_then(Value::as_str)
+                    == Some("thread_settings_applied"));
         match RolloutLine::from_json_value(v) {
             Ok(rollout_line) => {
                 let item = rollout_line.item;
@@ -2303,8 +2125,19 @@ impl RolloutRecordDecoder {
                 Ok(Some(item))
             }
             Err(e) => {
-                if typed_version {
-                    return Err(typed_rollout_error(record_number, e));
+                // A checkpoint replaces the entire model history. Skipping a malformed or
+                // unsupported checkpoint would reconstruct a different conversation.
+                if compacted {
+                    return Err(IoError::new(
+                        ErrorKind::InvalidData,
+                        format!("invalid compaction checkpoint at rollout record {record_number}: {e}"),
+                    ));
+                }
+                if settings_record {
+                    return Err(IoError::new(
+                        ErrorKind::InvalidData,
+                        format!("invalid settings at rollout record {record_number}: {e}"),
+                    ));
                 }
                 // Match the Serde diagnostic itself, not quoted record data inside it.
                 if !secondary_metadata && e.to_string().starts_with("unknown variant `") {
@@ -2333,50 +2166,6 @@ impl RolloutRecordDecoder {
         }))
     }
 }
-
-pub(crate) fn reject_unknown_thread_history_mode(value: &Value) -> std::io::Result<()> {
-    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
-        return Ok(());
-    }
-    let Some(history_mode) = value
-        .get("payload")
-        .and_then(|payload| payload.get("history_mode"))
-    else {
-        return Ok(());
-    };
-    serde_json::from_value::<ThreadHistoryMode>(history_mode.clone())
-        .map(|_| ())
-        .map_err(|err| {
-            IoError::new(
-                ErrorKind::InvalidData,
-                format!("invalid session metadata history_mode: {err}"),
-            )
-        })
-}
-
-fn migrate_v0_ghost_snapshot_rollout_line(value: &mut Value) -> bool {
-    match value.get("type").and_then(Value::as_str) {
-        Some("response_item") => value
-            .get("payload")
-            .is_some_and(is_legacy_ghost_snapshot_response_item),
-        Some("compacted") => {
-            if let Some(replacement_history) = value
-                .get_mut("payload")
-                .and_then(|payload| payload.get_mut("replacement_history"))
-                .and_then(Value::as_array_mut)
-            {
-                replacement_history.retain(|item| !is_legacy_ghost_snapshot_response_item(item));
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn is_legacy_ghost_snapshot_response_item(value: &Value) -> bool {
-    value.get("type").and_then(Value::as_str) == Some("ghost_snapshot")
-}
-
 
 struct LogFileInfo {
     /// Full path to the rollout file.
@@ -2503,8 +2292,6 @@ struct RolloutWriterState {
     last_settings: Option<serde_json::Value>,
     settings_prefix_len: Option<u64>,
     namespace_sync_pending: bool,
-    pending_agent_message_mirrors:
-        std::collections::VecDeque<codex_protocol::protocol::AgentMessageEvent>,
 }
 
 impl RolloutWriterState {
@@ -2546,23 +2333,11 @@ impl RolloutWriterState {
             last_settings: None,
             settings_prefix_len: None,
             namespace_sync_pending: true,
-            pending_agent_message_mirrors: Default::default(),
         }
     }
 
     fn add_items(&mut self, items: Vec<CapturedRolloutItem>) {
         for captured in items {
-            if let Some(expected) = self.pending_agent_message_mirrors.pop_front() {
-                if let Some(RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::AgentMessage(
-                    actual,
-                ))) = captured.canonical_item()
-                    && expected.message == actual.message
-                    && expected.phase == actual.phase
-                {
-                    continue;
-                }
-                self.pending_agent_message_mirrors.clear();
-            }
             match captured.canonical_item() {
                 // The recorder owns the single canonical metadata slot. Inherited history must
                 // never append another session_meta record.
@@ -2570,23 +2345,6 @@ impl RolloutWriterState {
                     trace!(
                         "ignoring inherited session metadata; recorder owns the canonical record"
                     );
-                }
-                Some(RolloutItem::EventMsg(
-                    codex_protocol::protocol::EventMsg::ItemCompleted(event),
-                )) => {
-                    if let codex_protocol::items::TurnItem::AgentMessage(message) = &event.item {
-                        self.pending_agent_message_mirrors = message
-                            .as_legacy_events()
-                            .into_iter()
-                            .filter_map(|event| match event {
-                                codex_protocol::protocol::EventMsg::AgentMessage(message) => {
-                                    Some(message)
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                    }
-                    self.pending_items.push(captured);
                 }
                 Some(RolloutItem::ToolManifest(manifest)) => {
                     // Encoding rewrites the payload, never when it happened.
@@ -3774,12 +3532,6 @@ impl<'a> RolloutLineRef<'a> {
         use codex_protocol::protocol::EventMsg;
         use codex_protocol::protocol::ItemCompletedEvent;
 
-        if self.format_version == codex_protocol::protocol::TYPED_ROLLOUT_FORMAT_VERSION
-            && let RolloutItem::ResponseItem(item) = self.item
-            && RolloutLine::write_typed_response_json(&mut writer, &self.timestamp, item)?
-        {
-            return writer.write_all(b"\n");
-        }
         if let RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
             thread_id,
             turn_id,
@@ -3790,30 +3542,6 @@ impl<'a> RolloutLineRef<'a> {
                 Some(stdout) == command.aggregated_output.as_deref()
                     && stdout_alias_saves_bytes(stdout)
             });
-            if self.format_version == codex_protocol::protocol::TYPED_ROLLOUT_FORMAT_VERSION {
-                let item = if alias {
-                    TypedCommandItem::Aliased(CommandWithStdoutAlias {
-                        command,
-                        legacy_tag: false,
-                    })
-                } else {
-                    TypedCommandItem::Plain(command)
-                };
-                let line = TypedCommandLine {
-                    format_version: self.format_version,
-                    kind: "event_msg",
-                    typed: TypedCommandBody::CommandCompleted {
-                        thread_id,
-                        turn_id,
-                        completed_at_ms: *completed_at_ms,
-                        stdout_from_aggregate: alias,
-                        item,
-                    },
-                    timestamp: &self.timestamp,
-                };
-                serde_json::to_writer(&mut writer, &line)?;
-                return writer.write_all(b"\n");
-            }
             if !alias {
                 serde_json::to_writer(&mut writer, self)?;
                 return writer.write_all(b"\n");
@@ -3827,7 +3555,7 @@ impl<'a> RolloutLineRef<'a> {
                     kind: "item_completed",
                     thread_id,
                     turn_id,
-                    item: CommandWithStdoutAlias { command, legacy_tag: true },
+                    item: CommandWithStdoutAlias { command },
                     completed_at_ms: *completed_at_ms,
                 },
             };
@@ -3881,37 +3609,8 @@ struct AliasedCommandCompletion<'a> {
     completed_at_ms: i64,
 }
 
-#[derive(serde::Serialize)]
-struct TypedCommandLine<'a> {
-    format_version: u32,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    typed: TypedCommandBody<'a>,
-    timestamp: &'a str,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum TypedCommandBody<'a> {
-    CommandCompleted {
-        thread_id: &'a ThreadId,
-        turn_id: &'a str,
-        completed_at_ms: i64,
-        stdout_from_aggregate: bool,
-        item: TypedCommandItem<'a>,
-    },
-}
-
-#[derive(serde::Serialize)]
-#[serde(untagged)]
-enum TypedCommandItem<'a> {
-    Plain(&'a codex_protocol::items::CommandExecutionItem),
-    Aliased(CommandWithStdoutAlias<'a>),
-}
-
 struct CommandWithStdoutAlias<'a> {
     command: &'a codex_protocol::items::CommandExecutionItem,
-    legacy_tag: bool,
 }
 
 impl serde::Serialize for CommandWithStdoutAlias<'_> {
@@ -3947,10 +3646,8 @@ impl serde::Serialize for CommandWithStdoutAlias<'_> {
             formatted_output,
         } = self.command;
         let mut item = serializer.serialize_map(None)?;
-        if self.legacy_tag {
-            item.serialize_entry("type", "CommandExecution")?;
-            item.serialize_entry(STDOUT_ALIAS_KEY, &true)?;
-        }
+        item.serialize_entry("type", "CommandExecution")?;
+        item.serialize_entry(STDOUT_ALIAS_KEY, &true)?;
 
         macro_rules! fields {
             ($($required:ident),*; $($optional:ident),* $(,)?) => {
@@ -4093,10 +3790,7 @@ impl JsonlWriter {
             let stream_body = line.diagnostic_origin.is_none()
                 && (stream_replay
                     || known_large_body
-                    || matches!(
-                        item.as_ref(),
-                        RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::PatchApplyEnd(_))
-                    ));
+                    || crate::payload_artifact::is_file_change_record(item));
             if !known_large_replay && !known_large_body {
                 let mut inline = InlineRolloutLine::default();
                 let serialized = line.write_jsonl(&mut inline);

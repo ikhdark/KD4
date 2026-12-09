@@ -53,7 +53,6 @@ use crate::remote::RemoteInstalledPluginSeedEntry;
 use crate::remote::RemotePluginCatalogError;
 use crate::remote::RemotePluginServiceConfig;
 use crate::remote_legacy::RemotePluginFetchError;
-use crate::startup_sync::curated_plugins_api_marketplace_path;
 use crate::startup_sync::curated_plugins_repo_path;
 use crate::startup_sync::lock_curated_plugins_catalog;
 use crate::startup_sync::read_curated_plugins_sha;
@@ -76,7 +75,6 @@ use codex_core_skills::SkillMetadata;
 use codex_core_skills::config_rules::SkillConfigRules;
 use codex_hooks::plugin_hook_declarations;
 use codex_http_client::HttpClientFactory;
-use codex_http_client::OutboundProxyPolicy;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_plugin::AppConnectorId;
@@ -91,7 +89,6 @@ use codex_protocol::auth::AuthMode;
 use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::Product;
 use codex_tools::DiscoverablePluginInfo;
-use codex_tools::DiscoverableTool;
 use codex_tools::filter_request_plugin_install_discoverable_tools_for_client;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::HashMap;
@@ -124,8 +121,6 @@ const NON_CURATED_PLUGIN_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 pub struct PluginsConfigInput {
     pub config_layer_stack: Arc<ConfigLayerStack>,
-    pub plugins_enabled: bool,
-    pub remote_plugin_enabled: bool,
     pub chatgpt_base_url: String,
     pub http_client_factory: HttpClientFactory,
 }
@@ -133,30 +128,22 @@ pub struct PluginsConfigInput {
 impl PluginsConfigInput {
     pub fn new(
         config_layer_stack: impl Into<Arc<ConfigLayerStack>>,
-        plugins_enabled: bool,
-        remote_plugin_enabled: bool,
         chatgpt_base_url: String,
     ) -> Self {
         Self::new_with_http_client_factory(
             config_layer_stack,
-            plugins_enabled,
-            remote_plugin_enabled,
             chatgpt_base_url,
-            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+            HttpClientFactory::new(),
         )
     }
 
     pub fn new_with_http_client_factory(
         config_layer_stack: impl Into<Arc<ConfigLayerStack>>,
-        plugins_enabled: bool,
-        remote_plugin_enabled: bool,
         chatgpt_base_url: String,
         http_client_factory: HttpClientFactory,
     ) -> Self {
         Self {
             config_layer_stack: config_layer_stack.into(),
-            plugins_enabled,
-            remote_plugin_enabled,
             chatgpt_base_url,
             http_client_factory,
         }
@@ -233,7 +220,6 @@ struct ActiveInstalledPluginsRefresh {
 #[derive(PartialEq, Eq)]
 struct RemoteRefreshAuthority {
     base_url: String,
-    proxy_policy: OutboundProxyPolicy,
     auth_mode: Option<AuthMode>,
     account_id: Option<String>,
     user_id: Option<String>,
@@ -246,8 +232,7 @@ impl RemoteRefreshAuthority {
     fn new(config: &RemotePluginServiceConfig, auth: Option<&CodexAuth>, generation: u64) -> Self {
         Self {
             base_url: config.chatgpt_base_url.clone(),
-            proxy_policy: config.outbound_proxy_policy(),
-            auth_mode: auth.map(CodexAuth::api_auth_mode),
+            auth_mode: auth.map(CodexAuth::auth_mode),
             account_id: auth.and_then(CodexAuth::get_account_id),
             user_id: auth.and_then(CodexAuth::get_chatgpt_user_id),
             lifecycle_id: auth.and_then(CodexAuth::lifecycle_id),
@@ -713,8 +698,8 @@ impl PluginsManager {
         }
     }
 
-    fn remote_global_catalog_active(&self, config: &PluginsConfigInput) -> bool {
-        config.remote_plugin_enabled && self.auth_mode().is_some_and(AuthMode::uses_codex_backend)
+    fn remote_global_catalog_active(&self) -> bool {
+        self.auth_mode().is_some()
     }
 
     pub fn set_analytics_events_client(&self, analytics_events_client: AnalyticsEventsClient) {
@@ -745,11 +730,7 @@ impl PluginsManager {
         &self,
         config: &PluginsConfigInput,
     ) -> Option<PluginSkillSnapshots> {
-        if !config.plugins_enabled {
-            return None;
-        }
-        let key =
-            PluginLoadCacheKey::from_config(config, self.remote_global_catalog_active(config));
+        let key = PluginLoadCacheKey::from_config(config, self.remote_global_catalog_active());
         // Even a retained clone rejects stale roots when SkillsService consumes it.
         // Returning None here would lose that fence and let old roots be reparsed
         // under their previous namespace after a publication raced this lookup.
@@ -767,22 +748,14 @@ impl PluginsManager {
         name = "plugins_for_config",
         level = "info",
         skip_all,
-        fields(
-            otel.name = "plugins_for_config",
-            force_reload,
-            plugins_enabled = config.plugins_enabled
-        )
+        fields(otel.name = "plugins_for_config", force_reload)
     )]
     pub(crate) async fn plugins_for_config_with_force_reload(
         &self,
         config: &PluginsConfigInput,
         force_reload: bool,
     ) -> PluginLoadOutcome {
-        if !config.plugins_enabled {
-            return PluginLoadOutcome::default();
-        }
-
-        let remote_global_catalog_active = self.remote_global_catalog_active(config);
+        let remote_global_catalog_active = self.remote_global_catalog_active();
         let cache_key = PluginLoadCacheKey::from_config(config, remote_global_catalog_active);
         let _read_leases = if !force_reload {
             self.invalidate_changed_plugin_roots(&cache_key).await
@@ -932,28 +905,23 @@ impl PluginsManager {
     pub async fn plugins_for_layer_stack(
         &self,
         config_layer_stack: &ConfigLayerStack,
-        config: &PluginsConfigInput,
     ) -> PluginLoadOutcome {
-        self.plugins_for_layer_stack_with_skill_snapshots(config_layer_stack, config, None)
+        self.plugins_for_layer_stack_with_skill_snapshots(config_layer_stack, None)
             .await
     }
 
     async fn plugins_for_layer_stack_with_skill_snapshots(
         &self,
         config_layer_stack: &ConfigLayerStack,
-        config: &PluginsConfigInput,
         plugin_skill_snapshots: Option<&PluginSkillSnapshots>,
     ) -> PluginLoadOutcome {
-        if !config.plugins_enabled {
-            return PluginLoadOutcome::default();
-        }
         let plugins = load_plugins_from_layer_stack(
             config_layer_stack,
             self.remote_installed_plugin_configs().await,
             &self.store,
             plugin_skill_snapshots,
             self.restriction_product,
-            self.remote_global_catalog_active(config),
+            self.remote_global_catalog_active(),
         )
         .await;
         match plugins {
@@ -966,16 +934,12 @@ impl PluginsManager {
     pub async fn plugin_hooks_for_layer_stack(
         &self,
         config_layer_stack: &ConfigLayerStack,
-        config: &PluginsConfigInput,
     ) -> PluginHookLoadOutcome {
-        if !config.plugins_enabled {
-            return PluginHookLoadOutcome::default();
-        }
         load_plugin_hooks_from_layer_stack(
             config_layer_stack,
             self.remote_installed_plugin_configs().await,
             &self.store,
-            self.remote_global_catalog_active(config),
+            self.remote_global_catalog_active(),
         )
         .await
     }
@@ -984,18 +948,14 @@ impl PluginsManager {
     pub async fn effective_skill_roots_for_layer_stack(
         &self,
         config_layer_stack: &ConfigLayerStack,
-        config: &PluginsConfigInput,
     ) -> Vec<PluginSkillRoot> {
-        if !config.plugins_enabled {
-            return Vec::new();
-        }
         let loaded = load_plugin_skill_roots_from_layer_stack(
             config_layer_stack,
             self.remote_installed_plugin_configs().await,
             &self.store,
             /*plugin_skill_snapshots*/ None,
             self.restriction_product,
-            self.remote_global_catalog_active(config),
+            self.remote_global_catalog_active(),
         ).await;
         match loaded {
             Ok(loaded) => self.resolve_loaded_plugins_for_auth(loaded.plugins).effective_plugin_skill_roots(),
@@ -1008,13 +968,9 @@ impl PluginsManager {
     pub async fn effective_skill_roots_with_snapshots_for_layer_stack(
         &self,
         config_layer_stack: &ConfigLayerStack,
-        config: &PluginsConfigInput,
         snapshot_generation: Option<u64>,
     ) -> (Vec<PluginSkillRoot>, Option<PluginSkillSnapshots>) {
-        if !config.plugins_enabled {
-            return (Vec::new(), None);
-        }
-        let remote_global_catalog_active = self.remote_global_catalog_active(config);
+        let remote_global_catalog_active = self.remote_global_catalog_active();
         let key = PluginLoadCacheKey {
             config_layer_stack: ConfigLayerStackIdentity(Arc::new(config_layer_stack.clone())),
             remote_global_catalog_active,
@@ -1654,11 +1610,8 @@ impl PluginsManager {
         config: &PluginsConfigInput,
         auth: Option<&CodexAuth>,
     ) -> Option<Arc<[RemoteInstalledPlugin]>> {
-        let auth = auth.filter(|auth| auth.uses_codex_backend())?;
-        if !config.plugins_enabled
-            || !config.remote_plugin_enabled
-            || auth.get_account_id().is_none_or(|id| id.is_empty())
-        {
+        let auth = auth?;
+        if auth.get_account_id().is_none_or(|id| id.is_empty()) {
             return None;
         }
 
@@ -1712,10 +1665,7 @@ impl PluginsManager {
         config: &PluginsConfigInput,
         auth: Option<&CodexAuth>,
     ) -> Vec<crate::remote::RemoteDiscoverablePlugin> {
-        if !config.plugins_enabled || !config.remote_plugin_enabled {
-            return Vec::new();
-        }
-        let Some(auth) = auth.filter(|auth| auth.uses_codex_backend()) else {
+        let Some(auth) = auth else {
             return Vec::new();
         };
         let Some(account_id) = auth.get_account_id() else {
@@ -1978,7 +1928,7 @@ impl PluginsManager {
         let generation = self
             .remote_installed_plugins_cache_generation
             .load(Ordering::Acquire);
-        if config.plugins_enabled && self.fence_remote_installed_plugins_fetches(generation) {
+        if self.fence_remote_installed_plugins_fetches(generation) {
             self.schedule_remote_installed_plugins_cache_refresh(
                 RemoteInstalledPluginsCacheRefreshRequest {
                     service_config: remote_plugin_service_config(config),
@@ -1998,10 +1948,6 @@ impl PluginsManager {
         notify: RemoteInstalledPluginsCacheRefreshNotify,
         on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     ) {
-        if !config.plugins_enabled {
-            return;
-        }
-
         self.schedule_remote_installed_plugins_cache_refresh(
             RemoteInstalledPluginsCacheRefreshRequest {
                 service_config: remote_plugin_service_config(config),
@@ -2021,11 +1967,6 @@ impl PluginsManager {
         auth: Option<CodexAuth>,
         on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     ) {
-        if !config.plugins_enabled {
-            crate::remote::invalidate_remote_installed_plugin_bundle_sync(&self.codex_home);
-            return;
-        }
-
         let generation = self.remote_installed_plugins_cache_generation.load(Ordering::Acquire);
         let ticket = self.begin_remote_installed_plugins_fetch();
         let service_config = remote_plugin_service_config(config);
@@ -2108,10 +2049,6 @@ impl PluginsManager {
         config: &PluginsConfigInput,
         auth: Option<CodexAuth>,
     ) {
-        if !config.plugins_enabled || !config.remote_plugin_enabled {
-            return;
-        }
-
         self.schedule_global_remote_catalog_cache_refresh(GlobalRemoteCatalogCacheRefreshRequest {
             service_config: remote_plugin_service_config(config),
             auth,
@@ -2134,7 +2071,7 @@ impl PluginsManager {
         if options.refresh_global_remote_catalog_cache {
             self.maybe_start_global_remote_catalog_cache_refresh(config, auth.clone());
         }
-        if config.plugins_enabled && auth.as_ref().is_some_and(CodexAuth::uses_codex_backend) {
+        if auth.as_ref().is_some() {
             // The compatible complete inventory now comes from bundle
             // reconciliation. Recommendations retain their independent refresh.
             self.maybe_start_recommended_plugins_refresh(config, auth.clone());
@@ -2207,10 +2144,6 @@ impl PluginsManager {
         config: &PluginsConfigInput,
         auth: Option<&CodexAuth>,
     ) -> Result<Vec<String>, RemotePluginFetchError> {
-        if !config.plugins_enabled {
-            return Ok(Vec::new());
-        }
-
         let generation = self.featured_plugin_ids_cache_generation.load(Ordering::Acquire);
         let cache_key = featured_plugin_ids_cache_key(config, auth);
         if let Some(featured_plugin_ids) = self.cached_featured_plugin_ids(&cache_key) {
@@ -2251,23 +2184,13 @@ impl PluginsManager {
         result.map_err(|error| Arc::try_unwrap(error).unwrap_or_else(RemotePluginFetchError::Shared))
     }
 
-    #[instrument(
-        level = "trace",
-        skip_all,
-        fields(
-            plugins_enabled = config.plugins_enabled,
-            remote_plugin_enabled = config.remote_plugin_enabled
-        )
-    )]
+    #[instrument(level = "trace", skip_all)]
     pub async fn recommended_plugins_mode_for_config(
         &self,
         config: &PluginsConfigInput,
         auth: Option<&CodexAuth>,
     ) -> RecommendedPluginsMode {
-        if !config.plugins_enabled
-            || !config.remote_plugin_enabled
-            || !auth.is_some_and(CodexAuth::uses_codex_backend)
-        {
+        if !auth.is_some() {
             return RecommendedPluginsMode::Legacy;
         }
 
@@ -2366,7 +2289,7 @@ impl PluginsManager {
     pub async fn recommended_plugin_candidates_for_config(
         self: &Arc<Self>,
         input: RecommendedPluginCandidatesInput<'_>,
-    ) -> Option<Vec<DiscoverableTool>> {
+    ) -> Option<Vec<DiscoverablePluginInfo>> {
         let RecommendedPluginsMode::Endpoint { plugins } = self
             .recommended_plugins_mode_for_config(input.plugins_config, input.auth)
             .await
@@ -2391,11 +2314,8 @@ impl PluginsManager {
     pub fn cached_recommended_plugin_candidates_for_config(
         self: &Arc<Self>,
         input: RecommendedPluginCandidatesInput<'_>,
-    ) -> Option<Vec<DiscoverableTool>> {
-        if !input.plugins_config.plugins_enabled
-            || !input.plugins_config.remote_plugin_enabled
-            || !input.auth.is_some_and(CodexAuth::uses_codex_backend)
-        {
+    ) -> Option<Vec<DiscoverablePluginInfo>> {
+        if !input.auth.is_some() {
             return None;
         }
         let generation = self
@@ -2430,7 +2350,7 @@ impl PluginsManager {
         input: RecommendedPluginCandidatesInput<'_>,
         plugins: Vec<crate::remote::RecommendedPlugin>,
         installed: &[RemoteInstalledPlugin],
-    ) -> Vec<DiscoverableTool> {
+    ) -> Vec<DiscoverablePluginInfo> {
         let installed_plugin_ids = input
             .loaded_plugins
             .plugins()
@@ -2457,15 +2377,14 @@ impl PluginsManager {
                     && !disabled_plugin_ids.contains(plugin.config_id.as_str())
             })
             .map(|plugin| {
-                DiscoverableTool::from(DiscoverablePluginInfo {
+                DiscoverablePluginInfo {
                     id: plugin.config_id,
                     remote_plugin_id: Some(plugin.remote_plugin_id),
                     name: plugin.display_name,
                     description: None,
                     has_skills: false,
                     mcp_server_names: Vec::new(),
-                    app_connector_ids: plugin.app_connector_ids,
-                })
+                }
             })
             .collect();
         filter_request_plugin_install_discoverable_tools_for_client(
@@ -2628,7 +2547,6 @@ impl PluginsManager {
             MarketplaceError::Io { .. }
             | MarketplaceError::MarketplaceNotFound { .. }
             | MarketplaceError::InvalidMarketplaceFile { .. }
-            | MarketplaceError::PluginsDisabled
             | MarketplaceError::InvalidPlugin(_) => None,
         };
         if let Some(plugin_id) = plugin_id {
@@ -2913,8 +2831,7 @@ impl PluginsManager {
     ) -> Result<ConfiguredMarketplaceListOutcome, MarketplaceError> {
         let catalog = CuratedCatalogListing::acquire(
             self.codex_home.as_path(),
-            self.auth_mode(),
-            config.plugins_enabled && include_openai_curated,
+            include_openai_curated,
         );
         let mut outcome = Self::list_marketplaces_with_context(
             &self.store,
@@ -2942,8 +2859,7 @@ impl PluginsManager {
         // rows from different curated checkouts into one response.
         let catalog = CuratedCatalogListing::acquire(
             self.codex_home.as_path(),
-            self.auth_mode(),
-            include_openai_curated && scopes.iter().any(|scope| scope.config.plugins_enabled),
+            include_openai_curated && !scopes.is_empty(),
         );
         let mut combined = ConfiguredMarketplaceListOutcome::default();
         let mut discovery_cache = MarketplaceDiscoveryCache::for_scope_count(scopes.len());
@@ -3038,7 +2954,6 @@ impl PluginsManager {
     > {
         let store = self.store.clone();
         let codex_home = self.codex_home.clone();
-        let auth_mode = self.auth_mode();
         let restriction_product = self.restriction_product;
         let config = config.clone();
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
@@ -3046,8 +2961,7 @@ impl PluginsManager {
             tracing::dispatcher::with_default(&dispatcher, || {
                 let catalog = CuratedCatalogListing::acquire(
                     codex_home.as_path(),
-                    auth_mode,
-                    config.plugins_enabled && include_openai_curated,
+                    include_openai_curated,
                 );
                 let mut outcome = Self::list_marketplaces_with_context(
                     &store,
@@ -3086,10 +3000,6 @@ impl PluginsManager {
         mut source_identities: Option<&mut HashMap<AbsolutePathBuf, String>>,
         discovery_cache: &mut MarketplaceDiscoveryCache,
     ) -> Result<ConfiguredMarketplaceListOutcome, MarketplaceError> {
-        if !config.plugins_enabled {
-            return Ok(ConfiguredMarketplaceListOutcome::default());
-        }
-
         let configured_plugins = configured_plugins_from_stack(&config.config_layer_stack, codex_home);
         let effective_config = config.config_layer_stack.effective_config();
         let mode = MarketplaceListingMode::ProductFiltered(restriction_product);
@@ -3236,14 +3146,9 @@ impl PluginsManager {
         additional_roots: &[AbsolutePathBuf],
         observations: Option<&mut HashMap<AbsolutePathBuf, ConfiguredMarketplaceRootObservation>>,
     ) -> Result<MarketplaceListOutcome, MarketplaceError> {
-        if !config.plugins_enabled && observations.is_none() {
-            return Ok(MarketplaceListOutcome::default());
-        }
-
         let catalog = CuratedCatalogListing::acquire(
             self.codex_home.as_path(),
-            self.auth_mode(),
-            config.plugins_enabled,
+            /*include*/ true,
         );
         let mut outcome = Self::list_marketplaces_with_policy(
             self.codex_home.as_path(),
@@ -3282,10 +3187,6 @@ impl PluginsManager {
         config: &PluginsConfigInput,
         request: &PluginReadRequest,
     ) -> Result<PluginReadOutcome, MarketplaceError> {
-        if !config.plugins_enabled {
-            return Err(MarketplaceError::PluginsDisabled);
-        }
-
         let config_for_read = config.clone();
         let request_for_read = request.clone();
         let store = self.store.clone();
@@ -3655,113 +3556,101 @@ impl PluginsManager {
         reload_config: ConfigLayerReload,
         on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     ) {
-        if config.plugins_enabled {
-            // Before any turn loads plugins and before the startup fetch below.
-            self.arm_remote_installed_plugins_seed(config, auth_manager.auth_cached().as_ref());
-            let local_cache_refresh_notifier =
-                EffectivePluginsChangedNotifier::capture(on_effective_plugins_changed.clone());
-            let use_remote_global_catalog =
-                config.remote_plugin_enabled && auth_manager.current_auth_uses_codex_backend();
-            if !use_remote_global_catalog {
-                self.start_curated_repo_sync(
-                    config.http_client_factory.clone(),
-                    local_cache_refresh_notifier.clone(),
-                );
-            }
-            let should_spawn_marketplace_auto_upgrade = {
-                let mut state = match self.configured_marketplace_upgrade_state.write() {
-                    Ok(state) => state,
-                    Err(err) => err.into_inner(),
-                };
-                if state.in_flight {
-                    false
-                } else {
-                    state.in_flight = true;
-                    true
-                }
+        // Before any turn loads plugins and before the startup fetch below.
+        self.arm_remote_installed_plugins_seed(config, auth_manager.auth_cached().as_ref());
+        let local_cache_refresh_notifier =
+            EffectivePluginsChangedNotifier::capture(on_effective_plugins_changed.clone());
+        if !auth_manager.has_auth() {
+            self.start_curated_repo_sync(
+                config.http_client_factory.clone(),
+                local_cache_refresh_notifier.clone(),
+            );
+        }
+        let should_spawn_marketplace_auto_upgrade = {
+            let mut state = match self.configured_marketplace_upgrade_state.write() {
+                Ok(state) => state,
+                Err(err) => err.into_inner(),
             };
-            if should_spawn_marketplace_auto_upgrade {
-                let manager = Arc::clone(self);
-                let config = config.clone();
-                if let Err(err) = std::thread::Builder::new()
-                    .name("plugins-marketplace-auto-upgrade".to_string())
-                    .spawn(move || {
-                        let outcome = manager.upgrade_configured_marketplaces(
-                            &config,
-                            /*marketplace_name*/ None,
-                            &reload_config,
-                            local_cache_refresh_notifier.as_ref(),
-                        );
-                        match outcome {
-                            Ok(outcome) => {
-                                for error in outcome.errors {
-                                    warn!(
-                                        marketplace = error.marketplace_name,
-                                        error = %error.message,
-                                        "failed to auto-upgrade configured marketplace"
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                warn!("failed to auto-upgrade configured marketplaces: {err}");
+            if state.in_flight {
+                false
+            } else {
+                state.in_flight = true;
+                true
+            }
+        };
+        if should_spawn_marketplace_auto_upgrade {
+            let manager = Arc::clone(self);
+            let config = config.clone();
+            if let Err(err) = std::thread::Builder::new()
+                .name("plugins-marketplace-auto-upgrade".to_string())
+                .spawn(move || {
+                    let outcome = manager.upgrade_configured_marketplaces(
+                        &config,
+                        /*marketplace_name*/ None,
+                        &reload_config,
+                        local_cache_refresh_notifier.as_ref(),
+                    );
+                    match outcome {
+                        Ok(outcome) => {
+                            for error in outcome.errors {
+                                warn!(
+                                    marketplace = error.marketplace_name,
+                                    error = %error.message,
+                                    "failed to auto-upgrade configured marketplace"
+                                );
                             }
                         }
+                        Err(err) => {
+                            warn!("failed to auto-upgrade configured marketplaces: {err}");
+                        }
+                    }
 
-                        let mut state = match manager.configured_marketplace_upgrade_state.write() {
-                            Ok(state) => state,
-                            Err(err) => err.into_inner(),
-                        };
-                        state.in_flight = false;
-                    })
-                {
-                    let mut state = match self.configured_marketplace_upgrade_state.write() {
+                    let mut state = match manager.configured_marketplace_upgrade_state.write() {
                         Ok(state) => state,
                         Err(err) => err.into_inner(),
                     };
                     state.in_flight = false;
-                    warn!("failed to start configured marketplace auto-upgrade task: {err}");
-                }
-            }
-            let config_for_remote_sync = config.clone();
-            let manager = Arc::clone(self);
-            let auth_manager_for_remote_sync = auth_manager;
-            let on_effective_plugins_changed = on_effective_plugins_changed.clone();
-            tokio::spawn(async move {
-                let auth = auth_manager_for_remote_sync.auth().await;
-                if auth.as_ref().is_some_and(CodexAuth::uses_codex_backend) {
-                    manager.maybe_start_recommended_plugins_refresh(&config_for_remote_sync, auth.clone());
-                } else {
-                    manager.maybe_start_remote_plugin_caches_refresh(
-                        &config_for_remote_sync,
-                        auth.clone(),
-                        on_effective_plugins_changed.clone(),
-                    );
-                }
-                let bundle_manager = Arc::clone(&manager);
-                let bundle_config = config_for_remote_sync.clone();
-                let bundle_auth = auth.clone();
-                if let Err(error) = tokio::task::spawn_blocking(move || {
-                    bundle_manager.maybe_start_remote_installed_plugin_bundle_sync(
-                        &bundle_config,
-                        bundle_auth,
-                        on_effective_plugins_changed,
-                    );
                 })
-                .await
-                {
-                    warn!(%error, "remote installed plugin startup worker failed");
-                }
-                if config_for_remote_sync.remote_plugin_enabled {
-                    manager.schedule_global_remote_catalog_cache_refresh(
-                        GlobalRemoteCatalogCacheRefreshRequest {
-                            service_config: remote_plugin_service_config(&config_for_remote_sync),
-                            auth,
-                            generation: manager.remote_installed_plugins_cache_generation.load(Ordering::Acquire),
-                        },
-                    );
-                }
-            });
+            {
+                let mut state = match self.configured_marketplace_upgrade_state.write() {
+                    Ok(state) => state,
+                    Err(err) => err.into_inner(),
+                };
+                state.in_flight = false;
+                warn!("failed to start configured marketplace auto-upgrade task: {err}");
+            }
         }
+        let config_for_remote_sync = config.clone();
+        let manager = Arc::clone(self);
+        let auth_manager_for_remote_sync = auth_manager;
+        let on_effective_plugins_changed = on_effective_plugins_changed.clone();
+        tokio::spawn(async move {
+            let auth = auth_manager_for_remote_sync.auth().await;
+            if auth.as_ref().is_some() {
+                manager.maybe_start_recommended_plugins_refresh(&config_for_remote_sync, auth.clone());
+            } else {
+                manager.maybe_start_remote_plugin_caches_refresh(
+                    &config_for_remote_sync,
+                    auth.clone(),
+                    on_effective_plugins_changed.clone(),
+                );
+            }
+            let bundle_manager = Arc::clone(&manager);
+            let bundle_config = config_for_remote_sync.clone();
+            let bundle_auth = auth.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                bundle_manager.maybe_start_remote_installed_plugin_bundle_sync(
+                    &bundle_config,
+                    bundle_auth,
+                    on_effective_plugins_changed,
+                );
+            })
+            .await
+            {
+                warn!(%error, "remote installed plugin startup worker failed");
+            }
+            manager.maybe_start_global_remote_catalog_cache_refresh(&config_for_remote_sync, auth);
+        });
     }
 
     pub fn upgrade_configured_marketplaces_for_config(
@@ -3993,7 +3882,7 @@ impl PluginsManager {
         scopes: &[PluginMarketplaceScope],
         on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     ) {
-        let scopes = scopes.iter().filter(|scope| scope.config.plugins_enabled)
+        let scopes = scopes.iter()
             .map(|scope| {
                 let mut roots = scope.roots.clone();
                 roots.sort_unstable();
@@ -4151,7 +4040,7 @@ impl PluginsManager {
                     );
                     (accepted.unwrap_or(false), accepted.is_some())
                 }
-                Err(RemotePluginCatalogError::AuthRequired | RemotePluginCatalogError::UnsupportedAuthMode) => {
+                Err(RemotePluginCatalogError::AuthRequired) => {
                     let changed = self.clear_remote_installed_plugins_cache_if_generation(request.generation, Some(ticket))
                         .unwrap_or(false);
                     (changed, false)
@@ -4211,7 +4100,7 @@ impl PluginsManager {
                 Ok(()) => {}
                 Err(
                     RemotePluginCatalogError::AuthRequired
-                    | RemotePluginCatalogError::UnsupportedAuthMode,
+                   ,
                 ) => {}
                 Err(err) => {
                     warn!(
@@ -4245,7 +4134,7 @@ impl PluginsManager {
 
             let refresh_result = (|| {
                 let scopes = request.scopes.iter().map(|(stack, roots)| PluginMarketplaceScope {
-                    config: PluginsConfigInput::new(Arc::clone(&stack.0), true, false, String::new()),
+                    config: PluginsConfigInput::new(Arc::clone(&stack.0), String::new()),
                     roots: roots.clone(),
                 }).collect::<Vec<_>>();
                 // Cache refresh trusts already-admitted plugins, unlike catalog
@@ -4345,8 +4234,7 @@ impl PluginsManager {
         );
         let policy = MarketplacePolicy::from_requirements(config.config_layer_stack.requirements());
         let user_config = config.config_layer_stack.effective_config();
-        let discover = config.plugins_enabled || observations.is_none();
-        let home = discover.then(home_dir).flatten();
+        let home = home_dir();
         list_configured_marketplaces_with_home(
             codex_home,
             &config.config_layer_stack,
@@ -4358,7 +4246,6 @@ impl PluginsManager {
                     .is_ok()
             },
             observations,
-            discover,
             mode,
             discovery_cache,
         )
@@ -4369,36 +4256,23 @@ impl PluginsManager {
 // until all marketplace manifests and local bundle metadata have been read.
 struct CuratedCatalogListing {
     root: PathBuf,
-    api: bool,
     lease: Result<File, String>,
 }
 
 impl CuratedCatalogListing {
-    fn acquire(codex_home: &Path, auth_mode: Option<AuthMode>, include: bool) -> Option<Self> {
+    fn acquire(codex_home: &Path, include: bool) -> Option<Self> {
         if !include {
             return None;
         }
-        let api = matches!(auth_mode, Some(AuthMode::ApiKey | AuthMode::BedrockApiKey));
-        let root = if api {
-            curated_plugins_api_marketplace_path(codex_home)
-        } else {
-            curated_plugins_repo_path(codex_home)
-        };
         Some(Self {
-            root,
-            api,
+            root: curated_plugins_repo_path(codex_home),
             lease: lock_curated_plugins_catalog(codex_home),
         })
     }
 
     fn available_root(&self) -> Option<PathBuf> {
         self.lease.as_ref().ok()?;
-        let exists = if self.api {
-            self.root.is_file()
-        } else {
-            self.root.is_dir()
-        };
-        exists.then(|| self.root.clone())
+        self.root.is_dir().then(|| self.root.clone())
     }
 
     fn into_error(self) -> Option<MarketplaceListError> {
@@ -4575,7 +4449,6 @@ fn marketplace_error_type(err: &MarketplaceError) -> &'static str {
         MarketplaceError::InvalidMarketplaceFile { .. } => "invalid_marketplace_file",
         MarketplaceError::PluginNotFound { .. } => "plugin_not_found",
         MarketplaceError::PluginNotAvailable { .. } => "plugin_not_available",
-        MarketplaceError::PluginsDisabled => "plugins_disabled",
         MarketplaceError::InvalidPlugin(_) => "invalid_plugin",
     }
 }

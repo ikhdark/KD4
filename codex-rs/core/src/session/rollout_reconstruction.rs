@@ -1,8 +1,7 @@
 use super::*;
 use crate::context::world_state::WorldStateSnapshot;
-use crate::context_manager::is_user_turn_boundary;
-use codex_conversation::compact::COMPACTION_SUMMARY_ITEM_ID_PREFIX;
-use codex_conversation::compact::is_summary_message;
+use crate::thread_rollout_truncation::is_recorded_user_message;
+use codex_protocol::items::TurnItem;
 use codex_protocol::models::ContentItem;
 use codex_conversation::plan_store::RestoredPlanLineage;
 use codex_protocol::plan_tool::UpdatePlanArgs;
@@ -12,7 +11,6 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 const UNIFIED_EXEC_RESUME_INVALIDATION_START: &str = "<unified_exec_resume_invalidated>";
-const UNIFIED_EXEC_SESSION_ID_PREFIX: &str = "Process running with session ID ";
 
 /// Recovery is derived from the existing durable invocation/result stream, not
 /// handler-return notifications. A crash after effects but before result append
@@ -252,7 +250,7 @@ fn recovery_entry<T: std::borrow::Borrow<ResponseItem>>(
         "tool": bounded(&tool),
         "environment": field(&["environment_id"]).map(bounded),
         "cwd": redacted_path(field(&["workdir", "cwd"]).unwrap_or(&cwd)),
-        "target": field(&["path", "file_path", "target"]).map(redacted_path),
+        "target": field(&["path", "target"]).map(redacted_path),
         "invocation_sha256": hex::encode(argument_digest),
         "status": "result_not_durably_available_effects_unknown",
     })
@@ -279,8 +277,7 @@ impl Session {
         let path = self
             .current_rollout_path()
             .await
-            .map_err(|error| error.to_string())?
-            .ok_or("unsettled recovery requires a durable session rollout")?;
+            .map_err(|error| error.to_string())?;
         let (mut items, _, parse_errors) =
             codex_rollout::RolloutRecorder::load_rollout_items(&path)
                 .await
@@ -318,7 +315,6 @@ fn recorded_native_command_process(
 pub(super) fn historical_process_ids(items: &[RolloutItem]) -> HashSet<u32> {
     fn text_ids(text: &str, ids: &mut HashSet<u32>) {
         for prefix in [
-            UNIFIED_EXEC_SESSION_ID_PREFIX,
             "Running command session_id: ",
             "\"session_id\"",
             "\"polled_session_id\"",
@@ -369,8 +365,6 @@ pub(super) fn historical_process_ids(items: &[RolloutItem]) -> HashSet<u32> {
             continue;
         }
         let id = match item {
-            RolloutItem::EventMsg(EventMsg::ExecCommandBegin(event)) => event.process_id.as_deref(),
-            RolloutItem::EventMsg(EventMsg::ExecCommandEnd(event)) => event.process_id.as_deref(),
             RolloutItem::EventMsg(EventMsg::TerminalInteraction(event)) => {
                 Some(event.process_id.as_str())
             }
@@ -379,7 +373,7 @@ pub(super) fn historical_process_ids(items: &[RolloutItem]) -> HashSet<u32> {
                 None
             }
             RolloutItem::Compacted(item) => {
-                for item in item.replacement_history.iter().flatten() {
+                for item in &item.replacement_history {
                     response_ids(item, &mut ids);
                 }
                 None
@@ -497,19 +491,15 @@ pub(super) fn append_unified_exec_resume_invalidation_with_rollout(
                     call_id, output, ..
                 } if unified_exec_call_ids.contains(call_id.as_str()) => {
                     output.body.to_text().is_some_and(|output| {
-                        collect_resume_handles(&output, false, observed_at, &mut handles)
+                        serde_json::from_str::<serde_json::Value>(&output)
+                            .is_ok_and(|value| collect_command_receipt_handle(&value, observed_at, &mut handles))
                     })
                 }
-                ResponseItem::CustomToolCallOutput {
-                    call_id, output, ..
-                }
-                | ResponseItem::FunctionCallOutput {
-                    call_id, output, ..
-                } if code_mode_call_ids.contains(call_id.as_str()) => {
-                    output.body.to_text().is_some_and(|text| {
-                        collect_resume_handles(&text, true, observed_at, &mut handles)
-                    })
-                }
+                // Script text cannot authenticate nested command receipts.
+                // Conservatively invalidate; canonical command items supply handles.
+                ResponseItem::CustomToolCallOutput { call_id, output, .. }
+                | ResponseItem::FunctionCallOutput { call_id, output, .. }
+                    if code_mode_call_ids.contains(call_id.as_str()) => output.body.to_text().is_some(),
                 _ => false,
             };
             found || current
@@ -561,11 +551,9 @@ Recorded process handles and saved output references (historical evidence, not a
         internal_chat_message_metadata_passthrough: None,
     });
 }
-
 /// Saved-output reference and latest observation of each recorded process
-/// handle. Lifecycle records `(true, rollout position)` order after receipts
-/// seen only in history `(false, history position)`; only rollouts predating
-/// lifecycle process IDs lack those records.
+/// handle. Prefer the order of canonical lifecycle records
+/// `(true, rollout position)` to receipt history `(false, history position)`.
 type ResumeHandles = std::collections::BTreeMap<u32, (Option<String>, (bool, usize))>;
 
 fn record_resume_handle(
@@ -616,38 +604,6 @@ fn collect_command_receipt_handle(
     true
 }
 
-fn collect_resume_handles(
-    text: &str,
-    nested: bool,
-    observed_at: (bool, usize),
-    handles: &mut ResumeHandles,
-) -> bool {
-    if nested {
-        // Legacy code-mode text has no authenticated subrecord boundaries.
-        // Invalidate conservatively without asserting printed IDs/artifacts.
-        return true;
-    }
-    // Only the direct native envelope owns these fields; stdout is nested data.
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
-        return collect_command_receipt_handle(&value, observed_at, handles);
-    }
-    // Compatibility with the native legacy status header, never stdout lines.
-    let Some(status) = text
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix(UNIFIED_EXEC_SESSION_ID_PREFIX))
-    else {
-        return false;
-    };
-    let id = status.split_once(';').map_or(status, |(id, _)| id);
-    if let Ok(id) = id.trim().parse::<u32>() {
-        record_resume_handle(handles, id, None, observed_at);
-        true
-    } else {
-        false
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct ReconstructedWindow {
     number: u64,
@@ -675,22 +631,13 @@ enum TurnReferenceContextItem {
 #[derive(Debug, Default)]
 struct ActiveReplaySegment<'a> {
     turn_id: Option<String>,
-    // Outer None: no accepted boundary. Some(None): legacy/unknown provenance.
-
     plan: Option<UpdatePlanArgs>,
-    plan_lineage: Option<RestoredPlanLineage>,
-    plan_revision: Option<String>,
-    // A donor for the already-selected newer projection is held until this
-    // segment survives rollback. It need not be this segment's newest plan.
-    plan_lineage_donor: Option<RestoredPlanLineage>,
     counts_as_user_turn: bool,
     previous_turn_settings: Option<PreviousTurnSettings>,
     reference_context_item: TurnReferenceContextItem,
     world_state_replay: Vec<&'a RolloutItem>,
     history_effect_indexes: Vec<usize>,
     replacement_checkpoint: Option<ReplacementCheckpoint<'a>>,
-    compaction_count: u64,
-    has_legacy_compaction_without_window_number: bool,
     window: Option<ReconstructedWindow>,
 }
 
@@ -698,47 +645,18 @@ struct ActiveReplaySegment<'a> {
 struct ReplacementCheckpoint<'a> {
     history: &'a [ResponseItem],
     suffix: &'a [RolloutItem],
-    summary: &'a str,
-}
-
-/// Pre-ID local compaction snapshots ended with an untagged summary. Recover
-/// the tag only from that shape and the owning Compacted record, never from
-/// arbitrary turn text. Typed checkpoints and current summary IDs are unchanged.
-fn replay_checkpoint_history(
-    snapshot: &[ResponseItem],
-    summary: &str,
-    record_index: usize,
-) -> Vec<ResponseItem> {
-    let mut history = snapshot.to_vec();
-    if is_summary_message(summary)
-        && let Some(ResponseItem::Message { id, role, content, .. }) = history.last_mut()
-        && id.is_none()
-        && role == "user"
-        && matches!(content.as_slice(), [ContentItem::InputText { text }] if text == summary)
-    {
-        *id = Some(codex_protocol::ResponseItemId::from_server(format!(
-            "{COMPACTION_SUMMARY_ITEM_ID_PREFIX}legacy_replay_{record_index}"
-        )));
-    }
-    history
 }
 
 struct FinalizedReplayState<'items, 'state> {
     plan: &'state mut Option<UpdatePlanArgs>,
-
-    plan_lineage: &'state mut Option<RestoredPlanLineage>,
-    plan_revision: &'state mut Option<String>,
     base_replacement_history: &'state mut Option<ReplacementCheckpoint<'items>>,
     rollout_suffix: &'state mut &'items [RolloutItem],
     discarded_history_effect_indexes: &'state mut HashSet<usize>,
     previous_turn_settings: &'state mut Option<PreviousTurnSettings>,
     reference_context_item: &'state mut TurnReferenceContextItem,
     world_state_replay: &'state mut Vec<&'items RolloutItem>,
-    surviving_compaction_count: &'state mut u64,
-    has_surviving_legacy_compaction_without_window_number: &'state mut bool,
     window: &'state mut Option<ReconstructedWindow>,
     pending_rollback_turns: &'state mut usize,
-
 }
 
 fn turn_ids_are_compatible(active_turn_id: Option<&str>, item_turn_id: Option<&str>) -> bool {
@@ -752,24 +670,17 @@ fn finalize_active_segment<'a>(
 ) {
     let FinalizedReplayState {
         plan,
-
-        plan_lineage,
-        plan_revision,
         base_replacement_history,
         rollout_suffix,
         discarded_history_effect_indexes,
         previous_turn_settings,
         reference_context_item,
         world_state_replay,
-        surviving_compaction_count,
-        has_surviving_legacy_compaction_without_window_number,
         window,
         pending_rollback_turns,
-
     } = state;
-    // Thread rollback drops the newest surviving real user-message boundaries. In replay, that
-    // means skipping the next finalized segments that contain a non-contextual
-    // `EventMsg::UserMessage`.
+    // Rollback drops the newest surviving instruction turns. Skip whole
+    // segments, including steering and records owned by turns being removed.
     if *pending_rollback_turns > 0 {
         discarded_history_effect_indexes.extend(active_segment.history_effect_indexes);
         if active_segment.counts_as_user_turn {
@@ -789,16 +700,7 @@ fn finalize_active_segment<'a>(
     world_state_replay.extend(active_segment.world_state_replay);
     if plan.is_none() {
         *plan = active_segment.plan;
-        *plan_lineage = active_segment.plan_lineage;
-        *plan_revision = active_segment.plan_revision;
-    } else if plan_lineage.is_none() {
-        *plan_lineage = active_segment.plan_lineage_donor;
     }
-    *surviving_compaction_count =
-        (*surviving_compaction_count).saturating_add(active_segment.compaction_count);
-    *has_surviving_legacy_compaction_without_window_number |=
-        active_segment.has_legacy_compaction_without_window_number;
-
     // A surviving replacement-history checkpoint is a complete history base. Once we
     // know the newest surviving one, older rollout items do not affect rebuilt history.
     if base_replacement_history.is_none()
@@ -843,19 +745,6 @@ impl Session {
         )
     }
 
-    /// Rebuild the active model history without truncating retained payloads. Fork admission
-    /// must use the same rollback and compaction decisions as the child that will replay it.
-    pub(crate) fn reconstruct_model_history_from_rollout(
-        rollout_items: &[RolloutItem],
-    ) -> Vec<ResponseItem> {
-        Self::reconstruct_rollout(
-            rollout_items,
-            codex_utils_output_truncation::TruncationPolicy::Bytes(usize::MAX),
-            /*recovery_marker*/ None,
-        )
-        .history
-    }
-
     fn reconstruct_rollout(
         rollout_items: &[RolloutItem],
         truncation_policy: codex_utils_output_truncation::TruncationPolicy,
@@ -870,14 +759,11 @@ impl Session {
             {
                 Some(item)
             }
-            RolloutItem::Compacted(compacted) => {
-                compacted.replacement_history.as_ref().and_then(|items| {
-                    items
-                        .iter()
-                        .rev()
-                        .find(|item| codex_rollout::is_rollout_reconstruction_notice(item))
-                })
-            }
+            RolloutItem::Compacted(compacted) => compacted
+                .replacement_history
+                .iter()
+                .rev()
+                .find(|item| codex_rollout::is_rollout_reconstruction_notice(item)),
             _ => None,
         });
         // Replay metadata should already match the shape of the future lazy reverse loader, even
@@ -895,27 +781,9 @@ impl Session {
         });
         let mut base_replacement_history = None;
         let mut plan = None;
-
-
-        let mut plan_lineage = None;
-        let mut plan_revision = None;
-        let update_plan_call_ids = rollout_items
-            .iter()
-            .filter_map(|item| match item {
-                RolloutItem::ResponseItem(ResponseItem::FunctionCall {
-                    name,
-                    namespace: None,
-                    call_id,
-                    ..
-                }) if name == "update_plan" => Some(call_id.as_str()),
-                _ => None,
-            })
-            .collect::<HashSet<_>>();
         let has_plan_updates = rollout_items.iter().any(|item| {
             matches!(item, RolloutItem::EventMsg(EventMsg::PlanUpdate(_)))
-                || matches!(item, RolloutItem::ResponseItem(response)
-                    if crate::plan_store::PlanStore::is_rollout_snapshot(response))
-        }) || !update_plan_call_ids.is_empty();
+        });
         // A delta can depend on records older than the model-history checkpoint.
         let has_plan_history = rollout_items.iter().any(|item| {
             matches!(item, RolloutItem::ResponseItem(response)
@@ -924,57 +792,28 @@ impl Session {
         let mut previous_turn_settings = None;
         let mut reference_context_item = TurnReferenceContextItem::NeverSet;
         let mut world_state_replay = Vec::new();
-        let mut surviving_compaction_count = 0u64;
-        let mut has_surviving_legacy_compaction_without_window_number = false;
         let mut window = None;
-        // A resumed legacy rollout can acquire modern turns. Only user events
-        // outside a started turn are legacy boundaries; steering inside a
-        // modern turn must still roll back with that turn, not independently.
-        // Modern starts own membership. Terminal publication can lag a successor;
-        // those terminal facts must not seed an unrelated reverse segment.
-        let first_started_turn = rollout_items
-            .iter()
-            .position(|item| matches!(item, RolloutItem::EventMsg(EventMsg::TurnStarted(_))));
         let mut started_turn = None;
-        let mut legacy_user_boundaries = HashSet::new();
-
+        let mut owned_user_item_indexes = HashSet::new();
+        let mut implicit_user_boundaries = HashSet::new();
+        let mut pending_implicit_inputs = HashMap::new();
         let mut in_review = false;
         let mut saw_review_entry = false;
         let mut review_marker_gap = false;
         let mut review_plan_indexes = HashSet::new();
         let mut review_turn_start = 0;
-        // Rollback markers recorded before typed inter-agent delivery counted
-        // assistant-encoded mail as an instruction turn; replay them that way.
-        let mut legacy_inter_agent_mail =
-            codex_context_fragments::LegacyInterAgentMailReader::default();
-        let mut legacy_inter_agent_mail_indexes = HashSet::new();
         for (index, item) in rollout_items.iter().enumerate() {
-            if legacy_inter_agent_mail.observe(item).is_some() {
-                legacy_inter_agent_mail_indexes.insert(index);
-            }
-
-            // Review delegates historically forwarded ownerless checklist
-            // events. Only retained review markers establish foreign ownership;
-            // ordinary legacy PlanUpdate events remain supported.
+            // Only canonical review lifecycle items establish foreign plan ownership.
             match item {
-                RolloutItem::EventMsg(EventMsg::EnteredReviewMode(_))
-                | RolloutItem::EventMsg(EventMsg::ItemCompleted(
-                    codex_protocol::protocol::ItemCompletedEvent {
-                        item: codex_protocol::items::TurnItem::EnteredReviewMode(_),
-                        ..
-                    },
-                )) => {
-                    // Legacy and canonical events can both encode this entry.
+                RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+                    if matches!(&event.item, TurnItem::EnteredReviewMode(_)) =>
+                {
                     in_review = true;
                     saw_review_entry = true;
                 }
-                RolloutItem::EventMsg(EventMsg::ExitedReviewMode(_))
-                | RolloutItem::EventMsg(EventMsg::ItemCompleted(
-                    codex_protocol::protocol::ItemCompletedEvent {
-                        item: codex_protocol::items::TurnItem::ExitedReviewMode(_),
-                        ..
-                    },
-                )) => {
+                RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+                    if matches!(&event.item, TurnItem::ExitedReviewMode(_)) =>
+                {
                     if !saw_review_entry {
                         review_marker_gap = true;
                         // Entry is missing: this interval cannot prove plan ownership.
@@ -997,36 +836,43 @@ impl Session {
             }
             match item {
                 RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => {
+                    pending_implicit_inputs.clear();
                     started_turn = Some(event.turn_id.as_str());
                 }
-                RolloutItem::EventMsg(
-                    EventMsg::TurnComplete(event) | EventMsg::ImportedTurnClosed(event),
-                ) if started_turn == Some(event.turn_id.as_str()) => {
-                    started_turn = None;
-                }
-                RolloutItem::EventMsg(EventMsg::TurnAborted(event))
-                    if event
-                        .turn_id
-                        .as_deref()
-                        .is_none_or(|id| started_turn == Some(id)) =>
+                RolloutItem::EventMsg(EventMsg::TurnComplete(event) | EventMsg::ImportedTurnClosed(event))
+                    if started_turn == Some(event.turn_id.as_str()) =>
                 {
                     started_turn = None;
                 }
-                RolloutItem::EventMsg(EventMsg::UserMessage(_)) if started_turn.is_none() => {
-                    legacy_user_boundaries.insert(index);
+                RolloutItem::EventMsg(EventMsg::TurnAborted(event))
+                    if event.turn_id.as_deref().is_none_or(|id| started_turn == Some(id)) =>
+                {
+                    started_turn = None;
+                }
+                RolloutItem::ResponseItem(response) if started_turn.is_none() => {
+                    if is_recorded_user_message(response) && let Some(id) = response.id() {
+                        pending_implicit_inputs.insert(id.as_str(), index);
+                    }
+                }
+                RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => {
+                    if let TurnItem::UserMessage(user) = &event.item
+                        && crate::event_mapping::is_user_input_item_id(&user.id)
+                    {
+                        if started_turn.is_none() {
+                            // Raw input precedes the completed item. Include both
+                            // when a canonical input has no explicit start.
+                            let boundary = pending_implicit_inputs.remove(user.id.as_str()).unwrap_or(index);
+                            implicit_user_boundaries.insert(boundary);
+                        }
+                        if started_turn.is_none_or(|id| id == event.turn_id.as_str()) {
+                            owned_user_item_indexes.insert(index);
+                        }
+                    }
                 }
                 _ => {}
             }
         }
         review_marker_gap |= in_review;
-        let has_segmented_turn_boundaries = rollout_items.iter().any(|item| {
-            matches!(
-                item,
-                RolloutItem::EventMsg(
-                    EventMsg::TurnStarted(_) | EventMsg::UserMessage(_) | EventMsg::TurnComplete(_)
-                )
-            )
-        });
         // Rollback is "drop the newest N user turns". While scanning in reverse, that becomes
         // "skip the next N user-turn segments we finalize".
         let mut pending_rollback_turns = 0usize;
@@ -1062,10 +908,6 @@ impl Session {
                         active_segment.get_or_insert_with(ActiveReplaySegment::default);
                     active_segment.history_effect_indexes.push(index);
                     active_segment.world_state_replay.push(item);
-                    active_segment.compaction_count =
-                        active_segment.compaction_count.saturating_add(1);
-                    active_segment.has_legacy_compaction_without_window_number |=
-                        compacted.window_number.is_none();
                     if active_segment.window.is_none()
                         && let Some(window_number) = compacted.window_number
                     {
@@ -1087,73 +929,31 @@ impl Session {
                     ) {
                         active_segment.reference_context_item = TurnReferenceContextItem::Cleared;
                     }
-                    if active_segment.replacement_checkpoint.is_none()
-                        && let Some(replacement_history) = &compacted.replacement_history
-                    {
+                    if active_segment.replacement_checkpoint.is_none() {
                         active_segment.replacement_checkpoint = Some(ReplacementCheckpoint {
-                            history: replacement_history,
+                            history: &compacted.replacement_history,
                             suffix: &rollout_items[index + 1..],
-                            summary: &compacted.message,
                         });
                     }
                 }
                 RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) => {
-                    if has_segmented_turn_boundaries {
-                        discarded_history_effect_indexes.insert(index);
-                        pending_rollback_turns = pending_rollback_turns.saturating_add(
-                            usize::try_from(rollback.num_turns).unwrap_or(usize::MAX),
-                        );
-                    }
+                    discarded_history_effect_indexes.insert(index);
+                    pending_rollback_turns = pending_rollback_turns.saturating_add(
+                        usize::try_from(rollback.num_turns).unwrap_or(usize::MAX),
+                    );
                 }
-                RolloutItem::EventMsg(
-                    EventMsg::TurnComplete(event) | EventMsg::ImportedTurnClosed(event),
-                ) => {
-                    if first_started_turn.is_some_and(|start| index >= start) {
-                        continue;
-                    }
-                    let active_segment =
-                        active_segment.get_or_insert_with(ActiveReplaySegment::default);
-                    // Reverse replay often sees `TurnComplete` before any turn-scoped metadata.
-                    // Capture the turn id early so later `TurnContext` / abort items can match it.
-                    if active_segment.turn_id.is_none() {
-                        active_segment.turn_id = Some(event.turn_id.clone());
-                    }
-                }
-                RolloutItem::EventMsg(EventMsg::TurnAborted(event)) => {
-                    if first_started_turn.is_some_and(|start| index >= start) {
-                        continue;
-                    }
-                    if let Some(active_segment) = active_segment.as_mut() {
-                        if active_segment.turn_id.is_none()
-                            && let Some(turn_id) = &event.turn_id
-                        {
-                            active_segment.turn_id = Some(turn_id.clone());
-                        }
-                    } else if let Some(turn_id) = &event.turn_id {
-                        active_segment = Some(ActiveReplaySegment {
-                            turn_id: Some(turn_id.clone()),
-                            ..Default::default()
-                        });
-                    }
-                }
-                RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
-                    if matches!(&event.item, codex_protocol::items::TurnItem::UserMessage(message)
-                        if crate::event_mapping::is_user_input_item_id(&message.id)) =>
+                RolloutItem::EventMsg(EventMsg::ItemCompleted(_))
+                    if owned_user_item_indexes.contains(&index) =>
                 {
-                    let segment = active_segment.get_or_insert_with(ActiveReplaySegment::default);
-                    segment.counts_as_user_turn = true;
-                }
-                RolloutItem::EventMsg(EventMsg::UserMessage(_)) => {
-                    let active_segment =
-                        active_segment.get_or_insert_with(ActiveReplaySegment::default);
-                    active_segment.counts_as_user_turn = true;
-
+                    active_segment
+                        .get_or_insert_with(ActiveReplaySegment::default)
+                        .counts_as_user_turn = true;
                 }
                 RolloutItem::TurnContext(ctx) => {
                     let active_segment =
                         active_segment.get_or_insert_with(ActiveReplaySegment::default);
-                    // `TurnContextItem` can attach metadata to an existing segment, but only a
-                    // real `UserMessage` event should make the segment count as a user turn.
+                    // Context metadata can attach to a turn without making it
+                    // a rollback boundary.
                     if active_segment.turn_id.is_none() {
                         active_segment.turn_id = ctx.turn_id.clone();
                     }
@@ -1173,8 +973,8 @@ impl Session {
                                 if ctx.context_provenance.is_some() {
                                     TurnReferenceContextItem::Latest(Box::new(ctx.clone()))
                                 } else {
-                                    // Legacy context state can describe host settings without proving
-                                    // the complete model-visible baseline was transmitted.
+                                    // Without provenance the complete transmitted
+                                    // model-visible baseline is not established.
                                     TurnReferenceContextItem::Cleared
                                 };
                         }
@@ -1211,9 +1011,6 @@ impl Session {
                             active_segment,
                             FinalizedReplayState {
                                 plan: &mut plan,
-
-                                plan_lineage: &mut plan_lineage,
-                                plan_revision: &mut plan_revision,
                                 base_replacement_history: &mut base_replacement_history,
                                 rollout_suffix: &mut rollout_suffix,
                                 discarded_history_effect_indexes:
@@ -1221,12 +1018,8 @@ impl Session {
                                 previous_turn_settings: &mut previous_turn_settings,
                                 reference_context_item: &mut reference_context_item,
                                 world_state_replay: &mut world_state_replay,
-                                surviving_compaction_count: &mut surviving_compaction_count,
-                                has_surviving_legacy_compaction_without_window_number:
-                                    &mut has_surviving_legacy_compaction_without_window_number,
                                 window: &mut window,
                                 pending_rollback_turns: &mut pending_rollback_turns,
-
                             },
                         );
                     }
@@ -1235,58 +1028,11 @@ impl Session {
                     let active_segment =
                         active_segment.get_or_insert_with(ActiveReplaySegment::default);
                     active_segment.history_effect_indexes.push(index);
-                    active_segment.counts_as_user_turn |= is_user_turn_boundary(response_item)
-                        || legacy_inter_agent_mail_indexes.contains(&index);
-
-                    if review_plan_indexes.contains(&index) {
-                        continue;
-                    }
-                    if let Some(snapshot) =
-                        crate::plan_store::legacy_plan_snapshot_from_item(response_item)
-                    {
-                        let restoration = snapshot.restoration();
-                        if plan_lineage.is_none()
-                            && active_segment.plan_lineage_donor.is_none()
-                            && let Some(selected) = &plan
-                            && let Some(revision) = plan_revision.as_deref()
-                        {
-                            active_segment.plan_lineage_donor =
-                                restoration.full_lineage_for(selected, Some(revision));
-                        }
-                        if active_segment.plan_lineage.is_none() {
-                            let selected = active_segment
-                                .plan
-                                .as_ref()
-                                .unwrap_or(&snapshot.current_plan);
-                            if let Some(lineage) = restoration
-                                .full_lineage_for(selected, active_segment.plan_revision.as_deref())
-                            {
-                                active_segment.plan = Some(snapshot.current_plan);
-                                active_segment.plan_lineage = Some(lineage);
-                                active_segment.plan_revision =
-                                    (!snapshot.revision.is_empty()).then_some(snapshot.revision);
-                            }
-                        }
-                    }
-                    // Events and legacy direct outputs share chronological and
-                    // rollback ordering; neither representation is always newer.
-                    // Eventless histories apply rollback during forward history
-                    // replay, so their plans must use the final-history fallback.
-                    if has_segmented_turn_boundaries
-                        && active_segment.plan.is_none()
-                        && let ResponseItem::FunctionCallOutput {
-                            call_id, output, ..
-                        } = response_item
-                        && update_plan_call_ids.contains(call_id.as_str())
-                        && let Some((selected, revision, lineage)) =
-                            crate::plan_store::plan_response_from_tool_output(output)
-                    {
-                        active_segment.plan = Some(selected);
-                        active_segment.plan_revision = revision;
-                        // Active projections must not eclipse the full
-                        // durable snapshot earlier in this same turn.
-                        active_segment.plan_lineage = lineage;
-                    }
+                    // The raw input can survive interruption between its append
+                    // and publication of the corresponding item completion.
+                    active_segment.counts_as_user_turn |=
+                        is_recorded_user_message(response_item)
+                            || matches!(response_item, ResponseItem::AgentMessage { .. });
                 }
                 RolloutItem::ReasoningGeneration(_) => {
                     active_segment
@@ -1301,42 +1047,29 @@ impl Session {
                         .history_effect_indexes
                         .push(index);
                 }
-                RolloutItem::InterAgentCommunication(_) => {
-                    let active_segment =
-                        active_segment.get_or_insert_with(ActiveReplaySegment::default);
-                    active_segment.history_effect_indexes.push(index);
-                    active_segment.counts_as_user_turn = true;
-                }
                 RolloutItem::EventMsg(_)
                 | RolloutItem::SessionMeta(_)
                 | RolloutItem::ToolManifest(_)
                 | RolloutItem::InterAgentCommunicationMetadata { .. } => {}
             }
 
-            // Older rollouts used UserMessage as the start event. Finalize at
-            // that same boundary so rollback discards one turn and its metadata.
-            if legacy_user_boundaries.contains(&index)
+            // An implicit turn has an accepted native input but no explicit start.
+            if implicit_user_boundaries.contains(&index)
                 && let Some(active_segment) = active_segment.take()
             {
                 finalize_active_segment(
                     active_segment,
                     FinalizedReplayState {
                         plan: &mut plan,
-
-                        plan_lineage: &mut plan_lineage,
-                        plan_revision: &mut plan_revision,
                         base_replacement_history: &mut base_replacement_history,
                         rollout_suffix: &mut rollout_suffix,
-                        discarded_history_effect_indexes: &mut discarded_history_effect_indexes,
+                        discarded_history_effect_indexes:
+                            &mut discarded_history_effect_indexes,
                         previous_turn_settings: &mut previous_turn_settings,
                         reference_context_item: &mut reference_context_item,
                         world_state_replay: &mut world_state_replay,
-                        surviving_compaction_count: &mut surviving_compaction_count,
-                        has_surviving_legacy_compaction_without_window_number:
-                            &mut has_surviving_legacy_compaction_without_window_number,
                         window: &mut window,
                         pending_rollback_turns: &mut pending_rollback_turns,
-
                     },
                 );
             }
@@ -1346,8 +1079,7 @@ impl Session {
                 && previous_turn_settings.is_some()
                 && !matches!(reference_context_item, TurnReferenceContextItem::NeverSet)
                 && window.is_some()
-                && ((plan.is_some() && (plan_revision.is_none() || plan_lineage.is_some()))
-                    || !has_plan_updates)
+                && (plan.is_some() || !has_plan_updates)
             {
                 break;
             }
@@ -1358,40 +1090,21 @@ impl Session {
                 active_segment,
                 FinalizedReplayState {
                     plan: &mut plan,
-
-                    plan_lineage: &mut plan_lineage,
-                    plan_revision: &mut plan_revision,
                     base_replacement_history: &mut base_replacement_history,
                     rollout_suffix: &mut rollout_suffix,
                     discarded_history_effect_indexes: &mut discarded_history_effect_indexes,
                     previous_turn_settings: &mut previous_turn_settings,
                     reference_context_item: &mut reference_context_item,
                     world_state_replay: &mut world_state_replay,
-                    surviving_compaction_count: &mut surviving_compaction_count,
-                    has_surviving_legacy_compaction_without_window_number:
-                        &mut has_surviving_legacy_compaction_without_window_number,
                     window: &mut window,
                     pending_rollback_turns: &mut pending_rollback_turns,
-
                 },
             );
         }
 
-        let initial_window = if has_surviving_legacy_compaction_without_window_number {
-            None
-        } else {
-            initial_window
-        };
-
         let mut history = ContextManager::new();
-        let mut saw_legacy_compaction_without_replacement_history = false;
         if let Some(checkpoint) = &base_replacement_history {
-            let record_index = rollout_items.len() - checkpoint.suffix.len() - 1;
-            history.replace(replay_checkpoint_history(
-                checkpoint.history,
-                checkpoint.summary,
-                record_index,
-            ));
+            history.replace(checkpoint.history.to_vec());
         }
         // Materialize exact history semantics from the replay-derived suffix. The eventual lazy
         // design should keep this same replay shape, but drive it from a resumable reverse source
@@ -1400,47 +1113,16 @@ impl Session {
         let mut additional_context_state = None;
         let mut repository_sources = None;
         let mut recovery_marker_retained = false;
-        let historical_generations = historical_reasoning_generation_starts(rollout_suffix);
-        let mut pending_historical_generation = None;
         for (offset, item) in rollout_suffix.iter().enumerate() {
             let index = rollout_suffix_start + offset;
             if discarded_history_effect_indexes.contains(&index) {
                 continue;
             }
             match item {
-                RolloutItem::SamplingBoundary(boundary) => {
-                    finish_historical_reasoning_generation(
-                        &mut history,
-                        pending_historical_generation.take(),
-                        boundary.turn_id.as_deref(),
-                    );
-                    if let Some(&(turn_id, attempt, ordinal)) =
-                        historical_generations.get(boundary.sampling_request_id.as_str())
-                        && attempt == boundary.physical_attempt_id
-                    {
-                        pending_historical_generation = Some((
-                            crate::tool_history::ModelGenerationId { turn_id: turn_id.to_owned(), ordinal },
-                            history.sampling_history_extent(),
-                        ));
-                    }
-                }
                 RolloutItem::ReasoningGeneration(record) => {
-                    // A native completion has the exact end, not the wider
-                    // interval to the next dispatch. Do not recover it twice.
-                    pending_historical_generation = None;
                     if record.end == history.raw_items().len() {
                         history.note_reasoning_generation(record.clone());
                     }
-                }
-                RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => {
-                    finish_historical_reasoning_generation(
-                        &mut history,
-                        pending_historical_generation.take(),
-                        Some(&event.turn_id),
-                    );
-                }
-                RolloutItem::EventMsg(EventMsg::TurnStarted(_) | EventMsg::TurnAborted(_)) => {
-                    pending_historical_generation = None;
                 }
                 RolloutItem::AdditionalContextState {
                     version,
@@ -1457,59 +1139,24 @@ impl Session {
                 }
                 RolloutItem::ResponseItem(response_item) => {
                     if recovery_marker.as_ref().is_some_and(|(source, _)| *source == index) {
-                        // The resume-only marker is the last response item. Fill
-                        // it after resolving the surviving legacy plan as well.
+                        // Fill the resume-only marker after restoring the plan.
                         recovery_marker_retained = true;
                         continue;
                     }
                     // Durable plan state is replay metadata, not another model
                     // message or a second tool result.
-                    if !crate::plan_store::PlanStore::is_rollout_snapshot(response_item)
-                        && !super::user_decision::is_legacy_snapshot(response_item)
+                    if !crate::plan_store::PlanHistoryReplay::is_record(response_item)
                     {
                         history.record_items(std::iter::once(response_item), truncation_policy);
                     }
                 }
-                RolloutItem::InterAgentCommunication(communication) => {
-                    let response_item = communication.to_model_input_item();
-                    history.record_items(std::iter::once(&response_item), truncation_policy);
-                }
                 RolloutItem::InterAgentCommunicationMetadata { .. } => {}
                 RolloutItem::Compacted(compacted) => {
-                    pending_historical_generation = None;
-                    if let Some(replacement_history) = &compacted.replacement_history {
-                        // This should actually never happen, because the reverse loop above (to build rollout_suffix)
-                        // should stop before any compaction that has Some replacement_history
-                        history.replace(replay_checkpoint_history(
-                            replacement_history,
-                            &compacted.message,
-                            index,
-                        ));
-                    } else {
-                        saw_legacy_compaction_without_replacement_history = true;
-                        // Legacy rollouts without `replacement_history` should rebuild the
-                        // historical TurnContext at the correct insertion point from persisted
-                        // `TurnContextItem`s. These are rare enough that we currently just clear
-                        // `reference_context_item`, reinject canonical context at the end of the
-                        // resumed conversation, and accept the temporary out-of-distribution
-                        // prompt shape.
-                        // TODO(ccunningham): if we drop support for None replacement_history compaction items,
-                        // we can get rid of this second loop entirely and just build `history` directly in the first loop.
-                        let user_messages = compact::collect_user_messages(history.raw_items());
-                        let rebuilt = compact::build_compacted_history(
-                            Vec::new(),
-                            &user_messages,
-                            &format!("{}\n\nLegacy compaction source boundary: loaded rollout record ordinal {} (zero-based); original user response_item records precede this Compacted record in the same source. Ordinals are in the loaded sequence, not physical file-line numbers.", compacted.message, index),
-                        );
-                        history.replace(rebuilt);
-                    }
-                }
-                RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) => {
-                    pending_historical_generation = None;
-                    history.drop_last_n_user_turns(rollback.num_turns);
+                    history.replace(compacted.replacement_history.clone());
                 }
                 RolloutItem::EventMsg(_)
                 | RolloutItem::TurnContext(_)
+                | RolloutItem::SamplingBoundary(_)
                 | RolloutItem::WorldState(_)
                 | RolloutItem::ContextReplay { .. }
                 | RolloutItem::SessionDiagnostics(_)
@@ -1523,11 +1170,6 @@ impl Session {
             TurnReferenceContextItem::Latest(turn_reference_context_item) => {
                 Some(*turn_reference_context_item)
             }
-        };
-        let reference_context_item = if saw_legacy_compaction_without_replacement_history {
-            None
-        } else {
-            reference_context_item
         };
 
         // Segments and their contents were collected newest-first; replay the surviving records
@@ -1572,7 +1214,6 @@ impl Session {
                 | RolloutItem::SamplingBoundary(_)
                 | RolloutItem::ReasoningGeneration(_)
                 | RolloutItem::ResponseItem(_)
-                | RolloutItem::InterAgentCommunication(_)
                 | RolloutItem::InterAgentCommunicationMetadata { .. }
                 | RolloutItem::TurnContext(_)
                 | RolloutItem::AdditionalContextState { .. }
@@ -1583,7 +1224,7 @@ impl Session {
         }
 
         let window = window.or(initial_window).unwrap_or(ReconstructedWindow {
-            number: surviving_compaction_count,
+            number: 0,
             first_id: None,
             previous_id: None,
             id: None,
@@ -1598,6 +1239,7 @@ impl Session {
         // Reuse rollback ownership for the native plan stream. Compaction
         // replaces model history, not the raw owner ledger. A checkpoint copy
         // cannot donate a missing predecessor to this stream.
+        let mut plan_lineage = None;
         let mut native_plan = crate::plan_store::PlanHistoryReplay::default();
         let mut latest_native_plan = None;
         let mut latest_owned_plan_event = None;
@@ -1626,51 +1268,17 @@ impl Session {
         }
         let newer_unmatched_event = latest_native_plan.zip(latest_owned_plan_event)
             .filter(|(durable, (event, update))| event > durable && !native_plan.matches_plan_event(update));
-        let unsegmented_rollback = latest_native_plan.is_some()
-            && !has_segmented_turn_boundaries
-            && rollout_items.iter().any(|item| {
-                matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_)))
-            });
         if let Some((selected, lineage)) = native_plan.finish() {
             if let Some((_, (_, update))) = newer_unmatched_event {
                 plan = Some(update.clone());
                 plan_lineage = Some(RestoredPlanLineage::with_gap(plan.as_ref(), None));
-            } else if let Some(selected) = selected.filter(|_| !unsegmented_rollback) {
+            } else if let Some(selected) = selected {
                 plan = Some(selected);
                 plan_lineage = Some(lineage);
             } else {
-                // A malformed record or ambiguous rollback cannot supply
-                // authority for the fallback checklist.
+                // A malformed record cannot supply authority for the checklist.
                 plan_lineage = Some(RestoredPlanLineage::with_gap(plan.as_ref(), None));
             }
-        } else if plan.is_none() {
-            // Legacy eventless histories use the final rollback-filtered
-            // history, including captured full snapshots in checkpoint copies.
-            // New publications never put v2 envelopes into model history, so
-            // a copied delta cannot become a substitute native predecessor.
-            let review_checkpoint = base_replacement_history.as_ref().is_some_and(|checkpoint| {
-                review_plan_indexes.contains(&(rollout_items.len() - checkpoint.suffix.len() - 1))
-            });
-            let review_responses = review_plan_indexes.iter().filter_map(|index| {
-                match &rollout_items[*index] {
-                    RolloutItem::ResponseItem(response) => Some(response),
-                    _ => None,
-                }
-            }).collect::<Vec<_>>();
-            if let Some((selected, lineage)) = crate::plan_store::PlanStore::reconstruct_from_history(
-                &history, !review_checkpoint, |item| !review_responses.contains(&item),
-            ) {
-                plan = Some(selected);
-                plan_lineage = Some(lineage);
-            } else if !review_checkpoint
-                && history.iter().any(crate::plan_store::PlanHistoryReplay::is_record)
-            {
-                // A detached model checkpoint is not a v2 owner ledger.
-                plan_lineage = Some(RestoredPlanLineage::with_gap(None, None));
-            }
-        }
-        if plan_revision.is_some() && plan_lineage.is_none() {
-            plan_lineage = Some(RestoredPlanLineage::with_gap(plan.as_ref(), None));
         }
         if review_marker_gap || plan_lineage.as_ref().is_some_and(|lineage| !lineage.is_complete()) {
             history.push(ResponseItem::Message {
@@ -1691,10 +1299,9 @@ impl Session {
             );
             history.insert(recovery_history_index, marker.clone());
         }
-        history.retain(|item| !crate::plan_store::PlanStore::is_rollout_snapshot(item));
         let additional_context = additional_context_state
             .and_then(|state| crate::state::AdditionalContextStore::restore(state, &history))
-            .unwrap_or_else(|| crate::state::AdditionalContextStore::from_legacy_history(&history));
+            .unwrap_or_default();
         RolloutReconstruction {
             history,
             reasoning_generations,
@@ -1711,78 +1318,6 @@ impl Session {
             previous_window_id: window.previous_id,
             window_id: window.id,
         }
-    }
-}
-
-/// Index only unique, completed, single-attempt conversational requests.
-fn historical_reasoning_generation_starts<'a>(
-    items: &'a [RolloutItem],
-) -> HashMap<&'a str, (&'a str, &'a str, u32)> {
-    let mut boundaries = HashMap::new();
-    let mut terminals = HashMap::new();
-    for item in items {
-        match item {
-            RolloutItem::SamplingBoundary(boundary) => {
-                boundaries.entry(boundary.sampling_request_id.as_str())
-                    .and_modify(|previous| *previous = None)
-                    .or_insert(Some(boundary));
-            }
-            RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => {
-                terminals.entry(event.turn_id.as_str()).and_modify(|previous| *previous = None)
-                    .or_insert(Some(event));
-            }
-            _ => {}
-        }
-    }
-    let mut starts = HashMap::new();
-    for terminal in terminals.values().filter_map(|event| *event) {
-        let Some(timing) = terminal.timing.as_ref().filter(|timing| {
-            terminal.error.is_none() && timing.model_request_history_truncated != Some(true)
-        }) else { continue };
-        let mut request_ids = HashSet::new();
-        let mut duplicate_ids = HashSet::new();
-        let mut ordinals = HashSet::new();
-        let mut duplicate_ordinals = HashSet::new();
-        for request in &timing.model_requests {
-            if let Some(id) = request.sampling_request_id.as_deref() && !request_ids.insert(id) {
-                duplicate_ids.insert(id);
-            }
-            if !ordinals.insert(request.generation_index) {
-                duplicate_ordinals.insert(request.generation_index);
-            }
-        }
-        for request in &timing.model_requests {
-            use codex_protocol::protocol::{TurnTimingAttemptKind, TurnTimingGenerationReason};
-            let Some(id) = request.sampling_request_id.as_deref() else { continue };
-            let [attempt] = request.physical_attempt_ids.as_slice() else { continue };
-            let Some(Some(boundary)) = boundaries.get(id) else { continue };
-            if !id.is_empty()
-                && !attempt.is_empty()
-                && !duplicate_ids.contains(id)
-                && !duplicate_ordinals.contains(&request.generation_index)
-                && boundary.turn_id.as_deref() == Some(terminal.turn_id.as_str())
-                && boundary.physical_attempt_id == *attempt
-                && request.attempt_kind == TurnTimingAttemptKind::Primary
-                && request.generation_reason != TurnTimingGenerationReason::Compaction
-                && request.dispatch_ms.zip(request.completed_ms).is_some_and(|(start, end)| start <= end)
-            {
-                starts.insert(id, (terminal.turn_id.as_str(), attempt.as_str(), request.generation_index));
-            }
-        }
-    }
-    starts
-}
-
-fn finish_historical_reasoning_generation(
-    history: &mut ContextManager,
-    pending: Option<(crate::tool_history::ModelGenerationId, crate::context_manager::SamplingHistoryExtent)>,
-    turn_id: Option<&str>,
-) {
-    if let Some((id, start)) = pending
-        && turn_id == Some(id.turn_id.as_str())
-        && let Some(record) = history.completed_reasoning_generation(&id, start)
-    {
-        history.note_reasoning_generation(record);
     }
 }
 

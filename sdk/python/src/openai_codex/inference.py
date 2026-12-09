@@ -167,6 +167,7 @@ async def latest_in_window(source: asyncio.Queue[_Input], *, window: float) -> _
     """
     if not math.isfinite(window) or window <= 0:
         raise ValueError("window must be finite and positive")
+
     async def take() -> _Input:
         event = await source.get()
         source.task_done()

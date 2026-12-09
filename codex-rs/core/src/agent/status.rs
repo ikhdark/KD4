@@ -3,7 +3,6 @@ use codex_protocol::protocol::EventMsg;
 
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTask;
-use codex_agent_task_store::AssignmentAdmissionOrigin;
 
 pub(crate) const NO_COMPLETION_DIAGNOSTICS: &str = "Host terminal boundary: no completion diagnostics recorded; this is not verification evidence.";
 
@@ -249,10 +248,6 @@ fn agent_status_from_task_inner(
     // Strip legacy host decorations without altering the authored report.
     let host_observation = terminal_host_observation_summary(task);
     let receipt_summary = without_host_observation(&receipt.summary, host_observation);
-    let plain_message = matches!(
-        task.assignment.admission_origin,
-        AssignmentAdmissionOrigin::LegacyMessage { .. }
-    );
     let needs_main = task.current_attempt.state == codex_agent_task_store::AttemptState::NeedsMain;
     if receipt.status == AgentStatusClaim::Completed && needs_main {
         return Some((
@@ -265,16 +260,6 @@ fn agent_status_from_task_inner(
             *attempt_id == task.current_attempt.attempt_id && *attempt_id == receipt.attempt_id
         })
         .map(|(_, status)| status);
-    // Preparation can fail before a follow-up gets a new attempt. Its live failure
-    // must not be replaced by the previous turn's durable completed receipt.
-    if plain_message
-        && matches!(
-            observed_status,
-            Some(AgentStatus::Errored(_) | AgentStatus::Shutdown | AgentStatus::Interrupted)
-        )
-    {
-        return observed_status.cloned().map(|status| (status, None));
-    }
     // Keep the already-produced report instead of making the parent wake a sealed
     // worker to reconstruct it. The attempt check above still excludes stale text,
     // and neither this prose nor a pending gate is promoted into verification.

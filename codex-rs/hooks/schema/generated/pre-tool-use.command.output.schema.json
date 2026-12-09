@@ -20,18 +20,12 @@
           "type": "string"
         },
         "permissionDecision": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/PreToolUsePermissionDecisionWire"
-            }
-          ]
+          "$ref": "#/definitions/PreToolUsePermissionDecisionWire"
         },
         "permissionDecisionReason": {
           "type": "string"
         },
-        "updatedInput": {
-          "default": null
-        }
+        "updatedInput": true
       },
       "required": [
         "hookEventName"
@@ -53,18 +47,10 @@
       "type": "boolean"
     },
     "decision": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/PreToolUseDecisionWire"
-        }
-      ]
+      "$ref": "#/definitions/PreToolUseDecisionWire"
     },
     "hookSpecificOutput": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/PreToolUseHookSpecificOutputWire"
-        }
-      ]
+      "$ref": "#/definitions/PreToolUseHookSpecificOutputWire"
     },
     "reason": {
       "type": "string"

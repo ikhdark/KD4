@@ -1,9 +1,10 @@
 use super::*;
 use crate::mcp::McpRuntimeProjection;
+use crate::state::ElicitationReply;
 use crate::turn_timing::InteractiveWaitKind;
 use codex_exec_server::ResolvedSelectedCapabilityRoot;
 use codex_mcp::McpStartupOrigin;
-use codex_protocol::capabilities::CapabilityRootLocation;
+use codex_protocol::approvals::ElicitationReplyFailure;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY as MCP_ELICITATION_APPROVAL_KIND_KEY;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_TOOL_SUGGESTION as MCP_ELICITATION_APPROVAL_KIND_TOOL_SUGGESTION;
 use codex_protocol::mcp_approval_meta::TOOL_NAME_KEY as MCP_ELICITATION_TOOL_NAME_KEY;
@@ -50,6 +51,7 @@ impl Drop for McpStartupCancellationGuard {
 
 pub(crate) struct McpServerElicitationOutcome {
     pub(crate) response: Option<ElicitationResponse>,
+    pub(crate) failure: Option<ElicitationReplyFailure>,
     pub(crate) sent: bool,
 }
 
@@ -92,11 +94,7 @@ impl Session {
     pub(crate) async fn runtime_mcp_config(&self, config: &Config) -> McpConfig {
         let originator = self.originator().await;
         let environments = self.services.turn_environments.snapshot().await;
-        let selected_capability_roots = self
-            .resolve_selected_capability_roots_for_step(&environments)
-            .await;
-        let available_environment_ids =
-            Self::available_selected_environment_ids(&selected_capability_roots);
+        let selected_capability_roots = self.resolve_selected_capability_roots_for_step(&environments);
         self.services
             .mcp_manager
             .runtime_config_for_bound_step(
@@ -104,7 +102,6 @@ impl Session {
                 &self.services.mcp_thread_init,
                 &self.services.thread_extension_data,
                 &originator,
-                &available_environment_ids,
                 &selected_capability_roots,
             )
             .await
@@ -118,37 +115,38 @@ impl Session {
         selected_capability_roots: &[ResolvedSelectedCapabilityRoot],
     ) -> codex_protocol::error::Result<Arc<McpRuntimeSnapshot>> {
         self.mcp_runtime_for_binding(
-            &McpRequestBinding::from_turn(turn_context), environments, selected_capability_roots,
-        ).await
+            &McpRequestBinding::from_turn(turn_context),
+            environments,
+            selected_capability_roots,
+        )
+        .await
     }
 
     pub(crate) async fn capture_current_mcp_runtime(
         self: &Arc<Self>,
     ) -> codex_protocol::error::Result<Arc<McpRuntimeSnapshot>> {
         let environments = self.services.turn_environments.snapshot().await;
-        let roots = self.resolve_selected_capability_roots_for_step(&environments).await;
-        let available = Self::available_selected_environment_ids(&roots);
-        let context = self.bound_mcp_context(&environments, &roots);
         let current = self.services.latest_mcp_runtime();
-        if current.available_environment_ids() == available
-            && current.runtime_context().selected_scope_matches(&context)
-            && current.manager().managed_auth_scope_is_current()
-        {
+        let context = self.local_mcp_context(&environments, current.runtime_context());
+        if current.runtime_context().selected_scope_matches(&context) {
             return Ok(current);
         }
+        let roots = self.resolve_selected_capability_roots_for_step(&environments);
         let configuration = self.state.lock().await.session_configuration.clone();
-        let cwd = environments.primary()
-            .and_then(|environment| environment.cwd().to_abs_path().ok())
+        let cwd = environments
+            .cwd()
+            .cloned()
             .unwrap_or_else(|| configuration.cwd().clone());
         let mut config = Self::build_per_turn_config(&configuration, cwd);
         // Contributors receive the effective Config and thread ModelInfo. Keep
-        // those inputs exact on a rebuild, without discovering skills/catalogs,
+        // those inputs exact on a rebuild, without discovering skills,
         // refreshing instructions/plan state, or spawning Git enrichment.
         let model = self.services.models_manager.get_model_info(
-            configuration.collaboration_mode.model(), &config.to_models_manager_config(),
-        ).await;
+            configuration.model.as_str(),
+            &config.to_models_manager_config(),
+            config.http_client_factory(),
+        ).await?;
         self.services.thread_extension_data.insert(model.clone());
-        self.resolve_multi_agent_version_for_model(&model, &config);
         let tier = get_service_tier(
             config.service_tier.clone(), config.features.enabled(Feature::FastMode), &model,
         );
@@ -167,31 +165,17 @@ impl Session {
         self.mcp_runtime_for_binding(&binding, &environments, &roots).await
     }
 
-    fn bound_mcp_context(
+    fn local_mcp_context(
         &self,
         environments: &TurnEnvironmentSnapshot,
-        selected_capability_roots: &[ResolvedSelectedCapabilityRoot],
+        previous: &McpRuntimeContext,
     ) -> McpRuntimeContext {
-        let current_context = self.services.latest_mcp_runtime().runtime_context().clone();
-        let local_cwd = environments
-            .turn_environments
-            .iter()
-            .find(|environment| !environment.environment.is_remote())
-            .and_then(|environment| environment.cwd().to_abs_path().ok())
+        let cwd = environments
+            .cwd()
             .map(|cwd| cwd.to_path_buf())
-            .unwrap_or_else(|| current_context.local_fallback_cwd());
-        let mut captured = environments.captured_environments();
-        for root in selected_capability_roots {
-            let CapabilityRootLocation::Environment { environment_id, .. } =
-                &root.selected_root().location;
-            captured.insert(environment_id.clone(), Some(Arc::clone(root.environment())));
-        }
-        McpRuntimeContext::new(
-            self.services.turn_environments.environment_manager(),
-            local_cwd,
-        )
-        .with_selected_environments(captured)
-        .with_deferred_optional_stdio_startup(current_context.defers_optional_stdio_startup())
+            .unwrap_or_else(|| previous.local_fallback_cwd());
+        McpRuntimeContext::new(self.services.turn_environments.environment_manager(), cwd)
+            .with_deferred_optional_stdio_startup(previous.defers_optional_stdio_startup())
     }
 
     async fn mcp_runtime_for_binding(
@@ -200,8 +184,8 @@ impl Session {
         environments: &TurnEnvironmentSnapshot,
         selected_capability_roots: &[ResolvedSelectedCapabilityRoot],
     ) -> codex_protocol::error::Result<Arc<McpRuntimeSnapshot>> {
-        let available_environment_ids = Self::available_selected_environment_ids(selected_capability_roots);
-        let selected_context = self.bound_mcp_context(environments, selected_capability_roots);
+        let initial = self.services.latest_mcp_runtime();
+        let local_context = self.local_mcp_context(environments, initial.runtime_context());
         loop {
             let expected_runtime = self.services.latest_mcp_runtime();
             let scope_matches = |runtime: &McpRuntimeSnapshot| {
@@ -214,14 +198,12 @@ impl Session {
                     .all(|server| {
                         runtime
                             .runtime_context()
-                            .server_scope_matches(&selected_context, server)
+                            .server_scope_matches(&local_context, server)
                     })
             };
-            if expected_runtime.available_environment_ids() == available_environment_ids
-                && expected_runtime.manager().managed_auth_scope_is_current()
-                && expected_runtime
-                    .runtime_context()
-                    .selected_scope_matches(&selected_context)
+            if expected_runtime
+                .runtime_context()
+                .selected_scope_matches(&local_context)
             {
                 return Ok(expected_runtime);
             }
@@ -233,7 +215,6 @@ impl Session {
                     &self.services.mcp_thread_init,
                     &self.services.thread_extension_data,
                     binding.originator,
-                    &available_environment_ids,
                     selected_capability_roots,
                 )
                 .await;
@@ -242,56 +223,34 @@ impl Session {
                     unreachable!("MCP projection semaphore is never closed");
                 };
                 let current = self.services.latest_mcp_runtime();
-                if current.available_environment_ids() == available_environment_ids
-                    && current.manager().managed_auth_scope_is_current()
-                    && current
-                        .runtime_context()
-                        .selected_scope_matches(&selected_context)
-                {
+                if current.runtime_context().selected_scope_matches(&local_context) {
                     return Ok(current);
                 }
                 if !Arc::ptr_eq(&current, &expected_runtime) {
                     continue;
                 }
                 let mcp_config = &mcp_projection.config;
-                let changed_environment_is_used_by_mcp = mcp_config
-                    .mcp_server_catalog
-                    .configured_servers()
-                    .values()
-                    .any(|server| {
-                        let was_available = current
-                            .available_environment_ids()
-                            .contains(&server.environment_id);
-                        let is_available =
-                            available_environment_ids.contains(&server.environment_id);
-                        server.enabled && was_available != is_available
-                    });
-                if !changed_environment_is_used_by_mcp
-                    && current.manager().managed_auth_scope_is_current()
-                    && scope_matches(&current)
+                if scope_matches(&current)
                     && current
                         .config()
                         .mcp_server_catalog
                         .has_same_servers(&mcp_config.mcp_server_catalog)
-                    && current.config().connector_snapshot == mcp_config.connector_snapshot
                 {
-                    // Availability is only an input to the MCP projection. When that input changes
-                    // but the projected servers and connectors do not, advance the input key without
-                    // replacing the live manager and restarting its processes.
+                    // The local fallback cwd changed, but the active servers and their cwd
+                    // did not. Publish the new context without replacing their live connections.
                     let mut state_owner = self.state.lock().await;
                     return Ok(self.services.publish_mcp_runtime_reusing_manager(
                         &mut state_owner,
                         Arc::new(current.config().clone()),
                         mcp_projection.plugins_available,
-                        selected_context.clone(),
-                        available_environment_ids,
+                        local_context.clone(),
                         current.as_ref(),
                     ));
                 }
                 current
             };
             // Cancellation only blocks a refresh that must start a new manager.
-            // Environment-only changes above can still reuse a coherent manager.
+            // A local cwd change that leaves server scopes unchanged can reuse the manager.
             if self
                 .services
                 .mcp_startup_cancellation_token
@@ -306,41 +265,31 @@ impl Session {
                 .refresh_mcp_servers_inner(
                     binding,
                     mcp_projection,
-                    environments,
-                    &available_environment_ids,
                     expected_runtime,
-                    Some(selected_context.clone()),
+                    local_context.clone(),
                     /*refresh_id*/ None,
                 )
                 .await;
-            if runtime.available_environment_ids() == available_environment_ids
-                && runtime.manager().managed_auth_scope_is_current()
-                && runtime
-                    .runtime_context()
-                    .selected_scope_matches(&selected_context)
-            {
+            if runtime.runtime_context().selected_scope_matches(&local_context) {
                 return Ok(runtime);
             }
-            // A concurrent refresh published a projection for a different environment while this
-            // candidate was starting. Rebuild from that publication instead of returning an MCP
-            // runtime that does not match the step's resolved capability roots.
-            // Auth may have moved again while the candidate was starting.
+            // A concurrent refresh published a different local cwd. Retry against that
+            // publication rather than returning an MCP runtime for the wrong workspace.
             tokio::task::yield_now().await;
         }
     }
 
-    pub(crate) async fn resolve_selected_capability_roots_for_step(
+    pub(crate) fn resolve_selected_capability_roots_for_step(
         &self,
         environments: &TurnEnvironmentSnapshot,
     ) -> Vec<ResolvedSelectedCapabilityRoot> {
+        if environments.primary().is_none() {
+            return Vec::new();
+        }
         self.services
             .turn_environments
             .environment_manager()
-            .resolve_selected_capability_roots(
-                &self.services.selected_capability_roots,
-                &environments.captured_environments(),
-            )
-            .await
+            .resolve_selected_capability_roots(&self.services.selected_capability_roots)
     }
 
     pub(crate) fn mcp_elicitation_lifecycle(&self) -> codex_mcp::ElicitationLifecycle {
@@ -391,6 +340,7 @@ impl Session {
                     content: None,
                     meta: None,
                 }),
+                failure: None,
                 sent: false,
             };
         }
@@ -436,6 +386,7 @@ impl Session {
                 None => {
                     return McpServerElicitationOutcome {
                         response: None,
+                        failure: None,
                         sent: false,
                     };
                 }
@@ -479,7 +430,7 @@ impl Session {
         tokio::select! {
             biased;
             () = owner.cancelled() => {
-                return McpServerElicitationOutcome { response: None, sent: false };
+                return McpServerElicitationOutcome { response: None, failure: None, sent: false };
             }
             () = self.send_event(turn_context, event) => {}
         }
@@ -495,12 +446,18 @@ impl Session {
         let _interactive_wait_guard = turn_context
             .turn_timing_state
             .begin_interactive_wait(InteractiveWaitKind::McpElicitation);
-        McpServerElicitationOutcome {
-            response: tokio::select! {
-                biased;
-                () = owner.cancelled() => None,
-                response = rx_response => response.ok(),
+        let (response, failure) = tokio::select! {
+            biased;
+            () = owner.cancelled() => (None, None),
+            reply = rx_response => match reply {
+                Ok(Ok(response)) => (Some(response), None),
+                Ok(Err(failure)) => (None, Some(failure)),
+                Err(_) => (None, Some(ElicitationReplyFailure::MissingResponse)),
             },
+        };
+        McpServerElicitationOutcome {
+            response,
+            failure,
             sent: true,
         }
     }
@@ -513,7 +470,7 @@ impl Session {
         &self,
         server_name: String,
         id: RequestId,
-        response: ElicitationResponse,
+        reply: ElicitationReply,
     ) -> anyhow::Result<()> {
         let turn_owned = matches!(&id,
             rmcp::model::NumberOrString::String(value)
@@ -532,7 +489,7 @@ impl Session {
         };
         if let Some(tx_response) = entry {
             tx_response
-                .send(response)
+                .send(reply)
                 .map_err(|e| anyhow::anyhow!("failed to send elicitation response: {e:?}"))?;
             return Ok(());
         }
@@ -543,7 +500,15 @@ impl Session {
         self.services
             .latest_mcp_runtime()
             .manager_arc()
-            .resolve_elicitation(server_name, id, response)
+            .resolve_elicitation(
+                server_name,
+                id,
+                reply.unwrap_or_else(|_| ElicitationResponse {
+                    action: codex_rmcp_client::ElicitationAction::Decline,
+                    content: None,
+                    meta: None,
+                }),
+            )
             .await
     }
 
@@ -556,11 +521,8 @@ impl Session {
         &self,
         binding: &McpRequestBinding<'_>,
         mcp_projection: McpRuntimeProjection,
-        environments: &TurnEnvironmentSnapshot,
-        available_environment_ids: &[String],
-
         expected_runtime: Arc<McpRuntimeSnapshot>,
-        bound_context: Option<McpRuntimeContext>,
+        mcp_runtime_context: McpRuntimeContext,
         refresh_id: Option<String>,
     ) -> Arc<McpRuntimeSnapshot> {
         let published_startup_token = self
@@ -572,47 +534,13 @@ impl Session {
         if self.startup_cancellation.is_cancelled() || published_startup_token.is_cancelled() {
             return expected_runtime;
         }
-        let auth = self.services.auth_manager.auth().await;
-        // auth() deliberately returns None for the observation that crosses an
-        // identity transition. Do not turn that fence into anonymous startup;
-        // the bound-step loop will rebuild from the next stable snapshot.
-        if auth.is_none() && self.services.auth_manager.auth_cached().is_some() {
-            return expected_runtime;
-        }
         let McpRuntimeProjection {
             config: mcp_config,
             plugins_available,
         } = mcp_projection;
         let mcp_config = Arc::new(mcp_config);
         let tool_plugin_provenance = codex_mcp::tool_plugin_provenance(&mcp_config);
-        let mcp_servers = effective_mcp_servers(&mcp_config, auth.as_ref());
-        let environment_manager = self.services.turn_environments.environment_manager();
-        let cwd = environments
-            .turn_environments
-            .iter()
-            .find(|environment| !environment.environment.is_remote())
-            .and_then(|turn_environment| turn_environment.cwd().to_abs_path().ok())
-            .map(|cwd| cwd.to_path_buf())
-            .unwrap_or_else(|| expected_runtime.runtime_context().local_fallback_cwd());
-        let mcp_runtime_context = bound_context.unwrap_or_else(|| {
-            McpRuntimeContext::new(environment_manager, cwd)
-                .with_selected_environments(environments.captured_environments())
-                .with_deferred_optional_stdio_startup(
-                    expected_runtime.runtime_context().defers_optional_stdio_startup(),
-                )
-        });
-        let auth_statuses = codex_mcp::compute_cached_auth_statuses(
-            mcp_servers.iter(),
-            &mcp_config.codex_home,
-            mcp_config.mcp_oauth_credentials_store_mode,
-            mcp_config.auth_keyring_backend_kind,
-            auth.as_ref(),
-            &mcp_runtime_context,
-        )
-        .await;
-        // Local credential loading may have yielded to another publication.
-        // Do not start clients for a candidate already known to have lost.
-        // The final compare-and-publish below still covers later races.
+        let mcp_servers = codex_mcp::configured_mcp_servers(&mcp_config);
         let current_runtime = self.services.latest_mcp_runtime();
         if !Arc::ptr_eq(&current_runtime, &expected_runtime) {
             return current_runtime;
@@ -636,12 +564,8 @@ impl Session {
                 }
             }
         });
-        let codex_apps_auth_manager = Some(Arc::clone(&self.services.auth_manager));
         let refreshed_manager = McpConnectionManager::new(
             &mcp_servers,
-            mcp_config.mcp_oauth_credentials_store_mode,
-            mcp_config.auth_keyring_backend_kind,
-            auth_statuses,
             binding.approval_policy,
             McpStartupOrigin::new(binding.sub_id.to_string(), refresh_id)
                 .with_diagnostics(self.mcp_diagnostics()),
@@ -649,21 +573,12 @@ impl Session {
             mcp_startup_cancellation_token.clone(),
             (*binding.permission_profile).clone(),
             mcp_runtime_context.clone(),
-            mcp_config.codex_home.clone(),
-            self.services.mcp_manager.codex_apps_tools_cache(),
-            codex_apps_tools_cache_key(
-                auth.as_ref(),
-                &mcp_config.chatgpt_base_url,
-                mcp_config.apps_mcp_product_sku.as_deref(),
-            ),
             mcp_config.prefix_mcp_tool_names,
             mcp_config.client_elicitation_capability.clone(),
             self.services
                 .supports_openai_form_elicitation
                 .load(std::sync::atomic::Ordering::Relaxed),
             tool_plugin_provenance,
-            auth.as_ref(),
-            codex_apps_auth_manager,
             Some(self.mcp_elicitation_lifecycle()),
             expected_runtime.manager().elicitation_router(),
             Some(expected_runtime.manager()),
@@ -707,7 +622,6 @@ impl Session {
             mcp_config,
             plugins_available,
             mcp_runtime_context,
-            available_environment_ids.to_vec(),
             refreshed_manager,
         );
         startup_cancellation.mark_published();
@@ -731,8 +645,6 @@ impl Session {
         let McpServerRefreshConfig {
             refresh_id,
             mcp_servers,
-            mcp_oauth_credentials_store_mode,
-            auth_keyring_backend_kind,
         } = requested.as_ref().clone();
 
         let mcp_servers =
@@ -744,48 +656,14 @@ impl Session {
                     return;
                 }
             };
-        let store_mode = match serde_json::from_value::<OAuthCredentialsStoreMode>(
-            mcp_oauth_credentials_store_mode,
-        ) {
-            Ok(mode) => mode,
-            Err(err) => {
-                warn!("failed to parse MCP OAuth refresh config: {err}");
-                self.acknowledge_mcp_server_refresh(&requested).await;
-                return;
-            }
-        };
-        let keyring_backend_kind =
-            match serde_json::from_value::<AuthKeyringBackendKind>(auth_keyring_backend_kind) {
-                Ok(kind) => kind,
-                Err(err) => {
-                    warn!("failed to parse MCP auth keyring backend refresh config: {err}");
-                    self.acknowledge_mcp_server_refresh(&requested).await;
-                    return;
-                }
-            };
-
         self.services
             .latest_mcp_runtime()
             .manager()
             .invalidate_caches();
-        let mut refresh_config = self.get_config().await.as_ref().clone();
-        refresh_config.mcp_oauth_credentials_store_mode = store_mode;
-        let secret_auth_storage_enabled = match keyring_backend_kind {
-            AuthKeyringBackendKind::Direct => false,
-            AuthKeyringBackendKind::Secrets => true,
-        };
-        if let Err(err) = refresh_config
-            .features
-            .set_enabled(Feature::SecretAuthStorage, secret_auth_storage_enabled)
-        {
-            warn!("failed to apply MCP auth keyring backend refresh config: {err}");
-            self.acknowledge_mcp_server_refresh(&requested).await;
-            return;
-        }
+        let refresh_config = self.get_config().await;
 
-        let (mcp_projection, available_environment_ids, expected_runtime) = loop {
+        let (mcp_projection, expected_runtime) = loop {
             let expected_runtime = self.services.latest_mcp_runtime();
-            let available_environment_ids = expected_runtime.available_environment_ids().to_vec();
             let mut mcp_projection = self
                 .services
                 .mcp_manager
@@ -794,7 +672,6 @@ impl Session {
                     &self.services.mcp_thread_init,
                     &self.services.thread_extension_data,
                     &turn_context.originator,
-                    &available_environment_ids,
                 )
                 .await;
             mcp_projection.config.mcp_server_catalog = mcp_projection
@@ -811,25 +688,22 @@ impl Session {
                 }
                 current
             };
-            break (mcp_projection, available_environment_ids, expected_runtime);
+            break (mcp_projection, expected_runtime);
         };
+        let local_context =
+            self.local_mcp_context(&turn_context.environments, expected_runtime.runtime_context());
         let runtime = self
             .refresh_mcp_servers_inner(
                 &McpRequestBinding::from_turn(turn_context),
                 mcp_projection,
-                &turn_context.environments,
-                &available_environment_ids,
                 expected_runtime,
-                None,
+                local_context,
                 refresh_id,
             )
             .await;
         // A lost compare-and-publish race returns the winning runtime. Only
         // acknowledge if that authoritative runtime satisfies this request.
-        if codex_mcp::configured_mcp_servers(runtime.config()) == mcp_servers
-            && runtime.config().mcp_oauth_credentials_store_mode == store_mode
-            && runtime.config().auth_keyring_backend_kind == keyring_backend_kind
-        {
+        if codex_mcp::configured_mcp_servers(runtime.config()) == mcp_servers {
             if plugin_refresh_trace_enabled() {
                 tracing::info!(target: "codex_plugin_refresh", phase = "applied", thread_id = %self.thread_id, pending_id = Arc::as_ptr(&requested) as usize as u64, runtime_generation = runtime.generation(), server_count = mcp_servers.len(), elapsed_us = refresh_started.elapsed().as_micros() as u64);
             }
@@ -869,8 +743,6 @@ impl Session {
             McpServerRefreshConfig {
                 refresh_id: None,
                 mcp_servers: serde_json::to_value(codex_mcp::configured_mcp_servers(config))?,
-                mcp_oauth_credentials_store_mode: serde_json::to_value(config.mcp_oauth_credentials_store_mode)?,
-                auth_keyring_backend_kind: serde_json::to_value(config.auth_keyring_backend_kind)?,
             }
         };
         self.services.supports_openai_form_elicitation.store(
@@ -891,9 +763,8 @@ impl Session {
             .latest_mcp_runtime()
             .manager()
             .invalidate_caches();
-        let (mcp_projection, available_environment_ids, expected_runtime) = loop {
+        let (mcp_projection, expected_runtime) = loop {
             let expected_runtime = self.services.latest_mcp_runtime();
-            let available_environment_ids = expected_runtime.available_environment_ids().to_vec();
             let mcp_projection = self
                 .services
                 .mcp_manager
@@ -902,7 +773,6 @@ impl Session {
                     &self.services.mcp_thread_init,
                     &self.services.thread_extension_data,
                     &turn_context.originator,
-                    &available_environment_ids,
                 )
                 .await;
             let expected_runtime = {
@@ -915,34 +785,19 @@ impl Session {
                 }
                 current
             };
-            break (mcp_projection, available_environment_ids, expected_runtime);
+            break (mcp_projection, expected_runtime);
         };
+        let local_context =
+            self.local_mcp_context(&turn_context.environments, expected_runtime.runtime_context());
         self.refresh_mcp_servers_inner(
             &McpRequestBinding::from_turn(turn_context),
             mcp_projection,
-            &turn_context.environments,
-            &available_environment_ids,
             expected_runtime,
-            None,
+            local_context,
             /*refresh_id*/ None,
         )
         .await;
     }
-
-    fn available_selected_environment_ids(
-        selected_capability_roots: &[ResolvedSelectedCapabilityRoot],
-    ) -> Vec<String> {
-        let mut available = Vec::new();
-        for root in selected_capability_roots {
-            let CapabilityRootLocation::Environment { environment_id, .. } =
-                &root.selected_root().location;
-            if !available.contains(environment_id) {
-                available.push(environment_id.clone());
-            }
-        }
-        available
-    }
-
 
     pub(crate) async fn cancel_mcp_startup(&self) {
         let mut token = self.services.mcp_startup_cancellation_token.lock().await;

@@ -3,6 +3,7 @@
 mod dialer;
 mod tcp_path;
 
+pub use dialer::connect_http_transport;
 pub use tcp_path::TcpPathState;
 
 use std::pin::Pin;
@@ -28,21 +29,19 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::uri_port;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Connects WebSockets using the outbound proxy policy resolved by application configuration.
+/// Connects WebSockets through the mandatory outbound resolver.
 ///
-/// Construct this from the effective [`HttpClientFactory`] rather than selecting proxy behavior at
-/// individual call sites. Each connection resolves its destination through that factory before
-/// opening a socket.
+/// Each connection resolves its destination through [`HttpClientFactory`] before opening a socket.
 #[derive(Clone)]
 pub struct WebSocketConnector {
     http_client_factory: HttpClientFactory,
     tls_config: Arc<ClientConfig>,
     tcp_nodelay: TcpNodelay,
-    direct_route_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,7 +62,6 @@ impl WebSocketConnector {
             http_client_factory: http_client_factory.clone(),
             tls_config: build_rustls_client_config_with_custom_ca()?,
             tcp_nodelay: TcpNodelay::Default,
-            direct_route_only: false,
         })
     }
 
@@ -73,15 +71,7 @@ impl WebSocketConnector {
         self
     }
 
-    /// Refuses a proxy route before dispatch instead of bypassing configured policy.
-    /// Use for credentials whose authority is confined to a direct local peer.
-    pub fn with_direct_route_only(mut self) -> Self {
-        self.direct_route_only = true;
-        self
-    }
-
-    /// Connects a WebSocket after resolving the request destination through the configured proxy
-    /// policy, using the default connection setup timeout.
+    /// Resolves and connects the WebSocket using the default connection setup timeout.
     pub async fn connect(
         &self,
         request: Request,
@@ -99,10 +89,33 @@ impl WebSocketConnector {
         config: WebSocketConfig,
         deadline: Instant,
     ) -> Result<(WebSocketConnection, Response), WebSocketError> {
+        self.connect_inner(request, config, deadline, None).await
+    }
+
+    /// Connects under the same resolver, adding the authorization header only if the selected
+    /// route is direct and the connected peer is loopback.
+    pub async fn connect_with_local_authorization(
+        &self,
+        request: Request,
+        config: WebSocketConfig,
+        deadline: Instant,
+        authorization: HeaderValue,
+    ) -> Result<(WebSocketConnection, Response), WebSocketError> {
+        self.connect_inner(request, config, deadline, Some(authorization))
+            .await
+    }
+
+    async fn connect_inner(
+        &self,
+        request: Request,
+        config: WebSocketConfig,
+        deadline: Instant,
+        local_authorization: Option<HeaderValue>,
+    ) -> Result<(WebSocketConnection, Response), WebSocketError> {
         // Reject unsupported schemes and explicit invalid ports before proxy discovery
         // or admission of a physical dispatch.
         uri_port(request.uri())?;
-        let (proxy_route, route_decision) = self
+        let proxy_route = self
             .http_client_factory
             .resolve_proxy_route_with_deadline(request.uri().to_string(), Some(deadline))
             .await
@@ -110,10 +123,8 @@ impl WebSocketConnector {
         tracing::debug!(
             target: "codex_websocket_client::routing", {
             event.name = "codex.websocket.route_selected",
-            policy = ?self.http_client_factory.outbound_proxy_policy(),
             route = ?proxy_route,
             destination_port = request.uri().port_u16(),
-            direct_route_only = self.direct_route_only,
             },
             "WebSocket route selected without endpoint or credential content"
         );
@@ -123,7 +134,7 @@ impl WebSocketConnector {
             Arc::clone(&self.tls_config),
             proxy_route,
             self.tcp_nodelay,
-            self.direct_route_only,
+            local_authorization,
             deadline,
         ))
         .await
@@ -133,17 +144,7 @@ impl WebSocketConnector {
                 DispatchRejected(error),
             ))
         })?;
-        let (inner, proxied, response) = match result {
-            Ok(connected) => connected,
-            Err(error) => {
-                // Connection/upgrade setup has not sent a model request. Retire
-                // cached OS routing after failure so the owning setup retry can
-                // observe VPN/proxy changes, without replaying anything here.
-                self.http_client_factory
-                    .invalidate_cached_proxy_route_if_current(route_decision);
-                return Err(error);
-            }
-        };
+        let (inner, proxied, response) = result?;
         Ok((WebSocketConnection { inner, proxied }, response))
     }
 }

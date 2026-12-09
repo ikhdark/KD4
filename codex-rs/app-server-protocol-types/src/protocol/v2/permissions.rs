@@ -12,8 +12,6 @@ use codex_protocol::permissions::FileSystemAccessMode as CoreFileSystemAccessMod
 use codex_protocol::permissions::FileSystemPath as CoreFileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxEntry as CoreFileSystemSandboxEntry;
 use codex_protocol::permissions::FileSystemSpecialPath as CoreFileSystemSpecialPath;
-use codex_protocol::permissions::NetworkSandboxPolicy;
-use codex_protocol::protocol::NetworkAccess as CoreNetworkAccess;
 use codex_protocol::request_permissions::PermissionGrantScope as CorePermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionProfile as CoreRequestPermissionProfile;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile as CoreUriAdditionalPermissionProfile;
@@ -574,58 +572,6 @@ impl TryFrom<FileSystemSandboxEntry> for CoreFileSystemSandboxEntry<AbsolutePath
     }
 }
 
-// Only the input schema exposes the legacy spelling. The wire field still
-// uses the core decoder, which reads "none" as Deny and emits "deny".
-pub(super) fn optional_input_permission_profile_schema(generator: &mut SchemaGenerator) -> Schema {
-    Option::<InputPermissionProfile>::json_schema(generator)
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum InputPermissionProfile {
-    /// Codex owns sandbox construction for this profile.
-    Managed {
-        file_system: InputManagedFileSystemPermissions,
-        network: NetworkSandboxPolicy,
-    },
-    /// Do not apply an outer sandbox.
-    Disabled,
-    /// Filesystem isolation is enforced by an external caller.
-    External { network: NetworkSandboxPolicy },
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum InputManagedFileSystemPermissions {
-    /// Apply a managed filesystem sandbox from the listed entries.
-    Restricted {
-        entries: Vec<InputFileSystemSandboxEntry>,
-        glob_scan_max_depth: Option<NonZeroUsize>,
-    },
-    /// Apply a managed sandbox that allows all filesystem access.
-    Unrestricted,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct InputFileSystemSandboxEntry {
-    path: CoreFileSystemPath<AbsolutePathBuf>,
-    access: InputFileSystemAccessMode,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-#[serde(rename_all = "lowercase")]
-enum InputFileSystemAccessMode {
-    Read,
-    Write,
-    Deny,
-    /// Legacy input alias, decoded as deny.
-    None,
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -782,195 +728,6 @@ impl GrantedPermissionProfile {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum NetworkAccess {
-    #[default]
-    Restricted,
-    Enabled,
-}
-
-#[derive(Serialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
-#[ts(tag = "type")]
-#[ts(export_to = "v2/")]
-pub enum SandboxPolicy {
-    DangerFullAccess,
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    ReadOnly {
-        #[serde(default)]
-        network_access: bool,
-    },
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    ExternalSandbox {
-        #[serde(default)]
-        network_access: NetworkAccess,
-    },
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    WorkspaceWrite {
-        #[serde(default)]
-        writable_roots: Vec<AbsolutePathBuf>,
-        #[serde(default)]
-        network_access: bool,
-        #[serde(default)]
-        exclude_tmpdir_env_var: bool,
-        #[serde(default)]
-        exclude_slash_tmp: bool,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-enum SandboxPolicyDeserialize {
-    DangerFullAccess,
-    #[serde(rename_all = "camelCase")]
-    ReadOnly {
-        #[serde(default)]
-        network_access: bool,
-        #[serde(default)]
-        access: Option<LegacyReadOnlyAccess>,
-    },
-    #[serde(rename_all = "camelCase")]
-    ExternalSandbox {
-        #[serde(default)]
-        network_access: NetworkAccess,
-    },
-    #[serde(rename_all = "camelCase")]
-    WorkspaceWrite {
-        #[serde(default)]
-        writable_roots: Vec<AbsolutePathBuf>,
-        #[serde(default)]
-        read_only_access: Option<LegacyReadOnlyAccess>,
-        #[serde(default)]
-        network_access: bool,
-        #[serde(default)]
-        exclude_tmpdir_env_var: bool,
-        #[serde(default)]
-        exclude_slash_tmp: bool,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-enum LegacyReadOnlyAccess {
-    FullAccess,
-    Restricted,
-}
-
-impl<'de> Deserialize<'de> for SandboxPolicy {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        match SandboxPolicyDeserialize::deserialize(deserializer)? {
-            SandboxPolicyDeserialize::DangerFullAccess => Ok(SandboxPolicy::DangerFullAccess),
-            SandboxPolicyDeserialize::ReadOnly {
-                network_access,
-                access,
-            } => {
-                if matches!(access, Some(LegacyReadOnlyAccess::Restricted)) {
-                    return Err(serde::de::Error::custom(
-                        "readOnly.access is no longer supported; use permissionProfile for restricted reads",
-                    ));
-                }
-                Ok(SandboxPolicy::ReadOnly { network_access })
-            }
-            SandboxPolicyDeserialize::ExternalSandbox { network_access } => {
-                Ok(SandboxPolicy::ExternalSandbox { network_access })
-            }
-            SandboxPolicyDeserialize::WorkspaceWrite {
-                writable_roots,
-                read_only_access,
-                network_access,
-                exclude_tmpdir_env_var,
-                exclude_slash_tmp,
-            } => {
-                if matches!(read_only_access, Some(LegacyReadOnlyAccess::Restricted)) {
-                    return Err(serde::de::Error::custom(
-                        "workspaceWrite.readOnlyAccess is no longer supported; use permissionProfile for restricted reads",
-                    ));
-                }
-                Ok(SandboxPolicy::WorkspaceWrite {
-                    writable_roots,
-                    network_access,
-                    exclude_tmpdir_env_var,
-                    exclude_slash_tmp,
-                })
-            }
-        }
-    }
-}
-
-impl SandboxPolicy {
-    pub fn to_core(&self) -> codex_protocol::protocol::SandboxPolicy {
-        match self {
-            SandboxPolicy::DangerFullAccess => {
-                codex_protocol::protocol::SandboxPolicy::DangerFullAccess
-            }
-            SandboxPolicy::ReadOnly { network_access } => {
-                codex_protocol::protocol::SandboxPolicy::ReadOnly {
-                    network_access: *network_access,
-                }
-            }
-            SandboxPolicy::ExternalSandbox { network_access } => {
-                codex_protocol::protocol::SandboxPolicy::ExternalSandbox {
-                    network_access: match network_access {
-                        NetworkAccess::Restricted => CoreNetworkAccess::Restricted,
-                        NetworkAccess::Enabled => CoreNetworkAccess::Enabled,
-                    },
-                }
-            }
-            SandboxPolicy::WorkspaceWrite {
-                writable_roots,
-                network_access,
-                exclude_tmpdir_env_var,
-                exclude_slash_tmp,
-            } => codex_protocol::protocol::SandboxPolicy::WorkspaceWrite {
-                writable_roots: writable_roots.clone(),
-                network_access: *network_access,
-                exclude_tmpdir_env_var: *exclude_tmpdir_env_var,
-                exclude_slash_tmp: *exclude_slash_tmp,
-            },
-        }
-    }
-}
-
-impl From<codex_protocol::protocol::SandboxPolicy> for SandboxPolicy {
-    fn from(value: codex_protocol::protocol::SandboxPolicy) -> Self {
-        match value {
-            codex_protocol::protocol::SandboxPolicy::DangerFullAccess => {
-                SandboxPolicy::DangerFullAccess
-            }
-            codex_protocol::protocol::SandboxPolicy::ReadOnly { network_access } => {
-                SandboxPolicy::ReadOnly { network_access }
-            }
-            codex_protocol::protocol::SandboxPolicy::ExternalSandbox { network_access } => {
-                SandboxPolicy::ExternalSandbox {
-                    network_access: match network_access {
-                        CoreNetworkAccess::Restricted => NetworkAccess::Restricted,
-                        CoreNetworkAccess::Enabled => NetworkAccess::Enabled,
-                    },
-                }
-            }
-            codex_protocol::protocol::SandboxPolicy::WorkspaceWrite {
-                writable_roots,
-                network_access,
-                exclude_tmpdir_env_var,
-                exclude_slash_tmp,
-            } => SandboxPolicy::WorkspaceWrite {
-                writable_roots,
-                network_access,
-                exclude_tmpdir_env_var,
-                exclude_slash_tmp,
-            },
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, TS)]
 #[serde(transparent)]
 #[ts(type = "Array<string>", export_to = "v2/")]
@@ -1043,15 +800,12 @@ pub struct PermissionsRequestApprovalParams {
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,
-    #[serde(default)]
-    pub environment_id: Option<String>,
     /// Unix timestamp (in milliseconds) when this approval request started.
     #[ts(type = "number")]
     pub started_at_ms: i64,
-    /// Legacy native working directory. For foreign selected environments this
-    /// is a compatibility fallback; `cwdUri` is authoritative.
+    /// Local working directory for this permission request.
     pub cwd: AbsolutePathBuf,
-    /// URI-preserving working directory for the selected environment.
+    /// The same local working directory as a file URI.
     pub cwd_uri: PathUri,
     pub reason: Option<String>,
     pub permissions: RequestPermissionProfile,

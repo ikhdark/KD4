@@ -158,7 +158,7 @@ fn observe_command_record(
         match item {
             RolloutItem::ResponseItem(item) => checkpoint_records(item, index, records, terminal_handles),
             RolloutItem::Compacted(item) => {
-                for item in item.replacement_history.iter().flatten() {
+                for item in &item.replacement_history {
                     checkpoint_records(item, index, records, terminal_handles);
                 }
             }
@@ -439,11 +439,8 @@ impl Session {
         &self,
         terminal_handles: &ProcessHandles,
     ) -> Result<Option<Arc<DurableProcessRecords>>, String> {
-        let Some(path) = self.current_rollout_path().await
-            .map_err(|error| format!("durable rollout path unavailable: {error}"))?
-        else {
-            return Ok(None);
-        };
+        let path = self.current_rollout_path().await
+            .map_err(|error| format!("durable rollout path unavailable: {error}"))?;
         const MAX_CACHED_HANDLES: usize = 128;
         const MAX_CACHED_DEPENDENCIES: usize = 512;
         let source = if terminal_handles.len() <= MAX_CACHED_HANDLES {
@@ -596,8 +593,7 @@ impl Session {
         let path = self
             .current_rollout_path()
             .await
-            .map_err(|error| error.to_string())?
-            .ok_or("resume inventory requires a durable session rollout")?;
+            .map_err(|error| error.to_string())?;
         let mut records = BTreeMap::new();
         let mut pending = PendingToolRecovery::default();
         // Pending call rows have none of these identities; no invocation can

@@ -1,7 +1,7 @@
 //! Apply Patch runtime: executes verified patches under the orchestrator.
 //!
 //! Assumes `apply_patch` verification/approval happened upstream. Reuses the
-//! selected turn environment filesystem for both local and remote turns.
+//! local turn environment filesystem.
 //! Approval and source-write scope checks remain independent of full host access.
 use crate::session::turn_context::TurnEnvironment;
 use crate::tools::hook_names::HookToolName;
@@ -23,7 +23,6 @@ use codex_apply_patch::AppliedPatchDelta;
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
 use codex_exec_server::FileSystemSandboxContext;
-use codex_protocol::error::CodexErr;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::exec_output::StreamOutput;
 use codex_protocol::protocol::FileChange;
@@ -48,7 +47,8 @@ struct ApplyPatchEscalationApprovalKey(ApplyPatchApprovalKey);
 
 #[derive(Debug)]
 pub struct ApplyPatchRequest {
-    pub(crate) native_checkpoint: Option<crate::tools::handlers::apply_patch_operations::NativeCheckpoint>,
+    pub(crate) native_checkpoint: crate::tools::handlers::apply_patch_operations::NativeCheckpoint,
+    pub(crate) workspace_lease: Arc<crate::scoped_workspace_gate::WorkspaceLease>,
     pub turn_environment: TurnEnvironment,
     pub action: ApplyPatchAction,
     pub file_paths: Vec<PathUri>,
@@ -76,7 +76,6 @@ pub struct ApplyPatchRuntime {
     revision_guard_mismatch: bool,
     failure: Option<codex_protocol::tool_failure::ToolFailure>,
     reconciliation: Option<(Arc<crate::tools::handlers::source_path_repair::completion::Admission>, Vec<String>)>,
-    workspace_operation_permit: Option<Arc<crate::scoped_workspace_gate::WorkspaceLease>>,
     mutation_in_progress: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Typed-attempt endpoints this patch was admitted for; recorded in the
     /// attempt's write ledger once the patch changed files.
@@ -92,15 +91,6 @@ pub struct ApplyPatchRuntimeOutput {
 impl ApplyPatchRuntime {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn with_workspace_operation_permit(
-        workspace_operation_permit: Option<crate::scoped_workspace_gate::WorkspaceLease>,
-    ) -> Self {
-        Self {
-            workspace_operation_permit: workspace_operation_permit.map(Arc::new),
-            ..Self::new()
-        }
     }
 
     pub(crate) fn set_reconciliation(
@@ -135,10 +125,7 @@ impl ApplyPatchRuntime {
         self.failure.as_ref()
     }
 
-    /// A write the assignment does not authorize is a capability refusal on every
-    /// route. Shell-intercepted patches reach this owner without the router gate,
-    /// so record it for the terminal assessment and report the router's envelope
-    /// (no-effects `PermissionDenied`, no retry receipt) instead of a patch failure.
+    /// Record a no-effects capability refusal for terminal assessment.
     fn capability_denied(&mut self, ctx: &ToolCtx, reason: String) -> ToolError {
         self.refused(ctx, None, reason)
     }
@@ -162,29 +149,24 @@ impl ApplyPatchRuntime {
         ToolError::Rejected(message)
     }
 
-    /// The assignment-wide refusal, if any, for a patch that has not reached this
-    /// runtime. A shell-relayed patch passes the router as a shell call, so its
-    /// handler asks here before safety assessment and approval, as the router's
-    /// gate does for the apply_patch tool. That gate cannot see the selected
-    /// environment, so the tool's own handler asks too once it is resolved.
-    /// Recorded like every capability refusal.
-    pub(crate) async fn assignment_refusal(ctx: &ToolCtx, environment: &TurnEnvironment)
+    /// Check assignment-wide write authority before verification or approval.
+    pub(crate) async fn assignment_refusal(ctx: &ToolCtx)
         -> Option<codex_protocol::tool_failure::ToolFailure>
     {
         let mut runtime = Self::new();
-        runtime.write_authority(ctx, environment).await.err()?;
+        runtime.write_authority(ctx).await.err()?;
         runtime.failure
     }
 
     /// Whether this turn's assignment may patch source at all. `Ok(None)` is a turn
     /// no typed assignment governs; a bound turn returns the authorization its
     /// per-endpoint checks need.
-    async fn write_authority(&mut self, ctx: &ToolCtx, environment: &TurnEnvironment)
+    async fn write_authority(&mut self, ctx: &ToolCtx)
         -> Result<Option<AgentTaskAuthorization>, ToolError>
     {
         let coordinator = ctx.session.services.agent_control.task_coordinator();
         let Some(binding) = coordinator.binding_for_turn(&ctx.turn) else {
-            if matches!(&ctx.turn.session_source, codex_protocol::protocol::SessionSource::SubAgent(_)) {
+            if ctx.turn.session_source.is_non_root_agent() {
                 return Err(self.capability_denied(ctx,
                     "unbound subagents are read-only; admit an explicit typed writable assignment".into()));
             }
@@ -203,23 +185,13 @@ impl ApplyPatchRuntime {
             return Err(self.capability_denied(ctx, error.to_string()));
         }
         // Read-only attempts intentionally carry no source baseline; report the
-        // authority gap rather than a missing baseline (shell-intercepted patches
-        // reach this owner without the router's StructuredEdit check).
+        // authority gap rather than a missing baseline.
         if assignment.write_scope.is_empty() {
             return Err(self.capability_denied(ctx,
-                "message-only/read-only assignments cannot write source".into()));
+                "read-only assignments cannot write source".into()));
         }
         if let Err(error) = codex_agent_task_store::dispatch_manifest(assignment, amendment) {
             return Err(self.capability_denied(ctx, error.to_string()));
-        }
-        // A writable contract is bound to its local repository, so no retry can
-        // patch a remote environment. Checked last: a read-only assignment is
-        // refused for its own reason above, whatever its environment. Recorded
-        // against that environment: the assignment may still patch locally.
-        if environment.environment.is_remote() {
-            let target = format!("remote environment {}", environment.environment_id);
-            return Err(self.refused(ctx, Some(&target),
-                "typed source contracts require the bound local repository".into()));
         }
         Ok(Some(authorization))
     }
@@ -229,11 +201,10 @@ impl ApplyPatchRuntime {
     /// that case; runtime assignment validation still checks the final action.
     pub(crate) async fn automatic_updates_authorized(
         ctx: &ToolCtx,
-        environment: &TurnEnvironment,
         paths: Vec<PathUri>,
     ) -> bool {
         let mut runtime = Self::new();
-        match runtime.write_authority(ctx, environment).await {
+        match runtime.write_authority(ctx).await {
             Ok(None) => true,
             Ok(Some(authorization)) => {
                 let endpoints = paths.into_iter().map(|path| AssignmentEndpointCheck {
@@ -250,7 +221,7 @@ impl ApplyPatchRuntime {
     }
 
     async fn validate_assignment(&mut self, ctx: &ToolCtx, req: &ApplyPatchRequest) -> Result<(), ToolError> {
-        let Some(authorization) = self.write_authority(ctx, &req.turn_environment).await? else {
+        let Some(authorization) = self.write_authority(ctx).await? else {
             return Ok(());
         };
         // Keep the verified action's iteration order without copying patch contents.
@@ -269,7 +240,7 @@ impl ApplyPatchRuntime {
                 AssignmentEndpointCheck { path: path.clone(), operation, move_path }
             })
             .collect::<Vec<_>>();
-        let permit = self.workspace_operation_permit.clone();
+        let permit = Arc::clone(&req.workspace_lease);
         let attempt_id = authorization.current_attempt.attempt_id;
         let result = tokio::task::spawn_blocking(move || {
             // The patch owner awaits these read-only checks before mutation.
@@ -348,8 +319,8 @@ impl ApplyPatchRuntime {
         _req: &ApplyPatchRequest,
         _attempt: &SandboxAttempt<'_>,
     ) -> Option<FileSystemSandboxContext> {
-        // Compatibility permission hints never install a sandbox on either
-        // local or remote executors. Source-write scope checks remain separate.
+        // Compatibility permission hints do not install a sandbox.
+        // Source-write scope checks remain separate.
         None
     }
 }
@@ -460,20 +431,6 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
         self.mutation_in_progress
             .store(true, std::sync::atomic::Ordering::Release);
         let result = async {
-            if self.workspace_operation_permit.is_none() {
-                let _tool_wait = ctx.turn.turn_timing_state.begin_tool_execution();
-                let _phase = crate::tools::tool_dispatch_trace::begin_tool_phase("patch_gate_wait");
-                self.workspace_operation_permit = Some(Arc::new(tokio::select! {
-                    biased;
-                    _ = req.cancellation_token.cancelled() => {
-                        return Err(ToolError::Codex(CodexErr::TurnAborted));
-                    }
-                    permit = crate::workspace_operation_gate::acquire_patch_operation_with_timeout(
-                        &req.turn_environment.environment,
-                        &req.action.cwd,
-                    ) => permit.map_err(ToolError::Denied)?,
-                }));
-            }
             self.validate_assignment(ctx, req).await?;
             let started_at = Instant::now();
             let fs = req.turn_environment.environment.get_filesystem();
@@ -519,8 +476,7 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
             };
             self.committed_delta.append(delta);
             if (!failed || !self.committed_delta.is_empty() || !self.committed_delta.is_exact())
-                && let Some(checkpoint) = req.native_checkpoint.as_ref()
-                && let Err(error) = checkpoint.publish(
+                && let Err(error) = req.native_checkpoint.publish(
                     &format!("{stdout}{stderr}"), !failed, &self.committed_delta,
                     &req.turn_environment.environment_id, self.failure.clone(),
                 ).await
@@ -595,8 +551,6 @@ pub(crate) fn patch_failure_kind(error: &codex_apply_patch::ApplyPatchError) -> 
         ApplyPatchError::RevisionGuardMismatch(_) => "revision_guard_mismatch",
         ApplyPatchError::MultiplePatchConflicts { .. } => "multiple_conflicts",
         ApplyPatchError::PathUri(_) => "path",
-        ApplyPatchError::ImplicitInvocation => "implicit_invocation",
-        ApplyPatchError::EnvironmentIdMismatch { .. } => "environment_mismatch",
         ApplyPatchError::PreflightRejected { error, .. } => patch_failure_kind(error),
     }
 }
@@ -690,7 +644,7 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
     }
     if let ApplyPatchError::RevisionGuardMismatch(diagnostic) = error {
         // The owner already bounds each available source excerpt; preserve its
-        // expected/current identities on shell interception as well as direct calls.
+        // expected/current identities in the native receipt.
         failure.details = Some(serde_json::json!({"revision_guard_diagnostic": diagnostic}));
     }
     if let ApplyPatchError::MultiplePatchConflicts {

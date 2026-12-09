@@ -829,10 +829,6 @@ fn content_match_preview(
     let rollout_line = serde_json::from_str::<RolloutLine>(jsonl_line.trim()).ok()?;
     let preview = |text: &str| excerpt_around_match(text, search_term, detail);
     match &rollout_line.item {
-        RolloutItem::EventMsg(EventMsg::UserMessage(user)) => {
-            preview(strip_user_message_prefix(&user.message))
-        }
-        RolloutItem::EventMsg(EventMsg::AgentMessage(agent)) => preview(agent.message.trim()),
         RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => match &event.item {
             TurnItem::UserMessage(user) => {
                 let mut segments = user.content.iter().filter_map(|input| match input {
@@ -887,7 +883,6 @@ fn content_match_preview(
         | RolloutItem::TurnContext(_)
         | RolloutItem::EventMsg(_)
         | RolloutItem::ResponseItem(_)
-        | RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. }
         | RolloutItem::Compacted(_)
         | RolloutItem::WorldState(_)

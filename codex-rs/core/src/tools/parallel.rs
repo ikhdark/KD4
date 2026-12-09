@@ -42,7 +42,6 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::lifecycle::notify_tool_aborted;
 use crate::tools::registry::AnyToolResult;
-use crate::tools::registry::ToolArgumentDiffConsumer;
 use crate::tools::registry::install_synthetic_terminal_projection;
 use crate::tools::registry::record_synthetic_terminal_attempt;
 use crate::tools::router::ToolCall;
@@ -542,20 +541,14 @@ pub(crate) fn native_workspace_analysis_cwd(
     };
     let arguments = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
     let arguments = arguments.as_object()?;
-    let environment = match arguments.get("environment_id") {
-        None | Some(serde_json::Value::Null) => step.environments.primary(),
-        Some(serde_json::Value::String(id)) => step.environments.turn_environments
-            .iter().find(|environment| environment.environment_id == *id),
-        _ => None,
-    }?;
-    if environment.environment.is_remote()
-        || !environment.environment.get_filesystem().uses_host_native_paths()
-        || environment.cwd().infer_path_convention()
-            != Some(codex_utils_path_uri::PathConvention::native())
-    {
+    if arguments.contains_key("environment_id") {
+        // Stale selectors are rejected by the native decoder. Do not inspect
+        // a workspace on behalf of an invalid native request.
         return None;
     }
-    environment.cwd().to_abs_path().ok()
+    let environment = step.environments.primary()?;
+    environment.environment.get_filesystem().uses_host_native_paths()
+        .then(|| environment.native_cwd().clone())
 }
 
 async fn classify_workspace_call_at_admission(
@@ -582,11 +575,11 @@ async fn classify_workspace_call_at_admission_with_scope(
 }
 
 fn refreshes_native_command_dependencies(tool: &str) -> bool {
-    matches!(tool, "exec_command" | "shell" | "shell_command")
+    tool == "exec_command"
 }
 
 /// Resolve native file dependencies using the same ready environment as the
-/// handler. Remote/starting/unknown environments have no host-watcher proof.
+/// handler. Starting or unavailable environments have no host-watcher proof.
 async fn native_file_classification(
     original: crate::tool_history::WorkspaceCallClassification,
     tool_identity: &str,
@@ -627,28 +620,7 @@ async fn native_file_classification(
             FunctionCallError::Fatal(format!("workspace dependency refresh failed: {error}"))
         });
     }
-    // Native file selectors suppress dependencies until their actual
-    // environment and working directory have been resolved.
-    let ToolPayload::Function { arguments } = payload else {
-        return Ok(original);
-    };
-    let Ok(mut arguments) = serde_json::from_str::<serde_json::Value>(arguments) else {
-        return Ok(original);
-    };
-    let Some(arguments_object) = arguments.as_object_mut() else {
-        return Ok(original);
-    };
-    if arguments_object.remove("environment_id").is_none_or(|id| id.is_null()) {
-        return Ok(original);
-    }
-    Ok(crate::tool_history::classify_workspace_tool_call(
-        tool_identity,
-        &ToolPayload::Function {
-            arguments: arguments.to_string(),
-        },
-        cwd.as_path(),
-        true,
-    ))
+    Ok(original)
 }
 
 fn workspace_tool_call_classifications_for_dispatch(
@@ -1319,10 +1291,6 @@ impl ToolCallRuntime {
         native_workspace_analysis_cwd(&self.step_context, payload)
     }
 
-    pub(crate) fn mcp_auth_scope_is_current(&self) -> bool {
-        self.step_context.mcp.manager().managed_auth_scope_is_current()
-    }
-
     pub(crate) fn new(
         session: Arc<Session>,
         step_context: Arc<StepContext>,
@@ -1435,7 +1403,7 @@ impl ToolCallRuntime {
     ) -> Option<codex_tools::ToolName> {
         let router = self.step_context.tool_router()?;
         let semantic = router.semantic_tool_name(tool_name);
-        (router.semantic_capabilities(tool_name).command.is_some()
+        (router.semantic_capabilities(tool_name).native_command
             || semantic == codex_tools::ToolName::plain("write_stdin"))
         .then_some(semantic)
     }
@@ -1623,21 +1591,6 @@ impl ToolCallRuntime {
             .cell_parent_call_id(&codex_code_mode::CellId::new(result.cell_id.to_string()));
         collector.record_code_mode_parent(result.cell_id, parent.as_deref());
         let semantic_tool_name = self.semantic_tool_name(result.tool_name);
-        if !result.canonical_artifact_required
-            && let Some(adapter) = self
-                .step_context
-                .tool_router()
-                .and_then(|router| router.terminal_result_adapter(result.tool_name))
-        {
-            collector.record_registered_owner_result(
-                adapter,
-                &semantic_tool_name,
-                result.payload,
-                result.signal,
-                Some(result.result),
-                true,
-            );
-        }
         if let Some(router) = self.step_context.tool_router() {
             collector.register_runtime_semantics(
                 &semantic_tool_name,
@@ -1647,14 +1600,7 @@ impl ToolCallRuntime {
         let signal = self
             .step_context
             .environments
-            .turn_environments
-            .first()
-            .filter(|environment| {
-                !environment.environment.is_remote()
-                    || result.signal.is_some_and(|signal| {
-                        signal["command_validation"]["execution_context"].is_object()
-                    })
-            })
+            .primary()
             .and_then(|environment| {
                 crate::session::turn_execution::validation_scope_signal(
                     &semantic_tool_name,
@@ -1733,14 +1679,6 @@ impl ToolCallRuntime {
         );
     }
 
-    /// Whether the step that advertised this call registered `name`, so a
-    /// nested call can point the model at a typed tool that really exists.
-    pub(crate) fn has_registered_tool(&self, name: &codex_tools::ToolName) -> bool {
-        self.step_context
-            .tool_router()
-            .is_some_and(|router| router.has_registered_tool(name))
-    }
-
     pub(super) fn is_native_file_read(&self, name: &codex_tools::ToolName) -> bool {
         name.namespace.is_none()
             && matches!(name.name.as_str(), "read_file" | "read_tool_output")
@@ -1751,19 +1689,11 @@ impl ToolCallRuntime {
 
     pub(crate) fn resolve_tool_call(&self, call: ToolCall) -> Result<ToolCall, FunctionCallError> {
         match self.step_context.tool_router() {
-            Some(router) => router.resolve_tool_call(call),
+            Some(router) => router.resolve_tool_call(call).map(|resolved| resolved.into_parts().0),
             None => Ok(call),
         }
     }
 
-    pub(crate) fn create_diff_consumer(
-        &self,
-        tool_name: &codex_tools::ToolName,
-    ) -> Option<Box<dyn ToolArgumentDiffConsumer>> {
-        self.step_context
-            .tool_router()?
-            .create_diff_consumer(tool_name)
-    }
 
 
     pub(crate) fn take_eager_read_eligibility_with_proof(
@@ -1820,9 +1750,76 @@ impl ToolCallRuntime {
         error: FunctionCallError,
         timing: Arc<ToolDispatchTiming>,
     ) -> ToolCallCompletion {
-        use codex_protocol::tool_failure::ToolDispatchState as FailureDispatchState;
         use codex_protocol::tool_failure::ToolFailure;
         use codex_protocol::tool_failure::ToolFailureCode;
+
+        let failure = match error {
+            FunctionCallError::RespondToModel(message) => {
+                ToolFailure::no_effects(ToolFailureCode::InvalidInput, message)
+            }
+            error => error.failure(),
+        };
+        self.reject_model_tool_call_before_dispatch(call, failure, "native_group_resolution", timing)
+    }
+
+    /// Code Mode is the only route to ordinary tools. The model may call only
+    /// the core-owned top-level controls registered `DirectModelOnly` (`exec`,
+    /// `wait`, user interaction and agent coordination). Any other model-origin
+    /// call is refused here, before hooks, workspace admission or dispatch,
+    /// and is never rerouted; its paired result says how to run it in `exec`.
+    fn refuse_model_tool_call_outside_code_mode(
+        &self,
+        call: ToolCall,
+        exposure: Option<crate::tools::registry::ToolExposure>,
+        timing: Arc<ToolDispatchTiming>,
+    ) -> ToolCallCompletion {
+        use crate::tools::registry::ToolExposure;
+        use codex_protocol::tool_failure::ToolFailure;
+        use codex_protocol::tool_failure::ToolFailureCode;
+
+        let name = call.tool_name.to_string();
+        let nested = matches!(
+            exposure,
+            Some(ToolExposure::Direct | ToolExposure::Deferred)
+        );
+        let (message, next_action) = if nested {
+            (
+                format!(
+                    "`{name}` is not a top-level tool, so nothing ran. Ordinary tools run only inside Code Mode: call `exec` and invoke it in the cell."
+                ),
+                format!(
+                    "Call `exec` with `text(await resolve_tool({name:?})(args))`, passing the same arguments; use `resolve_tool({name:?}).description` there for its contract."
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "`{name}` is not a top-level tool, so nothing ran. The model can call only `exec`, `wait` and the other tools listed in this request; ordinary tools run only inside Code Mode."
+                ),
+                "Call `exec` and use `ALL_TOOL_NAMES` or `resolve_tool(name)` in the cell to find the nested tool you need.".to_string(),
+            )
+        };
+        let mut failure = ToolFailure::no_effects(ToolFailureCode::InvalidInput, message);
+        failure.safe_next_actions = vec![next_action];
+        failure.details = Some(serde_json::json!({
+            "tool": name,
+            "route": codex_code_mode::PUBLIC_TOOL_NAME,
+            "registered_nested": nested,
+        }));
+        self.reject_model_tool_call_before_dispatch(call, failure, "code_mode_admission", timing)
+    }
+
+    /// Settles a model-origin call that was refused before admission: nothing
+    /// started, the call keeps its paired result, and timing and repeated-call
+    /// signals record the refusal like any other failed call.
+    fn reject_model_tool_call_before_dispatch(
+        &self,
+        call: ToolCall,
+        mut failure: codex_protocol::tool_failure::ToolFailure,
+        phase: &'static str,
+        timing: Arc<ToolDispatchTiming>,
+    ) -> ToolCallCompletion {
+        use codex_protocol::tool_failure::ToolDispatchState as FailureDispatchState;
 
         let _timing_guard = ToolCallTimingGuard::capture_for_turn(
             Arc::clone(&timing),
@@ -1834,19 +1831,13 @@ impl ToolCallRuntime {
         );
         timing.mark_first_poll();
 
-        let mut failure = match error {
-            FunctionCallError::RespondToModel(message) => {
-                ToolFailure::no_effects(ToolFailureCode::InvalidInput, message)
-            }
-            error => error.failure(),
-        };
         failure.dispatch_state = Some(FailureDispatchState::NotAdmitted);
         if let Some(details) = failure
             .details
             .get_or_insert_with(|| serde_json::json!({}))
             .as_object_mut()
         {
-            details.insert("phase".into(), serde_json::json!("native_group_resolution"));
+            details.insert("phase".into(), serde_json::json!(phase));
         }
         if let Some(collector) = &self.sampling_request_signals {
             // Key the rejected envelope separately from executable arguments.
@@ -1856,8 +1847,8 @@ impl ToolCallRuntime {
             let rejected_payload = match &call.payload {
                 ToolPayload::Function { arguments } => {
                     let identity = match serde_json::from_str::<serde_json::Value>(arguments) {
-                        Ok(envelope) => serde_json::json!(["native_group_resolution", envelope]),
-                        Err(_) => serde_json::json!(["native_group_resolution_invalid_json", arguments]),
+                        Ok(envelope) => serde_json::json!([phase, envelope]),
+                        Err(_) => serde_json::json!([format!("{phase}_invalid_json"), arguments]),
                     };
                     ToolPayload::Function {
                         arguments: identity.to_string(),
@@ -1881,10 +1872,19 @@ impl ToolCallRuntime {
             );
         }
 
+        // A client `tool_search` output carries no message; the structured
+        // refusal reaches the model as its bounded discovery diagnostic.
+        let failure_detail = Self::search_failure_detail(
+            &call,
+            &FunctionCallError::Structured(Box::new(failure.clone())),
+        );
         let response = Self::failure_response_for_message(&call, failure.model_message());
         timing.record_outcome("failure");
         timing.mark_output_collected();
-        ToolCallCompletion::nonterminal(response)
+        ToolCallCompletion {
+            failure_detail,
+            ..ToolCallCompletion::nonterminal(response)
+        }
     }
 
     #[expect(
@@ -1898,10 +1898,19 @@ impl ToolCallRuntime {
         timing: Arc<ToolDispatchTiming>,
         admission_hint: Option<(crate::tool_history::WorkspaceCallClassification, bool)>,
     ) -> impl std::future::Future<Output = Result<ToolCallCompletion, CodexErr>> {
-        let resolved = self.step_context.tool_router().map_or_else(
-            || Ok(call.clone()),
-            |router| router.resolve_tool_call(call.clone()),
-        );
+        // Admit the exact registered outer control before resolving its operation.
+        // A grouped control may select a private member; naming that member
+        // directly does not confer the group's authority.
+        let router = self.step_context.tool_router();
+        let exposure = router.and_then(|router| router.tool_exposure(&call.tool_name));
+        let Some(router) = router.filter(|_| {
+            exposure == Some(crate::tools::registry::ToolExposure::DirectModelOnly)
+        }) else {
+            return Either::Left(std::future::ready(Ok(
+                self.refuse_model_tool_call_outside_code_mode(call, exposure, timing),
+            )));
+        };
+        let resolved = router.resolve_tool_call(call.clone());
         let resolved = match resolved {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -1912,8 +1921,8 @@ impl ToolCallRuntime {
         };
         // An eager classification of the group envelope is not evidence for
         // the selected operation. Reclassify its original argument contract.
-        let admission_hint = if resolved == call { admission_hint } else { None };
-        let call = resolved;
+        let admission_hint = if resolved.call() == &call { admission_hint } else { None };
+        let call = resolved.call().clone();
         let tool_call_timing_guard = ToolCallTimingGuard::capture_for_turn(
             Arc::clone(&timing),
             Arc::clone(&self.step_context.turn.turn_timing_state),
@@ -1929,10 +1938,6 @@ impl ToolCallRuntime {
                 router.classify_tool_name(self.step_context.turn.as_ref(), &call.tool_name)
             });
         let authoritative_direct_wait = matches!(&tool_class, TypedToolClass::AgentCommunication);
-        let terminal_result_adapter = self
-            .step_context
-            .tool_router()
-            .and_then(|router| router.terminal_result_adapter(&call.tool_name));
         let semantic_tool_name = self.semantic_tool_name(&call.tool_name);
         let passive_poll = self
             .step_context
@@ -2065,7 +2070,7 @@ impl ToolCallRuntime {
             let evidence_timing = Arc::clone(&timing);
             let dispatch_state = Arc::new(ToolDispatchState::new());
             let future = self.clone().handle_tool_call_with_source_and_timing(
-                call,
+                Ok(resolved),
                 ToolCallSource::Direct,
                 cancellation_token,
                 timing,
@@ -2117,9 +2122,7 @@ impl ToolCallRuntime {
                         original_signal.get_or_insert_with(|| serde_json::json!({}))
                             ["validation_mutation_revision"] = serde_json::json!(revision);
                     }
-                    let signal = self.step_context.environments.turn_environments.first()
-                        .filter(|environment| !environment.environment.is_remote()
-                            || original_signal.as_ref().is_some_and(|signal| signal["command_validation"]["execution_context"].is_object()))
+                    let signal = self.step_context.environments.primary()
                         .and_then(|environment| crate::session::turn_execution::validation_scope_signal(
                             &semantic_tool_name, &response.payload, original_signal.clone(),
                             response.source_dependencies.as_ref(),
@@ -2287,13 +2290,6 @@ impl ToolCallRuntime {
                             signal.as_ref(),
                             &response,
                         );
-                        if let Some(adapter) = terminal_result_adapter.filter(|_| !canonical_artifact_required) {
-                            collector.record_registered_owner_result(
-                                adapter, &semantic_tool_name, &owner_payload, signal.as_ref(),
-                                crate::session::turn_execution::canonical_authoritative_result(&response).as_ref(),
-                                false,
-                            );
-                        }
                         collector.record_response_result(
                             ordinal,
                             outcome_context,
@@ -2442,9 +2438,12 @@ impl ToolCallRuntime {
             );
             timing.mark_first_poll();
             let _tool_call_timing_guard = tool_call_timing_guard;
+            let resolved = self.step_context.tool_router().ok_or_else(|| {
+                FunctionCallError::Fatal("step tool router was not finalized before tool execution".into())
+            }).and_then(|router| router.resolve_tool_call(call));
             let result = self
                 .handle_tool_call_with_source_and_timing(
-                    call,
+                    resolved,
                     source,
                     cancellation_token,
                     Arc::clone(&timing),
@@ -2467,7 +2466,7 @@ impl ToolCallRuntime {
 
     fn handle_tool_call_with_source_and_timing(
         self,
-        call: ToolCall,
+        call: Result<crate::tools::router::ResolvedToolCall, FunctionCallError>,
         source: ToolCallSource,
         cancellation_token: CancellationToken,
         timing: Arc<ToolDispatchTiming>,
@@ -2491,8 +2490,8 @@ impl ToolCallRuntime {
                 "step tool router was not finalized before tool execution".to_string(),
             ))));
         };
-        let call = match router.resolve_tool_call(call) {
-            Ok(call) => call,
+        let (call, deferred_name) = match call {
+            Ok(call) => call.into_parts(),
             Err(error) => return Either::Left(std::future::ready(Err(error))),
         };
         let supports_parallel = router.tool_supports_parallel(&call);
@@ -2513,7 +2512,7 @@ impl ToolCallRuntime {
             crate::tools::code_mode::is_orchestration_tool_name(&call.tool_name)
                 || (wait_for_runtime_cancellation
                     && matches!(router.semantic_tool_name(&call.tool_name).name.as_str(),
-                        "shell" | "shell_command" | "exec_command" | "write_stdin" | "file_search"));
+                        "exec_command" | "write_stdin" | "file_search"));
         let router = Arc::clone(router);
         let session = Arc::clone(&self.session);
         let step_context = Arc::clone(&self.step_context);
@@ -2601,14 +2600,10 @@ impl ToolCallRuntime {
         let measurement_turn = Arc::clone(&turn);
         let measurement_call_id = call.call_id.clone();
         let measurement_tool_name = call.tool_name.to_string();
-        let speculative_commit = crate::unified_exec::speculative_shell::SpeculativeCommitWatch::new(
-            owns_unified_exec_processes,
-        );
-        let dispatch_commit_watch = speculative_commit.clone();
         let hook_effects = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let dispatch_hook_effects = Arc::clone(&hook_effects);
         let mut dispatch_handle: AbortOnDropHandle<Result<AnyToolResult, FunctionCallError>> =
-            AbortOnDropHandle::new(tokio::spawn(TOOL_HOOK_EFFECTS.scope(dispatch_hook_effects, crate::tools::tool_dispatch_trace::scope_tool_blocking_timing(Arc::clone(&timing), dispatch_commit_watch.scope(Box::pin(async move {
+            AbortOnDropHandle::new(tokio::spawn(TOOL_HOOK_EFFECTS.scope(dispatch_hook_effects, crate::tools::tool_dispatch_trace::scope_tool_blocking_timing(Arc::clone(&timing), Box::pin(async move {
                 // Reserve before hooks or any workspace gate; cancellation drops the permit.
                 drop(session.services.elicitations.reserve_dispatch().await);
                 let admission_tool_name = router.semantic_tool_name(&dispatch_call.tool_name);
@@ -2744,13 +2739,7 @@ impl ToolCallRuntime {
                     native_additions.as_ref(),
                     step_context.environments.primary(),
                 ) {
-                    if !environment.environment.is_remote()
-                        && environment
-                            .cwd()
-                            .to_abs_path()
-                            .ok()
-                            .as_ref()
-                            .is_some_and(|cwd| cwd.as_path() == turn.config.cwd.as_path())
+                    if environment.native_cwd().as_path() == turn.config.cwd.as_path()
                     {
                         crate::scoped_workspace_gate::NativeAdditions::resolve(
                             root,
@@ -2800,10 +2789,8 @@ impl ToolCallRuntime {
                         // Reuse the shell-aware proof already needed for eager
                         // dispatch. A public name alone cannot opt a custom
                         // handler into shared execution.
-                        || (read_only && matches!(
-                            router.semantic_capabilities(&evidence_call.tool_name).command,
-                            Some(crate::tools::registry::CommandArgumentFormat::Exec)
-                        )),
+                        || (read_only
+                            && router.semantic_capabilities(&evidence_call.tool_name).native_command),
                     &workspace_admission_classification,
                     resource_key,
                     supports_parallel,
@@ -2825,10 +2812,7 @@ impl ToolCallRuntime {
                     && workspace_admission_classification.source_scope_complete
                     && !workspace_admission_classification.source_dependencies.is_empty())
                     || (read_only
-                        && matches!(
-                            router.semantic_capabilities(&evidence_call.tool_name).command,
-                            Some(crate::tools::registry::CommandArgumentFormat::Exec)
-                        )));
+                        && router.semantic_capabilities(&evidence_call.tool_name).native_command));
                 if tracks_workspace {
                     // Like the gates: an uncontended acquisition is not
                     // contention, even when Tokio's coop budget defers lock().
@@ -2845,8 +2829,7 @@ impl ToolCallRuntime {
                     if read_only
                         && router
                             .semantic_capabilities(&evidence_call.tool_name)
-                            .command
-                            .is_some()
+                            .native_command
                     {
                         guard.record_read_only_command_call(&evidence_call.call_id);
                     }
@@ -3062,6 +3045,7 @@ impl ToolCallRuntime {
                     invocation_cancellation_token,
                     tracker,
                     dispatch_call,
+                    deferred_name,
                     source,
                     router_dispatch_state,
                 )))
@@ -3200,7 +3184,7 @@ impl ToolCallRuntime {
                     }
                 }
                 result
-            }))))));
+            })))));
 
         let cancellation_owner = terminal_tasks.spawn(
             async move {
@@ -3256,7 +3240,6 @@ impl ToolCallRuntime {
                                     owns_unified_exec_processes,
                                     requires_commit_barrier,
                                     cleanup_deadline,
-                                    speculative_commit,
                                 },
                                 abort_invocation.clone(),
                                 Arc::clone(&cancellation_timing),
@@ -3386,7 +3369,6 @@ struct CancelledDispatchCleanupPolicy {
     owns_unified_exec_processes: bool,
     requires_commit_barrier: bool,
     cleanup_deadline: Duration,
-    speculative_commit: crate::unified_exec::speculative_shell::SpeculativeCommitWatch,
 }
 
 // Handler settlement and external-effect certainty are independent facts.
@@ -3422,7 +3404,6 @@ async fn supervise_cancelled_dispatch_cleanup(
         owns_unified_exec_processes,
         requires_commit_barrier,
         cleanup_deadline,
-        speculative_commit,
     } = policy;
     let ToolInvocation {
         session,
@@ -3611,9 +3592,9 @@ async fn supervise_cancelled_dispatch_cleanup(
                         .await
                         {
                             Some(Some(incarnation)) => {
-                                live_operations.push(serde_json::json!({"tool":"write_stdin", "arguments":{
-                                    "session_id":process_id,"incarnation":incarnation,"chars":""
-                                }}));
+                                live_operations.push(serde_json::json!(
+                                    codex_protocol::tool_failure::ToolOperationHandle::process_collection(process_id, incarnation)
+                                ));
                             }
                             Some(None) => {}
                             None => break,
@@ -3635,15 +3616,6 @@ async fn supervise_cancelled_dispatch_cleanup(
                 );
             }
         }
-    }
-    if speculative_commit.is_uncertain() {
-        let detail = crate::unified_exec::speculative_shell::SPECULATIVE_COMMIT_UNCERTAIN_MESSAGE;
-        effects.uncertain_effects.push(detail.to_string());
-        recovery.push(serde_json::json!({
-            "kind": "speculative_shell_commit_uncertain",
-            "detail": detail,
-            "call_id": call_id,
-        }));
     }
     // The ordinary handler marker is dropped with an aborted dispatch. Close
     // it only after the supervised process cleanup has reached a terminal
@@ -3847,7 +3819,7 @@ impl ToolCallRuntime {
     }
 
     fn abort_message_with_reason(call: &ToolCall, secs: f32, reason: &str) -> String {
-        if crate::tools::is_shell_family_tool_name(&call.tool_name) {
+        if call.tool_name == codex_tools::ToolName::plain(crate::tools::EXEC_COMMAND_TOOL_NAME) {
             format!("Wall time: {secs:.1} seconds\n{reason}")
         } else {
             format!("{reason} after {secs:.1}s")

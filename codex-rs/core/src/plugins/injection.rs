@@ -1,18 +1,14 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use codex_connectors::ConnectorSnapshot;
-use codex_connectors::metadata::connector_display_label;
 use codex_core_plugins::PluginLoadOutcome;
 use codex_core_skills::SkillLoadOutcome;
 use codex_protocol::models::ResponseItem;
 
-use crate::connectors;
 use crate::context::ContextualUserFragment;
 use crate::context::PluginInstructions;
 use crate::plugins::PluginCapabilitySummary;
 use crate::plugins::render_explicit_plugin_instructions;
-use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_mcp::McpServerSource;
 use codex_mcp::ResolvedMcpCatalog;
 use codex_mcp::ToolInfo;
@@ -21,15 +17,12 @@ use codex_mcp::ToolInfo;
 struct AvailablePluginCapabilities<'a> {
     skill_namespace: Option<&'a str>,
     mcp_servers: Vec<String>,
-    apps: Vec<String>,
 }
 
 pub(crate) fn build_plugin_injections(
     mentioned_plugins: &[PluginCapabilitySummary],
     mcp_tools: &[ToolInfo],
-    available_connectors: &[connectors::AppInfo],
     mcp_server_catalog: &ResolvedMcpCatalog,
-    connector_snapshot: &ConnectorSnapshot,
     loaded_plugins: &PluginLoadOutcome,
     skill_catalog: &SkillLoadOutcome,
 ) -> Vec<ResponseItem> {
@@ -79,7 +72,7 @@ pub(crate) fn build_plugin_injections(
 
     let mut seen_server_names = HashSet::new();
     for name in mcp_tools.iter().map(|tool| tool.server_name.as_str()) {
-        if name == CODEX_APPS_MCP_SERVER_NAME || !seen_server_names.insert(name) {
+        if !seen_server_names.insert(name) {
             continue;
         }
         let Some(server) = mcp_server_catalog.server(name) else {
@@ -89,32 +82,18 @@ pub(crate) fn build_plugin_injections(
             McpServerSource::Plugin(attribution) | McpServerSource::SelectedPlugin(attribution) => {
                 attribution
             }
-            McpServerSource::Config
-            | McpServerSource::Compatibility { .. }
-            | McpServerSource::Extension { .. } => continue,
+            McpServerSource::Config | McpServerSource::Extension { .. } => continue,
         };
         if let Some(capabilities) = available_by_plugin.get_mut(attribution.plugin_id()) {
             capabilities.mcp_servers.push(name.to_owned());
         }
     }
-    for connector in available_connectors
-        .iter()
-        .filter(|connector| connector.is_enabled)
-    {
-        for plugin_id in connector_snapshot.plugin_ids_for_connector_id(connector.id.as_str()) {
-            if let Some(capabilities) = available_by_plugin.get_mut(plugin_id.as_str()) {
-                capabilities.apps.push(connector_display_label(connector));
-            }
-        }
-    }
     for capabilities in available_by_plugin.values_mut() {
         capabilities.mcp_servers.sort_unstable();
-        capabilities.apps.sort_unstable();
-        capabilities.apps.dedup();
     }
 
     // Turn each explicit plugin mention into a developer hint that points the
-    // model at the plugin's visible MCP servers, enabled apps, and skill prefix.
+    // model at the plugin's visible MCP servers and skill prefix.
     mentioned_plugins
         .iter()
         .filter_map(|plugin| {
@@ -123,7 +102,6 @@ pub(crate) fn build_plugin_injections(
                 plugin,
                 capabilities.skill_namespace,
                 &capabilities.mcp_servers,
-                &capabilities.apps,
             )
             .map(PluginInstructions::new)
             .map(ContextualUserFragment::into)

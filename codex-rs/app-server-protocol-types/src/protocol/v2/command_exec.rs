@@ -1,4 +1,3 @@
-use super::SandboxPolicy;
 use codex_experimental_api_macros::ExperimentalApi;
 use schemars::JsonSchema;
 use schemars::r#gen::SchemaGenerator;
@@ -41,7 +40,7 @@ macro_rules! command_exec_params {
         /// sent only after all `command/exec/outputDelta` notifications for that
         /// connection have been emitted.
         $(#[$meta])*
-        #[serde(rename_all = "camelCase")]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
         $vis struct $name {
             /// Command argv vector. Empty arrays are rejected.
             $(#[$schema(length(min = 1))])?
@@ -110,19 +109,9 @@ macro_rules! command_exec_params {
             /// true.
             $(#[$ts(optional = nullable)])?
             pub size: Option<CommandExecTerminalSize>,
-            /// Optional sandbox policy for this command.
-            ///
-            /// Uses the same shape as thread/turn execution sandbox configuration and
-            /// defaults to the user's configured policy when omitted. Cannot be
-            /// combined with `permissionProfile`.
+            /// Named permissions profile for this command. When omitted, use the configured default.
             $(#[$ts(optional = nullable)])?
-            pub sandbox_policy: Option<SandboxPolicy>,
-            /// Optional active permissions profile id for this command.
-            ///
-            /// Defaults to the user's configured permissions when omitted. Cannot be
-            /// combined with `sandboxPolicy`.
-            $(#[$ts(optional = nullable)])?
-            pub permission_profile: Option<String>,
+            pub permissions: Option<String>,
         }
     };
 }
@@ -194,10 +183,6 @@ impl JsonSchema for CommandExecParams {
                     negated_schema(supplied("outputBytesCap")),
                 ),
                 (supplied("size"), enabled("tty")),
-                (
-                    supplied("permissionProfile"),
-                    negated_schema(supplied("sandboxPolicy")),
-                ),
             ]
             .into_iter()
             .map(|(condition, requirement)| {

@@ -58,7 +58,6 @@ impl SessionTask for RegularTask {
                 trace_id: ctx.trace_id.clone(),
                 started_at: ctx.turn_timing_state.started_at_unix_secs().await,
                 model_context_window: ctx.model_context_window(),
-                collaboration_mode_kind: ctx.collaboration_mode.mode,
             });
             sess.send_event(ctx.as_ref(), event).await;
             let mut next_input = input;
@@ -103,8 +102,6 @@ impl SessionTask for RegularTask {
                             guard = plan_store.publication_guard() => guard,
                         };
                         if let Some(mut plan) = plan_store.execution_snapshot().await
-                            && ctx.config.features.enabled(codex_features::Feature::Kd4Runtime)
-                            && ctx.collaboration_mode.mode != codex_protocol::config_types::ModeKind::Plan
                             && ctx.extension_data.get::<crate::agent::task_coordinator::AuthoredReceiptSealed>().is_none()
                         {
                             if !plan.validation_receipts.is_empty() {

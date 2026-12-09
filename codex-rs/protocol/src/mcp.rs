@@ -233,12 +233,10 @@ pub struct Tool {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub description: Option<String>,
-    #[serde(alias = "input_schema")]
     #[schemars(with = "EmbeddedToolSchema")]
     pub input_schema: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    #[serde(alias = "output_schema")]
     #[schemars(with = "Option<EmbeddedToolSchema>")]
     pub output_schema: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,7 +327,6 @@ pub struct ResourceTemplate {
     #[ts(optional)]
     #[schemars(with = "Option<McpResourceAnnotations>")]
     pub annotations: Option<serde_json::Value>,
-    #[serde(alias = "uri_template")]
     #[schemars(schema_with = "resource_uri_template_schema")]
     pub uri_template: String,
     pub name: String,
@@ -341,7 +338,6 @@ pub struct ResourceTemplate {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    #[serde(alias = "mime_type")]
     pub mime_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -400,7 +396,7 @@ struct ResourceSerde {
     annotations: Option<serde_json::Value>,
     #[serde(default)]
     description: Option<String>,
-    #[serde(rename = "mimeType", alias = "mime_type", default)]
+    #[serde(rename = "mimeType", default)]
     mime_type: Option<String>,
     name: String,
     #[serde(default, deserialize_with = "deserialize_lossy_opt_i64")]

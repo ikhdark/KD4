@@ -27,11 +27,7 @@
       "type": "boolean"
     },
     "decision": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/BlockDecisionWire"
-        }
-      ]
+      "$ref": "#/definitions/BlockDecisionWire"
     },
     "reason": {
       "description": "A non-blank reason is required when `decision` is `block`.",

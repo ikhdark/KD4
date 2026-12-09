@@ -89,8 +89,10 @@ pub(super) async fn assess_selected_tx(
         if selected.is_some_and(|ids| !ids.contains(&criterion.id)) {
             continue;
         }
-        let Some(policy) = criterion.evidence_policy.as_ref()
-            .filter(|policy| policy.kind != CriterionEvidenceRequirement::ReportOnly) else { continue; };
+        let policy = &criterion.evidence_policy;
+        if policy.kind == CriterionEvidenceRequirement::ReportOnly {
+            continue;
+        }
         has_policies = true;
         if let Some(reference) = results.iter().find(|result| result.criterion_id == criterion.id)
             .and_then(|result| result.evidence_ref.as_ref())
@@ -146,14 +148,15 @@ async fn assess_selected_with_calls_tx(
     let effective = effective_criteria(assignment, attempt.amendment.as_ref());
     let criteria = effective.iter()
         .filter(|criterion| selected.is_none_or(|ids| ids.contains(&criterion.id))
-            && criterion.evidence_policy.as_ref()
-                .is_some_and(|policy| policy.kind != CriterionEvidenceRequirement::ReportOnly))
+            && criterion.evidence_policy.kind != CriterionEvidenceRequirement::ReportOnly)
         .collect::<Vec<_>>();
     if criteria.is_empty() { return Ok((Vec::new(), false)); }
-    let root = if criteria.iter().any(|criterion| criterion.evidence_policy.as_ref()
-        .is_some_and(|policy| policy.kind == CriterionEvidenceRequirement::SourceInspection
+    let root = if criteria.iter().any(|criterion| {
+        let policy = &criterion.evidence_policy;
+        policy.kind == CriterionEvidenceRequirement::SourceInspection
             || (policy.kind == CriterionEvidenceRequirement::ValidationExecution
-                && policy.freshness == EvidenceFreshness::Current))) {
+                && policy.freshness == EvidenceFreshness::Current)
+    }) {
         sqlx::query_scalar::<_, String>(
         "SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?",
         ).bind(assignment.assignment_id.to_string()).fetch_optional(&mut **transaction).await?
@@ -163,8 +166,7 @@ async fn assess_selected_with_calls_tx(
     let mut observes_live_source = false;
     let mut assessments = Vec::with_capacity(criteria.len());
     for criterion in criteria {
-        let policy = criterion.evidence_policy.as_ref().ok_or_else(||
-            StoreError::CorruptData("source criterion lost its policy".into()))?;
+        let policy = &criterion.evidence_policy;
         let requirement = policy.required_evidence.as_deref().unwrap_or_default();
         let result = results.iter().find(|result| result.criterion_id == criterion.id);
         let reference = result.and_then(|result| result.evidence_ref.as_ref());

@@ -4,14 +4,9 @@
 //! Use [`crate::default_client`] or [`codex_login::default_client`] from other crates in this
 //! workspace.
 
-use codex_http_client::BuildCustomCaTransportError;
-use codex_http_client::BuildRouteAwareHttpClientError;
 use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClient;
 use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpClientFactory;
-use codex_http_client::OutboundProxyPolicy;
-pub use codex_http_client::RequestBuilder as CodexRequestBuilder;
 use codex_http_client::RouteAwareClientPool;
 use codex_terminal_detection::user_agent;
 use http::HeaderMap;
@@ -76,8 +71,6 @@ static PLATFORM_USER_AGENT: LazyLock<String> = LazyLock::new(|| {
         os_info.architecture().unwrap_or("unknown")
     )
 });
-static ROUTE_AWARE_CLIENT_BUILD_PERMIT: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(1);
 
 #[derive(Debug)]
 pub enum SetOriginatorError {
@@ -276,39 +269,6 @@ fn sanitize_user_agent(candidate: String, fallback: &str, originator: &str) -> S
     }
 }
 
-/// Create an HTTP client with default `originator` and `User-Agent` headers set.
-///
-/// This supported default path preserves the transport's existing proxy behavior and does not opt into
-/// Codex's route-aware system/PAC resolution.
-pub fn create_client() -> Result<HttpClient, BuildCustomCaTransportError> {
-    build_default_client(default_http_client_builder())
-}
-
-/// Retains the default client's configuration error behavior for auth
-/// constructors that do not need a request client.
-pub(crate) fn validate_default_client_configuration() -> Result<(), BuildCustomCaTransportError> {
-    default_http_client_builder().validate_default_transport_configuration(is_sandboxed())
-}
-
-/// Creates the default client with configured ChatGPT cookies and no sensitive-response logging.
-pub fn create_client_with_chatgpt_cookies(
-    http_client_factory: &HttpClientFactory,
-) -> Result<HttpClient, BuildCustomCaTransportError> {
-    build_default_client(
-        default_http_client_builder()
-            .with_chatgpt_cookies(http_client_factory)
-            .without_request_logging(),
-    )
-}
-
-/// Create the default HTTP client without request URL or response-header diagnostics.
-///
-/// This preserves the default client's transport proxy behavior while avoiding diagnostics that
-/// could expose credentials embedded in request URLs or headers.
-pub fn create_client_without_request_logging() -> Result<HttpClient, BuildCustomCaTransportError> {
-    build_default_client(default_http_client_builder().without_request_logging())
-}
-
 /// Creates a reusable route-aware pool with the default Codex headers and ChatGPT cookie store.
 pub fn create_client_pool(
     http_client_factory: HttpClientFactory,
@@ -344,74 +304,10 @@ pub fn create_client_pool_without_request_logging(
     )
 }
 
-/// Builds the default Codex HTTP client for a concrete outbound route.
-///
-/// When route-aware proxy handling is disabled, or the client is running inside the Codex
-/// sandbox, this preserves the default client's existing proxy behavior. Otherwise it resolves
-/// the destination through the shared system/PAC-aware routing policy.
-pub fn create_client_for_route(
-    http_client_factory: &HttpClientFactory,
-    request_url: &str,
-    route_class: ClientRouteClass,
-) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
-    if matches!(
-        http_client_factory.outbound_proxy_policy(),
-        OutboundProxyPolicy::ReqwestDefault
-    ) || is_sandboxed()
-    {
-        return create_client().map_err(Into::into);
-    }
-    default_http_client_builder().build_respecting_outbound_proxy_policy(
-        http_client_factory,
-        request_url,
-        route_class,
-    )
-}
-
-/// Builds the default Codex HTTP client for a concrete outbound route without blocking the
-/// async runtime worker that initiated the request.
-pub async fn create_client_for_route_async(
-    http_client_factory: HttpClientFactory,
-    request_url: String,
-    route_class: ClientRouteClass,
-) -> std::io::Result<HttpClient> {
-    let serialize_build = matches!(
-        http_client_factory.outbound_proxy_policy(),
-        OutboundProxyPolicy::RespectSystemProxy
-    ) && !is_sandboxed();
-    let permit = if serialize_build {
-        Some(
-            ROUTE_AWARE_CLIENT_BUILD_PERMIT
-                .acquire()
-                .await
-                .map_err(std::io::Error::other)?,
-        )
-    } else {
-        None
-    };
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        create_client_for_route(&http_client_factory, &request_url, route_class)
-            .map_err(std::io::Error::from)
-    })
-    .await
-    .map_err(std::io::Error::other)?
-}
-
 fn default_http_client_builder() -> HttpClientBuilder {
     HttpClientBuilder::new()
         .default_headers(default_headers())
         .with_chatgpt_cloudflare_cookie_store()
-}
-
-fn build_default_client(
-    builder: HttpClientBuilder,
-) -> Result<HttpClient, BuildCustomCaTransportError> {
-    if is_sandboxed() {
-        builder.build_direct()
-    } else {
-        builder.build_with_transport_default_proxy()
-    }
 }
 
 /// Builds an HTTP client for an auth endpoint without Codex default headers.
@@ -428,81 +324,29 @@ pub(crate) fn create_raw_auth_client_pool(
 pub(crate) fn create_default_auth_client_pool(
     auth_route_config: &AuthRouteConfig,
 ) -> RouteAwareClientPool {
-    let pool = RouteAwareClientPool::with_builder(
+    RouteAwareClientPool::with_builder(
         auth_route_config.http_client_factory().clone(),
         ClientRouteClass::Auth,
         default_http_client_builder().without_request_logging(),
-    );
-    if is_sandboxed() {
-        pool.with_direct_routing()
-    } else {
-        pool
-    }
+    )
 }
 
-/// Builds a fixed client for an auth endpoint. Redirects are deliberately not followed;
-/// multi-request auth flows must use the route-aware pools above.
-pub(crate) async fn create_raw_auth_client(
-    endpoint: &str,
-    auth_route_config: &AuthRouteConfig,
-) -> std::io::Result<HttpClient> {
-    let factory = auth_route_config.http_client_factory().clone();
-    let endpoint = endpoint.to_owned();
-    tokio::task::spawn_blocking(move || {
-        HttpClientBuilder::new()
-            .without_request_logging()
-            .without_redirects()
-            .build_respecting_outbound_proxy_policy(&factory, &endpoint, ClientRouteClass::Auth)
-            .map_err(std::io::Error::from)
-    })
-    .await
-    .map_err(std::io::Error::other)?
-}
-
-/// Builds a fixed, no-redirect Codex client for an auth endpoint.
+/// Prepares a no-redirect pool for an auth endpoint. Keep it local so each operation
+/// observes the current CA configuration without serializing TLS builds.
 pub(crate) async fn create_default_auth_client(
     endpoint: &str,
     auth_route_config: &AuthRouteConfig,
-) -> std::io::Result<HttpClient> {
-    let factory = auth_route_config.http_client_factory();
-    let resolve_system_proxy = factory.outbound_proxy_policy()
-        == OutboundProxyPolicy::RespectSystemProxy
-        && !is_sandboxed();
-    if resolve_system_proxy
-        && url::Url::parse(endpoint).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.has_host()
-                && url.username().is_empty()
-                && url.password().is_none()
-        })
-    {
-        // Use the shared resolver and its warm cache without occupying the process-wide
-        // client-build permit. Keep this pool local so new auth operations still see changed
-        // process CA files and a detached TLS build cannot block another client build.
-        return create_default_auth_client_pool(auth_route_config)
-            .client_for_url(endpoint)
-            .await
-            .map_err(std::io::Error::other);
-    }
-
-    let factory = factory.clone();
-    let endpoint = endpoint.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let builder = default_http_client_builder()
+) -> std::io::Result<RouteAwareClientPool> {
+    RouteAwareClientPool::with_builder(
+        auth_route_config.http_client_factory().clone(),
+        ClientRouteClass::Auth,
+        default_http_client_builder()
             .without_request_logging()
-            .without_redirects();
-        if resolve_system_proxy {
-            // Retain the concrete builder's URL handling for endpoint overrides rejected
-            // by the pool's URL validator.
-            builder
-                .build_respecting_outbound_proxy_policy(&factory, &endpoint, ClientRouteClass::Auth)
-                .map_err(std::io::Error::from)
-        } else {
-            build_default_client(builder).map_err(std::io::Error::other)
-        }
-    })
+            .without_redirects(),
+    )
+    .client_for_url(endpoint)
     .await
-    .map_err(std::io::Error::other)?
+    .map_err(|error| std::io::Error::other(error.without_url()))
 }
 
 /// One budget for a fixed auth call, including client preparation and response body I/O.
@@ -560,7 +404,4 @@ pub fn default_headers() -> HeaderMap {
     headers
 }
 
-fn is_sandboxed() -> bool {
-    std::env::var("CODEX_SANDBOX").as_deref() == Ok("seatbelt")
-}
 

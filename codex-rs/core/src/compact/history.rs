@@ -1,21 +1,18 @@
 //! Selects and rebuilds bounded compaction history without performing I/O.
 //!
-//! Owns user/agent allocation, unresolved-call retention, summary message construction,
-//! and omission receipts. The parent module retains model execution, durable recovery,
+//! Owns user/agent allocation, unresolved-call retention, and omission receipts.
+//! The parent module retains model execution, durable recovery,
 //! and installation of the replacement history.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::COMPACT_TASK_STATE_MAX_TOKENS;
-use super::InitialContextInjection;
+use codex_prompts::COMPACT_TASK_STATE_MAX_TOKENS;
 use super::recovery::COMPACTION_RECOVERY_ARTIFACT_ID_ENVELOPE;
 use super::recovery::compaction_text_recovery_sidecar_token_reserve;
-use crate::context::is_legacy_compaction_warning_fragment;
 use crate::context::is_startup_contextual_user_fragment;
 use crate::stable_context::is_trusted_stable_context_item;
 use crate::stable_context::project_compaction_context;
-use codex_conversation::compact::compaction_summary_text;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ContentItem;
@@ -27,7 +24,6 @@ use codex_utils_output_truncation::truncate_text_to_token_ceiling;
 use codex_utils_string::TokenCountEstimate;
 use serde::Serialize;
 
-pub(crate) use codex_conversation::compact::is_compaction_summary_item;
 
 const MAX_RETAINED_USER_IMAGES: usize = 8;
 const MAX_RETAINED_USER_IMAGE_BYTES: usize =
@@ -55,7 +51,6 @@ impl TaskInputCheckpoint {
     }
 }
 
-const COMPACTION_SUMMARY_ITEM_ID_BASE: &str = "msg_compaction_summary";
 const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 16_000;
 const COMPACT_AGENT_MESSAGE_MAX_TOKENS: usize = 8_000;
 
@@ -150,13 +145,6 @@ pub fn content_items_to_text(content: &[ContentItem]) -> Option<String> {
     }
 }
 
-pub(crate) fn collect_user_messages(items: &[ResponseItem]) -> Vec<CompactedUserMessage<'_>> {
-    collect_user_messages_with_indices(items)
-        .into_iter()
-        .map(|(_, message)| message)
-        .collect()
-}
-
 fn collect_user_messages_with_indices(
     items: &[ResponseItem],
 ) -> Vec<(usize, CompactedUserMessage<'_>)> {
@@ -173,13 +161,9 @@ fn collect_user_messages_with_indices(
                 internal_chat_message_metadata_passthrough,
                 ..
             } if role == "user" => {
-                if is_compaction_summary_item(item)
-                    || is_selected_skill_item(item)
+                if is_selected_skill_item(item)
                     || is_compaction_text_bookkeeping_item(item)
                     || image_omission_count(item).is_some()
-                    || (item.turn_id().is_none()
-                        && content.iter().any(is_legacy_compaction_warning_fragment)
-                        && crate::event_mapping::is_contextual_user_message(item))
                 {
                     return None;
                 }
@@ -343,7 +327,7 @@ fn ambiguous_compaction_calls(
     calls
 }
 
-pub(super) fn compaction_summary_items(items: &[ResponseItem]) -> Vec<ResponseItem> {
+pub(super) fn consumed_source_items(items: &[ResponseItem]) -> Vec<ResponseItem> {
     // Expired advice is developer-only: it cannot change call pairing, model
     // boundaries, or summary identity. Select in the source index space before
     // cloning, then apply the history owner's exact advice-retention predicate.
@@ -355,7 +339,6 @@ pub(super) fn compaction_summary_items(items: &[ResponseItem]) -> Vec<ResponseIt
             // A tail phase checkpoint still retires consumed outputs above it;
             // a pinned summarizer input applies it as sampling did.
             (*index < end
-                || is_compaction_summary_item(item)
                 || crate::tool_history::phase_checkpoint_ids(item).is_some())
                 && !pairs[*index].is_some_and(|paired| *index < end && paired >= end)
                 && !ambiguous_calls.contains(index)
@@ -466,12 +449,9 @@ pub(super) fn is_compaction_model_generated_item(item: &ResponseItem) -> bool {
         ResponseItem::Reasoning { .. }
         | ResponseItem::FunctionCall { .. }
         | ResponseItem::ToolSearchCall { .. }
-        | ResponseItem::WebSearchCall { .. }
         | ResponseItem::ImageGenerationCall { .. }
         | ResponseItem::CustomToolCall { .. }
-        | ResponseItem::LocalShellCall { .. }
-        | ResponseItem::Compaction { .. }
-        | ResponseItem::ContextCompaction { .. } => true,
+        | ResponseItem::Compaction { .. } => true,
         ResponseItem::CompactionTrigger { .. }
         | ResponseItem::ConfigurationUpdate { .. }
         | ResponseItem::AdditionalTools { .. }
@@ -537,7 +517,6 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
     let latest_assistant = items.iter().rposition(
         |item| matches!(item, ResponseItem::Message { role, .. } if role == "assistant"),
     );
-    let latest_summary = items.iter().rposition(is_compaction_summary_item);
     let mut retained = strip_compaction_startup_envelopes(
         crate::context_manager::current_turn_advice_items(items)
             .filter(|(index, item)| {
@@ -556,11 +535,9 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
                     || codex_rollout::is_rollout_reconstruction_notice(item)
                     || crate::stable_context::is_unsettled_tool_recovery_notice(item)
                     || Some(*index) == latest_assistant
-                    || Some(*index) == latest_summary
                     || is_selected_skill_item(item)
                     || codex_conversation::user_decision::AcceptedUserDecision::is_native_snapshot(item)
-                    || (matches!(item, ResponseItem::Message { role, .. } if role == "user")
-                        && !is_compaction_summary_item(item))
+                    || matches!(item, ResponseItem::Message { role, .. } if role == "user")
             })
             .map(|(_, item)| item.clone())
             .collect::<Vec<_>>(),
@@ -588,46 +565,7 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
         true
     });
     retained.reverse();
-    // Older local checkpoints embedded their source locators in summary
-    // messages. Keep those locators when a replacement drops the old summary.
-    let mut history = Vec::with_capacity(retained.len());
-    for mut item in retained {
-        let mut sidecars = Vec::new();
-        if is_compaction_summary_item(&item)
-            && let ResponseItem::Message {
-                id: Some(summary_id),
-                content,
-                ..
-            } = &mut item
-        {
-            content.retain(|part| {
-                if let ContentItem::InputText { text } = part
-                    && text.starts_with('{')
-                    && serde_json::from_str(text)
-                        .is_ok_and(|value| is_source_recovery_sidecar(&value))
-                {
-                    let mut sidecar = compaction_context_message(text.clone());
-                    if let ResponseItem::Message { id, .. } = &mut sidecar {
-                        // The source selector is rebuilt independently for archival.
-                        // Give the same legacy locator the same ID in both copies.
-                        *id = Some(ResponseItemId::with_suffix(
-                            "msg_sctx",
-                            format_args!(
-                                "legacy_compaction_recovery_{summary_id}_{}",
-                                sidecars.len()
-                            ),
-                        ));
-                    }
-                    sidecars.push(sidecar);
-                    return false;
-                }
-                true
-            });
-        }
-        history.push(item);
-        history.extend(sidecars);
-    }
-    history
+    retained
 }
 
 /// Earlier pin sidecars are superseded: each compaction rebuilds one current pin set from
@@ -736,16 +674,12 @@ pub(super) fn build_bounded_input_history(
     let latest_assistant = unresolved.iter().rposition(
         |item| matches!(item, ResponseItem::Message { role, .. } if role == "assistant"),
     );
-    let latest_summary = unresolved.iter().rposition(is_compaction_summary_item);
     for (source_index, item) in unresolved.iter().enumerate().filter(|(index, _)| {
-        retain_handoff && (Some(*index) == latest_assistant || Some(*index) == latest_summary)
+        retain_handoff && Some(*index) == latest_assistant
     }) {
         let ResponseItem::Message { role, content, .. } = item else {
             continue;
         };
-        if role != "assistant" && !is_compaction_summary_item(item) {
-            continue;
-        }
         let Some(text) = content_items_to_text(content) else {
             continue;
         };
@@ -1068,49 +1002,6 @@ fn compaction_text_omission_receipt(
     }
 }
 
-fn compaction_summary_item(summary_text: String) -> ResponseItem {
-    compaction_summary_item_with_artifact_pins(summary_text, None)
-}
-
-pub(super) fn compaction_summary_item_with_artifact_pins(
-    summary_text: String,
-    artifact_pin_payload: Option<String>,
-) -> ResponseItem {
-    let mut content = vec![ContentItem::InputText { text: summary_text }];
-    if let Some(text) = artifact_pin_payload {
-        content.push(ContentItem::InputText { text });
-    }
-    ResponseItem::Message {
-        id: Some(ResponseItemId::new(COMPACTION_SUMMARY_ITEM_ID_BASE)),
-        role: "user".to_string(),
-        content,
-        phase: None,
-        internal_chat_message_metadata_passthrough: None,
-    }
-}
-
-pub(super) fn latest_summary_message(items: &[ResponseItem]) -> Option<&str> {
-    items.iter().rev().find_map(compaction_summary_text)
-}
-
-/// The summarizer input (`compaction_summary_items`) ends at the latest
-/// model-generated item. Without one after the summary, a new request would only
-/// restate that unchanged summary: the later tail (user input, context updates,
-/// retained agent reports, orphan results) is never summarized, and replacement
-/// history is built from it the same way in either mode.
-fn history_after_latest_summary_has_no_model_output(items: &[ResponseItem]) -> bool {
-    let Some(summary_index) = items.iter().rposition(is_compaction_summary_item) else {
-        return false;
-    };
-    !items[summary_index + 1..]
-        .iter()
-        .any(is_compaction_model_generated_item)
-}
-
-pub(super) fn can_reuse_previous_summary(items: &[ResponseItem]) -> bool {
-    history_after_latest_summary_has_no_model_output(items)
-}
-
 pub(crate) fn has_authoritative_task_state_context(items: &[ResponseItem]) -> bool {
     items.iter().any(|item| {
         is_trusted_stable_context_item(item)
@@ -1123,7 +1014,6 @@ pub(crate) fn has_authoritative_task_state_context(items: &[ResponseItem]) -> bo
 pub(crate) fn insert_compaction_initial_context(
     mut compacted_history: Vec<ResponseItem>,
     mut initial_context: Vec<ResponseItem>,
-    initial_context_injection: &InitialContextInjection,
 ) -> Vec<ResponseItem> {
     // A new owner snapshot supersedes earlier inventories, including an empty
     // snapshot. Never retain a stale running observation beside the new one.
@@ -1145,71 +1035,8 @@ pub(crate) fn insert_compaction_initial_context(
             !content.is_empty()
         });
     }
-    match initial_context_injection {
-        InitialContextInjection::AtStart(_) => {
-            initial_context.extend(compacted_history);
-            initial_context
-        }
-    }
-}
-
-pub(crate) fn build_compacted_history(
-    initial_context: Vec<ResponseItem>,
-    user_messages: &[CompactedUserMessage<'_>],
-    summary_text: &str,
-) -> Vec<ResponseItem> {
-    let initial_len = initial_context.len();
-    let (mut history, _retained_image_count, omitted_image_count, selected_indices) =
-        append_bounded_user_messages(
-            initial_context,
-            user_messages,
-            COMPACT_USER_MESSAGE_MAX_TOKENS,
-            MAX_RETAINED_USER_IMAGES,
-            MAX_RETAINED_USER_IMAGE_BYTES,
-        );
-
-    let mut summary_text = if summary_text.is_empty() {
-        "(no summary available)".to_string()
-    } else {
-        summary_text.to_string()
-    };
-    if omitted_image_count > 0 {
-        summary_text.push_str("\n\n");
-        summary_text.push_str(&compaction_image_omission_marker(omitted_image_count));
-    }
-
-    let mut selected = selected_indices
-        .into_iter()
-        .zip(&history[initial_len..])
-        .peekable();
-    let incomplete = user_messages.iter().enumerate().filter(|(index, original)| {
-        let retained = if selected.peek().is_some_and(|(selected, _)| selected == index) {
-            selected.next().map(|(_, item)| item)
-        } else {
-            None
-        };
-        let original_text = original.content.iter().filter_map(|&part| match part {
-            ContentItem::InputText { text } => Some(text.as_str()), _ => None,
-        });
-        let selected_text = retained
-            .into_iter().flat_map(|item| match item {
-                ResponseItem::Message { content, .. } => content.as_slice(), _ => &[],
-            }).filter_map(|part| match part {
-                ContentItem::InputText { text } | ContentItem::OutputText { text } => Some(text.as_str()), _ => None,
-            });
-        !original_text.eq(selected_text)
-    }).collect::<Vec<_>>();
-    if !incomplete.is_empty() {
-        // Bound the receipt independently of the historical message count.
-        let selectors = incomplete.iter().take(16).map(|(index, message)| {
-            serde_json::json!({"user_message_index": index, "response_item_id": message.source_item_id})
-        }).collect::<Vec<_>>();
-        summary_text.push_str(&format!("\n\n<legacy_user_text_omission incomplete_messages=\"{}\" selectors_shown=\"{}\">Earlier requirements are not superseded by omission. The active user-message text is incomplete. Recover exact originals from preceding user response_item records in this same rollout before relying on omitted wording. Indexes are zero-based within the pre-compaction user-message sequence; response item IDs, when present, are exact source search selectors: {}.</legacy_user_text_omission>", incomplete.len(), selectors.len(), serde_json::to_string(&selectors).unwrap_or_default()));
-    }
-
-    history.push(compaction_summary_item(summary_text));
-
-    history
+    initial_context.extend(compacted_history);
+    initial_context
 }
 
 const USER_TEXT_ANCHOR_TOKENS: usize = 512;

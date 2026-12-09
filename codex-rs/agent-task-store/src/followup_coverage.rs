@@ -2,7 +2,6 @@
 //! qualifying worker seal are separate facts; never substitute the latest attempt.
 
 use super::*;
-use crate::AssignmentAdmissionOrigin;
 
 pub struct FollowupCoverage<'a> {
     pub root_session_id: &'a str,
@@ -27,6 +26,7 @@ impl LocalAgentTaskStore {
     /// Register custody before mailbox admission. The same identity can be
     /// retried, but never rebound to a different receiver or attempt.
     pub async fn register_followup_coverage(&self, record: FollowupCoverage<'_>) -> StoreResult<()> {
+        let mut tx = self.pool.begin().await?;
         let assignment_id = record.assignment_id.to_string();
         let attempt_id = record.attempt_id.to_string();
         let inserted = sqlx::query(
@@ -49,7 +49,7 @@ impl LocalAgentTaskStore {
         .bind(&assignment_id)
         .bind(record.root_session_id)
         .bind(encode(&AttemptState::Active)?)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 0 {
             let same: bool = sqlx::query_scalar(
@@ -67,7 +67,7 @@ impl LocalAgentTaskStore {
             .bind(record.receiver_thread_id)
             .bind(&assignment_id)
             .bind(&attempt_id)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
             if !same {
                 return Err(StoreError::InvalidAssignment(
@@ -75,6 +75,9 @@ impl LocalAgentTaskStore {
                 ));
             }
         }
+        // Validate the current record in the same transaction as the admission.
+        load_assignment_tx(&mut tx, record.assignment_id).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -89,7 +92,8 @@ impl LocalAgentTaskStore {
         message_id: &str,
         receiver_turn_id: &str,
     ) -> StoreResult<()> {
-        sqlx::query(
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query(
             "UPDATE followup_coverage SET consumed_turn_id = ?
              WHERE message_id = ? AND receiver_thread_id = ?
                AND assignment_id = ? AND attempt_id = ? AND consumed_turn_id IS NULL
@@ -103,8 +107,12 @@ impl LocalAgentTaskStore {
         .bind(assignment_id.to_string())
         .bind(attempt_id.to_string())
         .bind(encode(&AttemptState::Active)?)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if updated.rows_affected() != 0 {
+            load_assignment_tx(&mut tx, assignment_id).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -120,7 +128,11 @@ impl LocalAgentTaskStore {
             "SELECT f.turn_id, f.call_id, f.message_id, f.consumed_turn_id,
                     f.assignment_id, f.attempt_id
              FROM followup_coverage f JOIN attempts a ON a.attempt_id = f.attempt_id
+             JOIN assignments s ON s.assignment_id = f.assignment_id
              WHERE f.root_session_id = ? AND f.sender_thread_id = ?
+               AND CASE WHEN json_valid(s.body_json)
+                        THEN json_extract(s.body_json, '$.assignment_record_version') = ?
+                        ELSE 0 END
                AND f.consumed_turn_id IS NOT NULL AND f.reviewed = 0
                AND a.state = ?
                AND NOT EXISTS (SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
@@ -131,6 +143,7 @@ impl LocalAgentTaskStore {
         )
         .bind(root_session_id)
         .bind(sender_thread_id)
+        .bind(ASSIGNMENT_RECORD_VERSION)
         .bind(encode(&AttemptState::Completed)?)
         .bind(encode(&GateStatus::Passed)?)
         .bind(encode(&GateStatus::Waived)?)
@@ -154,7 +167,6 @@ impl LocalAgentTaskStore {
                     let receipt = load_receipt_tx(&mut tx, &attempt).await?;
                     let mut seal = None;
                     if let Some((receipt, _)) = receipt
-                        && assignment.admission_origin == AssignmentAdmissionOrigin::Typed
                         && receipt.completes_current_contract(&assignment, &attempt)
                     {
                         let assessed = source_inspection::assess_tx(
@@ -215,11 +227,14 @@ impl LocalAgentTaskStore {
     ) -> StoreResult<()> {
         sqlx::query(
             "UPDATE followup_coverage SET reviewed = 1
-             WHERE root_session_id = ? AND sender_thread_id = ? AND message_id = ?",
+             WHERE root_session_id = ? AND sender_thread_id = ? AND message_id = ?
+             AND EXISTS (SELECT 1 FROM assignments s WHERE s.assignment_id = followup_coverage.assignment_id
+                         AND CASE WHEN json_valid(s.body_json) THEN json_extract(s.body_json, '$.assignment_record_version') = ? ELSE 0 END)",
         )
         .bind(root_session_id)
         .bind(sender_thread_id)
         .bind(message_id)
+        .bind(ASSIGNMENT_RECORD_VERSION)
         .execute(&self.pool)
         .await?;
         Ok(())

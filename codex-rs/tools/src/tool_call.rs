@@ -5,7 +5,6 @@ use codex_extension_items::ExtensionItem;
 use codex_file_system::ExecutorFileSystem;
 use codex_file_system::FileSystemSandboxContext;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::EventMsg;
 use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_path_uri::PathUri;
 use std::future::Future;
@@ -39,43 +38,30 @@ impl ConversationHistory {
 /// Future returned when an extension tool emits a visible turn-item lifecycle event.
 pub type TurnItemEmissionFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
-/// Visible turn items that an extension may publish into the host lifecycle.
-#[derive(Clone, Debug)]
-pub struct ExtensionTurnItem {
-    /// Canonical extension item plus compatibility events derived by its owner.
-    ///
-    /// Core intentionally does not inspect extension-owned payloads, so it
-    /// cannot derive their legacy fanout. It emits the canonical lifecycle
-    /// event first, then these extension-provided events. Core also skips
-    /// global turn-item contributors here so extensions cannot mutate items
-    /// owned by other extensions.
-    pub item: ExtensionItem,
-    pub legacy_events: Vec<EventMsg>,
-}
-
 /// Host-provided capability for extension tools to emit visible turn items.
 ///
 /// Implementations route lifecycle events through the host's normal item event
 /// pipeline and client delivery.
 pub trait TurnItemEmitter: Send + Sync {
     /// Emits the beginning of one visible turn item.
-    fn emit_started<'a>(&'a self, item: ExtensionTurnItem) -> TurnItemEmissionFuture<'a>;
+    fn emit_started<'a>(&'a self, item: ExtensionItem) -> TurnItemEmissionFuture<'a>;
 
     /// Emits one completed visible turn item.
-    fn emit_completed<'a>(&'a self, item: ExtensionTurnItem) -> TurnItemEmissionFuture<'a>;
+    fn emit_completed<'a>(&'a self, item: ExtensionItem) -> TurnItemEmissionFuture<'a>;
 }
 
-/// Host-owned turn environment summary visible to extension tools.
+/// Host-owned local executor observation for the sampling step.
 #[derive(Clone)]
-pub struct ToolEnvironment {
-    /// Stable host environment id used to route executor-scoped capabilities.
-    pub environment_id: String,
-    /// Effective working directory for this turn in the environment.
-    pub cwd: PathUri,
-    /// Filesystem implementation for this environment.
-    pub file_system: Arc<dyn ExecutorFileSystem>,
-    /// Sandbox context to use for filesystem operations.
-    pub file_system_sandbox_context: FileSystemSandboxContext,
+pub enum ToolEnvironment {
+    Ready {
+        /// Native cwd of the captured local executor, encoded as a file URI.
+        cwd: PathUri,
+        file_system: Arc<dyn ExecutorFileSystem>,
+        file_system_sandbox_context: Box<FileSystemSandboxContext>,
+    },
+    Starting,
+    Failed,
+    Unavailable,
 }
 
 /// Turn-item emitter used when a caller does not expose visible item emission.
@@ -83,11 +69,11 @@ pub struct ToolEnvironment {
 pub struct NoopTurnItemEmitter;
 
 impl TurnItemEmitter for NoopTurnItemEmitter {
-    fn emit_started<'a>(&'a self, _item: ExtensionTurnItem) -> TurnItemEmissionFuture<'a> {
+    fn emit_started<'a>(&'a self, _item: ExtensionItem) -> TurnItemEmissionFuture<'a> {
         Box::pin(std::future::ready(()))
     }
 
-    fn emit_completed<'a>(&'a self, _item: ExtensionTurnItem) -> TurnItemEmissionFuture<'a> {
+    fn emit_completed<'a>(&'a self, _item: ExtensionItem) -> TurnItemEmissionFuture<'a> {
         Box::pin(std::future::ready(()))
     }
 }
@@ -121,8 +107,7 @@ pub struct ToolCall {
     pub conversation_history: ConversationHistory,
     pub turn_item_emitter: Arc<dyn TurnItemEmitter>,
     pub cancellation_token: CancellationToken,
-    pub primary_environment_id: Option<String>,
-    pub environments: Vec<ToolEnvironment>,
+    pub local_environment: ToolEnvironment,
     pub payload: ToolPayload,
 }
 
@@ -141,8 +126,15 @@ impl std::fmt::Debug for ToolCall {
             )
             .field("turn_item_emitter", &"<host turn item emitter>")
             .field("cancelled", &self.cancellation_token.is_cancelled())
-            .field("primary_environment_id", &self.primary_environment_id)
-            .field("environment_count", &self.environments.len())
+            .field(
+                "local_environment",
+                &match &self.local_environment {
+                    ToolEnvironment::Ready { .. } => "ready",
+                    ToolEnvironment::Starting => "starting",
+                    ToolEnvironment::Failed => "failed",
+                    ToolEnvironment::Unavailable => "unavailable",
+                },
+            )
             .field("payload", &self.payload)
             .finish()
     }

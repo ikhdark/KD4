@@ -1,4 +1,5 @@
 //! Private on-disk indirection; public rollout readers still return full records.
+use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
 use sha2::Digest;
@@ -37,18 +38,6 @@ const MAX_CONCURRENT_PAYLOAD_SYNCS: usize = 8;
 /// without a JSON parse or a blocking-pool hop.
 pub(crate) fn may_be_reference(line: &str) -> bool {
     line.len() < INLINE_BYTES && line.contains(KIND)
-}
-
-/// Only the initial v2 session metadata may reuse a detached v1 body.
-/// This is a wire-envelope check; length, hash and body type are verified
-/// by the same hydrator that reads v1 references.
-pub(crate) fn is_detached_session_meta_marker(reference: &serde_json::Value) -> bool {
-    reference.as_object().is_some_and(|fields| fields.len() == 4)
-        && reference["format_version"].as_u64()
-            == Some(u64::from(codex_protocol::protocol::TYPED_ROLLOUT_FORMAT_VERSION))
-        && reference["timestamp"].is_string()
-        && reference["type"] == KIND
-        && reference["payload"]["item_type"] == "session_meta"
 }
 
 /// Operational history does not consume diagnostic request/context snapshots.
@@ -857,14 +846,29 @@ pub(crate) fn is_artifact_candidate(item: &RolloutItem) -> bool {
         RolloutItem::SamplingBoundary(boundary) => boundary.timing_checkpoint.is_some(),
         RolloutItem::ContextReplay { .. } => true,
         RolloutItem::TurnContext(_) => is_large_validation_context(item),
-        RolloutItem::EventMsg(event) => is_large_turn_diff(item) || matches!(
-            event,
-            EventMsg::PatchApplyEnd(_) | EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_)
-        ),
+        RolloutItem::EventMsg(event) => {
+            is_file_change_record(item)
+                || is_large_turn_diff(item)
+                || matches!(event, EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_))
+        }
         _ => false,
     }
 }
 
+
+/// A file-change lifecycle record can carry a large change set either before
+/// execution or after settling its effects.
+pub(crate) fn is_file_change_record(item: &RolloutItem) -> bool {
+    match item {
+        RolloutItem::EventMsg(EventMsg::ItemStarted(event)) => {
+            matches!(&event.item, TurnItem::FileChange(_))
+        }
+        RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => {
+            matches!(&event.item, TurnItem::FileChange(_))
+        }
+        _ => false,
+    }
+}
 
 /// Keep ordinary diffs inline. Only large bodies warrant an independent durable
 /// object so history metadata scans can skip the bytes. JSON cannot shrink the
@@ -903,10 +907,13 @@ pub(crate) fn store_value(
     let chunked_kind = match item["type"].as_str() {
         Some("context_replay") => Some("context_replay"),
         Some("turn_context") => Some("turn_context"),
-        Some("event_msg") if matches!(
-            item["payload"]["type"].as_str(),
-            Some("patch_apply_end" | "turn_diff")
-        ) => Some("event_msg"),
+        Some("event_msg")
+            if matches!(item["payload"]["type"].as_str(), Some("turn_diff"))
+                || (matches!(item["payload"]["type"].as_str(), Some("item_started" | "item_completed"))
+                    && item["payload"]["item"]["type"].as_str() == Some("FileChange")) =>
+        {
+            Some("event_msg")
+        }
         _ => None,
     };
     if let Some(kind) = chunked_kind {
@@ -969,9 +976,8 @@ pub(crate) fn store_replay(
     let chunked_kind = match item {
         RolloutItem::ContextReplay { .. } => Some("context_replay"),
         RolloutItem::TurnContext(_) => Some("turn_context"),
-        RolloutItem::EventMsg(EventMsg::PatchApplyEnd(_) | EventMsg::TurnDiff(_)) => {
-            Some("event_msg")
-        }
+        RolloutItem::EventMsg(EventMsg::TurnDiff(_)) => Some("event_msg"),
+        _ if is_file_change_record(item) => Some("event_msg"),
         _ => None,
     };
     if let Some(kind) = chunked_kind {
@@ -1022,7 +1028,6 @@ fn is_spooled_event(event: &EventMsg) -> bool {
         event,
         EventMsg::TurnComplete(_)
             | EventMsg::TurnAborted(_)
-            | EventMsg::PatchApplyEnd(_)
             | EventMsg::TurnDiff(_)
     )
 }
@@ -1030,6 +1035,7 @@ fn is_spooled_event(event: &EventMsg) -> bool {
 /// Records whose complete body may exceed the pending queue's byte budget.
 pub(crate) fn is_spooled_before_admission(item: &RolloutItem) -> bool {
     matches!(item, RolloutItem::ContextReplay { .. } | RolloutItem::TurnContext(_))
+        || is_file_change_record(item)
         || matches!(item, RolloutItem::EventMsg(event) if is_spooled_event(event))
 }
 
@@ -1347,15 +1353,6 @@ fn hydrate_record_with_limit(
     };
     if reference["type"] != KIND {
         return Ok(HydratedRecord::Text(line));
-    }
-    if reference["format_version"].as_u64()
-        == Some(u64::from(codex_protocol::protocol::TYPED_ROLLOUT_FORMAT_VERSION))
-        && !is_detached_session_meta_marker(&reference)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "version 2 permits only a session_meta reference as a detached marker",
-        ));
     }
     let sha256 = reference["payload"]["sha256"]
         .as_str()

@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::resolve_installation_id;
 use crate::session::session::Session;
 use crate::thread_manager::ThreadManager;
-use crate::thread_manager::thread_store_from_config;
+use crate::thread_manager::local_thread_store;
 use codex_extension_api::empty_extension_registry;
 
 /// Build the model-visible `input` list for a single debug turn.
@@ -28,32 +28,31 @@ use codex_extension_api::empty_extension_registry;
 /// corresponding sampling request and physical attempt instead.
 #[doc(hidden)]
 pub async fn build_prompt_input(
-    mut config: Config,
+    config: Config,
     input: Vec<UserInput>,
     state_db: Option<StateDbHandle>,
     user_instructions_provider: Arc<dyn UserInstructionsProvider>,
 ) -> CodexResult<Vec<ResponseItem>> {
-    config.ephemeral = true;
-
     let auth_manager =
-        AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false).await;
+        AuthManager::shared_from_config(&config).await;
 
     let local_runtime_paths =
         ExecServerRuntimePaths::from_optional_path(config.codex_self_exe.clone())?;
 
+    let state_db = match state_db {
+        Some(state_db) => Some(state_db),
+        None => crate::init_state_db(&config).await,
+    };
+
     // The synchronous constructor reads the local retention policy.
     let (config, state_db, thread_store) = tokio::task::spawn_blocking(move || {
-        let thread_store = thread_store_from_config(&config, state_db.clone());
+        let thread_store = local_thread_store(&config, state_db.clone());
         (config, state_db, thread_store)
     })
     .await
     .map_err(|err| CodexErr::Fatal(format!("prompt debug store construction failed: {err}")))?;
     let installation_id = resolve_installation_id(&config.codex_home).await?;
-    let environment_manager = Arc::new(
-        EnvironmentManager::from_codex_home_with_http_client_factory(config.codex_home.clone(), Some(local_runtime_paths), config.http_client_factory())
-            .await
-            .map_err(|err| CodexErr::Fatal(err.to_string()))?,
-    );
+    let environment_manager = Arc::new(EnvironmentManager::local(local_runtime_paths));
     let (thread_manager, config) = tokio::task::spawn_blocking(move || {
         let thread_manager = ThreadManager::new(
             &config,
@@ -95,7 +94,7 @@ pub(crate) async fn build_prompt_input_from_session(
     sess: &Arc<Session>,
     input: Vec<UserInput>,
 ) -> CodexResult<Vec<ResponseItem>> {
-    let turn_context = sess.new_default_turn().await;
+    let turn_context = sess.new_default_turn().await?;
     // Prompt debugging builds a standalone request without entering run_turn.
     let step_context = sess.capture_step_context(Arc::clone(&turn_context)).await?;
     sess.record_context_updates_and_set_reference_context_item(step_context.as_ref())

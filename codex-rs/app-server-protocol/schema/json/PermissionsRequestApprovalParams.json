@@ -356,7 +356,7 @@
           "$ref": "#/definitions/AbsolutePathBuf"
         }
       ],
-      "description": "Legacy native working directory. For foreign selected environments this is a compatibility fallback; `cwdUri` is authoritative."
+      "description": "Local working directory for this permission request."
     },
     "cwdUri": {
       "allOf": [
@@ -364,14 +364,7 @@
           "$ref": "#/definitions/PathUri"
         }
       ],
-      "description": "URI-preserving working directory for the selected environment."
-    },
-    "environmentId": {
-      "default": null,
-      "type": [
-        "string",
-        "null"
-      ]
+      "description": "The same local working directory as a file URI."
     },
     "itemId": {
       "type": "string"

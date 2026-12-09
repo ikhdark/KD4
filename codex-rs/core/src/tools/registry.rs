@@ -19,7 +19,6 @@ use crate::hook_runtime::record_additional_contexts;
 use crate::hook_runtime::run_post_tool_use_hooks;
 use crate::hook_runtime::run_pre_tool_use_hooks;
 use crate::sandbox_tags::permission_profile_policy_tag;
-use crate::sandbox_tags::permission_profile_sandbox_tag;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::PendingOwnerDrainedContinuation;
@@ -46,13 +45,11 @@ use codex_config::schema::canonicalize as canonicalize_json;
 use codex_extension_api::ToolCallOutcome;
 use codex_hooks::PostToolUseOutcome;
 use codex_otel::TOOL_LIFECYCLE_PHASE_DURATION_METRIC;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_tools::CanonicalToolResult;
@@ -86,26 +83,6 @@ impl From<FunctionCallError> for HookInputError {
             outcome: ToolCallOutcome::Blocked,
         }
     }
-}
-
-pub(crate) fn require_implementation_mode(
-    mode: ModeKind,
-    operation: &str,
-) -> Result<(), FunctionCallError> {
-    if mode == ModeKind::Plan {
-        use codex_protocol::tool_failure::ToolFailure;
-        use codex_protocol::tool_failure::ToolFailureCode;
-        let mut failure = ToolFailure::no_effects(
-            ToolFailureCode::PermissionDenied,
-            format!("`{operation}` is not allowed in Plan Mode"),
-        )
-        .with_completed_execution();
-        failure.details = Some(serde_json::json!({
-            "permission_denial": {"source": "collaboration_mode", "scope": "structured_edit"},
-        }));
-        return Err(FunctionCallError::structured(failure));
-    }
-    Ok(())
 }
 
 fn record_lifecycle_phase(invocation: &ToolInvocation, phase: &'static str, started: Instant) {
@@ -170,27 +147,17 @@ pub(crate) enum TerminalFailureReuse {
     RequestRevisionAndJsonSyntax,
 }
 
-/// Native argument contracts supported by command evidence classification.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum CommandArgumentFormat {
-    Exec,
-    Shell,
-}
-
-impl CommandArgumentFormat {
-    pub(crate) fn canonical_name(self) -> ToolName {
-        ToolName::plain(match self {
-            Self::Exec => "exec_command",
-            Self::Shell => "shell_command",
-        })
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ToolSemanticCapabilities {
     pub(crate) mutation: bool,
     pub(crate) coordination: bool,
-    pub(crate) command: Option<CommandArgumentFormat>,
+    pub(crate) native_command: bool,
+}
+
+pub(crate) struct NativeOperationRoute {
+    pub(crate) name: ToolName,
+    pub(crate) payload: ToolPayload,
+    pub(crate) runtime: Arc<dyn CoreToolRuntime>,
 }
 
 /// Typed runtime contract for locally executed tools, including scheduling,
@@ -208,14 +175,9 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         false
     }
 
-    /// Trusted opt-in publication receipt; success alone is not completion.
-    fn terminal_result_adapter(&self) -> Option<&'static str> {
-        None
-    }
-
-    /// A producer-owned wire contract, not inferred from an alias's name.
-    fn command_argument_format(&self) -> Option<CommandArgumentFormat> {
-        None
+    /// Opt in only for the native Unified Exec command producer. A name is not proof.
+    fn is_native_command(&self) -> bool {
+        false
     }
 
     fn cancellation_recovery(
@@ -235,7 +197,7 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
     fn resolve_call(
         &self,
         _payload: &ToolPayload,
-    ) -> Result<Option<(ToolName, ToolPayload)>, FunctionCallError> {
+    ) -> Result<Option<NativeOperationRoute>, FunctionCallError> {
         Ok(None)
     }
 
@@ -458,24 +420,6 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
             ..invocation
         })
     }
-
-    /// Creates an optional consumer for streamed tool argument diffs.
-    fn create_diff_consumer(&self) -> Option<Box<dyn ToolArgumentDiffConsumer>> {
-        None
-    }
-}
-
-/// Consumes streamed argument diffs for a tool call and emits protocol events
-/// derived from partial tool input.
-pub(crate) trait ToolArgumentDiffConsumer: Send {
-    /// Consume the next argument diff for a tool call.
-    fn consume_diff(&mut self, turn: &TurnContext, call_id: String, diff: &str)
-    -> Option<EventMsg>;
-
-    /// Finish consuming argument diffs before the tool call completes.
-    fn finish(&mut self) -> Result<Option<EventMsg>, FunctionCallError> {
-        Ok(None)
-    }
 }
 
 pub(crate) struct AnyToolResult {
@@ -572,7 +516,7 @@ pub(crate) fn record_tool_result_measurement(
     use sha2::Digest;
     let timing = &turn.turn_timing_state;
     let name = tool_name.strip_prefix("functions.").unwrap_or(tool_name);
-    if matches!(name, "read_file" | "read_tool_output" | "exec_command" | "shell_command" | "shell") {
+    if matches!(name, "read_file" | "read_tool_output" | "exec_command") {
         let signal = result.as_ref().ok().and_then(|result| result.result.sampling_request_signal());
         // Success often has no model-facing advisory. Use owner settlement;
         // a synthetic cancellation can instead carry its own current history.
@@ -839,9 +783,6 @@ impl AnyToolResult {
         let arguments: Value = serde_json::from_str(arguments).ok()?;
         let identity = signal.get("semantic_evidence")?.clone();
         let mut scope = serde_json::json!({"dependencies": dependencies});
-        if let Some(environment) = arguments.get("environment_id") {
-            scope["environment"] = environment.clone();
-        }
         // Dependencies identify sources, not which query/selection was observed.
         // Preserve that distinction even when two queries return identical text.
         // Only the command-field alias differs between the two shell routes;
@@ -1594,6 +1535,7 @@ impl ToolRegistry {
 
     pub(crate) fn tool_exposure(&self, name: &ToolName) -> Option<ToolExposure> {
         self.tools.get(name).map(RegisteredTool::exposure)
+            .filter(|exposure| *exposure != ToolExposure::Hidden)
     }
 
     pub(crate) fn tool_authorization_class(&self, name: &ToolName) -> Option<TypedToolClass> {
@@ -1603,12 +1545,19 @@ impl ToolRegistry {
     }
 
 
-    pub(crate) fn set_model_visible_specs(&mut self, specs: Vec<ToolSpec>) {
-        self.model_visible_schemas = Arc::new(ToolSchemaArtifact::new(specs));
+    pub(crate) fn unsupported_call(
+        &self,
+        name: &ToolName,
+        payload: &ToolPayload,
+    ) -> FunctionCallError {
+        tool_not_registered_failure(
+            unsupported_tool_call_message(payload, name, &self.tools),
+            codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
+        )
     }
 
-    pub(crate) fn model_visible_specs(&self) -> Vec<ToolSpec> {
-        self.model_visible_schemas.specs().to_vec()
+    pub(crate) fn set_model_visible_specs(&mut self, specs: Vec<ToolSpec>) {
+        self.model_visible_schemas = Arc::new(ToolSchemaArtifact::new(specs));
     }
 
     pub(crate) fn model_visible_schemas(&self) -> Arc<ToolSchemaArtifact> {
@@ -1616,16 +1565,11 @@ impl ToolRegistry {
     }
 
     pub(crate) fn manifest_entries(&self) -> Vec<&RegisteredTool> {
-        let mut entries = self.tools.values().collect::<Vec<_>>();
+        let mut entries = self.tools.values()
+            .filter(|tool| tool.exposure() != ToolExposure::Hidden)
+            .collect::<Vec<_>>();
         entries.sort_by(|left, right| left.tool_name().cmp(right.tool_name()));
         entries
-    }
-
-    pub(crate) fn create_diff_consumer(
-        &self,
-        name: &ToolName,
-    ) -> Option<Box<dyn ToolArgumentDiffConsumer>> {
-        self.tool(name)?.create_diff_consumer()
     }
 
     pub(crate) fn post_tool_use_hook_may_run(&self, invocation: &ToolInvocation) -> bool {
@@ -1670,10 +1614,7 @@ impl ToolRegistry {
 
     pub(crate) fn supports_parallel_tool_calls(&self, name: &ToolName) -> Option<bool> {
         let tool = self.tools.get(name)?;
-        Some(
-            tool.exposure() != ToolExposure::Hidden
-                && tool.runtime().supports_parallel_tool_calls(),
-        )
+        Some(tool.runtime().supports_parallel_tool_calls())
     }
 
     pub(crate) fn waits_for_runtime_cancellation(&self, name: &ToolName) -> Option<bool> {
@@ -1710,7 +1651,7 @@ impl ToolRegistry {
                 tool.authorization_class(),
                 TypedToolClass::AgentCommunication | TypedToolClass::RootTaskControl
             ),
-            command: tool.runtime().command_argument_format(),
+            native_command: tool.runtime().is_native_command(),
         }
     }
 
@@ -1725,10 +1666,6 @@ impl ToolRegistry {
     pub(crate) fn prepares_during_workspace_baseline(&self, name: &ToolName) -> bool {
         self.tool(name)
             .is_some_and(|tool| tool.prepares_during_workspace_baseline())
-    }
-
-    pub(crate) fn terminal_result_adapter(&self, name: &ToolName) -> Option<&'static str> {
-        self.tool(name)?.terminal_result_adapter()
     }
 
     pub(crate) fn permits_shared_workspace_observation(
@@ -1821,15 +1758,6 @@ impl ToolRegistry {
                 )
                 .into());
             }
-        }
-        // Check the resolved operation before hooks, for direct and nested calls.
-        if let Some(registered) = self.tools.get(&invocation.tool_name)
-            && registered.authorization_class() == TypedToolClass::StructuredEdit
-        {
-            require_implementation_mode(
-                invocation.step_context.turn.collaboration_mode.mode,
-                &registered.runtime().semantic_tool_name().name,
-            )?;
         }
         let expansion_notice = (invocation.tool_name != original_name).then(|| {
             format!(
@@ -2042,14 +1970,7 @@ impl ToolRegistry {
         let call_id_owned = invocation.call_id.clone();
         let otel = invocation.step_context.turn.session_telemetry.clone();
         let base_tool_result_tags = [
-            (
-                "sandbox",
-                permission_profile_sandbox_tag(
-                    &invocation.step_context.turn.permission_profile,
-                    invocation.step_context.turn.windows_sandbox_level,
-                    false,
-                ),
-            ),
+            ("sandbox", "none"),
             (
                 "sandbox_policy",
                 permission_profile_policy_tag(
@@ -2103,7 +2024,7 @@ impl ToolRegistry {
         let mut extra_trace_fields = Vec::new();
         tool_result_tags.extend_from_slice(&base_tool_result_tags);
         for (key, value) in &telemetry_tags {
-            if matches!(*key, "mcp_server" | "mcp_server_origin") {
+            if *key == "mcp_server" {
                 extra_trace_fields.push((*key, value.as_str()));
             } else {
                 tool_result_tags.push((*key, value.as_str()));
@@ -3903,9 +3824,12 @@ fn unsupported_tool_call_message(
         _ => format!("unsupported call: {tool_name}"),
     };
     let leaf = tool_name.name.rsplit('.').next().unwrap_or(&tool_name.name);
-    let mut alternatives = tools.keys()
-        .filter(|name| name.name == tool_name.name || name.name == leaf)
-        .map(ToString::to_string).collect::<Vec<_>>();
+    let mut alternatives = tools.iter()
+        .filter(|(name, tool)| {
+            tool.exposure() != ToolExposure::Hidden
+                && (name.name == tool_name.name || name.name == leaf)
+        })
+        .map(|(name, _)| name.to_string()).collect::<Vec<_>>();
     alternatives.sort();
     let mut message = format!("{message}. Rejected before execution; no tool was run. Use an exact name and call form from the current tool declarations.");
     if !alternatives.is_empty() {

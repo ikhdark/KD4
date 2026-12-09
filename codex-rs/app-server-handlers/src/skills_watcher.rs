@@ -20,11 +20,9 @@ use codex_file_watcher::Receiver;
 use codex_file_watcher::ThrottledWatchReceiver;
 use codex_file_watcher::WatchPath;
 use codex_file_watcher::WatchRegistration;
-use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
-use tracing::warn;
 
 const WATCHER_THROTTLE_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -115,24 +113,8 @@ impl SkillsWatcher {
         self: &Arc<Self>,
         config: &Config,
         thread_manager: &ThreadManager,
-        environments: &[TurnEnvironmentSelection],
     ) -> Result<WatchRegistration, String> {
-        let Some(environment_selection) = environments.first() else {
-            return Ok(WatchRegistration::default());
-        };
-        let Some(environment) = thread_manager
-            .environment_manager()
-            .get_environment(&environment_selection.environment_id)
-        else {
-            warn!(
-                "failed to register skills watcher for unknown environment `{}`",
-                environment_selection.environment_id
-            );
-            return Ok(WatchRegistration::default());
-        };
-        if environment.is_remote() {
-            return Ok(WatchRegistration::default());
-        }
+        let environment = thread_manager.environment_manager().environment();
 
         // Plugin roots are invalidated by plugin lifecycle operations, never by
         // this watcher, so the plugin outcome is not needed to find what to watch.

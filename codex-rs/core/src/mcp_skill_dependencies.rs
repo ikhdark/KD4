@@ -6,8 +6,6 @@ use std::sync::Arc;
 use codex_config::ConfigEditsBuilder;
 use codex_config::McpServerConfig;
 use codex_config::McpServerDisabledReason;
-use codex_config::McpServerTransportConfig;
-use codex_config::load_global_mcp_servers;
 use codex_login::default_client::is_first_party_originator;
 use codex_login::default_client::originator;
 use codex_protocol::protocol::EventMsg;
@@ -16,7 +14,6 @@ use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputDisposition;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
 use codex_protocol::request_user_input::RequestUserInputQuestionOption;
-use codex_rmcp_client::perform_oauth_login;
 use sha2::Digest;
 use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
@@ -25,12 +22,8 @@ use crate::SkillMetadata;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::skills::model::SkillToolDependency;
-use codex_mcp::McpOAuthLoginSupport;
 use codex_mcp::McpPermissionPromptAutoApproveContext;
 use codex_mcp::mcp_permission_prompt_is_auto_approved;
-use codex_mcp::oauth_login_support;
-use codex_mcp::resolve_oauth_scopes;
-use codex_mcp::should_retry_without_scopes;
 
 const SKILL_MCP_DEPENDENCY_PROMPT_ID: &str = "skill_mcp_dependency_install";
 const MCP_DEPENDENCY_OPTION_INSTALL: &str = "Install";
@@ -63,7 +56,6 @@ pub(crate) enum McpDependencyEffectOutcome {
 /// dependency names and requested configurations, not merely the effect type.
 pub(crate) async fn plan_mcp_dependencies(
     sess: &Session,
-    turn_context: &TurnContext,
     mentioned_skills: &[SkillMetadata],
     installed_catalog: &codex_mcp::ResolvedMcpCatalog,
 ) -> PlannedMcpDependencies {
@@ -71,11 +63,7 @@ pub(crate) async fn plan_mcp_dependencies(
         return PlannedMcpDependencies::default();
     }
     let originator_value = originator().value;
-    let install_allowed = is_first_party_originator(originator_value.as_str())
-        && turn_context
-            .config
-            .features
-            .enabled(codex_features::Feature::SkillMcpDependencyInstall);
+    let install_allowed = is_first_party_originator(originator_value.as_str());
 
     // The frozen planning step already resolved config, requirements, and extension overlays.
     // Inspect that registration catalog without rediscovering or contacting disabled servers.
@@ -83,7 +71,7 @@ pub(crate) async fn plan_mcp_dependencies(
     let (missing, mut warnings, model_notices) =
         collect_missing_mcp_dependencies(mentioned_skills, &installed);
     // Availability diagnostics do not depend on permission to offer installation. Only the
-    // pre-existing setup warnings/effect remain gated by the installation feature/originator.
+    // setup warnings/effect remain restricted to the first-party originator.
     if !install_allowed {
         return PlannedMcpDependencies {
             effect: None,
@@ -202,105 +190,16 @@ async fn install_planned_mcp_dependencies(
     missing: &HashMap<String, McpServerConfig>,
     cancellation_token: &CancellationToken,
 ) -> Result<(), String> {
-    let codex_home = config.codex_home.clone();
-    let setup = persist_mcp_dependencies_for_setup(
+    persist_mcp_dependencies(
         sess,
         turn_context,
-        &codex_home,
+        &config.codex_home,
         missing,
         cancellation_token,
     )
     .await?;
 
-    for (name, server_config) in &setup {
-        let oauth_support = tokio::select! {
-            biased;
-            _ = cancellation_token.cancelled() => {
-                return Err("MCP dependency installation was cancelled".to_string());
-            }
-            support = oauth_login_support(&server_config.transport) => support,
-        };
-        let oauth_config = match oauth_support {
-            McpOAuthLoginSupport::Supported(config) => config,
-            McpOAuthLoginSupport::Unsupported => continue,
-            McpOAuthLoginSupport::Unknown(err) => {
-                return Err(format!(
-                    "could not determine OAuth requirements for MCP dependency {name}: {err}"
-                ));
-            }
-        };
-        let auth_state = tokio::select! {
-            _ = cancellation_token.cancelled() => return Err("MCP dependency installation was cancelled".to_string()),
-            status = codex_rmcp_client::determine_streamable_http_auth_status(
-                &config.codex_home, name, &oauth_config.url, None,
-                oauth_config.http_headers.clone(), oauth_config.env_http_headers.clone(),
-                config.mcp_oauth_credentials_store_mode, config.auth_keyring_backend_kind(),
-            ) => status.map_err(|error| format!("failed to inspect MCP dependency {name} authentication: {error}"))?,
-        };
-        if matches!(
-            auth_state,
-            codex_rmcp_client::McpAuthState::OAuth | codex_rmcp_client::McpAuthState::BearerToken
-        ) {
-            continue;
-        }
-        let resolved_scopes = resolve_oauth_scopes(
-            /*explicit_scopes*/ None,
-            server_config.scopes.clone(),
-            oauth_config.discovered_scopes.clone(),
-        );
-        let oauth_client_id = server_config.oauth_client_id();
-        let first_attempt = tokio::select! {
-            _ = cancellation_token.cancelled() => {
-                return Err("MCP dependency installation was cancelled".to_string());
-            }
-            result = perform_oauth_login(
-                &config.codex_home,
-                name,
-                &oauth_config.url,
-                config.mcp_oauth_credentials_store_mode,
-                config.auth_keyring_backend_kind(),
-                oauth_config.http_headers.clone(),
-                oauth_config.env_http_headers.clone(),
-                &resolved_scopes.scopes,
-                oauth_client_id,
-                server_config.oauth_resource.as_deref(),
-                config.mcp_oauth_callback_port,
-                config.mcp_oauth_callback_url.as_deref(),
-            ) => result,
-        };
-        if let Err(err) = first_attempt {
-            if should_retry_without_scopes(&resolved_scopes, &err) {
-                tokio::select! {
-                    _ = cancellation_token.cancelled() => {
-                        return Err("MCP dependency installation was cancelled".to_string());
-                    }
-                    result = perform_oauth_login(
-                        &config.codex_home,
-                        name,
-                        &oauth_config.url,
-                        config.mcp_oauth_credentials_store_mode,
-                        config.auth_keyring_backend_kind(),
-                        oauth_config.http_headers,
-                        oauth_config.env_http_headers,
-                        &[],
-                        oauth_client_id,
-                        server_config.oauth_resource.as_deref(),
-                        config.mcp_oauth_callback_port,
-                        config.mcp_oauth_callback_url.as_deref(),
-                    ) => {
-                        result.map_err(|err| {
-                            format!("failed to login to MCP dependency {name}: {err}")
-                        })?;
-                    }
-                }
-            } else {
-                return Err(format!("failed to login to MCP dependency {name}: {err}"));
-            }
-        }
-    }
-
-    // OAuth can be interactive. Re-read after it completes so runtime refresh
-    // observes concurrent config edits instead of the stale snapshot.
+    // Reload after the locked merge so refresh sees the winning configuration.
     let refresh_config = tokio::select! {
         _ = cancellation_token.cancelled() => {
             return Err("MCP dependency installation was cancelled".to_string());
@@ -316,7 +215,6 @@ async fn install_planned_mcp_dependencies(
         () = sess.refresh_mcp_servers_now(
             turn_context,
             &refresh_config,
-
         ) => {}
     }
     Ok(())
@@ -324,13 +222,13 @@ async fn install_planned_mcp_dependencies(
 
 const MCP_INSTALL_CANCELLED: &str = "MCP dependency installation was cancelled";
 
-async fn persist_mcp_dependencies_for_setup(
+async fn persist_mcp_dependencies(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     codex_home: &std::path::Path,
     missing: &HashMap<String, McpServerConfig>,
     cancellation_token: &CancellationToken,
-) -> Result<Vec<(String, McpServerConfig)>, String> {
+) -> Result<(), String> {
     let additions = missing
         .iter()
         .filter(|(_, config)| config.enabled)
@@ -370,23 +268,7 @@ async fn persist_mcp_dependencies_for_setup(
         warn_cancelled_mcp_merge(sess, turn_context, may_have_written, result.is_ok()).await;
         return Err(MCP_INSTALL_CANCELLED.to_string());
     }
-    result.map_err(|err| format!("failed to persist planned MCP dependencies: {err}"))?;
-
-    // Select OAuth work only after reloading the merge, not from a snapshot
-    // that may have lost a race.
-    let persisted = tokio::select! {
-        biased;
-        _ = cancellation_token.cancelled() => {
-            warn_cancelled_mcp_merge(sess, turn_context, may_have_written, true).await;
-            return Err(MCP_INSTALL_CANCELLED.to_string());
-        }
-        result = load_global_mcp_servers(codex_home) => result
-            .map_err(|err| format!("failed to persist planned MCP dependencies: {err}"))?,
-    };
-    Ok(additions
-        .into_iter()
-        .filter(|(name, approved)| persisted.get(name) == Some(approved))
-        .collect())
+    result.map_err(|err| format!("failed to persist planned MCP dependencies: {err}"))
 }
 
 async fn warn_cancelled_mcp_merge(
@@ -527,101 +409,50 @@ fn canonical_mcp_key(transport: &str, identifier: &str, fallback: &str) -> Strin
 }
 
 fn canonical_mcp_server_key(name: &str, config: &McpServerConfig) -> String {
-    match &config.transport {
-        McpServerTransportConfig::Stdio { command, .. } => {
-            canonical_mcp_key("stdio", command, name)
-        }
-        McpServerTransportConfig::StreamableHttp { url, .. } => {
-            canonical_mcp_key("streamable_http", url, name)
-        }
+    canonical_mcp_key("stdio", &config.command, name)
+}
+
+fn stdio_dependency_command(dependency: &SkillToolDependency) -> Result<&str, String> {
+    if !dependency
+        .transport
+        .as_deref()
+        .is_some_and(|transport| transport.eq_ignore_ascii_case("stdio"))
+    {
+        return Err("MCP dependencies must declare transport stdio".to_string());
     }
+    dependency
+        .command
+        .as_deref()
+        .filter(|command| !command.trim().is_empty())
+        .ok_or_else(|| "missing command for stdio dependency".to_string())
 }
 
 fn canonical_mcp_dependency_key(dependency: &SkillToolDependency) -> Result<String, String> {
-    let transport = dependency.transport.as_deref().unwrap_or("streamable_http");
-    if transport.eq_ignore_ascii_case("streamable_http") {
-        let url = dependency
-            .url
-            .as_ref()
-            .ok_or_else(|| "missing url for streamable_http dependency".to_string())?;
-        return Ok(canonical_mcp_key("streamable_http", url, &dependency.value));
-    }
-    if transport.eq_ignore_ascii_case("stdio") {
-        let command = dependency
-            .command
-            .as_ref()
-            .ok_or_else(|| "missing command for stdio dependency".to_string())?;
-        return Ok(canonical_mcp_key("stdio", command, &dependency.value));
-    }
-    Err(format!("unsupported transport {transport}"))
+    let command = stdio_dependency_command(dependency)?;
+    Ok(canonical_mcp_key("stdio", command, &dependency.value))
 }
 
 fn mcp_dependency_to_server_config(
     dependency: &SkillToolDependency,
 ) -> Result<McpServerConfig, String> {
-    let transport = dependency.transport.as_deref().unwrap_or("streamable_http");
-    if transport.eq_ignore_ascii_case("streamable_http") {
-        let url = dependency
-            .url
-            .as_ref()
-            .ok_or_else(|| "missing url for streamable_http dependency".to_string())?;
-        return Ok(McpServerConfig {
-            auth: Default::default(),
-            transport: McpServerTransportConfig::StreamableHttp {
-                url: url.clone(),
-                bearer_token_env_var: None,
-                http_headers: None,
-                env_http_headers: None,
-            },
-            environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
-            enabled: true,
-            required: false,
-            supports_parallel_tool_calls: false,
-            disabled_reason: None,
-            startup_timeout_sec: None,
-            tool_timeout_sec: None,
-            default_tools_approval_mode: None,
-            enabled_tools: None,
-            disabled_tools: None,
-            scopes: None,
-            oauth: None,
-            oauth_resource: None,
-            tools: HashMap::new(),
-        });
-    }
-
-    if transport.eq_ignore_ascii_case("stdio") {
-        let command = dependency
-            .command
-            .as_ref()
-            .ok_or_else(|| "missing command for stdio dependency".to_string())?;
-        return Ok(McpServerConfig {
-            auth: Default::default(),
-            transport: McpServerTransportConfig::Stdio {
-                command: command.clone(),
-                args: Vec::new(),
-                env: None,
-                env_vars: Vec::new(),
-                cwd: None,
-            },
-            environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
-            enabled: true,
-            required: false,
-            supports_parallel_tool_calls: false,
-            disabled_reason: None,
-            startup_timeout_sec: None,
-            tool_timeout_sec: None,
-            default_tools_approval_mode: None,
-            enabled_tools: None,
-            disabled_tools: None,
-            scopes: None,
-            oauth: None,
-            oauth_resource: None,
-            tools: HashMap::new(),
-        });
-    }
-
-    Err(format!("unsupported transport {transport}"))
+    let command = stdio_dependency_command(dependency)?;
+    Ok(McpServerConfig {
+        command: command.to_string(),
+        args: Vec::new(),
+        env: None,
+        env_vars: Vec::new(),
+        cwd: None,
+        enabled: true,
+        required: false,
+        supports_parallel_tool_calls: false,
+        disabled_reason: None,
+        startup_timeout_sec: None,
+        tool_timeout_sec: None,
+        default_tools_approval_mode: None,
+        enabled_tools: None,
+        disabled_tools: None,
+        tools: HashMap::new(),
+    })
 }
 
 struct DeclaredMcpDependency {
@@ -630,14 +461,7 @@ struct DeclaredMcpDependency {
 }
 
 fn format_mcp_dependency_transport(config: &McpServerConfig) -> String {
-    match &config.transport {
-        McpServerTransportConfig::Stdio { command, .. } => {
-            format!("stdio command {command:?}")
-        }
-        McpServerTransportConfig::StreamableHttp { url, .. } => {
-            format!("streamable_http URL {url:?}")
-        }
-    }
+    format!("stdio command {:?}", config.command)
 }
 
 fn format_mcp_dependency_skills(skill_names: &HashSet<String>) -> String {

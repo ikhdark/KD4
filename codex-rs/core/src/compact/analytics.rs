@@ -5,11 +5,9 @@ use std::time::Instant;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use codex_analytics::CodexCompactionEvent;
-use codex_analytics::CompactionImplementation;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
 use codex_analytics::CompactionStatus;
-use codex_analytics::CompactionStrategy;
 use codex_analytics::CompactionTrigger;
 use codex_analytics::now_unix_seconds;
 use codex_protocol::error::CodexErr;
@@ -22,7 +20,6 @@ pub(crate) struct CompactionAnalyticsAttempt {
     turn_id: String,
     trigger: CompactionTrigger,
     reason: CompactionReason,
-    implementation: CompactionImplementation,
     phase: CompactionPhase,
     active_context_tokens_before: i64,
     started_at: u64,
@@ -60,7 +57,6 @@ impl CompactionAnalyticsAttempt {
         turn_context: &TurnContext,
         trigger: CompactionTrigger,
         reason: CompactionReason,
-        implementation: CompactionImplementation,
         phase: CompactionPhase,
     ) -> Self {
         let timing_guard = turn_context
@@ -73,7 +69,6 @@ impl CompactionAnalyticsAttempt {
             turn_id: turn_context.sub_id.clone(),
             trigger,
             reason,
-            implementation,
             phase,
             active_context_tokens_before,
             started_at: now_unix_seconds(),
@@ -104,9 +99,7 @@ impl CompactionAnalyticsAttempt {
                 turn_id: self.turn_id,
                 trigger: self.trigger,
                 reason: self.reason,
-                implementation: self.implementation,
                 phase: self.phase,
-                strategy: CompactionStrategy::Memento,
                 status,
                 codex_error_kind: codex_error.map(Into::into),
                 codex_error_http_status_code: codex_error

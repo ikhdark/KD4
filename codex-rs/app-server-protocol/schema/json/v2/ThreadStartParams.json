@@ -54,419 +54,6 @@
         }
       ]
     },
-    "CapabilityRootLocation": {
-      "description": "Location used to resolve a selected capability root.",
-      "oneOf": [
-        {
-          "description": "A path owned by an execution environment.",
-          "properties": {
-            "environmentId": {
-              "type": "string"
-            },
-            "path": {
-              "allOf": [
-                {
-                  "description": "Absolute path for the root in the selected environment.",
-                  "type": "string"
-                },
-                {
-                  "anyOf": [
-                    {
-                      "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
-                    },
-                    {
-                      "pattern": "^file://(?:/|[^/]+/)"
-                    }
-                  ]
-                }
-              ]
-            },
-            "type": {
-              "enum": [
-                "environment"
-              ],
-              "title": "EnvironmentCapabilityRootLocationType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "environmentId",
-            "path",
-            "type"
-          ],
-          "title": "EnvironmentCapabilityRootLocation",
-          "type": "object"
-        }
-      ]
-    },
-    "FileSystemPath_for_AbsolutePathBuf": {
-      "oneOf": [
-        {
-          "properties": {
-            "path": {
-              "$ref": "#/definitions/AbsolutePathBuf"
-            },
-            "type": {
-              "enum": [
-                "path"
-              ],
-              "title": "PathFileSystemPath_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "path",
-            "type"
-          ],
-          "title": "PathFileSystemPath_for_AbsolutePathBuf",
-          "type": "object"
-        },
-        {
-          "description": "A git-style glob pattern. Pattern entries currently support FileSystemAccessMode::Deny only.",
-          "properties": {
-            "pattern": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "glob_pattern"
-              ],
-              "title": "GlobPatternFileSystemPath_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "pattern",
-            "type"
-          ],
-          "title": "GlobPatternFileSystemPath_for_AbsolutePathBuf",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "type": {
-              "enum": [
-                "special"
-              ],
-              "title": "SpecialFileSystemPath_for_AbsolutePathBufType",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/definitions/FileSystemSpecialPath"
-            }
-          },
-          "required": [
-            "type",
-            "value"
-          ],
-          "title": "SpecialFileSystemPath_for_AbsolutePathBuf",
-          "type": "object"
-        }
-      ]
-    },
-    "FileSystemSpecialPath": {
-      "oneOf": [
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "root"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "RootFileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "minimal"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "MinimalFileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "project_roots"
-              ],
-              "type": "string"
-            },
-            "subpath": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "KindFileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "tmpdir"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "TmpdirFileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "slash_tmp"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "SlashTmpFileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "description": "WARNING: `:special_path` tokens are part of config compatibility. Do not make older runtimes reject newly introduced tokens. New parser support should be additive, while unknown values must stay representable so config from a newer Codex degrades to warn-and-ignore instead of failing to load. Codex 0.112.0 rejected unknown values here, which broke forward compatibility for newer config. Preserves future special-path tokens so older runtimes can ignore them without rejecting config authored by a newer release.",
-          "properties": {
-            "kind": {
-              "enum": [
-                "unknown"
-              ],
-              "type": "string"
-            },
-            "path": {
-              "type": "string"
-            },
-            "subpath": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "kind",
-            "path"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "InputFileSystemAccessMode": {
-      "oneOf": [
-        {
-          "enum": [
-            "read",
-            "write",
-            "deny"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Legacy input alias, decoded as deny.",
-          "enum": [
-            "none"
-          ],
-          "type": "string"
-        }
-      ]
-    },
-    "InputFileSystemSandboxEntry": {
-      "if": {
-        "properties": {
-          "path": {
-            "properties": {
-              "type": {
-                "const": "glob_pattern"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "type": "object"
-          }
-        },
-        "required": [
-          "path"
-        ]
-      },
-      "properties": {
-        "access": {
-          "$ref": "#/definitions/InputFileSystemAccessMode"
-        },
-        "path": {
-          "$ref": "#/definitions/FileSystemPath_for_AbsolutePathBuf"
-        }
-      },
-      "required": [
-        "access",
-        "path"
-      ],
-      "then": {
-        "properties": {
-          "access": {
-            "enum": [
-              "deny",
-              "none"
-            ]
-          }
-        }
-      },
-      "type": "object"
-    },
-    "InputManagedFileSystemPermissions": {
-      "oneOf": [
-        {
-          "description": "Apply a managed filesystem sandbox from the listed entries.",
-          "properties": {
-            "entries": {
-              "items": {
-                "$ref": "#/definitions/InputFileSystemSandboxEntry"
-              },
-              "type": "array"
-            },
-            "glob_scan_max_depth": {
-              "format": "uint",
-              "maximum": 18446744073709551615,
-              "minimum": 1.0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "type": {
-              "enum": [
-                "restricted"
-              ],
-              "title": "RestrictedInputManagedFileSystemPermissionsType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "entries",
-            "type"
-          ],
-          "title": "RestrictedInputManagedFileSystemPermissions",
-          "type": "object"
-        },
-        {
-          "description": "Apply a managed sandbox that allows all filesystem access.",
-          "properties": {
-            "type": {
-              "enum": [
-                "unrestricted"
-              ],
-              "title": "UnrestrictedInputManagedFileSystemPermissionsType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "UnrestrictedInputManagedFileSystemPermissions",
-          "type": "object"
-        }
-      ]
-    },
-    "InputPermissionProfile": {
-      "oneOf": [
-        {
-          "description": "Codex owns sandbox construction for this profile.",
-          "properties": {
-            "file_system": {
-              "$ref": "#/definitions/InputManagedFileSystemPermissions"
-            },
-            "network": {
-              "$ref": "#/definitions/NetworkSandboxPolicy"
-            },
-            "type": {
-              "enum": [
-                "managed"
-              ],
-              "title": "ManagedInputPermissionProfileType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "file_system",
-            "network",
-            "type"
-          ],
-          "title": "ManagedInputPermissionProfile",
-          "type": "object"
-        },
-        {
-          "description": "Do not apply an outer sandbox.",
-          "properties": {
-            "type": {
-              "enum": [
-                "disabled"
-              ],
-              "title": "DisabledInputPermissionProfileType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "DisabledInputPermissionProfile",
-          "type": "object"
-        },
-        {
-          "description": "Filesystem isolation is enforced by an external caller.",
-          "properties": {
-            "network": {
-              "$ref": "#/definitions/NetworkSandboxPolicy"
-            },
-            "type": {
-              "enum": [
-                "external"
-              ],
-              "title": "ExternalInputPermissionProfileType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "network",
-            "type"
-          ],
-          "title": "ExternalInputPermissionProfile",
-          "type": "object"
-        }
-      ]
-    },
-    "LegacyAppPathString": {
-      "type": "string"
-    },
-    "NetworkSandboxPolicy": {
-      "enum": [
-        "restricted",
-        "enabled"
-      ],
-      "type": "string"
-    },
     "Personality": {
       "enum": [
         "none",
@@ -475,42 +62,49 @@
       ],
       "type": "string"
     },
-    "SandboxMode": {
-      "enum": [
-        "read-only",
-        "workspace-write",
-        "danger-full-access"
-      ],
-      "type": "string"
-    },
     "SelectedCapabilityRoot": {
-      "description": "A user-selected root that can expose one or more runtime capabilities.",
+      "additionalProperties": false,
+      "description": "A user-selected local root that can expose one or more runtime capabilities.",
       "properties": {
         "id": {
           "description": "Stable identifier supplied by the capability selection platform.",
           "type": "string"
         },
-        "location": {
+        "path": {
           "allOf": [
             {
-              "$ref": "#/definitions/CapabilityRootLocation"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/AbsolutePathBuf"
+                }
+              ],
+              "description": "Absolute path on the Windows host."
+            },
+            {
+              "not": {
+                "anyOf": [
+                  {
+                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
+                  },
+                  {
+                    "not": {
+                      "pattern": "^\\\\\\\\\\?\\\\"
+                    },
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
+                  }
+                ],
+                "type": "string"
+              },
+              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
             }
-          ],
-          "description": "Where the selected root can be resolved."
+          ]
         }
       },
       "required": [
         "id",
-        "location"
+        "path"
       ],
       "type": "object"
-    },
-    "ThreadHistoryMode": {
-      "enum": [
-        "legacy",
-        "paginated"
-      ],
-      "type": "string"
     },
     "ThreadSource": {
       "type": "string"
@@ -521,68 +115,9 @@
         "clear"
       ],
       "type": "string"
-    },
-    "TurnEnvironmentParams": {
-      "properties": {
-        "cwd": {
-          "$ref": "#/definitions/LegacyAppPathString"
-        },
-        "environmentId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "cwd",
-        "environmentId"
-      ],
-      "type": "object"
     }
   },
-  "not": {
-    "anyOf": [
-      {
-        "properties": {
-          "permissions": {
-            "not": {
-              "type": "null"
-            }
-          },
-          "sandbox": {
-            "not": {
-              "type": "null"
-            }
-          }
-        },
-        "required": [
-          "permissions",
-          "sandbox"
-        ]
-      },
-      {
-        "properties": {
-          "permissionProfile": {
-            "not": {
-              "type": "null"
-            }
-          },
-          "permissions": {
-            "not": {
-              "type": "null"
-            }
-          }
-        },
-        "required": [
-          "permissions",
-          "permissionProfile"
-        ]
-      }
-    ]
-  },
   "properties": {
-    "allowProviderModelFallback": {
-      "description": "Allow a provider with an authoritative static model catalog to replace an unavailable requested model with its default. Requested `gpt-5.6-sol` models remain pinned to Sol.",
-      "type": "boolean"
-    },
     "approvalPolicy": {
       "anyOf": [
         {
@@ -618,36 +153,9 @@
         "null"
       ]
     },
-    "environments": {
-      "description": "Optional sticky environments for this thread.\n\nOmitted selects the default environment when environment access is enabled. Empty disables environment access for turns that do not provide a turn override. Non-empty selects the first environment as the current turn environment.",
-      "items": {
-        "$ref": "#/definitions/TurnEnvironmentParams"
-      },
-      "type": [
-        "array",
-        "null"
-      ]
-    },
-    "ephemeral": {
-      "type": [
-        "boolean",
-        "null"
-      ]
-    },
     "experimentalRawEvents": {
       "description": "If true, opt into emitting raw Responses API items on the event stream. This is for internal use only (e.g. Codex Cloud).",
       "type": "boolean"
-    },
-    "historyMode": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/ThreadHistoryMode"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Preferred persisted thread history contract for this new thread. Local rollout-backed servers fall back to `legacy` for `paginated` requests. The returned thread's `historyMode` reports the selected contract."
     },
     "model": {
       "type": [
@@ -655,26 +163,8 @@
         "null"
       ]
     },
-    "modelProvider": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "permissionProfile": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/InputPermissionProfile"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Exact permission profile for this thread. When both this and the legacy `sandbox` projection are present, this field is authoritative."
-    },
     "permissions": {
-      "description": "Named profile id for this thread. Cannot be combined with `sandbox` or `permissionProfile`.",
+      "description": "Named profile id for this thread.",
       "type": [
         "string",
         "null"
@@ -706,16 +196,6 @@
           "items": {
             "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
           }
-        }
-      ]
-    },
-    "sandbox": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/SandboxMode"
-        },
-        {
-          "type": "null"
         }
       ]
     },

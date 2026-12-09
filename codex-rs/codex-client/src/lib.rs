@@ -13,6 +13,4 @@ pub use crate::telemetry::RequestTelemetry;
 pub use crate::telemetry::RetryBudget;
 pub use crate::telemetry::TransportPhase;
 pub use crate::telemetry::TransportPhaseObservation;
-pub use codex_http_client::HttpClient as CodexHttpClient;
-pub use codex_http_client::RequestBuilder as CodexRequestBuilder;
 pub use codex_http_client::*;

@@ -10,12 +10,10 @@ import { ThreadOptions } from "./threadOptions";
  */
 export class Codex {
   private exec: CodexExec;
-  private options: CodexOptions;
 
   constructor(options: CodexOptions = {}) {
     const { codexPathOverride, env, config } = options;
     this.exec = new CodexExec(codexPathOverride, env, config);
-    this.options = options;
   }
 
   /**
@@ -23,7 +21,7 @@ export class Codex {
    * @returns A new thread instance.
    */
   startThread(options: ThreadOptions = {}): Thread {
-    return Thread.create(this.exec, this.options, options);
+    return Thread.create(this.exec, options);
   }
 
   /**
@@ -37,6 +35,6 @@ export class Codex {
     if (typeof id !== "string" || id.trim().length === 0) {
       throw new Error("A nonblank thread ID is required to resume a conversation");
     }
-    return Thread.create(this.exec, this.options, options, id);
+    return Thread.create(this.exec, options, id);
   }
 }

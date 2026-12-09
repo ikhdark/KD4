@@ -498,7 +498,6 @@ impl CommandExecManager {
             cwd,
             env,
             expiration,
-            sandbox: _sandbox,
             arg0,
             ..
         } = exec_request;

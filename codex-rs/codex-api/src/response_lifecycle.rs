@@ -105,7 +105,7 @@ impl ItemIdentity {
         let kind = item.get("type").and_then(Value::as_str)?;
         Some(Self {
             id: item.get("id").and_then(Value::as_str).map(str::to_owned),
-            call_id: matches!(kind, "function_call" | "custom_tool_call" | "local_shell_call" | "tool_search_call" | "tool_search_output")
+            call_id: matches!(kind, "function_call" | "custom_tool_call" | "tool_search_call" | "tool_search_output")
                 .then(|| item.get("call_id").and_then(Value::as_str))
                 .flatten()
                 .map(str::to_owned),
@@ -536,7 +536,7 @@ impl ResponseLifecycle {
             }
             if done.call_id.is_none()
                 && let Some(call_id) = &active.call_id
-                && matches!(done.kind.as_str(), "function_call" | "custom_tool_call" | "local_shell_call" | "tool_search_call" | "tool_search_output")
+                && matches!(done.kind.as_str(), "function_call" | "custom_tool_call" | "tool_search_call" | "tool_search_output")
             {
                 done.call_id = Some(call_id.clone());
                 if let Some(item) = event.item.as_mut().and_then(Value::as_object_mut) {

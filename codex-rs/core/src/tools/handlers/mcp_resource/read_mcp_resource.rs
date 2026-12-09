@@ -13,7 +13,6 @@ use rmcp::model::ReadResourceRequestParams;
 use super::ReadResourceArgs;
 use super::ReadResourcePayload;
 use super::canonical_read_resource;
-use super::ensure_model_can_access_mcp_server;
 use super::execute_resource_call;
 use super::normalize_required_string;
 use super::parse_args;
@@ -85,7 +84,6 @@ impl ReadMcpResourceHandler {
             invocation,
             cancellation_token,
             async {
-                ensure_model_can_access_mcp_server(turn.as_ref(), &server)?;
                 let result = manager
                     .read_resource(&server, ReadResourceRequestParams::new(uri.clone()))
                     .await

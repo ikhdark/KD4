@@ -1,8 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-pub(crate) const MAX_QUALIFIED_SKILL_NAME_CHARS: usize = 128;
-
 use codex_core_skills::model::SkillDependencies;
 use codex_protocol::protocol::SkillScope;
 use codex_utils_path_uri::PathUri;
@@ -15,8 +13,6 @@ pub enum SkillSourceKind {
     Host,
     /// Skills owned by an execution environment.
     Executor,
-    /// Skills owned by the orchestrator rather than an execution environment.
-    Orchestrator,
     /// Extension-private source kind for future providers that do not fit an
     /// existing transport category.
     Custom(String),
@@ -31,7 +27,6 @@ impl SkillSourceKind {
         match self {
             Self::Host => "host",
             Self::Executor => "executor",
-            Self::Orchestrator => "orchestrator",
             Self::Custom(kind) => kind,
         }
     }
@@ -275,7 +270,7 @@ impl SkillCatalogEntry {
 /// Merged catalog for one turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SkillCatalog {
-    /// Work remaining in bounded orchestrator discovery, distinct from warnings.
+    /// Work remaining in bounded provider discovery, distinct from warnings.
     pub continuation: Option<SkillDiscoveryContinuation>,
     /// At least one discovery source failed or omitted potentially matching entries.
     /// Advisory diagnostics alone do not make the inventory incomplete.
@@ -288,7 +283,6 @@ pub struct SkillCatalog {
 pub struct SkillDiscoveryContinuation {
     pub cursor: Option<String>,
     pub resource_offset: usize,
-    pub(crate) pending_page: Option<crate::provider::OrchestratorResourcePage>,
     pub seen_cursors: HashSet<String>,
     /// This bounded attempt stopped on a repeated cursor; an explicit listing can retry.
     pub blocked: bool,
@@ -373,26 +367,13 @@ impl Drop for EntryChunk {
 /// The tail is append-only; a snapshot can never see changes to its prefix.
 #[derive(Clone, Default)]
 pub(crate) struct SharedSkillEntries {
-    lineage: Arc<()>,
     tail: Option<Arc<EntryChunk>>,
     len: usize,
-}
-
-pub(crate) struct SkillEntriesCheckpoint {
-    lineage: std::sync::Weak<()>,
-    tail: Option<std::sync::Weak<EntryChunk>>,
 }
 
 impl SharedSkillEntries {
     pub(crate) fn len(&self) -> usize {
         self.len
-    }
-
-    pub(crate) fn checkpoint(&self) -> SkillEntriesCheckpoint {
-        SkillEntriesCheckpoint {
-            lineage: Arc::downgrade(&self.lineage),
-            tail: self.tail.as_ref().map(Arc::downgrade),
-        }
     }
 
     pub(crate) fn append(&mut self, entries: Vec<CatalogEntryRef>) {
@@ -402,37 +383,14 @@ impl SharedSkillEntries {
         }
     }
 
-    fn chunks_after<'a>(
-        &'a self,
-        checkpoint: Option<&SkillEntriesCheckpoint>,
-    ) -> Option<Vec<&'a EntryChunk>> {
-        if checkpoint.is_some_and(|previous| previous.lineage.as_ptr() != Arc::as_ptr(&self.lineage)) {
-            return None;
-        }
-        let stop = checkpoint.and_then(|previous| previous.tail.as_ref()).map(std::sync::Weak::as_ptr);
+    pub(crate) fn iter_refs(&self) -> impl Iterator<Item = &CatalogEntryRef> {
         let mut chunks = Vec::new();
         let mut next = self.tail.as_deref();
         while let Some(chunk) = next {
-            if stop == Some(std::ptr::from_ref(chunk)) {
-                return Some(chunks);
-            }
             chunks.push(chunk);
             next = chunk.previous.as_deref();
         }
-        stop.is_none().then_some(chunks)
-    }
-
-    pub(crate) fn suffix<'a>(
-        &'a self,
-        checkpoint: &SkillEntriesCheckpoint,
-    ) -> Option<impl Iterator<Item = &'a CatalogEntryRef>> {
-        self.chunks_after(Some(checkpoint))
-            .map(|chunks| chunks.into_iter().rev().flat_map(|chunk| chunk.entries.iter()))
-    }
-
-    pub(crate) fn iter_refs(&self) -> impl Iterator<Item = &CatalogEntryRef> {
-        self.chunks_after(None).unwrap_or_default()
-            .into_iter().rev().flat_map(|chunk| chunk.entries.iter())
+        chunks.into_iter().rev().flat_map(|chunk| chunk.entries.iter())
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &SkillCatalogEntry> {
@@ -453,10 +411,6 @@ pub(crate) struct SharedSkillCatalog {
 impl SharedSkillCatalog {
     pub(crate) fn is_complete(&self) -> bool {
         !self.discovery_incomplete && self.continuation.is_none()
-    }
-
-    pub(crate) fn discovery_blocked(&self) -> bool {
-        self.continuation.as_ref().is_some_and(|progress| progress.blocked)
     }
 
     pub(crate) fn extend_refs<'a>(&mut self, others: impl IntoIterator<Item = &'a Self>) {
@@ -545,10 +499,10 @@ impl SkillProviderError {
                 "Skill instructions are unavailable from this provider. Check availability before retrying; the instructions have not been loaded."
             }
             SkillProviderErrorKind::InvalidResource => {
-                "Invalid skill resource or package. Use the exact authority, package, and resource handles from skills.list."
+                "Invalid skill resource or package. Confirm the exact locator with the owning skill provider."
             }
             SkillProviderErrorKind::OversizedContent => {
-                "Skill resource exceeds the provider's 1 MiB read limit. Output pagination cannot fix this; the provider must supply a smaller resource."
+                "Skill resource exceeds the provider's read limit. The provider must supply a smaller resource."
             }
             SkillProviderErrorKind::InvalidResponse => {
                 "Skill provider returned an invalid resource response. The instructions have not been loaded; the provider must repair the response."

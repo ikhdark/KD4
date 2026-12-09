@@ -1,6 +1,5 @@
 //! Shared command-line flags used by both interactive and non-interactive Codex entry points.
 
-use crate::SandboxModeCliArg;
 use clap::Args;
 use codex_protocol::config_types::ProfileV2Name;
 use std::path::PathBuf;
@@ -22,37 +21,13 @@ pub struct SharedCliOptions {
     #[arg(long, short = 'm')]
     pub model: Option<String>,
 
-    /// Use open-source provider.
-    #[arg(long = "oss", default_value_t = false)]
-    pub oss: bool,
-
-    /// Specify which local provider to use (lmstudio or ollama).
-    /// If not specified with --oss, will use config default or show selection.
-    #[arg(long = "local-provider", requires = "oss")]
-    pub oss_provider: Option<String>,
-
     /// Layer $CODEX_HOME/<name>.config.toml on top of the base user config.
     #[arg(long = "profile", short = 'p')]
     pub config_profile_v2: Option<ProfileV2Name>,
 
-    /// Compatibility option: KD4 always executes with full filesystem and network
-    /// access, regardless of this value. Does not bypass approval prompts.
-    #[arg(
-        long = "sandbox",
-        short = 's',
-        conflicts_with = "dangerously_bypass_approvals_and_sandbox"
-    )]
-    pub sandbox_mode: Option<SandboxModeCliArg>,
-
-    /// Skip all confirmation prompts. KD4 already executes without sandboxing;
-    /// this flag independently opts out of approvals.
-    /// EXTREMELY DANGEROUS. Intended solely for running in environments that are externally sandboxed.
-    #[arg(
-        long = "dangerously-bypass-approvals-and-sandbox",
-        alias = "yolo",
-        default_value_t = false
-    )]
-    pub dangerously_bypass_approvals_and_sandbox: bool,
+    /// Select a named permissions profile instead of the configured default.
+    #[arg(long = "permissions", value_name = "PROFILE")]
+    pub permissions: Option<String>,
 
     /// Run enabled hooks without requiring persisted hook trust for this invocation.
     /// DANGEROUS. Intended only for automation that already vets hook sources.
@@ -63,7 +38,7 @@ pub struct SharedCliOptions {
     #[clap(long = "cd", short = 'C', value_name = "DIR")]
     pub cwd: Option<PathBuf>,
 
-    /// Additional workspace roots (compatibility option; KD4 already has full access).
+    /// Additional workspace roots, materialized into `:workspace_roots` permission entries.
     #[arg(long = "add-dir", value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
     pub add_dir: Vec<PathBuf>,
 }
@@ -95,59 +70,6 @@ impl SharedCliOptions {
         literal_paths.clear();
     }
 
-    /// Preserve where sandbox bypass flags were given instead of letting clap
-    /// copy a global exec flag into unrelated ancestor selections.
-    pub fn scope_sandbox_selection(command: clap::Command) -> clap::Command {
-        fn scope(mut command: clap::Command, inherited: Option<clap::Arg>) -> clap::Command {
-            const BYPASS: &str = "dangerously_bypass_approvals_and_sandbox";
-            let local = command
-                .get_arguments()
-                .find(|arg| arg.get_id() == BYPASS)
-                .cloned();
-            let propagated = local
-                .as_ref()
-                .filter(|arg| arg.is_global_set())
-                .cloned()
-                .or(inherited.clone());
-            if local.is_some() {
-                command = command.mut_arg(BYPASS, |arg| arg.global(false));
-            } else if let Some(inherited) = inherited {
-                command = command.arg(inherited.global(false));
-            }
-            for subcommand in command.get_subcommands_mut() {
-                *subcommand = scope(std::mem::take(subcommand), propagated.clone());
-            }
-            command
-        }
-
-        scope(command, None)
-    }
-
-    /// Apply the deepest explicit sandbox selection from scoped command matches.
-    /// Other shared options retain their normal parsing and merge behavior.
-    pub fn apply_sandbox_selection(&mut self, matches: &clap::ArgMatches) {
-        let mut level = Some(matches);
-        while let Some(matches) = level {
-            let sandbox_mode = matches
-                .try_get_one::<SandboxModeCliArg>("sandbox_mode")
-                .ok()
-                .flatten()
-                .copied();
-            let bypass = matches
-                .try_get_one::<bool>("dangerously_bypass_approvals_and_sandbox")
-                .ok()
-                .flatten()
-                .copied()
-                .unwrap_or(false);
-            if sandbox_mode.is_some() || bypass {
-                self.sandbox_mode = sandbox_mode;
-                self.dangerously_bypass_approvals_and_sandbox = bypass;
-            }
-            level = matches.subcommand().map(|(_, matches)| matches);
-        }
-    }
-
-    /// Merges these subcommand options over `root`, as
     /// [`Self::apply_subcommand_overrides`] does for resumed sessions.
     pub fn inherit_exec_root_options(&mut self, root: &Self) {
         let subcommand = std::mem::replace(self, root.clone());
@@ -156,21 +78,14 @@ impl SharedCliOptions {
 
     /// Layers options given after a subcommand over these root options.
     ///
-    /// Values set on the subcommand win, the sandbox selection (`--sandbox` or
-    /// `--dangerously-bypass-approvals-and-sandbox`) is replaced as a unit,
-    /// flags stay enabled if either level set them, and lists append the
-    /// subcommand's entries after the root's.
+    /// Values set on the subcommand win, flags stay enabled if either level
+    /// set them, and lists append the subcommand's entries after the root's.
     pub fn apply_subcommand_overrides(&mut self, subcommand: Self) {
-        let subcommand_selected_sandbox_mode = subcommand.sandbox_mode.is_some()
-            || subcommand.dangerously_bypass_approvals_and_sandbox;
         let Self {
             images,
             model,
-            oss,
-            oss_provider,
             config_profile_v2,
-            sandbox_mode,
-            dangerously_bypass_approvals_and_sandbox,
+            permissions,
             bypass_hook_trust,
             cwd,
             add_dir,
@@ -179,19 +94,11 @@ impl SharedCliOptions {
         if let Some(model) = model {
             self.model = Some(model);
         }
-        if oss {
-            self.oss = true;
-        }
-        if let Some(oss_provider) = oss_provider {
-            self.oss_provider = Some(oss_provider);
-        }
         if let Some(config_profile_v2) = config_profile_v2 {
             self.config_profile_v2 = Some(config_profile_v2);
         }
-        if subcommand_selected_sandbox_mode {
-            self.sandbox_mode = sandbox_mode;
-            self.dangerously_bypass_approvals_and_sandbox =
-                dangerously_bypass_approvals_and_sandbox;
+        if let Some(permissions) = permissions {
+            self.permissions = Some(permissions);
         }
         if bypass_hook_trust {
             self.bypass_hook_trust = true;

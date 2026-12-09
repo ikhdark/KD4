@@ -265,9 +265,6 @@ pub enum MarketplaceError {
         marketplace_name: String,
     },
 
-    #[error("plugins feature is disabled")]
-    PluginsDisabled,
-
     #[error("{0}")]
     InvalidPlugin(String),
 }
@@ -688,7 +685,6 @@ pub(crate) fn list_configured_marketplaces_with_home(
     home_dir: Option<&Path>,
     include: impl Fn(&AbsolutePathBuf, &str) -> bool,
     mut observations: Option<&mut HashMap<AbsolutePathBuf, ConfiguredMarketplaceRootObservation>>,
-    discover: bool,
     mode: MarketplaceListingMode,
     discovery_cache: &mut MarketplaceDiscoveryCache,
 ) -> MarketplaceListOutcome {
@@ -743,9 +739,7 @@ pub(crate) fn list_configured_marketplaces_with_home(
                     manifest_path: root_manifest(),
                 }
             });
-            let listing_path = if !discover {
-                None
-            } else if home || (configured && !additional) {
+            let listing_path = if home || (configured && !additional) {
                 observation.as_ref().map_or_else(root_manifest, |observation| {
                     observation.manifest_path.clone()
                 })
@@ -1524,12 +1518,11 @@ fn plugin_manifest_interface(
             JsonValue::String(author_name.to_string()),
         );
     }
-    if !interface.contains_key("websiteUrl")
-        && !interface.contains_key("websiteURL")
+    if !interface.contains_key("websiteURL")
         && let Some(homepage) = fields.get("homepage").and_then(JsonValue::as_str)
     {
         interface.insert(
-            "websiteUrl".to_string(),
+            "websiteURL".to_string(),
             JsonValue::String(homepage.to_string()),
         );
     }

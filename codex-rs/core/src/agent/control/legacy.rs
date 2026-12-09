@@ -38,7 +38,6 @@ type ShutdownObservation = watch::Receiver<Option<ShutdownOutcome>>;
 #[derive(Default)]
 pub(super) struct AgentShutdowns {
     runtimes: Mutex<HashMap<usize, ShutdownObservation>>,
-    closes: Mutex<HashMap<ThreadId, ShutdownObservation>>,
 }
 
 async fn observe_shutdown(
@@ -124,106 +123,18 @@ impl AgentControl {
         signal
     }
 
-    /// After an observation timeout, wait without starting any new shutdown.
-    pub(crate) async fn wait_for_agent_tree_termination(
-        &self,
-        agent_id: ThreadId,
-    ) -> CodexResult<()> {
-        let mut ids = self.live_thread_spawn_descendants(agent_id).await?;
-        ids.push(agent_id);
-        let state = self.upgrade()?;
-        for id in ids {
-            if let Ok(thread) = state.get_thread(id).await {
-                thread.wait_until_terminated().await;
-                thread.codex.session.terminal_tasks.wait().await;
-                thread.codex.session.wait_for_ordered_history_commits().await;
-            }
-        }
-        Ok(())
-    }
-
-    /// Signal the selected tree and persist its explicit closure, independently.
-    pub(crate) async fn close_agent(&self, agent_id: ThreadId) -> CodexResult<String> {
-        let observation = {
-            let mut closes = self.shutdowns.closes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(observation) = closes.get(&agent_id)
-                && observation.has_changed().is_ok()
-            {
-                observation.clone()
-            } else {
-                let (completion, observation) = watch::channel(None);
-                closes.insert(agent_id, observation.clone());
-                let control = self.clone();
-                tokio::spawn(async move {
-                    let result = control.close_agent_to_completion(agent_id).await;
-                    control.shutdowns.closes
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&agent_id);
-                    completion.send_replace(Some(ShutdownOutcome::from_result(result)));
-                });
-                observation
-            }
-        };
-        observe_shutdown(observation, agent_id).await
-    }
-
-    async fn close_agent_to_completion(&self, agent_id: ThreadId) -> CodexResult<String> {
-        let guard = self.state.begin_closing_agent_tree(agent_id);
-        let state = self.upgrade()?;
-        let known = self.state.agent_metadata_for_thread(agent_id).is_some();
-        let persistence = async {
-            let _lease = state.acquire_thread_registry_lease(agent_id).await;
-            match state.get_thread(agent_id).await {
-                Ok(thread) => self.persist_agent_edge_closed(&state, agent_id, Some(&thread)).await,
-                Err(CodexErr::ThreadNotFound(_)) if known => {
-                    self.persist_agent_edge_closed(&state, agent_id, None).await
-                }
-                Err(CodexErr::ThreadNotFound(_)) => Ok(()),
-                Err(error) => Err(error),
-            }
-        };
-        // The durable write must not outlive the root's closing fence.
-        let _edge_guard = self.state.begin_closing_agent_tree(agent_id);
-        let (mut shutdown, persistence) = tokio::join!(
-            biased;
-            self.shutdown_agent_tree_to_completion(&state, agent_id, None, guard),
-            persistence,
-        );
-        if known && matches!(shutdown, Err(CodexErr::ThreadNotFound(_) | CodexErr::InternalAgentDied)) {
-            shutdown = Ok(String::new());
-        }
-        match (persistence, shutdown) {
-            (Ok(()), shutdown) => shutdown,
-            (Err(error), Ok(_)) => Err(CodexErr::Fatal(format!(
-                "agent {agent_id} shut down, but its closed spawn-edge status was not persisted: {error}"
-            ))),
-            (Err(error), Err(shutdown_error)) => Err(CodexErr::Fatal(format!(
-                "agent {agent_id} close was only partially successful: failed to persist closed spawn-edge status ({error}); shutdown failed ({shutdown_error})"
-            ))),
-        }
-    }
-
     async fn persist_agent_edge_closed(
         &self,
         state: &ThreadManagerState,
         agent_id: ThreadId,
-        thread: Option<&crate::CodexThread>,
     ) -> CodexResult<()> {
-        if let Some(thread) = thread
-            && thread.config_snapshot().await.ephemeral
-        {
-            return Ok(());
-        }
-        if let Some(graph) = state.agent_graph_store() {
-            graph.set_thread_spawn_edge_status(
+        Self::require_agent_graph(state)?
+            .set_thread_spawn_edge_status(
                 agent_id,
                 codex_agent_graph_store::ThreadSpawnEdgeStatus::Closed,
-            ).await.map_err(|err| CodexErr::Fatal(err.to_string()))?;
-        }
-        Ok(())
+            )
+            .await
+            .map_err(|err| CodexErr::Fatal(err.to_string()))
     }
 
     pub(super) async fn rollback_current_agent_tree(
@@ -238,7 +149,7 @@ impl AgentControl {
         }
         let guard = self.state.begin_closing_agent_tree(agent_id);
         let persistence = async {
-            let result = self.persist_agent_edge_closed(state, agent_id, Some(thread)).await;
+            let result = self.persist_agent_edge_closed(state, agent_id).await;
             // Retirement takes the same per-identity lease to detach. Do not
             // hold it while joining that owner.
             drop(lease);

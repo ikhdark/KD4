@@ -5,22 +5,6 @@
       "oneOf": [
         {
           "properties": {
-            "type": {
-              "enum": [
-                "apiKey"
-              ],
-              "title": "ApiKeyAccountType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "ApiKeyAccount",
-          "type": "object"
-        },
-        {
-          "properties": {
             "email": {
               "type": [
                 "string",
@@ -45,30 +29,6 @@
           ],
           "title": "ChatgptAccount",
           "type": "object"
-        },
-        {
-          "properties": {
-            "credentialSource": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/AmazonBedrockCredentialSource"
-                }
-              ],
-              "default": "awsManaged"
-            },
-            "type": {
-              "enum": [
-                "amazonBedrock"
-              ],
-              "title": "AmazonBedrockAccountType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "AmazonBedrockAccount",
-          "type": "object"
         }
       ]
     },
@@ -77,13 +37,6 @@
         "NO_CONSTRAINT",
         "us",
         "us_cr"
-      ],
-      "type": "string"
-    },
-    "AmazonBedrockCredentialSource": {
-      "enum": [
-        "codexManaged",
-        "awsManaged"
       ],
       "type": "string"
     },
@@ -139,9 +92,6 @@
         }
       ]
     },
-    "requiresOpenaiAuth": {
-      "type": "boolean"
-    },
     "workspaceRouting": {
       "anyOf": [
         {
@@ -155,9 +105,6 @@
       "description": "Authoritative routing for the signed-in ChatGPT workspace, when available."
     }
   },
-  "required": [
-    "requiresOpenaiAuth"
-  ],
   "title": "GetAccountResponse",
   "type": "object"
 }

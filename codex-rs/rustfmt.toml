@@ -4,12 +4,10 @@ imports_granularity = "Item"
 
 # Keep the relocated crates excluded from automatic formatting.
 ignore = [
-    "aws-auth",
     "backend-client",
     "codex-backend-openapi-models",
     "codex-experimental-api-macros",
     "codex-home",
-    "keyring-store",
     "login",
     "model-provider-info",
     "process-hardening",

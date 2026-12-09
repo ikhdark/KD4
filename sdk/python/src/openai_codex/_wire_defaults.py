@@ -23,7 +23,7 @@ def _same_explicit_fields(value: Any, default: Any) -> bool:
     if isinstance(value, dict) and isinstance(default, dict):
         return all(_same_explicit_fields(item, default.get(key)) for key, item in value.items())
     if isinstance(value, (list, tuple)) and isinstance(default, (list, tuple)):
-        return all(_same_explicit_fields(item, other) for item, other in zip(value, default))
+        return all(_same_explicit_fields(item, other) for item, other in zip(value, default, strict=False))
     return True
 
 
@@ -46,7 +46,7 @@ def _default_shape(default: Any, dumped: Any, by_alias: bool | None) -> Any:
     # don't apply a default shape to the wrong element.
     if isinstance(default, (list, tuple)) and isinstance(dumped, (list, tuple)):
         if len(default) == len(dumped):
-            items = [_default_shape(shape, item, by_alias) for shape, item in zip(default, dumped)]
+            items = [_default_shape(shape, item, by_alias) for shape, item in zip(default, dumped, strict=False)]
             return tuple(items) if isinstance(dumped, tuple) else items
     return dumped
 

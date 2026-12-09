@@ -17,7 +17,6 @@ use codex_config::ManagedHooksRequirementsToml;
 use codex_config::MatcherGroup as CoreMatcherGroup;
 use codex_config::ResidencyRequirement as CoreResidencyRequirement;
 use codex_config::SandboxModeRequirement as CoreSandboxModeRequirement;
-use codex_protocol::config_types::WebSearchMode;
 use codex_app_server_protocol_types::ConfigLayer as ApiConfigLayer;
 use codex_app_server_protocol_types::ConfigLayerMetadata as ApiConfigLayerMetadata;
 use codex_app_server_protocol_types::ConfigLayerSource as ApiConfigLayerSource;
@@ -119,23 +118,13 @@ pub fn requirements(requirements: ConfigRequirementsToml) -> ConfigRequirements 
         }),
         allowed_permission_profiles: requirements.allowed_permission_profiles,
         default_permissions: requirements.default_permissions,
-        allowed_web_search_modes: requirements.allowed_web_search_modes.map(|modes| {
-            let mut normalized = modes
-                .into_iter()
-                .map(Into::into)
-                .collect::<Vec<WebSearchMode>>();
-            if !normalized.contains(&WebSearchMode::Disabled) {
-                normalized.push(WebSearchMode::Disabled);
-            }
-            normalized
-        }),
         allow_managed_hooks_only: requirements.allow_managed_hooks_only,
         allow_appshots: requirements.allow_appshots,
         allow_remote_control: requirements.allow_remote_control,
         computer_use: requirements
             .computer_use
             .map(map_computer_use_requirements_to_api),
-        feature_requirements: requirements
+        features: requirements
             .feature_requirements
             .map(|requirements| requirements.entries),
         hooks: requirements.hooks.map(map_hooks_requirements_to_api),

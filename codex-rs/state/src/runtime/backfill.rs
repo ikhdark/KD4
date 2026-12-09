@@ -1,4 +1,6 @@
 use super::*;
+use anyhow::Context;
+use sqlx::Connection as _;
 
 const COVERAGE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const BACKFILL_SHUTDOWN_GRACE: Duration = Duration::from_millis(75);
@@ -45,10 +47,305 @@ impl BackfillWorker {
 }
 
 impl StateRuntime {
+    /// Bind this database to one canonical rollout home. A separate SQLite
+    /// directory is supported; using one DB as the catalog for two homes is not.
+    /// Legacy rows are inspected once, at first adoption. A row written earlier
+    /// by a process with another home stays exactly as recorded and is reported;
+    /// refusing to bind would strand this home's own catalog. After binding,
+    /// another home cannot adopt this database.
+    pub async fn bind_thread_index_rollout_root(
+        &self,
+        canonical_root: &Path,
+        supported_roots: &[PathBuf],
+    ) -> anyhow::Result<()> {
+        let root = canonical_root.to_str().ok_or_else(|| {
+            anyhow::anyhow!("thread index rollout home is not a UTF-8 path")
+        })?;
+        const ROOT_QUERY: &str = "SELECT rollout_root FROM backfill_state WHERE id = 1";
+        if let Some(bound) = sqlx::query_scalar::<_, Option<String>>(ROOT_QUERY)
+            .fetch_one(self.pool.as_ref())
+            .await?
+        {
+            anyhow::ensure!(bound == root, "state database is already bound to rollout home {bound}");
+            return Ok(());
+        }
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(bound) = sqlx::query_scalar::<_, Option<String>>(ROOT_QUERY)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            anyhow::ensure!(bound == root, "state database is already bound to rollout home {bound}");
+            tx.commit().await?;
+            return Ok(());
+        }
+
+        let mut foreign_rows = 0usize;
+        let mut cursor = String::new();
+        loop {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT id, rollout_path FROM threads WHERE id > ? ORDER BY id LIMIT 256",
+            )
+            .bind(&cursor)
+            .fetch_all(&mut *tx)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for (id, path) in rows {
+                let inside_home = supported_roots.iter().any(|root| {
+                    Path::new(&path).strip_prefix(root).is_ok_and(|relative| {
+                        let mut components = relative.components().peekable();
+                        components.peek().is_some()
+                            && components.all(|component| matches!(component, std::path::Component::Normal(_)))
+                    })
+                });
+                if !inside_home {
+                    if foreign_rows == 0 {
+                        tracing::warn!(
+                            thread_id = %id,
+                            rollout_path = %path,
+                            "thread index predates its rollout home binding and lists a rollout outside that home"
+                        );
+                    }
+                    foreign_rows += 1;
+                }
+                cursor = id;
+            }
+        }
+        if foreign_rows > 0 {
+            tracing::warn!(
+                foreign_rows,
+                rollout_home = root,
+                "bound thread index with legacy rows outside its rollout home; they stay as recorded and this home's backfill does not cover them"
+            );
+        }
+
+        sqlx::query("UPDATE backfill_state SET rollout_root = ? WHERE id = 1")
+            .bind(root)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// A non-owning reader may verify the binding but never establish one.
+    pub async fn verify_thread_index_rollout_root(&self, canonical_root: &Path) -> anyhow::Result<()> {
+        let bound = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT rollout_root FROM backfill_state WHERE id = 1",
+        )
+        .fetch_one(self.pool.as_ref())
+        .await?;
+        anyhow::ensure!(
+            bound.as_deref().is_some_and(|root| Some(root) == canonical_root.to_str()),
+            "state database is not bound to rollout home {}",
+            canonical_root.display(),
+        );
+        Ok(())
+    }
+
+    /// Observe local certification changes without polling SQLite.
+    pub fn thread_index_coverage_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.backfill_worker.coverage_changed.subscribe()
+    }
+
+    /// A committed rollout mutation could not be projected. Reopen from the
+    /// beginning and fence any in-flight owner that may have passed that path.
+    pub async fn invalidate_thread_index(&self) -> anyhow::Result<()> {
+        let result = sqlx::query(
+            "UPDATE backfill_state
+             SET status = 'pending', last_watermark = NULL, last_success_at = NULL,
+                 claim_token = NULL, updated_at = ?
+             WHERE id = 1 AND (status != 'pending' OR last_success_at IS NOT NULL OR last_watermark IS NOT NULL)",
+        )
+        .bind(Utc::now().timestamp())
+        .execute(self.pool.as_ref())
+        .await?;
+        if result.rows_affected() != 0 {
+            self.backfill_worker.notify_coverage_changed();
+        }
+        Ok(())
+    }
+
+    /// Record the two logical endpoints before the filesystem rename. Callers
+    /// must own the stable thread writer lease until SQLite settles the move.
+    pub async fn begin_indexed_rollout_move(
+        &self,
+        id: ThreadId,
+        source: &Path,
+        destination: &Path,
+        archive: bool,
+    ) -> anyhow::Result<()> {
+        sqlx::query("INSERT INTO pending_indexed_rollout_moves
+                     (thread_id, source_path, destination_path, archive) VALUES (?, ?, ?, ?)")
+            .bind(id.to_string())
+            .bind(source.to_str().context("rollout move source is not UTF-8")?)
+            .bind(destination.to_str().context("rollout move destination is not UTF-8")?)
+            .bind(archive)
+            .execute(self.pool.as_ref())
+            .await?;
+        self.backfill_worker.notify_coverage_changed();
+        Ok(())
+    }
+
+    /// Remove the witness only after the owning operation (or its recovery)
+    /// settled metadata for the physical rollout under the same lease.
+    pub async fn finish_indexed_rollout_move(&self, id: ThreadId) -> anyhow::Result<()> {
+        let deleted = sqlx::query("DELETE FROM pending_indexed_rollout_moves WHERE thread_id = ?")
+            .bind(id.to_string())
+            .execute(self.pool.as_ref())
+            .await?;
+        anyhow::ensure!(deleted.rows_affected() == 1, "lost rollout move witness for {id}");
+        self.backfill_worker.notify_coverage_changed();
+        Ok(())
+    }
+
+    pub async fn pending_indexed_rollout_move_ids(&self) -> anyhow::Result<Vec<ThreadId>> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT thread_id FROM pending_indexed_rollout_moves ORDER BY thread_id LIMIT 64",
+        )
+        .fetch_all(self.pool.as_ref())
+        .await?;
+        rows.into_iter().map(|id| Ok(ThreadId::from_string(&id)?)).collect()
+    }
+
+    /// Inspect an abandoned move after acquiring its writer lease. An earlier
+    /// enumeration can race a successful move followed by a separate attempt.
+    pub async fn pending_indexed_rollout_move(
+        &self,
+        id: ThreadId,
+    ) -> anyhow::Result<Option<(PathBuf, PathBuf, bool)>> {
+        let row = sqlx::query_as::<_, (String, String, bool)>(
+            "SELECT source_path, destination_path, archive
+             FROM pending_indexed_rollout_moves WHERE thread_id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(self.pool.as_ref())
+        .await?;
+        Ok(row.map(|(source, destination, archive)| (source.into(), destination.into(), archive)))
+    }
+
+    /// Commit, on stable storage and before any rollout byte can be published, that
+    /// this thread's rollout may run ahead of its indexed row. The returned
+    /// generation binds the witness to this publication epoch: only settlement of
+    /// exactly this epoch removes it, so an older settlement never clears a newer
+    /// prefix. Callers must own the stable thread writer lease.
+    pub async fn begin_rollout_publication(
+        &self,
+        id: ThreadId,
+        rollout_path: &Path,
+    ) -> anyhow::Result<i64> {
+        let mut connection = self.acquire_extra_durability_connection().await?;
+        let mut tx = connection.connection.begin_with("BEGIN IMMEDIATE").await?;
+        let generation = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO pending_rollout_publications (thread_id, rollout_path)
+             VALUES (?1, ?2)
+             RETURNING generation",
+        )
+        .bind(id.to_string())
+        .bind(rollout_path.to_str().context("rollout publication path is not UTF-8")?)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        connection.restore().await;
+        Ok(generation)
+    }
+
+    /// Remove the epoch that the owner, or recovery under the free writer lease,
+    /// settled. A newer epoch and a witness already removed with its thread stay
+    /// untouched. Only withdrawn coverage needs waiters to look again.
+    pub async fn finish_rollout_publication(&self, id: ThreadId, generation: i64) -> anyhow::Result<()> {
+        let abandoned = sqlx::query_scalar::<_, bool>(
+            "DELETE FROM pending_rollout_publications
+             WHERE thread_id = ? AND generation = ? RETURNING abandoned",
+        )
+        .bind(id.to_string())
+        .bind(generation)
+        .fetch_optional(self.pool.as_ref())
+        .await?;
+        if abandoned == Some(true) {
+            self.backfill_worker.notify_coverage_changed();
+        }
+        Ok(())
+    }
+
+    /// A free writer lease proved that nobody can still settle this epoch.
+    /// Withdraw coverage until the maintenance owner reconciles the rollout.
+    pub async fn mark_rollout_publication_abandoned(
+        &self,
+        id: ThreadId,
+        generation: i64,
+    ) -> anyhow::Result<()> {
+        let result = sqlx::query(
+            "UPDATE pending_rollout_publications SET abandoned = 1
+             WHERE thread_id = ? AND generation = ? AND abandoned = 0",
+        )
+        .bind(id.to_string())
+        .bind(generation)
+        .execute(self.pool.as_ref())
+        .await?;
+        if result.rows_affected() != 0 {
+            self.backfill_worker.notify_coverage_changed();
+        }
+        Ok(())
+    }
+
+    /// Every unsettled publication witness as `(thread, epoch, abandoned)`.
+    pub async fn rollout_publication_witnesses(&self) -> anyhow::Result<Vec<(ThreadId, i64, bool)>> {
+        let rows = sqlx::query_as::<_, (String, i64, bool)>(
+            "SELECT thread_id, generation, abandoned FROM pending_rollout_publications
+             ORDER BY thread_id, generation",
+        )
+        .fetch_all(self.pool.as_ref())
+        .await?;
+        rows.into_iter()
+            .map(|(id, generation, abandoned)| Ok((ThreadId::from_string(&id)?, generation, abandoned)))
+            .collect()
+    }
+
+    /// Re-read one thread's witnesses, oldest epoch first, after acquiring its
+    /// writer lease: an earlier listing can race a settled epoch. Settling only
+    /// the epochs returned here leaves any later epoch untouched.
+    pub async fn rollout_publications(&self, id: ThreadId) -> anyhow::Result<Vec<(PathBuf, i64)>> {
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT rollout_path, generation FROM pending_rollout_publications
+             WHERE thread_id = ? ORDER BY generation",
+        )
+        .bind(id.to_string())
+        .fetch_all(self.pool.as_ref())
+        .await?;
+        Ok(rows.into_iter().map(|(path, generation)| (path.into(), generation)).collect())
+    }
+
+    /// Whether any epoch of this thread is still unsettled.
+    pub async fn has_rollout_publication(&self, id: ThreadId) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pending_rollout_publications WHERE thread_id = ?)",
+        )
+        .bind(id.to_string())
+        .fetch_one(self.pool.as_ref())
+        .await?)
+    }
+
+    /// Check the certificate in the same snapshot as an authoritative lookup.
+    pub(super) async fn ensure_thread_index_coverage_on_reader(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+    ) -> anyhow::Result<()> {
+        let certified = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM backfill_state WHERE id = 1 AND last_success_at IS NOT NULL)
+             AND NOT EXISTS(SELECT 1 FROM pending_indexed_rollout_moves)
+             AND NOT EXISTS(SELECT 1 FROM pending_rollout_publications WHERE abandoned = 1)",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        anyhow::ensure!(certified, "thread index coverage is not certified");
+        Ok(())
+    }
+
     /// Reuse the leased backfill owner for continuing reconciliation, including
     /// files written by supported older writers and repaired damaged rollouts.
     pub async fn request_backfill_refresh(&self, minimum_age_seconds: i64) -> anyhow::Result<()> {
-        sqlx::query("UPDATE backfill_state SET status = 'pending', last_watermark = NULL, updated_at = ? WHERE id = 1 AND status = 'complete' AND updated_at <= ?")
+        sqlx::query("UPDATE backfill_state SET status = 'pending', last_watermark = NULL, updated_at = ? WHERE id = 1 AND status = 'complete' AND (last_success_at IS NULL OR updated_at <= ?)")
             .bind(Utc::now().timestamp())
             .bind(Utc::now().timestamp().saturating_sub(minimum_age_seconds))
             .execute(self.pool.as_ref()).await?;
@@ -57,7 +354,11 @@ impl StateRuntime {
 
     pub async fn get_backfill_state(&self) -> anyhow::Result<crate::BackfillState> {
         let query =
-            "SELECT status, last_watermark, last_success_at FROM backfill_state WHERE id = 1";
+            "SELECT status, last_watermark,
+                CASE WHEN NOT EXISTS (SELECT 1 FROM pending_indexed_rollout_moves)
+                          AND NOT EXISTS (SELECT 1 FROM pending_rollout_publications WHERE abandoned = 1)
+                     THEN last_success_at END AS last_success_at
+             FROM backfill_state WHERE id = 1";
         let row = match sqlx::query(query)
             .fetch_optional(self.pool.as_ref())
             .await?
@@ -118,9 +419,9 @@ impl StateRuntime {
         }
     }
 
-    /// Waits, within a bound, for the background owner to certify rollout coverage. Startup
-    /// serves the rows indexed so far; readers for which a missing row or edge means absence
-    /// call this first. Returns false when coverage is still uncertified at the bound.
+    /// Waits, within a bound, for the background owner to certify rollout coverage.
+    /// Authoritative callers then check coverage within their own read snapshot.
+    /// Returns false when coverage is still uncertified at the bound.
     pub async fn await_thread_index(&self) -> bool {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut changes = self.backfill_worker.coverage_changed.subscribe();
@@ -258,9 +559,29 @@ RETURNING last_watermark
     /// A metadata gap can hide lineage even after an earlier complete pass.
     /// Only the current lease owner may withdraw that coverage certificate.
     pub async fn invalidate_backfill_coverage(&self, claim: &crate::BackfillClaim) -> anyhow::Result<()> {
-        let result = sqlx::query("UPDATE backfill_state SET last_success_at = NULL WHERE id = 1 AND status = 'running' AND claim_token = ?")
-            .bind(&claim.token).execute(self.pool.as_ref()).await?;
+        self.withdraw_backfill_coverage(claim, /*reset_watermark*/ false).await
+    }
+
+    /// Failed discovery leaves the previously ordered prefix unproven.
+    pub async fn invalidate_backfill_discovery(&self, claim: &crate::BackfillClaim) -> anyhow::Result<()> {
+        self.withdraw_backfill_coverage(claim, /*reset_watermark*/ true).await
+    }
+
+    async fn withdraw_backfill_coverage(
+        &self,
+        claim: &crate::BackfillClaim,
+        reset_watermark: bool,
+    ) -> anyhow::Result<()> {
+        let result = sqlx::query(
+            "UPDATE backfill_state SET last_success_at = NULL,
+                last_watermark = CASE WHEN ? THEN NULL ELSE last_watermark END
+             WHERE id = 1 AND status = 'running' AND claim_token = ?",
+        )
+        .bind(reset_watermark)
+        .bind(&claim.token)
+        .execute(self.pool.as_ref()).await?;
         anyhow::ensure!(result.rows_affected() == 1, "backfill claim ownership was lost");
+        self.backfill_worker.notify_coverage_changed();
         Ok(())
     }
 

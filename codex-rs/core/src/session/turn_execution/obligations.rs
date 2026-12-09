@@ -51,12 +51,11 @@ impl CompleteReadWitness {
     async fn is_current(
         &self,
         environment: Option<&crate::session::turn_context::TurnEnvironment>,
-        turn: &crate::session::turn_context::TurnContext,
         path: &str,
         mutation: u64,
     ) -> bool {
         let current = crate::tools::handlers::read_file::obligation_source_fingerprint(
-            environment, turn, path, &self.environment_id, &self.canonical_uri,
+            environment, path, &self.environment_id, &self.canonical_uri,
         ).await.ok().flatten();
         if current.as_ref() != Some(&self.digest) {
             tracing::debug!(
@@ -80,10 +79,9 @@ impl MissingPrerequisiteRead {
     async fn is_current(
         &self,
         environment: Option<&crate::session::turn_context::TurnEnvironment>,
-        turn: &crate::session::turn_context::TurnContext,
     ) -> bool {
         crate::tools::handlers::read_file::obligation_source_fingerprint(
-            environment, turn, &self.requested_path, &self.environment_id, &self.canonical_uri,
+            environment, &self.requested_path, &self.environment_id, &self.canonical_uri,
         ).await.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     }
 }
@@ -162,9 +160,7 @@ pub(crate) async fn record_missing_prerequisite_read(
     environment_id: &str,
 ) {
     let turn = &invocation.step_context.turn;
-    if !turn.config.features.enabled(codex_features::Feature::Kd4Runtime)
-        || invocation.cancellation_token.is_cancelled()
-    {
+    if invocation.cancellation_token.is_cancelled() {
         return;
     }
     let mutation_revision = invocation.tracker.lock().await.current_mutation_revision();
@@ -202,9 +198,7 @@ pub(crate) async fn record_complete_obligation_read(
     complete_digest: Option<&str>,
 ) {
     let turn = &invocation.step_context.turn;
-    if !turn.config.features.enabled(codex_features::Feature::Kd4Runtime)
-        || invocation.cancellation_token.is_cancelled()
-    {
+    if invocation.cancellation_token.is_cancelled() {
         return;
     }
     let epoch = invocation.step_context.user_intent_epoch;
@@ -355,9 +349,6 @@ pub(crate) async fn check_exact_read_plan_closure(
     mutation_revision: u64,
 ) -> Result<(), String> {
     let turn = &step.turn;
-    if !turn.config.features.enabled(codex_features::Feature::Kd4Runtime) {
-        return Ok(());
-    }
     let epoch = step.user_intent_epoch;
     let mut paths: BTreeSet<String> = staged.newly_completed_exact_input_pins()
         .filter_map(exact_user_read_path).map(str::to_owned).collect();
@@ -385,7 +376,7 @@ pub(crate) async fn check_exact_read_plan_closure(
     };
     for (path, witness) in witnesses {
         if let Some(witness) = witness
-            && witness.is_current(step.environments.primary(), turn, &path, mutation_revision).await
+            && witness.is_current(step.environments.primary(), &path, mutation_revision).await
         {
             continue;
         }
@@ -446,15 +437,11 @@ pub(crate) async fn verify_plan_validation_receipt(
     proof: &codex_agent_task_store::NativeCommandResult,
     argv: &[String],
 ) -> Result<(), &'static str> {
-    let Some(environment) = turn.environments.primary().filter(|environment| {
-        environment.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
-    }) else {
+    let Some(environment) = turn.environments.primary() else {
         return Err("local execution environment unavailable");
     };
-    let sandbox = turn.file_system_sandbox_context(None, environment.cwd());
-    let cwd = environment.cwd().to_abs_path()
-        .map_err(|_| "validation working directory unavailable")?;
-    proof.verify_current(argv, cwd.as_path(), turn.config.cwd.as_path(), Some(&sandbox)).await
+    let sandbox = codex_file_system::FileSystemSandboxContext::default();
+    proof.verify_current(argv, environment.native_cwd().as_path(), turn.config.cwd.as_path(), Some(&sandbox)).await
 }
 
 pub(crate) async fn observe_plan_validation(
@@ -503,9 +490,6 @@ pub(crate) async fn report_blocked_prerequisite(
     let turn = &invocation.step_context.turn;
     let session = &invocation.session;
     let user_intent_epoch = invocation.step_context.user_intent_epoch;
-    if !turn.config.features.enabled(codex_features::Feature::Kd4Runtime) {
-        return Err("report_blocked requires KD4 runtime".into());
-    }
     let _publication = tokio::select! {
         guard = session.services.plan_store.publication_guard() => guard,
         _ = invocation.cancellation_token.cancelled() => return Err("report_blocked cancelled".into()),
@@ -574,7 +558,7 @@ pub(crate) async fn report_blocked_prerequisite(
                 && observed.requested_path == args.path
                 && observed.user_intent_epoch == user_intent_epoch
         }).cloned().ok_or("report_blocked receipt does not match the prerequisite")?;
-    if !invocation.cancellation_token.run_until_cancelled(missing.is_current(primary, turn))
+    if !invocation.cancellation_token.run_until_cancelled(missing.is_current(primary))
         .await.ok_or("report_blocked cancelled")?
     {
         return Err("report_blocked could not confirm that the named source is still missing".into());
@@ -667,7 +651,7 @@ impl ObligationStoppingState {
             let matches = if let Some(matches) = current.get(&key) {
                 *matches
             } else {
-                let matches = read.is_current(step.environments.primary(), &step.turn, path, mutation).await;
+                let matches = read.is_current(step.environments.primary(), path, mutation).await;
                 current.insert(key, matches);
                 matches
             };
@@ -843,7 +827,7 @@ impl TurnExecutionControl {
         (report.plan_revision == plan.revision
             && report.obligation_ids == unresolved
             && report.missing.user_intent_epoch == user_intent_epoch
-            && report.missing.is_current(step.environments.primary(), &step.turn).await)
+            && report.missing.is_current(step.environments.primary()).await)
             .then_some(report)
     }
 

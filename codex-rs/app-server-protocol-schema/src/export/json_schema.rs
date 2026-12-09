@@ -525,20 +525,7 @@ fn constrain_path_contract(name: &str, object: &mut Map<String, Value>) {
             }));
             return;
         }
-        "CapabilityRootLocation" => {
-            // The decoder also accepts explicit, lossless PathUri values.
-            let shape = json!({ "anyOf": [
-                { "pattern": ABSOLUTE }, { "pattern": r"^file://(?:/|[^/]+/)" }
-            ] });
-            if let Some(variants) = object.get_mut("oneOf").and_then(Value::as_array_mut) {
-                for variant in variants.iter_mut().filter_map(Value::as_object_mut) {
-                    wrap_property(variant, "path", shape.clone());
-                }
-            } else {
-                wrap_property(object, "path", shape);
-            }
-            return;
-        }
+        "SelectedCapabilityRoot" => &["path"],
         "InitializeResponse" => &["codexHome"],
         "ServerPackageLayout" => &["packageDir", "binDir", "resourcesDir", "pathDir"],
         "ServerRuntimeInfo" => &["executablePath", "expectedLocalBinaryPath"],
@@ -632,14 +619,6 @@ fn constrain_app_server_object(name: &str, schema: &mut Value) {
         reject_mismatched_output_tags(object);
     }
     let conflicts: &[(&str, &str)] = match name {
-        "ThreadStartParams" | "ThreadResumeParams" | "ThreadForkParams" => &[
-            ("permissions", "sandbox"),
-            ("permissions", "permissionProfile"),
-        ],
-        "TurnStartParams" | "ThreadSettingsUpdateParams" => &[
-            ("permissions", "sandboxPolicy"),
-            ("permissions", "permissionProfile"),
-        ],
         "ThreadListParams" => &[("parentThreadId", "ancestorThreadId")],
         "FuzzyFileSearchResponse" => {
             use serde_json::json;
@@ -725,11 +704,9 @@ fn constrain_app_server_object(name: &str, schema: &mut Value) {
             }
             return;
         }
-        "WindowsSandboxSetupStartParams" => &[("permissionProfileId", "permissionProfile")],
         "FileSystemSandboxEntry_for_AbsolutePathBuf"
         | "FileSystemSandboxEntry_for_PathUri"
-        | "V2FileSystemSandboxEntry"
-        | "InputFileSystemSandboxEntry" => {
+        | "V2FileSystemSandboxEntry" => {
             object.insert("if".into(), serde_json::json!({
                 "required": ["path"],
                 "properties": { "path": {
@@ -738,13 +715,8 @@ fn constrain_app_server_object(name: &str, schema: &mut Value) {
                     "properties": { "type": { "const": "glob_pattern" } }
                 } }
             }));
-            let deny = if name == "InputFileSystemSandboxEntry" {
-                serde_json::json!({ "enum": ["deny", "none"] })
-            } else {
-                serde_json::json!({ "const": "deny" })
-            };
             object.insert("then".into(), serde_json::json!({
-                "properties": { "access": deny }
+                "properties": { "access": { "const": "deny" } }
             }));
             return;
         }

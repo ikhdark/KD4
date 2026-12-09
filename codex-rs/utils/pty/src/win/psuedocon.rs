@@ -44,7 +44,9 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 use winapi::shared::minwindef::DWORD;
 use winapi::shared::minwindef::FARPROC;
+#[cfg(test)]
 use winapi::shared::ntdef::NTSTATUS;
+#[cfg(test)]
 use winapi::shared::ntstatus::STATUS_SUCCESS;
 use winapi::shared::winerror::HRESULT;
 use winapi::shared::winerror::S_OK;
@@ -58,6 +60,7 @@ use winapi::um::winbase::STARTF_USESTDHANDLES;
 use winapi::um::winbase::STARTUPINFOEXW;
 use winapi::um::wincon::COORD;
 use winapi::um::winnt::HANDLE;
+#[cfg(test)]
 use winapi::um::winnt::OSVERSIONINFOW;
 
 pub type HPCON = HANDLE;
@@ -65,12 +68,14 @@ pub type HPCON = HANDLE;
 pub const PSEUDOCONSOLE_RESIZE_QUIRK: DWORD = 0x2;
 // https://learn.microsoft.com/en-gb/windows/console/createpseudoconsole
 // https://learn.microsoft.com/en-gb/windows/release-health/release-information
+#[cfg(test)]
 const MIN_CONPTY_BUILD: u32 = 17_763;
 
 type CreatePseudoConsole =
     unsafe extern "system" fn(COORD, HANDLE, HANDLE, DWORD, *mut HPCON) -> HRESULT;
 type ResizePseudoConsole = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
 type ClosePseudoConsole = unsafe extern "system" fn(HPCON);
+#[cfg(test)]
 type RtlGetVersion = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> NTSTATUS;
 
 struct ConPtyFuncs {
@@ -112,10 +117,12 @@ static CONPTY: LazyLock<Result<ConPtyFuncs, String>> = LazyLock::new(|| {
     })
 });
 
-pub fn conpty_supported() -> bool {
+#[cfg(test)]
+fn conpty_supported() -> bool {
     windows_build_number().is_some_and(|build| build >= MIN_CONPTY_BUILD)
 }
 
+#[cfg(test)]
 fn windows_build_number() -> Option<u32> {
     let export = system_export("ntdll.dll", c"RtlGetVersion")?;
     // SAFETY: this is the named ntdll export with the declared NTAPI signature.

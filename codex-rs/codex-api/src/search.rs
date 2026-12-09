@@ -3,6 +3,8 @@ use codex_protocol::models::ResponseItem;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
+use serde::Serializer;
+use serde::ser::SerializeMap;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SearchRequest {
@@ -14,8 +16,7 @@ pub struct SearchRequest {
     pub input: Option<SearchInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commands: Option<SearchCommands>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub settings: Option<SearchSettings>,
+    pub settings: SearchSettings,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
 }
@@ -211,35 +212,31 @@ pub enum SearchResponseLength {
     Long,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ExternalWebAccessMode {
-    Cached,
-    Indexed,
-    Live,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(untagged)]
-pub enum ExternalWebAccess {
-    Boolean(bool),
-    Mode(ExternalWebAccessMode),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchSettings {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub user_location: Option<ApproximateLocation>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub search_context_size: Option<SearchContextSize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub filters: Option<SearchFilters>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub image_settings: Option<SearchImageSettings>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_callers: Option<Vec<AllowedCaller>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub external_web_access: Option<ExternalWebAccess>,
+}
+
+// The standalone service's request policy is always direct, live web access.
+// These wire constants are not caller-selectable settings.
+impl Serialize for SearchSettings {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(location) = &self.user_location {
+            map.serialize_entry("user_location", location)?;
+        }
+        if let Some(size) = self.search_context_size {
+            map.serialize_entry("search_context_size", &size)?;
+        }
+        if let Some(filters) = &self.filters {
+            map.serialize_entry("filters", filters)?;
+        }
+        map.serialize_entry("allowed_callers", &["direct"])?;
+        map.serialize_entry("external_web_access", &true)?;
+        map.end()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -275,22 +272,6 @@ pub struct SearchFilters {
     pub allowed_domains: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_domains: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-pub struct SearchImageSettings {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_results: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub caption: Option<bool>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AllowedCaller {
-    Direct,
-    Shell,
-    CodeInterpreter,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

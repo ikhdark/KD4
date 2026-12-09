@@ -1,60 +1,76 @@
 use crate::model::ThreadMetadata;
 use chrono::DateTime;
 use chrono::Utc;
+use codex_protocol::ThreadId;
 use codex_protocol::items::TurnItem;
+use codex_protocol::items::UserMessageItem;
+use codex_protocol::items::user_message_preview;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettingsReducer;
-use codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionMetaLine;
-use codex_protocol::protocol::UserMessageEvent;
 use codex_protocol::protocol::strip_user_message_prefix;
-use codex_protocol::protocol::user_message_preview;
 use serde::Serialize;
 use serde_json::Value;
 
 /// Apply a rollout item to the metadata structure.
-pub fn apply_rollout_item(
-    metadata: &mut ThreadMetadata,
-    item: &RolloutItem,
-    default_provider: &str,
-) {
-    apply_non_setting_rollout_item(metadata, item);
-    let item_belongs_to_thread = !matches!(
-        item,
-        RolloutItem::SessionMeta(meta_line) if meta_line.meta.id != metadata.id
-    );
-    if item_belongs_to_thread {
-        apply_persisted_thread_settings(metadata, item);
-    }
-    if metadata.model_provider.is_empty() {
-        metadata.model_provider = default_provider.to_string();
-    }
+pub fn apply_rollout_item(metadata: &mut ThreadMetadata, item: &RolloutItem) {
+    apply_rollout_items(metadata, std::slice::from_ref(item));
 }
 
 /// Apply a rollout batch while reducing persistent settings across the whole
 /// supplied history prefix in order.
-pub fn apply_rollout_items(
-    metadata: &mut ThreadMetadata,
-    items: &[RolloutItem],
-    default_provider: &str,
-) {
+pub fn apply_rollout_items(metadata: &mut ThreadMetadata, items: &[RolloutItem]) {
     let mut reducer = ThreadMetadataRolloutReducer::default();
     for item in items {
         reducer.apply_item(metadata, item);
     }
-    reducer.finish(metadata, default_provider);
+    reducer.finish(metadata);
+}
+
+/// Historical provider attribution, independent of resumable thread settings.
+/// The first canonical header and settings snapshots can establish provenance;
+/// a foreign fork header or missing value cannot.
+#[derive(Default)]
+pub struct RolloutProviderAttribution {
+    saw_canonical_session_meta: bool,
+    provider: Option<String>,
+}
+
+impl RolloutProviderAttribution {
+    /// Observe a provenance record and return the provider only if it changes.
+    pub fn observe(&mut self, thread_id: ThreadId, item: &RolloutItem) -> Option<&str> {
+        let provider = match item {
+            RolloutItem::SessionMeta(line)
+                if line.meta.id == thread_id && !self.saw_canonical_session_meta =>
+            {
+                self.saw_canonical_session_meta = true;
+                line.meta.model_provider.as_deref()?
+            }
+            RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) => {
+                event.thread_settings.model_provider_id.as_str()
+            }
+            _ => return None,
+        };
+        if provider.is_empty() || self.provider.as_deref() == Some(provider) {
+            return None;
+        }
+        self.provider = Some(provider.to_string());
+        self.provider.as_deref()
+    }
 }
 
 /// Stateful rollout-to-metadata projection for callers that stream items from disk.
 #[derive(Default)]
 pub struct ThreadMetadataRolloutReducer {
     settings_reducer: PersistedThreadSettingsReducer,
+    provider_attribution: RolloutProviderAttribution,
 }
 
 impl ThreadMetadataRolloutReducer {
     pub fn apply_item(&mut self, metadata: &mut ThreadMetadata, item: &RolloutItem) {
         apply_non_setting_rollout_item(metadata, item);
+        let _ = self.provider_attribution.observe(metadata.id, item);
         if !matches!(
             item,
             RolloutItem::SessionMeta(meta_line) if meta_line.meta.id != metadata.id
@@ -63,10 +79,10 @@ impl ThreadMetadataRolloutReducer {
         }
     }
 
-    pub fn finish(self, metadata: &mut ThreadMetadata, default_provider: &str) {
+    pub fn finish(self, metadata: &mut ThreadMetadata) {
         apply_reduced_persisted_thread_settings(metadata, self.settings_reducer.into_settings());
-        if metadata.model_provider.is_empty() {
-            metadata.model_provider = default_provider.to_string();
+        if let Some(provider) = self.provider_attribution.provider {
+            metadata.model_provider = provider;
         }
     }
 }
@@ -97,8 +113,7 @@ fn apply_non_setting_rollout_item(metadata: &mut ThreadMetadata, item: &RolloutI
         RolloutItem::TurnContext(_) => {}
         RolloutItem::EventMsg(event) => apply_event_msg(metadata, event),
         RolloutItem::ResponseItem(_) => {}
-        RolloutItem::InterAgentCommunication(_)
-        | RolloutItem::InterAgentCommunicationMetadata { .. } => {}
+        RolloutItem::InterAgentCommunicationMetadata { .. } => {}
         RolloutItem::Compacted(_)
         | RolloutItem::ToolManifest(_)
         | RolloutItem::ContextReplay { .. }
@@ -115,7 +130,6 @@ pub fn rollout_item_affects_thread_metadata(item: &RolloutItem) -> bool {
         RolloutItem::SessionMeta(_) | RolloutItem::TurnContext(_) => true,
         RolloutItem::EventMsg(
             EventMsg::TokenCount(_)
-            | EventMsg::UserMessage(_)
             | EventMsg::ThreadGoalUpdated(_)
             | EventMsg::ThreadSettingsApplied(_)
             | EventMsg::TurnStarted(_),
@@ -127,7 +141,6 @@ pub fn rollout_item_affects_thread_metadata(item: &RolloutItem) -> bool {
         }
         RolloutItem::EventMsg(_)
         | RolloutItem::ResponseItem(_)
-        | RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. }
         | RolloutItem::Compacted(_)
         | RolloutItem::ToolManifest(_)
@@ -148,13 +161,16 @@ fn apply_session_meta_from_item(metadata: &mut ThreadMetadata, meta_line: &Sessi
     }
     metadata.id = meta_line.meta.id;
     metadata.session_id.get_or_insert(meta_line.meta.session_id);
+    metadata.forked_from_id = metadata.forked_from_id.or(meta_line.meta.forked_from_id);
+    metadata.rollout_parent_thread_id = metadata.rollout_parent_thread_id.or(meta_line.meta.parent_thread_id);
     metadata.source = enum_to_string(&meta_line.meta.source);
-    // Later SessionMeta lines do not redefine the canonical history_mode.
     metadata.thread_source = meta_line.meta.thread_source.clone();
     metadata.agent_nickname = meta_line.meta.agent_nickname.clone();
     metadata.agent_role = meta_line.meta.agent_role.clone();
     metadata.agent_path = meta_line.meta.agent_path.clone();
-    if let Some(provider) = meta_line.meta.model_provider.as_deref() {
+    if let Some(provider) = meta_line.meta.model_provider.as_deref()
+        && !provider.is_empty()
+    {
         metadata.model_provider = provider.to_string();
     }
     if !meta_line.meta.cli_version.is_empty() {
@@ -170,26 +186,18 @@ fn apply_session_meta_from_item(metadata: &mut ThreadMetadata, meta_line: &Sessi
     }
 }
 
-fn apply_persisted_thread_settings(metadata: &mut ThreadMetadata, item: &RolloutItem) {
-    let settings = reduce_persisted_thread_settings(std::slice::from_ref(item), Default::default());
-    apply_reduced_persisted_thread_settings(metadata, settings);
-}
-
 fn apply_reduced_persisted_thread_settings(
     metadata: &mut ThreadMetadata,
     settings: codex_protocol::persisted_thread_settings::PersistedThreadSettings,
 ) {
-    if let Some(model_provider_id) = settings.model_provider_id {
-        metadata.model_provider = model_provider_id;
-    }
     if let Some(model) = settings.model {
         metadata.model = Some(model);
     }
     if let Some(reasoning_effort) = settings.reasoning_effort {
         metadata.reasoning_effort = reasoning_effort;
     }
-    if let Some(environments) = settings.environments {
-        metadata.cwd = environments.legacy_fallback_cwd.into_path_buf();
+    if let Some(cwd) = settings.cwd {
+        metadata.cwd = cwd.into_path_buf();
     }
     if let Some(permission_profile) = settings.permission_profile {
         metadata.sandbox_policy = serde_json::to_string(&permission_profile).unwrap_or_default();
@@ -206,16 +214,13 @@ fn apply_event_msg(metadata: &mut ThreadMetadata, event: &EventMsg) {
                 metadata.tokens_used = info.total_token_usage.total_tokens.max(0);
             }
         }
-        EventMsg::UserMessage(user) => {
-            apply_user_message(metadata, user);
-        }
         EventMsg::ItemCompleted(event) => {
             if let TurnItem::UserMessage(user) = &event.item
                 && (metadata.first_user_message.is_none()
                     || metadata.preview.is_none()
                     || metadata.title.is_empty())
             {
-                apply_user_message(metadata, &user.as_legacy_user_message_event());
+                apply_user_message(metadata, user);
             }
         }
         EventMsg::ThreadGoalUpdated(event) => {
@@ -233,7 +238,7 @@ fn apply_event_msg(metadata: &mut ThreadMetadata, event: &EventMsg) {
     }
 }
 
-fn apply_user_message(metadata: &mut ThreadMetadata, user: &UserMessageEvent) {
+fn apply_user_message(metadata: &mut ThreadMetadata, user: &UserMessageItem) {
     if metadata.first_user_message.is_none() || metadata.preview.is_none() {
         let preview = user_message_preview(user);
         if metadata.first_user_message.is_none() {
@@ -242,7 +247,8 @@ fn apply_user_message(metadata: &mut ThreadMetadata, user: &UserMessageEvent) {
         set_preview_if_empty(metadata, preview);
     }
     if !metadata.title_is_explicit && metadata.title.is_empty() {
-        let title = strip_user_message_prefix(user.message.as_str());
+        let message = user.message();
+        let title = strip_user_message_prefix(&message);
         if !title.is_empty() {
             metadata.title = title.to_string();
         }

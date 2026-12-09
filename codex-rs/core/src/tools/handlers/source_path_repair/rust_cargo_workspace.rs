@@ -211,6 +211,7 @@ struct Dependency {
     workspace: Option<bool>,
     version: Option<String>,
     optional: bool,
+    // Cargo's own manifest contract: editions before 2024 still accept `default_features`.
     #[serde(rename = "default-features", alias = "default_features")]
     _default_features: Option<bool>,
     #[serde(rename = "features")]

@@ -4,7 +4,6 @@ use codex_client::Request;
 use codex_client::RequestTelemetry;
 use codex_client::Response;
 use codex_client::RetryPolicy;
-use codex_client::StreamResponse;
 use codex_client::TransportError;
 use codex_client::TransportPhase;
 use codex_client::TransportPhaseObservation;
@@ -17,51 +16,6 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Error;
 use tokio_tungstenite::tungstenite::Message;
-
-/// Generic telemetry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SsePollPhase {
-    FirstEvent,
-    SubsequentEvent,
-}
-
-impl SsePollPhase {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::FirstEvent => "first_event",
-            Self::SubsequentEvent => "subsequent_event",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SseCleanupOutcome {
-    CompletedAndDrained,
-    CompletedDrainTimeout,
-    CompletedDrainError,
-    ConsumerCancelled,
-    IdleTimeout,
-    ProtocolError,
-    ResponseError,
-    TransportError,
-    CarrierEofBeforeCompleted,
-}
-
-impl SseCleanupOutcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CompletedAndDrained => "completed_and_drained",
-            Self::CompletedDrainTimeout => "completed_drain_timeout",
-            Self::CompletedDrainError => "completed_drain_error",
-            Self::ConsumerCancelled => "consumer_cancelled",
-            Self::IdleTimeout => "idle_timeout",
-            Self::ProtocolError => "protocol_error",
-            Self::ResponseError => "response_error",
-            Self::TransportError => "transport_error",
-            Self::CarrierEofBeforeCompleted => "carrier_eof_before_completed",
-        }
-    }
-}
 
 /// Content-free, admitted provider control event. Receipt time is NOT server execution time.
 #[derive(Debug)]
@@ -95,36 +49,6 @@ pub struct ProviderObservation {
     pub text_token_receipts_complete: bool,
     pub text_delta_bytes: u64,
     pub text_final_bytes: u64,
-}
-
-pub trait SseTelemetry: Send + Sync {
-    fn on_provider_observation(&self, _observation: ProviderObservation) {}
-
-    fn on_sse_poll(
-        &self,
-        result: &Result<
-            Option<
-                Result<
-                    eventsource_stream::Event,
-                    eventsource_stream::EventStreamError<TransportError>,
-                >,
-            >,
-            tokio::time::error::Elapsed,
-        >,
-        duration: Duration,
-    );
-
-    fn on_sse_event(
-        &self,
-        _kind: &str,
-        _duration: Duration,
-        _error: Option<&dyn std::fmt::Display>,
-    ) {
-    }
-
-    fn on_sse_phase(&self, _phase: SsePollPhase, _ordinal: u64, _duration: Duration) {}
-
-    fn on_sse_cleanup(&self, _outcome: SseCleanupOutcome, _duration: Duration) {}
 }
 
 /// Telemetry for Responses WebSocket transport.
@@ -183,31 +107,6 @@ fn http_status(err: &TransportError) -> Option<StatusCode> {
 }
 
 impl WithStatus for Response {
-    fn status(&self) -> StatusCode {
-        self.status
-    }
-
-    fn headers(&self) -> Option<&http::HeaderMap> {
-        Some(&self.headers)
-    }
-}
-
-pub(crate) struct TimedStreamResponse {
-    pub(crate) response: StreamResponse,
-    pub(crate) timing: codex_http_client::TransportTimingHandoff,
-}
-
-impl WithStatus for TimedStreamResponse {
-    fn status(&self) -> StatusCode {
-        self.response.status
-    }
-
-    fn headers(&self) -> Option<&http::HeaderMap> {
-        Some(&self.response.headers)
-    }
-}
-
-impl WithStatus for StreamResponse {
     fn status(&self) -> StatusCode {
         self.status
     }

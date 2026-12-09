@@ -43,7 +43,6 @@ pub struct PostCompactRequest {
     pub transcript_path: Option<PathBuf>,
     pub model: String,
     pub trigger: String,
-    pub compaction_summary: Option<String>,
 }
 
 pub(crate) fn preview_pre(
@@ -150,7 +149,7 @@ pub(crate) fn preview_post(
 pub(crate) async fn run_post(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
-    mut request: PostCompactRequest,
+    request: PostCompactRequest,
     gate: &ScopedRunGate<'_>,
 ) -> StatelessHookOutcome {
     let matched: Vec<_> = dispatcher::matching_handlers(
@@ -168,7 +167,7 @@ pub(crate) async fn run_post(
         };
     }
 
-    let input_json = match post_command_input_json(&mut request) {
+    let input_json = match post_command_input_json(&request) {
         Ok(input_json) => input_json,
         Err(error) => {
             return StatelessHookOutcome {
@@ -203,7 +202,7 @@ pub(crate) async fn run_post(
     }
 }
 
-fn post_command_input_json(request: &mut PostCompactRequest) -> Result<String, serde_json::Error> {
+fn post_command_input_json(request: &PostCompactRequest) -> Result<String, serde_json::Error> {
     let subagent = SubagentCommandInputFields::from(request.subagent.as_ref());
     serde_json::to_string(&PostCompactCommandInput {
         session_id: request.session_id.to_string(),
@@ -215,7 +214,6 @@ fn post_command_input_json(request: &mut PostCompactRequest) -> Result<String, s
         hook_event_name: "PostCompact".to_string(),
         model: request.model.clone(),
         trigger: request.trigger.clone(),
-        compaction_summary: request.compaction_summary.take(),
     })
 }
 

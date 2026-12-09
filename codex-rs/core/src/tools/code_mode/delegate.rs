@@ -67,7 +67,7 @@ struct CellDispatchState {
     /// Plan fence of the authoring step; unset until the cell is bound.
     plan_sampling: Option<crate::plan_store::PlanSamplingRevision>,
     parent_timing: Option<Weak<TurnTimingState>>,
-    environment_scope: Option<(u64, Vec<codex_protocol::protocol::TurnEnvironmentSelection>)>,
+    environment_scope: Option<(u64, Option<codex_utils_absolute_path::AbsolutePathBuf>)>,
     terminal: bool,
     pending_continuations: Vec<PendingOwnerDrainedContinuation>,
 }
@@ -113,7 +113,7 @@ impl CodeModeDispatchBroker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cell) = cells.get_mut(cell_id) {
-            cell.environment_scope = Some((environments.generation, environments.to_selections()));
+            cell.environment_scope = Some((environments.generation, environments.cwd().cloned()));
         }
     }
 
@@ -265,7 +265,7 @@ impl CodeModeDispatchBroker {
         }
         let environment_scope = (
             step_context.environments.generation,
-            step_context.environments.to_selections(),
+            step_context.environments.cwd().cloned(),
         );
         let tool_runtime = ToolCallRuntime::new(Arc::clone(&exec.session), step_context, tracker)
             .with_sampling_request_signals(request_signals);
@@ -402,7 +402,7 @@ impl CodeModeDispatchBroker {
                                 let _ = response_tx.send((Err(nested_tool_failure(
                                     &cell_id,
                                     ToolFailureCode::StaleInput,
-                                    "code mode cell environment selection changed; start a new cell for the current scope",
+                                    "code mode cell execution directory or scope changed; start a new cell for the current scope",
                                     /*admitted*/ false,
                                 )), None));
                                 return;

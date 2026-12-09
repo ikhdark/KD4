@@ -3,11 +3,11 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
-from functools import cache
 import importlib.util
 import sys
 import tempfile
 import zlib
+from functools import cache
 from pathlib import Path
 from typing import Any, Iterator
 

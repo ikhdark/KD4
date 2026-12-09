@@ -3,7 +3,6 @@
 //! generations, tree hashes, source watches, or freshness attestations are captured.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::future::Future;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -14,26 +13,23 @@ use codex_git_utils::{get_git_remote_urls_result, get_git_repo_root_with_fs, get
 use codex_otel::MetricsClient;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
-use futures::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tracing::warn;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 const RETAINED_REPOSITORY_CAPACITY: usize = 64;
 const PROJECT_DISCOVERY_REUSE_METRIC: &str = "codex.project_discovery_reuse";
-const ROOT_DISCOVERY_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct EnvironmentWorkspaceKey {
     environment_id: String,
     cwd: AbsolutePathBuf,
-    remote: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RootCacheKey {
     environment_generation: u64,
-    environments: Vec<EnvironmentWorkspaceKey>,
+    workspace: EnvironmentWorkspaceKey,
 }
 
 #[derive(Clone, Debug)]
@@ -41,7 +37,6 @@ struct GitWorkspaceEntry {
     environment_id: String,
     cwd: AbsolutePathBuf,
     repo_root: Option<AbsolutePathBuf>,
-    remote: bool,
 }
 
 /// Shared, stable workspace identity for one environment generation.
@@ -52,8 +47,7 @@ struct GitWorkspaceEntry {
 #[derive(Clone)]
 pub(crate) struct GitWorkspaceSnapshot {
     environment_generation: u64,
-    primary_environment_id: Option<String>,
-    entries: Vec<GitWorkspaceEntry>,
+    entry: Option<GitWorkspaceEntry>,
 }
 
 impl std::fmt::Debug for GitWorkspaceSnapshot {
@@ -61,14 +55,14 @@ impl std::fmt::Debug for GitWorkspaceSnapshot {
         formatter
             .debug_struct("GitWorkspaceSnapshot")
             .field("environment_generation", &self.environment_generation)
-            .field("entries", &self.entries)
+            .field("entry", &self.entry)
             .finish_non_exhaustive()
     }
 }
 
 impl GitWorkspaceSnapshot {
     pub(crate) fn display_roots(&self) -> Vec<(String, PathBuf)> {
-        self.entries
+        self.entry
             .iter()
             .map(|entry| {
                 (
@@ -80,14 +74,11 @@ impl GitWorkspaceSnapshot {
     }
 
     pub(crate) fn primary_is_git(&self) -> Option<bool> {
-        self.primary_entry().map(|entry| entry.repo_root.is_some())
+        self.entry.as_ref().map(|entry| entry.repo_root.is_some())
     }
 
     pub(crate) fn primary_local_metadata_source(&self) -> Option<GitWorkspaceMetadataSource> {
-        let entry = self.primary_entry()?;
-        if entry.remote {
-            return None;
-        }
+        let entry = self.entry.as_ref()?;
         let repo_root = entry.repo_root.clone()?;
         Some(GitWorkspaceMetadataSource {
             cwd: entry.cwd.clone(),
@@ -95,12 +86,6 @@ impl GitWorkspaceSnapshot {
         })
     }
 
-    fn primary_entry(&self) -> Option<&GitWorkspaceEntry> {
-        let id = self.primary_environment_id.as_ref()?;
-        self.entries
-            .iter()
-            .find(|entry| &entry.environment_id == id)
-    }
 }
 
 #[derive(Clone)]
@@ -234,7 +219,7 @@ struct RootState { root: Option<RootCacheEntry> }
 struct RootCacheEntry {
     key: RootCacheKey,
     dependencies: Vec<DependencyFingerprint>,
-    entries: Vec<GitWorkspaceEntry>,
+    entry: GitWorkspaceEntry,
 }
 
 impl GitWorkspaceCache {
@@ -264,107 +249,67 @@ impl GitWorkspaceCache {
         project_discovery: Option<&ProjectDiscoveryContext>,
         metrics: Option<&MetricsClient>,
     ) -> GitWorkspaceSnapshot {
-        // Read the role from this same selection snapshot, never from the
-        // ready/path-convertible subset below (including on a root-cache hit).
-        let primary_environment_id = environments
-            .primary()
-            .map(|environment| environment.environment_id.clone());
-        let environment_candidates = environments
-            .turn_environments
-            .iter()
-            .enumerate()
-            .filter_map(|(index, environment)| {
-                Some((
-                    index,
-                    EnvironmentWorkspaceKey {
-                        environment_id: environment.environment_id.clone(),
-                        cwd: environment.cwd().to_abs_path().ok()?,
-                        remote: environment.environment.is_remote(),
-                    },
-                ))
-            })
-            .collect::<Vec<_>>();
+        let generation = environments.generation;
+        let (Some(environment), Some(fs)) = (
+            environments.primary(),
+            environments.primary_host_path_filesystem(),
+        ) else {
+            return GitWorkspaceSnapshot {
+                environment_generation: generation,
+                entry: None,
+            };
+        };
         let key = RootCacheKey {
-            environment_generation: environments.generation,
-            environments: environment_candidates
-                .iter()
-                .map(|(_, environment)| environment.clone())
-                .collect(),
+            environment_generation: generation,
+            workspace: EnvironmentWorkspaceKey {
+                environment_id: environment.environment_id.clone(),
+                cwd: environment.native_cwd().clone(),
+            },
         };
-        let cacheable = environments.starting.is_empty()
-            && !key
-                .environments
-                .iter()
-                .any(|environment| environment.remote);
-        let dependencies = if cacheable {
-            snapshot_root_dependencies(key.environments.clone()).await
-        } else {
-            None
-        };
-
+        let dependencies = snapshot_root_dependencies(key.workspace.cwd.clone()).await;
         if let Some(dependencies) = dependencies.as_ref() {
             let state = self.state.lock().await;
-            if let Some(entry) = state.root.as_ref()
-                && entry.key == key
-                && entry.dependencies == *dependencies
+            if let Some(cached) = state.root.as_ref()
+                && cached.key == key
+                && cached.dependencies == *dependencies
             {
                 return GitWorkspaceSnapshot {
-                    environment_generation: key.environment_generation,
-                    primary_environment_id,
-                    entries: entry.entries.clone(),
+                    environment_generation: generation,
+                    entry: Some(cached.entry.clone()),
                 };
             }
         }
 
-        let mut root_resolutions = Vec::with_capacity(environment_candidates.len());
-        for (environment_index, key_environment) in environment_candidates.iter().cloned() {
-            let environment = environments.turn_environments[environment_index].clone();
-            let project_discovery = project_discovery.cloned();
-            let metrics = metrics.cloned();
-            root_resolutions.push(async move {
-                let fs = environment.environment.get_filesystem();
-                let repo_root = if let Some(repo_root) = matching_checkout_root(
-                    project_discovery.as_ref(),
-                    &key_environment,
-                    fs.as_ref(),
-                    metrics.as_ref(),
-                )
-                .await
-                {
-                    Some(repo_root)
-                } else {
-                    get_git_repo_root_with_fs(fs.as_ref(), &key_environment.cwd).await
-                };
-                GitWorkspaceEntry {
-                    environment_id: key_environment.environment_id.clone(),
-                    cwd: key_environment.cwd.clone(),
-                    repo_root,
-                    remote: key_environment.remote,
-                }
-            });
-        }
-        let entries = resolve_roots_in_order(root_resolutions).await;
-
+        let cwd = &key.workspace.cwd;
+        let repo_root =
+            match matching_checkout_root(project_discovery, cwd, fs.as_ref(), metrics).await {
+                Some(root) => Some(root),
+                None => get_git_repo_root_with_fs(fs.as_ref(), cwd).await,
+            };
+        let entry = GitWorkspaceEntry {
+            environment_id: key.workspace.environment_id.clone(),
+            cwd: cwd.clone(),
+            repo_root,
+        };
         if let Some(before_dependencies) = dependencies {
-            let after_dependencies = snapshot_root_dependencies(key.environments.clone()).await;
+            let after_dependencies = snapshot_root_dependencies(cwd.clone()).await;
             if after_dependencies.as_ref() == Some(&before_dependencies) {
                 self.state.lock().await.root = Some(RootCacheEntry {
-                    key: key.clone(),
+                    key,
                     dependencies: before_dependencies,
-                    entries: entries.clone(),
+                    entry: entry.clone(),
                 });
             }
         }
 
         GitWorkspaceSnapshot {
-            environment_generation: key.environment_generation,
-            primary_environment_id,
-            entries,
+            environment_generation: generation,
+            entry: Some(entry),
         }
     }
 
-    /// Root identity for closed input-determined receipts, not source freshness
-    /// or authority to reuse execution results.
+    /// Workspace root identity for native command attempt keys, not source
+    /// freshness or authority to reuse execution results.
     pub(crate) async fn command_receipt_workspace_identity(&self, cwd: &Path) -> Option<WorkspaceEvidenceIdentity> {
         let root = self.resolve_workspace_root(cwd).await.ok()?;
         Some(WorkspaceEvidenceIdentity {
@@ -376,47 +321,17 @@ impl GitWorkspaceCache {
         })
     }
 }
-async fn collect_workspace_work_in_order<T>(
-    work: impl IntoIterator<Item = impl Future<Output = T> + Send>,
-    concurrency: usize,
-) -> Vec<T> {
-    // Delivery order is not an execution dependency. An ordered buffer keeps
-    // completed siblings in its admission window until its oldest item ends.
-    // No tasks are spawned here: cancellation still drops owned futures, and
-    // callers retain their existing blocking-worker cancellation controls.
-    let mut results = futures::stream::iter(
-        work.into_iter()
-            .enumerate()
-            .map(|(index, future)| async move { (index, future.await) }),
-    )
-    .buffer_unordered(concurrency)
-    .collect::<Vec<_>>()
-    .await;
-    results.sort_unstable_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, value)| value).collect()
-}
-
-async fn resolve_roots_in_order<T>(
-    resolutions: impl IntoIterator<Item = impl Future<Output = T> + Send>,
-) -> Vec<T> {
-    collect_workspace_work_in_order(resolutions, ROOT_DISCOVERY_CONCURRENCY).await
-}
-
 async fn matching_checkout_root(
     project_discovery: Option<&ProjectDiscoveryContext>,
-    environment: &EnvironmentWorkspaceKey,
+    cwd: &AbsolutePathBuf,
     fs: &dyn ExecutorFileSystem,
     metrics: Option<&MetricsClient>,
 ) -> Option<AbsolutePathBuf> {
-    if environment.remote {
-        record_project_discovery_reuse(metrics, "git", "miss", "remote_environment");
-        return None;
-    }
     let Some(discovery) = project_discovery else {
         record_project_discovery_reuse(metrics, "git", "miss", "context_unavailable");
         return None;
     };
-    if !discovery.matches_cwd(&environment.cwd) {
+    if !discovery.matches_cwd(cwd) {
         record_project_discovery_reuse(metrics, "git", "miss", "cwd_mismatch");
         return None;
     }
@@ -424,14 +339,10 @@ async fn matching_checkout_root(
         record_project_discovery_reuse(metrics, "git", "miss", "checkout_root_unavailable");
         return None;
     };
-    if !environment
-        .cwd
-        .as_path()
-        .starts_with(checkout_root.as_path())
-    {
+    if !cwd.as_path().starts_with(checkout_root.as_path()) {
         return None;
     }
-    for ancestor in environment.cwd.as_path().ancestors() {
+    for ancestor in cwd.as_path().ancestors() {
         if ancestor == checkout_root.as_path() {
             break;
         }
@@ -488,35 +399,21 @@ fn record_project_discovery_reuse(
     }
 }
 
-async fn snapshot_root_dependencies(
-    environments: Vec<EnvironmentWorkspaceKey>,
-) -> Option<Vec<DependencyFingerprint>> {
-    tokio::task::spawn_blocking(move || root_dependencies(&environments))
+async fn snapshot_root_dependencies(cwd: AbsolutePathBuf) -> Option<Vec<DependencyFingerprint>> {
+    tokio::task::spawn_blocking(move || root_dependencies(&cwd))
         .await
         .ok()
         .flatten()
 }
 
-fn root_dependencies(
-    environments: &[EnvironmentWorkspaceKey],
-) -> Option<Vec<DependencyFingerprint>> {
+fn root_dependencies(cwd: &AbsolutePathBuf) -> Option<Vec<DependencyFingerprint>> {
     let mut dependencies = Vec::new();
-    let mut observed = HashMap::new();
-    for environment in environments {
-        for ancestor in environment.cwd.ancestors() {
-            let path = ancestor.join(".git").into_path_buf();
-            let exists = if let Some(exists) = observed.get(&path) {
-                *exists
-            } else {
-                let dependency = dependency_fingerprint(path.clone())?;
-                let exists = !matches!(dependency.state, DependencyState::Missing);
-                observed.insert(path, exists);
-                dependencies.push(dependency);
-                exists
-            };
-            if exists {
-                break;
-            }
+    for ancestor in cwd.ancestors() {
+        let dependency = dependency_fingerprint(ancestor.join(".git").into_path_buf())?;
+        let exists = !matches!(dependency.state, DependencyState::Missing);
+        dependencies.push(dependency);
+        if exists {
+            break;
         }
     }
     Some(dependencies)

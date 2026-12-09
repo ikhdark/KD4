@@ -1,36 +1,25 @@
-use codex_connectors::AppInfo;
 use codex_protocol::approvals::ElicitationRequest;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::DiscoverableTool;
-use crate::DiscoverableToolAction;
-use crate::DiscoverableToolType;
+use crate::DiscoverablePluginInfo;
 
 pub const REQUEST_PLUGIN_INSTALL_APPROVAL_KIND_VALUE: &str = "tool_suggestion";
 pub const REQUEST_PLUGIN_INSTALL_PERSIST_KEY: &str = "persist";
 pub const REQUEST_PLUGIN_INSTALL_PERSIST_ALWAYS_VALUE: &str = "always";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequestPluginInstallArgs {
-    pub tool_type: DiscoverableToolType,
-    #[serde(default = "default_install_action")]
-    pub action_type: DiscoverableToolAction,
     pub tool_id: String,
     pub suggest_reason: String,
-}
-
-fn default_install_action() -> DiscoverableToolAction {
-    DiscoverableToolAction::Install
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct RequestPluginInstallResult {
     pub completed: bool,
     pub user_confirmed: bool,
-    pub tool_type: DiscoverableToolType,
-    pub action_type: DiscoverableToolAction,
     pub tool_id: String,
     pub tool_name: String,
     pub suggest_reason: String,
@@ -40,22 +29,18 @@ pub struct RequestPluginInstallResult {
 pub struct RequestPluginInstallMeta<'a> {
     pub codex_approval_kind: &'static str,
     pub persist: &'static str,
-    pub tool_type: DiscoverableToolType,
-    pub suggest_type: DiscoverableToolAction,
+    pub tool_type: &'static str,
+    pub suggest_type: &'static str,
     pub suggest_reason: &'a str,
     pub tool_id: &'a str,
     pub tool_name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub install_url: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_plugin_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub app_connector_ids: Option<&'a [String]>,
 }
 
 pub fn build_request_plugin_install_elicitation_request(
     suggest_reason: &str,
-    tool: &DiscoverableTool,
+    tool: &DiscoverablePluginInfo,
 ) -> ElicitationRequest {
     let message = suggest_reason.to_string();
 
@@ -72,63 +57,18 @@ pub fn build_request_plugin_install_elicitation_request(
     }
 }
 
-pub fn all_requested_connectors_picked_up(
-    expected_connector_ids: &[String],
-    accessible_connectors: &[AppInfo],
-) -> bool {
-    if expected_connector_ids.len() <= 1 {
-        return expected_connector_ids.iter().all(|connector_id| {
-            verified_connector_install_completed(connector_id, accessible_connectors)
-        });
-    }
-    // Index only requested IDs, preserving the single-ID helper's first-match semantics.
-    let mut remaining: std::collections::HashSet<&str> =
-        expected_connector_ids.iter().map(String::as_str).collect();
-    for connector in accessible_connectors {
-        if remaining.remove(connector.id.as_str()) {
-            if !connector.is_accessible {
-                return false;
-            }
-            if remaining.is_empty() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-pub fn verified_connector_install_completed(
-    tool_id: &str,
-    accessible_connectors: &[AppInfo],
-) -> bool {
-    accessible_connectors
-        .iter()
-        .find(|connector| connector.id == tool_id)
-        .is_some_and(|connector| connector.is_accessible)
-}
-
 fn build_request_plugin_install_meta<'a>(
     suggest_reason: &'a str,
-    tool: &'a DiscoverableTool,
+    tool: &'a DiscoverablePluginInfo,
 ) -> RequestPluginInstallMeta<'a> {
-    let (tool_type, remote_plugin_id, app_connector_ids) = match tool {
-        DiscoverableTool::Connector(_) => (DiscoverableToolType::Connector, None, None),
-        DiscoverableTool::Plugin(plugin) => (
-            DiscoverableToolType::Plugin,
-            plugin.remote_plugin_id.as_deref(),
-            Some(plugin.app_connector_ids.as_slice()),
-        ),
-    };
     RequestPluginInstallMeta {
         codex_approval_kind: REQUEST_PLUGIN_INSTALL_APPROVAL_KIND_VALUE,
         persist: REQUEST_PLUGIN_INSTALL_PERSIST_ALWAYS_VALUE,
-        tool_type,
-        suggest_type: DiscoverableToolAction::Install,
+        tool_type: "plugin",
+        suggest_type: "install",
         suggest_reason,
         tool_id: tool.id(),
         tool_name: tool.name(),
-        install_url: tool.install_url(),
-        remote_plugin_id,
-        app_connector_ids,
+        remote_plugin_id: tool.remote_plugin_id.as_deref(),
     }
 }

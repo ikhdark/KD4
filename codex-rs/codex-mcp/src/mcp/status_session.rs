@@ -6,16 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 
-use codex_config::McpServerAuth;
-use codex_config::McpServerTransportConfig;
+use codex_config::McpServerConfig;
 use tokio::sync::Mutex;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
 
-use super::CodexAppsToolsCache;
-use super::EffectiveMcpServer;
 use super::McpConfig;
 use super::McpConnectionManager;
 use super::McpRuntimeContext;
@@ -63,7 +60,7 @@ pub(super) struct StatusKey {
     peer: u64,
     auth_revision: u64,
     pub(super) server: String,
-    definition: EffectiveMcpServer,
+    definition: McpServerConfig,
     codex_home: PathBuf,
     program: PathBuf,
     program_modified: SystemTime,
@@ -75,23 +72,15 @@ pub(super) struct StatusKey {
 
 pub(super) async fn eligible_status_key(
     config: &McpConfig,
-    servers: &HashMap<String, EffectiveMcpServer>,
+    servers: &HashMap<String, McpServerConfig>,
     request: &McpStatusSessionRequest,
 ) -> Option<StatusKey> {
     if !request.is_current() {
         return None;
     }
     let (server, definition, command) = servers.iter().filter_map(|(name, server)| {
-        let config = server.config();
-        let McpServerTransportConfig::Stdio { command, .. } = &config.transport else {
-            return None;
-        };
-        (server.enabled()
-            && !server.is_host_owned_apps()
-            && config.is_local_environment()
-            && matches!(config.auth, McpServerAuth::OAuth)
-            && Path::new(command).is_absolute())
-            .then_some((name, server, command))
+        (server.enabled && Path::new(&server.command).is_absolute())
+            .then_some((name, server, &server.command))
     }).min_by_key(|(name, _, _)| *name)?;
     let program = tokio::fs::canonicalize(command).await.ok()?;
     let metadata = tokio::fs::metadata(&program).await.ok()?;
@@ -142,17 +131,14 @@ impl McpStatusSessionCache {
         config: &McpConfig,
         submit_id: String,
         runtime_context: McpRuntimeContext,
-        cache: CodexAppsToolsCache,
         detail: McpSnapshotDetail,
         selected: &[String],
         request: McpStatusSessionRequest,
     ) -> McpServerStatusSnapshot {
         collect_mcp_server_status_snapshot_impl(
             config,
-            None,
             submit_id,
             runtime_context,
-            cache,
             detail,
             Some(selected),
             Some((self, request)),

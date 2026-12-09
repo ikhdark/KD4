@@ -6,11 +6,7 @@ use std::collections::HashMap;
 /// Explicit call IDs only. The live recorder uses this before dispatch.
 pub fn identity(item: &ResponseItem) -> Option<(u8, bool, &str)> {
     match item {
-        ResponseItem::FunctionCall { call_id, .. }
-        | ResponseItem::LocalShellCall {
-            call_id: Some(call_id),
-            ..
-        } => Some((0, true, call_id)),
+        ResponseItem::FunctionCall { call_id, .. } => Some((0, true, call_id)),
         ResponseItem::FunctionCallOutput { call_id, .. } => Some((0, false, call_id)),
         ResponseItem::CustomToolCall { call_id, .. } => Some((1, true, call_id)),
         ResponseItem::CustomToolCallOutput { call_id, .. } => Some((1, false, call_id)),
@@ -26,22 +22,9 @@ pub fn identity(item: &ResponseItem) -> Option<(u8, bool, &str)> {
     }
 }
 
-/// A historical shell call was dispatched under `call_id.or(id)`. The item
-/// ID was used verbatim; it was not normalized or required to be nonempty.
-pub(crate) fn legacy_local_shell_item_id(item: &ResponseItem) -> Option<&str> {
-    match item {
-        ResponseItem::LocalShellCall {
-            id,
-            call_id: None,
-            ..
-        } => id.as_deref(),
-        _ => None,
-    }
-}
-
 /// Identity for read-only history matching, not admission of new tool calls.
 pub fn history_identity(item: &ResponseItem) -> Option<(u8, bool, &str)> {
-    identity(item).or_else(|| legacy_local_shell_item_id(item).map(|id| (0, true, id)))
+    identity(item)
 }
 
 pub fn set_call_id(item: &mut ResponseItem, value: String) {
@@ -58,9 +41,6 @@ pub fn set_call_id(item: &mut ResponseItem, value: String) {
             call_id: Some(call_id),
             ..
         } => *call_id = value,
-        ResponseItem::LocalShellCall { id, call_id, .. } if call_id.is_some() || id.is_some() => {
-            *call_id = Some(value);
-        }
         _ => {}
     }
 }
@@ -68,19 +48,6 @@ pub fn set_call_id(item: &mut ResponseItem, value: String) {
 /// An output closes only a unique preceding unmatched call of the same kind.
 /// A duplicate outstanding legacy ID is ambiguous, never evidence of success.
 pub fn pairs(items: &[ResponseItem]) -> Vec<Option<usize>> {
-    pairs_by_identity(items, history_identity)
-}
-
-/// Current-turn durable recovery must not treat a legacy item ID as a live
-/// tool-dispatch key.
-pub(crate) fn explicit_pairs(items: &[ResponseItem]) -> Vec<Option<usize>> {
-    pairs_by_identity(items, identity)
-}
-
-fn pairs_by_identity(
-    items: &[ResponseItem],
-    identity: fn(&ResponseItem) -> Option<(u8, bool, &str)>,
-) -> Vec<Option<usize>> {
     let mut pending = HashMap::new();
     let mut pairs = vec![None; items.len()];
     for (index, item) in items.iter().enumerate() {

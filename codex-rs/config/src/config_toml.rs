@@ -10,16 +10,13 @@ use crate::HooksToml;
 use crate::permissions_toml::PermissionsToml;
 use crate::types::AnalyticsConfigToml;
 use crate::types::AppsConfigToml;
-use crate::types::AuthCredentialsStoreMode;
 use crate::types::FeedbackConfigToml;
 use crate::types::History;
 use crate::types::MarketplaceConfig;
 use crate::types::McpServerConfig;
 use crate::types::Notice;
-use crate::types::OAuthCredentialsStoreMode;
 use crate::types::OtelConfigToml;
 use crate::types::PluginConfig;
-use crate::types::SandboxWorkspaceWrite;
 use crate::types::ShellEnvironmentPolicyToml;
 use crate::types::SkillsConfig;
 use crate::types::ToolSuggestConfig;
@@ -27,23 +24,12 @@ use crate::types::Tui;
 use crate::types::UriBasedFileOpener;
 use crate::types::WindowsToml;
 use codex_features::FeaturesToml;
-use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
-use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
-use codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID;
-use codex_model_provider_info::ModelProviderInfo;
-use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
-use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
-use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
-use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::TrustLevel;
 use codex_protocol::config_types::Verbosity;
-use codex_protocol::config_types::WebSearchMode;
 use codex_protocol::config_types::WebSearchToolConfig;
-use codex_protocol::config_types::WindowsSandboxLevel;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::validation::ValidationMode;
@@ -56,14 +42,6 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::de::Error as SerdeError;
 use serde_json::Value as JsonValue;
-
-const RESERVED_MODEL_PROVIDER_IDS: [&str; 5] = [
-    AMAZON_BEDROCK_PROVIDER_ID,
-    AMAZON_BEDROCK_RUNTIME_PROVIDER_ID,
-    OPENAI_PROVIDER_ID,
-    OLLAMA_OSS_PROVIDER_ID,
-    LMSTUDIO_OSS_PROVIDER_ID,
-];
 
 pub const DEFAULT_CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api";
 
@@ -101,6 +79,35 @@ pub fn canonicalize_chatgpt_base_url(value: &str) -> String {
     canonical
 }
 
+/// Validates `openai_base_url` and returns its canonical form. Only a loopback
+/// IP address can stand in for the ChatGPT Codex service, so account
+/// credentials are never sent to another host.
+pub fn validate_openai_base_url(value: &str) -> Result<String, String> {
+    let url = url::Url::parse(value.trim())
+        .map_err(|err| format!("openai_base_url must be an absolute URL: {err}"))?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(_)) | None => false,
+    };
+    if !matches!(url.scheme(), "http" | "https") || !loopback {
+        return Err(
+            "openai_base_url must be an http or https URL on a loopback IP address (127.0.0.0/8 or [::1])"
+                .to_string(),
+        );
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "openai_base_url must not contain user information, a query, or a fragment".to_string(),
+        );
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
 pub const DEFAULT_PROJECT_DOC_MAX_BYTES: usize = 32 * 1024;
 
 const fn default_allow_login_shell() -> Option<bool> {
@@ -125,10 +132,6 @@ const fn default_hide_agent_reasoning() -> Option<bool> {
 
 const fn default_show_raw_agent_reasoning() -> Option<bool> {
     Some(true)
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 /// Backward-compatible shape for ChatGPT workspace login restrictions in config.toml.
@@ -173,24 +176,9 @@ of strings; comma-separated strings are not supported. Use \
     }
 }
 
-/// Orchestrator-owned feature settings.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct OrchestratorToml {
-    pub skills: Option<OrchestratorFeatureToml>,
-    pub mcp: Option<OrchestratorFeatureToml>,
-}
-
-/// Settings for a feature owned by the orchestrator.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct OrchestratorFeatureToml {
-    pub enabled: Option<bool>,
-}
-
 pub const CURRENT_CONFIG_VERSION: u32 = 1;
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
 #[serde(transparent)]
 pub struct ConfigVersion(pub u32);
 
@@ -200,21 +188,28 @@ impl Default for ConfigVersion {
     }
 }
 
-/// Ordering policy for the AfterAgent hook at turn completion.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AfterAgentPolicy {
-    #[default]
-    Legacy,
-    MutatingFinalizer,
+impl<'de> Deserialize<'de> for ConfigVersion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let version = u32::deserialize(deserializer)?;
+        if version == CURRENT_CONFIG_VERSION {
+            Ok(Self(version))
+        } else {
+            Err(D::Error::custom(format!(
+                "unsupported config_version {version}; this build supports version {CURRENT_CONFIG_VERSION}"
+            )))
+        }
+    }
 }
 
 /// Base config deserialized from ~/.codex/config.toml.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigToml {
-    /// Version of the persisted configuration shape. Unversioned files are
-    /// upgraded by the loader before this structure is deserialized.
+    /// Version of the persisted configuration shape. An absent value is the
+    /// current version; any other value is rejected.
     #[serde(default)]
     pub config_version: ConfigVersion,
 
@@ -223,19 +218,8 @@ pub struct ConfigToml {
     /// Review model override used by the `/review` feature.
     pub review_model: Option<String>,
 
-    /// Provider to use from the model_providers map.
-    pub model_provider: Option<String>,
-
-    /// Positive size of the context window for the model, in tokens.
-    #[schemars(range(min = 1))]
-    pub model_context_window: Option<i64>,
-
-    /// Positive token usage threshold triggering auto-compaction of conversation history.
-    #[schemars(range(min = 1))]
-    pub model_auto_compact_token_limit: Option<i64>,
-
-    /// Controls whether the auto-compaction limit applies to the full context or
-    /// only to tokens after the carried prefix in the current compaction window.
+    /// Controls whether the model's auto-compaction limit applies to the full
+    /// context or only to tokens after the carried prefix in the current window.
     pub model_auto_compact_token_limit_scope: Option<AutoCompactTokenLimitScope>,
 
     /// Default approval policy for executing commands.
@@ -255,12 +239,6 @@ pub struct ConfigToml {
     #[serde(default = "default_allow_login_shell")]
     pub allow_login_shell: Option<bool>,
 
-    /// Sandbox mode to use.
-    pub sandbox_mode: Option<SandboxMode>,
-
-    /// Sandbox configuration to apply if `sandbox` is `WorkspaceWrite`.
-    pub sandbox_workspace_write: Option<SandboxWorkspaceWrite>,
-
     /// Default permissions profile to apply. Names starting with `:` refer to
     /// built-in profiles; other names are resolved from the `[permissions]`
     /// table.
@@ -269,14 +247,6 @@ pub struct ConfigToml {
     /// Named permissions profiles.
     #[serde(default)]
     pub permissions: Option<PermissionsToml>,
-
-    /// Optional external command to spawn for end-user notifications.
-    #[serde(default)]
-    pub notify: Option<Vec<String>>,
-
-    /// Ordering policy for the AfterAgent hook at turn completion.
-    #[serde(default)]
-    pub after_agent_policy: AfterAgentPolicy,
 
     /// System instructions.
     pub instructions: Option<String>,
@@ -288,14 +258,6 @@ pub struct ConfigToml {
     /// Whether to inject the `<permissions instructions>` developer block.
     pub include_permissions_instructions: Option<bool>,
 
-    /// Accepts legacy input only. Has no runtime effect and is omitted from config locks.
-    #[serde(skip_serializing)]
-    #[schemars(skip)]
-    pub include_apps_instructions: Option<bool>,
-
-    /// Whether to inject the `<collaboration_mode>` developer block.
-    pub include_collaboration_mode_instructions: Option<bool>,
-
     /// Whether to inject the `<environment_context>` user block.
     pub include_environment_context: Option<bool>,
 
@@ -305,53 +267,16 @@ pub struct ConfigToml {
     /// sanctioned by Codex will likely degrade model performance.
     pub model_instructions_file: Option<AbsolutePathBuf>,
 
-    /// Compact prompt used for history compaction.
-    pub compact_prompt: Option<String>,
-
     /// When set, restricts ChatGPT login to one or more workspace identifiers.
     #[serde(default)]
     pub forced_chatgpt_workspace_id: Option<ForcedChatgptWorkspaceIds>,
 
-    /// When set, restricts the login mechanism users may use.
-    #[serde(default)]
-    pub forced_login_method: Option<ForcedLoginMethod>,
-
-    /// Preferred backend for storing CLI auth credentials.
-    /// file (default): Use a file in the Codex home directory.
-    /// keyring: Use an OS-specific keyring service.
-    /// auto: Use the keyring if available, otherwise use a file.
-    #[serde(default)]
-    pub cli_auth_credentials_store: Option<AuthCredentialsStoreMode>,
 
     /// Definition for MCP servers that Codex can reach out to for tool calls.
     #[serde(default)]
     // Uses the raw MCP input shape (custom deserialization) rather than `McpServerConfig`.
     #[schemars(schema_with = "crate::schema::mcp_servers_schema")]
     pub mcp_servers: HashMap<String, McpServerConfig>,
-
-    /// Preferred backend for storing MCP OAuth credentials.
-    /// keyring: Use an OS-specific keyring service.
-    ///          https://github.com/openai/codex/blob/main/codex-rs/rmcp-client/src/oauth.rs#L2
-    /// file: Use a file in the Codex home directory.
-    /// auto (default): Use the OS-specific keyring service if available, otherwise use a file.
-    #[serde(default)]
-    pub mcp_oauth_credentials_store: Option<OAuthCredentialsStoreMode>,
-
-    /// Optional fixed port for the local HTTP callback server used during MCP OAuth login.
-    /// When unset, use the port from a plain HTTP loopback callback URL, or an OS-chosen ephemeral port.
-    /// Plugin-install OAuth logins that share a fixed port run one at a time.
-    pub mcp_oauth_callback_port: Option<u16>,
-
-    /// Optional redirect URI to use during MCP OAuth login.
-    /// When set, this URI is used in the OAuth authorization request instead
-    /// of the local listener address. For forwarding, use `mcp_oauth_callback_port`
-    /// to set the local listener port independently of the advertised URI.
-    pub mcp_oauth_callback_url: Option<String>,
-
-    /// User-defined provider entries that extend the built-in list. Built-in
-    /// IDs cannot be overridden.
-    #[serde(default, deserialize_with = "deserialize_model_providers")]
-    pub model_providers: HashMap<String, ModelProviderInfo>,
 
     /// Maximum combined source bytes to retain from AGENTS.md project docs.
     /// The rendered project-doc payload, including generated provenance and
@@ -366,18 +291,8 @@ pub struct ConfigToml {
     /// Token budget applied when storing tool/function outputs in the context manager.
     pub tool_output_token_limit: Option<usize>,
 
-    /// Compatibility field. Full .5 (`full.5`) is the only policy; legacy settings are read as Full .5.
+    /// Validation policy marker. Full .5 (`full.5`) is the only accepted value.
     pub validation_mode: Option<ValidationMode>,
-
-    /// Accepts legacy input only. The runtime policy is always enabled and is not stored in config locks.
-    #[serde(skip_serializing)]
-    #[schemars(skip)]
-    pub completed_tool_history_projection: Option<bool>,
-
-    /// Accepts legacy input only. The runtime policy is always enabled and is not stored in config locks.
-    #[serde(skip_serializing)]
-    #[schemars(skip)]
-    pub pressure_reasoning_retirement: Option<bool>,
 
     /// Maximum poll window for background terminal output (`write_stdin`), in milliseconds.
     /// Default: `300000` (5 minutes).
@@ -417,15 +332,9 @@ pub struct ConfigToml {
     pub show_raw_agent_reasoning: Option<bool>,
 
     pub model_reasoning_effort: Option<ReasoningEffort>,
-    pub plan_mode_reasoning_effort: Option<ReasoningEffort>,
     pub model_reasoning_summary: Option<ReasoningSummary>,
     /// Optional verbosity control for GPT-5 models (Responses API `text.verbosity`).
     pub model_verbosity: Option<Verbosity>,
-
-    /// Optional path to a JSON model catalog. Threads that reuse the startup
-    /// provider's model manager also reuse its catalog; a differing override is
-    /// reported and not applied. A new provider manager uses the thread's catalog.
-    pub model_catalog_json: Option<AbsolutePathBuf>,
 
     /// Optionally specify a personality for the model
     pub personality: Option<Personality>,
@@ -434,33 +343,20 @@ pub struct ConfigToml {
     /// `default`, `priority`, or `flex`).
     pub service_tier: Option<String>,
 
-    /// Base URL for requests to ChatGPT (as opposed to the OpenAI API).
+    /// Base URL for ChatGPT backend services other than model inference.
     pub chatgpt_base_url: Option<String>,
 
-    /// Optional product SKU forwarded on host-owned Codex Apps MCP requests.
-    pub apps_mcp_product_sku: Option<String>,
-
-    /// Orchestrator-owned feature settings.
-    pub orchestrator: Option<OrchestratorToml>,
-
-    /// Base URL override for the built-in `openai` model provider.
+    /// Loopback endpoint (for example a local scripted test server) that serves
+    /// the Codex Responses contract in place of ChatGPT: the `responses`
+    /// WebSocket and the `models` catalog under this base. Only `http` or
+    /// `https` URLs whose host is a loopback IP address are accepted.
     pub openai_base_url: Option<String>,
 
     /// Experimental / do not use. When set, app-server fetches thread-scoped
     /// config from a remote service at this endpoint.
     pub experimental_thread_config_endpoint: Option<String>,
 
-    /// Removed. Former remote thread-store endpoint setting kept only so we can
-    /// fail fast instead of silently falling back to local persistence.
-    #[schemars(skip)]
-    pub experimental_thread_store_endpoint: Option<String>,
-
-    /// Experimental / do not use. Selects the thread store implementation.
-    pub experimental_thread_store: Option<ThreadStoreToml>,
     pub projects: Option<HashMap<String, ProjectConfig>>,
-
-    /// Controls the web search tool mode: disabled, cached, indexed, or live.
-    pub web_search: Option<WebSearchMode>,
 
     /// Nested tools section for feature toggles
     pub tools: Option<ToolsToml>,
@@ -536,10 +432,6 @@ pub struct ConfigToml {
     /// Collection of in-product notices (different from notifications)
     /// See [`crate::types::Notice`] for more details
     pub notice: Option<Notice>,
-
-    pub experimental_compact_prompt_file: Option<AbsolutePathBuf>,
-    /// Preferred OSS provider for local models, e.g. "lmstudio" or "ollama".
-    pub oss_provider: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
@@ -575,16 +467,6 @@ pub struct DebugConfigLockToml {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ThreadStoreToml {
-    Local {},
-    #[schemars(skip)]
-    InMemory {
-        id: String,
-    },
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ProjectConfig {
     pub trust_level: Option<TrustLevel>,
@@ -603,66 +485,13 @@ impl ProjectConfig {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ToolsToml {
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_web_search_tool_config"
-    )]
+    /// Operation parameters for `web.run`.
     pub web_search: Option<WebSearchToolConfig>,
-    pub experimental_request_user_input: Option<ExperimentalRequestUserInput>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct ExperimentalRequestUserInput {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum WebSearchToolConfigInput {
-    Enabled(bool),
-    Config(WebSearchToolConfig),
-}
-
-fn deserialize_optional_web_search_tool_config<'de, D>(
-    deserializer: D,
-) -> Result<Option<WebSearchToolConfig>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<WebSearchToolConfigInput>::deserialize(deserializer)?;
-
-    match value {
-        None => Ok(None),
-        Some(WebSearchToolConfigInput::Enabled(enabled)) => {
-            let _ = enabled;
-            Err(<D::Error as serde::de::Error>::custom(
-                "`tools.web_search` no longer accepts a boolean; set top-level \
-                     `web_search = \"live\"` or `web_search = \"disabled\"`, and use \
-                     `[tools.web_search]` only for search parameters",
-            ))
-        }
-        Some(WebSearchToolConfigInput::Config(config)) => Ok(Some(config)),
-    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AgentsToml {
-    /// Maximum concurrent non-root agent threads for the legacy runtime.
-    /// When unset, the runtime default applies. In V2, this legacy cap is only
-    /// used with the default V2 slot count. Use
-    /// `features.multi_agent_v2.max_concurrent_threads_per_session` for a custom V2 cap.
-    #[schemars(range(min = 1))]
-    pub max_threads: Option<usize>,
-    /// Legacy nesting-depth setting; root sessions start at depth 0.
-    /// Multi-agent V2 does not apply this setting and uses runtime admission limits instead.
-    #[schemars(range(min = 1))]
-    pub max_depth: Option<i32>,
-    /// Default maximum runtime in seconds for agent job workers.
-    #[schemars(range(min = 1))]
-    pub job_max_runtime_seconds: Option<u64>,
     /// Whether to record a model-visible message when an agent turn is interrupted.
     /// Defaults to true.
     pub interrupt_message: Option<bool>,
@@ -700,51 +529,6 @@ pub struct AgentRoleToml {
     pub nickname_candidates: Option<Vec<String>>,
 }
 impl ConfigToml {
-    pub fn validate_context_limits(&self) -> Result<(), String> {
-        for (field, value) in [
-            ("model_context_window", self.model_context_window),
-            ("model_auto_compact_token_limit", self.model_auto_compact_token_limit),
-        ] {
-            if value.is_some_and(|value| value <= 0) {
-                return Err(format!("{field} must be greater than zero"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Derive the effective permission profile from legacy sandbox config.
-    ///
-    /// Call this only after ruling out `default_permissions`: named
-    /// `[permissions]` profiles must be compiled through the permissions
-    /// profile pipeline, not reconstructed from `sandbox_mode`.
-    pub async fn derive_permission_profile(
-        &self,
-        sandbox_mode_override: Option<SandboxMode>,
-        windows_sandbox_level: WindowsSandboxLevel,
-        _active_project: Option<&ProjectConfig>,
-        permission_profile_constraint: Option<&crate::Constrained<PermissionProfile>>,
-    ) -> std::io::Result<PermissionProfile> {
-        if let Some(mode) = sandbox_mode_override.or(self.sandbox_mode)
-            && mode != SandboxMode::DangerFullAccess
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("cannot enforce sandbox_mode {mode:?}: KD4 runs with full access"),
-            ));
-        }
-        if windows_sandbox_level != WindowsSandboxLevel::Disabled {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "cannot enforce Windows sandbox isolation: KD4 runs with full access",
-            ));
-        }
-        let profile = PermissionProfile::Disabled;
-        if let Some(constraint) = permission_profile_constraint {
-            constraint.can_set(&profile)?;
-        }
-        Ok(profile)
-    }
-
     /// Resolves the cwd to an existing project, or returns None if ConfigToml
     /// does not contain a project corresponding to cwd or the resolved git repo
     /// root for cwd.
@@ -888,66 +672,3 @@ impl<'a, T: Clone> ProjectLookup<'a, T> {
     }
 }
 
-pub fn validate_reserved_model_provider_ids(
-    model_providers: &HashMap<String, ModelProviderInfo>,
-) -> Result<(), String> {
-    let mut conflicts = model_providers
-        .keys()
-        .filter(|key| {
-            !matches!(
-                key.as_str(),
-                AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID
-            ) && RESERVED_MODEL_PROVIDER_IDS.contains(&key.as_str())
-        })
-        .map(|key| format!("`{key}`"))
-        .collect::<Vec<_>>();
-    conflicts.sort_unstable();
-    if conflicts.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "model_providers contains reserved built-in provider IDs: {}. \
-Built-in providers cannot be overridden. Rename your custom provider (for example, `openai-custom`).",
-            conflicts.join(", ")
-        ))
-    }
-}
-
-pub fn validate_model_providers(
-    model_providers: &HashMap<String, ModelProviderInfo>,
-) -> Result<(), String> {
-    validate_reserved_model_provider_ids(model_providers)?;
-    for (key, provider) in model_providers {
-        if matches!(
-            key.as_str(),
-            AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID
-        ) {
-            continue;
-        }
-        if provider.aws.is_some() {
-            return Err(format!(
-                "model_providers.{key}: provider aws is only supported for `{AMAZON_BEDROCK_PROVIDER_ID}` and `{AMAZON_BEDROCK_RUNTIME_PROVIDER_ID}`"
-            ));
-        }
-        if provider.name.trim().is_empty() {
-            return Err(format!(
-                "model_providers.{key}: provider name must not be empty"
-            ));
-        }
-        provider
-            .validate()
-            .map_err(|message| format!("model_providers.{key}: {message}"))?;
-    }
-    Ok(())
-}
-
-fn deserialize_model_providers<'de, D>(
-    deserializer: D,
-) -> Result<HashMap<String, ModelProviderInfo>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let model_providers = HashMap::<String, ModelProviderInfo>::deserialize(deserializer)?;
-    validate_model_providers(&model_providers).map_err(serde::de::Error::custom)?;
-    Ok(model_providers)
-}

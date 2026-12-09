@@ -4,7 +4,6 @@ pub(crate) struct ProcessState {
     pub(crate) exit_code: Option<i32>,
     pub(crate) exit_observed_at: Option<std::time::Instant>,
     pub(crate) failure_message: Option<String>,
-    pub(crate) sandbox_denied: bool,
     pub(crate) shutdown: Option<crate::tools::context::ExecShutdownStatus>,
     pub(crate) shutdown_error: Option<String>,
 }
@@ -19,7 +18,6 @@ impl ProcessState {
                     .unwrap_or_else(std::time::Instant::now),
             ),
             failure_message: self.failure_message.clone(),
-            sandbox_denied: self.sandbox_denied,
             shutdown: self.shutdown,
             shutdown_error: self.shutdown_error.clone(),
         }
@@ -31,7 +29,6 @@ impl ProcessState {
             exit_code: self.exit_code,
             exit_observed_at: self.exit_observed_at,
             failure_message: Some(message),
-            sandbox_denied: self.sandbox_denied,
             shutdown: self.shutdown,
             shutdown_error: self.shutdown_error.clone(),
         }

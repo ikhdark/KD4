@@ -11,6 +11,7 @@ use crate::session::SteerInputError;
 use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::session::SessionSettingsUpdate;
+use crate::session::turn_context::TurnContext;
 
 use crate::config::Config;
 use crate::review_prompts::resolve_review_request;
@@ -29,17 +30,15 @@ use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::ReviewRequest;
 use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::WarningEvent;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::request_user_input::RequestUserInputResponse;
-use codex_protocol::user_input::UserInput;
 
 use crate::context_manager::is_user_turn_boundary;
-use codex_protocol::dynamic_tools::DynamicToolResponse;
+use codex_protocol::dynamic_tools::DynamicToolOutcome;
 use codex_protocol::mcp::RequestId as ProtocolRequestId;
 use codex_rmcp_client::ElicitationAction;
 use codex_rmcp_client::ElicitationResponse;
@@ -71,7 +70,7 @@ pub async fn update_thread_settings(
     sub_id: String,
     thread_settings: ThreadSettingsOverrides,
 ) {
-    let updates = thread_settings_update(sess, thread_settings).await;
+    let updates = thread_settings_update(thread_settings);
     match sess.update_settings_durable(&updates).await {
         Ok(msg) => {
             sess.select_reasoning_effort_for_unsampled_turn().await;
@@ -103,16 +102,14 @@ pub async fn update_thread_settings(
     }
 }
 
-async fn thread_settings_update(
-    sess: &Session,
+fn thread_settings_update(
     thread_settings: ThreadSettingsOverrides,
 ) -> SessionSettingsUpdate {
     let ThreadSettingsOverrides {
-        environments,
+        cwd,
         workspace_roots,
         profile_workspace_roots,
         approval_policy,
-        sandbox_policy,
         permission_profile,
         active_permission_profile,
         windows_sandbox_level,
@@ -120,31 +117,18 @@ async fn thread_settings_update(
         effort,
         summary,
         service_tier,
-        collaboration_mode,
         personality,
     } = thread_settings;
-    let collaboration_mode = match collaboration_mode {
-        Some(collaboration_mode) => collaboration_mode,
-        None => {
-            let state = sess.state.lock().await;
-            // Model and reasoning effort live in CollaborationMode settings today, so
-            // partial thread-settings updates refresh those fields on the active mode.
-            state
-                .session_configuration
-                .collaboration_mode
-                .with_updates(model, effort, /*developer_instructions*/ None)
-        }
-    };
     SessionSettingsUpdate {
-        environments,
+        cwd,
         workspace_roots,
         profile_workspace_roots,
         approval_policy,
-        sandbox_policy,
         permission_profile,
         active_permission_profile,
         windows_sandbox_level,
-        collaboration_mode: Some(collaboration_mode),
+        model,
+        reasoning_effort: effort,
         reasoning_summary: summary,
         service_tier,
         personality,
@@ -253,7 +237,7 @@ pub(super) async fn user_input_or_turn_inner(
     };
     let emit_thread_settings_applied = thread_settings != ThreadSettingsOverrides::default();
     let updates = if emit_thread_settings_applied {
-        thread_settings_update(sess, thread_settings).await
+        thread_settings_update(thread_settings)
     } else {
         SessionSettingsUpdate::default()
     };
@@ -335,13 +319,29 @@ pub(super) async fn user_input_or_turn_inner(
         session_configuration.validation_attempts.clear();
     }
 
-    let current_context = sess
+    let current_context = match sess
         .new_turn_from_configuration(
             sub_id.clone(),
             session_configuration,
             final_output_json_schema,
         )
-        .await;
+        .await
+    {
+        Ok(context) => context,
+        Err(error) => {
+            if let Some((permit, admission)) = start_only_admission.take() {
+                drop(permit);
+                let _ = admission.send(Err(error));
+            } else {
+                sess.send_event_raw_without_materializing_rollout(Event {
+                    id: sub_id,
+                    msg: EventMsg::Error(error.to_error_event(None)),
+                })
+                .await;
+            }
+            return;
+        }
+    };
     sess.maybe_emit_model_warnings_for_turn(current_context.as_ref())
         .await;
     if allow_no_prose && current_context.final_output_json_schema.is_none() {
@@ -497,7 +497,9 @@ pub async fn run_user_shell_command(sess: &Arc<Session>, sub_id: String, command
         return;
     }
 
-    let turn_context = sess.new_default_turn_with_sub_id(sub_id).await;
+    let Some(turn_context) = default_turn_or_report(sess, sub_id, CodexErrorInfo::Other).await else {
+        return;
+    };
     sess.spawn_task(
         Arc::clone(&turn_context),
         Vec::new(),
@@ -506,6 +508,7 @@ pub async fn run_user_shell_command(sess: &Arc<Session>, sub_id: String, command
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn resolve_elicitation(
     sess: &Arc<Session>,
     sub_id: String,
@@ -514,6 +517,7 @@ pub async fn resolve_elicitation(
     decision: codex_protocol::approvals::ElicitationAction,
     content: Option<Value>,
     meta: Option<Value>,
+    failure: Option<codex_protocol::approvals::ElicitationReplyFailure>,
 ) {
     let action = match decision {
         codex_protocol::approvals::ElicitationAction::Accept => ElicitationAction::Accept,
@@ -537,8 +541,9 @@ pub async fn resolve_elicitation(
         }
         ProtocolRequestId::Integer(value) => rmcp::model::NumberOrString::Number(value),
     };
+    let reply = failure.map_or(Ok(response), Err);
     if let Err(err) = sess
-        .resolve_elicitation(server_name.clone(), request_id.clone(), response)
+        .resolve_elicitation(server_name.clone(), request_id.clone(), reply)
         .await
     {
         warn!(
@@ -681,7 +686,7 @@ pub async fn dynamic_tool_response(
     sess: &Arc<Session>,
     turn_id: String,
     id: String,
-    response: DynamicToolResponse,
+    response: DynamicToolOutcome,
 ) {
     sess.notify_dynamic_tool_response(&turn_id, &id, response)
         .await;
@@ -704,9 +709,21 @@ async fn compact(
     let result = if admission.is_cancelled() {
         Err(CodexErr::TurnAborted)
     } else {
-        let turn_context = sess.new_default_turn_with_sub_id(sub_id.clone()).await;
-        sess.spawn_replacing_task(turn_context, Vec::new(), CompactTask, Some(admission))
-            .await
+        match sess.new_default_turn_with_sub_id(sub_id.clone()).await {
+            Ok(turn_context) => sess
+                .spawn_replacing_task(turn_context, Vec::new(), CompactTask, Some(admission))
+                .await,
+            Err(error) => {
+                if !admission.is_cancelled() {
+                    sess.send_event_raw_without_materializing_rollout(Event {
+                        id: sub_id.clone(),
+                        msg: EventMsg::Error(error.to_error_event(None)),
+                    })
+                    .await;
+                }
+                Err(error)
+            }
+        }
     };
     if let Err(error) = result {
         let reason = if admission.is_cancelled() {
@@ -753,22 +770,12 @@ pub async fn thread_rollback(sess: &Arc<Session>, sub_id: String, num_turns: u32
         return;
     }
 
-    let turn_context = sess.new_default_turn_with_sub_id(sub_id).await;
-    let live_thread = match sess.live_thread_for_persistence("rollback thread") {
-        Ok(live_thread) => live_thread,
-        Err(_) => {
-            drop(task_start_permit);
-            sess.send_event_raw(Event {
-                id: turn_context.sub_id.clone(),
-                msg: EventMsg::Error(ErrorEvent {
-                    message: "thread rollback requires persisted thread history".to_string(),
-                    codex_error_info: Some(CodexErrorInfo::ThreadRollbackFailed),
-                }),
-            })
-            .await;
-            return;
-        }
+    let Some(turn_context) =
+        default_turn_or_report(sess, sub_id, CodexErrorInfo::ThreadRollbackFailed).await
+    else {
+        return;
     };
+    let live_thread = sess.live_thread();
     if let Err(err) = live_thread.flush().await {
         drop(task_start_permit);
         sess.send_event_raw(Event {
@@ -1065,7 +1072,7 @@ async fn shutdown_thread_persistence(
         tool_history_flush_timed_out,
         ..
     } = runtime;
-    let live_thread = sess.live_thread().cloned();
+    let live_thread = sess.live_thread().clone();
     // Never close the writer underneath accepted commits. This owner must be
     // outside terminal_tasks: it waits for that tracker itself to drain.
     let owner = sess.persistence_tasks.spawn({
@@ -1147,9 +1154,7 @@ async fn shutdown_thread_persistence(
                 history_retired = history.is_ok();
                 let writer_retirement = async {
                     history?;
-                    let Some(thread) = live_thread.as_ref() else {
-                        return Ok(());
-                    };
+                    let thread = &live_thread;
                     if !rollout_materialized
                         && sess.materialize_rollout_on_shutdown.load(std::sync::atomic::Ordering::Acquire)
                     {
@@ -1303,13 +1308,38 @@ async fn finish_shutdown(sess: &Arc<Session>, sub_id: String, mut runtime: Runti
     true
 }
 
+async fn default_turn_or_report(
+    sess: &Arc<Session>,
+    sub_id: String,
+    error_info: CodexErrorInfo,
+) -> Option<Arc<TurnContext>> {
+    match sess.new_default_turn_with_sub_id(sub_id.clone()).await {
+        Ok(turn) => Some(turn),
+        Err(error) => {
+            sess.send_event_raw(Event {
+                id: sub_id,
+                msg: EventMsg::Error(ErrorEvent {
+                    message: error.to_string(),
+                    codex_error_info: Some(error_info),
+                }),
+            })
+            .await;
+            None
+        }
+    }
+}
+
 pub async fn review(
     sess: &Arc<Session>,
     config: &Arc<Config>,
     sub_id: String,
     review_request: ReviewRequest,
 ) {
-    let turn_context = sess.new_default_turn_with_sub_id(sub_id.clone()).await;
+    let Some(turn_context) =
+        default_turn_or_report(sess, sub_id.clone(), CodexErrorInfo::Other).await
+    else {
+        return;
+    };
     sess.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
         .await;
     sess.refresh_mcp_servers_if_requested(&turn_context).await;
@@ -1323,14 +1353,23 @@ pub async fn review(
             .and_then(|result| result);
     match resolved {
         Ok(resolved) => {
-            spawn_review_thread(
+            // Review model selection has no fallback; report a failure instead of
+            // leaving the client waiting for a review that never starts.
+            if let Err(err) = spawn_review_thread(
                 Arc::clone(sess),
                 Arc::clone(config),
                 turn_context.clone(),
                 sub_id,
                 resolved,
             )
-            .await;
+            .await
+            {
+                sess.send_event(
+                    &turn_context,
+                    EventMsg::Error(err.to_error_event(Some("review could not start".to_string()))),
+                )
+                .await;
+            }
         }
         Err(err) => {
             let event = Event {
@@ -1728,6 +1767,7 @@ async fn dispatch_submission(
                 decision,
                 content,
                 meta,
+                failure,
             } => {
                 resolve_elicitation(
                     &sess,
@@ -1737,6 +1777,7 @@ async fn dispatch_submission(
                     decision,
                     content,
                     meta,
+                    failure,
                 )
                 .await;
                 false

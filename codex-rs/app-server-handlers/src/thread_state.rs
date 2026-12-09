@@ -26,7 +26,6 @@ use codex_protocol::protocol::RolloutItem;
 use codex_utils_path_uri::LegacyAppPathString;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
@@ -39,48 +38,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 const MAX_TRACKED_IN_FLIGHT_TASKS: usize = 1_024;
-/// Item ids of rolled-back turns retained per thread so a late legacy tool end
-/// is still dropped instead of creating a phantom item. Past this bound the
-/// oldest ids are forgotten first: a late end follows its own turn's abort
-/// promptly, so the most recently rolled-back items are the ones that matter.
-const MAX_ROLLED_BACK_WAIT_IDS: usize = 4_096;
 pub(crate) const THREAD_LISTENER_COMMAND_CAPACITY: usize = 256;
-
-/// First-in first-out set of rolled-back item ids, bounded by
-/// `MAX_ROLLED_BACK_WAIT_IDS`.
-#[derive(Default)]
-struct RolledBackWaitIds {
-    ids: HashSet<String>,
-    order: VecDeque<String>,
-}
-
-impl RolledBackWaitIds {
-    fn record_removed_turn(&mut self, items: &[ThreadItem]) {
-        // The index keeps item ids unique within a turn. Select the newest
-        // eligible ids against the pre-turn set so a duplicate does not get
-        // refreshed merely because its older entry is evicted by this turn.
-        let recent_ids = items
-            .iter()
-            .rev()
-            .map(ThreadItem::id)
-            .filter(|id| !self.ids.contains(*id))
-            .take(MAX_ROLLED_BACK_WAIT_IDS)
-            .collect::<Vec<_>>();
-        let excess = (self.order.len() + recent_ids.len()).saturating_sub(MAX_ROLLED_BACK_WAIT_IDS);
-        for forgotten in self.order.drain(..excess) {
-            self.ids.remove(&forgotten);
-        }
-        for id in recent_ids.into_iter().rev() {
-            let id = id.to_owned();
-            self.ids.insert(id.clone());
-            self.order.push_back(id);
-        }
-    }
-
-    fn contains(&self, id: &str) -> bool {
-        self.ids.contains(id)
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct InFlightTaskReference {
@@ -328,8 +286,6 @@ pub(crate) fn thread_listener_command_channel() -> (
 #[derive(Default, Clone)]
 pub(crate) struct TurnSummary {
     pub(crate) started_at: Option<i64>,
-    pub(crate) command_execution_started: HashSet<String>,
-    pub(crate) command_execution_canonical_started: HashSet<String>,
     pub(crate) last_error: Option<TurnError>,
     pub(crate) origin_connection_id: Option<ConnectionId>,
 }
@@ -373,57 +329,20 @@ struct ThreadTurnIndex {
     turns: HashMap<String, Turn>,
     item_order: Vec<IndexedItemKey>,
     item_locations: HashMap<IndexedItemKey, ItemLocation>,
-    legacy_tool_locations: HashMap<String, Vec<(String, usize)>>,
 }
 
 impl ThreadTurnIndex {
-    fn sync_legacy_tool_location(
-        locations: &mut HashMap<String, Vec<(String, usize)>>,
-        turn_id: &str,
-        offset: usize,
-        item: &ThreadItem,
-    ) {
-        let id = item.id();
-        if ThreadHistoryBuilder::has_unscoped_legacy_end(item) {
-            let owners = locations.entry(id.to_string()).or_default();
-            if !owners.iter().any(|(turn, index)| turn == turn_id && *index == offset) {
-                owners.push((turn_id.to_string(), offset));
-            }
-        } else if let Some(owners) = locations.get_mut(id) {
-            owners.retain(|(turn, index)| turn != turn_id || *index != offset);
-            if owners.is_empty() {
-                locations.remove(id);
-            }
-        }
-    }
-
-    fn legacy_tool_owners<'a>(
-        &'a self,
-        event: &'a EventMsg,
-        call_id: &str,
-    ) -> impl Iterator<Item = &'a str> {
-        self.legacy_tool_locations.get(call_id).into_iter().flatten()
-            .filter(move |(turn, offset)| {
-                ThreadHistoryBuilder::legacy_tool_end_matches(event, &self.turns[turn].items[*offset])
-            })
-            .map(|(turn, _)| turn.as_str())
-    }
-
     fn index_retained_turn_changes(&mut self, turn_id: &str, changes: &ThreadHistoryChangeSet) {
         for change in &changes.changed_items {
             let key = IndexedItemKey {
                 turn_id: turn_id.to_string(),
                 item_id: change.item.id().to_string(),
             };
-            if let Some(location) = self.item_locations.get(&key) {
-                Self::sync_legacy_tool_location(
-                    &mut self.legacy_tool_locations,
-                    turn_id,
-                    location.offset,
-                    &change.item,
-                );
-            } else if let Some(offset) = self.turns[turn_id].items.iter()
-                .position(|item| item.id() == change.item.id())
+            if !self.item_locations.contains_key(&key)
+                && let Some(offset) = self.turns[turn_id]
+                    .items
+                    .iter()
+                    .position(|item| item.id() == change.item.id())
             {
                 self.insert_item_key(key, offset);
             }
@@ -446,12 +365,6 @@ impl ThreadTurnIndex {
                 .get(&key)
                 .map(|location| location.offset);
             if let Some(index) = existing_offset {
-                Self::sync_legacy_tool_location(
-                    &mut self.legacy_tool_locations,
-                    &change.turn_id,
-                    index,
-                    &change.item,
-                );
                 self.turn_mut(&change.turn_id).items[index] = change.item;
             } else {
                 let offset = {
@@ -487,12 +400,6 @@ impl ThreadTurnIndex {
         {
             let key = self.item_order.pop().expect("last item was just checked");
             self.item_locations.remove(&key);
-            if let Some(owners) = self.legacy_tool_locations.get_mut(&key.item_id) {
-                owners.retain(|(turn, _)| turn != &key.turn_id);
-                if owners.is_empty() {
-                    self.legacy_tool_locations.remove(&key.item_id);
-                }
-            }
         }
         self.order.truncate(retained);
         for turn_id in removed {
@@ -503,12 +410,6 @@ impl ThreadTurnIndex {
     }
 
     fn insert_item_key(&mut self, key: IndexedItemKey, offset: usize) {
-        Self::sync_legacy_tool_location(
-            &mut self.legacy_tool_locations,
-            &key.turn_id,
-            offset,
-            &self.turns[&key.turn_id].items[offset],
-        );
         let turn_position = self.turn_positions[&key.turn_id];
         let append = self
             .item_order
@@ -745,14 +646,12 @@ impl ThreadTurnIndex {
         self.turn_positions.clear();
         self.item_order.clear();
         self.item_locations.clear();
-        self.legacy_tool_locations.clear();
         for (turn_position, turn_id) in self.order.iter().enumerate() {
             self.turn_positions.insert(turn_id.clone(), turn_position);
             let Some(turn) = self.turns.get(turn_id) else {
                 continue;
             };
             for (offset, item) in turn.items.iter().enumerate() {
-                Self::sync_legacy_tool_location(&mut self.legacy_tool_locations, turn_id, offset, item);
                 let key = IndexedItemKey {
                     turn_id: turn_id.clone(),
                     item_id: item.id().to_string(),
@@ -878,7 +777,6 @@ pub(crate) struct ThreadState {
     turn_index: ThreadTurnIndex,
     turn_index_source_partial: bool,
     turn_index_rollback_generation: u64,
-    rolled_back_wait_ids: RolledBackWaitIds,
     turn_origin_tracker: TurnOriginTracker,
     listener_thread: Option<Weak<CodexThread>>,
     watch_registration: WatchRegistration,
@@ -1137,15 +1035,8 @@ impl ThreadState {
     fn project_turn_index(items: &[RolloutItem]) -> (ThreadTurnIndex, ThreadHistoryBuilder) {
         let mut index = ThreadTurnIndex::default();
         let mut builder = ThreadHistoryBuilder::new();
-        // Cold seeding does not publish intermediate state. Coalesce adjacent
-        // legacy reasoning parts before cloning the accumulated item, while
-        // retaining per-record boundaries for rollback and lifecycle changes.
-        let is_legacy_reasoning = |item: &RolloutItem| matches!(
-            item,
-            RolloutItem::EventMsg(EventMsg::AgentReasoning(_) | EventMsg::AgentReasoningRawContent(_))
-        );
-        for group in items.chunk_by(|a, b| is_legacy_reasoning(a) && is_legacy_reasoning(b)) {
-            let changes = builder.handle_rollout_items_with_changes(group);
+        for item in items {
+            let changes = builder.handle_rollout_item_with_changes(item);
             for turn_id in changes
                 .changed_turns
                 .iter()
@@ -1248,7 +1139,6 @@ impl ThreadState {
             return Vec::new();
         }
         let review_event = match event {
-            EventMsg::EnteredReviewMode(_) | EventMsg::ExitedReviewMode(_) => true,
             EventMsg::ItemStarted(payload) => matches!(&payload.item,
                 codex_protocol::items::TurnItem::EnteredReviewMode(_) | codex_protocol::items::TurnItem::ExitedReviewMode(_)),
             EventMsg::ItemCompleted(payload) => matches!(&payload.item,
@@ -1299,8 +1189,6 @@ impl ThreadState {
                     self.turn_summary_id = None;
                     self.turn_summary = TurnSummary::default();
                 }
-                self.rolled_back_wait_ids
-                    .record_removed_turn(&self.turn_index.turns[turn_id].items);
             }
             self.current_turn_history.handle_event(event);
             self.turn_index.apply_changes(ThreadHistoryChangeSet {
@@ -1324,24 +1212,7 @@ impl ThreadState {
             }
             return Vec::new();
         }
-        // Unscoped tool completions must have a unique durable owner, even
-        // when an active turn happens to reuse the same call identity.
-        let wait_owner = if let Some(call_id) =
-            ThreadHistoryBuilder::legacy_tool_end_call_id(event)
-        {
-            let mut owners = self.turn_index.legacy_tool_owners(event, call_id);
-            let first = owners.next().map(str::to_string);
-            if owners.next().is_some()
-                || (first.is_none() && self.rolled_back_wait_ids.contains(call_id))
-            {
-                return Vec::new();
-            }
-            first
-        } else {
-            None
-        };
         let retained_turn = ThreadHistoryBuilder::scoped_event_turn_id(event)
-            .or(wait_owner.as_deref())
             .filter(|id| !self.current_turn_history.contains_turn(id))
             .and_then(|id| self.turn_index.turns.get_mut(id).map(|turn| (id, turn)));
         let has_retained_turn = retained_turn.is_some();
@@ -1593,7 +1464,6 @@ pub(crate) async fn resolve_server_request_on_thread_listener(
 
 struct ThreadEntry {
     state: Arc<Mutex<ThreadState>>,
-    volatile_project: Option<(Weak<CodexThread>, String)>,
     connection_ids: HashSet<ConnectionId>,
     has_connections_watcher: watch::Sender<bool>,
 }
@@ -1602,7 +1472,6 @@ impl Default for ThreadEntry {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(ThreadState::default())),
-            volatile_project: None,
             connection_ids: HashSet::new(),
             has_connections_watcher: watch::channel(false).0,
         }
@@ -2159,48 +2028,6 @@ impl ThreadStateManager {
             .threads
             .get(&thread_id)
             .map(|entry| Arc::clone(&entry.state))
-    }
-
-    pub(crate) async fn set_volatile_project(
-        &self,
-        id: ThreadId,
-        thread: &Arc<CodexThread>,
-        project: String,
-    ) {
-        self.state
-            .lock()
-            .await
-            .threads
-            .entry(id)
-            .or_default()
-            .volatile_project = Some((Arc::downgrade(thread), project));
-    }
-
-    pub(crate) async fn volatile_project(
-        &self,
-        id: ThreadId,
-        thread: &CodexThread,
-    ) -> Option<String> {
-        let state = self.state.lock().await;
-        let (owner, project) = state.threads.get(&id)?.volatile_project.as_ref()?;
-        let owner = owner.upgrade()?;
-        std::ptr::eq(owner.as_ref(), thread).then(|| project.clone())
-    }
-
-    pub(crate) async fn clear_volatile_project(&self, project: &str) -> Vec<String> {
-        let mut state = self.state.lock().await;
-        let mut affected = Vec::new();
-        for (id, entry) in &mut state.threads {
-            if entry
-                .volatile_project
-                .as_ref()
-                .is_some_and(|(owner, assigned)| assigned == project && owner.strong_count() > 0)
-            {
-                entry.volatile_project = None;
-                affected.push(id.to_string());
-            }
-        }
-        affected
     }
 
     pub(crate) async fn remove_thread_state(&self, thread_id: ThreadId) {

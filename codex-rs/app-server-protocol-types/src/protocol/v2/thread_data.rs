@@ -7,7 +7,6 @@ use super::TurnTiming;
 use codex_experimental_api_macros::ExperimentalApi;
 use codex_protocol::protocol::SessionSource as CoreSessionSource;
 use codex_protocol::protocol::SubAgentSource as CoreSubAgentSource;
-pub use codex_protocol::protocol::ThreadHistoryMode;
 pub use codex_protocol::protocol::ThreadSource;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
@@ -105,13 +104,7 @@ pub struct Thread {
     pub parent_thread_id: Option<String>,
     /// Usually the first user message in the thread, if available.
     pub preview: String,
-    /// Whether the thread is ephemeral and should not be materialized on disk.
-    pub ephemeral: bool,
-    /// Persisted thread history contract selected when this thread was created.
-    /// Older servers may omit this field; the compatibility default is `legacy`.
-    #[serde(default)]
-    pub history_mode: ThreadHistoryMode,
-    /// Model provider used for this thread (for example, 'openai').
+    /// Recorded provider provenance for this thread; not a provider selector.
     pub model_provider: String,
     /// Unix timestamp (in seconds) when the thread was created.
     #[ts(type = "number")]

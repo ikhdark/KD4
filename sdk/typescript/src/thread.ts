@@ -1,4 +1,3 @@
-import { CodexOptions } from "./codexOptions";
 import {
   CommandOutputProgress,
   ItemProgressEvent,
@@ -105,7 +104,6 @@ export type Input = string | UserInput[];
 /** Represent a thread of conversation with the agent. One thread can have multiple consecutive turns. */
 export class Thread {
   private _exec: CodexExec;
-  private _options: CodexOptions;
   private _id: string | null;
   private _threadOptions: ThreadOptions;
   private _running = false;
@@ -117,12 +115,10 @@ export class Thread {
 
   private constructor(
     exec: CodexExec,
-    options: CodexOptions,
     threadOptions: ThreadOptions,
     id: string | null = null,
   ) {
     this._exec = exec;
-    this._options = options;
     this._id = id;
     this._threadOptions = threadOptions;
   }
@@ -130,11 +126,10 @@ export class Thread {
   /** @internal */
   static create(
     exec: CodexExec,
-    options: CodexOptions,
     threadOptions: ThreadOptions,
     id: string | null = null,
   ): Thread {
-    return new Thread(exec, options, threadOptions, id);
+    return new Thread(exec, threadOptions, id);
   }
 
   /** Provides the input to the agent and streams events as they are produced during the turn. */
@@ -161,21 +156,16 @@ export class Thread {
         const { prompt, images } = normalizeInput(input);
         const generator = this._exec.run({
           input: prompt,
-          baseUrl: this._options.baseUrl,
-          apiKey: this._options.apiKey,
           threadId: this._id,
           images,
           model: options?.model,
-          sandboxMode: options?.sandboxMode,
+          permissions: options?.permissions,
           workingDirectory: options?.workingDirectory,
           skipGitRepoCheck: options?.skipGitRepoCheck,
           outputSchemaFile: schemaPath,
           allowNoProse: turnOptions.allowNoProse,
           modelReasoningEffort: options?.modelReasoningEffort,
           signal: turnOptions.signal,
-          networkAccessEnabled: options?.networkAccessEnabled,
-          webSearchMode: options?.webSearchMode,
-          webSearchEnabled: options?.webSearchEnabled,
           approvalPolicy: options?.approvalPolicy,
           additionalDirectories: options?.additionalDirectories,
         });

@@ -117,11 +117,6 @@ impl AccountRequestProcessor {
                 "codex account authentication required for rate limit reset credits",
             ));
         };
-        if !auth.uses_codex_backend() {
-            return Err(invalid_request(
-                "chatgpt authentication required for rate limit reset credits",
-            ));
-        }
 
         Ok(self.backend_client_for_auth(&auth, &config))
     }

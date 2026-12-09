@@ -13,7 +13,6 @@ import asyncio
 
 from openai_codex import (
     AsyncCodex,
-    Sandbox,
 )
 from openai_codex.types import (
     Personality,
@@ -101,7 +100,7 @@ async def main() -> None:
             model=selected_model.model,
             output_schema=OUTPUT_SCHEMA,
             personality=Personality.pragmatic,
-            sandbox=Sandbox.read_only,
+            permissions=":read-only",
             summary=ReasoningSummary.model_validate("concise"),
         )
         second = await second_turn.run()

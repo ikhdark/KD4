@@ -259,43 +259,11 @@ impl From<BuildCustomCaTransportError> for io::Error {
     }
 }
 
-/// Builds a reqwest client that honors Codex custom CA environment variables.
-///
-/// Callers supply the baseline builder configuration they need, and this helper layers in custom
-/// CA handling before finally constructing the client. `CODEX_CA_CERTIFICATE` takes precedence
-/// over `SSL_CERT_FILE`, and empty values for either are treated as unset so callers do not
-/// accidentally turn `VAR=""` into a bogus path lookup.
-///
-/// Callers that build a raw `reqwest::Client` directly bypass this policy entirely. That is an
-/// easy mistake to make when adding a new outbound Codex HTTP path, and the resulting bug only
-/// shows up in environments where a proxy or gateway requires a custom root CA.
-///
-/// # Errors
-///
-/// Returns a [`BuildCustomCaTransportError`] when the configured CA file is unreadable,
-/// malformed, or contains a certificate block that `reqwest` cannot register as a root.
-pub fn build_reqwest_client_with_custom_ca(
-    builder: reqwest::ClientBuilder,
-) -> Result<reqwest::Client, BuildCustomCaTransportError> {
-    build_reqwest_client_with_env(&ProcessEnv, builder)
-}
-
 pub(crate) fn build_reqwest_client_with_custom_ca_policy(
     builder: reqwest::ClientBuilder,
     custom_ca_policy: CustomCaPolicy,
 ) -> Result<reqwest::Client, BuildCustomCaTransportError> {
     build_reqwest_client_with_env_and_policy(&ProcessEnv, builder, custom_ca_policy)
-}
-
-/// Builds a blocking reqwest client that honors Codex custom CA environment variables.
-///
-/// This is the blocking sibling of [`build_reqwest_client_with_custom_ca`]. Callers supply their
-/// baseline builder configuration, and this helper preserves it while applying the same custom CA
-/// selection, parsing, and error policy as asynchronous HTTP clients.
-pub fn build_blocking_reqwest_client_with_custom_ca(
-    builder: reqwest::blocking::ClientBuilder,
-) -> Result<reqwest::blocking::Client, BuildCustomCaTransportError> {
-    build_blocking_reqwest_client_with_env(&ProcessEnv, builder)
 }
 
 pub(crate) fn build_blocking_reqwest_client_with_custom_ca_policy(
@@ -307,7 +275,7 @@ pub(crate) fn build_blocking_reqwest_client_with_custom_ca_policy(
 
 /// Builds a rustls client config when a Codex custom CA bundle is configured.
 ///
-/// This is the websocket-facing sibling of [`build_reqwest_client_with_custom_ca`]. When
+/// When
 /// `CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE` selects a CA bundle, the returned config starts from
 /// the platform native roots and then adds the configured custom CA certificates. When no custom
 /// CA env var is set, this returns `Ok(None)` so websocket callers can keep using their ordinary
@@ -511,17 +479,6 @@ fn build_rustls_client_config_from_pem_data(
 /// the shared content-keyed certificate cache, preserves the caller's chosen `reqwest` builder
 /// configuration, forces rustls when a custom CA is configured, and finally registers each parsed
 /// certificate with that builder.
-fn build_reqwest_client_with_env(
-    env_source: &ProcessEnv,
-    builder: reqwest::ClientBuilder,
-) -> Result<reqwest::Client, BuildCustomCaTransportError> {
-    build_reqwest_client_with_env_and_policy(
-        env_source,
-        builder,
-        CustomCaPolicy::HonorProcessEnvironment,
-    )
-}
-
 fn build_reqwest_client_with_env_and_policy(
     env_source: &ProcessEnv,
     builder: reqwest::ClientBuilder,
@@ -621,17 +578,6 @@ fn finish_reqwest_client_with_env_and_policy<T>(
             }
         },
     }
-}
-
-fn build_blocking_reqwest_client_with_env(
-    env_source: &ProcessEnv,
-    builder: reqwest::blocking::ClientBuilder,
-) -> Result<reqwest::blocking::Client, BuildCustomCaTransportError> {
-    build_blocking_reqwest_client_with_env_and_policy(
-        env_source,
-        builder,
-        CustomCaPolicy::HonorProcessEnvironment,
-    )
 }
 
 fn build_blocking_reqwest_client_with_env_and_policy(

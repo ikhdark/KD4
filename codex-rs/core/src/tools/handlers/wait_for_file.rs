@@ -47,7 +47,6 @@ enum Condition {
 #[serde(deny_unknown_fields)]
 struct Arguments {
     path: String,
-    environment_id: Option<String>,
     #[serde(default)]
     condition: Condition,
     timeout_ms: Option<u64>,
@@ -180,12 +179,11 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
         };
         ToolSpec::Function(ResponsesApiTool {
             name: "wait_for_file".into(),
-            description: "Wait for local filesystem state without polling or shell sleeps, using the shared filesystem watcher. Conditions: exists, absent, or changed (default). changed compares a regular file's existence/opened-object revision against an initial observation, not content equivalence; metadata-only changes may qualify. exists/absent check path metadata and also accept directories. Notifications, duplicates and overflow only trigger state checks; they never establish success. Returns status matched, timed_out, deadline_exceeded or cancelled, plus elapsed_ms. A timeout whose latest check was still failing transiently (e.g. a sharing/lock violation, concurrent patch capture, pending deletion, or denial after a readable baseline) also returns that error as last_probe_error. Timeouts/cancellation do not prove the condition. The observed state can change after return. Remote environments are unsupported; do not substitute host paths.".into(),
+            description: "Wait for local filesystem state without polling or shell sleeps, using the shared filesystem watcher. Conditions: exists, absent, or changed (default). changed compares a regular file's existence/opened-object revision against an initial observation, not content equivalence; metadata-only changes may qualify. exists/absent check path metadata and also accept directories. Notifications, duplicates and overflow only trigger state checks; they never establish success. Returns status matched, timed_out, deadline_exceeded or cancelled, plus elapsed_ms. A timeout whose latest check was still failing transiently (e.g. a sharing/lock violation, concurrent patch capture, pending deletion, or denial after a readable baseline) also returns that error as last_probe_error. Timeouts/cancellation do not prove the condition. The observed state can change after return.".into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("path".into(), JsonSchema::string(Some("Path, absolute or relative to the selected environment cwd; missing paths are supported.".into()))),
-                ("environment_id".into(), JsonSchema::string(Some("Execution environment; omit for the selected default. Local native filesystem only.".into()))),
                 ("condition".into(), condition),
                 ("timeout_ms".into(), timeout),
             ]), Some(vec!["path".into()]), Some(false.into())),
@@ -215,7 +213,6 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
             let operation = async {
                 let environment = wait_for_tool_environment(
                     &invocation.step_context.environments,
-                    args.environment_id.as_deref(),
                     &invocation.cancellation_token,
                 )
                 .await?
@@ -223,18 +220,15 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
                     error("wait_for_file requires a selected execution environment".into())
                 })?;
                 let filesystem = environment.environment.get_filesystem();
-                if environment.environment.is_remote() || !filesystem.uses_host_native_paths() {
-                    return Err(error("wait_for_file requires a local native filesystem; remote watching is unavailable".into()));
+                if !filesystem.uses_host_native_paths() {
+                    return Err(error("wait_for_file requires a local native filesystem".into()));
                 }
                 let path = environment
                     .cwd()
                     .join(&args.path)
                     .map_err(|err| error(err.to_string()))?;
                 let native = path.to_abs_path().map_err(|err| error(err.to_string()))?;
-                let sandbox = invocation
-                    .step_context
-                    .turn
-                    .file_system_sandbox_context(None, environment.cwd());
+                let sandbox = codex_file_system::FileSystemSandboxContext::default();
                 // A busy file's baseline is its first readable observation;
                 // changes completed while it was unreadable are not reported.
                 let baseline = if matches!(args.condition, Condition::Changed) {

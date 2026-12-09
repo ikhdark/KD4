@@ -235,8 +235,7 @@ pub enum HookHandlerConfig {
     #[serde(rename = "command")]
     Command {
         command: String,
-        #[serde(default, rename = "commandWindows", alias = "command_windows")]
-        #[schemars(flatten, schema_with = "windows_command_aliases_schema")]
+        #[serde(default, rename = "commandWindows")]
         command_windows: Option<String>,
         #[serde(default, rename = "timeout")]
         timeout_sec: Option<u64>,
@@ -260,33 +259,6 @@ pub enum HookHandlerConfig {
     Prompt {},
     #[serde(rename = "agent")]
     Agent {},
-}
-
-// Schemars does not infer serde aliases. Keep both supported spellings
-// visible in the closed command-handler schema.
-#[derive(JsonSchema)]
-#[schemars(deny_unknown_fields)]
-struct WindowsCommandAliasesSchema {
-    #[schemars(default, rename = "commandWindows")]
-    _command_windows: Option<String>,
-    #[schemars(default, rename = "command_windows")]
-    _command_windows_alias: Option<String>,
-}
-
-fn windows_command_aliases_schema(
-    generator: &mut schemars::r#gen::SchemaGenerator,
-) -> schemars::schema::Schema {
-    use schemars::schema::{ObjectValidation, Schema, SchemaObject};
-
-    let mut schema = WindowsCommandAliasesSchema::json_schema(generator).into_object();
-    schema.subschemas().not = Some(Box::new(Schema::Object(SchemaObject {
-        object: Some(Box::new(ObjectValidation {
-            required: ["commandWindows".to_string(), "command_windows".to_string()].into(),
-            ..Default::default()
-        })),
-        ..Default::default()
-    })));
-    Schema::Object(schema)
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,5 +1,5 @@
 use super::ContextualUserFragment;
-use codex_tools::DiscoverableTool;
+use codex_tools::DiscoverablePluginInfo;
 
 const RECOMMENDED_PLUGINS_INTRO: &str =
     "Here is a list of plugins that are available but not installed.";
@@ -8,11 +8,11 @@ const MAX_RECOMMENDED_PLUGINS_BODY_BYTES: usize = 4_096;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecommendedPluginsInstructions {
-    plugins: Vec<DiscoverableTool>,
+    plugins: Vec<DiscoverablePluginInfo>,
 }
 
 impl RecommendedPluginsInstructions {
-    pub fn from_plugins(plugins: Vec<DiscoverableTool>) -> Option<Self> {
+    pub fn from_plugins(plugins: Vec<DiscoverablePluginInfo>) -> Option<Self> {
         let mut body_bytes = format!("\n{RECOMMENDED_PLUGINS_INTRO}\n\n\n").len();
         let plugins = plugins
             .into_iter()

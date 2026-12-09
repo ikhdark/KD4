@@ -151,12 +151,7 @@ async fn start(
         .build()
         .await?;
     let paths = ExecServerRuntimePaths::from_optional_path(Some(cli.clone()))?;
-    let environments = EnvironmentManager::from_codex_home_with_http_client_factory(
-        config.codex_home.clone(),
-        Some(paths),
-        config.http_client_factory(),
-    )
-    .await?;
+    let environment_manager = Arc::new(EnvironmentManager::local(paths));
     let state_db = codex_core::init_state_db(&config).await;
     let capabilities = initialize.capabilities.clone().unwrap_or_default();
     let loader_overrides = observation_loader(&config.codex_home)?;
@@ -172,10 +167,9 @@ async fn start(
         feedback: CodexFeedback::new(),
         log_db: None,
         state_db,
-        environment_manager: Arc::new(environments),
+        environment_manager,
         config_warnings: Vec::new(),
         session_source: SessionSource::Exec,
-        enable_codex_api_key_env: false,
         client_name: initialize.client_info.name.clone(),
         client_version: initialize.client_info.version.clone(),
         experimental_api: capabilities.experimental_api,

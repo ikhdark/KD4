@@ -9,7 +9,7 @@
 //! | Session state and usage | `session/mod.rs`, `state/`, `session/model_usage.rs` |
 //! | Sampling, retries, and tool results | `session/turn.rs`, `session/turn/` |
 //! | Execution control and stopping decisions | `session/turn_execution.rs`, `session/turn_execution/` |
-//! | Local and remote compaction | `compact.rs`, `compact/` |
+//! | Provider-native remote compaction | `compact/remote.rs` |
 //! | Tool dispatch and Code Mode | `tools/router.rs`, `tools/registry.rs`, `tools/code_mode/` |
 //! | Process lifecycle | `unified_exec/` |
 //!
@@ -49,7 +49,6 @@ pub(crate) use codex_model_client::attestation;
 mod codex_delegate;
 mod command_canonicalization;
 pub use codex_runtime_config::config;
-pub mod connectors;
 pub mod context;
 mod context_manager;
 mod digest_writer;
@@ -66,11 +65,9 @@ mod installation_id;
 
 pub(crate) mod mcp;
 mod mcp_skill_dependencies;
-mod mcp_tool_approval_templates;
 mod mcp_tool_exposure;
 pub use codex_mcp::SandboxState;
 pub use mcp::McpManager;
-mod mcp_openai_file;
 mod mcp_tool_call;
 pub use codex_plugin::mention_syntax::PLUGIN_TEXT_MENTION_SIGIL;
 pub use codex_plugin::mention_syntax::TOOL_MENTION_SIGIL;
@@ -79,13 +76,6 @@ pub(crate) mod plugins;
 pub(crate) mod prompt_debug;
 #[doc(hidden)]
 pub use prompt_debug::build_prompt_input;
-pub(crate) mod mentions {
-    pub(crate) use crate::plugins::build_connector_slug_counts;
-    pub(crate) use crate::plugins::build_skill_name_counts;
-    pub(crate) use crate::plugins::collect_explicit_app_ids;
-    pub(crate) use crate::plugins::collect_explicit_plugin_mentions;
-    pub(crate) use crate::plugins::collect_tool_mentions_from_messages;
-}
 mod sandbox_tags;
 pub mod sandboxing;
 mod session_prefix;
@@ -94,7 +84,6 @@ pub mod skills;
 pub(crate) use skills::SkillMetadata;
 pub(crate) use skills::SkillsService;
 pub(crate) use skills::apply_skill_injection_observability;
-pub(crate) use skills::build_skill_name_counts;
 pub(crate) use skills::collect_explicit_skill_mentions;
 pub(crate) use skills::default_skill_metadata_budget;
 pub(crate) use skills::injection;
@@ -108,11 +97,7 @@ pub(crate) use codex_conversation::stable_context;
 pub(crate) use codex_turn_timing::startup_timing;
 pub use codex_turn_timing::startup_timing::StartupPhaseLog;
 mod unified_exec;
-pub mod windows_sandbox;
 pub use client::X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER;
-pub use codex_protocol::config_types::ModelProviderAuthInfo;
-pub use codex_protocol::models::web_search_action_detail;
-pub use codex_protocol::models::web_search_detail;
 pub use codex_rollout::state_integration::StateDbHandle;
 pub(crate) use codex_conversation::event_mapping;
 pub use codex_prompts as review_prompts;
@@ -127,7 +112,7 @@ pub use thread_manager::ThreadShutdownReport;
 pub use thread_manager::build_models_manager;
 pub use thread_manager::interrupted_fork_history_for_display;
 pub use thread_manager::local_agent_graph_store_from_state_db;
-pub use thread_manager::thread_store_from_config;
+pub use thread_manager::local_thread_store;
 pub(crate) mod agents_md;
 mod agents_md_manager;
 pub use agents_md::DEFAULT_AGENTS_MD_FILENAME;
@@ -138,7 +123,6 @@ mod rollout;
 pub(crate) mod safety;
 mod session_rollout_init_error;
 pub mod shell;
-pub(crate) mod shell_snapshot;
 pub mod spawn;
 mod thread_rollout_truncation;
 pub use thread_rollout_truncation::truncate_rollout_after_turn_id;
@@ -168,17 +152,11 @@ pub use rollout::RolloutRecorderParams;
 pub use rollout::SESSIONS_SUBDIR;
 pub use rollout::SessionMeta;
 pub use rollout::SortDirection;
-pub use rollout::ThreadItem;
 pub use rollout::ThreadSortKey;
-pub use rollout::ThreadsPage;
 pub use rollout::append_thread_name;
 pub use rollout::find_archived_thread_path_by_id_str;
-pub use rollout::find_thread_meta_by_name_str;
-pub use rollout::find_thread_name_by_id;
-pub use rollout::find_thread_names_by_ids;
 pub use rollout::find_thread_path_by_id_str;
 pub use rollout::parse_cursor;
-pub use rollout::read_head_for_summary;
 pub use rollout::read_session_meta_line;
 pub use rollout::rollout_date_parts;
 pub use codex_feedback::feedback_tags;

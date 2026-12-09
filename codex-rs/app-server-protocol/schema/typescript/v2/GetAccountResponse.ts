@@ -4,7 +4,7 @@
 import type { Account } from "./Account";
 import type { WorkspaceRouting } from "./WorkspaceRouting";
 
-export type GetAccountResponse = { account: Account | null, requiresOpenaiAuth: boolean,
+export type GetAccountResponse = { account: Account | null,
 /**
  * Authoritative routing for the signed-in ChatGPT workspace, when available.
  */

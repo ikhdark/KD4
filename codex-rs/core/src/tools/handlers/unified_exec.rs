@@ -1,8 +1,5 @@
 use crate::sandboxing::SandboxPermissions;
 use crate::shell::Shell;
-use crate::shell::ShellType;
-use crate::shell::get_shell;
-use crate::shell::get_shell_by_model_provided_path;
 use crate::shell::resolve_use_login_shell;
 use crate::tools::context::ExecCommandToolOutput;
 use crate::tools::context::ToolInvocation;
@@ -14,7 +11,6 @@ use crate::tools::hook_names::HookToolName;
 use crate::tools::registry::PostToolUsePayload;
 use codex_protocol::models::AdditionalPermissionProfile;
 use serde::Deserialize;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 mod exec_command;
@@ -156,7 +152,6 @@ async fn preserve_durability_failure_output(
 pub(crate) struct ExecCommandArgs {
     command: CommandInvocation,
     env: std::collections::HashMap<String, String>,
-    shell: Option<String>,
     login: Option<bool>,
     tty: bool,
     pipe_stdin: bool,
@@ -171,7 +166,6 @@ pub(crate) struct ExecCommandArgs {
     additional_permissions: Option<AdditionalPermissionProfile>,
     justification: Option<String>,
     prefix_rule: Option<Vec<String>>,
-    force_fresh: bool,
     validation: Option<codex_protocol::validation::ValidationCommandContext>,
     extra_argument_fields: Vec<ExtraExecArgumentField>,
     argument_repairs: Vec<String>,
@@ -200,8 +194,6 @@ struct RawExecCommandArgs {
     #[serde(default)]
     script_body: Option<String>,
     #[serde(default)]
-    shell: Option<String>,
-    #[serde(default)]
     login: Option<bool>,
     #[serde(default = "default_tty")]
     tty: bool,
@@ -213,26 +205,17 @@ struct RawExecCommandArgs {
     max_output_tokens: Option<usize>,
     #[serde(default)]
     quiet_on_success: bool,
-    // Legacy sandbox hints from older callers are accepted and ignored.
-    #[serde(default)]
-    sandbox_permissions: Option<serde_json::Value>,
-    #[serde(default)]
-    additional_permissions: Option<serde_json::Value>,
     #[serde(default)]
     justification: Option<String>,
     #[serde(default)]
     prefix_rule: Option<Vec<String>>,
     #[serde(default)]
-    force_fresh: bool,
-    #[serde(default)]
     validation: Option<codex_protocol::validation::ValidationCommandContext>,
-    // Legacy hard deadlines are ignored, never used to kill a command.
+    // A hard deadline is never used to kill a command; the repair note says so.
     #[serde(default)]
     timeout_ms: Option<serde_json::Value>,
     #[serde(default)]
     stall_timeout_ms: Option<u64>,
-    #[serde(default)]
-    environment_id: Option<String>,
     #[serde(default)]
     workdir: Option<String>,
     #[serde(flatten)]
@@ -281,6 +264,9 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
                 return Err("Invalid command environment: names must be nonempty and contain neither '=' nor NUL; values must not contain NUL.".into());
             }
         }
+        if raw.extra.contains_key("shell") {
+            return Err(super::SHELL_OVERRIDE_REMOVED.into());
+        }
         let extra_argument_fields = raw
             .extra
             .into_iter()
@@ -308,22 +294,16 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
             raw.script_body.as_deref(),
         )
         .map_err(|error| error.to_string())?;
-        if command.is_argv() && (raw.shell.is_some() || raw.login == Some(true)) {
+        if command.is_argv() && raw.login == Some(true) {
             return Err(
-                "`shell` and `login=true` require a script command; omit `shell` and omit `login` or set it to false with program/args."
+                "`login=true` requires a script command; omit `login` or set it to false with program/args."
                     .to_string(),
             );
         }
-        // Environment selection and workdir resolution intentionally happen
-        // in a separate boundary pass before the command arguments are
-        // decoded. Reading these fields here keeps this decoder permissive for
-        // that shared surface without retaining either value internally.
-        let _compatibility_only_fields = (
-            &raw.environment_id,
-            &raw.workdir,
-            &raw.sandbox_permissions,
-            &raw.additional_permissions,
-        );
+        // Workdir resolution intentionally happens in a separate boundary pass
+        // before the command arguments are decoded. It stays declared here so
+        // it is not reported as an unsupported field.
+        let _workdir_resolved_at_boundary = &raw.workdir;
 
         // Native PowerShell parsing can wait on IPC. Deserialization also runs
         // during synchronous Code Mode preflight, so only decode structure here.
@@ -346,7 +326,6 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
         Ok(Self {
             command,
             env: raw.env,
-            shell: raw.shell,
             login: raw.login,
             tty: raw.tty,
             pipe_stdin: raw.pipe_stdin,
@@ -359,14 +338,11 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
             stall_timeout_requested: raw.stall_timeout_ms.is_some(),
             max_output_tokens: raw.max_output_tokens,
             quiet_on_success: raw.quiet_on_success,
-            // KD4 has no sandbox: legacy per-command overrides and additional
-            // permission requests are accepted but never refused or prompted,
-            // because every command already runs with full access.
+            // KD4 has no sandbox: every command already runs with full access.
             sandbox_permissions: SandboxPermissions::UseDefault,
             additional_permissions: None,
             justification: raw.justification,
             prefix_rule: raw.prefix_rule,
-            force_fresh: raw.force_fresh,
             validation: raw.validation,
             extra_argument_fields,
             argument_repairs,
@@ -437,8 +413,6 @@ pub(crate) fn validate_exec_command_arguments(arguments: &str) -> Result<(), Str
 struct ExecCommandEnvironmentArgs {
     #[serde(default)]
     output_encoding: Option<crate::tools::context::ExecOutputEncoding>,
-    #[serde(default)]
-    environment_id: Option<String>,
     // Keep this raw until after environment selection; relative paths must be
     // resolved against the selected environment cwd, not the process cwd.
     #[serde(default)]
@@ -477,9 +451,7 @@ fn default_tty() -> bool {
 pub(crate) struct ResolvedCommand {
     pub(crate) command: Vec<String>,
     pub(crate) safety_command: Vec<String>,
-    pub(crate) shell_type: Option<ShellType>,
     pub(crate) use_login_shell: bool,
-    pub(crate) preflight_shell_type: Option<ShellType>,
 }
 
 fn post_unified_exec_tool_use_payload(
@@ -504,89 +476,36 @@ fn post_unified_exec_tool_use_payload(
 
 pub(crate) fn get_command(
     args: &ExecCommandArgs,
-    session_shell: Option<&Shell>,
+    environment_shell: Option<&Shell>,
     allow_login_shell: bool,
-    environment_is_remote: bool,
 ) -> Result<ResolvedCommand, String> {
     let use_login_shell = resolve_use_login_shell(args.login, allow_login_shell)?;
     let invocation = args.command_invocation();
 
     if let Some(command) = invocation.direct_argv() {
-        if args.shell.is_some() || args.login == Some(true) {
-            return Err(
-                "`shell` and `login=true` require a script command; omit `shell` and omit `login` or set it to false with program/args."
-                    .to_string(),
-            );
-        }
         return Ok(ResolvedCommand {
             safety_command: command.clone(),
             command,
-            shell_type: None,
             use_login_shell,
-            preflight_shell_type: None,
         });
     }
 
-    let session_shell = session_shell
-        .ok_or_else(|| "script command requires an environment shell".to_string())?;
-    if invocation.is_powershell_script() {
-        let powershell = match args.shell.as_ref() {
-            Some(shell) => get_shell_by_model_provided_path(&PathBuf::from(shell))
-                .map_err(|err| err.to_string())?,
-            None if session_shell.shell_type == ShellType::PowerShell => {
-                session_shell.clone()
-            }
-            None if environment_is_remote => {
-                return Err(
-                    "`kind: \"powershell_script\"` requires the selected remote environment to report PowerShell."
-                        .to_string(),
-                );
-            }
-            None => get_shell(ShellType::PowerShell, /*path*/ None).ok_or_else(|| {
-                "`kind: \"powershell_script\"` requires PowerShell in this environment; use `kind: \"script\"` with an available shell instead."
-                    .to_string()
-            })?,
-        };
-        if powershell.shell_type != ShellType::PowerShell {
-            return Err(format!(
-                "`kind: \"powershell_script\"` requires PowerShell; `{}` was selected.",
-                powershell.name()
-            ));
-        }
-        return Ok(ResolvedCommand {
-            command: invocation
-                .to_exec_args(&powershell, use_login_shell)
-                .map_err(|error| error.to_string())?,
-            safety_command: invocation
-                .to_safety_args(&powershell, use_login_shell)
-                .map_err(|error| error.to_string())?,
-            shell_type: Some(ShellType::PowerShell),
-            use_login_shell,
-            preflight_shell_type: Some(ShellType::PowerShell),
-        });
-    }
-
-    let model_shell = args
-        .shell
-        .as_ref()
-        .map(|shell_str| get_shell_by_model_provided_path(&PathBuf::from(shell_str)))
-        .transpose()
-        .map_err(|err| err.to_string())?;
-    let shell = model_shell.as_ref().unwrap_or(session_shell);
-    if shell.shell_type == ShellType::Cmd && args.login == Some(true) {
-        return Err(
-            "cmd.exe does not support login/profile loading; omit `login` or set it to false."
-                .into(),
-        );
-    }
+    let shell = environment_shell
+        .ok_or_else(|| "script command requires a resolved PowerShell 7 executable".to_string())?;
     let command = invocation
         .to_exec_args(shell, use_login_shell)
         .map_err(|error| error.to_string())?;
+    // Encoded script_body launches carry clear source separately for policy.
+    let safety_command = if invocation.is_powershell_script() {
+        invocation
+            .to_safety_args(shell, use_login_shell)
+            .map_err(|error| error.to_string())?
+    } else {
+        command.clone()
+    };
     Ok(ResolvedCommand {
-        safety_command: command.clone(),
+        safety_command,
         command,
-        shell_type: Some(shell.shell_type),
         use_login_shell,
-        preflight_shell_type: Some(shell.shell_type),
     })
 }

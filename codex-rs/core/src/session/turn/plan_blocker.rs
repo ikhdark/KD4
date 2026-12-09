@@ -6,8 +6,6 @@ use std::sync::Mutex;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TurnCompletionAssessment;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputDisposition;
@@ -50,8 +48,7 @@ pub(super) async fn handoff(
     let handoff_text = question.question.clone();
     let source = &turn.session_source;
     if source.is_non_root_agent()
-        || matches!(source, SessionSource::Exec | SessionSource::Mcp)
-        || !super::tool_surface::request_user_input_eligible(turn)
+        || !turn.supports_interactive_user_input()
     {
         return Ok(Handoff::Stop(handoff_text));
     }

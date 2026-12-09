@@ -20,7 +20,7 @@
   // Native JSON selectors compare object fields by name, not insertion order.
   // Keep array order and every value (including nested selector options) in the key.
   const key = query => JSON.stringify([
-    query.path, query.detail, query.environment_id ?? null, query.selectors ?? null,
+    query.path, query.detail, query.selectors ?? null,
   ], (_, value) => value && typeof value === "object" && !Array.isArray(value)
     ? Object.fromEntries(Object.keys(value).sort().map(name => [name, value[name]]))
     : value);
@@ -34,14 +34,16 @@
   };
 
   Object.defineProperty(globalThis, "read_context", {
-    value: async function read_context(path, {
-      selectors, preview_lines, environment_id, previous,
-      detail = selectors !== undefined ? "ranges" : preview_lines !== undefined ? "preview" : "full",
-    } = {}) {
+    value: async function read_context(path, options = {}) {
+      if (!options || typeof options !== "object" || Array.isArray(options) ||
+          Reflect.ownKeys(options).some(key => !["selectors", "preview_lines", "previous", "detail"].includes(key)))
+        throw new TypeError("read_context expects local read options");
+      let { selectors } = options;
+      const { preview_lines, previous,
+        detail = selectors !== undefined ? "ranges" : preview_lines !== undefined ? "preview" : "full",
+      } = options;
       if (typeof path !== "string" || !path || /^(?:context|skill):/.test(path))
         throw new TypeError("read_context requires a filesystem path");
-      if (environment_id !== undefined && (typeof environment_id !== "string" || !environment_id))
-        throw new TypeError("read_context requires a nonempty environment_id");
       if (!["ranges", "preview", "full", "defer"].includes(detail))
         throw new TypeError("read_context detail must be ranges, preview, full or defer");
       if (detail === "ranges") {
@@ -59,7 +61,7 @@
         throw new TypeError("preview_lines is only valid for preview");
       }
 
-      const query = { path, detail, environment_id, selectors };
+      const query = { path, detail, selectors };
       const queryKey = key(query);
       const refreshed = freshness.get(previous);
       const acquired = previous?.initial;
@@ -72,7 +74,7 @@
           ? acquired : undefined;
       if (detail === "full") {
         const [row] = await read_files([path], {
-          full: true, environment_id,
+          full: true,
           ...(prior && { refresh_hashes: Object.fromEntries([[path, prior.source_sha256]]) }),
         });
         if (row.status !== "fulfilled") throw row.reason;
@@ -85,7 +87,7 @@
       }
 
       const initial = await tool("read_file")({
-        path, environment_id, selectors: detail === "defer" ? [{ kind: "bytes", start: 0, end: 1 }] : selectors,
+        path, selectors: detail === "defer" ? [{ kind: "bytes", start: 0, end: 1 }] : selectors,
         ...(prior && { if_source_hash: prior.source_sha256 }),
       });
       if (initial?.unchanged === true) {

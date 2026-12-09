@@ -1,5 +1,5 @@
-use super::Path;
 use super::Thread;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use super::ThreadConfigSnapshot;
 use super::ThreadSettings;
 use super::ThreadStartedNotification;
@@ -41,51 +41,22 @@ pub(crate) fn thread_response_active_permission_profile(
     active_permission_profile.map(Into::into)
 }
 
-pub(crate) fn thread_response_sandbox_policy(
-    permission_profile: &codex_protocol::models::PermissionProfile,
-    cwd: &Path,
-) -> codex_app_server_protocol_types::SandboxPolicy {
-    let sandbox_policy = codex_sandboxing::compatibility_sandbox_policy_for_permission_profile(
-        permission_profile,
-        cwd,
-    );
-    sandbox_policy.into()
-}
-
 pub(crate) fn thread_settings_from_config_snapshot(
     config_snapshot: &ThreadConfigSnapshot,
 ) -> ThreadSettings {
     ThreadSettings {
         cwd: config_snapshot.cwd().clone(),
-        environments: Some(
-            config_snapshot
-                .environments
-                .environments
-                .iter()
-                .map(
-                    |selection| codex_app_server_protocol_types::ThreadSelectedEnvironment {
-                        environment_id: selection.environment_id.clone(),
-                        cwd: selection.cwd.clone(),
-                    },
-                )
-                .collect(),
-        ),
         approval_policy: config_snapshot.approval_policy.into(),
         approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
-        sandbox_policy: thread_response_sandbox_policy(
-            &config_snapshot.permission_profile,
-            config_snapshot.cwd().as_path(),
-        ),
-        permission_profile: Some(config_snapshot.permission_profile.clone()),
+        permission_profile: config_snapshot.permission_profile.clone(),
         active_permission_profile: thread_response_active_permission_profile(
             config_snapshot.active_permission_profile.clone(),
         ),
         model: config_snapshot.model.clone(),
-        model_provider: config_snapshot.model_provider_id.clone(),
+        model_provider: OPENAI_PROVIDER_ID.to_string(),
         service_tier: config_snapshot.service_tier.clone(),
         effort: config_snapshot.reasoning_effort.clone(),
         summary: config_snapshot.reasoning_summary,
-        collaboration_mode: config_snapshot.collaboration_mode.clone(),
         personality: config_snapshot.personality,
     }
 }
@@ -95,7 +66,6 @@ pub(crate) fn thread_settings_from_core_snapshot(
 ) -> ThreadSettings {
     let codex_protocol::protocol::ThreadSettingsSnapshot {
         model,
-        model_provider_id,
         service_tier,
         approval_policy,
         permission_profile,
@@ -104,26 +74,10 @@ pub(crate) fn thread_settings_from_core_snapshot(
         reasoning_effort,
         reasoning_summary,
         personality,
-        collaboration_mode,
-        environments,
         ..
     } = snapshot;
-    let sandbox_policy = thread_response_sandbox_policy(&permission_profile, cwd.as_path());
     ThreadSettings {
-        environments: environments.map(|selection| {
-            selection
-                .environments
-                .into_iter()
-                .map(
-                    |selection| codex_app_server_protocol_types::ThreadSelectedEnvironment {
-                        environment_id: selection.environment_id,
-                        cwd: selection.cwd,
-                    },
-                )
-                .collect()
-        }),
-        sandbox_policy,
-        permission_profile: Some(permission_profile),
+        permission_profile,
         cwd,
         approval_policy: approval_policy.into(),
         approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
@@ -131,11 +85,10 @@ pub(crate) fn thread_settings_from_core_snapshot(
             active_permission_profile.flatten(),
         ),
         model,
-        model_provider: model_provider_id,
+        model_provider: OPENAI_PROVIDER_ID.to_string(),
         service_tier: service_tier.flatten(),
         effort: reasoning_effort.flatten(),
         summary: reasoning_summary.flatten(),
-        collaboration_mode,
         personality: personality.flatten(),
     }
 }

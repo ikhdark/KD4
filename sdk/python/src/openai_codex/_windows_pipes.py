@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
+import _overlapped
+import _winapi
 import ctypes
 import subprocess
 import threading
-from asyncio.windows_utils import Popen
+from asyncio.windows_utils import Popen as Popen  # re-exported for client.py
 from ctypes import wintypes
 from typing import BinaryIO, Iterator
-
-import _overlapped
-import _winapi
 
 from .errors import TransportClosedError
 

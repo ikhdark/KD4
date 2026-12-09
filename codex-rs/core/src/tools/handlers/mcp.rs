@@ -19,7 +19,6 @@ use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
 use crate::tools::registry::ToolTelemetryTags;
-use codex_mcp::MCP_TOOL_NAME_DELIMITER;
 use codex_mcp::ToolInfo;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::openai_models::InputModality;
@@ -214,23 +213,10 @@ pub struct McpHandler {
 }
 
 impl McpHandler {
-    pub fn new(tool_info: ToolInfo, use_namespace: bool) -> Result<Self, serde_json::Error> {
-        let tool_name = if use_namespace {
-            tool_info.canonical_tool_name()
-        } else {
-            // The MCP normalization owner bounds the combined identity,
-            // including this delimiter, to the provider's 64-byte limit.
-            let name = format!(
-                "{}{}{}",
-                tool_info.callable_namespace, MCP_TOOL_NAME_DELIMITER, tool_info.callable_name
-            );
-            if name.len() > 64 {
-                return Err(serde::de::Error::custom(
-                    "flat MCP tool name exceeds 64 bytes",
-                ));
-            }
-            ToolName::plain(name)
-        };
+    /// MCP tools always run nested in Code Mode under their canonical
+    /// namespaced name; the provider never addresses them directly.
+    pub fn new(tool_info: ToolInfo) -> Result<Self, serde_json::Error> {
+        let tool_name = tool_info.canonical_tool_name();
         let spec = Arc::new(create_tool_spec(&tool_info, &tool_name)?);
         let mut schema = Value::Object(tool_info.tool.input_schema.as_ref().clone());
         // Match the existing MCP compatibility rule for omitted/null properties.
@@ -282,13 +268,7 @@ impl ToolExecutor<ToolInvocation> for McpHandler {
         &self,
         registered_spec: &ToolSpec,
     ) -> Option<ToolSearchInfo> {
-        let source_name = self
-            .tool_info
-            .connector_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|connector_name| !connector_name.is_empty())
-            .unwrap_or_else(|| self.tool_info.server_name.trim());
+        let source_name = self.tool_info.server_name.trim();
         let source_info = (!source_name.is_empty()).then(|| ToolSearchSourceInfo {
             name: source_name.to_string(),
             description: self
@@ -468,10 +448,7 @@ impl CoreToolRuntime for McpHandler {
         &'a self,
         _invocation: &'a ToolInvocation,
     ) -> futures::future::BoxFuture<'a, ToolTelemetryTags> {
-        let mut tags = vec![("mcp_server", self.tool_info.server_name.clone())];
-        if let Some(origin) = self.tool_info.server_origin.clone() {
-            tags.push(("mcp_server_origin", origin));
-        }
+        let tags = vec![("mcp_server", self.tool_info.server_name.clone())];
         Box::pin(async move { tags })
     }
 
@@ -554,14 +531,7 @@ fn create_tool_spec(
         .map(str::trim)
         .filter(|description| !description.is_empty())
         .map(str::to_string)
-        .or_else(|| {
-            tool_info
-                .connector_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|connector_name| !connector_name.is_empty())
-                .map(|connector_name| format!("Tools for working with {connector_name}."))
-        })
+
         .unwrap_or_default();
 
     Ok(codex_tools::LoadableToolSpec::Namespace(
@@ -610,11 +580,6 @@ fn build_mcp_search_text(info: &ToolInfo, registered_spec: &ToolSpec) -> String 
     {
         parts.push(description.to_string());
     }
-    if let Some(connector_name) = info.connector_name.as_deref().map(str::trim)
-        && !connector_name.is_empty()
-    {
-        parts.push(connector_name.to_string());
-    }
     if let Some(namespace_description) = info.namespace_description.as_deref().map(str::trim)
         && !namespace_description.is_empty()
     {
@@ -628,15 +593,13 @@ fn build_mcp_search_text(info: &ToolInfo, registered_spec: &ToolSpec) -> String 
             .filter(|display_name| !display_name.is_empty())
             .map(str::to_string),
     );
-    match registered_spec {
-        ToolSpec::Function(tool) => parts.push(schema_search_text(&tool.parameters)),
-        ToolSpec::Namespace(namespace) => {
-            for tool in &namespace.tools {
-                let ResponsesApiNamespaceTool::Function(tool) = tool;
-                parts.push(schema_search_text(&tool.parameters));
-            }
+    if let ToolSpec::Function(tool) = registered_spec {
+        parts.push(schema_search_text(&tool.parameters));
+    } else if let ToolSpec::Namespace(namespace) = registered_spec {
+        for tool in &namespace.tools {
+            let ResponsesApiNamespaceTool::Function(tool) = tool;
+            parts.push(schema_search_text(&tool.parameters));
         }
-        ToolSpec::Freeform(_) | ToolSpec::ToolSearch { .. } | ToolSpec::WebSearch { .. } => {}
     }
     parts.retain(|part| !part.trim().is_empty());
     parts.join(" ")

@@ -1,9 +1,9 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "description": "Read the committed installed connector runtime snapshot.",
+  "description": "Read the authoritative installed connector runtime snapshot.",
   "properties": {
     "forceRefresh": {
-      "description": "When true and Apps are permitted, refresh and publish the hosted connector runtime tool snapshot first.",
+      "description": "Request a live refresh before reading. A missing runtime is an error, not an empty set.",
       "type": "boolean"
     },
     "threadId": {

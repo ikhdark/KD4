@@ -34,11 +34,7 @@
       "additionalProperties": false,
       "properties": {
         "decision": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/PermissionRequestDecisionWire"
-            }
-          ]
+          "$ref": "#/definitions/PermissionRequestDecisionWire"
         },
         "hookEventName": {
           "const": "PermissionRequest",
@@ -57,11 +53,7 @@
       "type": "boolean"
     },
     "hookSpecificOutput": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/PermissionRequestHookSpecificOutputWire"
-        }
-      ]
+      "$ref": "#/definitions/PermissionRequestHookSpecificOutputWire"
     },
     "stopReason": {
       "type": "string"

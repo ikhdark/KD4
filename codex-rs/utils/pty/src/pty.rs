@@ -26,18 +26,6 @@ use crate::process::TerminalSize;
 use crate::process::publish_exit_status;
 
 
-/// Returns true when ConPTY support is available (Windows only).
-#[cfg(windows)]
-pub fn conpty_supported() -> bool {
-    crate::win::conpty_supported()
-}
-
-/// Native PTYs are available through `portable-pty` on non-Windows targets.
-#[cfg(not(windows))]
-pub fn conpty_supported() -> bool {
-    true
-}
-
 #[cfg(not(unix))]
 struct PtyChildTerminator {
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,

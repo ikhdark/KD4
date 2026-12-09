@@ -43,18 +43,10 @@
       "type": "boolean"
     },
     "decision": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/BlockDecisionWire"
-        }
-      ]
+      "$ref": "#/definitions/BlockDecisionWire"
     },
     "hookSpecificOutput": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/UserPromptSubmitHookSpecificOutputWire"
-        }
-      ]
+      "$ref": "#/definitions/UserPromptSubmitHookSpecificOutputWire"
     },
     "reason": {
       "type": "string"

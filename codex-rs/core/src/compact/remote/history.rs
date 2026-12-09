@@ -1,11 +1,10 @@
 //! Request trimming and retained history around opaque remote checkpoints.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 
-use crate::compact::InitialContextInjection;
 use crate::compact::build_compaction_initial_context;
 use crate::compact::insert_compaction_initial_context;
+use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context_manager::ContextManager;
 use crate::context_manager::estimate_item_token_count;
@@ -20,8 +19,6 @@ use codex_utils_output_truncation::approx_token_count;
 use sha2::Digest;
 use sha2::Sha256;
 
-const REMOTE_COMPACTION_TOOL_RECEIPT_MAX_TOKENS: usize = 2_000;
-const REMOTE_COMPACTION_TOOL_RECEIPT_MAX_ITEMS: usize = 32;
 pub(crate) const REMOTE_COMPACTION_TRANSPORT_RESERVE_TOKENS: i64 = 512;
 const TOOL_SEARCH_RECEIPT_KIND: &str = "tool_search_receipt";
 const TOOL_SEARCH_RECEIPT_MAX_TOKENS: usize = 256;
@@ -30,28 +27,24 @@ const TOOL_SEARCH_ARGUMENT_VALUE_MAX_TOKENS: usize = 64;
 pub(crate) async fn process_compacted_history_with_retained_input(
     sess: &Session,
     turn_context: &TurnContext,
-    compacted_history: Vec<ResponseItem>,
+    checkpoint: ResponseItem,
     mut retained_input: Vec<ResponseItem>,
-    initial_context_injection: &InitialContextInjection,
+    world_state: &WorldState,
 ) -> codex_protocol::error::Result<(
     Vec<ResponseItem>,
     Option<WorldStateSnapshot>,
     Vec<codex_protocol::protocol::ContextFragmentDigest>,
 )> {
-    // Preserve the caller-selected replacement ordering. The default `AtStart` path retains the
-    // cacheable prompt prefix while still leaving the summary or compaction item last.
+    // Keep the current initial context before the retained tail and checkpoint.
     let (initial_context, world_state_baseline, fragment_digests) =
-        build_compaction_initial_context(sess, turn_context, initial_context_injection).await;
+        build_compaction_initial_context(sess, turn_context, world_state).await;
     if !crate::compact::has_authoritative_task_state_context(&initial_context)
         && let Some(plan) = crate::compact::recovery::retained_plan_context(sess).await?
     {
         retained_input.push(plan);
     }
 
-    // Only provider output is subject to the consumed-transcript filter. Local
-    // task context has already been selected against its own retention budget.
-    let retained_input_len = retained_input.len();
-    retained_input.extend(compacted_history);
+    retained_input.push(checkpoint);
     let history = sess.clone_history().await;
     let tool_history = history.tool_history_state();
     let mut reference_items = history.raw_items().to_vec();
@@ -60,20 +53,10 @@ pub(crate) async fn process_compacted_history_with_retained_input(
     let artifact_pin_payload = sess
         .compaction_artifact_pins(&tool_history, &reference_items)
         .await?;
-    // Recover exact registered references before the provider-output filter
-    // removes consumed tool pairs. Their sidecar must survive that removal.
-    let provider_output = retained_input.split_off(retained_input_len);
-    retained_input.extend(bounded_remote_compacted_history(provider_output, |item| {
-        tool_history.authenticates_receipt(item)
-    }));
     let compacted_history =
         append_remote_compaction_artifact_pins(retained_input, artifact_pin_payload);
     Ok((
-        insert_compaction_initial_context(
-            compacted_history,
-            initial_context,
-            initial_context_injection,
-        ),
+        insert_compaction_initial_context(compacted_history, initial_context),
         world_state_baseline,
         fragment_digests,
     ))
@@ -89,125 +72,6 @@ fn append_remote_compaction_artifact_pins(
         history.push(item);
     }
     history
-}
-
-/// Returns whether an item from remote compaction output should be preserved.
-///
-/// Called while processing the model-provided compacted transcript, before we
-/// append fresh canonical context from the current session.
-///
-/// Raw messages are consumed evidence after the remote endpoint has produced an opaque
-/// compaction item. Only that item and recoverable tool receipts remain eligible; fresh current
-/// instructions and durable task state are injected separately by the caller.
-fn should_keep_compacted_history_item(item: &ResponseItem) -> bool {
-    matches!(
-        item,
-        ResponseItem::Compaction { .. }
-            | ResponseItem::ContextCompaction { .. }
-            | ResponseItem::LocalShellCall { .. }
-            | ResponseItem::FunctionCall { .. }
-            | ResponseItem::ToolSearchCall { .. }
-            | ResponseItem::FunctionCallOutput { .. }
-            | ResponseItem::ToolSearchOutput { .. }
-            | ResponseItem::CustomToolCall { .. }
-            | ResponseItem::CustomToolCallOutput { .. }
-    )
-}
-
-fn bounded_remote_compacted_history(
-    items: Vec<ResponseItem>,
-    authenticates_receipt: impl Fn(&ResponseItem) -> bool,
-) -> Vec<ResponseItem> {
-    let receipt_index = crate::tool_occurrence::pairs(&items);
-    let mut retained_indices = HashSet::new();
-    let mut replacements = HashMap::new();
-    let mut remaining_tokens = REMOTE_COMPACTION_TOOL_RECEIPT_MAX_TOKENS;
-    let mut retained_tool_items = 0usize;
-    let mut retained_compaction = false;
-
-    for (index, item) in items.iter().enumerate().rev() {
-        match item {
-            ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-                if !retained_compaction =>
-            {
-                retained_compaction = true;
-                retained_indices.insert(index);
-            }
-            item if should_keep_compacted_history_item(item) => {
-                let Some(group) = complete_tool_receipt_indices(&items, &receipt_index, index)
-                else {
-                    continue;
-                };
-                if group.iter().any(|index| retained_indices.contains(index)) {
-                    continue;
-                }
-                if retained_tool_items.saturating_add(group.len())
-                    > REMOTE_COMPACTION_TOOL_RECEIPT_MAX_ITEMS
-                {
-                    continue;
-                }
-                let search_receipt = remote_tool_search_receipt_group(&items, &group, true);
-                if search_receipt.is_none()
-                    && !group
-                        .iter()
-                        .any(|index| authenticates_receipt(&items[*index]))
-                {
-                    continue;
-                }
-                let item_tokens = |item: &ResponseItem| {
-                    usize::try_from(estimate_item_token_count(item).max(1)).unwrap_or(usize::MAX)
-                };
-                let tokens = search_receipt.as_ref().map_or_else(
-                    || {
-                        group.iter().fold(0usize, |total, index| {
-                            total.saturating_add(item_tokens(&items[*index]))
-                        })
-                    },
-                    |(_, call, output)| item_tokens(call).saturating_add(item_tokens(output)),
-                );
-                if tokens <= remaining_tokens {
-                    retained_tool_items = retained_tool_items.saturating_add(group.len());
-                    remaining_tokens = remaining_tokens.saturating_sub(tokens);
-                    retained_indices.extend(group.iter().copied());
-                    if let Some((output_index, call, output)) = search_receipt
-                        && let Some(call_index) = group
-                            .iter()
-                            .copied()
-                            .find(|group_index| *group_index != output_index)
-                    {
-                        replacements.insert(call_index, call);
-                        replacements.insert(output_index, output);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    items
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            retained_indices
-                .contains(&index)
-                .then(|| replacements.remove(&index).unwrap_or(item))
-        })
-        .collect()
-}
-
-type ToolReceiptIndex = Vec<Option<usize>>;
-
-fn complete_tool_receipt_indices(
-    items: &[ResponseItem],
-    receipt_index: &ToolReceiptIndex,
-    index: usize,
-) -> Option<Vec<usize>> {
-    crate::tool_occurrence::history_identity(&items[index])?;
-    let counterpart = receipt_index.get(index).copied().flatten()?;
-    let mut group = vec![index, counterpart];
-    group.sort_unstable();
-    group.dedup();
-    Some(group)
 }
 
 fn item_has_recoverable_artifact_reference(item: &ResponseItem) -> bool {
@@ -552,7 +416,7 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
 
 fn rewritten_output_for_context_window(
     items: &[ResponseItem],
-    receipt_index: &ToolReceiptIndex,
+    receipt_index: &[Option<usize>],
     index: usize,
 ) -> Option<ResponseItem> {
     let item = items.get(index)?;

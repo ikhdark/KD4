@@ -157,14 +157,6 @@ impl SnapshotJsonSyntax {
     }
 }
 
-/// A rejected target must not invalidate an independently addressable sibling.
-/// Authenticate syntax once, before either the combined walk or its salvage.
-pub(super) fn index_with_sibling_salvage(
-    bytes: &[u8], targets: &[String], cancelled: Option<&dyn Fn() -> bool>,
-) -> Result<(Index, BTreeMap<String, IndexError>), IndexError> {
-    index_with_cached_syntax(bytes, targets, cancelled, None)
-}
-
 /// When supplied, syntax must belong to exactly these immutable bytes.
 pub(super) fn index_with_cached_syntax(
     bytes: &[u8], targets: &[String], cancelled: Option<&dyn Fn() -> bool>,

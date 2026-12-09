@@ -8,7 +8,6 @@ use crate::state::ActiveTurn;
 use crate::state::TurnState;
 use crate::tasks::RegularTask;
 use crate::tasks::TasklessTurnStartupGuard;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::models::ResponseItem;
 use std::sync::Arc;
 
@@ -93,7 +92,7 @@ impl Session {
     ///
     /// This is the shared gate for extension-initiated idle work. It refuses to
     /// start a turn when user/client-triggered work is queued, any task is still
-    /// active, or the session is currently in Plan mode. Active Review tasks are
+    /// active. Active Review tasks are
     /// covered by the active-task check because Review turns are not steerable.
     pub(crate) async fn try_start_turn_if_idle(
         self: &Arc<Self>,
@@ -108,12 +107,6 @@ impl Session {
                 input,
             ));
         }
-        if self.collaboration_mode().await.mode == ModeKind::Plan {
-            return Err(TryStartTurnIfIdleError::new(
-                TryStartTurnIfIdleRejectionReason::PlanMode,
-                input,
-            ));
-        }
 
         let Ok(task_start_permit) = self.task_start_gate.acquire().await else {
             unreachable!("session-owned task-start semaphore is never closed");
@@ -123,12 +116,6 @@ impl Session {
             self.maybe_start_turn_for_pending_work().await;
             return Err(TryStartTurnIfIdleError::new(
                 TryStartTurnIfIdleRejectionReason::PendingTurnStartWork,
-                input,
-            ));
-        }
-        if self.collaboration_mode().await.mode == ModeKind::Plan {
-            return Err(TryStartTurnIfIdleError::new(
-                TryStartTurnIfIdleRejectionReason::PlanMode,
                 input,
             ));
         }
@@ -156,18 +143,29 @@ impl Session {
             ));
         }
 
-        let turn_context = self
-            .new_default_admitted_turn_with_sub_id(uuid::Uuid::new_v4().to_string())
-            .await;
-        if turn_context.collaboration_mode.mode == ModeKind::Plan {
-            self.clear_reserved_idle_turn(&turn_state).await;
-            drop(task_start_permit);
-            self.maybe_start_turn_for_pending_work().await;
-            return Err(TryStartTurnIfIdleError::new(
-                TryStartTurnIfIdleRejectionReason::PlanMode,
-                input,
-            ));
-        }
+        let sub_id = uuid::Uuid::new_v4().to_string();
+        let turn_context = match self
+            .new_default_admitted_turn_with_sub_id(sub_id.clone())
+            .await
+        {
+            Ok(turn_context) => turn_context,
+            Err(error) => {
+                self.clear_reserved_idle_turn(&turn_state).await;
+                startup_guard.disarm();
+                drop(task_start_permit);
+                self.send_event_raw_without_materializing_rollout(
+                    codex_protocol::protocol::Event {
+                        id: sub_id,
+                        msg: codex_protocol::protocol::EventMsg::Error(error.to_error_event(None)),
+                    },
+                )
+                .await;
+                return Err(TryStartTurnIfIdleError::new(
+                    TryStartTurnIfIdleRejectionReason::ModelCatalogUnavailable,
+                    input,
+                ));
+            }
+        };
         self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
             .await;
         if self.input_queue.has_pending_turn_start_work().await {
@@ -257,7 +255,7 @@ impl Session {
         let turn_context = match current_turn_context {
             Some(turn_context) => turn_context,
             None => {
-                default_turn_context = self.new_default_turn().await;
+                default_turn_context = self.new_default_turn().await?;
                 default_turn_context.as_ref()
             }
         };
@@ -282,7 +280,10 @@ impl Session {
         let turn_context = match current_turn_context {
             Some(turn_context) => turn_context,
             None => {
-                default_turn_context = self.new_default_turn().await;
+                default_turn_context = self
+                    .new_default_turn()
+                    .await
+                    .map_err(std::io::Error::other)?;
                 &default_turn_context
             }
         };

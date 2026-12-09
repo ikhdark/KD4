@@ -51,7 +51,7 @@ impl ExecutorPluginMcpProviderError {
     }
 }
 
-/// Returns MCP servers declared by `plugin`, bound to its environment.
+/// Returns MCP servers declared by a selected local plugin.
 pub(super) async fn load_executor_plugin_mcp_servers(
     plugin: &ResolvedExecutorPlugin,
 ) -> Result<PluginMcpConfigParseOutcome, ExecutorPluginMcpProviderError> {
@@ -65,7 +65,6 @@ async fn load_from_file_system(
     plugin_root: &PathUri,
     file_system: &dyn ExecutorFileSystem,
 ) -> Result<PluginMcpConfigParseOutcome, ExecutorPluginMcpProviderError> {
-    let ResolvedPluginLocation::Environment { environment_id, .. } = plugin.location();
     let plugin_id = plugin.selected_root_id();
     let (contents, config_path) = match plugin.manifest().paths.mcp_servers.as_ref() {
         Some(PluginManifestMcpServers::Path(PluginResourceLocator::Environment {
@@ -115,7 +114,7 @@ async fn load_from_file_system(
             (contents, config_path)
         }
     };
-    let parsed = parse_executor_plugin_mcp_config(plugin_root, &contents, environment_id).map_err(
+    let parsed = parse_executor_plugin_mcp_config(plugin_root, &contents).map_err(
         |source| ExecutorPluginMcpProviderError::ParseConfig {
             plugin_id: plugin_id.to_string(),
             path: config_path,

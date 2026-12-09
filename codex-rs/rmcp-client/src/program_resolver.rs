@@ -1,13 +1,8 @@
-//! Platform-specific program resolution for MCP server execution.
+//! Windows program lookup for MCP server execution.
 //!
-//! This module provides a unified interface for resolving executable paths
-//! using the MCP server's environment. The key challenge it addresses is that
-//! Windows cannot execute script files (e.g., `.cmd`, `.bat`) directly through
-//! `Command::new()` without their file extensions, while Unix systems handle
-//! scripts natively through shebangs.
-//!
-//! The `resolve` function uses `which` to resolve full paths, including Windows
-//! extensions, against the server's PATH and PATHEXT rather than the host's.
+//! Resolve against the child's cwd, PATH and PATHEXT without modifying the
+//! orchestrator's environment. The executor decides whether the resolved
+//! program can be launched directly.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -50,6 +45,7 @@ pub(super) async fn resolve_for_startup(
         // Aborting the observer cannot release a slot while filesystem work
         // still owns it. Never reserve or start a child from this task.
         let _permit = permit;
+        let cwd = std::path::absolute(cwd)?;
         resolve(program, &env, &cwd).map(|resolved| (resolved, env, cwd))
     });
     let _abort_on_drop = AbortResolutionOnDrop(task.abort_handle());
@@ -72,13 +68,7 @@ impl Drop for AbortResolutionOnDrop {
 
 /// Resolves a local MCP program in the configured child environment.
 ///
-/// Windows requires explicit file extensions for script execution. This function
-/// uses the `which` crate to search the `PATH` environment variable and find
-/// the full path to the executable, including necessary script extensions
-/// (`.cmd`, `.bat`, etc.) defined in `PATHEXT`.
-///
-/// This enables tools like `npx`, `pnpm`, and `yarn` to work correctly on Windows
-/// without requiring users to specify full paths or extensions in their configuration.
+/// Use the child environment for Windows extension and executable search.
 fn resolve(
     program: OsString,
     env: &HashMap<OsString, OsString>,

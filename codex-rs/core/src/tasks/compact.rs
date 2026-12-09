@@ -6,7 +6,6 @@ use super::emit_compact_metric;
 use crate::session::TurnInput;
 use crate::session::turn_context::TurnContext;
 use crate::state::TaskKind;
-use codex_protocol::user_input::UserInput;
 use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
@@ -30,43 +29,9 @@ impl SessionTask for CompactTask {
         cancellation_token: CancellationToken,
     ) -> BoxFuture<'static, SessionTaskResult> {
         Box::pin(async move {
-            let result = if crate::compact::should_use_remote_compact_task(
-                ctx.provider.info(),
-                ctx.config.compact_prompt.as_deref(),
-            ) {
-                emit_compact_metric(
-                    &session.services.session_telemetry,
-                    "remote_v2",
-                    /*manual*/ true,
-                );
-                crate::compact::remote::run_remote_compact_task(
-                    session.clone(),
-                    ctx,
-                    &cancellation_token,
-                )
-                .await
-            } else {
-                emit_compact_metric(
-                    &session.services.session_telemetry,
-                    "local",
-                    /*manual*/ true,
-                );
-                let input = vec![UserInput::Text {
-                    text: ctx
-                        .config
-                        .compact_prompt
-                        .as_deref()
-                        .unwrap_or(crate::compact::SUMMARIZATION_PROMPT)
-                        .to_string(),
-                    // Compaction prompt is synthesized; no UI element ranges to preserve.
-                    text_elements: Vec::new(),
-                }];
-                crate::compact::run_compact_task(session.clone(), ctx, input, &cancellation_token)
-                    .await
-            };
-            // Preparation and durable publication can fail without emitting an
-            // Error event. The terminal owner must receive every returned error.
-            result?;
+            emit_compact_metric(&session.services.session_telemetry, /*manual*/ true);
+            crate::compact::remote::run_remote_compact_task(session, ctx, &cancellation_token)
+                .await?;
             Ok(super::TurnTaskResult::default())
         })
     }

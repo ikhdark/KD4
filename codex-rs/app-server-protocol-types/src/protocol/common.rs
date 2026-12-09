@@ -21,68 +21,19 @@ pub enum StdioConnectionRetiredReason {
     IngressSaturation,
 }
 
-/// Authentication mode for OpenAI-backed providers.
+/// Authentication mode for the Codex backend.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthMode {
-    /// OpenAI API key provided by the caller and stored by Codex.
-    #[strum(serialize = "apikey")]
-    ApiKey,
     /// ChatGPT OAuth managed by Codex (tokens persisted and refreshed by Codex).
     #[strum(serialize = "chatgpt")]
     Chatgpt,
-    /// [UNSTABLE] FOR OPENAI INTERNAL USE ONLY - DO NOT USE.
-    ///
-    /// ChatGPT auth tokens are supplied by an external host app and are only
-    /// stored in memory. Token refresh must be handled by the external host app.
-    #[serde(rename = "chatgptAuthTokens")]
-    #[ts(rename = "chatgptAuthTokens")]
-    #[strum(serialize = "chatgptAuthTokens")]
-    ChatgptAuthTokens,
-    /// Backend auth supplied as request headers.
-    #[serde(rename = "headers")]
-    #[ts(rename = "headers")]
-    #[strum(serialize = "headers")]
-    Headers,
-    /// Programmatic Codex auth backed by a registered Agent Identity.
-    #[serde(rename = "agentIdentity")]
-    #[ts(rename = "agentIdentity")]
-    #[strum(serialize = "agentIdentity")]
-    AgentIdentity,
-    /// Programmatic Codex auth backed by a personal access token.
-    #[serde(rename = "personalAccessToken")]
-    #[ts(rename = "personalAccessToken")]
-    #[strum(serialize = "personalAccessToken")]
-    PersonalAccessToken,
-    /// Amazon Bedrock bearer token managed by Codex.
-    #[serde(rename = "bedrockApiKey")]
-    #[ts(rename = "bedrockApiKey")]
-    #[strum(serialize = "bedrockApiKey")]
-    BedrockApiKey,
-}
-
-impl AuthMode {
-    /// Returns whether this mode represents an authenticated human ChatGPT account.
-    pub fn has_chatgpt_account(self) -> bool {
-        CoreAuthMode::from(self).has_chatgpt_account()
-    }
-
-    /// Returns whether this mode is backed by Codex services rather than a direct model API.
-    pub fn uses_codex_backend(self) -> bool {
-        CoreAuthMode::from(self).uses_codex_backend()
-    }
 }
 
 impl From<CoreAuthMode> for AuthMode {
     fn from(value: CoreAuthMode) -> Self {
         match value {
-            CoreAuthMode::ApiKey => Self::ApiKey,
             CoreAuthMode::Chatgpt => Self::Chatgpt,
-            CoreAuthMode::ChatgptAuthTokens => Self::ChatgptAuthTokens,
-            CoreAuthMode::Headers => Self::Headers,
-            CoreAuthMode::AgentIdentity => Self::AgentIdentity,
-            CoreAuthMode::PersonalAccessToken => Self::PersonalAccessToken,
-            CoreAuthMode::BedrockApiKey => Self::BedrockApiKey,
         }
     }
 }
@@ -90,13 +41,7 @@ impl From<CoreAuthMode> for AuthMode {
 impl From<AuthMode> for CoreAuthMode {
     fn from(value: AuthMode) -> Self {
         match value {
-            AuthMode::ApiKey => Self::ApiKey,
             AuthMode::Chatgpt => Self::Chatgpt,
-            AuthMode::ChatgptAuthTokens => Self::ChatgptAuthTokens,
-            AuthMode::Headers => Self::Headers,
-            AuthMode::AgentIdentity => Self::AgentIdentity,
-            AuthMode::PersonalAccessToken => Self::PersonalAccessToken,
-            AuthMode::BedrockApiKey => Self::BedrockApiKey,
         }
     }
 }

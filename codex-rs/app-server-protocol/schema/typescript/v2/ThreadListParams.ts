@@ -23,11 +23,6 @@ sortKey?: ThreadSortKey | null,
  */
 sortDirection?: SortDirection | null,
 /**
- * Optional provider filter; when set, only sessions recorded under these
- * providers are returned. When present but empty, includes all providers.
- */
-modelProviders?: Array<string> | null,
-/**
  * Optional source filter; when set, only sessions from these source kinds
  * are returned. When omitted or empty, defaults to interactive sources.
  */
@@ -42,12 +37,6 @@ archived?: boolean | null,
  * exactly matches one of these paths are returned.
  */
 cwd?: string | Array<string> | null,
-/**
- * Selects local listing storage. Omitted or null prefers SQLite and permits
- * scan-and-repair fallback only before pagination begins; true requires
- * SQLite; false explicitly selects scan-and-repair.
- */
-useStateDbOnly?: boolean | null,
 /**
  * Optional substring filter for thread summary metadata used by listing
  * (the title and, when available, cached preview text). For persisted

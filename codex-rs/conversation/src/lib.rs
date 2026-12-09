@@ -1,6 +1,5 @@
 //! Conversation state and pure prompt projections, independent of session execution.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
-pub mod compact;
 pub mod context;
 pub mod context_manager;
 pub mod digest_writer;

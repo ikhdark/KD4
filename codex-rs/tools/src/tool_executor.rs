@@ -23,39 +23,28 @@ pub enum ConversationHistoryRequirement {
 }
 
 /// Controls where a tool is exposed to the model.
+///
+/// Ordinary tools run only inside Code Mode (`exec`); the model never calls
+/// them as top-level tools.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToolExposure {
-    /// Include this tool in the initial model-visible tool list.
-    ///
-    /// When code mode is enabled, this tool is also available as a nested
-    /// code-mode tool.
+    /// Include this tool in Code Mode's initial nested tool surface.
     Direct,
 
     /// Register this tool for later discovery, but omit it from the initial
-    /// model-visible tool list. Deferred tools must provide search metadata via
+    /// nested tool surface. Deferred tools must provide search metadata via
     /// [`ToolExecutor::search_info`]. The default implementation derives
     /// metadata from function and namespace specs.
     Deferred,
 
-    /// Include this tool in the initial model-visible tool list only.
-    ///
-    /// In code-mode-only sessions, this keeps the tool callable as a normal
-    /// model tool while excluding it from the nested code-mode tool surface.
+    /// A core-owned top-level control: a model tool outside Code Mode, never
+    /// nested. Only core registrations (Code Mode's outer controls and the
+    /// fixed user-interaction and agent-coordination controls) may use it;
+    /// extension executors that declare it are rejected.
     DirectModelOnly,
 
-    /// Keep a legacy callable available for exact dispatch and Code Mode
-    /// resolution, without advertising another direct or searchable tool.
-    /// Unlike Hidden, this retains the nested runtime contract.
-    Compatibility,
-
-    /// Keep this tool registered for dispatch without exposing it to the model.
+    /// Keep the registration internal; it is not a callable name at ingress.
     Hidden,
-}
-
-impl ToolExposure {
-    pub fn is_direct(self) -> bool {
-        matches!(self, Self::Direct | Self::DirectModelOnly)
-    }
 }
 
 /// Shared runtime contract for model-visible tools.

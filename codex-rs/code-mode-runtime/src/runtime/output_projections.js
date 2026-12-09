@@ -9,23 +9,31 @@
   const encode = new TextEncoder();
 
   async function readSymbols(path, names, options = {}) {
+    if (!options || typeof options !== "object" || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(key => key !== "revision"))
+      throw new TypeError("readSymbols takes only an optional revision");
     if (!Array.isArray(names) || names.length === 0 || names.length > 64 ||
         names.some(name => typeof name !== "string" || !name.length)) {
       throw new TypeError("Expected 1 to 64 named source items");
     }
     return tools.read_file({
-      path, revision: options.revision, environment_id: options.environment_id,
+      path, revision: options.revision,
       selectors: names.map(name => ({kind: "symbol", name})),
     });
   }
 
   // Base stays in cell storage; only the observation needs model delivery.
-  async function refreshFile(path, base, environment_id) {
+  const hasOwner = source => typeof source?.environment_id === "string" && !!source.environment_id &&
+    typeof source.canonical_uri === "string" && !!source.canonical_uri;
+  const sameOwner = (a, b) => hasOwner(a) && a.environment_id === b?.environment_id &&
+    a.canonical_uri === b.canonical_uri && a.path === b.path;
+  async function refreshFile(path, base) {
+    if (arguments.length > 2) throw new TypeError("refreshFile takes only a path and optional base");
     if (/^(skill:|context:)/.test(path)) throw new TypeError("Expected a filesystem source path");
-    const prior = base?.requestedPath === path && base.environment_id === (environment_id ?? null) &&
+    const prior = base?.requestedPath === path && hasOwner(base) &&
       typeof base.text === "string" && sha256(base.sha) ? base : undefined;
-    const r = await tools.read_file({path, environment_id, if_source_hash: prior?.sha});
-    if (prior && r.unchanged === true && r.path === prior.path) {
+    const r = await tools.read_file({path, if_source_hash: prior?.sha});
+    if (r.unchanged === true && sameOwner(prior, r) && r.source_sha256 === prior.sha) {
       return {observation: {kind: "unchanged", sha: prior.sha}, base: prior};
     }
     const text = nativeText(r);
@@ -33,10 +41,10 @@
         encode.encode(text).length !== r.canonical_bytes) {
       return {observation: {kind: "unprojected", receipt: r}, base: null};
     }
-    const next = {requestedPath: path, path: r.path, environment_id: environment_id ?? null,
-      sha: r.source_sha256, text};
+    const next = {requestedPath: path, path: r.path, environment_id: r.environment_id,
+      canonical_uri: r.canonical_uri, sha: r.source_sha256, text};
     const full = {kind: "full", sha: next.sha, text};
-    if (!prior || prior.path !== next.path) return {observation: full, base: next};
+    if (!sameOwner(prior, next)) return {observation: full, base: next};
     // Use code points so matching prefixes never split surrogate pairs.
     const a = Array.from(prior.text), b = Array.from(text);
     let start = 0, tail = 0;
@@ -86,12 +94,12 @@
     return prior !== null && prior === jsonTokenSignature(after);
   }
 
-  async function refreshJsonFile(path, previousBase, environment_id) {
-    const result = await refreshFile(path, previousBase, environment_id);
+  async function refreshJsonFile(path, previousBase) {
+    if (arguments.length > 2) throw new TypeError("refreshJsonFile takes only a path and optional base");
+    const result = await refreshFile(path, previousBase);
     const next = result.base;
     if (!/\.json$/i.test(path) || !next || result.observation.kind === "unchanged" ||
-        previousBase?.requestedPath !== path || previousBase.path !== next.path ||
-        previousBase.environment_id !== next.environment_id || !sha256(previousBase.sha) ||
+        previousBase?.requestedPath !== path || !sameOwner(previousBase, next) || !sha256(previousBase.sha) ||
         typeof previousBase.text !== "string" || previousBase.sha === next.sha ||
         !isJsonLayoutOnly(previousBase.text, next.text)) return result;
     return {base: next, observation: output(

@@ -82,9 +82,7 @@ fn cloud_config_eligible_auth(auth: &CodexAuth) -> bool {
     let Some(plan_type) = auth.account_plan_type() else {
         return false;
     };
-    auth.uses_codex_backend()
-        && (plan_type.is_business_like()
-            || matches!(plan_type, PlanType::Enterprise | PlanType::Edu))
+    plan_type.is_business_like() || matches!(plan_type, PlanType::Enterprise | PlanType::Edu)
 }
 
 fn policy_auth_unavailable() -> CloudConfigBundleLoadError {

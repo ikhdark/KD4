@@ -15,7 +15,6 @@ const MAX_PREFIX_EVENTS: usize = 256;
 #[derive(Default)]
 pub(super) struct ActiveStreamReplay {
     turn_id: Option<String>,
-    has_stream_identity: bool,
     entries: Vec<Entry>,
     bytes: usize,
     incomplete_items: HashSet<String>,
@@ -32,7 +31,6 @@ impl Entry {
         match &self.notification {
             ServerNotification::ItemStarted(started) => started.item.id(),
             ServerNotification::AgentMessageDelta(delta) => &delta.item_id,
-            ServerNotification::PlanDelta(delta) => &delta.item_id,
             ServerNotification::ReasoningSummaryTextDelta(delta) => &delta.item_id,
             ServerNotification::ReasoningTextDelta(delta) => &delta.item_id,
             ServerNotification::ReasoningSummaryPartAdded(part) => &part.item_id,
@@ -73,7 +71,7 @@ impl ActiveStreamReplay {
             return;
         }
         if let EventMsg::ItemCompleted(completed) = event {
-            if completed.turn_id != turn_id {
+            if completed.thread_id != thread_id || completed.turn_id != turn_id {
                 return;
             }
             let id = completed.item.id();
@@ -85,9 +83,12 @@ impl ActiveStreamReplay {
         if self.untracked_incomplete {
             return;
         }
-        // The listener's identity owns replay; do not retain a delta's
-        // identity string or replay a candidate attributed to another thread.
-        let owns_event = |id: &str| ThreadId::from_string(id).ok() == Some(thread_id);
+        // Scoped events must agree with the listener and active turn. A
+        // summary boundary has no scope of its own; bind it to the reasoning
+        // item started by the canonical lifecycle in this prefix.
+        let owns_event = |thread: &str, turn: &str| {
+            ThreadId::from_string(thread).ok() == Some(thread_id) && turn == turn_id
+        };
         let (item_id, valid_owner, text_bytes) = match event {
             EventMsg::ItemStarted(started) => {
                 let (item_id, text_bytes) = match &started.item {
@@ -100,7 +101,6 @@ impl ActiveStreamReplay {
                         let interruption = item.interruption.as_ref().map_or(0, String::len);
                         (&item.id, text_bytes.saturating_add(interruption))
                     }
-                    TurnItem::Plan(item) => (&item.id, item.text.len()),
                     TurnItem::Reasoning(item) => (
                         &item.id,
                         item.summary_text
@@ -110,22 +110,40 @@ impl ActiveStreamReplay {
                     ),
                     _ => return,
                 };
-                (item_id, started.thread_id == thread_id, text_bytes)
+                (
+                    item_id,
+                    started.thread_id == thread_id && started.turn_id == turn_id,
+                    text_bytes,
+                )
             }
-            EventMsg::AgentMessageContentDelta(delta) => {
-                (&delta.item_id, owns_event(&delta.thread_id), delta.delta.len())
-            }
-            EventMsg::PlanDelta(delta) => {
-                (&delta.item_id, owns_event(&delta.thread_id), delta.delta.len())
-            }
-            EventMsg::ReasoningContentDelta(delta) => {
-                (&delta.item_id, owns_event(&delta.thread_id), delta.delta.len())
-            }
-            EventMsg::ReasoningRawContentDelta(delta) => {
-                (&delta.item_id, owns_event(&delta.thread_id), delta.delta.len())
-            }
+            EventMsg::AgentMessageContentDelta(delta) => (
+                &delta.item_id,
+                owns_event(&delta.thread_id, &delta.turn_id),
+                delta.delta.len(),
+            ),
+            EventMsg::ReasoningContentDelta(delta) => (
+                &delta.item_id,
+                owns_event(&delta.thread_id, &delta.turn_id),
+                delta.delta.len(),
+            ),
+            EventMsg::ReasoningRawContentDelta(delta) => (
+                &delta.item_id,
+                owns_event(&delta.thread_id, &delta.turn_id),
+                delta.delta.len(),
+            ),
             EventMsg::AgentReasoningSectionBreak(part) => {
-                (&part.item_id, self.has_stream_identity, 0)
+                let owner = self.entries.iter().any(|entry| {
+                    matches!(
+                        &entry.notification,
+                        ServerNotification::ItemStarted(started)
+                            if matches!(
+                                &started.item,
+                                codex_app_server_protocol_types::ThreadItem::Reasoning { id, .. }
+                                    if id == &part.item_id
+                            )
+                    )
+                });
+                (&part.item_id, owner, 0)
             }
             _ => return,
         };
@@ -136,7 +154,6 @@ impl ActiveStreamReplay {
             self.mark_incomplete(item_id);
             return;
         }
-        self.has_stream_identity = true;
         // Merging can remove envelope bytes but never text bytes: reject
         // obviously oversized content without creating the owned event.
         let remaining = MAX_PREFIX_BYTES.saturating_sub(self.bytes);
@@ -160,13 +177,9 @@ impl ActiveStreamReplay {
             return;
         }
         // A new entry, unlike a merge, must also encode its item and turn
-        // identities. The projected start event can carry its own turn ID.
-        let projected_turn_id = match event {
-            EventMsg::ItemStarted(started) if !started.turn_id.is_empty() => started.turn_id.as_str(),
-            _ => turn_id,
-        };
+        // identities.
         if self.entries.len() >= MAX_PREFIX_EVENTS
-            || text_bytes.saturating_add(item_id.len()).saturating_add(projected_turn_id.len())
+            || text_bytes.saturating_add(item_id.len()).saturating_add(turn_id.len())
                 > remaining
         {
             self.mark_incomplete(item_id);
@@ -222,11 +235,6 @@ fn merge_text<'a, 'b>(
 ) -> Option<(&'a mut String, &'b str)> {
     match (left, right) {
         (ServerNotification::AgentMessageDelta(a), EventMsg::AgentMessageContentDelta(b))
-            if a.item_id == b.item_id =>
-        {
-            Some((&mut a.delta, &b.delta))
-        }
-        (ServerNotification::PlanDelta(a), EventMsg::PlanDelta(b))
             if a.item_id == b.item_id =>
         {
             Some((&mut a.delta, &b.delta))

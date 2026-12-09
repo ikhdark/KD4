@@ -1,8 +1,8 @@
 //! Session- and turn-scoped helpers for talking to model provider APIs.
 //!
 //! `ModelClient` is intended to live for the lifetime of a Codex session and holds the stable
-//! configuration and state needed to talk to a provider (auth, provider selection, conversation id,
-//! and transport fallback state).
+//! configuration and state needed to talk to a provider (auth, conversation id,
+//! and reusable WebSocket state).
 //!
 //! Per-turn settings (model selection, reasoning controls, telemetry context, and turn metadata)
 //! are passed explicitly to streaming and unary methods so that the turn lifetime is visible at the
@@ -21,7 +21,7 @@
 //! ## Retry-Budget Tradeoff
 //!
 //! WebSocket prewarm is treated as the first websocket connection attempt for a turn. If it
-//! fails, normal stream retry/fallback logic handles recovery on the same turn.
+//! fails, the retry owner can reconnect before any generation has been dispatched.
 
 mod logical_context_hash;
 mod request_measurements;
@@ -43,7 +43,6 @@ use request_measurements::measure_responses_request_after_dispatch;
 use request_measurements::selected_tool_schema_breakdown;
 
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -52,27 +51,18 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use codex_api::AgentIdentityTelemetry;
 use codex_api::ApiError;
 use codex_api::AuthProvider;
-use codex_api::Compression;
 use codex_api::Provider as ApiProvider;
 use codex_api::RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE;
 use codex_api::Reasoning;
 use codex_api::ReasoningContext;
-use codex_api::RequestTelemetry;
-use codex_api::ReqwestTransport;
 use codex_api::ResponseCreateWsRequest;
 use codex_api::ResponsesApiRequest;
-use codex_api::ResponsesClient as ApiResponsesClient;
-use codex_api::ResponsesOptions as ApiResponsesOptions;
 use codex_api::ResponsesWebsocketClient as ApiWebSocketResponsesClient;
 use codex_api::ResponsesWebsocketConnection as ApiWebSocketConnection;
 use codex_api::ResponsesWsRequest;
 use codex_api::SharedAuthProvider;
-use codex_api::SseCleanupOutcome;
-use codex_api::SsePollPhase;
-use codex_api::SseTelemetry;
 use codex_api::TextControls;
 use codex_api::TransportError;
 use codex_api::WebsocketTelemetry;
@@ -80,11 +70,7 @@ pub use codex_api::X_CODEX_TURN_STATE_HEADER;
 use codex_api::auth_header_telemetry;
 use codex_api::build_session_headers;
 use codex_api::response_create_client_metadata;
-use codex_client::TransportPhaseObservation;
-use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpClientFactory;
-use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::RefreshTokenError;
@@ -94,7 +80,6 @@ use codex_otel::ModelAttemptProviderBaseline;
 use codex_otel::ModelAttemptRequestKind;
 use codex_otel::ModelAttemptRetryReason;
 use codex_otel::ModelAttemptTelemetry;
-use codex_otel::ModelAttemptTransport;
 use codex_otel::ModelContextComponentTelemetry;
 use codex_otel::ModelPromptContextCategoryTelemetry;
 use codex_otel::SessionTelemetry;
@@ -113,13 +98,9 @@ use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::W3cTraceContext;
-use eventsource_stream::Event;
-use eventsource_stream::EventStreamError;
 use futures::StreamExt;
 use http::HeaderMap as ApiHeaderMap;
 use http::HeaderValue;
-use http::StatusCode;
-use http::StatusCode as HttpStatusCode;
 use lru::LruCache;
 use sha2::Digest;
 use sha2::Sha256;
@@ -153,26 +134,22 @@ use codex_turn_timing::TurnLocalPhase;
 use codex_turn_timing::TurnTimingGuard;
 use codex_turn_timing::TurnTimingState;
 use codex_turn_timing::response_event_records_actionable_output;
-use codex_turn_timing::response_event_records_model_content;
 use codex_turn_timing::response_event_records_model_output;
 use codex_turn_timing::response_event_records_visible_output;
 use codex_feedback::FeedbackRequestTags;
 use codex_feedback::emit_feedback_request_tags_with_auth_env;
-use codex_login::auth::AgentIdentityAuthPolicy;
 use codex_login::auth_env_telemetry::AuthEnvTelemetry;
 use codex_login::auth_env_telemetry::collect_auth_env_telemetry;
-use codex_model_provider::AgentIdentitySessionFallback;
-use codex_model_provider::ProviderAuthScope;
 use codex_model_provider::SharedModelProvider;
 use codex_model_provider::create_model_provider;
-use codex_model_provider_info::ModelProviderInfo;
-use codex_model_provider_info::WireApi;
+use codex_model_provider_info::OPENAI_PROVIDER_NAME;
+use codex_model_provider_info::WEBSOCKET_CONNECT_TIMEOUT;
+use codex_api::map_api_error;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_response_debug_context::extract_response_debug_context;
 use codex_response_debug_context::extract_response_debug_context_from_api_error;
 use codex_response_debug_context::telemetry_api_error_message;
-use codex_response_debug_context::telemetry_transport_error_message;
 
 pub const OPENAI_BETA_HEADER: &str = "OpenAI-Beta";
 pub use codex_api::X_CODEX_INSTALLATION_ID_HEADER;
@@ -187,8 +164,6 @@ const X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY: &str =
     "x-codex-ws-stream-request-start-ms";
 const WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY: &str =
     "ws_request_header_x_openai_internal_codex_responses_lite";
-const X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER: &str =
-    "x-openai-internal-codex-responses-lite";
 const RESPONSES_ENDPOINT: &str = "/responses";
 const KDR_PROMPT_CACHE_KEY: &str = "KDR_PROMPT_CACHE_KEY";
 
@@ -283,18 +258,13 @@ struct ModelAttemptOffsets {
     request_dialect: Option<&'static str>,
     selected_service_tier: Option<Option<String>>,
     requested_service_tier: Option<String>,
-    /// Routing hint the carrying transport sent: the HTTP request's own header, or the
+    /// Routing hint sent by the
     /// handshake header of the WebSocket connection that carried this attempt.
     routing_hint_carrier: Option<&'static str>,
     routing_hint: Option<String>,
     token_receipts: Option<ModelTokenReceipts>,
     response_silence: Option<codex_api::ResponseSilence>,
     stream_delivery_json: Option<String>,
-    transport_attempt: u64,
-    request_send_started_ns: Option<u64>,
-    response_headers_received_ns: Option<u64>,
-    first_response_body_byte_ns: Option<u64>,
-    provider_processing_us: Option<u64>,
     queue_started_us: Option<u64>,
     queue_us: u64,
     connection_setup_started_us: Option<u64>,
@@ -318,7 +288,6 @@ struct ModelAttemptOffsets {
 struct ModelAttemptClock {
     started: Instant,
     started_at_us: u64,
-    provider_event_at_transport: bool,
     websocket_first_message_seen: Arc<AtomicBool>,
     offsets: Arc<StdMutex<ModelAttemptOffsets>>,
 }
@@ -327,7 +296,6 @@ impl ModelAttemptClock {
     fn record_request_projection(
         &self,
         request: &ResponsesApiRequest,
-        use_responses_lite: bool,
         selected_service_tier: Option<&str>,
     ) {
         let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -340,7 +308,7 @@ impl ModelAttemptClock {
         offsets.requested_service_tier = request.service_tier.as_deref()
             .filter(|tier| is_service_tier_label(tier))
             .map(str::to_owned);
-        offsets.request_dialect = Some(if use_responses_lite { "responses_lite" } else { "responses" });
+        offsets.request_dialect = Some("responses_lite");
         offsets.prompt_cache_comparison_response_id = Some(
             request
                 .prompt_cache_options
@@ -524,25 +492,6 @@ impl ModelAttemptClock {
         evidence.invalid |= phase.count == u64::MAX;
     }
 
-    fn record_response_start(&self, response: &codex_otel::ResponseStartTelemetry<'_>) {
-        let mut offsets = self
-            .offsets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if response.request_send_started_ns.is_some() {
-            offsets.request_send_started_ns = response.request_send_started_ns;
-        }
-        if response.response_headers_received_ns.is_some() {
-            offsets.response_headers_received_ns = response.response_headers_received_ns;
-        }
-        if response.first_response_body_byte_ns.is_some() {
-            offsets.first_response_body_byte_ns = response.first_response_body_byte_ns;
-        }
-        if response.provider_processing_us.is_some() {
-            offsets.provider_processing_us = response.provider_processing_us;
-        }
-    }
-
     fn new() -> Self {
         // Initialize the process origin before capturing the shared attempt instant.
         let _ = codex_protocol::timing::process_clock_domain_id();
@@ -554,7 +503,6 @@ impl ModelAttemptClock {
                     .unwrap_or(u128::MAX),
             )
             .unwrap_or(u64::MAX),
-            provider_event_at_transport: false,
             websocket_first_message_seen: Arc::new(AtomicBool::new(false)),
             started,
             offsets: Arc::new(StdMutex::new(ModelAttemptOffsets::default())),
@@ -573,18 +521,6 @@ impl ModelAttemptClock {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         finish_queue_span(&mut offsets, now_us);
         offsets.dispatch_ready_us.get_or_insert(now_us);
-    }
-
-    /// A later safe pre-dispatch transport try of the same attempt.
-    fn mark_redispatch_ready(&self, transport_attempt: u64) {
-        let now_us = self.elapsed_us();
-        self.websocket_first_message_seen.store(false, Ordering::Relaxed);
-        let mut offsets = self
-            .offsets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        offsets.transport_attempt = transport_attempt;
-        redispatch_offsets(&mut offsets, now_us);
     }
 
     fn mark_queue_started(&self) {
@@ -687,8 +623,7 @@ impl ModelAttemptClock {
             .offsets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A decoded event proves the stream exists. The spawned HTTP body task can decode
-        // it before the dispatching task records establishment; keep the offsets ordered.
+        // A decoded event proves the stream exists. Keep establishment ordered before ingress.
         offsets.stream_established_us.get_or_insert(now_us);
         offsets.first_provider_event_us.get_or_insert(now_us);
     }
@@ -861,7 +796,7 @@ struct ModelStreamDelivery {
     /// Legacy field name: value from the projected request, not the input selection.
     #[serde(skip_serializing_if = "Option::is_none")]
     requested_service_tier: Option<String>,
-    /// `http_request` or `websocket_handshake`; with no `routing_hint`, that carrier sent none.
+    /// Routing came from the WebSocket handshake; absence means no hint was sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     routing_hint_carrier: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -888,10 +823,6 @@ struct ModelStreamDelivery {
     first_provider_event_us: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     first_actionable_output_us: Option<u64>,
-    request_send_started_ns: Option<u64>,
-    response_headers_received_ns: Option<u64>,
-    first_response_body_byte_ns: Option<u64>,
-    provider_processing_us: Option<u64>,
     first_output_chunk_us: Option<u64>,
     last_output_chunk_us: Option<u64>,
     output_chunk_count: u64,
@@ -1068,10 +999,6 @@ impl ModelStreamDeliveryObserver {
         self.summary.websocket_first_message_us = offsets.websocket_first_message_us;
         self.summary.first_provider_event_us = offsets.first_provider_event_us;
         self.summary.first_actionable_output_us = offsets.first_actionable_output_us;
-        self.summary.request_send_started_ns = offsets.request_send_started_ns;
-        self.summary.response_headers_received_ns = offsets.response_headers_received_ns;
-        self.summary.first_response_body_byte_ns = offsets.first_response_body_byte_ns;
-        self.summary.provider_processing_us = offsets.provider_processing_us;
         self.summary.provider_observations = offsets.provider_observations.clone();
         self.summary.response_silence = offsets.response_silence.clone();
         self.summary.request_model = offsets.request_model.clone();
@@ -1147,7 +1074,6 @@ struct ModelAttemptGuard {
     retry_index: u32,
     retry_reason: ModelAttemptRetryReason,
     request_kind: ModelAttemptRequestKind,
-    transport: ModelAttemptTransport,
     connection_reused: Option<bool>,
     measurements: ModelRequestMeasurements,
     clock: ModelAttemptClock,
@@ -1174,7 +1100,6 @@ impl ModelAttemptGuard {
         retry_index: u32,
         retry_reason: ModelAttemptRetryReason,
         request_kind: ModelAttemptRequestKind,
-        transport: ModelAttemptTransport,
         connection_reused: Option<bool>,
         measurements: ModelRequestMeasurements,
         clock: ModelAttemptClock,
@@ -1192,7 +1117,6 @@ impl ModelAttemptGuard {
             retry_index,
             retry_reason,
             request_kind,
-            transport,
             connection_reused,
             measurements,
             clock,
@@ -1216,27 +1140,8 @@ impl ModelAttemptGuard {
         }
     }
 
-    fn physical_response_identity(&self) -> ResponseAttemptIdentity {
-        let mut identity = self.response_identity();
-        let transport_attempt = self
-            .clock
-            .offsets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .transport_attempt;
-        if transport_attempt != 0 {
-            identity.physical_attempt_id = format!("{}:http-{transport_attempt}", self.attempt_id);
-        }
-        identity
-    }
-
-    fn tool_token_count(&self) -> i64 {
-        self.measurements.tool_token_count
-    }
-
     fn mark_fresh_response_id_established(&mut self, response_id: &str) {
         self.fresh_response_id_established = !response_id.is_empty()
-            && self.transport == ModelAttemptTransport::ResponsesWebsocket
             && self.measurements.provider_baseline == ModelAttemptProviderBaseline::FreshFullReplay;
     }
 
@@ -1247,7 +1152,7 @@ impl ModelAttemptGuard {
         self.response_id = response_id.map(str::to_owned);
         self.terminal_usage = usage.cloned();
         if let Some(timing) = self.turn_timing.as_ref() {
-            let identity = self.physical_response_identity();
+            let identity = self.response_identity();
             if let Some(usage) = usage {
                 timing.record_model_attempt_token_usage(
                     &self.sampling_request_id,
@@ -1305,7 +1210,7 @@ impl ModelAttemptGuard {
             outcome
         };
         self.clock.mark_completed();
-        let physical_identity = self.physical_response_identity();
+        let physical_identity = self.response_identity();
         if !self.provider_success_recorded {
             self.record_terminal_outcome(outcome, &physical_identity);
         }
@@ -1350,7 +1255,7 @@ impl ModelAttemptGuard {
             turn_id = self.turn_id.as_deref(),
             sampling_request_id = %self.sampling_request_id,
             physical_attempt_id = %physical_identity.physical_attempt_id,
-            transport = ?self.transport,
+            transport = "responses_websocket",
             outcome = ?outcome,
             input_representation = self.measurements.selected_representation.map(SelectedInputRepresentation::as_str),
             diagnostics_available = !self.measurements.prompt_context_categories.is_empty(),
@@ -1454,7 +1359,6 @@ impl ModelAttemptGuard {
                 retry_reason: self.retry_reason,
                 outcome,
                 request_kind: self.request_kind,
-                transport: self.transport,
                 connection_reused: self.connection_reused,
                 baseline_generation: self.measurements.baseline_generation,
                 provider_baseline: self.measurements.provider_baseline,
@@ -1578,29 +1482,6 @@ fn finish_queue_span(offsets: &mut ModelAttemptOffsets, now_us: u64) {
     }
 }
 
-/// A safe pre-dispatch retry sends nothing on the failed dial. Fold that dial and its
-/// backoff into connection setup and move dispatch-ready to the retry, so post-dispatch
-/// offsets (TTFT included) exclude client-side recovery. Phase totals are unchanged.
-fn redispatch_offsets(offsets: &mut ModelAttemptOffsets, now_us: u64) {
-    offsets.provider_observations = None;
-    offsets.token_receipts = None;
-    offsets.response_silence = None;
-    offsets.request_send_started_ns = None;
-    offsets.response_headers_received_ns = None;
-    offsets.first_response_body_byte_ns = None;
-    offsets.provider_processing_us = None;
-    offsets.stream_established_us = None;
-    offsets.websocket_send_duration_us = None;
-    offsets.websocket_first_message_us = None;
-    offsets.first_provider_event_us = None;
-    finish_queue_span(offsets, now_us);
-    if let Some(previous_us) = offsets.dispatch_ready_us.replace(now_us) {
-        offsets.connection_setup_us = offsets
-            .connection_setup_us
-            .saturating_add(now_us.saturating_sub(previous_us));
-    }
-}
-
 /// Renders the per-category breakdown for the local cache-diagnostics event.
 ///
 /// Only categories that contributed bytes are listed, so an ordinary request
@@ -1658,12 +1539,7 @@ impl Drop for ModelAttemptGuard {
     }
 }
 
-enum ModelAttemptState {
-    Ready(Box<ModelAttemptGuard>),
-    Pending(PendingModelAttempt),
-}
-
-struct PendingModelAttempt {
+struct ModelAttemptState {
     essential: Box<ModelAttemptGuard>,
     turn_timing: Option<Arc<TurnTimingState>>,
     identity: ResponseAttemptIdentity,
@@ -1672,7 +1548,7 @@ struct PendingModelAttempt {
     measurement_cancellation: CancellationToken,
 }
 
-impl Drop for PendingModelAttempt {
+impl Drop for ModelAttemptState {
     fn drop(&mut self) {
         self.measurement_cancellation.cancel();
         if !self.task.is_finished()
@@ -1692,10 +1568,7 @@ impl ModelAttemptState {
         receiver: &mut codex_api::response_event_channel::ResponseEventReceiver<E>,
         stage: &'static str,
     ) {
-        let guard = match self {
-            Self::Ready(guard) => guard.as_ref(),
-            Self::Pending(pending) => pending.essential.as_ref(),
-        };
+        let guard = self.essential.as_ref();
         if let Some(timing) = guard.turn_timing.as_ref() {
             let timing = Arc::clone(timing);
             let identity = self.response_identity();
@@ -1731,73 +1604,50 @@ impl ModelAttemptState {
         turn_timing: Option<Arc<TurnTimingState>>,
     ) -> Self {
         essential.turn_timing = turn_timing.clone();
-        Self::Pending(PendingModelAttempt {
+        Self {
             identity: essential.response_identity(),
             clock: essential.clock(),
             essential: Box::new(essential),
             turn_timing,
             task: AbortOnDropHandle::new(task),
             measurement_cancellation,
-        })
+        }
     }
 
     fn response_identity(&self) -> ResponseAttemptIdentity {
-        match self {
-            Self::Ready(attempt) => attempt.physical_response_identity(),
-            Self::Pending(pending) => pending.essential.physical_response_identity(),
-        }
-    }
-
-    fn prepared_identity(&self) -> ResponseAttemptIdentity {
-        match self {
-            Self::Ready(attempt) => attempt.response_identity(),
-            Self::Pending(pending) => pending.identity.clone(),
-        }
+        self.identity.clone()
     }
 
     fn clock(&self) -> ModelAttemptClock {
-        match self {
-            Self::Ready(attempt) => attempt.clock(),
-            Self::Pending(pending) => pending.clock.clone(),
-        }
+        self.clock.clone()
     }
 
-    async fn resolve(self) -> Option<ModelAttemptGuard> {
-        match self {
-            Self::Ready(attempt) => Some(*attempt),
-            Self::Pending(mut pending) => match (&mut pending.task).await {
-                Ok(mut attempt) => {
-                    attempt.details_only = true;
-                    attempt.provider_completed = pending.essential.provider_completed;
-                    attempt.provider_success_recorded = pending.essential.provider_success_recorded;
-                    Some(attempt)
+    async fn resolve(mut self) -> Option<ModelAttemptGuard> {
+        match (&mut self.task).await {
+            Ok(mut attempt) => {
+                attempt.details_only = true;
+                attempt.provider_completed = self.essential.provider_completed;
+                attempt.provider_success_recorded = self.essential.provider_success_recorded;
+                Some(attempt)
+            }
+            Err(err) => {
+                warn!(target: "codex_core::client", error = %err, "model attempt diagnostics task failed after dispatch");
+                if let Some(timing) = self.turn_timing.as_ref() {
+                    timing.record_model_request_diagnostics_unavailable(
+                        &self.identity.sampling_request_id,
+                        &self.identity.physical_attempt_id,
+                    );
                 }
-                Err(err) => {
-                    warn!(target: "codex_core::client", error = %err, "model attempt diagnostics task failed after dispatch");
-                    if let Some(timing) = pending.turn_timing.as_ref() {
-                        timing.record_model_request_diagnostics_unavailable(
-                            &pending.identity.sampling_request_id,
-                            &pending.identity.physical_attempt_id,
-                        );
-                    }
-                    None
-                }
-            },
-        }
-    }
-
-    fn completion_guard(&mut self) -> &mut ModelAttemptGuard {
-        match self {
-            Self::Ready(guard) => guard.as_mut(),
-            Self::Pending(pending) => pending.essential.as_mut(),
+                None
+            }
         }
     }
 
     fn record_success_before_relay(&mut self, response_id: &str, usage: Option<&TokenUsage>) {
-        let guard = self.completion_guard();
+        let guard = self.essential.as_mut();
         guard.provider_completed = true;
         guard.observe_terminal_usage(Some(response_id), usage);
-        guard.record_terminal_outcome(ModelAttemptOutcome::Success, &guard.physical_response_identity());
+        guard.record_terminal_outcome(ModelAttemptOutcome::Success, &guard.response_identity());
         guard.provider_success_recorded = true;
     }
 
@@ -1808,7 +1658,7 @@ impl ModelAttemptState {
         usage: Option<&TokenUsage>,
         selected_tools: &SelectedOutputTools,
     ) {
-        let guard = self.completion_guard();
+        let guard = self.essential.as_mut();
         if !guard.provider_success_recorded {
             guard.observe_terminal_usage(response_id, usage);
         }
@@ -1818,12 +1668,6 @@ impl ModelAttemptState {
             usage.and_then(TokenUsage::known_cached_input),
             selected_tools,
         );
-    }
-}
-
-impl From<ModelAttemptGuard> for ModelAttemptState {
-    fn from(attempt: ModelAttemptGuard) -> Self {
-        Self::Ready(Box::new(attempt))
     }
 }
 
@@ -1951,8 +1795,7 @@ pub fn request_effort_for_model(
         })
 }
 
-/// Validate already-normalized wire effort. Unknown fallback descriptors do
-/// not establish which provider-defined effort values are supported.
+/// Validate the requested wire effort against the selected provider record.
 pub fn validate_request_effort_for_model(
     model: &ModelInfo,
     effort: Option<&ReasoningEffortConfig>,
@@ -1960,10 +1803,6 @@ pub fn validate_request_effort_for_model(
     let Some(effort) = effort else {
         return Ok(());
     };
-    if model.used_fallback_model_metadata {
-        tracing::debug!(model = %model.slug, "allowing effort without authoritative model metadata");
-        return Ok(());
-    }
     validate_reasoning_effort(&model.slug, &model.supported_reasoning_levels, effort)
 }
 
@@ -2005,62 +1844,6 @@ fn session_telemetry_for_request(
     )
 }
 
-/// Bounds model HTTP connection establishment (TCP, proxy CONNECT, TLS) like the default
-/// WebSocket connect timeout. Without it a stalled handshake is only caught by the
-/// response-header deadline, which must treat the request as possibly dispatched.
-const MODEL_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-
-fn model_http_client_builder(headers: ApiHeaderMap) -> HttpClientBuilder {
-    HttpClientBuilder::new()
-        .default_headers(headers)
-        .with_chatgpt_cloudflare_cookie_store()
-        .connect_timeout(MODEL_HTTP_CONNECT_TIMEOUT)
-}
-
-/// Thread-manager-owned HTTP transports. Conversation and WebSocket state are never shared.
-/// Like individual route pools, these retain process TLS settings until their owner is replaced.
-#[derive(Default)]
-pub struct SharedModelHttpClients {
-    pools: StdMutex<VecDeque<(HttpClientFactory, ApiHeaderMap, RouteAwareClientPool)>>,
-}
-
-impl SharedModelHttpClients {
-    fn pool(&self, factory: &HttpClientFactory, headers: ApiHeaderMap) -> RouteAwareClientPool {
-        const MAX_POOLS: usize = 8;
-        let mut pools = self
-            .pools
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(index) = pools
-            .iter()
-            .position(|(cached_factory, cached_headers, _)| {
-                cached_factory == factory && cached_headers == &headers
-            })
-        {
-            #[expect(
-                clippy::expect_used,
-                reason = "the index was selected from this deque while holding the same exclusive lock"
-            )]
-            let entry = pools.remove(index).expect("matched pool exists");
-            let pool = entry.2.clone();
-            pools.push_back(entry);
-            return pool;
-        }
-        // Snapshot the defaults once so the cache key and the actual headers cannot diverge.
-        // No network or TLS construction occurs while holding this lock; route pools are lazy.
-        let pool = RouteAwareClientPool::with_builder(
-            factory.clone(),
-            ClientRouteClass::Api,
-            model_http_client_builder(headers.clone()),
-        );
-        if pools.len() == MAX_POOLS {
-            pools.pop_front();
-        }
-        pools.push_back((factory.clone(), headers, pool.clone()));
-        pool
-    }
-}
-
 /// Session-scoped state shared by all [`ModelClient`] clones.
 ///
 /// This is intentionally kept minimal so `ModelClient` does not need to hold a full `Config`. Most
@@ -2075,11 +1858,8 @@ struct ModelClientState {
     session_source: SessionSource,
     originator: String,
     model_verbosity: Option<VerbosityConfig>,
-    enable_request_compression: bool,
     beta_features_header: Option<String>,
     attestation_provider: Option<Arc<dyn AttestationProvider>>,
-    agent_identity_session_fallback: AgentIdentitySessionFallback,
-    http_clients: RouteAwareClientPool,
     cached_websocket_transport: StdMutex<WebsocketTransportCache>,
     request_schema_cache: StdMutex<RequestSchemaSerializationCache>,
     responses_lite_prefix: StdMutex<ResponsesLitePrefixCache>,
@@ -2156,72 +1936,18 @@ impl PromptContextMeasurementDispatch {
 
 #[derive(Debug, Default)]
 struct WebsocketTransportCache {
-    epoch: u64,
     retired: bool,
     session: Option<WebsocketSession>,
-    fallback: WebsocketFallbackState,
-    startup_retry_decision: Option<codex_turn_timing::retries::RetryDecisionLedger>,
-}
-
-const WEBSOCKET_FALLBACK_COOLDOWN: Duration = Duration::from_secs(60);
-const WEBSOCKET_MAX_FALLBACK_COOLDOWN: Duration = Duration::from_secs(5 * 60);
-const WEBSOCKET_FAILURE_WINDOW: Duration = Duration::from_secs(30 * 60);
-
-#[derive(Debug, Default)]
-struct WebsocketFallbackState {
-    last_failure: Option<tokio::time::Instant>,
-    cooldown: Duration,
-}
-
-impl WebsocketFallbackState {
-    fn enabled(&self, now: tokio::time::Instant) -> bool {
-        self.last_failure
-            .is_none_or(|failed_at| now.saturating_duration_since(failed_at) >= self.cooldown)
-    }
-
-    fn record_failure(&mut self, recoverable: bool, now: tokio::time::Instant) {
-        // Upgrade rejection may belong to a proxy or network that later changes.
-        // Back off repeated failures, but never pin a capable provider to HTTP forever.
-        self.cooldown = if !recoverable {
-            WEBSOCKET_MAX_FALLBACK_COOLDOWN
-        } else if self.last_failure.is_some_and(|failed_at| {
-            now.saturating_duration_since(failed_at) <= WEBSOCKET_FAILURE_WINDOW
-        }) {
-            self.cooldown
-                .saturating_mul(2)
-                .min(WEBSOCKET_MAX_FALLBACK_COOLDOWN)
-        } else {
-            WEBSOCKET_FALLBACK_COOLDOWN
-        };
-        self.last_failure = Some(now);
-    }
 }
 
 impl WebsocketTransportCache {
-    fn record_success(&mut self, epoch: u64) {
-        // A completion from before a concurrent fallback must not erase that
-        // newer failure or shorten its cooldown.
-        if self.epoch == epoch {
-            self.fallback = WebsocketFallbackState::default();
-        }
-    }
-
-    fn publish_if_current(
-        &mut self,
-        permit: WebsocketCachePublicationPermit,
-        websocket_session: WebsocketSession,
-    ) -> bool {
-        if self.retired || self.epoch != permit.epoch || self.session.is_some() {
+    fn publish(&mut self, websocket_session: WebsocketSession) -> bool {
+        if self.retired || self.session.is_some() {
             return false;
         }
         self.session = Some(websocket_session);
         true
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct WebsocketCachePublicationPermit {
-    epoch: u64,
 }
 
 const REQUEST_SCHEMA_CACHE_CAPACITY: usize = 8;
@@ -2274,16 +2000,15 @@ fn base_developer_message(instructions: &str) -> ResponseItem {
 }
 
 /// The last immutable Lite envelope. Never holds conversation history or
-/// request settings. A different policy, tool artifact or ordering is a miss.
+/// request settings. A different policy or tool artifact is a miss.
 #[derive(Debug, Default)]
 struct ResponsesLitePrefixCache(Arc<[ResponseItem]>);
 
 impl ResponsesLitePrefixCache {
-    fn matches(&self, instructions: &str, tools: &Arc<[serde_json::Value]>, tools_first: bool) -> bool {
-        let (policy, catalog) = match (tools_first, self.0.as_ref()) {
-            (true, [catalog, policy]) => (Some(policy), catalog),
-            (false, [policy, catalog]) => (Some(policy), catalog),
-            (false, [catalog]) => (None, catalog),
+    fn matches(&self, instructions: &str, tools: &Arc<[serde_json::Value]>) -> bool {
+        let (policy, catalog) = match self.0.as_ref() {
+            [policy, catalog] => (Some(policy), catalog),
+            [catalog] => (None, catalog),
             _ => return false,
         };
         matches!(catalog, ResponseItem::AdditionalTools { tools: previous, .. }
@@ -2302,12 +2027,8 @@ impl ResponsesLitePrefixCache {
         &mut self,
         instructions: &str,
         tools: Arc<[serde_json::Value]>,
-        named_openai: bool,
     ) -> (Arc<[ResponseItem]>, bool) {
-        // This is the existing named-exec exception. The base policy still
-        // precedes all conversation messages on both paths.
-        let tools_first = named_openai && !tools.is_empty() && !instructions.is_empty();
-        if self.matches(instructions, &tools, tools_first) {
+        if self.matches(instructions, &tools) {
             return (Arc::clone(&self.0), true);
         }
 
@@ -2320,9 +2041,6 @@ impl ResponsesLitePrefixCache {
             role: "developer".to_string(),
             tools,
         });
-        if tools_first {
-            items.swap(0, 1);
-        }
         self.0 = items.into();
         (Arc::clone(&self.0), false)
     }
@@ -2338,7 +2056,6 @@ struct CurrentClientSetup {
     auth_policy_epoch: Option<u64>,
     api_auth: SharedAuthProvider,
     include_attestation: bool,
-    agent_identity_telemetry: Option<AgentIdentityTelemetry>,
     kdr_prompt_cache_key: Option<Arc<str>>,
 }
 
@@ -2387,20 +2104,8 @@ impl CurrentClientSetup {
         model: &str,
         metadata: &CodexResponsesMetadata,
     ) -> Option<(Uuid, String)> {
-        // Only the built-in Codex route with a known, directly authenticated
-        // user/workspace uses shared default accounting. Do not infer support
-        // from a compatible proxy, a model alias or delegated credentials.
-        if self.api_provider.base_url.trim_end_matches('/')
-            != codex_model_provider_info::CHATGPT_CODEX_BASE_URL
-            || self.agent_identity_telemetry.is_some()
-        {
-            return None;
-        }
         self.auth_policy_epoch?;
         let auth = self.auth.as_ref()?;
-        if !matches!(auth, CodexAuth::Chatgpt(_) | CodexAuth::ChatgptAuthTokens(_)) {
-            return None;
-        }
         // On GPT-5.6 and later the provider handles prefix placement; the key
         // only needs to separate cache accounting, not individual sessions.
         let version = model.strip_prefix("gpt-")?.split('-').next()?;
@@ -2439,23 +2144,13 @@ impl CurrentClientSetup {
         let route = self.api_provider.url_for_path(RESPONSES_ENDPOINT);
         field(route.as_bytes());
         field(&epoch.to_be_bytes());
-        field(&[u8::from(auth.uses_codex_backend()), u8::from(auth.is_fedramp_account())]);
-        match identity {
-            AccountChangeIdentity::Account(account) => {
-                field(b"account");
-                field(account.as_bytes());
-            }
-            AccountChangeIdentity::ApiKey(key) => {
-                field(b"api-key");
-                field(key.as_bytes());
-            }
-            AccountChangeIdentity::Headers(_) => return None,
-        }
+        field(&[u8::from(auth.is_fedramp_account())]);
+        field(identity.as_str().as_bytes());
         // Include delegation/actor identity when present and the provider's
-        // configured transport headers (e.g. organization and project).
+        // transport headers.
         let actor = self.api_auth.connection_identity();
         field(actor.as_deref().unwrap_or_default());
-        let mut headers: Vec<_> = self.api_provider.headers.iter().collect();
+        let mut headers: Vec<_> = self.api_provider.headers().iter().collect();
         headers.sort_unstable_by(|(a, av), (b, bv)| {
             (a.as_str(), av.as_bytes()).cmp(&(b.as_str(), bv.as_bytes()))
         });
@@ -2482,7 +2177,6 @@ pub type AttemptPreparedCallback = Arc<
 pub struct RetainedRequestIdentity {
     pub attempt: ResponseAttemptIdentity,
     pub turn_id: Option<String>,
-    pub transport: &'static str,
     pub selected_representation: &'static str,
     pub has_sampling_boundary: bool,
 }
@@ -2502,7 +2196,7 @@ pub enum RetainedRequestEvidence {
 pub struct RetainedRequestCapture {
     pub identity: RetainedRequestIdentity,
     pub logical_request: ResponsesApiRequest,
-    pub transport_request: Option<ResponsesWsRequest>,
+    pub transport_request: ResponsesWsRequest,
     pub replay_snapshot: Option<codex_conversation::context_manager::SamplingReplaySnapshot>,
     /// Whether dispatch proceeded while this capture was being retained.
     pub dispatch_overlapped: bool,
@@ -2523,29 +2217,11 @@ impl std::fmt::Debug for RetainedRequestCaptureSink {
     }
 }
 
-#[derive(Clone, Copy)]
-struct RequestRouteTelemetry {
-    endpoint: &'static str,
-}
-
-impl RequestRouteTelemetry {
-    fn for_endpoint(endpoint: &'static str) -> Self {
-        Self { endpoint }
-    }
-}
-
 /// A session-scoped client for model-provider API calls.
 ///
 /// This holds configuration and state that should be shared across turns within a Codex session
-/// (auth, provider selection, thread id, transport fallback state, and the prompt-context
+/// (auth, provider selection, thread id, the reusable WebSocket, and the prompt-context
 /// diagnostic baseline that a turn's first request is compared against).
-///
-/// WebSocket fallback is session-scoped. A transient failure uses HTTP for 60 seconds; repeated
-/// failures exponentially extend the cooldown up to five minutes. Rejected upgrades use the
-/// maximum cooldown. A new sampling request can retry WebSockets after the cooldown, even
-/// within the same turn. Pre-dispatch HTTP connection recovery may also retry WebSockets after
-/// cooldown; ambiguous or post-dispatch retries stay on HTTP. Only a completed WebSocket response
-/// clears the failure history.
 ///
 /// Turn-scoped settings (model selection, reasoning controls, telemetry context, and turn
 /// metadata) are passed explicitly to the relevant methods to keep turn lifetime visible at the
@@ -2555,7 +2231,6 @@ impl RequestRouteTelemetry {
 pub struct ModelClient {
     state: Arc<ModelClientState>,
     expected_managed_auth_epoch: Option<u64>,
-    agent_identity_policy: AgentIdentityAuthPolicy,
     http_client_factory: HttpClientFactory,
 }
 
@@ -2575,7 +2250,7 @@ pub struct ModelClient {
 pub struct ModelClientSession {
     client: ModelClient,
     websocket_session: WebsocketSession,
-    websocket_cache_publication: Option<WebsocketCachePublicationPermit>,
+    publish_websocket_transport: bool,
     accepted_websocket_ancestry: bool,
     websocket_ancestry_auth_mode: Option<AuthMode>,
     pending_websocket_preconnect: Option<AbortOnDropHandle<Result<Option<WebsocketSession>>>>,
@@ -2593,17 +2268,11 @@ pub struct ModelClientSession {
     /// requests must keep using the unreplaced logical history while those
     /// substitutions remain, though they may inherit a replacement response.
     tool_history_fail_open_pending: bool,
-    /// Transport selected for the current stream, including failed connection attempts.
-    /// `None` means no stream has been selected yet.
-    last_stream_transport: Option<ModelAttemptTransport>,
     // Per stream-open call; cancellation is conservative after transport handoff.
     request_entered_transport: bool,
     /// Connect budget for the dial that replaces a socket retired by steering,
     /// and when that budget stops applying.
     steer_redial: Option<(Instant, Duration)>,
-    /// Keep HTTP recovery sticky across ambiguous or post-dispatch retries. A new logical request
-    /// or pre-dispatch connection recovery may retry WebSockets after the shared cooldown.
-    http_for_turn: bool,
     effective_input: Option<codex_api::ResponsesInput>,
     /// Exact source of the selected full logical input, before lossless request-local
     /// body sharing. Transport suffixes and unselected fallbacks are not consumption.
@@ -2650,10 +2319,9 @@ const WEBSOCKET_HISTORY_HASH_DOMAIN: &[u8] = b"codex.websocket.history.v1";
 const WEBSOCKET_REQUEST_FINGERPRINT_DOMAIN: &[u8] = b"codex.websocket.request-properties.v2";
 const WEBSOCKET_SETUP_FINGERPRINT_DOMAIN: &[u8] = b"codex.websocket.setup.v1";
 
-fn omit_response_item_id_from_wire(item: &ResponseItem, strip_all_ids: bool) -> bool {
+fn omit_response_item_id_from_wire(item: &ResponseItem) -> bool {
     item.id().is_some_and(|id| {
-        strip_all_ids
-            || !id.is_prefixed()
+        !id.is_prefixed()
             || (id.len() > 64 && id.chars().take(65).count() > 64)
     })
 }
@@ -2676,11 +2344,10 @@ fn clear_tool_search_count(item: &mut ResponseItem) {
 
 fn normalized_websocket_history_item(
     item: &ResponseItem,
-    strip_all_ids: bool,
 ) -> std::borrow::Cow<'_, ResponseItem> {
     // Normal and rebuilt requests can reach prefix comparison before or after
     // wire preparation. An ID or count neither path can send is not a prefix change.
-    let strip_id = omit_response_item_id_from_wire(item, strip_all_ids);
+    let strip_id = omit_response_item_id_from_wire(item);
     if !strip_id
         && item.internal_chat_message_metadata_passthrough().is_none()
         && !omit_tool_search_count_from_wire(item)
@@ -2700,27 +2367,23 @@ fn normalized_websocket_history_item(
 struct CanonicalPrefixHash {
     item_count: usize,
     digest: [u8; 32],
-    strip_ids: bool,
 }
 
 impl CanonicalPrefixHash {
-    fn empty(strip_ids: bool) -> Self {
+    fn empty() -> Self {
         let mut hasher = Sha256::new();
         hasher.update(WEBSOCKET_HISTORY_HASH_DOMAIN);
         hasher.update(WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION.to_be_bytes());
-        hasher.update([u8::from(strip_ids)]);
         Self {
             item_count: 0,
             digest: hasher.finalize().into(),
-            strip_ids,
         }
     }
 
     fn from_iter<'a>(
         items: impl IntoIterator<Item = &'a ResponseItem>,
-        strip_ids: bool,
     ) -> serde_json::Result<Self> {
-        let mut prefix = Self::empty(strip_ids);
+        let mut prefix = Self::empty();
         prefix.extend_iter(items)?;
         Ok(prefix)
     }
@@ -2750,7 +2413,7 @@ impl CanonicalPrefixHash {
                     "websocket history hashing cancelled",
                 )));
             }
-            let normalized = normalized_websocket_history_item(item, self.strip_ids);
+            let normalized = normalized_websocket_history_item(item);
             serialized.clear();
             serde_json::to_writer(&mut serialized, &normalized)?;
             let mut hasher = Sha256::new();
@@ -2802,7 +2465,7 @@ const STARTUP_DIAL_HEDGE: Duration = Duration::from_millis(400);
 /// A steer retires a socket that was carrying a request moments earlier, so its
 /// route is known to connect. The replacement dial gets four times that socket's
 /// own handshake, and at least this long (one retransmitted SYN plus a handshake),
-/// before the request moves to HTTPS through the ordinary pre-dispatch fallback.
+/// before bounded reconnection reports a failure to its request owner.
 const STEER_REDIAL_CONNECT_FLOOR: Duration = Duration::from_secs(5);
 /// The bounded redial belongs to the request that follows the steer, not to a
 /// later reconnect of the same session.
@@ -2931,9 +2594,7 @@ fn responses_request_reuse_properties(
 ) -> impl serde::Serialize + PartialEq + '_ {
     let ResponsesApiRequest {
         model,
-        instructions,
         input: _,
-        tools,
         tool_choice: _,
         parallel_tool_calls,
         reasoning,
@@ -2948,8 +2609,6 @@ fn responses_request_reuse_properties(
     } = request;
     (
         model,
-        instructions,
-        tools,
         parallel_tool_calls,
         reasoning,
         store,
@@ -2978,7 +2637,7 @@ fn websocket_setup_fingerprint(
     include_attestation: bool,
 ) -> Option<WebsocketSetupFingerprint> {
     let websocket_url = provider.websocket_url_for_path("responses").ok()?;
-    let mut headers = provider.headers.clone();
+    let mut headers = provider.headers().clone();
     api_auth.try_add_connection_fingerprint_headers(&mut headers).ok()?;
     let connection_identity = api_auth.connection_identity();
     if connection_identity.is_some() {
@@ -2997,8 +2656,8 @@ fn websocket_setup_fingerprint(
         hasher.update((identity.len() as u64).to_be_bytes());
         hasher.update(identity);
     }
-    hasher.update((provider.name.len() as u64).to_be_bytes());
-    hasher.update(provider.name.as_bytes());
+    hasher.update((OPENAI_PROVIDER_NAME.len() as u64).to_be_bytes());
+    hasher.update(OPENAI_PROVIDER_NAME.as_bytes());
     hasher.update((websocket_url.as_str().len() as u64).to_be_bytes());
     hasher.update(websocket_url.as_str().as_bytes());
     for (name, value) in canonical_headers {
@@ -3026,26 +2685,18 @@ fn responses_request_json_serialization_matches(
     previous: &ResponsesApiRequest,
     current: &ResponsesApiRequest,
 ) -> bool {
-    let tools_match = match (&previous.tools, &current.tools) {
-        (Some(previous), Some(current)) => {
-            Arc::ptr_eq(previous, current) || ordered_json_slices_match(previous, current)
-        }
-        (None, None) => true,
-        _ => false,
-    };
     fn schema(text: &Option<TextControls>) -> Option<&Arc<serde_json::Value>> {
         text.as_ref()
             .and_then(|text| text.format.as_ref())
             .map(|format| &format.schema)
     }
-    tools_match
-        && match (schema(&previous.text), schema(&current.text)) {
-            (Some(previous), Some(current)) => {
-                Arc::ptr_eq(previous, current) || ordered_json_values_match(previous, current)
-            }
-            (None, None) => true,
-            _ => false,
+    match (schema(&previous.text), schema(&current.text)) {
+        (Some(previous), Some(current)) => {
+            Arc::ptr_eq(previous, current) || ordered_json_values_match(previous, current)
         }
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn ordered_json_values_match(previous: &serde_json::Value, current: &serde_json::Value) -> bool {
@@ -3156,7 +2807,6 @@ impl WebsocketSession {
                 .input
                 .iter()
                 .take(baseline.request_prefix.item_count),
-            baseline.request_prefix.strip_ids,
         )
         .ok()
             != Some(baseline.request_prefix)
@@ -3220,11 +2870,6 @@ impl WebsocketSession {
     }
 }
 
-enum WebsocketStreamOutcome {
-    Stream(ResponseStream),
-    FallbackToHttp,
-}
-
 impl ModelClient {
     #[allow(clippy::too_many_arguments)]
     /// Creates a new session-scoped `ModelClient`.
@@ -3235,29 +2880,16 @@ impl ModelClient {
     /// observes the resolved outbound proxy policy.
     pub fn new(
         auth_manager: Option<Arc<AuthManager>>,
-        agent_identity_policy: AgentIdentityAuthPolicy,
         thread_id: ThreadId,
-        provider_info: ModelProviderInfo,
         session_source: SessionSource,
         originator: String,
         model_verbosity: Option<VerbosityConfig>,
-        enable_request_compression: bool,
-            beta_features_header: Option<String>,
+        beta_features_header: Option<String>,
         attestation_provider: Option<Arc<dyn AttestationProvider>>,
         http_client_factory: HttpClientFactory,
     ) -> Self {
-        let model_provider = create_model_provider(provider_info, auth_manager);
-        let codex_api_key_env_enabled = model_provider
-            .auth_manager()
-            .as_ref()
-            .is_some_and(|manager| manager.codex_api_key_env_enabled());
-        let auth_env_telemetry =
-            collect_auth_env_telemetry(model_provider.info(), codex_api_key_env_enabled);
-        let http_clients = RouteAwareClientPool::with_builder(
-            http_client_factory.clone(),
-            ClientRouteClass::Api,
-            model_http_client_builder(codex_login::default_client::default_headers()),
-        );
+        let model_provider = create_model_provider(auth_manager);
+        let auth_env_telemetry = collect_auth_env_telemetry();
         Self {
             state: Arc::new(ModelClientState {
                 thread_id,
@@ -3278,11 +2910,8 @@ impl ModelClient {
                 session_source,
                 originator,
                 model_verbosity,
-                enable_request_compression,
                 beta_features_header,
                 attestation_provider,
-                agent_identity_session_fallback: AgentIdentitySessionFallback::default(),
-                http_clients,
                 cached_websocket_transport: StdMutex::new(WebsocketTransportCache::default()),
                 request_schema_cache: StdMutex::new(RequestSchemaSerializationCache::default()),
                 responses_lite_prefix: StdMutex::default(),
@@ -3291,7 +2920,6 @@ impl ModelClient {
                 retained_capture: StdMutex::default(),
             }),
             expected_managed_auth_epoch: None,
-            agent_identity_policy,
             http_client_factory,
         }
     }
@@ -3378,26 +3006,6 @@ impl ModelClient {
         Ok(None)
     }
 
-    /// Attach shared transports immediately after construction, before cloning the client.
-    pub fn with_shared_http_clients(
-        mut self,
-        shared: Option<&SharedModelHttpClients>,
-    ) -> Self {
-        if let Some(shared) = shared {
-            #[expect(
-                clippy::expect_used,
-                reason = "this construction-only builder requires an unshared client; cloning before attachment violates its contract"
-            )]
-            let state = Arc::get_mut(&mut self.state)
-                .expect("shared HTTP transports must be attached before cloning the model client");
-            state.http_clients = shared.pool(
-                &self.http_client_factory,
-                codex_login::default_client::default_headers(),
-            );
-        }
-        self
-    }
-
     fn named_exec_cache_key(&self, metadata: &CodexResponsesMetadata) -> Option<String> {
         if let Some(group) = self.state.exec_cache_group
             && let Ok(installation) = Uuid::parse_str(&metadata.installation_id)
@@ -3429,12 +3037,11 @@ impl ModelClient {
     /// This constructor does not perform network I/O itself; the session opens a websocket lazily
     /// when the first stream request is issued.
     pub fn new_session(&self) -> ModelClientSession {
-        let (websocket_session, websocket_cache_publication) =
-            self.take_cached_websocket_transport();
+        let websocket_session = self.take_cached_websocket_transport();
         ModelClientSession {
             client: self.clone(),
             websocket_session,
-            websocket_cache_publication: Some(websocket_cache_publication),
+            publish_websocket_transport: true,
             accepted_websocket_ancestry: false,
             websocket_ancestry_auth_mode: None,
             pending_websocket_preconnect: None,
@@ -3446,10 +3053,8 @@ impl ModelClient {
             preconnect_failure_credit: false,
             prepared_startup_websocket_attempt: None,
             tool_history_fail_open_pending: false,
-            last_stream_transport: None,
             request_entered_transport: false,
             steer_redial: None,
-            http_for_turn: false,
             effective_input: None,
             effective_consumption_input: None,
             turn_timing: None,
@@ -3470,7 +3075,7 @@ impl ModelClient {
         ModelClientSession {
             client: self.clone(),
             websocket_session: WebsocketSession::default(),
-            websocket_cache_publication: None,
+            publish_websocket_transport: false,
             accepted_websocket_ancestry: false,
             websocket_ancestry_auth_mode: None,
             pending_websocket_preconnect: None,
@@ -3482,10 +3087,8 @@ impl ModelClient {
             preconnect_failure_credit: false,
             prepared_startup_websocket_attempt: None,
             tool_history_fail_open_pending: false,
-            last_stream_transport: None,
             request_entered_transport: false,
             steer_redial: None,
-            http_for_turn: false,
             effective_input: None,
             effective_consumption_input: None,
             turn_timing: None,
@@ -3506,35 +3109,25 @@ impl ModelClient {
             let mut cache = self.state.cached_websocket_transport.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.retired = true;
-            cache.epoch = cache.epoch.wrapping_add(1);
             cache.session.take()
         };
         drop(retired);
     }
 
-    fn take_cached_websocket_transport(
-        &self,
-    ) -> (WebsocketSession, WebsocketCachePublicationPermit) {
-        let mut cache = self
-            .state
-            .cached_websocket_transport
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            cache.session.take().unwrap_or_default(),
-            WebsocketCachePublicationPermit { epoch: cache.epoch },
-        )
+    fn take_cached_websocket_transport(&self) -> WebsocketSession {
+        self.state.cached_websocket_transport.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session.take().unwrap_or_default()
     }
 
     fn try_store_cached_websocket_transport(
         &self,
-        permit: WebsocketCachePublicationPermit,
         websocket_session: WebsocketSession,
         accepted_ancestry: bool,
     ) -> bool {
         // An unfinished response still owns the socket. Its mapper cancellation
         // is asynchronous, so publishing it here can race the next turn's health
-        // check and turn local cancellation into a provider/fallback failure.
+        // check and turn local cancellation into a provider failure.
         if websocket_session
             .connection
             .as_ref()
@@ -3547,9 +3140,6 @@ impl ModelClient {
             .cached_websocket_transport
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !cache.fallback.enabled(tokio::time::Instant::now()) {
-            return false;
-        }
         let websocket_session = if accepted_ancestry {
             let mut websocket_session = websocket_session;
             websocket_session.cached_accepted_ancestry = true;
@@ -3558,41 +3148,7 @@ impl ModelClient {
         } else {
             websocket_session.into_transport_only()
         };
-        cache.publish_if_current(permit, websocket_session)
-    }
-
-    pub fn force_http_fallback(&self, session_telemetry: &SessionTelemetry) -> bool {
-        self.activate_http_fallback(session_telemetry, /*recoverable*/ false)
-    }
-
-    fn activate_http_fallback(
-        &self,
-        session_telemetry: &SessionTelemetry,
-        recoverable: bool,
-    ) -> bool {
-        let mut cache = self
-            .state
-            .cached_websocket_transport
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = tokio::time::Instant::now();
-        let activated =
-            self.state.provider.info().supports_websockets && cache.fallback.enabled(now);
-        cache.fallback.record_failure(recoverable, now);
-        // Invalidate cached and in-flight publishers atomically with the fallback decision.
-        cache.epoch = cache.epoch.wrapping_add(1);
-        cache.session = None;
-        drop(cache);
-        if activated {
-            warn!(target: "codex_core::client", "falling back to HTTP");
-            session_telemetry.counter(
-                "codex.transport.fallback_to_http",
-                /*inc*/ 1,
-                &[("from_wire_api", "responses_websocket")],
-            );
-        }
-
-        activated
+        cache.publish(websocket_session)
     }
 
     fn build_responses_compatibility_headers(
@@ -3605,15 +3161,12 @@ impl ModelClient {
     fn build_ws_client_metadata(
         &self,
         responses_metadata: &CodexResponsesMetadata,
-        use_responses_lite: bool,
     ) -> HashMap<String, String> {
         let mut client_metadata = responses_metadata.client_metadata();
-        if use_responses_lite {
-            client_metadata.insert(
-                WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY.to_string(),
-                "true".to_string(),
-            );
-        }
+        client_metadata.insert(
+            WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY.to_string(),
+            "true".to_string(),
+        );
         client_metadata
     }
 
@@ -3650,11 +3203,7 @@ impl ModelClient {
                 } else {
                     Some(summary)
                 },
-                // When Responses Lite is disabled, leave context at the provider's
-                // model-specific default.
-                context: model_info
-                    .use_responses_lite
-                    .then_some(ReasoningContext::AllTurns),
+                context: Some(ReasoningContext::AllTurns),
             })
         } else {
             None
@@ -3781,6 +3330,10 @@ impl ModelClient {
         use_stable_context_fallback: bool,
         use_tool_history_fallback: bool,
     ) -> Result<ResponsesApiRequest> {
+        self.state.provider.validate_model_catalog_identity(
+            model_info.catalog_identity.as_deref(),
+            setup.auth.as_ref(),
+        )?;
         validate_request_effort_for_model(model_info, effort.as_ref())
             .map_err(CodexErr::InvalidRequest)?;
         model_info.validate_explicit_flex(service_tier.as_deref())
@@ -3790,15 +3343,12 @@ impl ModelClient {
             prompt.formatted_request_projection(use_stable_context_fallback, use_tool_history_fallback);
         // Saved updates remain durable, but must not reach an unsupported model/provider.
         // Continuation compaction requests can reuse the same effort updates
-        // as their source turn. Custom standalone summaries retain their old projection.
+        // as their source turn.
         let keep_update_for_compaction = matches!(
             responses_metadata.request_kind,
-            Some(crate::responses_metadata::CodexResponsesRequestKind::Compaction(metadata))
-                if metadata.retains_effort_updates()
+            Some(crate::responses_metadata::CodexResponsesRequestKind::Compaction(_))
         );
-        let strip_configuration_updates = !self.state.provider.info().is_openai()
-            || !model_info.use_responses_lite
-            || !model_info.supports_reasoning_effort_updates
+        let strip_configuration_updates = !model_info.supports_reasoning_effort_updates
             || self.state.session_source.is_non_root_agent()
             || matches!(self.state.session_source, SessionSource::Internal(_))
             || matches!(effort.as_ref(), Some(ReasoningEffortConfig::Custom(_)))
@@ -3823,7 +3373,6 @@ impl ModelClient {
             source,
             formatted,
             model_info.supports_image_detail_original,
-            model_info.use_responses_lite,
         ).await.map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
         if strip_configuration_updates
             && input.iter().any(|item| matches!(item, ResponseItem::ConfigurationUpdate { .. }))
@@ -3833,16 +3382,6 @@ impl ModelClient {
                 .cloned()
                 .collect::<Vec<_>>()
                 .into();
-        }
-        let is_openai = self.state.provider.info().is_openai();
-        if !is_openai {
-            input.rewrite_items(|item| {
-                item.internal_chat_message_metadata_passthrough().map(|_| {
-                    let mut rewritten = item.clone();
-                    rewritten.clear_internal_chat_message_metadata_passthrough();
-                    rewritten
-                })
-            });
         }
         let verbosity = if model_info.support_verbosity {
             self.state.model_verbosity.or(model_info.default_verbosity)
@@ -3858,97 +3397,42 @@ impl ModelClient {
         let RequestSchemaCacheValue { tools, text } =
             self.request_schema_components(prompt, verbosity)?;
         let named_cache_key = self.named_exec_cache_key(responses_metadata);
-        let (instructions, input, tools) = if model_info.use_responses_lite {
-            let (prefix, reused) = self
-                .state
-                .responses_lite_prefix
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_or_build(
-                    &prompt.base_instructions,
-                    tools,
-                    is_openai && named_cache_key.is_some(),
-                );
-            trace!(target: "codex_core::client", reused, "assembled Responses Lite prefix");
-            // A new session's first request reuses the provider cache only
-            // through the tool catalog, and only when every item before it
-            // matches a recent request on the route. Send workspace-independent
-            // multi-agent context before the catalog so that reuse covers it;
-            // workspace-specific context stays after the catalog.
-            let hoisted = if matches!(
-                prefix.as_ref(),
-                [ResponseItem::Message { .. }, ResponseItem::AdditionalTools { .. }]
-            ) {
-                codex_conversation::stable_context::envelope_shared_context_indices(input.history_iter())
-            } else {
-                Vec::new()
-            };
-            (
-                Arc::<str>::default(),
-                input.with_shared_envelope(prefix).with_hoisted_history(1, hoisted),
-                None,
-            )
-        } else if is_openai
-            && setup.api_provider.base_url.trim_end_matches('/')
-                == codex_model_provider_info::CHATGPT_CODEX_BASE_URL
-            && model_info.slug == "gpt-6.2-sol"
-            && !prompt.base_instructions.is_empty()
-            && matches!(
-                responses_metadata.request_kind,
-                Some(crate::responses_metadata::CodexResponsesRequestKind::Turn)
-            )
-        {
-            // Standard GPT-6.2 puts top-level instructions after cacheable input.
-            // Keep the stable policy at the head of history, as with Lite. Its
-            // content now participates in the normal incremental prefix check.
-            (
-                Arc::<str>::default(),
-                input.with_shared_envelope(
-                    vec![base_developer_message(&prompt.base_instructions)].into(),
-                ),
-                Some(tools),
-            )
+        let (prefix, reused) = self
+            .state
+            .responses_lite_prefix
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_build(&prompt.base_instructions, tools);
+        trace!(target: "codex_core::client", reused, "assembled Responses Lite prefix");
+        // Keep base policy first, then any workspace-independent context that
+        // participates in reuse through the catalog. Workspace-specific context
+        // remains after the catalog.
+        let hoisted = if !prompt.base_instructions.is_empty() {
+            codex_conversation::stable_context::envelope_shared_context_indices(input.history_iter())
         } else {
-            (Arc::clone(&prompt.base_instructions), input, Some(tools))
+            Vec::new()
         };
+        let input = input.with_shared_envelope(prefix).with_hoisted_history(1, hoisted);
         let reasoning = Self::build_reasoning(model_info, effort, summary);
-        let mut include = if reasoning.is_some() {
+        let include = if reasoning.is_some() {
             vec!["reasoning.encrypted_content".to_string()]
         } else {
             Vec::new()
         };
-        if self.state.provider.info().request_output_logprobs == Some(true) && !model_info.use_responses_lite {
-            include.push("message.output_text.logprobs".to_string());
-        }
         let prompt_cache_key = Some(
             setup.kdr_prompt_cache_key.as_deref().map(str::to_owned)
                 .or(named_cache_key)
-                .or_else(|| {
-                    if is_openai {
-                        setup.shared_prompt_cache_key(&model_info.slug, responses_metadata)
-                    } else {
-                        None
-                    }
-                })
+                .or_else(|| setup.shared_prompt_cache_key(&model_info.slug, responses_metadata))
                 .unwrap_or_else(|| responses_metadata.prompt_cache_routing_id()),
         );
-        let service_tier = self.state.provider.info().responses_service_tier(
-            &setup.api_provider.base_url,
-            model_info,
-            service_tier,
-        );
+        let service_tier = model_info.service_tier_for_request(service_tier);
         let request = ResponsesApiRequest {
             model: model_info.slug.clone(),
-            instructions,
             input,
-            tools,
             tool_choice: prompt.responses_tool_choice().to_string(),
-            // Responses Lite requires this field to be false even when the model
-            // advertises parallel tool calls. Apply the constraint here for both
-            // HTTP and WebSocket requests, including fallback requests.
-            parallel_tool_calls: prompt.parallel_tool_calls && !model_info.use_responses_lite,
+            parallel_tool_calls: false,
             reasoning,
-            store: setup.api_provider.is_azure_responses_endpoint(),
+            store: false,
             stream: true,
             include,
             service_tier,
@@ -3968,17 +3452,6 @@ impl ModelClient {
         model_info: &ModelInfo,
         request: &mut ResponsesApiRequest,
     ) -> Option<CacheComparisonCompletion> {
-        if !self.state.provider.info().is_openai() {
-            return None;
-        }
-        // The first-party Codex route accepts Lite comparisons on HTTP and WebSocket.
-        // Keep the prior Lite behavior for arbitrary endpoint overrides.
-        if model_info.use_responses_lite
-            && setup.api_provider.base_url.trim_end_matches('/')
-                != codex_model_provider_info::CHATGPT_CODEX_BASE_URL
-        {
-            return None;
-        }
         let version = model_info.slug.strip_prefix("gpt-")?.split('-').next()?;
         let mut parts = version.split('.');
         let version = (parts.next()?.parse::<u32>().ok()?, parts.next().unwrap_or("0").parse().ok()?);
@@ -3995,16 +3468,11 @@ impl ModelClient {
         Some((scope, Arc::clone(owner)))
     }
 
-    fn strip_all_response_item_ids(&self) -> bool {
-        !self.state.provider.info().is_openai()
-    }
-
     fn prepare_response_items_for_request(&self, input: &mut codex_api::ResponsesInput) {
-        let strip_all_ids = self.strip_all_response_item_ids();
         // Keep durable IDs intact in history, including legacy IDs that
         // cannot be sent to the provider.
         input.rewrite_items(|item| {
-            let omit_id = omit_response_item_id_from_wire(item, strip_all_ids);
+            let omit_id = omit_response_item_id_from_wire(item);
             if !omit_id && !omit_tool_search_count_from_wire(item) {
                 return None;
             }
@@ -4017,25 +3485,9 @@ impl ModelClient {
         });
     }
 
-    /// Returns whether the Responses-over-WebSocket transport is active for this session.
-    ///
-    /// WebSocket use is controlled by provider capability and session-scoped fallback state.
-    pub fn responses_websocket_enabled(&self) -> bool {
-        self.state.provider.info().supports_websockets
-            && self
-                .state
-                .cached_websocket_transport
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .fallback
-                .enabled(tokio::time::Instant::now())
-    }
-
-    pub fn startup_websocket_enabled(&self) -> bool {
-        // Synchronous scheduling hint only. The dial checks the actual snapshot
-        // again after async auth resolution, including after unauthorized recovery.
-        self.responses_websocket_enabled()
-            && self.startup_attestation_ready(self.state.provider.supports_attestation())
+    /// Synchronous scheduling hint; the dial rechecks the resolved auth snapshot.
+    pub fn startup_attestation_ready_hint(&self) -> bool {
+        self.startup_attestation_ready(self.state.provider.supports_attestation())
     }
 
     fn startup_attestation_ready(&self, include_attestation: bool) -> bool {
@@ -4053,41 +3505,21 @@ impl ModelClient {
         let setup = self
             .state
             .provider
-            .resolve_client_setup(ProviderAuthScope {
-                agent_identity_policy: self.agent_identity_policy,
-                session_source: self.state.session_source.clone(),
-                agent_identity_session_fallback: self.state.agent_identity_session_fallback.clone(),
-            })
+            .resolve_client_setup()
             .await?;
         // Setup can await login/refresh. Do not publish results for a new
         // identity; an accepted managed setup also carries its epoch at send.
         self.check_expected_managed_auth_epoch()?;
-        let provider = self.state.provider.info();
         let include_attestation = self.state.provider.supports_attestation_for_auth(setup.auth.as_ref());
-        // Never forward the harness value to API-key endpoints or compatible proxies.
-        let kdr_prompt_cache_key = if provider.is_openai()
-            && setup.api_provider.base_url.trim_end_matches('/')
-                == codex_model_provider_info::CHATGPT_CODEX_BASE_URL
-        {
-            self.state.kdr_prompt_cache_key.clone()
-        } else {
-            None
-        };
+        let kdr_prompt_cache_key = self.state.kdr_prompt_cache_key.clone();
         Ok(CurrentClientSetup {
             auth: setup.auth,
             include_attestation,
             api_provider: setup.api_provider,
             api_auth: setup.resolved_auth.auth,
             auth_policy_epoch: setup.resolved_auth.policy_epoch,
-            agent_identity_telemetry: setup.resolved_auth.agent_identity_telemetry,
             kdr_prompt_cache_key,
         })
-    }
-
-    fn build_api_transport(&self) -> ReqwestTransport {
-        // Resolve the first route under the same transport deadline as redirects
-        // and dispatch. An eager lookup would run outside that deadline.
-        ReqwestTransport::from_client_pool(self.state.http_clients.clone())
     }
 
     pub async fn prewarm_auth(&self) -> Result<()> {
@@ -4106,7 +3538,6 @@ impl ModelClient {
         api_auth: SharedAuthProvider,
         responses_metadata: &CodexResponsesMetadata,
         auth_context: AuthRequestTelemetryContext,
-        request_route_telemetry: RequestRouteTelemetry,
         routing_hint: Option<HeaderValue>,
         transport_session_id: &str,
         include_attestation: bool,
@@ -4115,11 +3546,10 @@ impl ModelClient {
         let websocket_telemetry = ModelClientSession::build_websocket_telemetry(
             session_telemetry,
             auth_context.clone(),
-            request_route_telemetry,
             self.state.auth_env_telemetry.clone(),
         );
         // A caller's budget can only shorten the provider's own limit.
-        let provider_timeout = self.state.provider.info().websocket_connect_timeout();
+        let provider_timeout = WEBSOCKET_CONNECT_TIMEOUT;
         let websocket_connect_timeout =
             connect_budget.map_or(provider_timeout, |budget| budget.min(provider_timeout));
         let start = Instant::now();
@@ -4163,17 +3593,16 @@ impl ModelClient {
             auth_context.retry_after_unauthorized,
             auth_context.recovery_mode,
             auth_context.recovery_phase,
-            request_route_telemetry.endpoint,
+            RESPONSES_ENDPOINT,
             /*connection_reused*/ false,
             response_debug.request_id.as_deref(),
             response_debug.cf_ray.as_deref(),
             response_debug.auth_error.as_deref(),
             response_debug.auth_error_code.as_deref(),
-            auth_context.agent_identity_telemetry(),
         );
         emit_feedback_request_tags_with_auth_env(
             &FeedbackRequestTags {
-                endpoint: request_route_telemetry.endpoint,
+                endpoint: RESPONSES_ENDPOINT,
                 auth_header_attached: auth_context.auth_header_attached,
                 auth_header_name: auth_context.auth_header_name,
                 auth_mode: auth_context.auth_mode,
@@ -4225,46 +3654,35 @@ impl ModelClient {
             OPENAI_BETA_HEADER,
             HeaderValue::from_static(RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE),
         );
-        if self.state.provider.info().is_openai() {
-            headers.insert(
-                X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER,
-                HeaderValue::from_static("true"),
-            );
-        }
+        headers.insert(
+            X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER,
+            HeaderValue::from_static("true"),
+        );
         headers
     }
 }
 
 impl Drop for ModelClientSession {
     fn drop(&mut self) {
-        let Some(permit) = self.websocket_cache_publication.take() else {
+        if !self.publish_websocket_transport {
             return;
-        };
+        }
         // Local preparation can exit even after selecting a transport. Return
         // the prior accepted chain only if it survived until transport handoff.
         let unused_ancestry = !self.request_entered_transport
             && self.websocket_session.cached_accepted_ancestry;
         let newly_accepted_ancestry = self.accepted_websocket_ancestry
-            && self.client.state.provider.info().is_openai()
             && matches!(
                 self.websocket_ancestry_auth_mode,
-                Some(AuthMode::Chatgpt | AuthMode::ChatgptAuthTokens)
+                Some(AuthMode::Chatgpt)
             )
-            && matches!(
-                self.dispatched_account.as_ref(),
-                Some(crate::account_identity::AccountChangeIdentity::Account(_))
-            )
-            && matches!(
-                self.last_stream_transport,
-                Some(ModelAttemptTransport::ResponsesWebsocket)
-            )
+            && self.dispatched_account.is_some()
             && !self.tool_history_fail_open_pending
             && !self.websocket_session.last_response_from_untraced_warmup
             && self.websocket_session.setup_fingerprint.is_some()
             && self.get_last_response().is_some_and(|response| !response.response_id.is_empty());
         let websocket_session = std::mem::take(&mut self.websocket_session);
         self.client.try_store_cached_websocket_transport(
-            permit,
             websocket_session,
             unused_ancestry || newly_accepted_ancestry,
         );
@@ -4280,7 +3698,7 @@ impl ModelClientSession {
     }
 
     pub fn revoke_cache_publication(&mut self) {
-        self.websocket_cache_publication = None;
+        self.publish_websocket_transport = false;
     }
 
     pub fn set_turn_timing(&mut self, turn_timing: Arc<TurnTimingState>) {
@@ -4317,8 +3735,6 @@ impl ModelClientSession {
     ) -> Result<StartupPrewarmClaim> {
         prewarmed_session.revoke_cache_publication();
         if !Arc::ptr_eq(&self.client.state, &prewarmed_session.client.state)
-            || self.http_for_turn
-            || !self.client.responses_websocket_enabled()
         {
             return Ok(StartupPrewarmClaim::Rejected);
         }
@@ -4415,15 +3831,11 @@ impl ModelClientSession {
         if !self.request_entered_transport {
             return false;
         }
-        // Only a socket that carried this request proves the route. An HTTP
-        // request or an unmeasured handshake keeps the provider's full timeout.
+        // A measured socket that carried a request proves the route.
         let retired_dial = self
             .websocket_session
             .connection
             .as_ref()
-            .filter(|_| {
-                self.last_stream_transport == Some(ModelAttemptTransport::ResponsesWebsocket)
-            })
             .and(self.websocket_session.dial_duration);
         self.reset_websocket_session();
         self.steer_redial = retired_dial.map(|dial| {
@@ -4511,10 +3923,9 @@ impl ModelClientSession {
 
     fn compute_websocket_history(
         request: &ResponsesApiRequest,
-        strip_ids: bool,
         cancellation: Option<&CancellationToken>,
     ) -> serde_json::Result<VerifiedRequestHistory> {
-        let mut prefix = CanonicalPrefixHash::empty(strip_ids);
+        let mut prefix = CanonicalPrefixHash::empty();
         prefix.extend_iter_cancellable(request.input.iter(), cancellation)?;
         Ok(VerifiedRequestHistory {
             prefix,
@@ -4574,51 +3985,6 @@ impl ModelClientSession {
             };
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// Builds shared Responses API transport options and request-body options.
-    ///
-    /// Keeping option construction in one place ensures request-scoped headers are consistent
-    /// regardless of transport choice.
-    async fn build_responses_options(
-        &self,
-        responses_metadata: &CodexResponsesMetadata,
-        transport_session_id: String,
-        compression: Compression,
-        use_responses_lite: bool,
-        include_attestation: bool,
-    ) -> Result<ApiResponsesOptions> {
-        // A provider returning no header is distinct from a timed-out provider.
-        let attestation = tokio::time::timeout(
-            self.client.state.provider.info().websocket_connect_timeout(),
-            self.client.generate_attestation_header_for(include_attestation),
-        )
-        .await
-        .map_err(|_| CodexErr::RequestTimeout)?;
-        Ok(ApiResponsesOptions {
-            session_id: Some(transport_session_id),
-            thread_id: Some(responses_metadata.thread_id.to_string()),
-            session_source: Some(self.client.state.session_source.clone()),
-            extra_headers: {
-                let mut headers = build_responses_headers(
-                    self.client.state.beta_features_header.as_deref(),
-                    Some(&self.turn_state),
-                );
-                add_originator_header(&mut headers, self.client.state.originator.as_str());
-                headers.extend(
-                    self.client
-                        .build_responses_compatibility_headers(responses_metadata),
-                );
-                if let Some(header_value) = attestation {
-                    headers.insert(X_OAI_ATTESTATION_HEADER, header_value);
-                }
-                add_responses_lite_header(&mut headers, use_responses_lite);
-                headers
-            },
-            compression,
-            turn_state: Some(Arc::clone(&self.turn_state)),
-        })
-    }
-
     fn get_incremental_items_with_history(
         &self,
         request: &ResponsesApiRequest,
@@ -4630,18 +3996,19 @@ impl ModelClientSession {
         // still protects it. Tool choice gates the current frame, not the
         // previously processed input. Restore tools only after a completed,
         // accepted turn that actually supplied a catalog.
-        let lite_tool_choice_transition = self.client.state.provider.info().is_openai()
-            && request.tools.is_none()
-            && match (previous_request.tool_choice.as_str(), request.tool_choice.as_str()) {
-                ("auto", "none") => true,
-                ("none", "auto") => self.websocket_session.cached_accepted_ancestry
-                    && previous_request.input.prepended_items().iter().any(|item| {
-                        matches!(item, ResponseItem::AdditionalTools { tools, .. } if !tools.is_empty())
-                    }),
-                _ => false,
-            };
+        let tool_choice_transition = match (
+            previous_request.tool_choice.as_str(),
+            request.tool_choice.as_str(),
+        ) {
+            ("auto", "none") => true,
+            ("none", "auto") => self.websocket_session.cached_accepted_ancestry
+                && previous_request.input.prepended_items().iter().any(|item| {
+                    matches!(item, ResponseItem::AdditionalTools { tools, .. } if !tools.is_empty())
+                }),
+            _ => false,
+        };
         if !responses_request_properties_match(previous_request, request)
-            || (previous_request.tool_choice != request.tool_choice && !lite_tool_choice_transition)
+            || (previous_request.tool_choice != request.tool_choice && !tool_choice_transition)
         {
             trace!(target: "codex_core::client", "incremental request failed, websocket reuse properties didn't match");
             return None;
@@ -4724,7 +4091,6 @@ impl ModelClientSession {
             trace!(target: "codex_core::client", "incremental request failed, incompatible request length");
             return None;
         };
-        let strip_ids = self.client.strip_all_response_item_ids();
         if !previous_request
             .input
             .iter()
@@ -4732,8 +4098,8 @@ impl ModelClientSession {
             .zip(request.input.iter().take(previous_len))
             .all(|(previous, current)| {
                 (previous == current
-                    || normalized_websocket_history_item(previous, strip_ids)
-                        == normalized_websocket_history_item(current, strip_ids))
+                    || normalized_websocket_history_item(previous)
+                        == normalized_websocket_history_item(current))
                     && response_item_json_matches(previous, current)
             })
         {
@@ -4950,7 +4316,7 @@ impl ModelClientSession {
     ) {
         if let Some(timing) = &self.turn_timing {
             timing.record_startup_dial_outcome(
-                if self.client.startup_websocket_enabled() {
+                if self.client.startup_attestation_ready_hint() {
                     "no_startup_dial"
                 } else {
                     "startup_disabled"
@@ -4975,7 +4341,7 @@ impl ModelClientSession {
     /// Dials the replacement socket while the retry owner waits out the backoff that
     /// follows a provider close, so the retried request does not pay connection setup
     /// after the wait. Transport-only: no request is sent and the retry deadline, budget
-    /// and fallback policy are unchanged. Dispatch adopts the socket only if it is already
+    /// are unchanged. Dispatch adopts the socket only if it is already
     /// connected; a failed or unfinished dial is discarded and dispatch connects exactly
     /// as it would without this prewarm.
     pub async fn prewarm_websocket_during_backoff(
@@ -5000,10 +4366,7 @@ impl ModelClientSession {
     }
 
     async fn ready_for_websocket_preconnect(&mut self) -> bool {
-        if self.http_for_turn
-            || !self.client.responses_websocket_enabled()
-            || self.pending_websocket_preconnect.is_some()
-        {
+        if self.pending_websocket_preconnect.is_some() {
             return false;
         }
         if let Some(connection) = self.websocket_session.connection.as_ref() {
@@ -5119,7 +4482,7 @@ impl ModelClientSession {
         let failure_setup = self.preconnect_failure_setup.clone();
         let turn_timing = self.turn_timing.clone();
         let dial_budget = STARTUP_DIAL_HEDGE.saturating_add(
-            self.client.state.provider.info().websocket_connect_timeout(),
+            WEBSOCKET_CONNECT_TIMEOUT,
         );
         self.pending_websocket_preconnect_opportunistic = false;
         self.pending_websocket_preconnect = Some(AbortOnDropHandle::new(tokio::spawn(
@@ -5232,21 +4595,20 @@ impl ModelClientSession {
             return Ok(());
         }
         match task.await {
-            Ok(Ok(Some(transport))) if self.client.responses_websocket_enabled() => {
+            Ok(Ok(Some(transport))) => {
                 self.websocket_session = transport;
             }
             Ok(Err(error)) if opportunistic && !Self::has_pending_websocket_retry_advice(&error) => {
-                // An ordinary speculative failure must not switch transports.
+                // Ignore ordinary speculative failures of the same transport.
                 // With live provider advice, let dispatch check the failed setup
                 // and hand the rejection to the existing retry owner instead.
                 self.preconnect_failure_setup.take();
                 warn!(target: "codex_core::client", "backoff websocket prewarm failed; connecting at dispatch: {error:#}");
             }
-            Ok(Err(error)) if self.client.responses_websocket_enabled() => {
+            Ok(Err(error)) => {
                 // Count this connection attempt under the ordinary retry owner.
                 // Discarding it would start another unaccounted connection wait
                 // before that owner sees any failure. No prompt was dispatched.
-                self.last_stream_transport = Some(ModelAttemptTransport::ResponsesWebsocket);
                 return Err(error);
             }
             Ok(_) => {}
@@ -5286,19 +4648,6 @@ impl ModelClientSession {
                 self.logical_sampling_request_count.saturating_sub(1);
         }
     }
-
-    /// Reconsider a temporary fallback at a new logical request or after a proven pre-dispatch
-    /// HTTP connection failure. Callers must not use this for ambiguous or post-dispatch retries.
-    /// No probe or duplicate model request is sent.
-    pub fn refresh_transport_after_cooldown(&mut self) {
-        if self.http_for_turn && self.client.responses_websocket_enabled() {
-            self.http_for_turn = false;
-            // HTTP did not establish an incremental WebSocket chain. Reconnect
-            // with full input and without the failed backend's sticky routing.
-            self.replace_websocket_for_recovery();
-        }
-    }
-
     /// Opportunistically preconnects a websocket before the first turn.
     ///
     /// This performs only connection setup; it never sends prompt payloads.
@@ -5329,12 +4678,7 @@ impl ModelClientSession {
         startup: bool,
     ) -> Result<bool> {
         self.finish_websocket_preconnect().await?;
-        if !self.client.responses_websocket_enabled() {
-            return Ok(false);
-        }
-
-        let provider = Arc::clone(&self.client.state.provider);
-        let auth_manager = provider.auth_manager();
+        let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
             .as_ref()
             .map(AuthManager::unauthorized_recovery);
@@ -5368,21 +4712,13 @@ impl ModelClientSession {
             let auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
-                client_setup.agent_identity_telemetry.clone(),
                 pending_retry,
             );
             let routing_hint = build_routing_hint_header(
-                client_setup
-                    .auth
-                    .as_ref()
-                    .filter(|_| provider.info().is_openai()),
+                client_setup.auth.as_ref(),
                 &client_setup.api_provider,
                 &model_info.slug,
-                provider.info().responses_service_tier(
-                    &client_setup.api_provider.base_url,
-                    model_info,
-                    service_tier.clone(),
-                ).as_deref(),
+                model_info.service_tier_for_request(service_tier.clone()).as_deref(),
             );
             let transport_session_id =
                 client_setup.transport_session_id(&model_info.slug, responses_metadata);
@@ -5394,9 +4730,6 @@ impl ModelClientSession {
                     include_attestation: client_setup.include_attestation,
                     responses_metadata,
                     auth_context,
-                    request_route_telemetry: RequestRouteTelemetry::for_endpoint(
-                        RESPONSES_ENDPOINT,
-                    ),
                     routing_hint,
                     transport_session_id,
                     preconnect: true,
@@ -5404,45 +4737,6 @@ impl ModelClientSession {
                 .await
             {
                 Ok(_) => return Ok(true),
-                Err(ApiError::Transport(TransportError::Http {
-                    status: status @ (StatusCode::FORBIDDEN | StatusCode::UPGRADE_REQUIRED),
-                    ..
-                })) => {
-                    // An upgrade can be blocked even when ordinary HTTPS works. No prompt
-                    // was sent; let HTTP report any actual authorization failure.
-                    if let Some(timing) = &self.turn_timing {
-                        timing.record_retry_decision_for_source(
-                            None,
-                            codex_turn_timing::retries::RetryTrigger::Http,
-                            Some(status.as_u16()),
-                            None,
-                            codex_turn_timing::retries::RetryAction::FallbackHttp,
-                            Some(Duration::ZERO),
-                        );
-                        timing.record_model_fallback();
-                    } else {
-                        // Startup recovery can precede allocation of any turn.
-                        // Keep its single content-free pending choice with the
-                        // transport owner until an actual route is selected.
-                        let mut cache = self.client.state.cached_websocket_transport.lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cache.startup_retry_decision.get_or_insert_with(Default::default).plan(
-                            codex_protocol::timing::process_monotonic_ns(),
-                            codex_turn_timing::retries::RetryPlan {
-                                generation_index: None,
-                                clock_id: codex_protocol::timing::process_clock_domain_id(),
-                                trigger: codex_turn_timing::retries::RetryTrigger::Http,
-                                http_status: Some(status.as_u16()),
-                                stream_failure: None,
-                                action: codex_turn_timing::retries::RetryAction::FallbackHttp,
-                                source: None,
-                                backoff_ns: Some(0),
-                            },
-                        );
-                    }
-                    self.client.force_http_fallback(session_telemetry);
-                    return Ok(false);
-                }
                 Err(ApiError::Transport(unauthorized_transport))
                     if is_recoverable_authentication_failure(&unauthorized_transport) =>
                 {
@@ -5453,13 +4747,12 @@ impl ModelClientSession {
                             &request_auth_for_recovery,
                             request_auth_snapshot.as_ref(),
                             session_telemetry,
-                            &provider,
                             self.turn_timing.as_deref().map(|timing| (timing, None)),
                         )
                         .await?,
                     );
                 }
-                Err(err) => return Err(provider.map_api_error(err)),
+                Err(err) => return Err(map_api_error(err)),
             }
         }
     }
@@ -5469,8 +4762,8 @@ impl ModelClientSession {
         level = "info",
         skip_all,
         fields(
-            provider = %self.client.state.provider.info().name,
-            wire_api = %self.client.state.provider.info().wire_api,
+            provider = OPENAI_PROVIDER_NAME,
+            wire_api = "responses",
             transport = "responses_websocket",
             api.path = "responses",
             turn.has_metadata_header = params.responses_metadata.has_turn_metadata()
@@ -5487,7 +4780,6 @@ impl ModelClientSession {
             include_attestation,
             responses_metadata,
             auth_context,
-            request_route_telemetry,
             routing_hint,
             transport_session_id,
             preconnect,
@@ -5518,18 +4810,6 @@ impl ModelClientSession {
             self.invalidate_incremental_history("websocket reconnect");
             self.websocket_session.diagnostic_connection_id = Some(Uuid::now_v7().to_string());
             self.websocket_session.preconnected_timing = None;
-            // Recovery may happen in the same turn that invalidated the cache. Take a fresh
-            // publication epoch before connecting, so a later fallback can still revoke it.
-            // Never restore publication rights to a speculative or explicitly revoked owner.
-            if let Some(permit) = self.websocket_cache_publication.as_mut() {
-                permit.epoch = self
-                    .client
-                    .state
-                    .cached_websocket_transport
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .epoch;
-            }
             // The first dial after a steer is the one the user is waiting on.
             let connect_budget = self
                 .steer_redial
@@ -5543,7 +4823,6 @@ impl ModelClientSession {
                 api_auth,
                 responses_metadata,
                 auth_context,
-                request_route_telemetry,
                 routing_hint.clone(),
                 &transport_session_id,
                 include_attestation,
@@ -5604,7 +4883,7 @@ impl ModelClientSession {
                 observation.release("connection_replaced");
             }
             self.websocket_session.startup_observation = self.startup_timing.as_ref()
-                .and_then(|timing| timing.observe_connection_ready(self.websocket_cache_publication.is_none()));
+                .and_then(|timing| timing.observe_connection_ready(!self.publish_websocket_transport));
             self.websocket_session.connected_at = Some(Instant::now());
             self.websocket_session.dial_duration = Some(dial_started.elapsed());
             self.websocket_session.setup_fingerprint = setup_fingerprint;
@@ -5623,446 +4902,6 @@ impl ModelClientSession {
             ))
     }
 
-    fn responses_request_compression(&self, auth: Option<&CodexAuth>) -> Compression {
-        if self.client.state.enable_request_compression
-            && auth.is_some_and(CodexAuth::uses_codex_backend)
-            && self.client.state.provider.info().is_openai()
-        {
-            Compression::Zstd
-        } else {
-            Compression::None
-        }
-    }
-
-    /// Streams a turn via the OpenAI Responses API.
-    ///
-    /// Handles reasoning summaries, verbosity, and the `text` controls used for output schemas.
-    #[allow(clippy::too_many_arguments)]
-    fn stream_responses_api<'a>(
-        &'a mut self,
-        prompt: &'a Prompt,
-        model_info: &'a ModelInfo,
-        session_telemetry: &'a SessionTelemetry,
-        sampling_request_id: &'a str,
-        request_kind: ModelAttemptRequestKind,
-        effort: Option<ReasoningEffortConfig>,
-        summary: ReasoningSummaryConfig,
-        service_tier: Option<String>,
-        responses_metadata: &'a CodexResponsesMetadata,
-        attempt_prepared: Option<AttemptPreparedCallback>,
-    ) -> impl std::future::Future<Output = Result<ResponseStream>> + 'a {
-        Box::pin(async move {
-            // A predecessor repair's affinity is scoped to its WebSocket route.
-            self.predecessor_repair_affinity = None;
-            let span = tracing::info_span!(target: "codex_core::client",
-                "model_client.stream_responses_api",
-                model = %model_info.slug,
-                wire_api = %self.client.state.provider.info().wire_api,
-                transport = "responses_http",
-                http.method = "POST",
-                api.path = "responses",
-                turn.has_metadata_header = responses_metadata.has_turn_metadata()
-            );
-            // Instrument pointer-sized storage, not the transport state machine.
-            // Keep span creation on first poll and cancellation on the caller task.
-            Box::pin(async move {
-                let auth_manager = self.client.state.provider.auth_manager();
-                let mut auth_recovery = auth_manager
-                    .as_ref()
-                    .map(AuthManager::unauthorized_recovery);
-                let mut pending_retry = PendingUnauthorizedRetry::default();
-                let mut retry_index = 0_u32;
-                loop {
-                    // Include client-side composition, normalization, serialization, and transport setup
-                    // in dispatch_ready_us for this physical attempt.
-                    let attempt_clock = ModelAttemptClock {
-                        provider_event_at_transport: true,
-                        ..ModelAttemptClock::new()
-                    };
-                    let transport_readiness_guard = self
-                        .turn_timing
-                        .as_ref()
-                        .map(|timing| timing.begin_local_phase(TurnLocalPhase::TransportReadiness));
-                    let client_setup = self.client.current_client_setup().await?;
-                    let request_auth_for_recovery = Arc::clone(&client_setup.api_auth);
-                    let request_auth_snapshot = client_setup.auth.clone();
-                    let transport = self.client.build_api_transport();
-                    let request_auth_context = AuthRequestTelemetryContext::new(
-                        client_setup.auth.as_ref().map(CodexAuth::auth_mode),
-                        client_setup.api_auth.as_ref(),
-                        client_setup.agent_identity_telemetry.clone(),
-                        pending_retry,
-                    );
-                    self.dispatched_account = client_setup.auth.as_ref()
-                        .and_then(crate::account_identity::AccountChangeIdentity::from_auth);
-                    let compression = self.responses_request_compression(client_setup.auth.as_ref());
-                    let mut options = self
-                        .build_responses_options(
-                            responses_metadata,
-                            client_setup.transport_session_id(&model_info.slug, responses_metadata),
-                            compression,
-                            model_info.use_responses_lite,
-                            client_setup.include_attestation,
-                        )
-                        .await?;
-
-                    let request_transformation_guard = self
-                        .turn_timing
-                        .as_ref()
-                        .map(|timing| timing.begin_local_phase(TurnLocalPhase::RequestTransformation));
-                    // A transport fallback discards WebSocket ancestry, not the
-                    // in-turn input representation already sent to the provider.
-                    let selected_representation = if self.tool_history_fail_open_pending
-                        && !prompt
-                            .tool_history_substitutions_for_request(/*use_stable_context_fallback*/ false)
-                            .is_empty()
-                    {
-                        SelectedInputRepresentation {
-                            stable_context_fallback: true,
-                            tool_history_fallback: true,
-                        }
-                    } else {
-                        SelectedInputRepresentation::default()
-                    };
-                    let mut request = self.client.build_responses_request_with_fallbacks(
-                        &client_setup,
-                        prompt,
-                        model_info,
-                        effort.clone(),
-                        summary,
-                        service_tier.clone(),
-                        responses_metadata,
-                        selected_representation.stable_context_fallback,
-                        selected_representation.tool_history_fallback,
-                    ).await?;
-                    let cache_comparison = self.client.attach_cache_comparison(
-                        &client_setup,
-                        model_info,
-                        &mut request,
-                    );
-                    self.client
-                        .prepare_response_items_for_request(&mut request.input);
-                    // Same routing hint as the WebSocket handshake, so an HTTP request routes
-                    // with its own model and service tier (upstream sends it on both transports).
-                    let routing_hint = build_routing_hint_header(
-                        client_setup
-                            .auth
-                            .as_ref()
-                            .filter(|_| self.client.state.provider.info().is_openai()),
-                        &client_setup.api_provider,
-                        &request.model,
-                        request.service_tier.as_deref(),
-                    );
-                    attempt_clock.record_routing_hint("http_request", routing_hint.as_ref());
-                    if let Some(routing_hint) = routing_hint {
-                        options
-                            .extra_headers
-                            .insert(X_CODEX_ROUTING_HINT_HEADER, routing_hint);
-                    }
-                    attempt_clock.record_request_projection(
-                        &request,
-                        model_info.use_responses_lite,
-                        service_tier.as_deref(),
-                    );
-                    drop(request_transformation_guard);
-                    let request_session_telemetry =
-                        session_telemetry_for_request(session_telemetry, &request);
-                    let attempt_identity = new_attempt_identity(sampling_request_id);
-                    let mut essential_attempt = ModelAttemptGuard::new(
-                        request_session_telemetry.clone(), attempt_identity.clone(), retry_index,
-                        if retry_index == 0 { ModelAttemptRetryReason::None } else { ModelAttemptRetryReason::Unauthorized },
-                        request_kind, ModelAttemptTransport::ResponsesHttp, None,
-                        ModelRequestMeasurements::default(), attempt_clock.clone(),
-                        responses_metadata.turn_id.clone(), self.turn_timing.as_ref()
-                            .and_then(|timing| timing.current_model_attempt_metadata()),
-                    );
-                    essential_attempt.turn_timing = self.turn_timing.clone();
-                    let request_telemetry = Self::build_streaming_telemetry(
-                        &request_session_telemetry,
-                        request_auth_context,
-                        RequestRouteTelemetry::for_endpoint(RESPONSES_ENDPOINT),
-                        self.client.state.auth_env_telemetry.clone(),
-                        ModelRequestTelemetryContext {
-                            timing: self.turn_timing.clone(),
-                            startup: self.startup_timing.clone(),
-                            identity: attempt_identity.clone(),
-                            clock: attempt_clock.clone(),
-                            turn_id: responses_metadata.turn_id.clone(),
-                            retry_index,
-                            encoded_payload_receipt: OnceLock::new(),
-                            highest_started_transport_attempt: StdMutex::new(None),
-                            completed_transport_result: StdMutex::new(None),
-                            readiness: StdMutex::new(transport_readiness_guard),
-                        },
-                    );
-                    if let Some(timing) = self.turn_timing.as_ref() {
-                        timing.record_model_attempt_identity(
-                            &attempt_identity.sampling_request_id,
-                            &attempt_identity.physical_attempt_id,
-                        );
-                        timing.record_model_estimator_model(
-                            &attempt_identity.sampling_request_id,
-                            &attempt_identity.physical_attempt_id, &request.model,
-                        );
-                    }
-                    attempt_clock.mark_queue_started();
-                    let sampling_admission = match attempt_prepared.as_ref() {
-                        Some(attempt_prepared) => attempt_prepared(attempt_identity.clone()).await,
-                        None => Ok(None),
-                    };
-                    attempt_clock.mark_queue_finished();
-                    let _sampling_admission = sampling_admission?;
-                    let mut pending_capture = self.client.retain_or_overlap_request_capture(
-                        RetainedRequestCapture {
-                            identity: RetainedRequestIdentity {
-                                attempt: attempt_identity.clone(),
-                                turn_id: responses_metadata.turn_id.clone(),
-                                transport: "responses_http",
-                                selected_representation: if selected_representation.tool_history_fallback {
-                                    selected_representation.as_str()
-                                } else {
-                                    "http_selected"
-                                },
-                                has_sampling_boundary: attempt_prepared.is_some(),
-                            },
-                            logical_request: request.clone(),
-                            transport_request: None,
-                            replay_snapshot: prompt.replay_snapshot.clone(),
-                            dispatch_overlapped: false,
-                            publication_gate: None,
-                        },
-                        self.turn_timing.as_ref(),
-                    ).await?;
-                    let client = ApiResponsesClient::new(transport, client_setup.api_provider, client_setup.api_auth)
-                        .with_stream_progress_timeout(prompt.stream_progress_timeout)
-                        .with_http_response_header_timeout(prompt.http_response_header_timeout)
-                        .with_ollama_summary_compat(self.client.state.provider.info().kind == codex_model_provider_info::ProviderKind::Ollama)
-                        .with_telemetry(Some(request_telemetry.clone()), Some(request_telemetry.clone()));
-                    let turn_timing = self.turn_timing.clone();
-                    let serialization_timing_guard = self
-                        .turn_timing
-                        .as_ref()
-                        .map(|timing| timing.begin_local_phase(TurnLocalPhase::Serialization));
-                    let dispatched_request = Arc::new(OnceLock::new());
-                    let dispatched_request_for_callback = Arc::clone(&dispatched_request);
-                    let measurement_dispatch = Arc::new(StdMutex::new(None));
-                    let measurement_dispatch_for_callback = Arc::clone(&measurement_dispatch);
-                    let measurement_owner = Arc::clone(&self.prompt_context_measurements);
-                    self.request_entered_transport = true;
-                    self.websocket_session.cached_accepted_ancestry = false;
-                    let stream_result = client
-                        .stream_request_with_payload_observer(&request, options, turn_timing.is_some(), {
-                            let dispatched_identity = attempt_identity.clone();
-                            let request_telemetry = Arc::clone(&request_telemetry);
-                            move |request_bytes, digest| {
-                                let dispatch = measurement_owner
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .begin(dispatched_identity.physical_attempt_id.clone());
-                                *measurement_dispatch_for_callback
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dispatch);
-                                if let Some(digest) = digest
-                                    && let Some(context) = request_telemetry.model_request.as_ref()
-                                {
-                                    let _ = context.encoded_payload_receipt.set((digest, request_bytes.len()));
-                                }
-                                let _ = dispatched_request_for_callback.set(request_bytes);
-                                drop(serialization_timing_guard);
-                            }
-                        })
-                        .await;
-                    self.stream_retry_source =
-                        request_telemetry.completed_transport_source(None, stream_result.is_err());
-                    if stream_result.is_ok() {
-                        attempt_clock.mark_stream_established();
-                    } else {
-                        attempt_clock.mark_completed();
-                        if let Some(timing) = self.turn_timing.as_ref() {
-                            timing.mark_model_request_attempt_ended();
-                        }
-                    }
-                    self.effective_input = Some(request.input.clone());
-                    self.effective_consumption_input = Some(selected_representation.source_input(prompt));
-                    let prompt_cache_key = request.prompt_cache_key.clone();
-                    let dispatched_request = dispatched_request.get().cloned();
-                    // The HTTP body callback only observes encoding, before
-                    // auth and the actual transport entry. Failed preparation
-                    // must not retire the prior selected representation.
-                    if stream_result.is_ok() || self.stream_retry_source.is_some() {
-                        self.tool_history_fail_open_pending = selected_representation.tool_history_fallback;
-                    }
-                    let logical_request_bytes = dispatched_request
-                        .as_ref()
-                        .map(|request| u64::try_from(request.len()).unwrap_or(u64::MAX));
-                    let mut attempt = {
-                        let logical_context_hash = self.turn_timing.as_ref().map(|_| {
-                            (self.logical_context_hash.begin(), self.stream_retry_source.clone()
-                                .unwrap_or_else(|| attempt_identity.clone()))
-                        });
-                        let measurement_cancellation = CancellationToken::new();
-                        let measurement_cancellation_for_task = measurement_cancellation.clone();
-                        let measurement_prompt = prompt.clone();
-                        let payload_timing = self.turn_timing
-                            .clone()
-                            .map(|timing| (timing, attempt_identity.clone()));
-                        let logical_input_measurements = self.logical_input_measurements.begin();
-                        let fallback_stable_context_manifest = prompt.stable_context_manifest.clone();
-                        let prompt_context_measurements = Arc::clone(&self.prompt_context_measurements);
-                        let turn_timing = self.turn_timing.clone();
-                        let generation = turn_timing
-                            .as_ref()
-                            .and_then(|timing| timing.current_model_attempt_metadata());
-                        let measurement_dispatch = measurement_dispatch
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take();
-                        let attempt_task_identity = attempt_identity.clone();
-                        let attempt_task_clock = attempt_clock.clone();
-                        let attempt_task_telemetry = request_session_telemetry.clone();
-                        let turn_id = responses_metadata.turn_id.clone();
-                        let attempt_task = tokio::spawn(async move {
-                        let permit = ModelAttemptState::acquire_diagnostic_permit().await;
-                        let mut measurement_task =
-                            AbortOnDropHandle::new(measure_responses_request_after_dispatch(
-                                request,
-                                measurement_prompt,
-                                selected_representation,
-                                measurement_cancellation_for_task,
-                                logical_request_bytes,
-                                dispatched_request,
-                                payload_timing,
-                                logical_context_hash,
-                                logical_input_measurements,
-                                permit,
-                            ));
-                        let PostDispatchRequestMeasurements {
-                            mut measurements,
-                            stable_context_manifest,
-                        } = match (&mut measurement_task).await {
-                            Ok(measurements) => measurements,
-                            Err(err) => {
-                                warn!(target: "codex_core::client", error = %err, "model request diagnostics join failed after dispatch");
-                                PostDispatchRequestMeasurements {
-                                    measurements: ModelRequestMeasurements::default(),
-                                    stable_context_manifest: fallback_stable_context_manifest,
-                                }
-                            }
-                        };
-                        measurements.selected_representation = Some(selected_representation);
-                        measurements.record_stable_context(
-                            &stable_context_manifest,
-                            /*baseline_generation*/ None,
-                            ModelAttemptProviderBaseline::StatelessFull,
-                            /*previous_response_id_present*/ false,
-                        );
-                        if let Some(dispatch) = measurement_dispatch {
-                            dispatch.compare_and_publish(
-                                &prompt_context_measurements,
-                                &mut measurements,
-                                prompt_cache_key.as_deref(),
-                            ).await;
-                        }
-                        if let Some(timing) = turn_timing
-                            .as_ref()
-                            .filter(|_| !measurements.prompt_context_categories.is_empty())
-                        {
-                            timing.record_model_request_token_categories(
-                                &attempt_task_identity.sampling_request_id,
-                                &attempt_task_identity.physical_attempt_id,
-                                measurements.request_token_categories(),
-                            );
-                            timing.record_model_request_cache_identity(
-                                &attempt_task_identity.sampling_request_id,
-                                &attempt_task_identity.physical_attempt_id,
-                                measurements.fixed_prefix_reuse_eligible,
-                                prompt_cache_key.as_deref(),
-                            );
-                        }
-                        if measurements.prompt_context_categories.is_empty()
-                            && let Some(timing) = turn_timing.as_ref()
-                        {
-                            timing.record_model_request_diagnostics_unavailable(
-                                &attempt_task_identity.sampling_request_id,
-                                &attempt_task_identity.physical_attempt_id,
-                            );
-                        }
-                        ModelAttemptGuard::new(
-                            attempt_task_telemetry,
-                            attempt_task_identity,
-                            retry_index,
-                            if retry_index == 0 {
-                                ModelAttemptRetryReason::None
-                            } else {
-                                ModelAttemptRetryReason::Unauthorized
-                            },
-                            request_kind,
-                            ModelAttemptTransport::ResponsesHttp,
-                            None,
-                            measurements,
-                            attempt_task_clock,
-                            turn_id,
-                            generation,
-                        ).diagnostics_only()
-                    }.in_current_span());
-                        Some(ModelAttemptState::pending(
-                            essential_attempt,
-                            attempt_task,
-                            measurement_cancellation,
-                            self.turn_timing.clone(),
-                        ))
-                    };
-
-                    match stream_result {
-                        Ok(stream) => {
-                            let (mut stream, _) = map_response_stream(
-                                stream,
-                                request_session_telemetry,
-                                Arc::clone(&self.client.state.provider),
-                                attempt,
-                                /*websocket_success*/ None,
-                                cache_comparison,
-                                /*retain_ancestry*/ false,
-                            );
-                            stream.pending_capture = pending_capture.take();
-                            return Ok(stream);
-                        }
-                        Err(ApiError::Transport(unauthorized_transport))
-                            if is_recoverable_authentication_failure(&unauthorized_transport) =>
-                        {
-                            let captured = join_request_capture(pending_capture.take()).await;
-                            finish_failed_model_attempt(&mut attempt, SelectedOutputTools::default());
-                            captured?;
-                            // A refresh failure or next loop's setup error is not this HTTP rejection.
-                            let source = self.stream_retry_source.take();
-                            pending_retry = PendingUnauthorizedRetry::from_recovery(
-                                handle_unauthorized(
-                                    unauthorized_transport,
-                                    &mut auth_recovery,
-                                    &request_auth_for_recovery,
-                                    request_auth_snapshot.as_ref(),
-                                    session_telemetry,
-                                    &self.client.state.provider,
-                                    self.turn_timing.as_deref().map(|timing| (timing, source.as_ref())),
-                                )
-                                .await?,
-                            );
-                            retry_index = retry_index.saturating_add(1);
-                            continue;
-                        }
-                        Err(err) => {
-                            let err = self.client.state.provider.map_api_error(err);
-                            let captured = join_request_capture(pending_capture.take()).await;
-                            finish_failed_model_attempt(&mut attempt, SelectedOutputTools::default());
-                            captured?;
-                            return Err(err);
-                        }
-                    }
-                }
-            }).instrument(span).await
-        })
-    }
-
     /// Streams a turn via the Responses API over WebSocket transport.
     #[allow(clippy::too_many_arguments)]
     #[instrument(target = "codex_core::client",
@@ -6071,7 +4910,7 @@ impl ModelClientSession {
         skip_all,
         fields(
             model = %model_info.slug,
-            wire_api = %self.client.state.provider.info().wire_api,
+            wire_api = "responses",
             transport = "responses_websocket",
             api.path = "responses",
             turn.has_metadata_header = responses_metadata.has_turn_metadata(),
@@ -6092,7 +4931,7 @@ impl ModelClientSession {
         warmup: bool,
         request_trace: Option<W3cTraceContext>,
         attempt_prepared: Option<AttemptPreparedCallback>,
-    ) -> Result<WebsocketStreamOutcome> {
+    ) -> Result<ResponseStream> {
         let auth_manager = self.client.state.provider.auth_manager();
 
         let mut auth_recovery = auth_manager
@@ -6100,18 +4939,8 @@ impl ModelClientSession {
             .map(AuthManager::unauthorized_recovery);
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
-            let websocket_epoch = self
-                .client
-                .state
-                .cached_websocket_transport
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .epoch;
             // `generate=false` warmup is transport setup rather than a sampling attempt.
-            let attempt_clock = (!warmup).then(|| ModelAttemptClock {
-                provider_event_at_transport: true,
-                ..ModelAttemptClock::new()
-            });
+            let attempt_clock = (!warmup).then(ModelAttemptClock::new);
             // Allocate correlation before connection setup, without registering
             // a physical dispatch. Failed setup receipts remain outside the
             // independently counted transport-attempt inventory.
@@ -6182,21 +5011,19 @@ impl ModelClientSession {
             if let Some(clock) = attempt_clock.as_ref() {
                 clock.record_request_projection(
                     &request,
-                    model_info.use_responses_lite,
                     service_tier.as_deref(),
                 );
             }
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
-                client_setup.agent_identity_telemetry.clone(),
                 pending_retry,
             );
             if !warmup {
                 self.dispatched_account = client_setup.auth.as_ref()
                     .and_then(crate::account_identity::AccountChangeIdentity::from_auth);
                 self.websocket_ancestry_auth_mode =
-                    client_setup.auth.as_ref().map(CodexAuth::api_auth_mode);
+                    client_setup.auth.as_ref().map(CodexAuth::auth_mode);
             }
             let request_session_telemetry = if warmup {
                 // `generate=false` prewarm is connection setup, not an inference request.
@@ -6206,11 +5033,8 @@ impl ModelClientSession {
             };
             let client_metadata = self
                 .client
-                .build_ws_client_metadata(responses_metadata, model_info.use_responses_lite);
+                .build_ws_client_metadata(responses_metadata);
             let mut ws_payload = ResponseCreateWsRequest {
-                stream: (!self.client.state.provider.info().is_public_openai_responses(
-                    &client_setup.api_provider.base_url,
-                )).then_some(request.stream),
                 client_metadata: response_create_client_metadata(
                     Some(client_metadata),
                     request_trace.as_ref(),
@@ -6280,10 +5104,7 @@ impl ModelClientSession {
             let connection_future = Box::pin(self.websocket_connection(WebsocketConnectParams {
                 session_telemetry,
                 routing_hint: build_routing_hint_header(
-                    client_setup
-                        .auth
-                        .as_ref()
-                        .filter(|_| self.client.state.provider.info().is_openai()),
+                    client_setup.auth.as_ref(),
                     &client_setup.api_provider,
                     &request.model,
                     request.service_tier.as_deref(),
@@ -6295,9 +5116,6 @@ impl ModelClientSession {
                 include_attestation: client_setup.include_attestation,
                 responses_metadata,
                 auth_context: request_auth_context.clone(),
-                request_route_telemetry: RequestRouteTelemetry::for_endpoint(
-                    RESPONSES_ENDPOINT,
-                ),
                 preconnect: false,
             }));
             let connection_result = if let Some(observer) = dial_observer {
@@ -6339,25 +5157,6 @@ impl ModelClientSession {
             }
             match connection_result {
                 Ok(_) => {}
-                Err(ApiError::Transport(TransportError::Http {
-                    status: status @ (StatusCode::FORBIDDEN | StatusCode::UPGRADE_REQUIRED),
-                    ..
-                })) => {
-                    // Only a rejected handshake is replayable here, never a 403 from an
-                    // established response stream or the subsequent HTTP request.
-                    if let Some(timing) = &self.turn_timing {
-                        timing.record_retry_decision_for_source(
-                            None,
-                            codex_turn_timing::retries::RetryTrigger::Http,
-                            Some(status.as_u16()),
-                            None,
-                            codex_turn_timing::retries::RetryAction::FallbackHttp,
-                            Some(Duration::ZERO),
-                        );
-                        timing.record_model_fallback();
-                    }
-                    return Ok(WebsocketStreamOutcome::FallbackToHttp);
-                }
                 Err(ApiError::Transport(unauthorized_transport))
                     if is_recoverable_authentication_failure(&unauthorized_transport) =>
                 {
@@ -6368,14 +5167,13 @@ impl ModelClientSession {
                             &request_auth_for_recovery,
                             request_auth_snapshot.as_ref(),
                             session_telemetry,
-                            &self.client.state.provider,
                             self.turn_timing.as_deref().map(|timing| (timing, None)),
                         )
                         .await?,
                     );
                     continue;
                 }
-                Err(err) => return Err(self.client.state.provider.map_api_error(err)),
+                Err(err) => return Err(map_api_error(err)),
             }
 
             // Keep inherited affinity separate from freshly issued turn state:
@@ -6516,7 +5314,7 @@ impl ModelClientSession {
             drop(request_transformation_guard);
             let websocket_connection =
                 self.websocket_session.connection.as_ref().ok_or_else(|| {
-                    self.client.state.provider.map_api_error(ApiError::Stream(
+                    map_api_error(ApiError::Stream(
                         "websocket connection is unavailable".to_string(),
                     ))
                 })?;
@@ -6539,7 +5337,6 @@ impl ModelClientSession {
                             0,
                             ModelAttemptRetryReason::None,
                             request_kind,
-                            ModelAttemptTransport::ResponsesWebsocket,
                             Some(connection_reused),
                             measurements,
                             clock.clone(),
@@ -6583,12 +5380,11 @@ impl ModelClientSession {
                         identity: RetainedRequestIdentity {
                             attempt: identity.clone(),
                             turn_id: responses_metadata.turn_id.clone(),
-                            transport: "responses_websocket",
                             selected_representation: selected_representation.as_str(),
                             has_sampling_boundary: attempt_prepared.is_some(),
                         },
                         logical_request: request.clone(),
-                        transport_request: Some(ws_request.clone()),
+                        transport_request: ws_request.clone(),
                         replay_snapshot: prompt.replay_snapshot.clone(),
                         dispatch_overlapped: false,
                         publication_gate: None,
@@ -6603,6 +5399,8 @@ impl ModelClientSession {
                 .map(|timing| timing.begin_local_phase(TurnLocalPhase::Serialization));
             let queue_clock = attempt_clock.clone();
             let established_clock = attempt_clock.clone();
+            let send_started = Arc::new(AtomicBool::new(false));
+            let send_started_for_callback = Arc::clone(&send_started);
             let dispatched_request = Arc::new(OnceLock::new());
             let dispatched_request_for_callback = Arc::clone(&dispatched_request);
             let measurement_dispatch = Arc::new(StdMutex::new(None));
@@ -6623,7 +5421,6 @@ impl ModelClientSession {
                         let mut telemetry = ApiTelemetry::new(
                             request_session_telemetry.clone(),
                             request_auth_context,
-                            RequestRouteTelemetry::for_endpoint(RESPONSES_ENDPOINT),
                             self.client.state.auth_env_telemetry.clone(),
                         );
                         telemetry.logical_request_id = logical_transport_id
@@ -6641,12 +5438,11 @@ impl ModelClientSession {
             let stable_context_fingerprint = prompt.stable_context_manifest.fingerprint();
             let pending_history = (!warmup && verified_history.is_none()).then(|| {
                 let request = request.clone();
-                let strip_ids = self.client.strip_all_response_item_ids();
                 let cancellation = CancellationToken::new();
                 let cancel_on_drop = cancellation.clone().drop_guard();
                 PendingWebsocketHistory {
                     task: AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-                        Self::compute_websocket_history(&request, strip_ids, Some(&cancellation))
+                        Self::compute_websocket_history(&request, Some(&cancellation))
                     })),
                     _cancel_on_drop: cancel_on_drop,
                     stable_context_fingerprint,
@@ -6696,8 +5492,8 @@ impl ModelClientSession {
                             clock.mark_stream_established();
                         }
                     },
-                    (!warmup).then(|| {
-                        Arc::new(move || {
+                    Some(Arc::new(move || {
+                            send_started_for_callback.store(true, Ordering::Release);
                             if let Some(clock) = &transport_clock {
                                 clock.mark_dispatch_ready();
                             }
@@ -6709,7 +5505,6 @@ impl ModelClientSession {
                                     &identity.sampling_request_id,
                                     &identity.physical_attempt_id,
                                     false,
-                                    codex_turn_timing::retries::RetryRoute::Websocket,
                                 );
                                 timing.record_startup_dial_transport_attempt(
                                     "websocket",
@@ -6735,14 +5530,13 @@ impl ModelClientSession {
                                     transport_identity.as_ref().map(|identity| identity.physical_attempt_id.as_str()),
                                 );
                             }
-                        }) as Arc<dyn Fn() + Send + Sync>
-                    }),
+                    }) as Arc<dyn Fn() + Send + Sync>),
                     response_telemetry,
                 )
                 .await;
-            // Stream open can return an error event without a send. The socket
-            // owner runs this callback after queue/auth checks and before sending.
-            let may_have_sent = dispatched_request.get().is_some();
+            // Payload preparation and queue admission precede the final auth
+            // guard. Only entering the send operation proves possible dispatch.
+            let may_have_sent = send_started.load(Ordering::Acquire);
             self.request_entered_transport = may_have_sent;
             if may_have_sent {
                 self.websocket_session.cached_accepted_ancestry = false;
@@ -6856,7 +5650,6 @@ impl ModelClientSession {
                             0,
                             ModelAttemptRetryReason::None,
                             request_kind,
-                            ModelAttemptTransport::ResponsesWebsocket,
                             Some(connection_reused),
                             measurements,
                             attempt_task_clock,
@@ -6876,7 +5669,7 @@ impl ModelClientSession {
             let stream_result = match stream_result {
                 Ok(stream) => stream,
                 Err(err) => {
-                    let err = self.client.state.provider.map_api_error(err);
+                    let err = map_api_error(err);
                     let captured = join_request_capture(pending_capture.take()).await;
                     finish_failed_model_attempt(&mut attempt, SelectedOutputTools::default());
                     captured?;
@@ -6898,7 +5691,6 @@ impl ModelClientSession {
                     // Startup compatibility consumes its empty proof immediately.
                     let proof = Self::compute_websocket_history(
                         &request,
-                        self.client.strip_all_response_item_ids(),
                         None,
                     );
                     self.remember_verified_request_history(stable_context_fingerprint, proof);
@@ -6911,9 +5703,7 @@ impl ModelClientSession {
             let (mut stream, last_request_rx) = map_response_stream(
                 stream_result,
                 request_session_telemetry,
-                Arc::clone(&self.client.state.provider),
                 attempt,
-                (!warmup).then(|| (self.client.clone(), websocket_epoch)),
                 cache_comparison,
                 /*retain_ancestry*/ may_have_sent,
             );
@@ -6921,57 +5711,19 @@ impl ModelClientSession {
             if may_have_sent {
                 self.websocket_session.last_response_rx = last_request_rx;
             }
-            return Ok(WebsocketStreamOutcome::Stream(stream));
+            return Ok(stream);
         }
-    }
-
-    /// Builds request and SSE telemetry for streaming API calls.
-    fn build_streaming_telemetry(
-        session_telemetry: &SessionTelemetry,
-        auth_context: AuthRequestTelemetryContext,
-        request_route_telemetry: RequestRouteTelemetry,
-        auth_env_telemetry: AuthEnvTelemetry,
-        model_request: ModelRequestTelemetryContext,
-    ) -> Arc<ApiTelemetry> {
-        let mut telemetry = ApiTelemetry::new(
-            session_telemetry.clone(),
-            auth_context,
-            request_route_telemetry,
-            auth_env_telemetry,
-        );
-        // The transport logical request is this core API attempt; retries are
-        // distinguished by the lower transport ordinal, not a second UUID.
-        telemetry.logical_request_id = model_request.identity.physical_attempt_id.clone();
-        session_telemetry.record_model_transport_identity(
-            &telemetry.logical_request_id,
-            Some(&model_request.identity.sampling_request_id),
-            Some(&model_request.identity.physical_attempt_id),
-            "model_request",
-            None,
-        );
-        tracing::info!(target: "codex_core::client",
-            { event.name = "codex.model_transport_identity",
-            logical_request_id = %telemetry.logical_request_id,
-            sampling_request_id = %model_request.identity.sampling_request_id,
-            physical_attempt_id = %model_request.identity.physical_attempt_id,
-            turn_id = model_request.turn_id.as_deref() },
-            "model transport identity"
-        );
-        telemetry.model_request = Some(model_request);
-        Arc::new(telemetry)
     }
 
     /// Builds telemetry for the Responses API WebSocket transport.
     fn build_websocket_telemetry(
         session_telemetry: &SessionTelemetry,
         auth_context: AuthRequestTelemetryContext,
-        request_route_telemetry: RequestRouteTelemetry,
         auth_env_telemetry: AuthEnvTelemetry,
     ) -> Arc<dyn WebsocketTelemetry> {
         let telemetry = Arc::new(ApiTelemetry::new(
             session_telemetry.clone(),
             auth_context,
-            request_route_telemetry,
             auth_env_telemetry,
         ));
         let websocket_telemetry: Arc<dyn WebsocketTelemetry> = telemetry;
@@ -6990,14 +5742,10 @@ impl ModelClientSession {
         responses_metadata: &CodexResponsesMetadata,
     ) -> Result<()> {
         self.finish_websocket_preconnect().await?;
-        if !self.client.responses_websocket_enabled() {
-            return Ok(());
-        }
         if self.websocket_session.last_request.is_some() {
             return Ok(());
         }
 
-        self.last_stream_transport = Some(ModelAttemptTransport::ResponsesWebsocket);
         match self
             .stream_responses_websocket(
                 prompt,
@@ -7015,15 +5763,11 @@ impl ModelClientSession {
             )
             .await
         {
-            Ok(WebsocketStreamOutcome::Stream(mut stream)) => {
+            Ok(mut stream) => {
                 // Wait for the v2 warmup request to complete before sending the first turn request.
                 while let Some(event) = stream.next().await {
                     match event {
                         Ok(ResponseEvent::Completed { .. }) => return Ok(()),
-                        Err(err) if err.requires_http_fallback() => {
-                            self.try_switch_fallback_transport(session_telemetry);
-                            return Ok(());
-                        }
                         Err(err) => return Err(err),
                         _ => {}
                     }
@@ -7033,21 +5777,12 @@ impl ModelClientSession {
                     None,
                 ))
             }
-            Ok(WebsocketStreamOutcome::FallbackToHttp) => {
-                self.try_switch_fallback_transport(session_telemetry);
-                Ok(())
-            }
             Err(err) => Err(err),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Streams a single model request within the current turn.
-    ///
-    /// The caller is responsible for passing per-turn settings explicitly (model selection,
-    /// reasoning settings, telemetry context, and turn metadata). This method will prefer the
-    /// Responses WebSocket transport when the provider supports it and it remains healthy, and will
-    /// fall back to the HTTP Responses API transport otherwise.
+    /// Streams a single model request over Responses WebSocket.
     pub async fn stream(
         &mut self,
         prompt: &Prompt,
@@ -7135,32 +5870,19 @@ impl ModelClientSession {
             self.dispatched_account = None;
             self.stream_retry_source = None;
             self.last_logical_request_counted = false;
-            if turn_scoped && !self.client.responses_websocket_enabled() {
-                self.http_for_turn = true;
-            }
-            if turn_scoped && self.http_for_turn {
-                // Owned speculation cannot become useful in this turn again.
-                self.pending_websocket_preconnect.take();
-            }
-            // Resolve before auth setup and transport selection: preconnect can refresh auth or
-            // discover that the endpoint requires HTTP. The normal connection path still checks
-            // provider/auth compatibility, expiry, and closure before reusing the socket.
+            // Adopt a same-transport preconnect only if it is still usable. A failed
+            // speculative dial has not dispatched a prompt.
             let failed_preconnect_setup =
                 if let Err(error) = self.finish_websocket_preconnect().await {
-                    // No prompt was dispatched by speculation. Preserve the immediate
-                    // ordinary attempt, including zero-retry transient recovery.
-                    warn!(target: "codex_core::client", "turn websocket preconnect failed; retrying at dispatch: {error:#}");
+                    warn!(target: "codex_core::client", "turn websocket preconnect failed: {error:#}");
                     let failed_setup = self.preconnect_failure_setup.take().and_then(|setup| {
                         setup
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .take()
                     });
-                    let honor_preconnect_failure = if turn_scoped {
-                        !self.http_for_turn
-                    } else {
-                        compaction_owns_retry && Self::has_pending_websocket_retry_advice(&error)
-                    };
+                    let honor_preconnect_failure =
+                        turn_scoped || (compaction_owns_retry && Self::has_pending_websocket_retry_advice(&error));
                     if honor_preconnect_failure
                         && let Some(failed_setup) = failed_setup
                     {
@@ -7172,8 +5894,7 @@ impl ModelClientSession {
                         )
                             == Some(failed_setup)
                         {
-                            // Let the ordinary retry/fallback owner charge this
-                            // same-setup failure without a second handshake.
+                            // Let the ordinary retry owner charge this same-setup failure without a second handshake.
                             return Err(error);
                         }
                     }
@@ -7187,81 +5908,28 @@ impl ModelClientSession {
             self.failed_websocket_setup = None;
             let sampling_request_id = new_sampling_request_id();
             let request_kind = self.next_logical_request_kind(responses_metadata);
-            let wire_api = self.client.state.provider.info().wire_api;
-            match wire_api {
-                WireApi::Responses => {
-                    if (!turn_scoped || !self.http_for_turn)
-                        && self.client.responses_websocket_enabled()
-                    {
-                        self.last_stream_transport =
-                            Some(ModelAttemptTransport::ResponsesWebsocket);
-                        let request_trace = current_span_w3c_trace_context();
-                        let websocket_result = Box::pin(self.stream_responses_websocket(
-                            prompt,
-                            model_info,
-                            session_telemetry,
-                            &sampling_request_id,
-                            request_kind,
-                            effort.clone(),
-                            summary,
-                            service_tier.clone(),
-                            responses_metadata,
-                            /*warmup*/ false,
-                            request_trace,
-                            attempt_prepared.clone(),
-                        ))
-                        .await;
-                        if websocket_result.is_err() {
-                            // Do not transfer failures across auth/provider
-                            // transitions, or credit post-handshake stream errors.
-                            self.preconnect_failure_credit = failed_preconnect_setup.is_some()
-                                && failed_preconnect_setup == self.failed_websocket_setup;
-                        }
-                        match websocket_result? {
-                            WebsocketStreamOutcome::Stream(stream) => {
-                                let pending = self.client.state.cached_websocket_transport.lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .startup_retry_decision.take();
-                                if let Some(mut decision) = pending {
-                                    decision.finish(codex_protocol::timing::process_monotonic_ns(), None);
-                                }
-                                return Ok(stream);
-                            }
-                            WebsocketStreamOutcome::FallbackToHttp => {
-                                self.try_switch_fallback_transport(session_telemetry);
-                            }
-                        }
-                    }
-
-                    self.last_stream_transport = Some(ModelAttemptTransport::ResponsesHttp);
-                    // HTTP will not consume the startup WebSocket preparation. Close its
-                    // local phases before starting HTTP's own dispatch accounting.
-                    drop(self.prepared_startup_websocket_attempt.take());
-                    let pending = self.client.state.cached_websocket_transport.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .startup_retry_decision.take();
-                    if let Some(decision) = pending
-                        && let Some(timing) = &self.turn_timing
-                    {
-                        // Release the transport cache before touching turn timing:
-                        // no inverse cache/timing lock order or new wait is introduced.
-                        timing.adopt_startup_retry_decision(decision);
-                    }
-                    Box::pin(self.stream_responses_api(
-                        prompt,
-                        model_info,
-                        session_telemetry,
-                        &sampling_request_id,
-                        request_kind,
-                        effort,
-                        summary,
-                        service_tier,
-                        responses_metadata,
-                        attempt_prepared,
-                    ))
-                    .await
-                }
+            let request_trace = current_span_w3c_trace_context();
+            let result = Box::pin(self.stream_responses_websocket(
+                prompt,
+                model_info,
+                session_telemetry,
+                &sampling_request_id,
+                request_kind,
+                effort,
+                summary,
+                service_tier,
+                responses_metadata,
+                /*warmup*/ false,
+                request_trace,
+                attempt_prepared,
+            )).await;
+            if result.is_err() {
+                // Do not transfer failures across auth/provider transitions or
+                // credit an error that followed a successful handshake.
+                self.preconnect_failure_credit = failed_preconnect_setup.is_some()
+                    && failed_preconnect_setup == self.failed_websocket_setup;
             }
+            result
         })
     }
 
@@ -7283,70 +5951,15 @@ impl ModelClientSession {
         self.effective_consumption_input.as_deref()
     }
 
-    /// Pauses WebSockets for the maximum cooldown and resets WebSocket state.
-    ///
-    /// This is used when the server rejects the WebSocket upgrade.
-    ///
-    /// Returns `true` when the failed stream should be retried over HTTP. This includes a concurrent
-    /// session having already activated the shared fallback while this session still had an
-    /// in-flight WebSocket stream.
-    pub fn try_switch_fallback_transport(
-        &mut self,
-        session_telemetry: &SessionTelemetry,
-    ) -> bool {
-        self.switch_fallback_transport(session_telemetry, /*recoverable*/ false)
-    }
-
-    pub fn try_switch_fallback_transport_after_error(
-        &mut self,
-        session_telemetry: &SessionTelemetry,
-        err: &CodexErr,
-    ) -> bool {
-        let recoverable = match err {
-            CodexErr::RequestTimeout => true,
-            CodexErr::ResponseStreamFailed(error) => {
-                error.status.is_none_or(|status| status.is_server_error())
-            }
-            CodexErr::ConnectionFailed(error) => {
-                error.status.is_none_or(|status| status.is_server_error())
-            }
-            // An exhausted retryable upgrade failure can recover after cooldown.
-            CodexErr::UnexpectedStatus(error) => error.status.is_server_error(),
-            _ => false,
-        };
-        self.switch_fallback_transport(session_telemetry, recoverable)
-    }
-
+    /// Whether a failed speculative dial spent one connection attempt for this request.
     pub fn take_preconnect_failure_credit(&mut self) -> bool {
         std::mem::take(&mut self.preconnect_failure_credit)
     }
 
-    fn switch_fallback_transport(
-        &mut self,
-        session_telemetry: &SessionTelemetry,
-        recoverable: bool,
-    ) -> bool {
-        // The cooldown may expire during an HTTP request or network-recovery wait. Only
-        // WebSocket failures can change its state, never failures of that HTTP attempt.
-        if self.last_stream_transport == Some(ModelAttemptTransport::ResponsesHttp) {
-            return false;
-        }
-        let failed_stream_was_websocket =
-            self.last_stream_transport == Some(ModelAttemptTransport::ResponsesWebsocket);
-        if !failed_stream_was_websocket && !self.client.responses_websocket_enabled() {
-            return false;
-        }
-        let activated = self
-            .client
-            .activate_http_fallback(session_telemetry, recoverable);
-        self.websocket_session = WebsocketSession::default();
-        // HTTP must route afresh too: the failed socket's sticky token can
-        // otherwise send the fallback straight back to the restarting backend.
-        self.turn_state = Arc::new(OnceLock::new());
-        self.predecessor_repair_affinity = None;
-        self.last_stream_transport = Some(ModelAttemptTransport::ResponsesHttp);
-        self.http_for_turn = true;
-        activated || failed_stream_was_websocket
+    /// Whether a failed request could have reached the provider. Absence of
+    /// response events is not proof that the generation was never dispatched.
+    pub fn request_may_have_been_dispatched(&self) -> bool {
+        self.request_entered_transport
     }
 }
 
@@ -7406,23 +6019,12 @@ pub fn add_originator_header(headers: &mut ApiHeaderMap, originator: &str) {
     }
 }
 
-fn add_responses_lite_header(headers: &mut ApiHeaderMap, use_responses_lite: bool) {
-    if use_responses_lite {
-        headers.insert(
-            X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER,
-            HeaderValue::from_static("true"),
-        );
-    }
-}
-
 const RESPONSE_STREAM_CHANNEL_CAPACITY: usize = 1600;
 
 fn map_response_stream(
     api_stream: codex_api::ResponseStream,
     session_telemetry: SessionTelemetry,
-    provider: SharedModelProvider,
     attempt: Option<ModelAttemptState>,
-    websocket_success: Option<(ModelClient, u64)>,
     cache_comparison: Option<CacheComparisonCompletion>,
     retain_ancestry: bool,
 ) -> (ResponseStream, Option<oneshot::Receiver<LastResponse>>) {
@@ -7446,24 +6048,11 @@ fn map_response_stream(
             owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                 .latest_cache_comparison = Some((*scope, response_id.clone()));
         }
-        // Opening a stream or receiving partial output is not a successful
-        // request. HTTP and connection-only warmup never clear WS failures.
-        if matches!(event.event(), Ok(ResponseEvent::Completed { .. }))
-            && let Some((client, epoch)) = websocket_success.as_ref()
-        {
-            client
-                .state
-                .cached_websocket_transport
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record_success(*epoch);
-        }
     });
     map_response_events(
         upstream_request_id,
         api_stream,
         session_telemetry,
-        provider,
         attempt,
         retain_ancestry,
     )
@@ -7473,7 +6062,6 @@ fn map_response_events<S>(
     upstream_request_id: Option<String>,
     api_stream: S,
     session_telemetry: SessionTelemetry,
-    provider: SharedModelProvider,
     mut attempt: Option<ModelAttemptState>,
     retain_ancestry: bool,
 ) -> (ResponseStream, Option<oneshot::Receiver<LastResponse>>)
@@ -7485,7 +6073,7 @@ where
     S::Item: Into<codex_api::response_event_channel::ChargedResponseEvent<ApiError>> + Send + 'static,
 {
     let attempt_identity = attempt.as_ref().map(ModelAttemptState::response_identity);
-    let prepared_attempt_identity = attempt.as_ref().map(ModelAttemptState::prepared_identity);
+    let prepared_attempt_identity = attempt_identity.clone();
     let attempt_clock = attempt.as_ref().map(ModelAttemptState::clock);
     let (tx_event, mut rx_event) =
         codex_api::response_event_channel::response_event_channel(RESPONSE_STREAM_CHANNEL_CAPACITY);
@@ -7503,11 +6091,7 @@ where
     let consumer_dropped_for_stream = consumer_dropped.clone();
     let terminal_delivery_identity = attempt_identity.clone();
     let delivery_turn_timing = attempt.as_ref().and_then(|attempt| {
-        let guard = match attempt {
-            ModelAttemptState::Ready(guard) => guard.as_ref(),
-            ModelAttemptState::Pending(pending) => pending.essential.as_ref(),
-        };
-        guard.turn_timing.clone()
+        attempt.essential.turn_timing.clone()
     });
     let text_delivery = delivery_turn_timing
         .as_ref()
@@ -7528,10 +6112,8 @@ where
             // Assign missing call item IDs before history and the turn receive
             // separate copies. Otherwise core's local ID breaks the next delta.
             let mut local_call_item_ids: HashMap<String, ResponseItemId> = HashMap::new();
-            let mut ttft_ms = None;
             // First-event telemetry is one-shot. Once recorded, later deltas must
             // not reacquire the timing mutex or clone the clock's Arc.
-            let mut first_provider_event_recorded = false;
             let mut first_model_output_recorded = false;
             let mut first_actionable_output_recorded = false;
             let mut first_visible_output_recorded = false;
@@ -7606,29 +6188,11 @@ where
                 if let Ok(response_event) = event.event()
                     && let Some(clock) = attempt_clock.as_ref()
                 {
-                    if !first_provider_event_recorded && !clock.provider_event_at_transport {
-                        clock.mark_first_provider_event();
-                        first_provider_event_recorded = true;
-                    }
                     if !first_model_output_recorded && response_event_records_model_output(response_event) {
                         clock.mark_first_model_output();
                         first_model_output_recorded = true;
                     }
                     delivery.observe(response_event);
-                    if ttft_ms.is_none() && response_event_records_model_content(response_event) {
-                        ttft_ms.get_or_insert_with(|| {
-                            let offsets = clock
-                                .offsets
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            i64::try_from(
-                                clock.elapsed_us()
-                                    .saturating_sub(offsets.dispatch_ready_us.unwrap_or_default())
-                                    / 1_000,
-                            )
-                            .unwrap_or(i64::MAX)
-                        });
-                    }
                     if !first_actionable_output_recorded
                         && response_event_records_actionable_output(response_event)
                     {
@@ -7663,7 +6227,7 @@ where
                             selected_tools.record(item);
                         }
                         if tx_event
-                            .send_charged(event.map_err(|error| provider.map_api_error(error)))
+                            .send_charged(event.map_err(map_api_error))
                             .await
                             .is_err()
                         {
@@ -7739,7 +6303,7 @@ where
                             });
                         }
                         if tx_event
-                            .send_charged(event.map_err(|error| provider.map_api_error(error)))
+                            .send_charged(event.map_err(map_api_error))
                             .await
                             .is_err()
                         {
@@ -7775,22 +6339,6 @@ where
                             );
                         }
                         let mut resolved_attempt = resolve_model_attempt(&mut attempt).await;
-                        if let Some(usage) = &token_usage
-                            && let (Some(input), Some(output)) =
-                                (usage.known_input(), usage.known_output())
-                        {
-                            session_telemetry.sse_event_completed(
-                                input,
-                                output,
-                                usage.known_cached_input(),
-                                usage.known_reasoning_output(),
-                                resolved_attempt
-                                    .as_ref()
-                                    .map(ModelAttemptGuard::tool_token_count)
-                                    .unwrap_or_default(),
-                                ttft_ms,
-                            );
-                        }
                         if let Some(attempt) = resolved_attempt.as_mut() {
                             attempt.provider_completed = true;
                             attempt.mark_fresh_response_id_established(&response_id);
@@ -7810,7 +6358,7 @@ where
                         return;
                     }
                     Ok(_) => {
-                        if tx_event.send_charged(event.map_err(|error| provider.map_api_error(error))).await.is_err() {
+                        if tx_event.send_charged(event.map_err(map_api_error)).await.is_err() {
                             return;
                         }
                         if records_visible_output && let Some(clock) = attempt_clock.as_ref() {
@@ -7831,7 +6379,7 @@ where
                         if let Some(upstream_request_id) = upstream_request_id {
                             feedback_tags!(last_model_request_id = upstream_request_id);
                         }
-                        let mapped = provider.map_api_error(err);
+                        let mapped = map_api_error(err);
                         if let Some(attempt) = attempt.as_mut() {
                             attempt.finish_essential(
                                 ModelAttemptOutcome::Failed,
@@ -7840,9 +6388,6 @@ where
                                 &selected_tools,
                             );
                         }
-                        // The mapped error is user-facing and can carry provider text.
-                        // Completion telemetry records failure, not that content.
-                        session_telemetry.see_event_completed_failed(&"model response failed");
                         let terminal_usage = mapped.terminal_usage().and_then(Clone::clone);
                         let response_id = mapped.terminal_response_id().map(str::to_owned);
                         finish_failed_model_attempt_with_usage(
@@ -7862,10 +6407,9 @@ where
             if let Some(attempt) = attempt.as_ref() {
                 attempt.clock().mark_completed();
             }
-            let mapped = provider.map_api_error(ApiError::Stream(
+            let mapped = map_api_error(ApiError::Stream(
                 "stream closed before response.completed".to_string(),
             ));
-            session_telemetry.see_event_completed_failed(&mapped);
             let _ = tx_event.send(Err(mapped)).await;
             drop(tx_event);
             finish_failed_model_attempt(&mut attempt, selected_tools);
@@ -7931,7 +6475,6 @@ struct AuthRequestTelemetryContext {
     auth_mode: Option<&'static str>,
     auth_header_attached: bool,
     auth_header_name: Option<&'static str>,
-    agent_identity_telemetry: Option<AgentIdentityTelemetry>,
     retry_after_unauthorized: bool,
     recovery_mode: Option<&'static str>,
     recovery_phase: Option<&'static str>,
@@ -7941,30 +6484,17 @@ impl AuthRequestTelemetryContext {
     fn new(
         auth_mode: Option<AuthMode>,
         api_auth: &dyn AuthProvider,
-        agent_identity_telemetry: Option<AgentIdentityTelemetry>,
         retry: PendingUnauthorizedRetry,
     ) -> Self {
         let auth_telemetry = auth_header_telemetry(api_auth);
         Self {
-            auth_mode: auth_mode.map(|mode| match mode {
-                AuthMode::ApiKey | AuthMode::BedrockApiKey => "ApiKey",
-                AuthMode::Chatgpt
-                | AuthMode::ChatgptAuthTokens
-                | AuthMode::Headers
-                | AuthMode::AgentIdentity
-                | AuthMode::PersonalAccessToken => "Chatgpt",
-            }),
+            auth_mode: auth_mode.map(|_| "Chatgpt"),
             auth_header_attached: auth_telemetry.attached,
             auth_header_name: auth_telemetry.name,
-            agent_identity_telemetry,
             retry_after_unauthorized: retry.retry_after_unauthorized,
             recovery_mode: retry.recovery_mode,
             recovery_phase: retry.recovery_phase,
         }
-    }
-
-    fn agent_identity_telemetry(&self) -> Option<&AgentIdentityTelemetry> {
-        self.agent_identity_telemetry.as_ref()
     }
 }
 
@@ -7975,7 +6505,6 @@ struct WebsocketConnectParams<'a> {
     include_attestation: bool,
     responses_metadata: &'a CodexResponsesMetadata,
     auth_context: AuthRequestTelemetryContext,
-    request_route_telemetry: RequestRouteTelemetry,
     routing_hint: Option<HeaderValue>,
     transport_session_id: String,
     preconnect: bool,
@@ -7995,9 +6524,9 @@ fn build_routing_hint_header(
     model: &str,
     service_tier: Option<&str>,
 ) -> Option<HeaderValue> {
-    if !auth.is_some_and(CodexAuth::uses_codex_backend)
+    if auth.is_none()
         || provider
-            .headers
+            .headers()
             .get("x-codex-guardian")
             .is_some_and(|value| value == "reviewer")
     {
@@ -8040,7 +6569,6 @@ async fn handle_unauthorized(
     request_auth: &SharedAuthProvider,
     rejected_auth: Option<&CodexAuth>,
     session_telemetry: &SessionTelemetry,
-    provider: &SharedModelProvider,
     retry_diagnostics: Option<(&TurnTimingState, Option<&ResponseAttemptIdentity>)>,
 ) -> Result<UnauthorizedRecoveryExecution> {
     let debug = extract_response_debug_context(&transport);
@@ -8172,7 +6700,7 @@ async fn handle_unauthorized(
         debug.auth_error_code.as_deref(),
     );
 
-    Err(provider.map_api_error(ApiError::Transport(transport)))
+    Err(map_api_error(ApiError::Transport(transport)))
 }
 
 fn api_error_http_status(error: &ApiError) -> Option<u16> {
@@ -8182,542 +6710,33 @@ fn api_error_http_status(error: &ApiError) -> Option<u16> {
     }
 }
 
-struct ModelRequestTelemetryContext {
-    timing: Option<Arc<TurnTimingState>>,
-    startup: Option<Arc<codex_turn_timing::startup_timing::StartupTimingState>>,
-    identity: ResponseAttemptIdentity,
-    clock: ModelAttemptClock,
-    turn_id: Option<String>,
-    retry_index: u32,
-    // One digest for the single encoded body shared by all safe HTTP tries.
-    encoded_payload_receipt: OnceLock<(String, usize)>,
-    // Lower transport attempts are sequential and monotonically numbered.
-    // This watermark outlives capped diagnostic IDs, so duplicate callbacks
-    // cannot re-register an evicted identity and inflate the additive total.
-    highest_started_transport_attempt: StdMutex<Option<u64>>,
-    completed_transport_result: StdMutex<Option<HttpAttemptResult>>,
-    readiness: StdMutex<Option<codex_turn_timing::TurnTimingGuard>>,
-}
-
-#[derive(Clone, Copy)]
-struct HttpAttemptResult {
-    ordinal: u64,
-    failed: bool,
-}
-
 struct ApiTelemetry {
-    retry_backoff: StdMutex<Option<codex_turn_timing::TurnTimingGuard>>,
     websocket_response: Option<(ResponseAttemptIdentity, ModelAttemptClock)>,
     websocket_response_timing: Option<std::sync::Weak<TurnTimingState>>,
     first_response_event: AtomicBool,
     websocket_poll_count: AtomicU64,
-    model_request: Option<ModelRequestTelemetryContext>,
     session_telemetry: SessionTelemetry,
     auth_context: AuthRequestTelemetryContext,
-    request_route_telemetry: RequestRouteTelemetry,
     auth_env_telemetry: AuthEnvTelemetry,
     logical_request_id: String,
-    last_attempt: AtomicU64,
 }
 
 impl ApiTelemetry {
-    fn completed_transport_source(
-        &self,
-        expected_ordinal: Option<u64>,
-        failed: bool,
-    ) -> Option<ResponseAttemptIdentity> {
-        let context = self.model_request.as_ref()?;
-        let result = (*context.completed_transport_result.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))?;
-        if expected_ordinal.is_some_and(|expected| expected != result.ordinal)
-            || failed != result.failed
-            || *context.highest_started_transport_attempt.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) != Some(result.ordinal)
-        {
-            return None;
-        }
-        self.physical_transport_identity(result.ordinal)
-    }
-
-    fn physical_transport_identity(&self, attempt: u64) -> Option<ResponseAttemptIdentity> {
-        let context = self.model_request.as_ref()?;
-        Some(ResponseAttemptIdentity {
-            sampling_request_id: context.identity.sampling_request_id.clone(),
-            physical_attempt_id: if attempt == 0 { context.identity.physical_attempt_id.clone() }
-                else { format!("{}:http-{attempt}", context.identity.physical_attempt_id) },
-        })
-    }
-
-    fn record_native_transport_phase(&self, attempt: u64, observation: TransportPhaseObservation) {
-        if let Some(context) = &self.model_request
-            && let Some(timing) = &context.timing
-            && let Some(identity) = self.physical_transport_identity(attempt) {
-            timing.record_transport_phase(&identity.sampling_request_id, &identity.physical_attempt_id,
-                observation.phase.as_str(), observation.duration, observation.wire_bytes,
-                observation.provenance, observation.unavailable_reason);
-        }
-    }
-
     fn new(
         session_telemetry: SessionTelemetry,
         auth_context: AuthRequestTelemetryContext,
-        request_route_telemetry: RequestRouteTelemetry,
         auth_env_telemetry: AuthEnvTelemetry,
     ) -> Self {
         Self {
-            retry_backoff: StdMutex::new(None),
             websocket_response: None,
             websocket_response_timing: None,
             first_response_event: AtomicBool::new(false),
             websocket_poll_count: AtomicU64::new(0),
             session_telemetry,
             auth_context,
-            request_route_telemetry,
             auth_env_telemetry,
             logical_request_id: new_sampling_request_id(),
-            model_request: None,
-            last_attempt: AtomicU64::new(0),
         }
-    }
-}
-
-impl RequestTelemetry for ApiTelemetry {
-    fn on_retry_budget(&self, budget: codex_client::RetryBudget) {
-        let record = serde_json::json!({
-            "version": 1, "owner": "transport_retry_loop",
-            "logical_request_id": self.logical_request_id,
-            "attempt_limit": {"kind": "finite", "value": budget.max_attempts.to_string()},
-            "attempts_started": budget.attempts_started.to_string(),
-            "attempts_remaining": budget.attempts_remaining.to_string(),
-            "deadline_limit": "unlimited_at_this_owner",
-            "remaining_time": "unlimited_at_this_owner",
-            "outer_deadline": "unknown", "agent_attempts": "unknown",
-        });
-        tracing::info!(target: "codex_core::client", { event.name = "codex.retry_budget", retry_budget_json = %record },
-            "transport retry owner budget");
-    }
-
-    fn on_retry_scheduled(&self, attempt: u64, error: &TransportError, delay: Duration) {
-        use codex_turn_timing::retries::RetryAction;
-        use codex_turn_timing::retries::RetryTrigger;
-        if let Some(timing) = self.model_request.as_ref().and_then(|request| request.timing.as_ref()) {
-            let (trigger, status) = match error {
-                TransportError::Http { status, .. } => (RetryTrigger::Http, Some(status.as_u16())),
-                TransportError::Timeout | TransportError::ConnectionTimeout => (RetryTrigger::Timeout, None),
-                TransportError::Connection(_) | TransportError::PreDispatch(_) => (RetryTrigger::Connection, None),
-                TransportError::Network(_) => (RetryTrigger::Stream, None),
-                _ => (RetryTrigger::Other, None),
-            };
-            // Only a network failure is Stream-triggered here; record its class.
-            let stream_failure = matches!(error, TransportError::Network(_)).then_some(
-                codex_turn_timing::retries::RetryStreamFailure {
-                    class: codex_turn_timing::retries::RetryStreamFailureClass::Transport,
-                    close_code: None,
-                    reconnectable_close: false,
-                });
-            let source = self.completed_transport_source(Some(attempt), true);
-            timing.record_retry_decision_for_source(
-                source.as_ref(), trigger, status, stream_failure, RetryAction::TransportRetry, Some(delay));
-            let guard = timing.begin_retry_backoff();
-            let previous = self.retry_backoff.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner).replace(guard);
-            drop(previous);
-        }
-    }
-
-    fn on_retry_wait_finished(&self, _attempt: u64, _duration: Duration, _completed: bool) {
-        let guard = self.retry_backoff.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        drop(guard);
-    }
-
-    fn on_request_dispatched(&self) {
-        self.on_request_dispatched_attempt(0);
-    }
-
-    fn on_request_dispatched_attempt(&self, transport_attempt: u64) {
-        if let Some(context) = &self.model_request {
-            {
-                let mut highest = context
-                    .highest_started_transport_attempt
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if highest.is_some_and(|previous| transport_attempt <= previous) {
-                    return;
-                }
-                *highest = Some(transport_attempt);
-            }
-            drop(
-                context
-                    .readiness
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take(),
-            );
-            if transport_attempt == 0 {
-                context.clock.mark_dispatch_ready();
-            } else {
-                context.clock.mark_redispatch_ready(transport_attempt);
-            }
-            // Safe pre-dispatch transport retries share the enclosing API
-            // request but are distinct physical entries. Keep their identity
-            // stable for duplicate notifications without deriving it from payloads.
-            let physical_attempt_id = if transport_attempt == 0 {
-                context.identity.physical_attempt_id.clone()
-            } else {
-                format!(
-                    "{}:http-{transport_attempt}",
-                    context.identity.physical_attempt_id
-                )
-            };
-            if let Some(timing) = &context.timing {
-                timing.record_model_attempt_identity(
-                    &context.identity.sampling_request_id,
-                    &physical_attempt_id,
-                );
-                timing.mark_model_attempt_dispatched(
-                    &context.identity.sampling_request_id,
-                    &physical_attempt_id,
-                    context.retry_index > 0 || transport_attempt > 0,
-                    codex_turn_timing::retries::RetryRoute::Http,
-                );
-                timing.record_startup_dial_transport_attempt(
-                    "http",
-                    false,
-                    None,
-                    &physical_attempt_id,
-                );
-            }
-            tracing::info!(target: "codex_core::client",
-                { event.name = "codex.model_transport_identity",
-                transport = "http",
-                sampling_request_id = %context.identity.sampling_request_id,
-                prepared_attempt_id = %context.identity.physical_attempt_id,
-                physical_attempt_id,
-                transport_attempt },
-                "model transport identity at HTTP entry"
-            );
-            if let Some(startup) = &context.startup {
-                startup.freeze_at_first_transport_attempt(None, "http", Some(&physical_attempt_id));
-            }
-        }
-    }
-
-    fn on_request_cancelled(&self, attempt: u64, duration: Duration) {
-        // Once a try has entered transport, cancellation does not prove it unsent.
-        self.record_http_payload_for_transport_attempt(attempt);
-        self.record_request_outcome(
-            attempt,
-            None,
-            Some(&TransportError::Network("request cancelled".into())),
-            duration,
-            Some("cancelled"),
-        );
-    }
-
-    fn on_transport_phase(&self, attempt: u64, observation: TransportPhaseObservation) {
-        self.last_attempt.store(attempt, Ordering::Relaxed);
-        self.record_native_transport_phase(attempt, observation);
-        self.session_telemetry.record_transport_phase(
-            &self.logical_request_id,
-            attempt,
-            observation.phase.as_str(),
-            observation.duration,
-            observation.wire_bytes,
-            observation.provenance,
-            observation.unavailable_reason,
-        );
-    }
-
-    fn on_transport_interval(&self, attempt: u64, observation: codex_client::TransportIntervalObservation) {
-        if let Some(context) = &self.model_request
-            && let Some(timing) = &context.timing
-            && let Some(identity) = self.physical_transport_identity(attempt) {
-            timing.record_transport_interval((&identity.sampling_request_id, &identity.physical_attempt_id),
-                observation.phase, (observation.started_at, observation.completed_at),
-                observation.wire_bytes, observation.provenance, observation.connection_id,
-                observation.connection_scoped, observation.outcome);
-        }
-    }
-
-    fn on_transport_observer_health(
-        &self,
-        attempt: u64,
-        health: &Arc<codex_http_client::TransportObserverHealth>,
-    ) {
-        if let Some(timing) = self.model_request.as_ref().and_then(|request| request.timing.as_ref())
-            && let Some(identity) = self.physical_transport_identity(attempt)
-        {
-            timing.record_transport_observer_health(
-                (&identity.sampling_request_id, &identity.physical_attempt_id),
-                Arc::clone(health),
-            );
-        }
-    }
-
-    fn on_transport_phase_with_timing(
-        &self,
-        attempt: u64,
-        observation: TransportPhaseObservation,
-        timing: &codex_http_client::TransportTiming,
-        headers: Option<&ApiHeaderMap>,
-    ) {
-        self.last_attempt.store(attempt, Ordering::Relaxed);
-        self.record_native_transport_phase(attempt, observation);
-        let identity = self.physical_transport_identity(attempt);
-        if timing.initial_request_not_sent
-            && let Some(request_timing) = self.model_request.as_ref()
-                .and_then(|request| request.timing.as_ref())
-            && let Some(identity) = identity.as_ref()
-        {
-            request_timing.exclude_proven_unsent_model_usage(identity);
-        }
-        let provider_request_id = headers
-            .and_then(|headers| headers.get("x-request-id"))
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| {
-                !value.is_empty() && value.len() <= 256 && value.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
-                })
-            });
-        let mut response_start = codex_otel::ResponseStartTelemetry::from_transport_timing(
-            timing,
-            identity.as_ref().map(|identity| identity.sampling_request_id.as_str()),
-            identity.as_ref().map(|identity| identity.physical_attempt_id.as_str()),
-            provider_request_id,
-        );
-        // A provider-reported processing duration is not isolated inference or
-        // queue time. Preserve only a bounded numeric value, never raw headers.
-        response_start.provider_processing_us = headers
-            .and_then(|headers| headers.get("openai-processing-ms"))
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| value.len() <= 64)
-            .and_then(|value| value.parse::<f64>().ok())
-            .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok())
-            .and_then(|duration| u64::try_from(duration.as_micros()).ok())
-            .filter(|value| *value < u64::MAX);
-        if let Some(request) = self.model_request.as_ref() {
-            request.clock.record_response_start(&response_start);
-        }
-        // Reuse the existing phase event; retain its numeric receipt above.
-        self.session_telemetry
-            .record_transport_phase_with_response_start(
-                &self.logical_request_id,
-                attempt,
-                observation.phase.as_str(),
-                observation.duration,
-                observation.wire_bytes,
-                observation.provenance,
-                observation.unavailable_reason,
-                Some(&response_start),
-            );
-    }
-
-    fn on_request(
-        &self,
-        attempt: u64,
-        status: Option<HttpStatusCode>,
-        error: Option<&TransportError>,
-        duration: Duration,
-    ) {
-        if let Some(context) = &self.model_request {
-            // Unlike the send-entry callback, this fires even when auth fails.
-            // Publish the completed ordinal, not the most recent dispatch.
-            *context.completed_transport_result.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(HttpAttemptResult {
-                    ordinal: attempt,
-                    failed: error.is_some(),
-                });
-        }
-        // An encoded body is preparation evidence, not evidence of a send.
-        // Earlier safe-to-repeat tries proved that they did not send the request.
-        if !matches!(error, Some(TransportError::PreDispatch(_) | TransportError::ConnectionTimeout))
-            && !matches!(error, Some(TransportError::Connection(error)) if error.initial_request_not_sent())
-        {
-            self.record_http_payload_for_transport_attempt(attempt);
-        }
-        // Successful headers leave the physical attempt open for the response stream.
-        let physical_outcome =
-            (error.is_some() || status.is_some_and(|status| status.as_u16() >= 400))
-                .then_some("failed");
-        self.record_request_outcome(attempt, status, error, duration, physical_outcome);
-    }
-}
-
-impl ApiTelemetry {
-    fn record_http_payload_for_transport_attempt(&self, attempt: u64) {
-        if let Some(context) = self.model_request.as_ref()
-            && let Some(timing) = context.timing.as_ref()
-            && let Some((digest, byte_count)) = context.encoded_payload_receipt.get()
-            && *context.highest_started_transport_attempt.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) == Some(attempt)
-            && let Some(identity) = self.physical_transport_identity(attempt)
-        {
-            timing.record_model_request_payload_digest(
-                &identity.sampling_request_id, &identity.physical_attempt_id,
-                digest.clone(), *byte_count,
-            );
-        }
-    }
-
-    fn record_request_outcome(
-        &self,
-        attempt: u64,
-        status: Option<HttpStatusCode>,
-        error: Option<&TransportError>,
-        duration: Duration,
-        physical_outcome: Option<&str>,
-    ) {
-        if let Some(context) = &self.model_request {
-            let entered = *context.highest_started_transport_attempt.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) == Some(attempt);
-            if entered && let Some(timing) = &context.timing {
-                timing.mark_model_request_attempt_ended();
-                if let Some(outcome) = physical_outcome
-                    && let Some(identity) = self.physical_transport_identity(attempt)
-                {
-                    timing.record_model_attempt_outcome(&identity.physical_attempt_id, outcome, false, None);
-                }
-            }
-            if error.is_some() {
-                *context
-                    .readiness
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = context
-                    .timing
-                    .as_ref()
-                    .map(|timing| timing.begin_local_phase(TurnLocalPhase::TransportReadiness));
-            }
-        }
-        self.last_attempt.store(attempt, Ordering::Relaxed);
-        let error_message = error.map(telemetry_transport_error_message);
-        let status = status.map(|s| s.as_u16());
-        let debug = error
-            .map(extract_response_debug_context)
-            .unwrap_or_default();
-        self.session_telemetry.record_api_request(
-            attempt,
-            status,
-            error_message.as_deref(),
-            duration,
-            self.auth_context.auth_header_attached,
-            self.auth_context.auth_header_name,
-            self.auth_context.retry_after_unauthorized,
-            self.auth_context.recovery_mode,
-            self.auth_context.recovery_phase,
-            self.request_route_telemetry.endpoint,
-            debug.request_id.as_deref(),
-            debug.cf_ray.as_deref(),
-            debug.auth_error.as_deref(),
-            debug.auth_error_code.as_deref(),
-            self.auth_context.agent_identity_telemetry(),
-        );
-        emit_feedback_request_tags_with_auth_env(
-            &FeedbackRequestTags {
-                endpoint: self.request_route_telemetry.endpoint,
-                auth_header_attached: self.auth_context.auth_header_attached,
-                auth_header_name: self.auth_context.auth_header_name,
-                auth_mode: self.auth_context.auth_mode,
-                auth_retry_after_unauthorized: Some(self.auth_context.retry_after_unauthorized),
-                auth_recovery_mode: self.auth_context.recovery_mode,
-                auth_recovery_phase: self.auth_context.recovery_phase,
-                auth_connection_reused: None,
-                auth_request_id: debug.request_id.as_deref(),
-                auth_cf_ray: debug.cf_ray.as_deref(),
-                auth_error: debug.auth_error.as_deref(),
-                auth_error_code: debug.auth_error_code.as_deref(),
-                auth_recovery_followup_success: self
-                    .auth_context
-                    .retry_after_unauthorized
-                    .then_some(error.is_none()),
-                auth_recovery_followup_status: self
-                    .auth_context
-                    .retry_after_unauthorized
-                    .then_some(status)
-                    .flatten(),
-            },
-            &self.auth_env_telemetry,
-        );
-    }
-}
-
-impl SseTelemetry for ApiTelemetry {
-    fn on_provider_observation(&self, observation: codex_api::ProviderObservation) {
-        if let Some(request) = self.model_request.as_ref() {
-            request.clock.record_provider_observation(observation);
-        }
-    }
-
-    fn on_sse_poll(
-        &self,
-        result: &std::result::Result<
-            Option<std::result::Result<Event, EventStreamError<TransportError>>>,
-            tokio::time::error::Elapsed,
-        >,
-        duration: Duration,
-    ) {
-        // Decoder and carrier errors can contain provider data or URLs. Only
-        // report a bounded class; the API error path still receives the original.
-        let failure = match result {
-            Ok(Some(Err(EventStreamError::Utf8(_)))) => "invalid or truncated SSE UTF-8",
-            Ok(Some(Err(EventStreamError::Parser(_)))) => "invalid SSE framing",
-            Ok(Some(Err(EventStreamError::Transport(_)))) => "SSE transport error",
-            Err(_) => "idle timeout waiting for SSE",
-            Ok(_) => return,
-        };
-        self.session_telemetry.sse_event_failed(None, duration, &failure);
-    }
-
-    fn on_sse_event(&self, kind: &str, duration: Duration, error: Option<&dyn std::fmt::Display>) {
-        // Called for decoded body events, never header-derived initial events.
-        if !self.first_response_event.swap(true, Ordering::AcqRel)
-            && let Some(request) = self.model_request.as_ref()
-        {
-            request.clock.mark_first_provider_event();
-            let identity = self.physical_transport_identity(self.last_attempt.load(Ordering::Relaxed));
-            tracing::info!(target: "codex_core::client", { event.name = "codex.model_transport_milestone",
-                sampling_request_id = %request.identity.sampling_request_id,
-                physical_attempt_id = identity.as_ref().map(|identity| identity.physical_attempt_id.as_str()),
-                endpoint = "first_decoded_sse_event" }, "first provider body event");
-        }
-        self.session_telemetry
-            .log_sse_event_result(kind, duration, error);
-    }
-
-    fn on_sse_phase(&self, phase: SsePollPhase, ordinal: u64, duration: Duration) {
-        let attempt = self.last_attempt.load(Ordering::Relaxed);
-        let identity = (ordinal == 0)
-            .then(|| self.physical_transport_identity(attempt))
-            .flatten();
-        let response_start = (ordinal == 0).then(|| {
-            codex_otel::ResponseStartTelemetry::from_transport_timing(
-                &codex_http_client::current_transport_timing(),
-                identity.as_ref().map(|identity| identity.sampling_request_id.as_str()),
-                identity.as_ref().map(|identity| identity.physical_attempt_id.as_str()),
-                None,
-            )
-        });
-        if let (Some(request), Some(response_start)) = (&self.model_request, &response_start) {
-            request.clock.record_response_start(response_start);
-        }
-        self.session_telemetry.record_sse_phase_with_response_start(
-            &self.logical_request_id,
-            attempt,
-            phase.as_str(),
-            Some(ordinal),
-            duration,
-            response_start.as_ref(),
-        );
-    }
-
-    fn on_sse_cleanup(&self, outcome: SseCleanupOutcome, duration: Duration) {
-        self.session_telemetry.record_sse_phase(
-            &self.logical_request_id,
-            self.last_attempt.load(Ordering::Relaxed),
-            outcome.as_str(),
-            None,
-            duration,
-        );
     }
 }
 
@@ -8830,11 +6849,10 @@ impl WebsocketTelemetry for ApiTelemetry {
             duration,
             error_message.as_deref(),
             connection_reused,
-            self.auth_context.agent_identity_telemetry(),
         );
         emit_feedback_request_tags_with_auth_env(
             &FeedbackRequestTags {
-                endpoint: self.request_route_telemetry.endpoint,
+                endpoint: RESPONSES_ENDPOINT,
                 auth_header_attached: self.auth_context.auth_header_attached,
                 auth_header_name: self.auth_context.auth_header_name,
                 auth_mode: self.auth_context.auth_mode,

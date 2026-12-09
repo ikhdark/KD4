@@ -30,9 +30,7 @@ pub const MULTI_AGENT_MAX_WAIT_TIMEOUT_MS: i64 = 60 * 60 * 1000;
 pub const MULTI_AGENT_DEFAULT_WAIT_TIMEOUT_MS: i64 = MULTI_AGENT_MIN_WAIT_TIMEOUT_MS;
 
 mod feature_configs;
-pub use feature_configs::CodeModeConfigToml;
 pub use feature_configs::MultiAgentV2ConfigToml;
-use feature_configs::RemovedAppsMcpPathOverrideConfigToml;
 
 /// High-level lifecycle stage for a feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,56 +93,7 @@ impl Stage {
 /// Unique features toggled via configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Feature {
-    // Stable.
-    /// Enable KD4 turn execution controls and command preflight.
-    /// Other independently controlled or fixed fork differences remain separate.
-    Kd4Runtime,
-    /// Enable the default shell tool.
-    ShellTool,
-    /// Enable Claude-style lifecycle hooks loaded from hooks.json files.
-    CodexHooks,
-    /// Store CLI auth in the encrypted local secrets backend when keyring storage is selected.
-    SecretAuthStorage,
-
     // Experimental
-    /// Enable JavaScript code mode.
-    CodeMode,
-    /// Run code mode cells in the standalone `codex-code-mode-host` process.
-    /// Without it, code mode is unavailable: `code_mode` turns use direct tools
-    /// and `code_mode_only` turns fail closed.
-    CodeModeHost,
-    /// Use the single unified PTY-backed exec tool.
-    UnifiedExec,
-    /// Stream structured progress while apply_patch input is being generated.
-    ApplyPatchStreamingEvents,
-    /// Legacy key for per-command additional permissions; KD4 has no sandbox and ignores it.
-    ExecPermissionApprovals,
-    /// Legacy key for the removed request_permissions tool; KD4 has no sandbox and ignores it.
-    RequestPermissionsTool,
-    /// Experimental shell snapshotting.
-    ShellSnapshot,
-    /// Allow turns to start while selected executors are still starting.
-    DeferredExecutor,
-    /// Persist intermediate reasoning, plan, tool progress, and phase events in rollouts.
-    RolloutActivity,
-    /// Compress cold local thread-store rollout files.
-    LocalThreadStoreCompression,
-    /// Compress request bodies (zstd) when sending streaming requests to codex-backend.
-    EnableRequestCompression,
-    /// Respect host system proxy settings for Codex-owned network clients.
-    RespectSystemProxy,
-    /// Enable collab tools.
-    Collab,
-    /// Enable task-path-based multi-agent routing.
-    MultiAgentV2,
-    /// Managed permission to run CSV fanout jobs.
-    SpawnCsv,
-    /// Enable apps.
-    Apps,
-    /// Enable discoverable tool suggestions for apps.
-    ToolSuggest,
-    /// Enable plugins.
-    Plugins,
     /// Allow the in-app chat pane in desktop apps.
     ///
     /// Requirements-only gate: this should be set from requirements, not user config.
@@ -181,32 +130,14 @@ pub enum Feature {
     ///
     /// Requirements-only gate: this should be set from requirements, not user config.
     ComputerUse,
-    /// Enable the PS-backed remote plugin catalog.
-    RemotePlugin,
-    /// Enable remote plugin sharing flows.
-    PluginSharing,
-    /// Enable extension-backed image generation.
-    ImageGeneration,
-    /// Allow prompting and installing missing MCP dependencies.
-    SkillMcpDependencyInstall,
-    /// Allow request_user_input in Default collaboration mode.
-    DefaultModeRequestUserInput,
-    /// Route MCP tool approval prompts through the MCP elicitation request path.
-    ToolCallMcpElicitation,
     /// Prompt Codex Apps connector auth failures through MCP URL elicitations.
     AuthElicitation,
     /// Enable personality selection in the TUI.
     Personality,
     /// Enable Fast mode selection in the TUI and request layer.
     FastMode,
-    /// Use Agent Identity for ChatGPT-authenticated sessions.
-    UseAgentIdentity,
 
     // Internal-only features retained after removal from user configuration.
-    /// Legacy Windows sandbox selection; accepted for compatibility, never enforced.
-    WindowsSandbox,
-    /// Legacy elevated Windows sandbox selection; accepted for compatibility, never enforced.
-    WindowsSandboxElevated,
 }
 
 impl Feature {
@@ -256,10 +187,6 @@ impl Features {
 
     pub fn enabled(&self, f: Feature) -> bool {
         self.enabled & (1_u128 << f as u32) != 0
-    }
-
-    pub fn apps_enabled_for_auth(&self, has_chatgpt_auth: bool) -> bool {
-        self.enabled(Feature::Apps) && has_chatgpt_auth
     }
 
     pub fn enable(&mut self, f: Feature) -> &mut Self {
@@ -368,17 +295,6 @@ pub fn user_settable_feature_for_key(key: &str) -> Option<Feature> {
 /// Resolves a feature key accepted by managed feature requirements.
 pub fn feature_requirement_for_key(key: &str) -> Option<Feature> {
     match canonical_feature_for_key(key)? {
-        feature @ (Feature::Kd4Runtime
-        | Feature::CodeMode
-        | Feature::CodeModeHost
-        | Feature::Collab
-        | Feature::MultiAgentV2
-        | Feature::SpawnCsv
-        | Feature::DeferredExecutor
-        | Feature::ApplyPatchStreamingEvents
-        | Feature::ToolSuggest
-        | Feature::ImageGeneration
-        | Feature::DefaultModeRequestUserInput) => Some(feature),
         feature if !matches!(feature.stage(), Stage::Internal) => Some(feature),
         _ => None,
     }
@@ -396,16 +312,14 @@ pub fn is_known_feature_key(key: &str) -> bool {
     user_settable_feature_for_key(key).is_some()
 }
 
+/// Configuration key for operational multi-agent settings, not a feature toggle.
+pub const MULTI_AGENT_V2_CONFIG_KEY: &str = "multi_agent_v2";
+
 /// Deserializable features table for TOML.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 pub struct FeaturesToml {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code_mode: Option<FeatureToml<CodeModeConfigToml>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multi_agent_v2: Option<FeatureToml<MultiAgentV2ConfigToml>>,
-    #[serde(default, rename = "apps_mcp_path_override", skip_serializing)]
-    #[schemars(skip)]
-    removed_apps_mcp_path_override: Option<FeatureToml<RemovedAppsMcpPathOverrideConfigToml>>,
+    pub multi_agent_v2: Option<MultiAgentV2ConfigToml>,
     /// Boolean feature toggles keyed by canonical feature name.
     #[serde(flatten, deserialize_with = "deserialize_feature_entries")]
     entries: BTreeMap<String, bool>,
@@ -478,186 +392,39 @@ impl Features {
 }
 
 impl FeaturesToml {
-    /// Removes compatibility-only inputs that no longer affect runtime
-    /// behavior or belong in newly materialized config.
-    pub fn clear_removed_compatibility_entries(&mut self) {
-        self.removed_apps_mcp_path_override = None;
-        for key in [
-            "apps_mcp_path_override",
-            "direct_runtime",
-            "current_time_reminder",
-            "web_search",
-            "web_search_request",
-            "web_search_cached",
-            "prevent_idle_sleep",
-            "non_prefixed_mcp_tool_names",
-            "terminal_visualization_instructions",
-        ] {
-            self.entries.remove(key);
-        }
-        self.entries.retain(|key, enabled| {
-            !*enabled
-                || !feature_requirement_for_key(key)
-                    .is_some_and(|feature| matches!(feature.stage(), Stage::Internal))
-        });
-        match self.code_mode.as_mut() {
-            Some(FeatureToml::Enabled(true)) => self.code_mode = None,
-            Some(FeatureToml::Config(config)) if config.enabled == Some(true) => {
-                config.enabled = None;
-            }
-            _ => {}
-        }
-        match self.multi_agent_v2.as_mut() {
-            Some(FeatureToml::Enabled(true)) => self.multi_agent_v2 = None,
-            Some(FeatureToml::Config(config)) if config.enabled == Some(true) => {
-                config.enabled = None;
-            }
-            _ => {}
-        }
+    /// Keep only values that the current registry can resolve.
+    pub fn retain_supported_entries(&mut self) {
+        self.entries
+            .retain(|key, _| feature_requirement_for_key(key).is_some());
     }
 
     pub fn entries(&self) -> BTreeMap<String, bool> {
-        let mut entries = self.entries.clone();
-        entries.extend(
-            self.typed_entries()
-                .map(|(key, enabled)| (key.to_owned(), enabled)),
-        );
-        entries
-    }
-
-    fn typed_entries(&self) -> impl Iterator<Item = (&'static str, bool)> {
-        // Keep these in key order for the merged iterator below.
-        [
-            (
-                Feature::CodeMode.key(),
-                self.code_mode.as_ref().and_then(FeatureToml::enabled),
-            ),
-            (
-                Feature::MultiAgentV2.key(),
-                self.multi_agent_v2.as_ref().and_then(FeatureToml::enabled),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(key, enabled)| enabled.map(|enabled| (key, enabled)))
+        self.entries.clone()
     }
 
     fn iter_entries(&self) -> impl Iterator<Item = (&str, bool)> {
-        let mut entries = self.entries.iter().peekable();
-        let mut typed = self.typed_entries().peekable();
-        // Preserve the owned map's key order and typed-toggle precedence.
-        std::iter::from_fn(move || match (entries.peek(), typed.peek()) {
-            (Some((key, _)), Some((typed_key, _))) if key.as_str() >= *typed_key => {
-                if key.as_str() == *typed_key {
-                    entries.next();
-                }
-                typed.next()
-            }
-            (Some(_), _) => entries
-                .next()
-                .map(|(key, enabled)| (key.as_str(), *enabled)),
-            (None, _) => typed.next(),
-        })
+        self.entries.iter().map(|(key, enabled)| (key.as_str(), *enabled))
     }
 
     pub fn materialize_resolved_enabled(&mut self, features: &Features) {
-        self.clear_removed_compatibility_entries();
-        let Self {
-            code_mode,
-            multi_agent_v2,
-            removed_apps_mcp_path_override: _,
-            entries,
-        } = self;
+        self.retain_supported_entries();
         for spec in FEATURES {
             let enabled = features.enabled(spec.id);
             if matches!(spec.stage, Stage::Internal)
                 && (enabled || feature_requirement_for_key(spec.key).is_none())
             {
-                entries.remove(spec.key);
-                if spec.id == Feature::CodeMode {
-                    match code_mode.as_mut() {
-                        Some(FeatureToml::Config(config)) => config.enabled = None,
-                        Some(FeatureToml::Enabled(_)) => *code_mode = None,
-                        None => {}
-                    }
-                } else if spec.id == Feature::MultiAgentV2 {
-                    match multi_agent_v2.as_mut() {
-                        Some(FeatureToml::Config(config)) => config.enabled = None,
-                        Some(FeatureToml::Enabled(_)) => *multi_agent_v2 = None,
-                        None => {}
-                    }
-                }
-                continue;
-            }
-            if spec.id == Feature::CodeMode {
-                entries.remove(spec.key);
-                materialize_resolved_feature_enabled(code_mode, enabled);
-            } else if spec.id == Feature::MultiAgentV2 {
-                entries.remove(spec.key);
-                materialize_resolved_feature_enabled(multi_agent_v2, enabled);
+                self.entries.remove(spec.key);
             } else {
-                entries.insert(spec.key.to_string(), enabled);
+                self.entries.insert(spec.key.to_string(), enabled);
             }
         }
-    }
-}
-
-fn materialize_resolved_feature_enabled<T: FeatureConfig>(
-    feature: &mut Option<FeatureToml<T>>,
-    enabled: bool,
-) {
-    match feature {
-        Some(feature) => feature.set_enabled(enabled),
-        None => *feature = Some(FeatureToml::Enabled(enabled)),
     }
 }
 
 impl From<BTreeMap<String, bool>> for FeaturesToml {
-    fn from(mut entries: BTreeMap<String, bool>) -> Self {
-        Self {
-            code_mode: entries
-                .remove(Feature::CodeMode.key())
-                .map(FeatureToml::Enabled),
-            multi_agent_v2: entries
-                .remove(Feature::MultiAgentV2.key())
-                .map(FeatureToml::Enabled),
-            removed_apps_mcp_path_override: entries
-                .remove("apps_mcp_path_override")
-                .map(FeatureToml::Enabled),
-            entries,
-        }
+    fn from(entries: BTreeMap<String, bool>) -> Self {
+        Self { multi_agent_v2: None, entries }
     }
-}
-
-// To be used for features that need more configuration than just enabled/disabled and
-// require a custom config struct under `[features]`.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[serde(untagged)]
-pub enum FeatureToml<T> {
-    Enabled(bool),
-    Config(T),
-}
-
-impl<T: FeatureConfig> FeatureToml<T> {
-    pub fn enabled(&self) -> Option<bool> {
-        match self {
-            Self::Enabled(enabled) => Some(*enabled),
-            Self::Config(config) => config.enabled(),
-        }
-    }
-
-    pub fn set_enabled(&mut self, enabled: bool) {
-        match self {
-            Self::Enabled(value) => *value = enabled,
-            Self::Config(config) => config.set_enabled(enabled),
-        }
-    }
-}
-
-// A trait to be implemented by custom feature config structs when defining a feature that needs more configuration than
-// just enabled/disabled.
-pub trait FeatureConfig {
-    fn enabled(&self) -> Option<bool>;
-    fn set_enabled(&mut self, enabled: bool);
 }
 
 /// Single, easy-to-read registry of all feature definitions.
@@ -734,150 +501,6 @@ macro_rules! define_features {
 define_features! {
     // Stable features.
     FeatureSpec {
-        id: Feature::Kd4Runtime,
-        key: "kd4_runtime",
-        stage: Stage::Internal,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::ShellTool,
-        key: "shell_tool",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::SecretAuthStorage,
-        key: "secret_auth_storage",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::UnifiedExec,
-        key: "unified_exec",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::ShellSnapshot,
-        key: "shell_snapshot",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::DeferredExecutor,
-        key: "deferred_executor",
-        stage: Stage::Internal,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::CodeMode,
-        key: "code_mode",
-        stage: Stage::Internal,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::CodeModeHost,
-        key: "code_mode_host",
-        stage: Stage::Internal,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::RolloutActivity,
-        key: "rollout_activity",
-        stage: Stage::UnderDevelopment,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::LocalThreadStoreCompression,
-        key: "local_thread_store_compression",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::ApplyPatchStreamingEvents,
-        key: "apply_patch_streaming_events",
-        stage: Stage::Internal,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::ExecPermissionApprovals,
-        key: "exec_permission_approvals",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::CodexHooks,
-        key: "hooks",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::RequestPermissionsTool,
-        key: "request_permissions_tool",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::WindowsSandbox,
-        key: "experimental_windows_sandbox",
-        stage: Stage::Internal,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::WindowsSandboxElevated,
-        key: "elevated_windows_sandbox",
-        stage: Stage::Internal,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::EnableRequestCompression,
-        key: "enable_request_compression",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::RespectSystemProxy,
-        key: "respect_system_proxy",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::Collab,
-        key: "multi_agent",
-        stage: Stage::Internal,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::MultiAgentV2,
-        key: "multi_agent_v2",
-        stage: Stage::Internal,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::SpawnCsv,
-        key: "enable_fanout",
-        stage: Stage::Internal,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::Apps,
-        key: "apps",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::ToolSuggest,
-        key: "tool_suggest",
-        stage: Stage::Internal,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::Plugins,
-        key: "plugins",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
         id: Feature::InAppChat,
         key: "in_app_chat",
         stage: Stage::Stable,
@@ -941,42 +564,6 @@ define_features! {
         consumer: FeatureConsumer::Client,
     },
     FeatureSpec {
-        id: Feature::RemotePlugin,
-        key: "remote_plugin",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::PluginSharing,
-        key: "plugin_sharing",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::ImageGeneration,
-        key: "image_generation",
-        stage: Stage::Internal,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::SkillMcpDependencyInstall,
-        key: "skill_mcp_dependency_install",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::DefaultModeRequestUserInput,
-        key: "default_mode_request_user_input",
-        stage: Stage::Internal,
-        default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::ToolCallMcpElicitation,
-        key: "tool_call_mcp_elicitation",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
         id: Feature::AuthElicitation,
         key: "auth_elicitation",
         stage: Stage::Stable,
@@ -994,12 +581,7 @@ define_features! {
         stage: Stage::Stable,
         default_enabled: true,
     },
-    FeatureSpec {
-        id: Feature::UseAgentIdentity,
-        key: "use_agent_identity",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
+
 }
 
 pub fn unknown_features_warning_event(
@@ -1030,10 +612,8 @@ pub fn unknown_features_warning_event_with_origins(
 ) -> Option<Event> {
     let unknown = effective_features?
         .iter()
-        // Desktop still sends this compatibility-only key. Like an accepted
-        // network_proxy setting, it is not an actionable configuration warning.
         .filter(|(key, value)| {
-            key.as_str() != "apps_mcp_path_override"
+            key.as_str() != MULTI_AGENT_V2_CONFIG_KEY
                 && removed_network_proxy_compatibility(key, value) != Some(true)
                 && canonical_feature_for_key(key).is_none()
         })
@@ -1046,34 +626,6 @@ pub fn unknown_features_warning_event_with_origins(
         .iter()
         .map(|key| (key.clone(), feature_key_origin(key)))
         .collect::<BTreeMap<_, _>>();
-    // Classify only migrations established by this registry. Never guess a
-    // replacement from spelling similarity or silently change user settings.
-    let compatibility = unknown.iter().map(|key| {
-        let removed = matches!(key.as_str(), "memories" | "memory_tool" | "auto_review"
-            | "guardian_approval" | "artifact" | "enable_mcp_apps" | "realtime_conversation"
-            | "analytics_plan_history" | "token_budget" | "context_management"
-            | "direct_runtime" | "current_time_reminder"
-            | "web_search" | "web_search_request" | "web_search_cached"
-            | "prevent_idle_sleep" | "non_prefixed_mcp_tool_names"
-            | "terminal_visualization_instructions" | "concurrent_reasoning_summaries"
-            | "enable_fanout" | "standalone_web_search" | "code_mode_only" | "runtime_metrics");
-        let origin = origins.get(key).and_then(Option::as_deref);
-        serde_json::json!({
-            "key": key,
-            "classification": if removed { "removed" } else { "unknown" },
-            "source": origin.unwrap_or(config_path),
-            "suggested_action": if removed {
-                    "review removal of this inactive setting".to_string()
-                } else if let Some(origin) = origin {
-                    // The user cannot edit this layer, so do not advise a spelling fix.
-                    format!("set by {origin}; contact that configuration's owner")
-                } else {
-                    "check the configuration owner and spelling; no automatic migration is known"
-                        .to_string()
-                },
-            "applied": false,
-        })
-    }).collect::<Vec<_>>();
     // Name the layer each key came from, so the warning points at something the
     // reader can actually change.
     let keys = unknown
@@ -1088,23 +640,10 @@ pub fn unknown_features_warning_event_with_origins(
         id: String::new(),
         msg: EventMsg::Warning(WarningEvent {
             message: format!(
-                "Unknown feature keys in {config_path}: {keys}. These settings have no effect in this build. Compatibility preview (no settings changed): {}",
-                serde_json::Value::Array(compatibility),
+                "Unknown feature keys in {config_path}: {keys}. These settings have no effect in this build.",
             ),
         }),
     })
-}
-
-fn warning_typed_toggle<T: FeatureConfig + serde::de::DeserializeOwned>(
-    value: &toml::Value,
-) -> Option<bool> {
-    match value {
-        toml::Value::Boolean(enabled) => Some(*enabled),
-        value => {
-            let config = value.clone().try_into::<FeatureToml<T>>().ok()?;
-            Some(config.enabled().unwrap_or_default())
-        }
-    }
 }
 
 pub fn unstable_features_warning_event(
@@ -1138,15 +677,8 @@ pub fn unstable_features_warning_event(
     let mut under_development_feature_keys = BTreeSet::new();
     for (key, value) in table {
         let enabled = match key.as_str() {
-            "code_mode" => warning_typed_toggle::<CodeModeConfigToml>(value)?,
-            "multi_agent_v2" => warning_typed_toggle::<MultiAgentV2ConfigToml>(value)?,
-            "apps_mcp_path_override" => {
-                if !matches!(value, toml::Value::Boolean(_)) {
-                    value
-                        .clone()
-                        .try_into::<FeatureToml<RemovedAppsMcpPathOverrideConfigToml>>()
-                        .ok()?;
-                }
+            MULTI_AGENT_V2_CONFIG_KEY => {
+                value.clone().try_into::<MultiAgentV2ConfigToml>().ok()?;
                 false
             }
             _ => match classify_feature_entry(key, value) {

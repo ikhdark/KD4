@@ -1,36 +1,19 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
-use clap::ArgGroup;
 use codex_config::load_global_mcp_server_names;
 use codex_config::types::AppToolApproval;
 use codex_config::types::McpServerConfig;
-use codex_config::types::McpServerOAuthConfig;
-use codex_config::types::McpServerTransportConfig;
-use codex_core::McpManager;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::LoaderOverrides;
 use codex_core::config::edit::ConfigEdit;
 use codex_core::config::edit::ConfigEditsBuilder;
 use codex_core_plugins::PluginsManager;
-use codex_exec_server::EnvironmentManager;
-use codex_login::AuthManager;
-use codex_mcp::McpOAuthLoginSupport;
-use codex_mcp::McpRuntimeContext;
-use codex_mcp::ResolvedMcpOAuthScopes;
-use codex_mcp::compute_auth_statuses;
-use codex_mcp::discover_supported_scopes;
-use codex_mcp::oauth_login_support;
-use codex_mcp::resolve_oauth_scopes;
-use codex_mcp::should_retry_without_scopes;
-use codex_protocol::protocol::McpAuthStatus;
-use codex_rmcp_client::delete_oauth_tokens;
-use codex_rmcp_client::perform_oauth_login;
+use codex_mcp::configured_mcp_servers;
 use codex_utils_cli::CliConfigOverrides;
 use codex_utils_cli::format_env_display;
 
@@ -39,8 +22,6 @@ use codex_utils_cli::format_env_display;
 /// - `get`    — show a single server (with `--json`)
 /// - `add`    — add a server launcher entry to `~/.codex/config.toml`
 /// - `remove` — delete a server entry
-/// - `login`  — authenticate with MCP server using OAuth
-/// - `logout` — remove OAuth credentials for MCP server
 #[derive(Debug, clap::Parser)]
 pub struct McpCli {
     #[clap(flatten)]
@@ -56,8 +37,6 @@ pub enum McpSubcommand {
     Get(GetArgs),
     Add(AddArgs),
     Remove(RemoveArgs),
-    Login(LoginArgs),
-    Logout(LogoutArgs),
 }
 
 #[derive(Debug, clap::Parser)]
@@ -66,7 +45,7 @@ pub struct ListArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Include static environment and HTTP header values in JSON output.
+    /// Include static environment values in JSON output.
     #[arg(long, requires = "json")]
     pub show_secrets: bool,
 }
@@ -80,101 +59,30 @@ pub struct GetArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Include static environment and HTTP header values in JSON output.
+    /// Include static environment values in JSON output.
     #[arg(long, requires = "json")]
     pub show_secrets: bool,
 }
 
 #[derive(Debug, clap::Parser)]
-#[command(override_usage = "codex mcp add [OPTIONS] <NAME> (--url <URL> | -- <COMMAND>...)")]
+#[command(override_usage = "codex mcp add [OPTIONS] <NAME> -- <COMMAND>...")]
 pub struct AddArgs {
     /// Name for the MCP server configuration.
     pub name: String,
 
-    #[command(flatten)]
-    pub transport_args: AddMcpTransportArgs,
-}
-
-#[derive(Debug, clap::Args)]
-#[command(
-    group(
-        ArgGroup::new("transport")
-            .args(["command", "url"])
-            .required(true)
-            .multiple(false)
-    )
-)]
-pub struct AddMcpTransportArgs {
-    #[command(flatten)]
-    pub stdio: Option<AddMcpStdioArgs>,
-
-    #[command(flatten)]
-    pub streamable_http: Option<AddMcpStreamableHttpArgs>,
-}
-
-#[derive(Debug, clap::Args)]
-pub struct AddMcpStdioArgs {
-    /// Command to launch the MCP server.
-    /// Use --url for a streamable HTTP server.
-    #[arg(
-            trailing_var_arg = true,
-            num_args = 0..,
-        )]
+    /// Executable and arguments for the MCP server (no implicit shell).
+    /// On Windows, use a native executable or explicitly invoke the interpreter for a script.
+    #[arg(trailing_var_arg = true, required = true, num_args = 1..)]
     pub command: Vec<String>,
 
     /// Environment variables to set when launching the server.
-    /// Only valid with stdio servers.
-    #[arg(
-        long,
-        value_parser = parse_env_pair,
-        value_name = "KEY=VALUE",
-    )]
+    #[arg(long, value_parser = parse_env_pair, value_name = "KEY=VALUE")]
     pub env: Vec<(String, String)>,
-}
-
-#[derive(Debug, clap::Args)]
-pub struct AddMcpStreamableHttpArgs {
-    /// URL for a streamable HTTP MCP server.
-    #[arg(long)]
-    pub url: String,
-
-    /// Optional environment variable to read for a bearer token.
-    /// Only valid with streamable HTTP servers.
-    #[arg(
-        long = "bearer-token-env-var",
-        value_name = "ENV_VAR",
-        requires = "url"
-    )]
-    pub bearer_token_env_var: Option<String>,
-
-    /// Optional OAuth client identifier to use for this MCP server.
-    #[arg(long = "oauth-client-id", value_name = "CLIENT_ID", requires = "url")]
-    pub oauth_client_id: Option<String>,
-
-    /// Optional OAuth resource parameter to include during MCP login.
-    #[arg(long = "oauth-resource", value_name = "RESOURCE", requires = "url")]
-    pub oauth_resource: Option<String>,
 }
 
 #[derive(Debug, clap::Parser)]
 pub struct RemoveArgs {
     /// Name of the MCP server configuration to remove.
-    pub name: String,
-}
-
-#[derive(Debug, clap::Parser)]
-pub struct LoginArgs {
-    /// Name of the MCP server to authenticate with oauth.
-    pub name: String,
-
-    /// Comma-separated list of OAuth scopes to request.
-    #[arg(long, value_delimiter = ',', value_name = "SCOPE,SCOPE")]
-    pub scopes: Vec<String>,
-}
-
-#[derive(Debug, clap::Parser)]
-pub struct LogoutArgs {
-    /// Name of the MCP server to deauthenticate.
     pub name: String,
 }
 
@@ -200,72 +108,9 @@ impl McpCli {
             McpSubcommand::Remove(args) => {
                 run_remove(&config, args).await?;
             }
-            McpSubcommand::Login(args) => {
-                run_login(&config, args).await?;
-            }
-            McpSubcommand::Logout(args) => {
-                run_logout(&config, args).await?;
-            }
         }
 
         Ok(())
-    }
-}
-
-/// Preserve compatibility with servers that still expect the legacy empty-scope
-/// OAuth request. If a discovered-scope request is rejected by the provider,
-/// retry the login flow once without scopes.
-#[allow(clippy::too_many_arguments)]
-async fn perform_oauth_login_retry_without_scopes(
-    codex_home: &std::path::Path,
-    name: &str,
-    url: &str,
-    store_mode: codex_config::types::OAuthCredentialsStoreMode,
-    keyring_backend_kind: codex_config::types::AuthKeyringBackendKind,
-    http_headers: Option<HashMap<String, String>>,
-    env_http_headers: Option<HashMap<String, String>>,
-    resolved_scopes: &ResolvedMcpOAuthScopes,
-    oauth_client_id: Option<&str>,
-    oauth_resource: Option<&str>,
-    callback_port: Option<u16>,
-    callback_url: Option<&str>,
-) -> Result<()> {
-    match perform_oauth_login(
-        codex_home,
-        name,
-        url,
-        store_mode,
-        keyring_backend_kind,
-        http_headers.clone(),
-        env_http_headers.clone(),
-        &resolved_scopes.scopes,
-        oauth_client_id,
-        oauth_resource,
-        callback_port,
-        callback_url,
-    )
-    .await
-    {
-        Ok(()) => Ok(()),
-        Err(err) if should_retry_without_scopes(resolved_scopes, &err) => {
-            out_println!("OAuth provider rejected discovered scopes. Retrying without scopes…")?;
-            perform_oauth_login(
-                codex_home,
-                name,
-                url,
-                store_mode,
-                keyring_backend_kind,
-                http_headers,
-                env_http_headers,
-                &[],
-                oauth_client_id,
-                oauth_resource,
-                callback_port,
-                callback_url,
-            )
-            .await
-        }
-        Err(err) => Err(err),
     }
 }
 
@@ -285,68 +130,25 @@ async fn load_command_config(
 }
 
 async fn run_add(config: &Config, add_args: AddArgs) -> Result<()> {
-    let AddArgs {
-        name,
-        transport_args,
-    } = add_args;
-
+    let AddArgs { name, command, env } = add_args;
     validate_server_name(&name)?;
 
     let codex_home = &config.codex_home;
-
-    let (transport, oauth_client_id, oauth_resource) = match transport_args {
-        AddMcpTransportArgs {
-            stdio: Some(stdio), ..
-        } => {
-            let mut command_parts = stdio.command.into_iter();
-            let command_bin = command_parts
-                .next()
-                .ok_or_else(|| anyhow!("command is required"))?;
-            let command_args: Vec<String> = command_parts.collect();
-
-            let env_map = if stdio.env.is_empty() {
-                None
-            } else {
-                Some(stdio.env.into_iter().collect::<HashMap<_, _>>())
-            };
-            (
-                McpServerTransportConfig::Stdio {
-                    command: command_bin,
-                    args: command_args,
-                    env: env_map,
-                    env_vars: Vec::new(),
-                    cwd: None,
-                },
-                None,
-                None,
-            )
-        }
-        AddMcpTransportArgs {
-            streamable_http:
-                Some(AddMcpStreamableHttpArgs {
-                    url,
-                    bearer_token_env_var,
-                    oauth_client_id,
-                    oauth_resource,
-                }),
-            ..
-        } => (
-            McpServerTransportConfig::StreamableHttp {
-                url,
-                bearer_token_env_var,
-                http_headers: None,
-                env_http_headers: None,
-            },
-            oauth_client_id,
-            oauth_resource,
-        ),
-        AddMcpTransportArgs { .. } => bail!("exactly one of --command or --url must be provided"),
+    let mut command_parts = command.into_iter();
+    let command = command_parts
+        .next()
+        .ok_or_else(|| anyhow!("command is required"))?;
+    let env = if env.is_empty() {
+        None
+    } else {
+        Some(env.into_iter().collect())
     };
-
     let new_entry = McpServerConfig {
-        auth: Default::default(),
-        transport: transport.clone(),
-        environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
+        command,
+        args: command_parts.collect(),
+        env,
+        env_vars: Vec::new(),
+        cwd: None,
         enabled: true,
         required: false,
         supports_parallel_tool_calls: false,
@@ -356,13 +158,6 @@ async fn run_add(config: &Config, add_args: AddArgs) -> Result<()> {
         default_tools_approval_mode: None,
         enabled_tools: None,
         disabled_tools: None,
-        scopes: None,
-        oauth: oauth_client_id
-            .clone()
-            .map(|client_id| McpServerOAuthConfig {
-                client_id: Some(client_id),
-            }),
-        oauth_resource: oauth_resource.clone(),
         tools: HashMap::new(),
     };
 
@@ -376,37 +171,6 @@ async fn run_add(config: &Config, add_args: AddArgs) -> Result<()> {
         .with_context(|| format!("failed to write MCP servers to {}", codex_home.display()))?;
 
     out_println!("Added global MCP server '{name}'.")?;
-
-    match oauth_login_support(&transport).await {
-        McpOAuthLoginSupport::Supported(oauth_config) => {
-            out_println!("Detected OAuth support. Starting OAuth flow…")?;
-            let resolved_scopes = resolve_oauth_scopes(
-                /*explicit_scopes*/ None,
-                /*configured_scopes*/ None,
-                oauth_config.discovered_scopes.clone(),
-            );
-            perform_oauth_login_retry_without_scopes(
-                &config.codex_home,
-                &name,
-                &oauth_config.url,
-                config.mcp_oauth_credentials_store_mode,
-                config.auth_keyring_backend_kind(),
-                oauth_config.http_headers,
-                oauth_config.env_http_headers,
-                &resolved_scopes,
-                oauth_client_id.as_deref(),
-                oauth_resource.as_deref(),
-                config.mcp_oauth_callback_port,
-                config.mcp_oauth_callback_url.as_deref(),
-            )
-            .await?;
-            out_println!("Successfully logged in.")?;
-        }
-        McpOAuthLoginSupport::Unsupported => {}
-        McpOAuthLoginSupport::Unknown(_) => out_println!(
-            "MCP server may or may not require login. Run `codex mcp login {name}` to login."
-        )?,
-    }
 
     Ok(())
 }
@@ -442,175 +206,35 @@ async fn run_remove(config: &Config, remove_args: RemoveArgs) -> Result<()> {
     Ok(())
 }
 
-async fn run_login(config: &Config, login_args: LoginArgs) -> Result<()> {
-    let mcp_manager = McpManager::new(Arc::new(PluginsManager::new(
-        config.codex_home.to_path_buf(),
-    )));
-    let mcp_servers = mcp_manager.configured_servers(config).await;
-
-    let LoginArgs { name, scopes } = login_args;
-
-    let Some(server) = mcp_servers.get(&name) else {
-        bail!("No MCP server named '{name}' found.");
-    };
-
-    let (url, http_headers, env_http_headers) = match &server.transport {
-        McpServerTransportConfig::StreamableHttp {
-            url,
-            http_headers,
-            env_http_headers,
-            ..
-        } => (url.clone(), http_headers.clone(), env_http_headers.clone()),
-        _ => bail!("OAuth login is only supported for streamable HTTP servers."),
-    };
-
-    let explicit_scopes = (!scopes.is_empty()).then_some(scopes);
-    let discovered_scopes = if explicit_scopes.is_none() && server.scopes.is_none() {
-        discover_supported_scopes(&server.transport).await
-    } else {
-        None
-    };
-    let resolved_scopes =
-        resolve_oauth_scopes(explicit_scopes, server.scopes.clone(), discovered_scopes);
-
-    perform_oauth_login_retry_without_scopes(
-        &config.codex_home,
-        &name,
-        &url,
-        config.mcp_oauth_credentials_store_mode,
-        config.auth_keyring_backend_kind(),
-        http_headers,
-        env_http_headers,
-        &resolved_scopes,
-        server.oauth_client_id(),
-        server.oauth_resource.as_deref(),
-        config.mcp_oauth_callback_port,
-        config.mcp_oauth_callback_url.as_deref(),
-    )
-    .await?;
-    out_println!("Successfully logged in to MCP server '{name}'.")?;
-    Ok(())
-}
-
-async fn run_logout(config: &Config, logout_args: LogoutArgs) -> Result<()> {
-    let mcp_manager = McpManager::new(Arc::new(PluginsManager::new(
-        config.codex_home.to_path_buf(),
-    )));
-    let mcp_servers = mcp_manager.configured_servers(config).await;
-
-    let LogoutArgs { name } = logout_args;
-
-    let server = mcp_servers
-        .get(&name)
-        .ok_or_else(|| anyhow!("No MCP server named '{name}' found in configuration."))?;
-
-    let url = match &server.transport {
-        McpServerTransportConfig::StreamableHttp { url, .. } => url.clone(),
-        _ => bail!("OAuth logout is only supported for streamable_http transports."),
-    };
-
-    match delete_oauth_tokens(
-        &config.codex_home,
-        &name,
-        &url,
-        config.mcp_oauth_credentials_store_mode,
-        config.auth_keyring_backend_kind(),
-    ) {
-        Ok(true) => out_println!("Removed OAuth credentials for '{name}'.")?,
-        Ok(false) => out_println!("No OAuth credentials stored for '{name}'.")?,
-        Err(err) => return Err(anyhow!("failed to delete OAuth credentials: {err}")),
-    }
-
-    Ok(())
+async fn load_configured_servers(config: &Config) -> HashMap<String, McpServerConfig> {
+    let plugins_manager = PluginsManager::new(config.codex_home.to_path_buf());
+    configured_mcp_servers(&config.to_mcp_config(&plugins_manager).await)
 }
 
 async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
-    let mcp_manager = McpManager::new(Arc::new(PluginsManager::new(
-        config.codex_home.to_path_buf(),
-    )));
-    let auth_manager =
-        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ true).await;
-    let auth = auth_manager.auth().await;
-    let mcp_servers = mcp_manager.configured_servers(config).await;
-    let effective_mcp_servers = mcp_manager.effective_servers(config, auth.as_ref()).await;
-
+    let mcp_servers = load_configured_servers(config).await;
     let mut entries: Vec<_> = mcp_servers.iter().collect();
     entries.sort_by_key(|(name, _)| *name);
-    let auth_statuses = compute_auth_statuses(
-        effective_mcp_servers.iter(),
-        &config.codex_home,
-        config.mcp_oauth_credentials_store_mode,
-        config.auth_keyring_backend_kind(),
-        auth.as_ref(),
-        &McpRuntimeContext::new(
-            Arc::new(EnvironmentManager::without_environments_with_http_client_factory(
-                config.http_client_factory(),
-            )),
-            config.cwd.to_path_buf(),
-        ),
-    )
-    .await;
 
     if list_args.json {
         let json_entries: Vec<_> = entries
             .into_iter()
             .map(|(name, cfg)| {
-                let auth_entry = auth_statuses.get(name.as_str());
-                let auth_status = auth_entry
-                    .map(|entry| McpAuthStatus::from(entry.auth_state))
-                    .unwrap_or(McpAuthStatus::Unsupported);
-                let transport = match &cfg.transport {
-                    McpServerTransportConfig::Stdio {
-                        command,
-                        args,
-                        env,
-                        env_vars,
-                        cwd,
-                    } => serde_json::json!({
-                        "type": "stdio",
-                        "command": command,
-                        "args": args,
-                        "env": inspection_values(env.as_ref(), list_args.show_secrets),
-                        "env_vars": env_vars,
-                        "cwd": cwd,
-                    }),
-                    McpServerTransportConfig::StreamableHttp {
-                        url,
-                        bearer_token_env_var,
-                        http_headers,
-                        env_http_headers,
-                    } => {
-                        serde_json::json!({
-                            "type": "streamable_http",
-                            "url": url,
-                            "bearer_token_env_var": bearer_token_env_var,
-                            "http_headers": inspection_values(http_headers.as_ref(), list_args.show_secrets),
-                            "env_http_headers": env_http_headers,
-                        })
-                    }
-                };
-
-                let mut entry = serde_json::json!({
+                serde_json::json!({
                     "name": name,
                     "enabled": cfg.enabled,
-                    "environment_id": cfg.environment_id,
                     "required": cfg.required,
                     "supports_parallel_tool_calls": cfg.supports_parallel_tool_calls,
                     "default_tools_approval_mode": cfg.default_tools_approval_mode,
                     "disabled_reason": cfg.disabled_reason.as_ref().map(ToString::to_string),
-                    "transport": transport,
-                    "startup_timeout_sec": cfg
-                        .startup_timeout_sec
-                        .map(|timeout| timeout.as_secs_f64()),
-                    "tool_timeout_sec": cfg
-                        .tool_timeout_sec
-                        .map(|timeout| timeout.as_secs_f64()),
-                    "auth_status": auth_status,
-                });
-                if let Some(error) = auth_entry.and_then(|entry| entry.auth_error()) {
-                    entry["auth_error"] = serde_json::Value::String(error.to_owned());
-                }
-                entry
+                    "command": cfg.command,
+                    "args": cfg.args,
+                    "env": inspection_values(cfg.env.as_ref(), list_args.show_secrets),
+                    "env_vars": cfg.env_vars,
+                    "cwd": cfg.cwd,
+                    "startup_timeout_sec": cfg.startup_timeout_sec.map(|timeout| timeout.as_secs_f64()),
+                    "tool_timeout_sec": cfg.tool_timeout_sec.map(|timeout| timeout.as_secs_f64()),
+                })
             })
             .collect();
         let output = serde_json::to_string_pretty(&json_entries)?;
@@ -623,224 +247,103 @@ async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
         return Ok(());
     }
 
-    let mut stdio_rows: Vec<[String; 7]> = Vec::new();
-    let mut http_rows: Vec<[String; 5]> = Vec::new();
+    let rows: Vec<_> = entries
+        .into_iter()
+        .map(|(name, cfg)| {
+            let args_display = if cfg.args.is_empty() {
+                "-".to_string()
+            } else {
+                cfg.args.join(" ")
+            };
+            let env_display = format_env_display(cfg.env.as_ref(), &cfg.env_vars);
+            let cwd_display = cfg
+                .cwd
+                .as_ref()
+                .map(ToString::to_string)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "-".to_string());
+            [
+                name.clone(),
+                cfg.command.clone(),
+                args_display,
+                env_display,
+                cwd_display,
+                format_mcp_status(cfg),
+            ]
+        })
+        .collect();
 
-    for (name, cfg) in entries {
-        match &cfg.transport {
-            McpServerTransportConfig::Stdio {
-                command,
-                args,
-                env,
-                env_vars,
-                cwd,
-            } => {
-                let args_display = if args.is_empty() {
-                    "-".to_string()
-                } else {
-                    args.join(" ")
-                };
-                let env_display = format_env_display(env.as_ref(), env_vars);
-                let cwd_display = cwd
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| "-".to_string());
-                let status = format_mcp_status(cfg);
-                let auth_status = match auth_statuses.get(name.as_str()) {
-                    Some(entry) if entry.auth_error().is_some() => "Unavailable".to_string(),
-                    Some(entry) => McpAuthStatus::from(entry.auth_state).to_string(),
-                    None => McpAuthStatus::Unsupported.to_string(),
-                };
-                stdio_rows.push([
-                    name.clone(),
-                    command.clone(),
-                    args_display,
-                    env_display,
-                    cwd_display,
-                    status,
-                    auth_status,
-                ]);
-            }
-            McpServerTransportConfig::StreamableHttp {
-                url,
-                bearer_token_env_var,
-                ..
-            } => {
-                let status = format_mcp_status(cfg);
-                let auth_status = match auth_statuses.get(name.as_str()) {
-                    Some(entry) if entry.auth_error().is_some() => "Unavailable".to_string(),
-                    Some(entry) => McpAuthStatus::from(entry.auth_state).to_string(),
-                    None => McpAuthStatus::Unsupported.to_string(),
-                };
-                let bearer_token_display =
-                    bearer_token_env_var.as_deref().unwrap_or("-").to_string();
-                http_rows.push([
-                    name.clone(),
-                    url.clone(),
-                    bearer_token_display,
-                    status,
-                    auth_status,
-                ]);
-            }
+    let mut widths = [
+        "Name".len(),
+        "Command".len(),
+        "Args".len(),
+        "Env".len(),
+        "Cwd".len(),
+        "Status".len(),
+    ];
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
         }
     }
 
-    if !stdio_rows.is_empty() {
-        let mut widths = [
-            "Name".len(),
-            "Command".len(),
-            "Args".len(),
-            "Env".len(),
-            "Cwd".len(),
-            "Status".len(),
-            "Auth".len(),
-        ];
-        for row in &stdio_rows {
-            for (i, cell) in row.iter().enumerate() {
-                widths[i] = widths[i].max(cell.len());
-            }
-        }
+    out_println!(
+        "{name:<name_w$}  {command:<cmd_w$}  {args:<args_w$}  {env:<env_w$}  {cwd:<cwd_w$}  {status:<status_w$}",
+        name = "Name",
+        command = "Command",
+        args = "Args",
+        env = "Env",
+        cwd = "Cwd",
+        status = "Status",
+        name_w = widths[0],
+        cmd_w = widths[1],
+        args_w = widths[2],
+        env_w = widths[3],
+        cwd_w = widths[4],
+        status_w = widths[5],
+    )?;
 
+    for row in &rows {
         out_println!(
-            "{name:<name_w$}  {command:<cmd_w$}  {args:<args_w$}  {env:<env_w$}  {cwd:<cwd_w$}  {status:<status_w$}  {auth:<auth_w$}",
-            name = "Name",
-            command = "Command",
-            args = "Args",
-            env = "Env",
-            cwd = "Cwd",
-            status = "Status",
-            auth = "Auth",
+            "{name:<name_w$}  {command:<cmd_w$}  {args:<args_w$}  {env:<env_w$}  {cwd:<cwd_w$}  {status:<status_w$}",
+            name = row[0].as_str(),
+            command = row[1].as_str(),
+            args = row[2].as_str(),
+            env = row[3].as_str(),
+            cwd = row[4].as_str(),
+            status = row[5].as_str(),
             name_w = widths[0],
             cmd_w = widths[1],
             args_w = widths[2],
             env_w = widths[3],
             cwd_w = widths[4],
             status_w = widths[5],
-            auth_w = widths[6],
         )?;
-
-        for row in &stdio_rows {
-            out_println!(
-                "{name:<name_w$}  {command:<cmd_w$}  {args:<args_w$}  {env:<env_w$}  {cwd:<cwd_w$}  {status:<status_w$}  {auth:<auth_w$}",
-                name = row[0].as_str(),
-                command = row[1].as_str(),
-                args = row[2].as_str(),
-                env = row[3].as_str(),
-                cwd = row[4].as_str(),
-                status = row[5].as_str(),
-                auth = row[6].as_str(),
-                name_w = widths[0],
-                cmd_w = widths[1],
-                args_w = widths[2],
-                env_w = widths[3],
-                cwd_w = widths[4],
-                status_w = widths[5],
-                auth_w = widths[6],
-            )?;
-        }
-    }
-
-    if !stdio_rows.is_empty() && !http_rows.is_empty() {
-        out_println!()?;
-    }
-
-    if !http_rows.is_empty() {
-        let mut widths = [
-            "Name".len(),
-            "Url".len(),
-            "Bearer Token Env Var".len(),
-            "Status".len(),
-            "Auth".len(),
-        ];
-        for row in &http_rows {
-            for (i, cell) in row.iter().enumerate() {
-                widths[i] = widths[i].max(cell.len());
-            }
-        }
-
-        out_println!(
-            "{name:<name_w$}  {url:<url_w$}  {token:<token_w$}  {status:<status_w$}  {auth:<auth_w$}",
-            name = "Name",
-            url = "Url",
-            token = "Bearer Token Env Var",
-            status = "Status",
-            auth = "Auth",
-            name_w = widths[0],
-            url_w = widths[1],
-            token_w = widths[2],
-            status_w = widths[3],
-            auth_w = widths[4],
-        )?;
-
-        for row in &http_rows {
-            out_println!(
-                "{name:<name_w$}  {url:<url_w$}  {token:<token_w$}  {status:<status_w$}  {auth:<auth_w$}",
-                name = row[0].as_str(),
-                url = row[1].as_str(),
-                token = row[2].as_str(),
-                status = row[3].as_str(),
-                auth = row[4].as_str(),
-                name_w = widths[0],
-                url_w = widths[1],
-                token_w = widths[2],
-                status_w = widths[3],
-                auth_w = widths[4],
-            )?;
-        }
     }
 
     Ok(())
 }
 
 async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
-    let mcp_manager = McpManager::new(Arc::new(PluginsManager::new(
-        config.codex_home.to_path_buf(),
-    )));
-    let mcp_servers = mcp_manager.configured_servers(config).await;
+    let mcp_servers = load_configured_servers(config).await;
 
     let Some(server) = mcp_servers.get(&get_args.name) else {
         bail!("No MCP server named '{name}' found.", name = get_args.name);
     };
 
     if get_args.json {
-        let transport = match &server.transport {
-            McpServerTransportConfig::Stdio {
-                command,
-                args,
-                env,
-                env_vars,
-                cwd,
-            } => serde_json::json!({
-                "type": "stdio",
-                "command": command,
-                "args": args,
-                "env": inspection_values(env.as_ref(), get_args.show_secrets),
-                "env_vars": env_vars,
-                "cwd": cwd,
-            }),
-            McpServerTransportConfig::StreamableHttp {
-                url,
-                bearer_token_env_var,
-                http_headers,
-                env_http_headers,
-            } => serde_json::json!({
-                "type": "streamable_http",
-                "url": url,
-                "bearer_token_env_var": bearer_token_env_var,
-                "http_headers": inspection_values(http_headers.as_ref(), get_args.show_secrets),
-                "env_http_headers": env_http_headers,
-            }),
-        };
         let output = serde_json::to_string_pretty(&serde_json::json!({
             "name": get_args.name,
             "enabled": server.enabled,
-            "environment_id": server.environment_id,
             "required": server.required,
             "supports_parallel_tool_calls": server.supports_parallel_tool_calls,
             "default_tools_approval_mode": server.default_tools_approval_mode,
             "disabled_reason": server.disabled_reason.as_ref().map(ToString::to_string),
-            "transport": transport,
+            "command": server.command,
+            "args": server.args,
+            "env": inspection_values(server.env.as_ref(), get_args.show_secrets),
+            "env_vars": server.env_vars,
+            "cwd": server.cwd,
             "enabled_tools": server.enabled_tools.clone(),
             "disabled_tools": server.disabled_tools.clone(),
             "startup_timeout_sec": server
@@ -880,69 +383,22 @@ async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
         let disabled_tools_display = format_tool_list(&server.disabled_tools);
         out_println!("  disabled_tools: {disabled_tools_display}")?;
     }
-    match &server.transport {
-        McpServerTransportConfig::Stdio {
-            command,
-            args,
-            env,
-            env_vars,
-            cwd,
-        } => {
-            out_println!("  transport: stdio")?;
-            out_println!("  command: {command}")?;
-            let args_display = if args.is_empty() {
-                "-".to_string()
-            } else {
-                args.join(" ")
-            };
-            out_println!("  args: {args_display}")?;
-            let cwd_display = cwd
-                .as_ref()
-                .map(ToString::to_string)
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "-".to_string());
-            out_println!("  cwd: {cwd_display}")?;
-            let env_display = format_env_display(env.as_ref(), env_vars);
-            out_println!("  env: {env_display}")?;
-        }
-        McpServerTransportConfig::StreamableHttp {
-            url,
-            bearer_token_env_var,
-            http_headers,
-            env_http_headers,
-        } => {
-            out_println!("  transport: streamable_http")?;
-            out_println!("  url: {url}")?;
-            let bearer_token_display = bearer_token_env_var.as_deref().unwrap_or("-");
-            out_println!("  bearer_token_env_var: {bearer_token_display}")?;
-            let headers_display = match http_headers {
-                Some(map) if !map.is_empty() => {
-                    let mut pairs: Vec<_> = map.iter().collect();
-                    pairs.sort_by_key(|(name, _)| *name);
-                    pairs
-                        .into_iter()
-                        .map(|(k, _)| format!("{k}=*****"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-                _ => "-".to_string(),
-            };
-            out_println!("  http_headers: {headers_display}")?;
-            let env_headers_display = match env_http_headers {
-                Some(map) if !map.is_empty() => {
-                    let mut pairs: Vec<_> = map.iter().collect();
-                    pairs.sort_by_key(|(name, _)| *name);
-                    pairs
-                        .into_iter()
-                        .map(|(k, var)| format!("{k}={var}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-                _ => "-".to_string(),
-            };
-            out_println!("  env_http_headers: {env_headers_display}")?;
-        }
-    }
+    out_println!("  command: {}", server.command)?;
+    let args_display = if server.args.is_empty() {
+        "-".to_string()
+    } else {
+        server.args.join(" ")
+    };
+    out_println!("  args: {args_display}")?;
+    let cwd_display = server
+        .cwd
+        .as_ref()
+        .map(ToString::to_string)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    out_println!("  cwd: {cwd_display}")?;
+    let env_display = format_env_display(server.env.as_ref(), &server.env_vars);
+    out_println!("  env: {env_display}")?;
     if let Some(timeout) = server.startup_timeout_sec {
         out_println!("  startup_timeout_sec: {}", timeout.as_secs_f64())?;
     }

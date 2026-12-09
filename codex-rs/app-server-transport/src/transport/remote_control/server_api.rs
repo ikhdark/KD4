@@ -17,7 +17,7 @@ use super::protocol::remote_control_app_server_version;
 use super::protocol::remote_control_user_agent;
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
-use codex_http_client::HttpClient;
+use codex_http_client::RouteAwareClientPool;
 use rand::RngExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -147,7 +147,7 @@ impl std::error::Error for RemoteControlServerRequestError {}
 
 
 pub(super) async fn enroll_remote_control_server_with_client(
-    client: &HttpClient,
+    client: &RouteAwareClientPool,
     request_state: &super::RemoteControlEnrollmentState,
     remote_control_target: &RemoteControlTarget,
     auth: &RemoteControlConnectionAuth,
@@ -194,7 +194,7 @@ pub(super) async fn enroll_remote_control_server_with_client(
 }
 
 pub(super) async fn refresh_remote_control_server_with_client(
-    client: &HttpClient,
+    client: &RouteAwareClientPool,
     request_state: &super::RemoteControlEnrollmentState,
     auth: &RemoteControlConnectionAuth,
     installation_id: &str,
@@ -294,7 +294,7 @@ pub(super) async fn refresh_remote_control_server_with_client(
 // Request construction keeps the transport, auth, diagnostics, and timeout inputs explicit.
 #[allow(clippy::too_many_arguments)]
 async fn send_remote_control_server_request<Request, Response>(
-    client: &HttpClient,
+    client: &RouteAwareClientPool,
     request_state: &super::RemoteControlEnrollmentState,
     url: &str,
     auth: &RemoteControlConnectionAuth,

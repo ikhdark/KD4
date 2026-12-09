@@ -23,7 +23,6 @@ use std::thread;
 use std::time::Duration;
 
 use crate::auth::AuthDotJson;
-use crate::auth::AuthKeyringBackendKind;
 use crate::auth::PreparedAuthCommit;
 use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
 use crate::auth_body::OAUTH_TOKEN_BODY_LIMIT;
@@ -54,7 +53,6 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use hyper_util::rt::TokioTimer;
-use codex_config::types::AuthCredentialsStoreMode;
 use codex_protocol::auth::AuthMode;
 use codex_utils_template::Template;
 use rand::Rng;
@@ -94,8 +92,6 @@ pub struct ServerOptions {
     pub forced_chatgpt_workspace_id: Option<Vec<String>>,
     pub codex_streamlined_login: bool,
     pub login_success_page: LoginSuccessPage,
-    pub cli_auth_credentials_store_mode: AuthCredentialsStoreMode,
-    pub auth_keyring_backend_kind: AuthKeyringBackendKind,
     pub auth_route_config: AuthRouteConfig,
 }
 
@@ -105,8 +101,6 @@ impl ServerOptions {
         codex_home: PathBuf,
         client_id: String,
         forced_chatgpt_workspace_id: Option<Vec<String>>,
-        cli_auth_credentials_store_mode: AuthCredentialsStoreMode,
-        auth_keyring_backend_kind: AuthKeyringBackendKind,
         auth_route_config: AuthRouteConfig,
     ) -> Self {
         Self {
@@ -119,8 +113,6 @@ impl ServerOptions {
             forced_chatgpt_workspace_id,
             codex_streamlined_login: false,
             login_success_page: LoginSuccessPage::default(),
-            cli_auth_credentials_store_mode,
-            auth_keyring_backend_kind,
             auth_route_config,
         }
     }
@@ -241,11 +233,7 @@ pub(crate) fn normalize_login_options(opts: &mut ServerOptions) -> io::Result<()
 
 fn prepare_login(opts: &ServerOptions) -> io::Result<(TcpListener, Arc<PreparedAuthCommit>)> {
     let listener = bind_server(opts.port)?;
-    let prepared = Arc::new(PreparedAuthCommit::new(
-        &opts.codex_home,
-        opts.cli_auth_credentials_store_mode,
-        opts.auth_keyring_backend_kind,
-    )?);
+    let prepared = Arc::new(PreparedAuthCommit::new(&opts.codex_home)?);
     Ok((listener, prepared))
 }
 
@@ -638,8 +626,6 @@ async fn process_request(
                             /*error_description*/ None,
                         );
                     }
-                    // ChatGPT auth uses OAuth tokens. API-key login uses its own
-                    // credential path, so do not request a key during OAuth login.
                     if let Err(err) = persist_tokens_async(
                         opts,
                         tokens.id_token.clone(),
@@ -1053,7 +1039,7 @@ async fn exchange_code_for_tokens_unbounded(
     })
 }
 
-/// Persists exchanged credentials using the configured local auth store.
+/// Persists exchanged credentials to CODEX_HOME/auth.json.
 pub(crate) async fn persist_tokens_async(
     opts: &ServerOptions,
     id_token: String,
@@ -1084,12 +1070,8 @@ pub(crate) async fn persist_tokens_async(
         let auth = AuthDotJson {
             oauth_context,
             auth_mode: Some(AuthMode::Chatgpt),
-            openai_api_key: None,
             tokens: Some(tokens),
             last_refresh: Some(Utc::now()),
-            agent_identity: None,
-            personal_access_token: None,
-            bedrock_api_key: None,
         };
         if let Some(admission) = admission
             && admission
@@ -1130,8 +1112,6 @@ pub(crate) fn ensure_workspace_allowed(
 }
 
 /// Validates an already known ChatGPT account ID against an optional workspace restriction.
-///
-/// PAT login calls this directly because `/whoami` supplies the account ID without an ID token.
 pub(crate) fn ensure_workspace_account_allowed(
     expected: Option<&[String]>,
     actual: &str,

@@ -229,7 +229,6 @@ async fn load_plugins_from_layer_stack_with_scope(
             .iter()
             .filter_map(|(configured_name, _)| PluginId::parse(configured_name).ok())
             .collect::<Vec<_>>();
-        store_for_config.migrate_legacy_plugin_data_roots(&configured_plugin_ids);
         let mut marketplace_sources = HashMap::new();
         for id in &configured_plugin_ids {
             let marketplace_name = id.marketplace_name();

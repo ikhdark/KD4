@@ -3,20 +3,17 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::Weak;
 
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::DiagnosticOrigins;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::DiagnosticOriginSource;
 use codex_rollout::RolloutPersistenceTelemetry;
 use codex_rollout::ensure_rollout_source_integrity;
-use codex_rollout::is_persisted_rollout_item_with_activity;
-use codex_rollout::is_rollout_activity_event;
-use codex_rollout::measure_and_filter_rollout_items_with_activity;
-use codex_rollout::persisted_rollout_items_with_activity;
+use codex_rollout::is_persisted_rollout_item;
+use codex_rollout::measure_and_filter_rollout_items;
+use codex_rollout::persisted_rollout_items;
 use codex_rollout::should_persist_event_msg;
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -40,17 +37,14 @@ use crate::types::ThreadGitInfoOrigin;
 /// Handle for an active thread's persistence lifecycle.
 ///
 /// `LiveThread` keeps lifecycle decisions with the caller while delegating storage details to
-/// [`ThreadStore`]. Local stores may use a rollout file internally and remote stores may use a
-/// service, but session code should only need this handle for the active thread.
+/// [`LocalThreadStore`], which owns canonical rollout and writer custody.
 #[derive(Clone)]
 pub struct LiveThread {
     thread_id: ThreadId,
-    history_mode: ThreadHistoryMode,
-    thread_store: Arc<dyn ThreadStore>,
+    thread_store: Arc<LocalThreadStore>,
     metadata_sync: Arc<Mutex<ThreadMetadataSync>>,
     writer_retired: Arc<std::sync::atomic::AtomicBool>,
     terminal_events: Arc<StdMutex<TerminalEventIndex>>,
-    fork_history: Arc<StdMutex<Weak<StoredThreadHistory>>>,
     persistence_telemetry: RolloutPersistenceTelemetry,
 }
 
@@ -89,7 +83,6 @@ impl TerminalEventIndex {
 struct TerminalEventData {
     by_turn_id: HashMap<String, Arc<EventMsg>>,
     input_turn_ids: HashSet<String>,
-    current_turn_id: Option<String>,
     seen_input_owners: HashSet<String>,
     fresh_input_owners: HashSet<String>,
     inputs_trusted: bool,
@@ -101,7 +94,6 @@ impl TerminalEventData {
         Self {
             by_turn_id: HashMap::new(),
             input_turn_ids: HashSet::new(),
-            current_turn_id: None,
             seen_input_owners: HashSet::new(),
             fresh_input_owners: HashSet::new(),
             inputs_trusted: true,
@@ -135,24 +127,6 @@ impl TerminalEventData {
                     if self.seen_input_owners.insert(event.turn_id.clone()) && !self.inputs_trusted {
                         self.fresh_input_owners.insert(event.turn_id.clone());
                     }
-                    self.current_turn_id = Some(event.turn_id.clone());
-                }
-                EventMsg::TurnComplete(event) | EventMsg::ImportedTurnClosed(event)
-                    if self.current_turn_id.as_deref() == Some(event.turn_id.as_str()) =>
-                {
-                    self.current_turn_id = None;
-                }
-                EventMsg::TurnAborted(event)
-                    if event.turn_id.is_none() || event.turn_id == self.current_turn_id =>
-                {
-                    self.current_turn_id = None;
-                }
-                EventMsg::UserMessage(_) => {
-                    if let Some(turn_id) = &self.current_turn_id
-                        && (self.inputs_trusted || self.fresh_input_owners.contains(turn_id))
-                    {
-                        self.input_turn_ids.insert(turn_id.clone());
-                    }
                 }
                 EventMsg::ItemCompleted(event)
                     if matches!(&event.item, codex_protocol::items::TurnItem::UserMessage(_)) =>
@@ -167,7 +141,6 @@ impl TerminalEventData {
                     // Leave historical rollback reconstruction to the fallback.
                     self.input_turn_ids.clear();
                     self.fresh_input_owners.clear();
-                    self.current_turn_id = None;
                     self.inputs_trusted = false;
                 }
                 _ => {}
@@ -193,7 +166,7 @@ impl TerminalAppendGuard {
     fn new(index: Arc<StdMutex<TerminalEventIndex>>, items: &[RolloutItem]) -> Self {
         let active = ensure_rollout_source_integrity(items).is_err() || items.iter().any(|item| {
             matches!(item, RolloutItem::EventMsg(event) if terminal_event_turn_id(event).is_some()
-                || matches!(event, EventMsg::TurnStarted(_) | EventMsg::UserMessage(_) | EventMsg::ThreadRolledBack(_) | EventMsg::ImportedTurnClosed(_) | EventMsg::TurnAborted(_))
+                || matches!(event, EventMsg::TurnStarted(_) | EventMsg::ThreadRolledBack(_))
                 || matches!(event, EventMsg::ItemCompleted(event) if matches!(&event.item, codex_protocol::items::TurnItem::UserMessage(_))))
         });
         let data = if active {
@@ -269,12 +242,16 @@ pub struct LiveThreadInitGuard {
 }
 
 impl LiveThreadInitGuard {
-    pub fn new(live_thread: Option<LiveThread>) -> Self {
-        Self { live_thread }
+    pub fn new(live_thread: LiveThread) -> Self {
+        Self {
+            live_thread: Some(live_thread),
+        }
     }
 
-    pub fn as_ref(&self) -> Option<&LiveThread> {
-        self.live_thread.as_ref()
+    pub fn thread(&self) -> &LiveThread {
+        self.live_thread
+            .as_ref()
+            .expect("initialization guard no longer owns a live thread")
     }
 
     pub fn commit(&mut self) {
@@ -311,21 +288,20 @@ impl Drop for LiveThreadInitGuard {
 
 impl LiveThread {
     pub async fn create(
-        thread_store: Arc<dyn ThreadStore>,
+        thread_store: Arc<LocalThreadStore>,
         params: CreateThreadParams,
     ) -> ThreadStoreResult<Self> {
         Self::await_open(tokio::spawn(async move {
             let thread = Self::create_owned(thread_store, params).await?;
-            Ok((LiveThreadInitGuard::new(Some(thread.clone())), thread))
+            Ok((LiveThreadInitGuard::new(thread.clone()), thread))
         })).await
     }
 
     async fn create_owned(
-        thread_store: Arc<dyn ThreadStore>,
+        thread_store: Arc<LocalThreadStore>,
         params: CreateThreadParams,
     ) -> ThreadStoreResult<Self> {
         let thread_id = params.thread_id;
-        let history_mode = params.history_mode;
         let repository_context =
             ThreadMetadataSync::collect_repository_context_for_create(&params).await;
         let git_info = repository_context
@@ -337,36 +313,32 @@ impl LiveThread {
             .await?;
         Ok(Self {
             thread_id,
-            history_mode,
             thread_store,
             metadata_sync: Arc::new(Mutex::new(metadata_sync)),
             writer_retired: Default::default(),
             terminal_events: Arc::new(StdMutex::new(TerminalEventIndex::new(
                 TerminalEventData::trusted_empty(),
             ))),
-            fork_history: Arc::default(),
             persistence_telemetry: RolloutPersistenceTelemetry::new(thread_id),
         })
     }
 
     pub async fn resume(
-        thread_store: Arc<dyn ThreadStore>,
-        history_mode: ThreadHistoryMode,
+        thread_store: Arc<LocalThreadStore>,
         params: ResumeThreadParams,
     ) -> ThreadStoreResult<Self> {
-        Self::resume_with_history(thread_store, history_mode, params)
+        Self::resume_with_history(thread_store, params)
             .await
             .map(|(thread, _)| thread)
     }
 
     /// Open writer custody and return the same startup history used by the live reducers.
     pub async fn resume_with_history(
-        thread_store: Arc<dyn ThreadStore>,
-        history_mode: ThreadHistoryMode,
+        thread_store: Arc<LocalThreadStore>,
         params: ResumeThreadParams,
     ) -> ThreadStoreResult<(Self, Arc<Vec<RolloutItem>>)> {
         let (mut guard, thread, history) = tokio::spawn(async move {
-            Self::resume_owned(thread_store, history_mode, params).await
+            Self::resume_owned(thread_store, params).await
         })
         .await
         .map_err(|error| ThreadStoreError::Internal {
@@ -389,45 +361,26 @@ impl LiveThread {
     }
 
     async fn resume_owned(
-        thread_store: Arc<dyn ThreadStore>,
-        history_mode: ThreadHistoryMode,
+        thread_store: Arc<LocalThreadStore>,
         params: ResumeThreadParams,
     ) -> ThreadStoreResult<(LiveThreadInitGuard, Self, Arc<Vec<RolloutItem>>)> {
         let thread_id = params.thread_id;
-        let include_archived = params.include_archived;
         let metadata_sync = ThreadMetadataSync::for_resume(&params);
-        let opened_history = if let Some(local_store) = thread_store.as_any().downcast_ref::<LocalThreadStore>() {
-            local_store.resume_thread_with_history(params).await?
-        } else {
-            thread_store.resume_thread(params).await?;
-            None
-        };
+        let opened_history = thread_store.resume_thread_with_history(params).await?;
         let live_thread = Self {
             thread_id,
-            history_mode,
             thread_store,
             metadata_sync: Arc::new(Mutex::new(metadata_sync)),
             writer_retired: Default::default(),
             terminal_events: Arc::new(StdMutex::new(TerminalEventIndex::new(
                 TerminalEventData::trusted_empty(),
             ))),
-            fork_history: Arc::default(),
             persistence_telemetry: RolloutPersistenceTelemetry::new(thread_id),
         };
-        let mut init_guard = LiveThreadInitGuard::new(Some(live_thread.clone()));
-        let history = if let Some(history) = opened_history {
-            history
-        } else {
-            // Stores without an open-time snapshot must observe history after
-            // acquiring writer custody, even if the caller supplied a hint.
-            match live_thread.load_history(include_archived).await {
-                Ok(history) => history.items.into(),
-                Err(err) => {
-                    init_guard.discard().await;
-                    return Err(err);
-                }
-            }
-        };
+        let init_guard = LiveThreadInitGuard::new(live_thread.clone());
+        let history = opened_history.ok_or_else(|| ThreadStoreError::Internal {
+            message: format!("local resume did not return writer-owned history for {thread_id}"),
+        })?;
         live_thread.metadata_sync.lock().await.record_resume_history(&history);
         let data = TerminalEventData::from_items(&history);
         let previous = live_thread
@@ -448,14 +401,14 @@ impl LiveThread {
     /// Append history and apply its metadata. A metadata failure can occur after history
     /// was accepted; retry pending metadata with a barrier instead of replaying the batch.
     pub async fn append_items(&self, raw_items: &[RolloutItem]) -> ThreadStoreResult<()> {
-        self.append_items_with_durability(raw_items, true, false, None)
+        self.append_items_with_durability(raw_items, true, None)
             .await
     }
 
     /// Queue items in canonical order and defer rollout plus metadata durability to the next
     /// persist/flush/shutdown barrier.
     pub async fn append_items_ordered(&self, raw_items: &[RolloutItem]) -> ThreadStoreResult<()> {
-        self.append_items_with_durability(raw_items, false, false, None)
+        self.append_items_with_durability(raw_items, false, None)
             .await
     }
 
@@ -468,7 +421,6 @@ impl LiveThread {
     ) -> ThreadStoreResult<()> {
         self.append_items_with_durability(
             raw_items,
-            false,
             false,
             Some(DiagnosticOriginSource::Copied(diagnostic_origins)),
         )
@@ -484,23 +436,13 @@ impl LiveThread {
         self.append_items_with_durability(
             &[RolloutItem::EventMsg(event.clone())],
             false,
-            false,
             Some(DiagnosticOriginSource::Captured(origin)),
         )
         .await
     }
 
-    /// Capture an optional live-view mirror through the same ordered writer.
-    pub async fn append_activity_event_ordered(&self, event: &EventMsg) -> ThreadStoreResult<()> {
-        if !is_rollout_activity_event(event) {
-            return Ok(());
-        }
-        self.append_items_with_durability(&[RolloutItem::EventMsg(event.clone())], false, true, None)
-            .await
-    }
-
     pub fn should_persist_event(&self, event: &EventMsg) -> bool {
-        should_persist_event_msg(event, self.history_mode)
+        should_persist_event_msg(event)
     }
 
     #[expect(
@@ -511,7 +453,6 @@ impl LiveThread {
         &self,
         raw_items: &[RolloutItem],
         durable: bool,
-        capture_activity: bool,
         origins: Option<DiagnosticOriginSource>,
     ) -> ThreadStoreResult<()> {
         // Empty appends are intentionally ignored rather than represented as zero-sized batches.
@@ -519,21 +460,10 @@ impl LiveThread {
             return Ok(());
         }
         let (items, measurement) = if self.persistence_telemetry.is_enabled() {
-            let (items, measurement) = measure_and_filter_rollout_items_with_activity(
-                raw_items,
-                self.history_mode,
-                capture_activity,
-            );
+            let (items, measurement) = measure_and_filter_rollout_items(raw_items);
             (items, Some(measurement))
         } else {
-            (
-                persisted_rollout_items_with_activity(
-                    raw_items,
-                    self.history_mode,
-                    capture_activity,
-                ),
-                None,
-            )
+            (persisted_rollout_items(raw_items), None)
         };
         if items.is_empty() {
             return Ok(());
@@ -553,7 +483,7 @@ impl LiveThread {
                 let mut retained = DiagnosticOrigins::new();
                 let mut next = 0;
                 for (index, item) in raw_items.iter().enumerate() {
-                    if is_persisted_rollout_item_with_activity(item, self.history_mode, capture_activity) {
+                    if is_persisted_rollout_item(item) {
                         if let Some(origin) = origins.remove(&index) {
                             retained.insert(next, origin);
                         }
@@ -568,14 +498,20 @@ impl LiveThread {
         // per-thread critical section, shared with explicit updates and barriers.
         let mut metadata_sync = self.metadata_sync.lock().await;
         let observation_was_uncertain = metadata_sync.history_observation_uncertain;
-        // Invalidate before submitting: cancellation or an uncertain append
-        // must never leave a reusable snapshot of an older accepted prefix.
-        self.invalidate_fork_history();
         if metadata_sync.append_ordering_uncertain {
             // Settle any previously admitted write before submitting a successor,
             // even when rebuilding its metadata projection is unavailable.
             self.thread_store.persist_thread(self.thread_id).await?;
             metadata_sync.append_ordering_uncertain = false;
+        }
+        // Commit the publication witness before the recorder can publish any byte that
+        // the indexed row will not cover until the next metadata barrier. Without a
+        // witness nothing is written: an append never outruns its recovery record.
+        if metadata_sync.needs_publication_witness(items.as_slice()) {
+            metadata_sync.publication = self
+                .thread_store
+                .begin_rollout_publication(self.thread_id)
+                .await?;
         }
         if git_origin == ThreadGitInfoOrigin::LiveObservation {
             let candidates = items.iter().filter_map(|item| {
@@ -643,6 +579,13 @@ impl LiveThread {
     )]
     pub async fn persist(&self) -> ThreadStoreResult<()> {
         let mut metadata_sync = self.metadata_sync.lock().await;
+        // Persisting a created thread publishes its header before any row exists.
+        if metadata_sync.publication.is_none() && metadata_sync.may_publish_header() {
+            metadata_sync.publication = self
+                .thread_store
+                .begin_rollout_publication(self.thread_id)
+                .await?;
+        }
         self.thread_store.persist_thread(self.thread_id).await?;
         self.settle_uncertain_history_after_barrier(&mut metadata_sync)
             .await?;
@@ -707,7 +650,6 @@ impl LiveThread {
     )]
     async fn shutdown_owned(&self) -> ThreadStoreResult<()> {
         let mut metadata_sync = self.metadata_sync.lock().await;
-        self.invalidate_fork_history();
         let recovery = self.recover_uncertain_metadata(&mut metadata_sync).await;
         let retirement = if self.writer_retired.load(std::sync::atomic::Ordering::Acquire) {
             Ok(())
@@ -746,7 +688,6 @@ impl LiveThread {
     )]
     pub async fn discard(&self) -> ThreadStoreResult<()> {
         let _metadata_sync = self.metadata_sync.lock().await;
-        self.invalidate_fork_history();
         self.thread_store.discard_thread(self.thread_id).await
     }
 
@@ -754,12 +695,14 @@ impl LiveThread {
         &self,
         include_archived: bool,
     ) -> ThreadStoreResult<StoredThreadHistory> {
-        self.thread_store
-            .load_history(LoadThreadHistoryParams {
+        ThreadStore::load_history(
+            self.thread_store.as_ref(),
+            LoadThreadHistoryParams {
                 thread_id: self.thread_id,
                 include_archived,
-            })
-            .await
+            },
+        )
+        .await
     }
 
     /// Proves input custody without materializing history on the trusted live
@@ -776,15 +719,12 @@ impl LiveThread {
             .await?;
         let update = metadata_sync.take_due_pending_update_for_existing_history();
         self.apply_pending_metadata_update(&mut metadata_sync, update).await?;
-        let authoritative;
-        let index;
-        let data = if self.is_local_store() {
-            index = self.terminal_events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(data) = index.trusted_data() else { return Ok(None) };
-            data
-        } else {
-            authoritative = TerminalEventData::from_items(&self.load_history(true).await?.items);
-            &authoritative
+        let index = self
+            .terminal_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(data) = index.trusted_data() else {
+            return Ok(None);
         };
         if !data.source_complete {
             return Ok(None);
@@ -810,15 +750,6 @@ impl LiveThread {
         turn_id: &str,
         include_archived: bool,
     ) -> ThreadStoreResult<Option<EventMsg>> {
-        if !self.is_local_store() {
-            let _admission = self.metadata_sync.lock().await;
-            if !self.writer_retired.load(std::sync::atomic::Ordering::Acquire) {
-                self.thread_store.persist_thread(self.thread_id).await?;
-            }
-            let history = self.load_history(include_archived).await?;
-            let data = TerminalEventData::from_items(&history.items);
-            return data.terminal_event(turn_id).map(|event| event.as_deref().cloned());
-        }
         if let Some(event) = self.trusted_terminal_event(turn_id) {
             return event.map(|event| event.as_deref().cloned());
         }
@@ -871,81 +802,6 @@ impl LiveThread {
             .await
     }
 
-    /// Share one flushed immutable history among overlapping sibling forks.
-    /// The weak entry retains no history once consumers retire. The canonical
-    /// append lock binds reuse to the accepted prefix, including failed or
-    /// cancelled append attempts; filesystem timestamps are not involved.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Binds a fork snapshot to the canonical accepted history prefix"
-    )]
-    pub async fn fork_history_snapshot(&self) -> ThreadStoreResult<Arc<StoredThreadHistory>> {
-        let mut metadata_sync = self.metadata_sync.lock().await;
-        if !metadata_sync.history_observation_uncertain
-            && !metadata_sync.append_ordering_uncertain
-            && !metadata_sync.has_pending_update()
-            && let Some(history) = self.cached_fork_history()
-        {
-            return Ok(history);
-        }
-
-        self.thread_store.flush_thread(self.thread_id).await?;
-        let recovered = self
-            .recover_uncertain_history_after_barrier(
-                &mut metadata_sync,
-                /*include_archived*/ true,
-                /*require_history*/ false,
-            )
-            .await?;
-        let update = metadata_sync.take_pending_update();
-        // Local append-derived metadata doesn't change canonical history. For
-        // other stores, refresh the read after submitting a pending patch.
-        let can_reuse_recovered = update.is_none() || self.is_local_store();
-        self.apply_pending_metadata_update(&mut metadata_sync, update)
-            .await?;
-        if let Some(history) = self.cached_fork_history() {
-            return Ok(history);
-        }
-        let history = if let Some(history) = recovered.filter(|_| can_reuse_recovered) {
-            history
-        } else {
-            self.read_thread(true, true).await?.history.ok_or_else(|| {
-                ThreadStoreError::Internal {
-                    message: format!("thread history unavailable for fork: {}", self.thread_id),
-                }
-            })?
-        };
-        let history = Arc::new(history);
-        *self
-            .fork_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&history);
-        Ok(history)
-    }
-
-    fn cached_fork_history(&self) -> Option<Arc<StoredThreadHistory>> {
-        if !self.is_local_store() {
-            // Independent handles may mutate this store. Only the local
-            // backend's writer lease currently proves exclusivity.
-            return None;
-        }
-        self.fork_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .upgrade()
-    }
-
-    fn invalidate_fork_history(&self) {
-        *self
-            .fork_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Weak::new();
-    }
-
-    fn is_local_store(&self) -> bool {
-        self.thread_store.as_any().is::<LocalThreadStore>()
-    }
-
     pub async fn update_metadata(
         &self,
         patch: ThreadMetadataPatch,
@@ -978,16 +834,6 @@ impl LiveThread {
                         }
                         err => err,
                     })?;
-                // Local name edits publish a separate index, and other
-                // non-Git, non-path fields only update the metadata row.
-                // Git compatibility may append to the rollout even if the
-                // final acknowledgement fails. Other stores are conservative.
-                if !live_thread.is_local_store()
-                    || patch.rollout_path.is_some()
-                    || patch.git_info.is_some()
-                {
-                    live_thread.invalidate_fork_history();
-                }
                 let explicit_patch = patch.clone();
                 let result = live_thread
                     .thread_store
@@ -1017,21 +863,9 @@ impl LiveThread {
         })?
     }
 
-    /// Returns the live local rollout path for legacy local-only callers.
-    ///
-    /// Remote stores do not expose rollout files, so they return `Ok(None)`.
-    pub async fn local_rollout_path(&self) -> ThreadStoreResult<Option<PathBuf>> {
-        let Some(local_store) = self
-            .thread_store
-            .as_any()
-            .downcast_ref::<LocalThreadStore>()
-        else {
-            return Ok(None);
-        };
-        local_store
-            .live_rollout_path(self.thread_id)
-            .await
-            .map(Some)
+    /// Returns the live local rollout path for file-backed callers.
+    pub async fn local_rollout_path(&self) -> ThreadStoreResult<PathBuf> {
+        self.thread_store.live_rollout_path(self.thread_id).await
     }
 
     async fn recover_uncertain_metadata(&self, sync: &mut ThreadMetadataSync) -> ThreadStoreResult<()> {
@@ -1125,30 +959,49 @@ impl LiveThread {
         metadata_sync: &mut ThreadMetadataSync,
         update: Option<PendingThreadMetadataPatch>,
     ) -> ThreadStoreResult<()> {
-        let Some(PendingThreadMetadataPatch { patch, receipt }) = update else {
-            return Ok(());
+        if let Some(PendingThreadMetadataPatch { patch, receipt }) = update {
+            let applied = self
+                .thread_store
+                .update_thread_metadata_applied(UpdateThreadMetadataParams {
+                    thread_id: self.thread_id,
+                    patch,
+                    include_archived: true,
+                })
+                .await;
+            if matches!(
+                &applied,
+                Ok(true) | Err(ThreadStoreError::GitCompatibilityPending { .. })
+            ) {
+                // Once SQLite commits, the store owns recovery; never replay this patch.
+                metadata_sync.mark_pending_update_applied(receipt);
+            }
+            applied?;
+        }
+        self.settle_rollout_publication(metadata_sync).await;
+        Ok(())
+    }
+
+    /// Every barrier ends here. Retire this owner's witness once the index covers
+    /// all that it published; a failure only leaves it for the maintenance owner.
+    async fn settle_rollout_publication(&self, metadata_sync: &mut ThreadMetadataSync) {
+        let Some(generation) = metadata_sync.publication else {
+            return;
         };
-        // Invalidate at submission, not acknowledgement: a backend can modify
-        // its canonical history before an error or a cancelled observation.
-        if !self.is_local_store() {
-            self.invalidate_fork_history();
+        if !metadata_sync.index_settled() {
+            return;
         }
-        let applied = self
+        match self
             .thread_store
-            .update_thread_metadata_applied(UpdateThreadMetadataParams {
-                thread_id: self.thread_id,
-                patch,
-                include_archived: true,
-            })
-            .await;
-        if matches!(
-            &applied,
-            Ok(true) | Err(ThreadStoreError::GitCompatibilityPending { .. })
-        ) {
-            // Once SQLite commits, the store owns recovery; never replay this patch.
-            metadata_sync.mark_pending_update_applied(receipt);
+            .settle_rollout_publication(self.thread_id, generation)
+            .await
+        {
+            Ok(()) => metadata_sync.publication = None,
+            Err(error) => warn!(
+                thread_id = %self.thread_id,
+                %error,
+                "rollout publication witness remains pending"
+            ),
         }
-        applied.map(|_| ())
     }
 }
 

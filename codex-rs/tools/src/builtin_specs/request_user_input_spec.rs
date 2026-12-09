@@ -1,4 +1,3 @@
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::validation::nonblank_text_schema_pattern;
 use crate::JsonSchema;
@@ -9,7 +8,7 @@ use std::collections::BTreeMap;
 
 pub const REQUEST_USER_INPUT_TOOL_NAME: &str = "request_user_input";
 
-pub fn create_request_user_input_tool(description: String) -> ToolSpec {
+pub fn create_request_user_input_tool() -> ToolSpec {
     let option_props = BTreeMap::from([
         (
             "label".to_string(),
@@ -181,7 +180,7 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
 
     ToolSpec::Function(ResponsesApiTool {
         name: REQUEST_USER_INPUT_TOOL_NAME.to_string(),
-        description,
+        description: "Request user input for one to three short questions. Decision questions stay pending until the user answers or cancels, even without a recorded plan; no recommendation is selected automatically for them. The dedicated artifact picker has separate dismissal and timeout behavior. Use this only for conflicting requirements or a decision that is the user's alone and that evidence cannot settle. To propose reducing authorized plan scope, use scope_reduction with one declared question and the exact revision and target IDs; the host renders the effects and approval options. Neither free-form text nor a timeout, dismissal, or refusal can authorize retirement. Without approval continue all original actionable work. The scope reduction choice does not change scope until the matching update_plan succeeds. If explicit consent is required for another decision and the tool is unavailable, ask in a message and wait.".into(),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema {
@@ -278,20 +277,6 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
     })
 }
 
-pub fn request_user_input_unavailable_message(
-    mode: ModeKind,
-    available_modes: &[ModeKind],
-) -> Option<String> {
-    if available_modes.contains(&mode) {
-        None
-    } else {
-        let mode_name = mode.display_name();
-        Some(format!(
-            "request_user_input is unavailable in {mode_name} mode. If the question is optional, state a reasonable assumption and continue. If explicit input or approval is required, ask the user in a message and wait; tool unavailability is not approval."
-        ))
-    }
-}
-
 pub fn normalize_request_user_input_args(
     mut args: RequestUserInputArgs,
 ) -> Result<RequestUserInputArgs, String> {
@@ -309,25 +294,3 @@ pub fn normalize_request_user_input_args(
 
     Ok(args)
 }
-
-pub fn request_user_input_tool_description(available_modes: &[ModeKind]) -> String {
-    let allowed_modes = format_allowed_modes(available_modes);
-    format!(
-        "Request user input for one to three short questions. Decision questions stay pending until the user answers or cancels, even without a recorded plan; no recommendation is selected automatically for them. The dedicated artifact picker has separate dismissal and timeout behavior. Use this only for conflicting requirements or a decision that is the user's alone and that evidence cannot settle. To propose reducing authorized plan scope, use scope_reduction with one declared question and the exact revision and target IDs; the host renders the effects and approval options. Neither free-form text nor a timeout, dismissal, or refusal can authorize retirement. Without approval continue all original actionable work. The scope reduction choice does not change scope until the matching update_plan succeeds. If explicit consent is required for another decision and the tool is unavailable, ask in a message and wait. This tool is only available in {allowed_modes}."
-    )
-}
-
-fn format_allowed_modes(available_modes: &[ModeKind]) -> String {
-    let mode_names: Vec<&str> = available_modes
-        .iter()
-        .map(|mode| mode.display_name())
-        .collect();
-
-    match mode_names.as_slice() {
-        [] => "no modes".to_string(),
-        [mode] => format!("{mode} mode"),
-        [first, second] => format!("{first} or {second} mode"),
-        [..] => format!("modes: {}", mode_names.join(",")),
-    }
-}
-

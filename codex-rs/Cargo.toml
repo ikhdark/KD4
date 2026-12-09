@@ -1,9 +1,7 @@
 [workspace]
 members = [
-    "aws-auth",
     "analytics",
     "agent-graph-store",
-    "agent-identity",
     "agent-task-store",
     "backend-client",
     "async-utils",
@@ -46,7 +44,6 @@ members = [
     "core-skills",
     "hooks",
     "http-client",
-    "secrets",
     "exec",
     "file-system",
     "exec-server-protocol",
@@ -60,16 +57,13 @@ members = [
     "ext/mcp",
     "ext/skills",
     "ext/web-search",
-    "keyring-store",
     "file-search",
     "file-watcher",
-    "lmstudio",
     "login",
     "codex-mcp",
     "model-provider-info",
     "models-manager",
     "network-types",
-    "ollama",
     "process-hardening",
     "protocol",
     "prompts",
@@ -95,9 +89,7 @@ members = [
     "utils/string",
     "utils/cli",
     "utils/sandbox-summary",
-    "utils/oss",
     "utils/output-truncation",
-    "utils/stream-parser",
     "utils/template",
     "codex-client",
     "codex-api",
@@ -126,10 +118,8 @@ license = "Apache-2.0"
 # Internal
 codex-analytics = { path = "analytics" }
 codex-agent-graph-store = { path = "agent-graph-store" }
-codex-agent-identity = { path = "agent-identity" }
 codex-agent-task-store = { path = "agent-task-store" }
 codex-api = { path = "codex-api" }
-codex-aws-auth = { path = "aws-auth" }
 codex-app-server = { path = "app-server" }
 codex-app-server-config = { path = "app-server-config" }
 codex-app-server-exec = { path = "app-server-exec" }
@@ -182,8 +172,6 @@ codex-file-search = { path = "file-search" }
 codex-file-watcher = { path = "file-watcher" }
 codex-git-utils = { path = "git-utils" }
 codex-hooks = { path = "hooks" }
-codex-keyring-store = { path = "keyring-store" }
-codex-lmstudio = { path = "lmstudio" }
 codex-login = { path = "login" }
 codex-web-search-extension = { path = "ext/web-search" }
 codex-mcp = { path = "codex-mcp" }
@@ -191,7 +179,6 @@ codex-mcp-extension = { path = "ext/mcp" }
 codex-model-provider-info = { path = "model-provider-info" }
 codex-models-manager = { path = "models-manager" }
 codex-network-types = { path = "network-types" }
-codex-ollama = { path = "ollama" }
 codex-otel = { path = "otel" }
 codex-plugin = { path = "plugin" }
 codex-model-provider = { path = "model-provider" }
@@ -203,7 +190,6 @@ codex-response-debug-context = { path = "response-debug-context" }
 codex-rmcp-client = { path = "rmcp-client" }
 codex-rollout = { path = "rollout" }
 codex-sandboxing = { path = "sandboxing" }
-codex-secrets = { path = "secrets" }
 codex-shell-command = { path = "shell-command" }
 codex-skills-extension = { path = "ext/skills" }
 codex-skills = { path = "skills" }
@@ -222,27 +208,19 @@ codex-utils-cli = { path = "utils/cli" }
 codex-utils-der = { path = "utils/der" }
 codex-utils-home-dir = { path = "utils/home-dir" }
 codex-utils-image = { path = "utils/image" }
-codex-utils-oss = { path = "utils/oss" }
 codex-utils-output-truncation = { path = "utils/output-truncation" }
 codex-utils-path-uri = { path = "utils/path-uri" }
 codex-utils-pty = { path = "utils/pty" }
 codex-utils-rustls-provider = { path = "utils/rustls-provider" }
 codex-utils-sandbox-summary = { path = "utils/sandbox-summary" }
-codex-utils-stream-parser = { path = "utils/stream-parser" }
 codex-utils-string = { path = "utils/string" }
 codex-utils-template = { path = "utils/template" }
 
 # External
-age = "0.13.0"
 anyhow = "1.0.104"
 arc-swap = "1.9.3"
 async-channel = "2.5.0"
 async-io = "2.6.0"
-async-stream = "0.3.6"
-aws-config = "1.13.0"
-aws-credential-types = "1.3.1"
-aws-sigv4 = "1.6.4"
-aws-types = "1.7.0"
 # 0.8.8 is the last release on tokio-tungstenite ^0.28, which the patched
 # openai-oss-forks tungstenite pair below satisfies. 0.8.9 moved to ^0.29 and
 # pulled a second, unpatched tokio-tungstenite/tungstenite stack.
@@ -254,28 +232,16 @@ chardetng = "1.0.0"
 chrono = "0.4.45"
 clap = "4.6.7"
 clap_complete = "4.6.11"
-# Keep the Noise wire suite while using the same stable KEM API as age 0.13.
-clatter = { version = "3.0.0", git = "https://github.com/jmlepisto/clatter", rev = "9a8d15c4f80d5911ca0403aa22e0de99ea59df08", default-features = false, features = [
-    "alloc",
-    "getrandom",
-    "use-25519",
-    "use-aes-gcm",
-    "use-rust-crypto-ml-kem",
-    "use-sha",
-] }
 constant_time_eq = "0.6.1"
 crossbeam-channel = "0.5.17"
 bigdecimal = "0.4.11"
-crypto_box = { version = "0.9.1", features = ["seal"] }
 crossterm = "0.29.0"
 csv = "1.4.0"
 deno_core_icudata = "0.78.0"
 dirs = "7.0.0"
 dotenvy = "0.15.7"
 dunce = "1.0.5"
-ed25519-dalek = { version = "3.0.0", features = ["alloc", "pkcs8"] }
 encoding_rs = "0.8.44"
-eventsource-stream = "0.2.3"
 filedescriptor = "0.8.3"
 flate2 = "1.1.10"
 futures = { version = "0.3.34", default-features = false }
@@ -298,8 +264,6 @@ inventory = "0.3.25"
 jsonptr = { version = "0.8.2", default-features = false }
 jsonschema = { version = "0.60.2", default-features = false }
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
-# 4.x replaces the platform features and native error APIs used by keyring-store.
-keyring = { version = "3.6.3", default-features = false }
 # Keep SQLx's bundled SQLite on a version containing the WAL-reset corruption fix:
 # https://www.sqlite.org/wal.html#the_wal_reset_bug
 # SQLx 0.9.1 permits libsqlite3-sys 0.40, which also includes the fix for CVE-2026-119375.
@@ -315,8 +279,6 @@ notify = "9.0.0"
 nucleo = { path = "../third_party/nucleo" }
 # OAuth HTTP goes through codex-exec-server's HttpClient; the default
 # `reqwest` feature would add a second, unused reqwest/rustls stack.
-oauth2 = { version = "5.0.0", default-features = false }
-once_cell = "1.21.4"
 opentelemetry = "0.33.1"
 opentelemetry-appender-tracing = "0.33.1"
 opentelemetry-http = "0.33.1"
@@ -325,11 +287,8 @@ opentelemetry-semantic-conventions = "0.33.1"
 opentelemetry_sdk = "0.33.1"
 os_info = "3.15.0"
 owo-colors = "4.4.0"
-percent-encoding = "2.3.2"
 portable-pty = "0.9.0"
 prost = "0.14.6"
-prost-build = "=0.14.6"
-protoc-bin-vendored-win32 = "=3.3.0"
 pulldown-cmark = "0.13.6"
 quick-xml = "0.42.0"
 rand = "0.10.3"
@@ -357,7 +316,6 @@ serde_with = "3.24.0"
 noyalib = { version = "0.0.58", features = ["compat-serde-yaml"] }
 sha1 = "0.11.0"
 sha2 = "0.11.1"
-shared_library = "0.1.9"
 shlex = "2.0.1"
 similar = "3.2.1"
 sqlx = { version = "0.9.1", default-features = false, features = [
@@ -369,8 +327,6 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "sqlite-bundled",
     "uuid",
 ] }
-# rmcp exposes sse-stream 0.2 types in its StreamableHttpClient trait.
-sse-stream = "0.2.6"
 starlark = { version = "0.14.2", default-features = false }
 strum = "0.28.0"
 strum_macros = "0.28.0"
@@ -381,7 +337,6 @@ tar = { version = "=0.4.46", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 time = "0.3.55"
-tiny_http = "0.12.0"
 tokio = "1.54.1"
 tokio-rustls = "0.26.6"
 tokio-tungstenite = { version = "0.28.0", features = [
@@ -417,8 +372,6 @@ which = "8.0.6"
 wildmatch = "2.7.0"
 winapi = "0.3.9"
 winapi-util = "0.1.11"
-# Match the windows release rmcp's process-wrap already links.
-windows = "0.62.2"
 windows-sys = "0.61.2"
 # `bzip2-rs` keeps bzip2 on the C `bzip2-sys` backend that zip 2 used. Plain `bzip2`
 # selects `libbz2-rs-sys`, whose bzip2-1.0.6 license is not on the cargo-deny allow list.
@@ -508,14 +461,11 @@ incremental = false
 
 [patch.crates-io]
 # The pinned Smithy TLS client accepts the buffered CONNECT transport.
-aws-smithy-http-client = { path = "../third_party/aws-smithy-http-client" }
 referencing = { path = "../third_party/referencing" }
 # Local production sources at the existing lockfile versions; see .cargo/CARGO-SOURCE-MIRROR.md.
-age-core = { path = "../third_party/age-core-0.13.0" }
 ahash = { path = "../third_party/ahash-0.8.12" }
 allocative_derive = { path = "../third_party/allocative_derive-0.3.6" }
 aho-corasick = { path = "../third_party/aho-corasick" }
-age = { path = "../third_party/age" }
 allocative = { path = "../third_party/allocative" }
 allocator-api2 = { path = "../third_party/allocator-api2" }
 annotate-snippets = { path = "../third_party/annotate-snippets" }
@@ -523,10 +473,6 @@ anstyle = { path = "../third_party/anstyle" }
 anstyle-parse = { path = "../third_party/anstyle-parse" }
 anstyle-query = { path = "../third_party/anstyle-query" }
 anstyle-wincon = { path = "../third_party/anstyle-wincon" }
-# Keep both AEAD APIs on their locked versions with the KD4 audit fixes.
-aead-05 = { package = "aead", path = "../third_party/aead-0.5.2" }
-aead-06 = { package = "aead", path = "../third_party/aead-0.6.1" }
-aes = { path = "../third_party/aes-0.9.4" }
 async-channel = { path = "../third_party/async-channel" }
 anstream = { path = "../third_party/anstream" }
 anyhow = { path = "../third_party/anyhow" }
@@ -540,7 +486,6 @@ axum-core = { path = "../third_party/axum-core" }
 atomic = { path = "../third_party/atomic" }
 lock_free_hashtable = { path = "../third_party/lock_free_hashtable" }
 bm25 = { path = "../third_party/bm25" }
-eventsource-stream = { path = "../third_party/eventsource-stream" }
 flate2 = { path = "../third_party/flate2" }
 globset = { path = "../third_party/globset" }
 h2 = { path = "../third_party/h2" }
@@ -549,7 +494,6 @@ ignore = { path = "../third_party/ignore" }
 image = { path = "../third_party/image" }
 jsonschema = { path = "../third_party/jsonschema" }
 portable-pty = { path = "../third_party/portable-pty" }
-process-wrap = { path = "../third_party/process-wrap" }
 # Preserve both pinned Rustix APIs without resolving the out-of-scope kernel backend.
 rustix-038 = { package = "rustix", path = "../third_party/rustix-0.38.44" }
 rustix-1 = { package = "rustix", path = "../third_party/rustix-1.1.6" }
@@ -558,7 +502,6 @@ sharded-slab = { path = "../third_party/sharded-slab" }
 similar = { path = "../third_party/similar" }
 sqlx-core = { path = "../third_party/sqlx-core" }
 sqlx-sqlite = { path = "../third_party/sqlx-sqlite" }
-sse-stream = { path = "../third_party/sse-stream" }
 tiktoken-rs = { path = "../third_party/tiktoken-rs" }
 tracing-core = { path = "../third_party/tracing-core" }
 tracing-subscriber = { path = "../third_party/tracing-subscriber" }

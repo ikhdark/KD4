@@ -1,7 +1,6 @@
 //! Shared argument parsing and dispatch for the v2 agent messaging tools.
 //!
-//! `send_message` and `followup_task` share the same submission path and differ only in whether the
-//! resulting `InterAgentCommunication` should wake the target immediately.
+//! `send_message` queues information; `followup_task` can wake one exact durable attempt.
 
 use super::*;
 use crate::agent::task_coordinator::TypedFollowupAttempt;
@@ -11,10 +10,10 @@ use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolCallSource;
 use crate::tools::handlers::multi_agents_spec::create_followup_task_tool;
 use crate::tools::handlers::multi_agents_spec::create_send_message_tool;
-use codex_agent_task_store::AssignmentAdmissionOrigin;
+use codex_agent_task_store::AssignmentId;
+use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::AttemptState;
 use codex_protocol::error::CodexErr;
-use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolExecutionState;
 use codex_protocol::tool_failure::ToolFailure;
@@ -25,24 +24,9 @@ use std::sync::Arc;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MessageDeliveryMode {
     QueueOnly,
-    TriggerTurn,
+    Followup(TypedFollowupAttempt),
 }
 
-impl MessageDeliveryMode {
-    /// Returns whether the produced communication should start a turn immediately.
-    fn apply(self, communication: InterAgentCommunication) -> InterAgentCommunication {
-        match self {
-            Self::QueueOnly => InterAgentCommunication {
-                trigger_turn: false,
-                ..communication
-            },
-            Self::TriggerTurn => InterAgentCommunication {
-                trigger_turn: true,
-                ..communication
-            },
-        }
-    }
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +68,8 @@ impl SendMessageArgs {
 /// Input for the MultiAgentV2 `followup_task` tool.
 pub(crate) struct FollowupTaskArgs {
     pub(crate) target: String,
+    pub(crate) assignment_id: AssignmentId,
+    pub(crate) attempt_id: AttemptId,
     pub(crate) message: String,
 }
 
@@ -132,7 +118,7 @@ impl SendMessageHandler {
             (None, Some(targets)) if !targets.is_empty() => {
                 let message = message_content(args.message)?;
                 // Each recipient uses the same resolution, session boundary, and queue-only
-                // delivery as the legacy call. A failure must not hide other outcomes.
+                // delivery as a single-recipient call. A failure must not hide other outcomes.
                 let outcomes = futures::future::join_all(targets.into_iter().enumerate().map(
                     |(index, target)| {
                         let recipient_invocation = invocation.clone();
@@ -246,7 +232,10 @@ impl FollowupTaskHandler {
         })?;
         handle_message_string_tool(
             invocation,
-            MessageDeliveryMode::TriggerTurn,
+            MessageDeliveryMode::Followup(TypedFollowupAttempt {
+                assignment_id: args.assignment_id,
+                attempt_id: args.attempt_id,
+            }),
             args.target,
             args.message,
             /*message_id*/ None,
@@ -267,7 +256,7 @@ impl CoreToolRuntime for FollowupTaskHandler {
     }
 }
 
-pub(super) fn message_content(message: String) -> Result<String, FunctionCallError> {
+fn message_content(message: String) -> Result<String, FunctionCallError> {
     if message.trim().is_empty() {
         return Err(message_refusal(
             ToolFailureCode::InvalidInput,
@@ -389,12 +378,13 @@ async fn handle_message_string_tool(
     };
     let kind = match mode {
         MessageDeliveryMode::QueueOnly => AgentCommunicationKind::Message,
-        MessageDeliveryMode::TriggerTurn => AgentCommunicationKind::Followup,
+        MessageDeliveryMode::Followup(_) => AgentCommunicationKind::Followup,
     };
     let context = AgentCommunicationContext::new(kind, session.thread_id)
         .with_sender_turn(turn.sub_id.clone())
         .with_sender_validation_scope(turn.validation_root_turn.clone());
-    let mut communication = mode.apply(communication);
+    let mut communication = communication;
+    communication.trigger_turn = matches!(mode, MessageDeliveryMode::Followup(_));
     use sha2::Digest;
     let retry_identity = message_id.as_deref()
         .map(|id| ("retry", "", id))
@@ -409,63 +399,57 @@ async fn handle_message_string_tool(
     control
         .validate_inter_agent_communication(&communication, &context)
         .map_err(|err| ancestor_message_refusal(collab_agent_error(receiver_thread_id, err).to_string()))?;
-    if mode == MessageDeliveryMode::TriggerTurn
-        && receiver_agent
-            .agent_path
-            .as_ref()
-            .is_some_and(AgentPath::is_root)
-    {
-        return Err(FunctionCallError::RespondToModel(
-            "Follow-up tasks can't target the root agent".to_string(),
-        ).into());
-    }
-    let mut typed_followup = None;
-    if mode == MessageDeliveryMode::TriggerTurn {
-        let coordinator = session.services.agent_control.task_coordinator();
-        if let Some(binding) = coordinator
-            .binding_for_agent_path(&receiver_agent_path)
-            .filter(|binding| {
-                binding.thread_id.as_deref() == Some(receiver_thread_id.to_string().as_str())
-            })
-        {
-            // Check durable state before loading or waking the child. Turn preparation
-            // still checks again: an active attempt can seal after this read.
-            let authorization = tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => {
-                    return Err(FunctionCallError::RespondToModel(
-                        "Follow-up task cancelled before delivery".to_string(),
-                    ).into());
-                }
-                result = coordinator.get_agent_task_authorization(binding.assignment_id) => {
-                    result.map_err(|error| FunctionCallError::RespondToModel(
-                        task_store_error_detail("followup_task", error),
-                    ))?
-                }
-            };
-            if authorization.admission_origin == AssignmentAdmissionOrigin::Typed
-                && (authorization.current_attempt.attempt_id != binding.attempt_id
-                    || authorization.current_attempt.state != AttemptState::Active)
-            {
-                return Err(FunctionCallError::structured(
-                    codex_protocol::tool_failure::ToolFailure::handler_refusal(
-                        codex_protocol::tool_failure::ToolFailureCode::StaleInput,
-                        format!(
-                            "typed assignment {} has no active bound attempt; recover its current task and retained receipt with get_agent_task. For an eligible in-scope correction to a sealed worker assignment, use amend_agent_task before followup_task; otherwise explicitly admit authorized new work before requesting another turn",
-                            binding.assignment_id
-                        ),
-                        "followup_task_attempt",
-                    ),
+    let typed_followup = if let MessageDeliveryMode::Followup(attempt) = mode {
+        if receiver_agent_path.is_root() {
+            return Err(message_refusal(
+                ToolFailureCode::PermissionDenied,
+                "Follow-up tasks can't target the root agent",
+            ).into());
+        }
+        let coordinator = control.task_coordinator();
+        let receiver_thread = receiver_thread_id.to_string();
+        let is_bound = coordinator.binding_for_agent_path(&receiver_agent_path)
+            .is_some_and(|binding| {
+                binding.thread_id.as_deref() == Some(receiver_thread.as_str())
+                    && attempt.matches(&binding)
+            });
+        if !is_bound {
+            return Err(message_refusal(
+                ToolFailureCode::StaleInput,
+                "follow-up requires the target's exact bound assignment and attempt; no worker was woken",
+            ).into());
+        }
+        // Read durable state before waking or loading the child. Mailbox
+        // admission and turn preparation both recheck this exact attempt.
+        let authorization = tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => {
+                return Err(message_refusal(
+                    ToolFailureCode::Cancelled, "Follow-up task cancelled before delivery",
                 ).into());
             }
-            if authorization.admission_origin == AssignmentAdmissionOrigin::Typed {
-                typed_followup = Some(TypedFollowupAttempt {
-                    assignment_id: binding.assignment_id,
-                    attempt_id: binding.attempt_id,
-                });
+            result = coordinator.get_agent_task_authorization(attempt.assignment_id) => {
+                result.map_err(|error| message_refusal(
+                    ToolFailureCode::RequiredOperationBlocked,
+                    task_store_error_detail("followup_task", error),
+                ))?
             }
+        };
+        if authorization.current_attempt.attempt_id != attempt.attempt_id
+            || authorization.current_attempt.state != AttemptState::Active
+        {
+            return Err(message_refusal(
+                ToolFailureCode::StaleInput,
+                format!(
+                    "typed assignment {} has no active bound attempt; recover its task and receipt with agent_task/get. An eligible correction requires agent_control/amend and the resulting attempt_id; new work requires a new assignment",
+                    attempt.assignment_id
+                ),
+            ).into());
         }
-    }
+        Some(attempt)
+    } else {
+        None
+    };
     if cancellation_token.is_cancelled() {
         return Err(message_refusal(
             ToolFailureCode::Cancelled,
@@ -474,8 +458,7 @@ async fn handle_message_string_tool(
     }
     // Queue-only delivery has an existing retained owner even when the runtime
     // is cold. Reload only when there is no usable queue, or a turn is required.
-    if mode == MessageDeliveryMode::TriggerTurn
-        || !control.can_queue_inter_agent_communication(receiver_thread_id)
+    if typed_followup.is_some() || !control.can_queue_inter_agent_communication(receiver_thread_id)
     {
         let resume_config = build_agent_resume_config(turn.as_ref())?;
         control
@@ -489,13 +472,8 @@ async fn handle_message_string_tool(
             "agent message cancelled before admission",
         ).into());
     }
-    let coverage_id = if mode == MessageDeliveryMode::TriggerTurn {
-        let retained = if typed_followup.is_some() {
-            session.retain_typed_followup_coverage(&turn, &call_id).await
-        } else {
-            session.retain_delegation_coverage(&turn, &call_id, /*standalone_batch*/ false, /*completed_batch*/ None).await
-        };
-        retained.map_err(|error| {
+    let coverage_id = if typed_followup.is_some() {
+        session.retain_typed_followup_coverage(&turn, &call_id).await.map_err(|error| {
                 FunctionCallError::RespondToModel(format!(
                     "followup_task: parent coverage could not be retained; no worker was woken: {error}"
                 ))

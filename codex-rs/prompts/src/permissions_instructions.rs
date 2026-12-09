@@ -74,18 +74,12 @@ impl<'a> ApprovalPromptContext<'a> {
 impl PermissionsInstructions {
     /// Builds permissions instructions from the approval policy.
     ///
-    /// The permission profile, cwd and the legacy permission-request feature
-    /// flags are accepted for caller compatibility only: KD4 has no sandbox, so
-    /// they never change the full-access statement or add permission-request
-    /// guidance.
     pub fn from_permission_profile(
         _permission_profile: &PermissionProfile,
         approval_policy: AskForApproval,
         approval_context: ApprovalPromptContext<'_>,
         exec_policy: &Policy,
         _cwd: &Path,
-        _exec_permission_approvals_enabled: bool,
-        _request_permissions_tool_enabled: bool,
     ) -> Self {
         let mut text = String::new();
         append_section(&mut text, FULL_ACCESS.trim_end());

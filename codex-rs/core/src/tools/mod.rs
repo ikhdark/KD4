@@ -7,7 +7,6 @@ pub(crate) use codex_tool_artifacts::exact_reuse;
 pub(crate) mod exposure;
 pub(crate) mod handlers;
 pub(crate) mod hook_names;
-pub(crate) mod hosted_spec;
 pub(crate) mod lifecycle;
 pub(crate) mod operation_history;
 pub(crate) mod orchestrator;
@@ -22,11 +21,8 @@ pub(crate) use codex_turn_timing::tool_dispatch_trace;
 
 use std::borrow::Cow;
 
-use crate::session::turn_context::TurnContext;
 pub(crate) use codex_command_analysis::run_blocking_command_analysis;
-use codex_features::Feature;
 use codex_protocol::exec_output::ExecToolCallOutput;
-use codex_protocol::openai_models::ToolMode;
 use codex_tools::ToolName;
 use codex_utils_output_truncation::OutputLimitResolution;
 use codex_utils_output_truncation::OutputOutcome;
@@ -41,16 +37,7 @@ pub use router::ToolRouter;
 use shell_output_summary::ShellOutputSummaryOptions;
 use shell_output_summary::summarize_shell_output_with_source;
 
-pub(crate) const SHELL_COMMAND_TOOL_NAME: &str = "shell_command";
 pub(crate) const EXEC_COMMAND_TOOL_NAME: &str = "exec_command";
-
-pub(crate) fn is_shell_family_tool_name(tool_name: &ToolName) -> bool {
-    tool_name.namespace.is_none()
-        && matches!(
-            tool_name.name.as_str(),
-            SHELL_COMMAND_TOOL_NAME | EXEC_COMMAND_TOOL_NAME
-        )
-}
 
 /// Legacy boundaries such as hook payloads, telemetry tags, and Responses tool
 /// names still require a single flattened string. Keep comparisons and sorting
@@ -64,25 +51,6 @@ pub(crate) fn flat_tool_name(tool_name: &ToolName) -> Cow<'_, str> {
             Cow::Owned(name)
         }
         None => Cow::Borrowed(tool_name.name.as_str()),
-    }
-}
-
-pub(crate) fn requested_tool_mode(turn_context: &TurnContext) -> ToolMode {
-    turn_context.model_info.tool_mode.unwrap_or_else(|| {
-        if turn_context.config.features.enabled(Feature::CodeMode) {
-            ToolMode::CodeMode
-        } else {
-            ToolMode::Direct
-        }
-    })
-}
-
-/// Ordinary Code Mode uses direct tools when cells cannot run; `CodeModeOnly`
-/// keeps its tools and fails closed.
-pub(crate) fn effective_tool_mode(turn_context: &TurnContext) -> ToolMode {
-    match requested_tool_mode(turn_context) {
-        ToolMode::CodeMode if !turn_context.code_mode_available => ToolMode::Direct,
-        tool_mode => tool_mode,
     }
 }
 
@@ -142,7 +110,6 @@ pub(crate) fn project_exec_output_for_model_with_budget(
     let text = truncate_text_to_token_ceiling(&rendered, limits.applied_limit);
     FormattedExecOutput {
         reduced: summarized.is_some() || truncated.was_truncated || text != rendered,
-        first_omitted_lines: None,
         text,
     }
 }
@@ -157,8 +124,6 @@ pub fn format_exec_output_str(
 pub(crate) struct FormattedExecOutput {
     pub(crate) text: String,
     pub(crate) reduced: bool,
-    /// Source coordinates in the retained aggregate, excluding presentation-only headers.
-    pub(crate) first_omitted_lines: Option<(usize, usize)>,
 }
 
 pub(crate) fn project_exec_output_text(
@@ -202,28 +167,17 @@ pub(crate) fn project_exec_output_text_with_budget(
             )
         })
         .flatten();
-    let to_source = |(first, last): (usize, usize)| {
-        let prefix = usize::from(exec_output.timed_out);
-        (last > prefix).then(|| (first.saturating_sub(prefix).max(1), last - prefix))
-    };
     let reduced_by_summary = summarized.is_some();
-    let (truncated, first_omitted_lines) = match summarized {
+    let truncated = match summarized {
         Some(summary) => {
             let display_text = with_timeout_notice(exec_output, summary.text, summary.is_structured);
-            let display = formatted_truncate_text_with_output_limit(&display_text, limits);
-            let omitted = summary.first_omitted_line_range;
-            (display, omitted)
+            formatted_truncate_text_with_output_limit(&display_text, limits)
         }
-        None => {
-            let (display, omitted) =
-                codex_utils_output_truncation::formatted_truncate_text_with_recovery(&raw_content, limits);
-            (display, omitted.into_iter().find_map(to_source))
-        }
+        None => formatted_truncate_text_with_output_limit(&raw_content, limits),
     };
     FormattedExecOutput {
         reduced: reduced_by_summary || truncated.was_truncated,
         text: truncated.text,
-        first_omitted_lines,
     }
 }
 

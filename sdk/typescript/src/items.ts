@@ -50,7 +50,7 @@ export type CodeModeCellItem = {
   type: "code_mode_cell";
   call_id: string;
   cell_id: string;
-  status: "in_progress" | "yielded" | "completed" | "failed" | "terminated";
+  status: "in_progress" | "yielded" | "completed" | "failed" | "terminated" | "cancelled" | "unknown";
   error: string;
 };
 
@@ -63,7 +63,7 @@ export type CodeModeToolCallItem = {
   parent_cell_id: string;
   runtime_tool_call_id: string;
   tool: string;
-  status: "in_progress" | "completed" | "failed";
+  status: "in_progress" | "completed" | "failed" | "cancelled" | "unknown";
   /** Executed payload and native result, or a canonical reference/explicit gap. */
   content_items:
     ({ type: "inputText"; text: string } | { type: "inputImage"; imageUrl: string })[] | null;
@@ -86,7 +86,7 @@ export type PatchApplyStatus = "in_progress" | "completed" | "failed" | "decline
 
 /** A committed executor-qualified endpoint, not an intended review change. */
 export type FileChangeEffect = {
-  /** Canonical file URI in the selected execution environment. */
+  /** Canonical file URI on the local host. */
   path: string;
   before: string | null;
   after: string | null;
@@ -184,9 +184,6 @@ export type AgentMessageItem = {
   interruption?: string;
 };
 
-/** Canonical planning content; not a claim that the plan was implemented. */
-export type PlanItem = { id: string; type: "plan"; text: string };
-
 /** Agent's reasoning summary. */
 export type ReasoningItem = {
   id: string;
@@ -198,6 +195,7 @@ export type ReasoningItem = {
 export type ContextCompactionItem = {
   id: string;
   type: "context_compaction";
+  status: "inProgress" | "completed" | "failed" | "cancelled" | "unknown";
 };
 
 /** Action performed by a web search item. */
@@ -211,12 +209,12 @@ export type WebSearchAction =
 /** Captures a web search request. Completes when results are returned to the agent. */
 export type WebSearchItem = {
   id: string;
-  /** Provider identity; id is the unambiguous exec item identity. */
+  /** Extension call ID; id identifies the enclosing exec item. */
   call_id?: string;
   type: "web_search";
   query: string;
   action: WebSearchAction;
-  /** Absent for historical/hosted searches without a recorded outcome. */
+  /** Lifecycle status of the standalone search. */
   status?: string;
   error?: string;
 };
@@ -254,7 +252,6 @@ export type UnknownThreadItem = {
 /** Canonical union of thread items and their type-specific payloads. */
 export type ThreadItem =
   | AgentMessageItem
-  | PlanItem
   | ReasoningItem
   | ContextCompactionItem
   | CommandExecutionItem

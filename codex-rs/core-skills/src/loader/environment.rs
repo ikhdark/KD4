@@ -174,8 +174,7 @@ pub async fn load_environment_skills_from_root(
         sandbox,
     );
 
-    // Remote executors can multiplex these independent per-skill reads, so polling a bounded
-    // number together allows the I/O for each skill and its metadata to happen concurrently.
+    // Bound concurrent reads of skill files and their metadata.
     let skill_results = futures::stream::iter(discovery.skills.into_iter().enumerate())
         .map(|(index, skill)| {
             let path = skill.path.clone();

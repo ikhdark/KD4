@@ -1,10 +1,8 @@
 //! Context fragments injected into model input.
 
 mod approved_command_prefix_saved;
-mod apps_instructions;
 mod available_plugins_instructions;
 mod available_skills_instructions;
-mod collaboration_mode_instructions;
 mod contextual_user_message;
 pub mod desktop_instructions;
 pub mod environment_context;
@@ -28,8 +26,6 @@ mod workflow_checkpoint;
 pub mod world_state;
 
 pub use approved_command_prefix_saved::ApprovedCommandPrefixSaved;
-pub use apps_instructions::AppsInstructions;
-pub use apps_instructions::AppsInstructionsUnavailable;
 pub use available_plugins_instructions::AvailablePluginsInstructions;
 pub use available_plugins_instructions::PluginsInstructionsUnavailable;
 pub use available_skills_instructions::AvailableSkillsInstructions;
@@ -43,9 +39,7 @@ pub use codex_context_fragments::FragmentRegistrationProxy;
 pub use codex_core_skills::injection::SkillInjection;
 pub use codex_prompts::ApprovalPromptContext;
 pub use codex_prompts::PermissionsInstructions;
-pub use collaboration_mode_instructions::CollaborationModeInstructions;
 pub use contextual_user_message::is_contextual_user_fragment;
-pub use contextual_user_message::is_legacy_compaction_warning_fragment;
 pub use contextual_user_message::is_startup_contextual_user_fragment;
 pub use contextual_user_message::parse_visible_hook_prompt_message;
 pub use environment_context::is_session_visualization_directory;
@@ -56,7 +50,6 @@ pub use internal_model_context::InternalContextSource;
 pub use internal_model_context::InternalModelContextFragment;
 pub use internal_model_context::InvalidInternalContextSource;
 pub use model_switch_instructions::ModelSwitchInstructions;
-pub use multi_agent_mode_instructions::EffectiveMultiAgentMode;
 pub use multi_agent_mode_instructions::MultiAgentModeInstructions;
 pub use personality_spec_instructions::PersonalitySpecInstructions;
 pub use plugin_instructions::PluginInstructions;

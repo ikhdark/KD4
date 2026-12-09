@@ -2,44 +2,32 @@ use super::config_errors::ConfigLoadResultExt;
 use super::Arc;
 use super::AuthManager;
 use super::ClientResponsePayload;
-use super::CodexAuth;
 use super::CodexThread;
 use super::Config;
 use super::ConfigManager;
 use super::ConnectionRequestId;
-use super::CoreMcpAuthStatus;
 use super::JSONRPCErrorError;
 use super::ListMcpServerStatusParams;
 use super::ListMcpServerStatusResponse;
 use super::McpResourceReadParams;
 use super::McpResourceReadResponse;
 use super::McpRuntimeContext;
-use super::McpServerOauthLoginCompletedNotification;
-use super::McpServerOauthLoginParams;
-use super::McpServerOauthLoginResponse;
 use super::McpServerRefreshResponse;
 use super::McpServerStatus;
 use super::McpServerStatusDetail;
 use super::McpServerStatusSnapshot;
 use super::McpServerToolCallParams;
 use super::McpServerToolCallResponse;
-use super::McpServerTransportConfig;
 use super::McpSnapshotDetail;
-use super::OutgoingMessageSender;
 use super::PathBuf;
 use super::Result;
-use super::ServerNotification;
 use super::ThreadId;
 use super::ThreadManager;
 use super::collect_mcp_server_status_snapshot_for_servers_with_detail;
-use super::discover_supported_scopes_with_http_client;
 use super::internal_error;
 use super::invalid_params;
 use super::invalid_request;
-use super::perform_oauth_login_return_url_with_http_client;
 use super::read_mcp_resource_without_thread;
-use super::resolve_oauth_scopes;
-use codex_app_server_protocol_types::MCP_OAUTH_MAX_TIMEOUT_SECS;
 use codex_app_server_protocol_types::MCP_STATUS_MAX_PAGE_SIZE;
 use codex_mcp::McpResourceReadResult;
 use codex_mcp::McpStatusSessionCache;
@@ -61,7 +49,6 @@ where
 pub(crate) struct McpRequestProcessor {
     auth_manager: Arc<AuthManager>,
     thread_manager: Arc<ThreadManager>,
-    outgoing: Arc<OutgoingMessageSender>,
     config_manager: ConfigManager,
     status_sessions: McpStatusSessionCache,
 }
@@ -70,25 +57,14 @@ impl McpRequestProcessor {
     pub(crate) fn new(
         auth_manager: Arc<AuthManager>,
         thread_manager: Arc<ThreadManager>,
-        outgoing: Arc<OutgoingMessageSender>,
         config_manager: ConfigManager,
     ) -> Self {
         Self {
             auth_manager,
             thread_manager,
-            outgoing,
             config_manager,
             status_sessions: McpStatusSessionCache::default(),
         }
-    }
-
-    pub(crate) async fn mcp_server_oauth_login(
-        &self,
-        params: McpServerOauthLoginParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.mcp_server_oauth_login_response(params)
-            .await
-            .map(|response| Some(response.into()))
     }
 
     pub(crate) async fn mcp_server_refresh(
@@ -167,128 +143,6 @@ impl McpRequestProcessor {
         Ok((thread_id, thread))
     }
 
-    async fn mcp_server_oauth_login_response(
-        &self,
-        params: McpServerOauthLoginParams,
-    ) -> Result<McpServerOauthLoginResponse, JSONRPCErrorError> {
-        let McpServerOauthLoginParams {
-            name,
-            thread_id,
-            scopes,
-            timeout_secs,
-        } = params;
-        if timeout_secs.is_some_and(|seconds| !(0..=MCP_OAUTH_MAX_TIMEOUT_SECS).contains(&seconds)) {
-            return Err(invalid_request(format!(
-                "timeoutSecs must be between 0 and {MCP_OAUTH_MAX_TIMEOUT_SECS}"
-            )));
-        }
-
-        let auth = self.auth_manager.auth().await;
-        let (mcp_config, runtime_context) = match thread_id.as_deref() {
-            Some(thread_id) => {
-                let (_, thread) = self.load_thread(thread_id).await?;
-                let runtime = thread.current_mcp_runtime().await;
-                (runtime.config().clone(), runtime.runtime_context().clone())
-            }
-            None => {
-                let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-                let mcp_config = self
-                    .thread_manager
-                    .mcp_manager()
-                    .runtime_config(&config)
-                    .await;
-                let runtime_context = McpRuntimeContext::new(
-                    self.thread_manager.environment_manager(),
-                    config.cwd.to_path_buf(),
-                );
-                (mcp_config, runtime_context)
-            }
-        };
-        let effective_servers = codex_mcp::effective_mcp_servers(&mcp_config, auth.as_ref());
-        let Some(server) = effective_servers
-            .get(&name)
-            .and_then(codex_mcp::EffectiveMcpServer::configured_config)
-        else {
-            return Err(invalid_request(format!(
-                "No MCP server named '{name}' found."
-            )));
-        };
-
-        let (url, http_headers, env_http_headers) = match &server.transport {
-            McpServerTransportConfig::StreamableHttp {
-                url,
-                http_headers,
-                env_http_headers,
-                ..
-            } => (url.clone(), http_headers.clone(), env_http_headers.clone()),
-            _ => {
-                return Err(invalid_request(
-                    "OAuth login is only supported for streamable HTTP servers.",
-                ));
-            }
-        };
-
-        let http_client = runtime_context
-            .resolve_http_client(&name, server)
-            .map_err(|err| {
-                internal_error(format!("failed to resolve MCP server runtime: {err}"))
-            })?;
-
-        let discovered_scopes = if scopes.is_none() && server.scopes.is_none() {
-            discover_supported_scopes_with_http_client(&server.transport, Arc::clone(&http_client))
-                .await
-        } else {
-            None
-        };
-        let resolved_scopes =
-            resolve_oauth_scopes(scopes, server.scopes.clone(), discovered_scopes);
-
-        let handle = perform_oauth_login_return_url_with_http_client(
-            &mcp_config.codex_home,
-            &name,
-            &url,
-            mcp_config.mcp_oauth_credentials_store_mode,
-            mcp_config.auth_keyring_backend_kind,
-            http_headers,
-            env_http_headers,
-            &resolved_scopes.scopes,
-            server.oauth_client_id(),
-            server.oauth_resource.as_deref(),
-            timeout_secs,
-            mcp_config.mcp_oauth_callback_port,
-            mcp_config.mcp_oauth_callback_url.as_deref(),
-            http_client,
-        )
-        .await
-        .map_err(|err| internal_error(format!("failed to login to MCP server '{name}': {err}")))?;
-        let authorization_url = handle.authorization_url().to_string();
-        let login_id = uuid::Uuid::new_v4().to_string();
-        let notification_login_id = login_id.clone();
-        let notification_name = name.clone();
-        let notification_thread_id = thread_id;
-        let outgoing = Arc::clone(&self.outgoing);
-
-        tokio::spawn(async move {
-            let (success, error) = match handle.wait().await {
-                Ok(()) => (true, None),
-                Err(err) => (false, Some(err.to_string())),
-            };
-
-            let notification = ServerNotification::McpServerOauthLoginCompleted(
-                McpServerOauthLoginCompletedNotification {
-                    name: notification_name,
-                    login_id: Some(notification_login_id),
-                    thread_id: notification_thread_id,
-                    success,
-                    error,
-                },
-            );
-            outgoing.send_server_notification(notification).await;
-        });
-
-        Ok(McpServerOauthLoginResponse { authorization_url, login_id: Some(login_id) })
-    }
-
     async fn list_mcp_server_status(
         &self,
         request_id: &ConnectionRequestId,
@@ -318,7 +172,6 @@ impl McpRequestProcessor {
             }
         };
         let mcp_manager = self.thread_manager.mcp_manager();
-        let codex_apps_tools_cache = mcp_manager.codex_apps_tools_cache();
         let auth_changes = self.auth_manager.auth_change_receiver();
         let auth = self.auth_manager.auth().await;
         // Reuse is limited to an anonymous, live status channel with no credential
@@ -345,9 +198,7 @@ impl McpRequestProcessor {
             request_id.request_id.to_string(),
             params,
             mcp_config,
-            auth,
             runtime_context,
-            codex_apps_tools_cache,
             status_request,
         )
         .await
@@ -358,16 +209,14 @@ impl McpRequestProcessor {
         request_id: String,
         params: ListMcpServerStatusParams,
         mcp_config: codex_mcp::McpConfig,
-        auth: Option<CodexAuth>,
         runtime_context: McpRuntimeContext,
-        codex_apps_tools_cache: codex_mcp::CodexAppsToolsCache,
         status_request: Option<McpStatusSessionRequest>,
     ) -> Result<ListMcpServerStatusResponse, JSONRPCErrorError> {
         let detail = match params.detail.unwrap_or(McpServerStatusDetail::Full) {
             McpServerStatusDetail::Full => McpSnapshotDetail::Full,
-            McpServerStatusDetail::ToolsAndAuthOnly => McpSnapshotDetail::ToolsAndAuthOnly,
+            McpServerStatusDetail::ToolsOnly => McpSnapshotDetail::ToolsOnly,
         };
-        let mut server_names = codex_mcp::effective_mcp_servers(&mcp_config, auth.as_ref())
+        let mut server_names = codex_mcp::configured_mcp_servers(&mcp_config)
             .into_keys()
             .collect::<Vec<_>>();
         server_names.sort();
@@ -397,17 +246,14 @@ impl McpRequestProcessor {
                 &mcp_config,
                 request_id,
                 runtime_context,
-                codex_apps_tools_cache,
                 detail,
                 &selected_server_names,
                 request,
             ).await,
             None => collect_mcp_server_status_snapshot_for_servers_with_detail(
                 &mcp_config,
-                auth.as_ref(),
                 request_id,
                 runtime_context,
-                codex_apps_tools_cache,
                 detail,
                 &selected_server_names,
             ).await,
@@ -420,8 +266,6 @@ impl McpRequestProcessor {
             mut resource_templates,
             tool_errors,
             resource_errors,
-            mut auth_statuses,
-            mut auth_errors,
             server_names: _,
         } = snapshot;
 
@@ -451,11 +295,6 @@ impl McpRequestProcessor {
                 resources: resources.remove(name).unwrap_or_default(),
                 resource_templates: resource_templates.remove(name).unwrap_or_default(),
                 resource_errors: resource_errors_by_server.remove(name).unwrap_or_default(),
-                auth_status: auth_statuses
-                    .remove(name)
-                    .unwrap_or(CoreMcpAuthStatus::Unsupported)
-                    .into(),
-                auth_error: auth_errors.remove(name).map(str::to_owned),
             })
             .collect();
 
@@ -487,8 +326,6 @@ impl McpRequestProcessor {
         let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
         let mcp_manager = self.thread_manager.mcp_manager();
         let mcp_config = mcp_manager.runtime_config(&config).await;
-        let codex_apps_tools_cache = mcp_manager.codex_apps_tools_cache();
-        let auth = self.auth_manager.auth().await;
         let environment_manager = self.thread_manager.environment_manager();
         // This threadless resource-read path has no turn cwd or turn-selected
         // environment. Use config cwd only as the local stdio fallback; named
@@ -498,9 +335,7 @@ impl McpRequestProcessor {
 
         let result = read_mcp_resource_without_thread(
             &mcp_config,
-            auth.as_ref(),
             runtime_context,
-            codex_apps_tools_cache,
             &server,
             &uri,
         )

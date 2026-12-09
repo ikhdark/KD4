@@ -675,8 +675,8 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
     {
         reasons.insert("incomplete_clock_or_activity_coverage");
     }
-    // Stream retries and transport fallbacks record one row per physical
-    // attempt under their generation's index. Bind each generation to its rows
+    // Stream retries record one row per physical attempt under their
+    // generation's index. Bind each generation to its rows
     // in record order instead of comparing rows with logical generations.
     let mut generations = BTreeMap::<u32, Vec<&codex_protocol::protocol::TurnTimingModelRequest>>::new();
     let mut request_ids = BTreeSet::new();

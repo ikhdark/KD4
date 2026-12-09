@@ -41,7 +41,6 @@ impl Default for ViewImageHandler {
         Self {
             options: ViewImageToolOptions {
                 can_request_original_image_detail: false,
-                include_environment_id: false,
             },
         }
     }
@@ -57,10 +56,9 @@ const VIEW_IMAGE_UNSUPPORTED_MESSAGE: &str =
     "view_image is not allowed because you do not support image inputs";
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ViewImageArgs {
     path: String,
-    #[serde(default)]
-    environment_id: Option<String>,
     detail: Option<String>,
 }
 
@@ -147,11 +145,7 @@ impl ViewImageHandler {
             }
         };
 
-        let ViewImageArgs {
-            path,
-            environment_id,
-            detail,
-        } = parse_arguments(&arguments)?;
+        let ViewImageArgs { path, detail } = parse_arguments(&arguments)?;
         // `high` is the explicit spelling of the default resized path.
         // Other string values remain invalid rather than being silently reinterpreted.
         let detail = match detail.as_deref() {
@@ -180,7 +174,6 @@ impl ViewImageHandler {
 
         let Some(turn_environment) = wait_for_tool_environment(
             &step_context.environments,
-            environment_id.as_deref(),
             &cancellation_token,
         )
         .await?
@@ -196,10 +189,7 @@ impl ViewImageHandler {
             ))
         })?;
         let model_visible_path = path_uri.inferred_native_path_string();
-        let sandbox = turn.file_system_sandbox_context(
-            /*additional_permissions*/ None,
-            turn_environment.cwd(),
-        );
+        let sandbox = codex_file_system::FileSystemSandboxContext::default();
         let fs = turn_environment.environment.get_filesystem();
 
         let metadata = fs

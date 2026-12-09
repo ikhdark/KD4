@@ -53,7 +53,7 @@ impl FeedbackDiagnostics {
             .collect::<Vec<_>>();
         if !proxy_details.is_empty() {
             diagnostics.push(FeedbackDiagnostic {
-                headline: "Proxy environment variables are set and may affect connectivity."
+                headline: "Proxy environment variables are set but do not configure Codex system routing."
                     .to_string(),
                 details: proxy_details,
             });

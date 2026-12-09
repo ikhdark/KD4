@@ -13,8 +13,6 @@ use super::UnifiedExecContext;
 use super::UnifiedExecError;
 use super::head_tail_buffer::split_valid_utf8_prefix_with_max;
 use super::process::ProcessOutputChunk;
-use super::process::ProcessOutputEvent;
-use super::process::ProcessOutputGap;
 use super::process::UnifiedExecProcess;
 use super::process_manager::BackgroundTerminalAppend;
 use crate::exec::EXEC_OUTPUT_DELTA_CAP_NOTICE;
@@ -200,7 +198,7 @@ pub(crate) fn start_streaming_output(
                             }
                         };
 
-                        process_output_event(
+                        process_chunk(
                             &mut pending,
                             &call_id,
                             &session_ref,
@@ -564,7 +562,7 @@ pub(super) fn spawn_exit_watcher(
                 let mut artifact = process.try_raw_output_artifact();
                 if output.streams_are_exact
                     && let Some(proof) = crate::validation_task::retain_compilation_success(
-                        &session_ref, &turn_ref, &call_id, environment, &cwd, &output,
+                        &session_ref, &turn_ref, &call_id, environment, &output,
                         &mut artifact, Some(process.incarnation()), duration, Some(targets),
                         || process.native_validation_passed(),
                     ).await
@@ -615,7 +613,7 @@ pub(super) fn spawn_exit_watcher(
 
 #[allow(clippy::too_many_arguments)]
 async fn drain_queued_output(
-    receiver: &mut tokio::sync::broadcast::Receiver<ProcessOutputEvent>,
+    receiver: &mut tokio::sync::broadcast::Receiver<ProcessOutputChunk>,
     pending: &mut PendingOutput,
     call_id: &str,
     session_ref: &Arc<Session>,
@@ -627,7 +625,7 @@ async fn drain_queued_output(
     loop {
         match receiver.try_recv() {
             Ok(chunk) => {
-                process_output_event(
+                process_chunk(
                     pending,
                     call_id,
                     session_ref,
@@ -684,53 +682,6 @@ async fn handle_lagged_output(
         &lagged_output_marker(skipped),
     )
     .await;
-}
-
-async fn process_output_event(
-    pending: &mut PendingOutput,
-    call_id: &str,
-    session_ref: &Arc<Session>,
-    turn_ref: &Arc<TurnContext>,
-    emitted_deltas: &OutputDeltaLimiter,
-    event: ProcessOutputEvent,
-) {
-    match event {
-        ProcessOutputEvent::Chunk(chunk) => {
-            process_chunk(
-                pending,
-                call_id,
-                session_ref,
-                turn_ref,
-                emitted_deltas,
-                chunk,
-            )
-            .await;
-        }
-        ProcessOutputEvent::Gap(ProcessOutputGap::Evicted(skipped)) => {
-            handle_lagged_output(
-                skipped,
-                pending,
-                call_id,
-                session_ref,
-                turn_ref,
-                emitted_deltas,
-            )
-            .await;
-        }
-        ProcessOutputEvent::Gap(ProcessOutputGap::Capture(stream)) => {
-            // A producer capture loss affects only its tagged stream. Another
-            // pipe may still complete a scalar split over its own chunks.
-            flush_gap_tail(
-                pending,
-                call_id,
-                session_ref,
-                turn_ref,
-                emitted_deltas,
-                stream,
-            )
-            .await;
-        }
-    }
 }
 
 async fn flush_gap_tail(
@@ -918,11 +869,10 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     // The delta relay can finish its grace window before the pipe reader reaches EOF.
     // Only the process-owned reader can attest that capture has drained.
     let output_drained = process.output_is_closed();
-    let sandbox_denied = process.sandbox_denied();
     let failure_cause = failure_cause.or_else(|| process.failure_message());
     let streams_are_exact = snapshot.streams_are_exact && !tty;
-    let search_no_match = !sandbox_denied
-        && crate::tools::context::ExecCommandToolOutput::classified_search_no_match_is_success(
+    let search_no_match =
+        crate::tools::context::ExecCommandToolOutput::classified_search_no_match_is_success(
             classified_search,
             exit_code,
             failure_cause.as_deref(),
@@ -947,7 +897,7 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         decoding_lossy: false,
         display_reduced: false,
         search_no_match,
-        sandbox_denied: sandbox_denied.then_some(true),
+        sandbox_denied: None,
         failure_cause,
         // Preserve a readable partial command-log locator too. Recovery
         // still reports incomplete capture; the id is not a completeness claim.
@@ -978,7 +928,7 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
                 process.session_capabilities(tty).incarnation,
                 exit_code,
                 metadata.failure_cause.as_deref(),
-                sandbox_denied,
+                false,
                 search_no_match,
                 process_exited,
                 output_drained,
@@ -986,15 +936,12 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
             )
             .await;
         if process_exited && output_drained {
-            let mut signal = serde_json::json!({"outcome": if !sandbox_denied
-                && metadata.failure_cause.is_none()
+            let mut signal = serde_json::json!({"outcome": if metadata.failure_cause.is_none()
                 && (exit_code == Some(0) || search_no_match) { "success" } else { "failure" }});
-            if !sandbox_denied {
-                let validation = process.validation();
-                crate::tools::context::attach_command_validation(&mut signal,
-                    snapshot.aggregated_output.as_slice(),
-                    validation.as_ref(), exit_code, true);
-            }
+            let validation = process.validation();
+            crate::tools::context::attach_command_validation(&mut signal,
+                snapshot.aggregated_output.as_slice(),
+                validation.as_ref(), exit_code, true);
             session_ref.services.command_execution.retain_terminal_validation_signal(
                 process_id, parent, process.session_capabilities(tty).incarnation, signal).await;
         }
@@ -1029,11 +976,6 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     }
     if let Some(failure) = &metadata.failure_cause {
         formatted_output = append_failure_message(formatted_output, failure);
-    }
-    if sandbox_denied {
-        formatted_output = append_failure_message(
-            formatted_output, &crate::tools::context::executor_sandbox_denial_failure().message,
-        );
     }
     let mut event_ctx = ToolEventCtx::new(
         session_ref.as_ref(),

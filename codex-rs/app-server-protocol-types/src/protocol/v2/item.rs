@@ -20,8 +20,8 @@ use codex_protocol::items::AgentMessageContent as CoreAgentMessageContent;
 use codex_protocol::items::CollabAgentTool as CoreCollabAgentTool;
 use codex_protocol::items::CollabAgentToolCallStatus as CoreCollabAgentToolCallStatus;
 use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
+pub use codex_protocol::items::ContextCompactionStatus;
 use codex_protocol::items::DynamicToolCallStatus as CoreDynamicToolCallStatus;
-use codex_protocol::items::HistoricalAgentCompletion as CoreHistoricalAgentCompletion;
 use codex_protocol::items::McpToolCallStatus as CoreMcpToolCallStatus;
 use codex_protocol::items::TurnItem as CoreTurnItem;
 
@@ -32,8 +32,6 @@ use codex_protocol::parse_command::ParsedCommand as CoreParsedCommand;
 use codex_protocol::protocol::AgentStatus as CoreAgentStatus;
 use codex_protocol::protocol::ExecCommandSource as CoreExecCommandSource;
 use codex_protocol::protocol::ExecCommandStatus as CoreExecCommandStatus;
-use codex_protocol::protocol::LegacyTaskCompletionGate as CoreLegacyTaskCompletionGate;
-use codex_protocol::protocol::LegacyTaskCompletionStatus as CoreLegacyTaskCompletionStatus;
 use codex_protocol::protocol::PatchApplyStatus as CorePatchApplyStatus;
 use codex_protocol::protocol::ReviewDecision as CoreReviewDecision;
 use codex_protocol::protocol::SubAgentActivityKind as CoreSubAgentActivityKind;
@@ -191,11 +189,9 @@ pub enum ThreadItem {
     },
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
-    /// Proposed plan item content. The completed plan item is
-    /// authoritative and may not match the concatenation of `PlanDelta` text.
-    Plan {
+    /// A historical tool item whose payload was intentionally omitted.
+    OmittedTool {
         id: String,
-        text: String,
     },
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
@@ -210,9 +206,6 @@ pub enum ThreadItem {
     #[ts(rename_all = "camelCase")]
     CommandExecution {
         id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        environment: Option<codex_protocol::items::EnvironmentProvenance>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         output_metadata: Option<codex_protocol::items::CommandExecutionOutputMetadata>,
@@ -233,7 +226,7 @@ pub enum ThreadItem {
         #[ts(optional)]
         parent_call_id: Option<String>,
         /// Stable code-mode cell that issued the nested command.
-        #[serde(default, alias = "cellId", skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         parent_cell_id: Option<String>,
         /// Runtime invocation id within the owning code-mode cell.
@@ -267,9 +260,6 @@ pub enum ThreadItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         effects: Option<codex_protocol::items::FileChangeEffects>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        environment: Option<codex_protocol::items::EnvironmentProvenance>,
         changes: Vec<FileUpdateChange>,
         status: PatchApplyStatus,
     },
@@ -347,9 +337,6 @@ pub enum ThreadItem {
     #[ts(rename_all = "camelCase")]
     ImageView {
         id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        environment: Option<codex_protocol::items::EnvironmentProvenance>,
         path: LegacyAppPathString,
     },
     #[serde(rename_all = "camelCase")]
@@ -377,6 +364,7 @@ pub enum ThreadItem {
     #[ts(rename_all = "camelCase")]
     ContextCompaction {
         id: String,
+        status: ContextCompactionStatus,
         /// Active context tokens before the replacement.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(range(min = 0))]
@@ -447,7 +435,7 @@ impl ThreadItem {
             ThreadItem::UserMessage { id, .. }
             | ThreadItem::HookPrompt { id, .. }
             | ThreadItem::AgentMessage { id, .. }
-            | ThreadItem::Plan { id, .. }
+            | ThreadItem::OmittedTool { id }
             | ThreadItem::Reasoning { id, .. }
             | ThreadItem::CommandExecution { id, .. }
             | ThreadItem::FileChange { id, .. }
@@ -468,23 +456,6 @@ impl ThreadItem {
 
 
 #[doc(hidden)]
-pub fn web_search_action_from_core(
-    value: codex_protocol::models::WebSearchAction,
-) -> WebSearchAction {
-    match value {
-        codex_protocol::models::WebSearchAction::Search { query, queries } => {
-            WebSearchAction::Search { query, queries }
-        }
-        codex_protocol::models::WebSearchAction::OpenPage { url } => {
-            WebSearchAction::OpenPage { url }
-        }
-        codex_protocol::models::WebSearchAction::FindInPage { url, pattern } => {
-            WebSearchAction::FindInPage { url, pattern }
-        }
-        codex_protocol::models::WebSearchAction::Other => WebSearchAction::Other,
-    }
-}
-
 impl From<CoreTurnItem> for ThreadItem {
     fn from(value: CoreTurnItem) -> Self {
         match value {
@@ -520,10 +491,6 @@ impl From<CoreTurnItem> for ThreadItem {
                     interruption: agent.interruption,
                 }
             }
-            CoreTurnItem::Plan(plan) => ThreadItem::Plan {
-                id: plan.id,
-                text: plan.text,
-            },
             CoreTurnItem::Reasoning(reasoning) => ThreadItem::Reasoning {
                 id: reasoning.id,
                 summary: reasoning.summary_text,
@@ -531,7 +498,6 @@ impl From<CoreTurnItem> for ThreadItem {
             },
             CoreTurnItem::CommandExecution(command) => ThreadItem::CommandExecution {
                 id: command.id,
-                environment: command.environment,
                 output_metadata: command.output_metadata,
                 stdout: command.stdout,
                 stderr: command.stderr,
@@ -572,7 +538,6 @@ impl From<CoreTurnItem> for ThreadItem {
                     .and_then(|duration| i64::try_from(duration.as_millis()).ok()),
             },
             CoreTurnItem::CollabAgentToolCall(call) => {
-                let mut historical = call.historical_agent_completions.unwrap_or_default();
                 ThreadItem::CollabAgentToolCall {
                     id: call.id,
                     tool: call.tool.into(),
@@ -589,14 +554,7 @@ impl From<CoreTurnItem> for ThreadItem {
                     agents_states: call
                         .agents_states
                         .into_iter()
-                        .map(|(thread_id, status)| {
-                            let state = CollabAgentState::from(status);
-                            let state = match historical.remove(&thread_id) {
-                                Some(completion) => state.with_historical_completion(completion),
-                                None => state,
-                            };
-                            (thread_id.to_string(), state)
-                        })
+                        .map(|(thread_id, status)| (thread_id.to_string(), CollabAgentState::from(status)))
                         .collect(),
                 }
             }
@@ -606,16 +564,8 @@ impl From<CoreTurnItem> for ThreadItem {
                 agent_thread_id: activity.agent_thread_id.to_string(),
                 agent_path: String::from(activity.agent_path),
             },
-            CoreTurnItem::WebSearch(search) => ThreadItem::WebSearch(WebSearchItem {
-                id: search.id,
-                query: search.query,
-                action: Some(web_search_action_from_core(search.action)),
-                status: search.status,
-                error: None,
-            }),
             CoreTurnItem::ImageView(image) => ThreadItem::ImageView {
                 id: image.id,
-                environment: image.environment,
                 path: image.path.into(),
             },
             CoreTurnItem::Sleep(sleep) => ThreadItem::Sleep {
@@ -648,7 +598,6 @@ impl From<CoreTurnItem> for ThreadItem {
             CoreTurnItem::FileChange(file_change) => ThreadItem::FileChange {
                 id: file_change.id,
                 effects: file_change.effects,
-                environment: file_change.environment,
                 changes: convert_patch_changes(&file_change.changes),
                 status: file_change
                     .status
@@ -684,6 +633,7 @@ impl From<CoreTurnItem> for ThreadItem {
             }
             CoreTurnItem::ContextCompaction(compaction) => ThreadItem::ContextCompaction {
                 id: compaction.id,
+                status: compaction.status,
                 tokens_before: compaction.tokens_before,
                 tokens_after: compaction.tokens_after,
                 omitted_image_count: compaction.omitted_image_count,
@@ -835,6 +785,8 @@ impl From<CoreDynamicToolCallStatus> for DynamicToolCallStatus {
             CoreDynamicToolCallStatus::InProgress => Self::InProgress,
             CoreDynamicToolCallStatus::Completed => Self::Completed,
             CoreDynamicToolCallStatus::Failed => Self::Failed,
+            CoreDynamicToolCallStatus::Cancelled => Self::Cancelled,
+            CoreDynamicToolCallStatus::Unknown => Self::Unknown,
         }
     }
 }
@@ -855,6 +807,8 @@ pub enum DynamicToolCallStatus {
     InProgress,
     Completed,
     Failed,
+    Cancelled,
+    Unknown,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
@@ -924,10 +878,6 @@ pub enum CollabAgentStatus {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct CollabAgentState {
-    /// Recorded v1 gate result, independent of the execution lifecycle status.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub completion: Option<HistoricalTaskCompletionGate>,
     /// Execution scheduling cause, independent of lifecycle and task acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -942,76 +892,6 @@ pub struct CollabAgentState {
     pub last_agent_message: Option<String>,
 }
 
-/// Disposition of the retired v1 task completion gate.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum HistoricalTaskCompletionStatus {
-    Passed,
-    Partial,
-    Blocked,
-}
-
-/// Historical diagnostics, not a live acceptance decision.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct HistoricalTaskCompletionGate {
-    pub status: HistoricalTaskCompletionStatus,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reasons: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub evidence_path: Option<String>,
-}
-
-impl From<CoreLegacyTaskCompletionGate> for HistoricalTaskCompletionGate {
-    fn from(value: CoreLegacyTaskCompletionGate) -> Self {
-        Self {
-            status: match value.status {
-                CoreLegacyTaskCompletionStatus::Passed => HistoricalTaskCompletionStatus::Passed,
-                CoreLegacyTaskCompletionStatus::Partial => HistoricalTaskCompletionStatus::Partial,
-                CoreLegacyTaskCompletionStatus::Blocked => HistoricalTaskCompletionStatus::Blocked,
-            },
-            reasons: value.reasons,
-            evidence_path: value.evidence_path,
-        }
-    }
-}
-
-impl CollabAgentState {
-    fn with_historical_completion(mut self, completion: CoreHistoricalAgentCompletion) -> Self {
-        // V1 derived the lifecycle and error string from this same wrapper.
-        // A matching error needs the archived result and text because the
-        // normalized Errored status carries neither. Otherwise current state wins.
-        if self.status == CollabAgentStatus::Errored
-            && self.message.as_deref() == completion.error.as_deref()
-        {
-            self.surfaced_result = completion.surfaced_result;
-            self.last_agent_message = completion.last_agent_message;
-        }
-        self.completion = Some(completion.completion.into());
-        self
-    }
-}
-
-impl From<CoreHistoricalAgentCompletion> for CollabAgentState {
-    fn from(value: CoreHistoricalAgentCompletion) -> Self {
-        Self {
-            completion: Some(value.completion.into()),
-            stop_cause: None,
-            status: if value.error.is_some() {
-                CollabAgentStatus::Errored
-            } else {
-                CollabAgentStatus::Completed
-            },
-            message: value.error.or_else(|| value.last_agent_message.clone()),
-            surfaced_result: value.surfaced_result,
-            last_agent_message: value.last_agent_message,
-        }
-    }
-}
-
 impl From<CoreAgentStatus> for CollabAgentState {
     fn from(value: CoreAgentStatus) -> Self {
         match value {
@@ -1019,7 +899,6 @@ impl From<CoreAgentStatus> for CollabAgentState {
                 last_agent_message,
                 stop_cause,
             } => Self {
-                completion: None,
                 stop_cause: Some(stop_cause),
                 status: CollabAgentStatus::Completed,
                 message: last_agent_message.clone(),
@@ -1027,7 +906,6 @@ impl From<CoreAgentStatus> for CollabAgentState {
                 last_agent_message,
             },
             CoreAgentStatus::PendingInit => Self {
-                completion: None,
                 stop_cause: None,
                 status: CollabAgentStatus::PendingInit,
                 message: None,
@@ -1035,7 +913,6 @@ impl From<CoreAgentStatus> for CollabAgentState {
                 last_agent_message: None,
             },
             CoreAgentStatus::Running => Self {
-                completion: None,
                 stop_cause: None,
                 status: CollabAgentStatus::Running,
                 message: None,
@@ -1043,7 +920,6 @@ impl From<CoreAgentStatus> for CollabAgentState {
                 last_agent_message: None,
             },
             CoreAgentStatus::Interrupted => Self {
-                completion: None,
                 stop_cause: None,
                 status: CollabAgentStatus::Interrupted,
                 message: None,
@@ -1056,7 +932,6 @@ impl From<CoreAgentStatus> for CollabAgentState {
                     status: CollabAgentStatus::Completed,
                     message,
                     surfaced_result: None,
-                    completion: None,
                     stop_cause: None,
                     last_agent_message,
                 }
@@ -1070,13 +945,11 @@ impl From<CoreAgentStatus> for CollabAgentState {
                     status: CollabAgentStatus::Completed,
                     message,
                     surfaced_result: Some(surfaced_result),
-                    completion: None,
                     stop_cause: None,
                     last_agent_message,
                 }
             }
             CoreAgentStatus::Errored(message) => Self {
-                completion: None,
                 stop_cause: None,
                 status: CollabAgentStatus::Errored,
                 message: Some(message),
@@ -1084,7 +957,6 @@ impl From<CoreAgentStatus> for CollabAgentState {
                 last_agent_message: None,
             },
             CoreAgentStatus::Shutdown => Self {
-                completion: None,
                 stop_cause: None,
                 status: CollabAgentStatus::Shutdown,
                 message: None,
@@ -1092,7 +964,6 @@ impl From<CoreAgentStatus> for CollabAgentState {
                 last_agent_message: None,
             },
             CoreAgentStatus::NotFound => Self {
-                completion: None,
                 stop_cause: None,
                 status: CollabAgentStatus::NotFound,
                 message: None,
@@ -1163,18 +1034,6 @@ pub struct AgentMessageDeltaNotification {
     /// Active-prefix replay is not newly generated output.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replayed: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-/// Proposed plan streaming deltas for plan items. Clients should
-/// not assume concatenated deltas match the completed plan item content.
-pub struct PlanDeltaNotification {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub item_id: String,
-    pub delta: String,
 }
 
 // The v2 wire contract exposes indexes as JavaScript numbers. Keep the
@@ -1301,9 +1160,6 @@ pub struct CommandExecutionRequestApprovalParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub approval_id: Option<String>,
-    /// Environment in which the command will run.
-    #[serde(default)]
-    pub environment_id: Option<String>,
     /// Optional explanatory reason (e.g. request for network access).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]

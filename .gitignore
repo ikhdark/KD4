@@ -25,9 +25,6 @@ node_modules
 !/third_party/h3-quinn/README.md
 !/third_party/h3-quinn/src/
 !/third_party/transport-forks.txt
-# The workspace's pinned Smithy TLS client supports buffered CONNECT.
-!/third_party/aws-smithy-http-client/
-/third_party/aws-smithy-http-client/target/
 # Retain the SOCKS regression module referenced by the vendored library.
 !/third_party/hyper-util/
 /third_party/hyper-util/*
@@ -52,7 +49,6 @@ node_modules
 /third_party/arrayvec/Cargo.lock
 !/third_party/aho-corasick/
 /third_party/aho-corasick/Cargo.lock
-!/third_party/age/
 !/third_party/allocative/
 !/third_party/allocator-api2/
 !/third_party/annotate-snippets/
@@ -63,13 +59,9 @@ node_modules
 /third_party/allocative/Cargo.toml.orig
 !/third_party/anstyle-query/
 !/third_party/anstyle-wincon/
-!/third_party/aead-0.5.2/
-!/third_party/aead-0.6.1/
-!/third_party/aes-0.9.4/
 !/third_party/async-broadcast/
 !/third_party/async-channel/
 !/third_party/async-executor/
-!/third_party/age-core-0.13.0/
 !/third_party/ahash-0.8.12/
 !/third_party/allocative_derive-0.3.6/
 !/third_party/atoi/
@@ -81,7 +73,6 @@ node_modules
 !/third_party/atomic/
 !/third_party/lock_free_hashtable/
 !/third_party/bm25/
-!/third_party/eventsource-stream/
 !/third_party/flate2/
 !/third_party/mp4parse/
 /third_party/mp4parse/Cargo.lock

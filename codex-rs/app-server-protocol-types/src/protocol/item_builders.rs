@@ -1,27 +1,9 @@
-//! Shared builders for app-server [`ThreadItem`] values derived from compatibility events.
-//!
-//! Most live tool items now come from first-class core `ItemStarted` / `ItemCompleted` events.
-//! These builders remain for approval flows, rebuilt legacy history, and other pre-execution
-//! paths where the underlying tool has not started or never starts at all.
-//!
-//! Keeping these builders in one place is useful for two reasons:
-//! - Live notifications and rebuilt `thread/read` history both need to construct the same
-//!   synthetic items, so sharing the logic avoids drift between those paths.
-//! - The projection is presentation-specific. Core protocol events stay generic, while the
-//!   app-server protocol decides how to surface those events as `ThreadItem`s for clients.
+//! Shared app-server item projections.
 use crate::protocol::v2::CommandAction;
-use crate::protocol::v2::CommandExecutionStatus;
 use crate::protocol::v2::FileUpdateChange;
-use crate::protocol::v2::PatchApplyStatus;
 use crate::protocol::v2::PatchChangeKind;
-use crate::protocol::v2::ThreadItem;
 use codex_protocol::parse_command::ParsedCommand;
-use codex_protocol::protocol::ApplyPatchApprovalRequestEvent;
-use codex_protocol::protocol::ExecCommandBeginEvent;
-use codex_protocol::protocol::ExecCommandEndEvent;
 use codex_protocol::protocol::FileChange;
-use codex_protocol::protocol::PatchApplyBeginEvent;
-use codex_protocol::protocol::PatchApplyEndEvent;
 use codex_protocol::protocol::ReviewOutputEvent;
 use codex_protocol::review_format::REVIEW_FALLBACK_MESSAGE;
 use codex_protocol::review_format::render_review_output_text;
@@ -39,93 +21,6 @@ pub fn review_output_text(output: Option<&ReviewOutputEvent>) -> String {
     output
         .map(render_review_output_text)
         .unwrap_or_else(|| REVIEW_FALLBACK_MESSAGE.to_string())
-}
-
-pub fn build_file_change_approval_request_item(
-    payload: &ApplyPatchApprovalRequestEvent,
-) -> ThreadItem {
-    ThreadItem::FileChange {
-        effects: None,
-        environment: None,
-        id: payload.call_id.clone(),
-        changes: convert_patch_changes(&payload.changes),
-        status: PatchApplyStatus::InProgress,
-    }
-}
-
-pub fn build_file_change_begin_item(payload: &PatchApplyBeginEvent) -> ThreadItem {
-    ThreadItem::FileChange {
-        effects: None,
-        environment: payload.environment.clone(),
-        id: payload.call_id.clone(),
-        changes: convert_patch_changes(&payload.changes),
-        status: PatchApplyStatus::InProgress,
-    }
-}
-
-pub fn build_file_change_end_item(payload: &PatchApplyEndEvent) -> ThreadItem {
-    ThreadItem::FileChange {
-        effects: None,
-        environment: payload.environment.clone(),
-        id: payload.call_id.clone(),
-        changes: convert_patch_changes(&payload.changes),
-        status: (&payload.status).into(),
-    }
-}
-
-pub fn build_command_execution_begin_item(payload: &ExecCommandBeginEvent) -> ThreadItem {
-    let command_actions = command_actions_for_path_uri(&payload.parsed_cmd, &payload.cwd);
-    ThreadItem::CommandExecution {
-        environment: payload.environment.clone(),
-        output_metadata: None,
-        stdout: None,
-        stderr: None,
-        id: payload.call_id.clone(),
-        command: command_display_string_for_path_uri(&payload.command, &payload.cwd),
-        cwd: payload.cwd.clone().into(),
-        process_id: payload.process_id.clone(),
-        parent_call_id: None,
-        parent_cell_id: None,
-        runtime_tool_call_id: None,
-        execution_id: None,
-        source: payload.source.into(),
-        status: CommandExecutionStatus::InProgress,
-        command_actions,
-        aggregated_output: None,
-        exit_code: None,
-        duration_ms: None,
-    }
-}
-
-pub fn build_command_execution_end_item(payload: &ExecCommandEndEvent) -> ThreadItem {
-    let aggregated_output = if payload.aggregated_output.is_empty() {
-        None
-    } else {
-        Some(payload.aggregated_output.clone())
-    };
-    let duration_ms = i64::try_from(payload.duration.as_millis()).unwrap_or(i64::MAX);
-    let command_actions = command_actions_for_path_uri(&payload.parsed_cmd, &payload.cwd);
-
-    ThreadItem::CommandExecution {
-        environment: payload.environment.clone(),
-        output_metadata: payload.output_metadata.clone(),
-        stdout: Some(payload.stdout.clone()),
-        stderr: Some(payload.stderr.clone()),
-        id: payload.call_id.clone(),
-        command: command_display_string_for_path_uri(&payload.command, &payload.cwd),
-        cwd: payload.cwd.clone().into(),
-        process_id: payload.process_id.clone(),
-        parent_call_id: None,
-        parent_cell_id: None,
-        runtime_tool_call_id: None,
-        execution_id: None,
-        source: payload.source.into(),
-        status: (&payload.status).into(),
-        command_actions,
-        aggregated_output,
-        exit_code: payload.exit_code,
-        duration_ms: Some(duration_ms),
-    }
 }
 
 /// Format argv for app-server command presentation without changing execution semantics.

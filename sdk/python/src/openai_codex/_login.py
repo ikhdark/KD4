@@ -164,6 +164,7 @@ async def async_start_device_code_login(
 
     return await owner._client._run_sync(start, on_cancel=lambda handle: handle.close())
 
+
 @dataclass(slots=True)
 class ChatgptLoginHandle:
     """Live browser-login attempt returned by `Codex.login_chatgpt()`."""

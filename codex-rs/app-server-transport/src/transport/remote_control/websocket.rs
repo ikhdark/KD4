@@ -2020,7 +2020,6 @@ impl RemoteControlWebsocket {
                         // authoritative identity, not another usable token snapshot.
                         self.auth_manager.policy_auth_snapshot().ok()
                             .and_then(|(_, auth)| auth)
-                            .filter(|auth| auth.uses_codex_backend())
                             .and_then(|auth| auth.get_account_id())
                     }
                 };

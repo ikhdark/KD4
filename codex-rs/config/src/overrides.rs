@@ -1,6 +1,5 @@
 use crate::merge::is_multi_agent_v2_feature_path;
 use crate::merge::merge_owned_toml_values;
-use crate::merge::normalize_multi_agent_v2_feature_value;
 use toml::Value as TomlValue;
 
 pub(crate) fn default_empty_table() -> TomlValue {
@@ -51,7 +50,6 @@ fn apply_toml_override(root: &mut TomlValue, path: &str, value: TomlValue) -> st
     let mut current = root;
 
     for (index, segment) in segments.iter().enumerate() {
-        normalize_multi_agent_v2_feature_value(&segments[..index], current);
         let is_last = index + 1 == segments.len();
 
         if is_last {
@@ -62,31 +60,20 @@ fn apply_toml_override(root: &mut TomlValue, path: &str, value: TomlValue) -> st
                         && let TomlValue::Table(replacement) = &mut value
                         && matches!(
                             (existing.get("multi_agent_v2"), replacement.get("multi_agent_v2")),
-                            (Some(TomlValue::Table(_)), Some(TomlValue::Boolean(_)))
-                                | (Some(TomlValue::Boolean(_)), Some(TomlValue::Table(_)))
-                                | (Some(TomlValue::Table(_)), Some(TomlValue::Table(_)))
+                            (Some(TomlValue::Table(_)), Some(TomlValue::Table(_)))
                         )
                         && let Some(mut feature) = existing.remove("multi_agent_v2")
-                        && let Some(mut overlay) = replacement.remove("multi_agent_v2")
+                        && let Some(overlay) = replacement.remove("multi_agent_v2")
                     {
                         // Replacing the container still replaces unrelated feature keys.
-                        let path = ["features", "multi_agent_v2"];
-                        normalize_multi_agent_v2_feature_value(&path, &mut feature);
-                        normalize_multi_agent_v2_feature_value(&path, &mut overlay);
                         merge_owned_toml_values(&mut feature, overlay);
                         replacement.insert("multi_agent_v2".to_string(), feature);
                     }
                     if is_multi_agent_v2_feature_path(&segments)
                         && let Some(existing) = table.get_mut(segment)
-                        && matches!(
-                            (&*existing, &value),
-                            (TomlValue::Table(_), TomlValue::Boolean(_))
-                                | (TomlValue::Boolean(_), TomlValue::Table(_))
-                                | (TomlValue::Table(_), TomlValue::Table(_))
-                        )
+                        && existing.is_table()
+                        && value.is_table()
                     {
-                        normalize_multi_agent_v2_feature_value(&segments, existing);
-                        normalize_multi_agent_v2_feature_value(&segments, &mut value);
                         merge_owned_toml_values(existing, value);
                         return Ok(());
                     }

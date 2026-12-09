@@ -22,6 +22,7 @@ use super::ThreadManager;
 use super::ThreadRequestProcessor;
 use super::ThreadStateManager;
 use super::ThreadStore;
+use codex_thread_store::LocalThreadStore;
 use super::TurnRequestProcessor;
 use super::TurnStartParams;
 use super::TurnSteerParams;
@@ -314,7 +315,6 @@ struct ReplacementReceipt {
 struct ReplacementDisposition {
     queued_submission_id: String,
     // Since version 1 this value has measured only superseded queue input.
-    #[serde(alias = "obsoleteModelRequestsPrevented")]
     pending_submissions_superseded: u8,
 }
 
@@ -1132,7 +1132,7 @@ pub(crate) struct ThreadQueueRequestProcessor {
     state_db: Option<StateDbHandle>,
     codex_home: PathBuf,
     thread_manager: Arc<ThreadManager>,
-    thread_store: Arc<dyn ThreadStore>,
+    thread_store: Arc<LocalThreadStore>,
     thread_state_manager: ThreadStateManager,
     outgoing: Arc<OutgoingMessageSender>,
     turn_processor: TurnRequestProcessor,
@@ -1419,14 +1419,10 @@ impl ThreadQueueRequestProcessor {
                 }
             }
         }
-        if let Some(metadata) = metadata.as_mut() {
-            self.ensure_indexed_thread_active(metadata).await?;
-        }
-        if metadata.is_none() {
-            let thread = loaded.ok_or_else(|| invalid_params("thread not found"))?;
-            if thread.rollout_path().is_none() {
-                return Err(invalid_params("ephemeral threads do not support queues").into());
-            }
+        if let Some(metadata) = metadata.as_ref() {
+            Self::ensure_indexed_thread_active(metadata)?;
+        } else if loaded.is_none() {
+            return Err(invalid_params("thread not found").into());
         }
         db.read_thread_queue(id).await.map_err(QueueAttemptError::database)
     }
@@ -1559,23 +1555,10 @@ impl ThreadQueueRequestProcessor {
         drop(evicted);
     }
 
-    async fn ensure_indexed_thread_active(
-        &self,
-        metadata: &mut codex_state::ThreadMetadata,
+    fn ensure_indexed_thread_active(
+        metadata: &codex_state::ThreadMetadata,
     ) -> Result<(), QueueAttemptError> {
-        let archived = if let Some(local_store) = self
-            .thread_store
-            .as_any()
-            .downcast_ref::<codex_thread_store::LocalThreadStore>()
-        {
-            local_store
-                .indexed_thread_is_archived(metadata)
-                .await
-                .map_err(QueueAttemptError::history)?
-        } else {
-            metadata.archived_at.is_some()
-        };
-        if archived {
+        if metadata.archived_at.is_some() {
             return Err(invalid_params("thread is archived").into());
         }
         Ok(())
@@ -1640,9 +1623,9 @@ impl ThreadQueueRequestProcessor {
         *queue = encoded_queue;
         let payload = payload?;
         let db = self.db()?;
-        if let Some(mut metadata) = db.get_thread(id).await.map_err(QueueAttemptError::database)? {
+        if let Some(metadata) = db.get_thread(id).await.map_err(QueueAttemptError::database)? {
             // Archive visibility may have changed since the queue was loaded.
-            self.ensure_indexed_thread_active(&mut metadata).await?;
+            Self::ensure_indexed_thread_active(&metadata)?;
         } else {
             let thread = self
                 .thread_manager
@@ -3166,7 +3149,6 @@ async fn publish_queue_change(
 }
 
 fn pending_input_outcome(items: &[RolloutItem], turn_id: &str) -> PendingInputOutcome {
-    use codex_app_server_protocol_types::ThreadItem;
     use codex_protocol::items::TurnItem;
 
     if !items.iter().any(|item| {
@@ -3179,15 +3161,13 @@ fn pending_input_outcome(items: &[RolloutItem], turn_id: &str) -> PendingInputOu
         };
     }
 
-    // Use the history reducer's exact suffix removal, including implicit
-    // user-turn boundaries and legacy mirrors, instead of counting lifecycle
-    // events. Removal alone is not evidence the pending input was recorded.
+    // Use the history reducer's exact suffix removal, including raw user
+    // boundaries, instead of counting lifecycle events. Removal alone is
+    // not evidence the pending input was recorded.
     let mut history = ThreadHistoryBuilder::new();
     let mut outcome = PendingInputOutcome::NotRecorded;
     let mut removed_owner = false;
-    let mut legacy_owner = None;
     for item in items {
-        legacy_owner = legacy_input_owner_after(legacy_owner, item);
         match item {
             RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_)) => {
                 let changes = history.handle_rollout_item_with_changes(item);
@@ -3196,18 +3176,6 @@ fn pending_input_outcome(items: &[RolloutItem], turn_id: &str) -> PendingInputOu
                     if outcome == PendingInputOutcome::Recorded {
                         outcome = PendingInputOutcome::RolledBack;
                     }
-                }
-            }
-            RolloutItem::EventMsg(EventMsg::UserMessage(_))
-                if legacy_owner == Some(turn_id)
-                    && history.has_active_turn() && history.active_turn_id() == Some(turn_id) =>
-            {
-                let changes = history.handle_rollout_item_with_changes(item);
-                if changes.changed_items.iter().any(|change| {
-                    change.turn_id == turn_id
-                        && matches!(&change.item, ThreadItem::UserMessage { .. })
-                }) {
-                    outcome = PendingInputOutcome::Recorded;
                 }
             }
             RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
@@ -3229,41 +3197,14 @@ fn pending_input_outcome(items: &[RolloutItem], turn_id: &str) -> PendingInputOu
 
 // A TurnStarted record alone says nothing about recoverable input ownership.
 fn pending_input_recorded(items: &[RolloutItem], turn_id: &str) -> bool {
-    let mut legacy_owner = None;
-    for item in items {
-        legacy_owner = legacy_input_owner_after(legacy_owner, item);
-        match item {
-            RolloutItem::EventMsg(EventMsg::UserMessage(_)) if legacy_owner == Some(turn_id) => {
-                return true;
-            }
+    items.iter().any(|item| {
+        matches!(
+            item,
             RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
                 if event.turn_id == turn_id
-                    && matches!(&event.item, codex_protocol::items::TurnItem::UserMessage(_)) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-// The history projection may keep an aborted turn open for late *scoped*
-// items. Unscoped user input cannot establish queue custody after a terminal
-// boundary, even when that turn remains the projection's current target.
-fn legacy_input_owner_after<'a>(
-    previous: Option<&'a str>,
-    item: &'a RolloutItem,
-) -> Option<&'a str> {
-    match item {
-        RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => Some(&event.turn_id),
-        RolloutItem::EventMsg(EventMsg::TurnComplete(event) | EventMsg::ImportedTurnClosed(event))
-            if previous == Some(event.turn_id.as_str()) => None,
-        RolloutItem::EventMsg(EventMsg::TurnAborted(event))
-            if event.turn_id.is_none() || event.turn_id.as_deref() == previous => None,
-        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_)) => None,
-        _ => previous,
-    }
+                    && matches!(&event.item, codex_protocol::items::TurnItem::UserMessage(_))
+        )
+    })
 }
 
 fn require_queue_revision(

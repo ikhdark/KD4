@@ -345,7 +345,7 @@ async fn restore_result(session: &Session, turn: &TurnContext) -> io::Result<()>
     let state = session.session_extension_data().get_or_init(State::default);
     turn.extension_data.get_or_init(|| TurnLedger(Arc::clone(&state)));
     state.loaded.get_or_try_init(|| async {
-        let Some(thread) = session.live_thread() else { return Ok(()); };
+        let thread = session.live_thread();
         // A transient persist/load error does not initialize the cell or
         // publish partial state. Once read, a malformed row remains blocking.
         let _journal = state.journal.lock().await;
@@ -375,9 +375,6 @@ async fn restore_result(session: &Session, turn: &TurnContext) -> io::Result<()>
 }
 
 async fn persist(session: &Session, record: &Record) -> io::Result<()> {
-    if session.live_thread().is_none() {
-        return Err(io::Error::other("managed-patch rollout evidence is no longer available"));
-    }
     let record = serde_json::to_value(record).map_err(io::Error::other)?;
     let mut observation = serde_json::Map::new();
     observation.insert(RECORD_KEY.into(), record);
@@ -615,11 +612,6 @@ pub(super) async fn register(
 ) -> io::Result<Option<Admission>> {
     if !managed(turn) || action.is_empty() {
         return Ok(None);
-    }
-    if turn.config.ephemeral || session.live_thread().is_none() {
-        return Err(io::Error::other(
-            "managed source publication requires a durable reconciliation journal; this session does not persist rollout evidence",
-        ));
     }
     restore_result(session, turn).await?;
     let state = turn.extension_data.get::<TurnLedger>()

@@ -51,10 +51,7 @@ pub use text_diagnostics::TextDiagnostics;
 pub use text_diagnostics::TextDiagnosticsScanner;
 
 use bytes::Bytes;
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::PermissionProfile;
-use codex_protocol::protocol::SandboxPolicy;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use futures::Stream;
 use futures::StreamExt;
@@ -652,61 +649,17 @@ pub struct FileSystemSandboxContext {
     pub cwd: Option<PathUri>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_roots: Vec<PathUri>,
-    pub windows_sandbox_level: WindowsSandboxLevel,
-    #[serde(default)]
-    pub windows_sandbox_private_desktop: bool,
 }
 
-impl FileSystemSandboxContext {
-    pub fn from_legacy_sandbox_policy(
-        _sandbox_policy: SandboxPolicy,
-        cwd: PathUri,
-    ) -> io::Result<Self> {
-        // Policy paths are compatibility metadata, not native IO inputs.
-        Ok(Self::from_permission_profile_with_cwd(
-            PermissionProfile::Disabled,
-            cwd,
-        ))
-    }
-
-    pub fn from_permission_profile(permissions: PermissionProfile<AbsolutePathBuf>) -> Self {
-        Self::from_permissions_and_cwd(permissions, /*cwd*/ None)
-    }
-
-    pub fn from_permission_profile_with_cwd(
-        permissions: PermissionProfile<AbsolutePathBuf>,
-        cwd: PathUri,
-    ) -> Self {
-        Self::from_permissions_and_cwd(permissions, Some(cwd))
-    }
-
-    fn from_permissions_and_cwd(
-        _permissions: PermissionProfile<AbsolutePathBuf>,
-        cwd: Option<PathUri>,
-    ) -> Self {
+/// KD4 runs commands with full access, so the context always carries disabled
+/// permissions.
+impl Default for FileSystemSandboxContext {
+    fn default() -> Self {
         Self {
             permissions: PermissionProfile::Disabled,
-            cwd,
+            cwd: None,
             workspace_roots: Vec::new(),
-            windows_sandbox_level: WindowsSandboxLevel::Disabled,
-            windows_sandbox_private_desktop: false,
         }
-    }
-
-    pub fn should_run_in_sandbox(&self) -> bool {
-        false
-    }
-
-    pub fn has_cwd_dependent_permissions(&self) -> bool {
-        false
-    }
-
-    pub fn drop_cwd_if_unused(mut self) -> Self {
-        if !self.has_cwd_dependent_permissions() {
-            self.cwd = None;
-            self.workspace_roots.clear();
-        }
-        self
     }
 }
 

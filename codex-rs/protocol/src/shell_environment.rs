@@ -17,7 +17,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::LazyLock;
 
 pub const CODEX_THREAD_ID_ENV_VAR: &str = "CODEX_THREAD_ID";
-pub const EXEC_SERVER_AUTH_TOKEN_ENV_VAR: &str = "CODEX_EXEC_SERVER_AUTH_TOKEN";
+const EXEC_SERVER_AUTH_TOKEN_ENV_VAR: &str = "CODEX_EXEC_SERVER_AUTH_TOKEN";
 
 /// Apply an explicit overlay after an earlier environment layer.
 /// Windows names use ordinal case-insensitive identity. Within a layer, the
@@ -223,9 +223,9 @@ where
             .collect(),
     };
 
-    // The loopback capability belongs to the launcher and authorized peers,
-    // not commands spawned by those peers. Scope this to inheritance: a
-    // launcher can still explicitly grant a fresh capability to its child.
+    // A launcher may still have an executor credential in its process
+    // environment. Removing executor support must not expose inherited secrets
+    // to child commands. This does not read or select a runtime configuration.
     #[cfg(windows)]
     env_map.remove(EXEC_SERVER_AUTH_TOKEN_ENV_VAR);
     #[cfg(not(windows))]

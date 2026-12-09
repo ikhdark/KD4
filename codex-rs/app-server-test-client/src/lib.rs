@@ -162,7 +162,7 @@ struct Cli {
     /// Forwarded to the `codex` CLI as `--config key=value`. Repeatable.
     ///
     /// Example:
-    ///   `--config 'model_providers.mock.base_url="http://localhost:4010/v2"'`
+    ///   `--config 'model_reasoning_effort="high"'`
     #[arg(
         short = 'c',
         long = "config",
@@ -866,7 +866,6 @@ async fn test_login(
                 ))?;
                 login_id
             }
-            _ => bail!("expected chatgpt login response"),
         };
 
         let completion = client.wait_for_account_login_completion(&login_id)?;
@@ -930,13 +929,11 @@ async fn thread_list(endpoint: &Endpoint, config_overrides: &[String], limit: u3
             limit: Some(limit),
             sort_key: None,
             sort_direction: None,
-            model_providers: None,
             source_kinds: None,
             archived: None,
             parent_thread_id: None,
             ancestor_thread_id: None,
             cwd: None,
-            use_state_db_only: None,
             search_term: None,
         })?;
         client.output.line(format_args!("< thread/list response: {response:?}"))?;
@@ -2583,7 +2580,6 @@ impl CodexClient {
             item_id,
             started_at_ms: _,
             approval_id,
-            environment_id,
             reason,
             network_approval_context,
             command,
@@ -2600,9 +2596,6 @@ impl CodexClient {
             approval_id.as_deref().unwrap_or("<none>")
         ))?;
         self.command_approval_count += 1;
-        if let Some(environment_id) = environment_id.as_deref() {
-            self.output.line(format_args!("< environment: {environment_id}"))?;
-        }
         if let Some(reason) = reason.as_deref() {
             self.output.line(format_args!("< reason: {reason}"))?;
         }

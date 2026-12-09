@@ -26,7 +26,6 @@ use codex_app_server_protocol::TurnStatus;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SortDirection;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::is_persisted_rollout_item;
 use codex_rollout::persisted_rollout_items;
@@ -217,17 +216,15 @@ impl LocalThreadProjection {
     fn initialize(&mut self, items: Cow<'_, [RolloutItem]>) -> ThreadStoreResult<()> {
         let mut replacement = Self::default();
         replacement.source_partial = codex_rollout::ensure_rollout_source_integrity(&items).is_err();
-        let should_persist =
-            |item: &RolloutItem| is_persisted_rollout_item(item, ThreadHistoryMode::Legacy);
         let persisted_items = match items {
             Cow::Owned(mut items) => {
-                items.retain(should_persist);
+                items.retain(is_persisted_rollout_item);
                 Cow::Owned(items)
             }
-            Cow::Borrowed(items) if items.iter().all(should_persist) => Cow::Borrowed(items),
-            Cow::Borrowed(items) => {
-                Cow::Owned(persisted_rollout_items(items, ThreadHistoryMode::Legacy))
+            Cow::Borrowed(items) if items.iter().all(is_persisted_rollout_item) => {
+                Cow::Borrowed(items)
             }
+            Cow::Borrowed(items) => Cow::Owned(persisted_rollout_items(items)),
         };
         replacement.apply_persisted_items(&persisted_items)?;
         replacement.initialized = true;
@@ -906,13 +903,10 @@ async fn initialize_from_store(
                 RolloutItem::ResponseItem(item) => {
                     codex_rollout::is_rollout_reconstruction_notice(item)
                 }
-                RolloutItem::Compacted(item) => {
-                    item.replacement_history.as_ref().is_some_and(|items| {
-                        items
-                            .iter()
-                            .any(codex_rollout::is_rollout_reconstruction_notice)
-                    })
-                }
+                RolloutItem::Compacted(item) => item
+                    .replacement_history
+                    .iter()
+                    .any(codex_rollout::is_rollout_reconstruction_notice),
                 _ => false,
             });
             // Metadata stamps cannot prove content readability. Even confirmed

@@ -18,7 +18,11 @@ use opentelemetry::trace::TracerProvider as _;
 use opentelemetry::trace::noop::NoopTracerProvider;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::LogExporter;
+use opentelemetry_otlp::OTEL_EXPORTER_OTLP_LOGS_ENDPOINT;
+use opentelemetry_otlp::OTEL_EXPORTER_OTLP_LOGS_INSECURE;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_LOGS_TIMEOUT;
+use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_ENDPOINT;
+use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_INSECURE;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT;
 use opentelemetry_otlp::Protocol;
 use opentelemetry_otlp::SpanExporter;
@@ -657,13 +661,19 @@ fn build_logger(
             debug!("Using OTLP Grpc exporter: {endpoint}");
 
             let header_map = crate::otlp::build_header_map(&headers)?;
-            let tls_config = crate::otlp::grpc_tls_config(&endpoint, tls.as_ref())?;
+            let (channel, timeout) = crate::otlp::build_grpc_channel(
+                &endpoint,
+                tls.as_ref(),
+                OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+                OTEL_EXPORTER_OTLP_LOGS_INSECURE,
+                OTEL_EXPORTER_OTLP_LOGS_TIMEOUT,
+            )?;
 
             LogExporter::builder()
                 .with_tonic()
-                .with_endpoint(endpoint)
+                .with_channel(channel)
+                .with_timeout(timeout)
                 .with_metadata(MetadataMap::from_headers(header_map))
-                .with_tls_config(tls_config)
                 .build()?
         }
         OtelExporter::OtlpHttp {
@@ -725,13 +735,19 @@ fn build_tracer_provider(
             debug!("Using OTLP Grpc exporter for traces: {endpoint}");
 
             let header_map = crate::otlp::build_header_map(&headers)?;
-            let tls_config = crate::otlp::grpc_tls_config(&endpoint, tls.as_ref())?;
+            let (channel, timeout) = crate::otlp::build_grpc_channel(
+                &endpoint,
+                tls.as_ref(),
+                OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+                OTEL_EXPORTER_OTLP_TRACES_INSECURE,
+                OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+            )?;
 
             SpanExporter::builder()
                 .with_tonic()
-                .with_endpoint(endpoint)
+                .with_channel(channel)
+                .with_timeout(timeout)
                 .with_metadata(MetadataMap::from_headers(header_map))
-                .with_tls_config(tls_config)
                 .build()?
         }
         OtelExporter::OtlpHttp {

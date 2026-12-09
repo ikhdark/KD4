@@ -13,7 +13,6 @@ use codex_api::SearchQuery;
 use codex_api::SearchRequest;
 use codex_api::SearchSettings;
 use codex_api::TransportError;
-use codex_extension_api::ExtensionTurnItem;
 use codex_extension_api::FunctionCallError;
 use codex_extension_api::ResponsesApiTool;
 use codex_extension_api::ToolCall;
@@ -25,6 +24,7 @@ use codex_extension_api::parse_tool_input_schema_without_compaction;
 use codex_extension_items::ExtensionItem;
 use codex_extension_items::web_search::WebSearchAction;
 use codex_extension_items::web_search::WebSearchItem;
+use codex_extension_items::web_search::web_search_action_detail;
 use codex_http_client::BuildCustomCaTransportError;
 use codex_http_client::BuildRouteAwareHttpClientError;
 use codex_http_client::RetryAfter;
@@ -34,11 +34,6 @@ use codex_http_client::RouteAwareRequestError;
 use codex_model_provider::SharedModelProvider;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::RefreshTokenFailedReason;
-use codex_protocol::models::WebSearchAction as CoreWebSearchAction;
-use codex_protocol::models::web_search_action_detail;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::WebSearchBeginEvent;
-use codex_protocol::protocol::WebSearchEndEvent;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolExposure;
@@ -54,7 +49,7 @@ use crate::schema::commands_schema;
 
 pub(crate) const WEB_NAMESPACE: &str = "web";
 pub(crate) const RUN_TOOL_NAME: &str = "run";
-const WEB_RUN_DESCRIPTION: &str = r#"Tool for accessing the internet.
+const WEB_RUN_DESCRIPTION: &str = r#"Tool for accessing the live web.
 
 ## Commands and usage
 
@@ -107,7 +102,7 @@ const WEB_EVENT_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn web_search_spec() -> &'static ToolSpec {
     static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
-        // parse schema without compaction that removes field metadata/descriptions to match hosted tool definition
+        // parse schema without compaction that removes field metadata/descriptions for nested discovery
         let parameters = match parse_tool_input_schema_without_compaction(&commands_schema()) {
             Ok(parameters) => parameters,
             Err(err) => panic!("search command schema should parse: {err}"),
@@ -208,12 +203,12 @@ impl WebSearchTool {
             reasoning: None,
             input: recent_input(call.conversation_history.items()),
             commands: Some(commands),
-            settings: Some(self.settings.clone()),
+            settings: self.settings.clone(),
             max_output_tokens: Some(
                 u64::try_from(call.truncation_policy.token_budget()).unwrap_or(u64::MAX),
             ),
         };
-        let mut start = call.turn_item_emitter.emit_started(extension_turn_item(
+        let mut start = call.turn_item_emitter.emit_started(ExtensionItem::WebSearch(
             WebSearchItem {
                 id: call.call_id.clone(),
                 query: String::new(),
@@ -221,9 +216,6 @@ impl WebSearchTool {
                 status: Some("inProgress".to_string()),
                 error: None,
             },
-            EventMsg::WebSearchBegin(WebSearchBeginEvent {
-                call_id: call.call_id.clone(),
-            }),
         ));
         let mut start_polled = false;
         let started = call
@@ -378,9 +370,6 @@ fn http_setup_error(error: RouteAwareRequestError) -> FunctionCallError {
         RouteAwareRequestError::Route(PoolError::Build(BuildError::InvalidProxyConfig { .. })) => {
             "The selected outbound proxy configuration is invalid. Correct it before retrying."
         }
-        RouteAwareRequestError::Route(PoolError::Build(BuildError::OrderedProxyRoutesRequireFacade)) => {
-            "The selected proxy route requires a different HTTP client."
-        }
         RouteAwareRequestError::Route(PoolError::Build(BuildError::CustomCa(
             CaError::ReadCaFile { .. }
             | CaError::InvalidCaFile { .. }
@@ -436,6 +425,11 @@ fn search_error(error: &ApiError) -> FunctionCallError {
             if matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
         {
             "Web search access was denied. User authentication or permissions must be repaired before retrying."
+        }
+        ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
+            if *status == StatusCode::NOT_FOUND =>
+        {
+            "The Codex live web backend (alpha/search) is unavailable at the ChatGPT Codex endpoint. No evidence was retrieved."
         }
         ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
             if *status == StatusCode::PAYLOAD_TOO_LARGE =>
@@ -696,34 +690,14 @@ fn completed_turn_item(
     action: WebSearchAction,
     status: &str,
     error: Option<String>,
-) -> ExtensionTurnItem {
-    let legacy_action = match &action {
-        WebSearchAction::Search { query, queries } => CoreWebSearchAction::Search {
-            query: query.clone(),
-            queries: queries.clone(),
-        },
-        WebSearchAction::OpenPage { url } => CoreWebSearchAction::OpenPage { url: url.clone() },
-        WebSearchAction::FindInPage { url, pattern } => CoreWebSearchAction::FindInPage {
-            url: url.clone(),
-            pattern: pattern.clone(),
-        },
-        WebSearchAction::Other => CoreWebSearchAction::Other,
-    };
-    let query = web_search_action_detail(&legacy_action);
-    extension_turn_item(
-        WebSearchItem {
-            id: call_id.to_string(),
-            query: query.clone(),
-            action: Some(action),
-            status: Some(status.to_string()),
-            error,
-        },
-        EventMsg::WebSearchEnd(WebSearchEndEvent {
-            call_id: call_id.to_string(),
-            query,
-            action: legacy_action,
-        }),
-    )
+) -> ExtensionItem {
+    ExtensionItem::WebSearch(WebSearchItem {
+        id: call_id.to_string(),
+        query: web_search_action_detail(&action),
+        action: Some(action),
+        status: Some(status.to_string()),
+        error,
+    })
 }
 
 fn parse_commands(call: &ToolCall) -> Result<SearchCommands, FunctionCallError> {
@@ -782,16 +756,3 @@ fn literal_url(ref_id: &str) -> Option<String> {
     Url::parse(ref_id).is_ok().then(|| ref_id.to_string())
 }
 
-fn extension_turn_item(item: WebSearchItem, legacy_event: EventMsg) -> ExtensionTurnItem {
-    // The legacy end event has no failure representation. Publishing it for a
-    // failed request would overwrite the honest canonical item during replay.
-    let legacy_events = if matches!(item.status.as_deref(), Some("failed" | "cancelled")) {
-        Vec::new()
-    } else {
-        vec![legacy_event]
-    };
-    ExtensionTurnItem {
-        item: ExtensionItem::WebSearch(item),
-        legacy_events,
-    }
-}

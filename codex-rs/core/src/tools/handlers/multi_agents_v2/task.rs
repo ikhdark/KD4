@@ -9,12 +9,10 @@ use codex_agent_task_store::AgentRole;
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::ArchitectureContractV1;
-use codex_agent_task_store::AssignmentAdmissionOrigin;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptAmendment;
 use codex_agent_task_store::AttemptId;
-use codex_agent_task_store::CompactHandoff;
 use codex_agent_task_store::CriterionEvidenceKind;
 use codex_agent_task_store::CriterionEvidenceRef;
 use codex_agent_task_store::CriterionEvidenceRequirement;
@@ -162,20 +160,10 @@ async fn handle_get_agent_task(
 
     let coordinator = session.services.agent_control.task_coordinator();
     let caller_binding = coordinator.binding_for_turn(&turn);
-    let exact_attempt = match args.attempt_id {
-        Some(attempt_id) => Some(
-            AttemptId::parse(&attempt_id)
-                .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?,
-        ),
-        None if args.compact_handoff == Some(true) => Some(
-            coordinator.get_agent_task_authorization(assignment_id).await
-                .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?
-                .current_attempt.attempt_id
-        ),
-        None => None,
-    };
-    if let Some(attempt_id) = exact_attempt {
-        let authorization = coordinator.get_agent_task_authorization(assignment_id).await
+    if let Some(attempt_id) = args.attempt_id {
+        let attempt_id = AttemptId::parse(&attempt_id)
+            .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
+        coordinator.get_agent_task_authorization(assignment_id).await
             .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
         let store = coordinator.store().ok_or_else(|| FunctionCallError::RespondToModel(
             "get_agent_task: task store is unavailable".into()))?;
@@ -190,29 +178,6 @@ async fn handle_get_agent_task(
                 ),
                 error => task_store_error(GET_AGENT_TASK_TOOL, error),
             })?;
-        if args.compact_handoff != Some(false)
-            && let Some(contract) = authorization.admission_origin.compact_handoff_for(&attempt)
-            && let Some(receipt) = &receipt
-            && receipt.status == AgentStatusClaim::Completed
-            && receipt.blockers.is_empty()
-            && let Ok(compact_handoff) = contract.parse_report(&receipt.summary)
-        {
-            return Ok(boxed_tool_output(CompactAgentAttemptResult {
-                attempt,
-                receipt: json!({
-                    "assignment_id": receipt.assignment_id,
-                    "attempt_id": receipt.attempt_id,
-                    "status": receipt.status,
-                    "blockers": [],
-                }),
-                compact_handoff,
-                full_receipt_recovery: json!({
-                    "tool": GET_AGENT_TASK_TOOL,
-                    "arguments": { "assignment_id": assignment_id, "attempt_id": attempt_id, "compact_handoff": false },
-                }),
-                acceptance: "not_evaluated",
-            }));
-        }
         return Ok(boxed_tool_output(AgentAttemptResult { attempt, receipt, acceptance: "not_evaluated" }));
     }
     let task = load_authorized_task(
@@ -286,7 +251,6 @@ async fn handle_get_agent_task(
     } else if caller_binding
         .as_ref()
         .is_some_and(|binding| binding.assignment_id == assignment_id)
-        && result.task.assignment.admission_origin == AssignmentAdmissionOrigin::Typed
         && let Some(capsule) = result.task.assignment.task_capsule.as_ref()
     {
         // The current contract and attempt are already returned in structured
@@ -387,17 +351,14 @@ async fn handle_submit_agent_receipt(
     // Cancellation/timeout withdraws this wait only; no other writer is interrupted.
     let _handoff_lease = if !task.assignment.write_scope.is_empty() {
         let primary = crate::tools::handlers::wait_for_observed_tool_environment(
-            &step_context.environments, None, &cancellation_token,
+            &step_context.environments, &cancellation_token,
         ).await?.ok_or_else(|| FunctionCallError::RequiredOperationBlocked("receipt: local source environment unavailable".into()))?;
-        if primary.environment.is_remote() {
-            return Err(FunctionCallError::RequiredOperationBlocked("receipt: source handoff requires the bound local repository".into()));
-        }
         Some(tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("receipt cancelled before handoff capture".into())),
             // Nothing was written, and a busy workspace does not establish that this
             // turn cannot proceed. The worker decides whether and when to submit again.
-            result = crate::workspace_operation_gate::acquire_patch_operation_with_timeout(&primary.environment, primary.cwd()) =>
+            result = crate::workspace_operation_gate::acquire_patch_operation_with_timeout(primary.native_cwd()) =>
                 result.map_err(|busy| FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::no_effects(
                     codex_protocol::tool_failure::ToolFailureCode::RetryableFailure,
                     format!("{SUBMIT_AGENT_RECEIPT_TOOL}: no receipt was sealed. {busy}"),
@@ -1014,7 +975,6 @@ fn receipt_store_error(error: StoreError) -> FunctionCallError {
 struct GetAgentTaskArgs {
     assignment_id: String,
     attempt_id: Option<String>,
-    compact_handoff: Option<bool>,
     observation_limit: Option<usize>,
 }
 
@@ -1058,7 +1018,7 @@ impl SubmitAgentReceiptArgs {
                 }
                 let Some(policy) = criteria.iter()
                     .find(|criterion| criterion.id == result.criterion_id)
-                    .and_then(|criterion| criterion.evidence_policy.as_ref())
+                    .map(|criterion| &criterion.evidence_policy)
                 else { continue; };
                 let kind = match policy.kind {
                     CriterionEvidenceRequirement::SourceInspection => CriterionEvidenceKind::SourceInspection,
@@ -1252,7 +1212,7 @@ struct AmendAgentTaskArgs {
     assignment_id: String,
     reason: String,
     objective: Option<String>,
-    acceptance_criteria: Option<Vec<AcceptanceCriterionArgs>>,
+    acceptance_criteria: Option<Vec<AcceptanceCriterion>>,
     stop_condition: Option<String>,
 }
 
@@ -1262,32 +1222,8 @@ impl AmendAgentTaskArgs {
             source_manifest: None,
             reason: self.reason,
             objective: self.objective,
-            acceptance_criteria: self.acceptance_criteria.map(|criteria| {
-                criteria
-                    .into_iter()
-                    .map(AcceptanceCriterionArgs::into_acceptance_criterion)
-                    .collect()
-            }),
+            acceptance_criteria: self.acceptance_criteria,
             stop_condition: self.stop_condition,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AcceptanceCriterionArgs {
-    id: String,
-    text: String,
-    #[serde(default)]
-    evidence_policy: Option<codex_agent_task_store::CriterionEvidencePolicy>,
-}
-
-impl AcceptanceCriterionArgs {
-    fn into_acceptance_criterion(self) -> AcceptanceCriterion {
-        AcceptanceCriterion {
-            evidence_policy: self.evidence_policy,
-            id: self.id,
-            text: self.text,
         }
     }
 }
@@ -1631,7 +1567,6 @@ fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
                 "/cold_review_context/effective_contract",
                 "/cold_review_context/applicable_instructions",
                 "/cold_review_context/attempt_specific_diff",
-                "/cold_review_context/observed_writes",
                 "/cold_review_context/relevant_contracts",
                 "/cold_review_context/nearest_tests",
             ]),
@@ -1874,7 +1809,6 @@ fn task_projection_json_pointers(
     let criteria = task.assignment.effective_criteria(task.current_attempt.amendment.as_ref());
     let correction = task.current_attempt.amendment.as_ref()
         .and_then(|amendment| amendment.acceptance_criteria.as_deref());
-    let mut retained_unresolved_criteria = 0_usize;
     for criterion in criteria.iter() {
         // Effective criteria can include rows from both sources; keep the
         // pointer on the actual retained row, not on a computed position.
@@ -1892,22 +1826,11 @@ fn task_projection_json_pointers(
         };
         let passed = task.criterion_is_satisfied(&criterion.id);
         if !passed {
-            let inline_eligible = criterion.id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES;
-            let retained_inline = inline_eligible
-                && retained_unresolved_criteria < MAX_PROJECTED_OBLIGATIONS_PER_KIND;
-            if retained_inline {
-                retained_unresolved_criteria = retained_unresolved_criteria.saturating_add(1);
-            }
-            if !retained_inline
-                || criterion.text.len() > MAX_PROJECTED_DETAIL_BYTES
-                || criterion.evidence_policy.is_some()
-            {
-                push_predetermined_json_pointer(
-                    &mut selectors,
-                    format!("task:unresolved-criterion:{}", criterion.id),
-                    format!("{criteria_pointer}/{index}"),
-                );
-            }
+            push_predetermined_json_pointer(
+                &mut selectors,
+                format!("task:unresolved-criterion:{}", criterion.id),
+                format!("{criteria_pointer}/{index}"),
+            );
         }
     }
     // Recovery selectors expose the requested contract without grading its proof.
@@ -2083,15 +2006,6 @@ struct AgentAttemptResult {
 }
 
 #[derive(Debug, Serialize)]
-struct CompactAgentAttemptResult {
-    attempt: Attempt,
-    receipt: JsonValue,
-    compact_handoff: CompactHandoff,
-    full_receipt_recovery: JsonValue,
-    acceptance: &'static str,
-}
-
-#[derive(Debug, Serialize)]
 struct WaiveAgentGateResult {
     gate: AgentGate,
 }
@@ -2229,7 +2143,6 @@ impl ToolOutput for SubmitAgentReceiptResult {
 impl_json_output!(SetAgentGateResult, SET_AGENT_GATE_TOOL);
 impl_json_output!(AmendAgentTaskResult, AMEND_AGENT_TASK_TOOL);
 impl_json_output!(AgentAttemptResult, GET_AGENT_TASK_TOOL);
-impl_json_output!(CompactAgentAttemptResult, GET_AGENT_TASK_TOOL);
 impl_json_output!(WaiveAgentGateResult, WAIVE_AGENT_GATE_TOOL);
 impl_json_output!(AbandonAgentTaskResult, ABANDON_AGENT_TASK_TOOL);
 
@@ -2238,7 +2151,6 @@ fn get_agent_task_spec() -> ToolSpec {
         GET_AGENT_TASK_TOOL,
         "Read a durable task. In the full result, use result.task.current_attempt.state, result.task.receipt, and result.task for gates, evidence and recent observations. \
          With attempt_id, recover that exact result.attempt and its sealed result.receipt at the top level, even after a follow-up; this historical result is not acceptance or current gate state. \
-         Exact lookups automatically decode valid completed, unblocked message-only V1 handoffs admitted with that format. Use full_receipt_recovery to retrieve the original receipt; other attempts already return the full receipt. \
          Bound Reviewers, Verifiers and Integrators use their OWN assignment_id for compact \
          target/dependency handoffs. Recover only needed contract, receipt or evidence fields \
          with read_tool_output using canonical_recovery.artifact_id and the supplied JSON pointers. \
@@ -2270,10 +2182,6 @@ fn get_agent_task_spec() -> ToolSpec {
                     "attempt_id",
                     JsonSchema::string(Some("Optional exact producer attempt from a completion result_recovery reference.".into())).allow_null(),
                 ),
-                (
-                    "compact_handoff",
-                    JsonSchema::boolean(Some("Exact receipt view. Omit for automatic projection when the stored handoff contract applies. Pass false to recover the original full receipt. Neither view establishes acceptance.".into())),
-                ),
             ],
             &["assignment_id"],
         ),
@@ -2296,7 +2204,7 @@ fn submit_agent_receipt_spec() -> ToolSpec {
                 JsonSchema::string(Some("Required observable outcome.".to_string())),
             ),
         ],
-        &["id", "text"],
+        &["id", "text", "evidence_policy"],
     );
     let architecture_scope = object_schema(
         [
@@ -2576,7 +2484,7 @@ fn amend_agent_task_spec() -> ToolSpec {
                 JsonSchema::string(Some("Required outcome for this criterion.".to_string())),
             ),
         ],
-        &["id", "text"],
+        &["id", "text", "evidence_policy"],
     );
     function_spec(
         AMEND_AGENT_TASK_TOOL,

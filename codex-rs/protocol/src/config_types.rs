@@ -4,16 +4,13 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt;
-use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::str::FromStr;
-use std::time::Duration;
 use strum_macros::Display;
 use strum_macros::EnumIter;
 use ts_rs::TS;
 use wildmatch::WildMatchPattern;
 
-use crate::openai_models::ReasoningEffort;
 
 /// Terminal-title items used when no custom selection is configured.
 pub const DEFAULT_TERMINAL_TITLE_ITEMS: &[&str] = &["activity", "project-name"];
@@ -36,8 +33,8 @@ pub struct OtelTlsConfig {
     pub client_private_key: Option<AbsolutePathBuf>,
 }
 
-/// Selects which part of the active context is charged against
-/// `model_auto_compact_token_limit`.
+/// Selects which part of the active context is charged against the model's
+/// auto-compaction limit.
 #[derive(
     Debug, Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS,
 )]
@@ -187,8 +184,8 @@ pub enum ShellEnvironmentPolicyInherit {
 pub type EnvironmentVariablePattern = WildMatchPattern<'*', '?'>;
 
 /// Deriving the `env` based on this policy works as follows:
-/// 1. Create an initial map based on `inherit`, excluding the process-scoped
-///    exec-server capability from inheritance.
+/// 1. Create an initial map based on `inherit`, excluding executor credentials
+///    left in the parent process.
 /// 2. If `ignore_default_excludes` is false, filter the map using the default
 ///    exclude pattern(s), which are: `"*KEY*"`, `"*SECRET*"`, and `"*TOKEN*"`.
 /// 3. If `exclude` is not empty, filter the map using the provided patterns.
@@ -269,52 +266,6 @@ pub enum Personality {
     None,
     Friendly,
     Pragmatic,
-}
-
-/// Controls the effective multi-agent delegation instructions for a turn. `custom` means the
-/// configured mode hint defines the policy instead of a built-in policy.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Display, JsonSchema, TS, Default)]
-#[serde(rename_all = "camelCase", from = "MultiAgentModeWire")]
-#[ts(rename_all = "camelCase")]
-#[strum(serialize_all = "camelCase")]
-pub enum MultiAgentMode {
-    Custom(String),
-    #[default]
-    ExplicitRequestOnly,
-    Proactive,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum MultiAgentModeWire {
-    None,
-    Custom(String),
-    ExplicitRequestOnly,
-    Proactive,
-}
-
-impl From<MultiAgentModeWire> for MultiAgentMode {
-    fn from(value: MultiAgentModeWire) -> Self {
-        match value {
-            MultiAgentModeWire::None => Self::Custom(String::new()),
-            MultiAgentModeWire::Custom(hint_text) => Self::Custom(hint_text),
-            MultiAgentModeWire::ExplicitRequestOnly => Self::ExplicitRequestOnly,
-            MultiAgentModeWire::Proactive => Self::Proactive,
-        }
-    }
-}
-
-#[derive(
-    Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS, Default,
-)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum WebSearchMode {
-    Disabled,
-    #[default]
-    Cached,
-    Indexed,
-    Live,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS)]
@@ -464,131 +415,6 @@ impl ServiceTier {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
-pub enum ForcedLoginMethod {
-    Chatgpt,
-    Api,
-}
-
-const DEFAULT_PROVIDER_AUTH_TIMEOUT_MS: u64 = 5_000;
-const DEFAULT_PROVIDER_AUTH_REFRESH_INTERVAL_MS: u64 = 300_000;
-
-/// Configuration for obtaining a provider bearer token from a command.
-#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct ModelProviderAuthInfo {
-    /// Non-blank command to execute. Bare names are resolved via `PATH`; paths are resolved against `cwd`.
-    #[schemars(length(min = 1))]
-    pub command: String,
-
-    /// Command arguments.
-    #[serde(default)]
-    pub args: Vec<String>,
-
-    /// Maximum time to wait for the token command to exit successfully.
-    #[serde(default = "default_provider_auth_timeout_ms")]
-    pub timeout_ms: NonZeroU64,
-
-    /// Maximum age for the cached token before rerunning the command.
-    /// Set to `0` to disable proactive refresh and only rerun after a 401 retry path.
-    #[serde(default = "default_provider_auth_refresh_interval_ms")]
-    pub refresh_interval_ms: u64,
-
-    /// Working directory used when running the token command.
-    // The omitted value depends on the deserialization context, not the schema environment.
-    #[schemars(
-        default = "provider_auth_cwd_schema_default",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub cwd: AbsolutePathBuf,
-}
-
-impl<'de> Deserialize<'de> for ModelProviderAuthInfo {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Fields {
-            command: String,
-            #[serde(default)]
-            args: Vec<String>,
-            #[serde(default = "default_provider_auth_timeout_ms")]
-            timeout_ms: NonZeroU64,
-            #[serde(default = "default_provider_auth_refresh_interval_ms")]
-            refresh_interval_ms: u64,
-            #[serde(default, deserialize_with = "deserialize_explicit_provider_auth_cwd")]
-            cwd: Option<AbsolutePathBuf>,
-        }
-
-        let fields = Fields::deserialize(deserializer)?;
-        let cwd = match fields.cwd {
-            Some(cwd) => cwd,
-            None => default_provider_auth_cwd().map_err(serde::de::Error::custom)?,
-        };
-        Ok(Self {
-            command: fields.command,
-            args: fields.args,
-            timeout_ms: fields.timeout_ms,
-            refresh_interval_ms: fields.refresh_interval_ms,
-            cwd,
-        })
-    }
-}
-
-fn deserialize_explicit_provider_auth_cwd<'de, D>(
-    deserializer: D,
-) -> Result<Option<AbsolutePathBuf>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    // Only an absent field uses the default; an explicit null is still invalid.
-    AbsolutePathBuf::deserialize(deserializer).map(Some)
-}
-
-impl ModelProviderAuthInfo {
-    pub fn timeout(&self) -> Duration {
-        Duration::from_millis(self.timeout_ms.get())
-    }
-
-    pub fn refresh_interval(&self) -> Option<Duration> {
-        NonZeroU64::new(self.refresh_interval_ms).map(|value| Duration::from_millis(value.get()))
-    }
-}
-
-fn default_provider_auth_timeout_ms() -> NonZeroU64 {
-    non_zero_u64(
-        DEFAULT_PROVIDER_AUTH_TIMEOUT_MS,
-        "model_providers.<id>.auth.timeout_ms",
-    )
-}
-
-fn default_provider_auth_refresh_interval_ms() -> u64 {
-    DEFAULT_PROVIDER_AUTH_REFRESH_INTERVAL_MS
-}
-
-fn non_zero_u64(value: u64, field_name: &str) -> NonZeroU64 {
-    match NonZeroU64::new(value) {
-        Some(value) => value,
-        None => panic!("{field_name} must be non-zero"),
-    }
-}
-
-fn default_provider_auth_cwd() -> std::io::Result<AbsolutePathBuf> {
-    let deserializer = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(".");
-    if let Ok(cwd) = AbsolutePathBuf::deserialize(deserializer) {
-        return Ok(cwd);
-    }
-
-    AbsolutePathBuf::current_dir()
-}
-
-fn provider_auth_cwd_schema_default() -> Option<AbsolutePathBuf> {
-    None
-}
-
 /// Represents the trust level for a project directory.
 /// This determines the approval policy and sandbox mode applied.
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS)]
@@ -619,132 +445,5 @@ pub enum AltScreenMode {
     Always,
     /// Never use alternate screen (inline mode only).
     Never,
-}
-
-/// Initial collaboration mode to use when the TUI starts.
-#[derive(
-    Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, JsonSchema, TS, Default,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ModeKind {
-    Plan,
-    #[default]
-    #[serde(
-        alias = "code",
-        alias = "pair_programming",
-        alias = "execute",
-        alias = "custom"
-    )]
-    Default,
-    #[doc(hidden)]
-    #[serde(skip_serializing, skip_deserializing)]
-    #[schemars(skip)]
-    #[ts(skip)]
-    PairProgramming,
-    #[doc(hidden)]
-    #[serde(skip_serializing, skip_deserializing)]
-    #[schemars(skip)]
-    #[ts(skip)]
-    Execute,
-}
-
-pub const TUI_VISIBLE_COLLABORATION_MODES: [ModeKind; 2] = [ModeKind::Default, ModeKind::Plan];
-
-impl ModeKind {
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Plan => "Plan",
-            Self::Default => "Default",
-            Self::PairProgramming => "Pair Programming",
-            Self::Execute => "Execute",
-        }
-    }
-
-
-    pub const fn allows_request_user_input(self) -> bool {
-        matches!(self, Self::Plan)
-    }
-}
-
-/// Collaboration mode for a Codex session.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub struct CollaborationMode {
-    pub mode: ModeKind,
-    pub settings: Settings,
-}
-
-impl CollaborationMode {
-    /// Returns a reference to the settings.
-    fn settings_ref(&self) -> &Settings {
-        &self.settings
-    }
-
-    pub fn model(&self) -> &str {
-        self.settings_ref().model.as_str()
-    }
-
-    pub fn reasoning_effort(&self) -> Option<ReasoningEffort> {
-        self.settings_ref().reasoning_effort.clone()
-    }
-
-    /// Updates the collaboration mode with new model and/or effort values.
-    ///
-    /// - `model`: `Some(s)` to update the model, `None` to keep the current model
-    /// - `effort`: `Some(Some(e))` to set effort to `e`, `Some(None)` to clear effort, `None` to keep current effort
-    /// - `developer_instructions`: `Some(Some(s))` to set instructions, `Some(None)` to clear them, `None` to keep current
-    ///
-    /// Returns a new `CollaborationMode` with updated values, preserving the mode.
-    pub fn with_updates(
-        &self,
-        model: Option<String>,
-        effort: Option<Option<ReasoningEffort>>,
-        developer_instructions: Option<Option<String>>,
-    ) -> Self {
-        let settings = self.settings_ref();
-        let updated_settings = Settings {
-            model: model.unwrap_or_else(|| settings.model.clone()),
-            reasoning_effort: effort.unwrap_or_else(|| settings.reasoning_effort.clone()),
-            developer_instructions: developer_instructions
-                .unwrap_or_else(|| settings.developer_instructions.clone()),
-        };
-
-        CollaborationMode {
-            mode: self.mode,
-            settings: updated_settings,
-        }
-    }
-
-}
-
-/// Settings for a collaboration mode.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema, TS)]
-pub struct Settings {
-    pub model: String,
-    pub reasoning_effort: Option<ReasoningEffort>,
-    pub developer_instructions: Option<String>,
-}
-
-/// A mask for collaboration mode settings, allowing partial updates.
-/// All fields except `name` are optional, enabling selective updates.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema, TS)]
-pub struct CollaborationModeMask {
-    pub name: String,
-    pub mode: Option<ModeKind>,
-    pub model: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "serde_with::rust::double_option::deserialize"
-    )]
-    #[ts(optional = nullable)]
-    pub reasoning_effort: Option<Option<ReasoningEffort>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "serde_with::rust::double_option::deserialize"
-    )]
-    #[ts(optional = nullable)]
-    pub developer_instructions: Option<Option<String>>,
 }
 

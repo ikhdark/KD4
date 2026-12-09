@@ -78,22 +78,18 @@ pub enum DynamicToolNamespaceTool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct DynamicToolCallRequest {
-    pub call_id: String,
-    pub turn_id: String,
-    #[serde(default)]
-    pub started_at_ms: i64,
-    #[serde(default)]
-    pub namespace: Option<String>,
-    pub tool: String,
-    pub arguments: JsonValue,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
 pub struct DynamicToolResponse {
     pub content_items: Vec<DynamicToolCallOutputContentItem>,
     pub success: bool,
+}
+
+/// What the dispatch owner observed, separately from a tool's reported success.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+#[ts(tag = "outcome")]
+pub enum DynamicToolOutcome {
+    Completed(DynamicToolResponse),
+    Unknown { message: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]

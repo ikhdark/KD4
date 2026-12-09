@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::ConfigLayerSource;
-use codex_model_provider_info::ModelProviderInfo;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use thiserror::Error;
 use toml::Value as TomlValue;
@@ -34,8 +32,6 @@ pub struct ThreadConfigContext {
 /// Config values owned by the service that starts or manages the session.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionThreadConfig {
-    pub model_provider: Option<String>,
-    pub model_providers: HashMap<String, ModelProviderInfo>,
     pub features: BTreeMap<String, bool>,
 }
 
@@ -126,11 +122,10 @@ pub trait ThreadConfigLoader: Send + Sync {
     ) -> ThreadConfigLoaderFuture<'_, Vec<ConfigLayerEntry>> {
         Box::pin(async move {
             let sources = self.load(context).await?;
-            sources
+            Ok(sources
                 .into_iter()
-                .map(thread_config_source_to_layer)
-                .collect::<Result<Vec<_>, _>>()
-                .map(|layers| layers.into_iter().flatten().collect())
+                .filter_map(thread_config_source_to_layer)
+                .collect())
         })
     }
 }
@@ -172,63 +167,24 @@ impl ThreadConfigLoader for NoopThreadConfigLoader {
     }
 }
 
-fn thread_config_source_to_layer(
-    source: ThreadConfigSource,
-) -> Result<Option<ConfigLayerEntry>, ThreadConfigLoadError> {
+fn thread_config_source_to_layer(source: ThreadConfigSource) -> Option<ConfigLayerEntry> {
     match source {
-        ThreadConfigSource::Session(config) => {
-            let config = session_thread_config_to_toml(config)?;
-            if is_empty_table(&config) {
-                Ok(None)
-            } else {
-                Ok(Some(ConfigLayerEntry::new(
-                    ConfigLayerSource::SessionFlags,
-                    config,
-                )))
-            }
+        ThreadConfigSource::Session(config) if !config.features.is_empty() => {
+            let features = config
+                .features
+                .into_iter()
+                .map(|(feature, enabled)| (feature, TomlValue::Boolean(enabled)))
+                .collect();
+            let mut config = toml::map::Map::new();
+            config.insert("features".to_string(), TomlValue::Table(features));
+            Some(ConfigLayerEntry::new(
+                ConfigLayerSource::SessionFlags,
+                TomlValue::Table(config),
+            ))
         }
         // UserThreadConfig has no TOML-backed fields yet. When it grows one,
         // fold it into the existing user layer instead of adding another
         // ConfigLayerSource variant.
-        ThreadConfigSource::User(_config) => Ok(None),
+        ThreadConfigSource::Session(_) | ThreadConfigSource::User(_) => None,
     }
-}
-
-fn is_empty_table(config: &TomlValue) -> bool {
-    config.as_table().is_some_and(toml::map::Map::is_empty)
-}
-
-fn session_thread_config_to_toml(
-    config: SessionThreadConfig,
-) -> Result<TomlValue, ThreadConfigLoadError> {
-    let mut table = toml::map::Map::new();
-
-    if let Some(model_provider) = config.model_provider {
-        table.insert(
-            "model_provider".to_string(),
-            TomlValue::String(model_provider),
-        );
-    }
-
-    if !config.model_providers.is_empty() {
-        let model_providers = TomlValue::try_from(config.model_providers).map_err(|err| {
-            ThreadConfigLoadError::new(
-                ThreadConfigLoadErrorCode::Parse,
-                /*status_code*/ None,
-                format!("failed to convert session model providers to config TOML: {err}"),
-            )
-        })?;
-        table.insert("model_providers".to_string(), model_providers);
-    }
-
-    if !config.features.is_empty() {
-        let features = config
-            .features
-            .into_iter()
-            .map(|(feature, enabled)| (feature, TomlValue::Boolean(enabled)))
-            .collect();
-        table.insert("features".to_string(), TomlValue::Table(features));
-    }
-
-    Ok(TomlValue::Table(table))
 }

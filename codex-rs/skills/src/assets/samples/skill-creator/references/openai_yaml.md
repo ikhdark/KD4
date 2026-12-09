@@ -16,10 +16,10 @@ interface:
 dependencies:
   tools:
     - type: "mcp"
-      value: "github"
-      description: "GitHub MCP server"
-      transport: "streamable_http"
-      url: "https://api.githubcopilot.com/mcp/"
+      value: "example"
+      description: "Local example MCP server"
+      transport: "stdio"
+      command: "example-mcp-server"
 
 policy:
   allow_implicit_invocation: true
@@ -42,8 +42,8 @@ Top-level constraints:
 - `dependencies.tools[].type`: Dependency category. Only `mcp` is supported for now.
 - `dependencies.tools[].value`: Identifier of the tool or dependency.
 - `dependencies.tools[].description`: Human-readable explanation of the dependency.
-- `dependencies.tools[].transport`: Connection type when `type` is `mcp`.
-- `dependencies.tools[].url`: MCP server URL when `type` is `mcp`.
+- `dependencies.tools[].transport`: Set to `stdio` for an MCP dependency.
+- `dependencies.tools[].command`: Required executable name or path for the stdio server. Use an executable that is already available; this dependency does not install software.
 - `policy.allow_implicit_invocation`: When false, the skill is not injected into
   the model context by default, but can still be invoked explicitly via `$skill`.
   Defaults to true.

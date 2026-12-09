@@ -14,9 +14,9 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Span;
 
-use codex_protocol::dynamic_tools::DynamicToolResponse;
+use codex_protocol::approvals::ElicitationReplyFailure;
+use codex_protocol::dynamic_tools::DynamicToolOutcome;
 use codex_protocol::protocol::SamplingGenerationId;
-use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::request_permissions::RequestPermissionProfile;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
@@ -25,6 +25,7 @@ use codex_protocol::request_user_input::RequestUserInputDisposition;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
 use codex_protocol::request_user_input::RequestUserInputQuestionOption;
 use codex_protocol::request_user_input::RequestUserInputResponse;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_rmcp_client::ElicitationResponse;
 use codex_sandboxing::policy_transforms::merge_uri_permission_profiles;
 use rmcp::model::RequestId;
@@ -36,6 +37,8 @@ use crate::session::TurnInputQueue;
 use crate::session::turn_context::TurnContext;
 use crate::tasks::SessionTask;
 use codex_protocol::protocol::ReviewDecision;
+
+pub(crate) type ElicitationReply = Result<ElicitationResponse, ElicitationReplyFailure>;
 
 /// Metadata about the currently running turn.
 pub(crate) struct ActiveTurn {
@@ -546,8 +549,8 @@ pub(crate) struct TurnState {
     pending_request_permissions: HashMap<String, PendingRequestPermissions>,
     pending_user_input: HashMap<String, PendingUserInput>,
     user_input_request_counts: HashMap<String, usize>,
-    pending_elicitations: HashMap<(String, RequestId), oneshot::Sender<ElicitationResponse>>,
-    pending_dynamic_tools: HashMap<String, (String, oneshot::Sender<DynamicToolResponse>)>,
+    pending_elicitations: HashMap<(String, RequestId), oneshot::Sender<ElicitationReply>>,
+    pending_dynamic_tools: HashMap<String, (String, oneshot::Sender<DynamicToolOutcome>)>,
     pub(crate) pending_input: TurnInputQueue,
     /// Recovery copy of the currently inspected/recorded prefix. The turn
     /// finalizer owns its disposal or recovery after the recorder is quiescent.
@@ -561,7 +564,7 @@ pub(crate) struct PendingRequestPermissions {
     pub(crate) tx_response: oneshot::Sender<RequestPermissionsResponse>,
     pub(crate) cancellation_token: Arc<CancellationToken>,
     pub(crate) requested_permissions: RequestPermissionProfile,
-    pub(crate) environment: TurnEnvironmentSelection,
+    pub(crate) cwd: AbsolutePathBuf,
     pub(crate) approval_scope_id: String,
 }
 
@@ -680,8 +683,8 @@ impl TurnState {
         &mut self,
         server_name: String,
         request_id: RequestId,
-        tx: oneshot::Sender<ElicitationResponse>,
-    ) -> Option<oneshot::Sender<ElicitationResponse>> {
+        tx: oneshot::Sender<ElicitationReply>,
+    ) -> Option<oneshot::Sender<ElicitationReply>> {
         self.pending_elicitations
             .insert((server_name, request_id), tx)
     }
@@ -690,7 +693,7 @@ impl TurnState {
         &mut self,
         server_name: &str,
         request_id: &RequestId,
-    ) -> Option<oneshot::Sender<ElicitationResponse>> {
+    ) -> Option<oneshot::Sender<ElicitationReply>> {
         self.pending_elicitations
             .remove(&(server_name.to_string(), request_id.clone()))
     }
@@ -699,8 +702,8 @@ impl TurnState {
         &mut self,
         key: String,
         turn_id: String,
-        tx: oneshot::Sender<DynamicToolResponse>,
-    ) -> Result<(), oneshot::Sender<DynamicToolResponse>> {
+        tx: oneshot::Sender<DynamicToolOutcome>,
+    ) -> Result<(), oneshot::Sender<DynamicToolOutcome>> {
         match self.pending_dynamic_tools.entry(key) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert((turn_id, tx));
@@ -714,7 +717,7 @@ impl TurnState {
         &mut self,
         key: &str,
         turn_id: &str,
-    ) -> Option<oneshot::Sender<DynamicToolResponse>> {
+    ) -> Option<oneshot::Sender<DynamicToolOutcome>> {
         if self
             .pending_dynamic_tools
             .get(key)

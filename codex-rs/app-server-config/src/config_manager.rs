@@ -10,10 +10,12 @@ use codex_config::json_to_toml;
 use codex_config::loader::load_config_layers_state;
 use codex_core::config::Config;
 use codex_core::config::ConfigOverrides;
+use codex_core::config::PermissionProfileSnapshot;
 use codex_exec_server::LOCAL_FS;
 use codex_features::Features;
 use codex_features::user_settable_feature_for_key;
 use codex_login::AuthManager;
+use codex_login::AuthManagerConfig;
 use codex_login::default_client::set_default_client_residency_requirement;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::BTreeMap;
@@ -47,6 +49,7 @@ pub struct ConfigGenerationChanged;
 struct ConfigLoadCacheKey {
     cli_overrides: Vec<(String, TomlValue)>,
     typesafe_overrides: String,
+    persisted_permission_profile: Option<PermissionProfileSnapshot>,
     fallback_cwd: Option<PathBuf>,
     ignore_project_config: bool,
 }
@@ -470,8 +473,8 @@ impl ConfigManager {
             return Err(std::io::Error::other(ConfigGenerationChanged));
         }
         auth.set_login_restrictions(
-            config.forced_login_method,
             config.forced_chatgpt_workspace_id.clone(),
+            config.managed_auth_policy(),
         )
     }
 
@@ -701,6 +704,7 @@ impl ConfigManager {
             ConfigOverrides::default(),
             fallback_cwd,
             ignore_project_config,
+            /*persisted_permission_profile*/ None,
         )
         .await
     }
@@ -802,6 +806,26 @@ impl ConfigManager {
         .await
     }
 
+    /// Load for cold thread reconstruction using a trusted persisted policy.
+    /// The complete snapshot participates in single-flight and cache identity.
+    pub async fn load_for_cwd_with_persisted_permissions(
+        &self,
+        request_overrides: Option<HashMap<String, serde_json::Value>>,
+        typesafe_overrides: ConfigOverrides,
+        cwd: Option<PathBuf>,
+        persisted_permission_profile: Option<PermissionProfileSnapshot>,
+    ) -> std::io::Result<Config> {
+        self.load_with_cli_overrides_inner(
+            &self.current_cli_overrides(),
+            request_overrides,
+            typesafe_overrides,
+            cwd,
+            /*ignore_project_config*/ false,
+            persisted_permission_profile,
+        )
+        .await
+    }
+
     pub async fn load_with_cli_overrides(
         &self,
         cli_overrides: &[(String, TomlValue)],
@@ -815,6 +839,7 @@ impl ConfigManager {
             typesafe_overrides,
             fallback_cwd,
             /*ignore_project_config*/ false,
+            /*persisted_permission_profile*/ None,
         )
         .await
     }
@@ -831,6 +856,7 @@ impl ConfigManager {
         mut typesafe_overrides: ConfigOverrides,
         fallback_cwd: Option<PathBuf>,
         ignore_project_config: bool,
+        persisted_permission_profile: Option<PermissionProfileSnapshot>,
     ) -> std::io::Result<Config> {
         let mut request_overrides = request_overrides.unwrap_or_default();
         // RPC maps have no last-write order, unlike the ordered CLI flags below.
@@ -878,6 +904,7 @@ impl ConfigManager {
         let cache_key = ConfigLoadCacheKey {
             cli_overrides: merged_cli_overrides.clone(),
             typesafe_overrides: format!("{typesafe_overrides:?}"),
+            persisted_permission_profile: persisted_permission_profile.clone(),
             fallback_cwd: fallback_cwd.clone(),
             ignore_project_config,
         };
@@ -927,7 +954,7 @@ impl ConfigManager {
         }
         self.validate_policy_generation(generation)?;
 
-        let loaded = codex_core::config::ConfigBuilder::default()
+        let builder = codex_core::config::ConfigBuilder::default()
             .codex_home(self.codex_home.clone())
             .cli_overrides(merged_cli_overrides)
             .loader_overrides(self.loader_overrides.clone())
@@ -936,10 +963,12 @@ impl ConfigManager {
             .fallback_cwd(fallback_cwd)
             .cloud_config_bundle(self.current_cloud_config_bundle())
             .thread_config_loader(self.current_thread_config_loader())
-            .ignore_project_config(ignore_project_config)
-            .build()
-            .await;
-        let mut config = match loaded {
+            .ignore_project_config(ignore_project_config);
+        let builder = match persisted_permission_profile {
+            Some(snapshot) => builder.persisted_permission_profile(snapshot),
+            None => builder,
+        };
+        let mut config = match builder.build().await {
             Ok(config) => config,
             Err(err) => {
                 let err = SharedConfigLoadError(Arc::new(err));

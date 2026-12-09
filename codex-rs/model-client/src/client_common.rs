@@ -108,9 +108,8 @@ pub(crate) type PromptItemOverrides = BTreeMap<usize, Arc<ResponseItem>>;
 #[derive(Debug)]
 pub struct FormattedPromptInput {
     source: Weak<[ResponseItem]>,
-    use_lite: bool,
-    overrides: Arc<PromptItemOverrides>,
-    contiguous: Arc<OnceLock<Arc<[ResponseItem]>>>,
+    dispatch_overrides: Arc<PromptItemOverrides>,
+    admission_overrides: OnceLock<Arc<PromptItemOverrides>>,
 }
 
 /// API request payload for a single model turn
@@ -120,9 +119,9 @@ pub struct Prompt {
     pub input: Arc<[ResponseItem]>,
     /// Exact pre-projection retirement state, retained locally at dispatch only.
     pub replay_snapshot: Option<codex_conversation::context_manager::SamplingReplaySnapshot>,
-    // Admission and dispatch share the selected immutable request projections.
+    // Admission and dispatch share one immutable history projection per source.
     // Weak source identity fences later mutations without retaining old histories.
-    pub formatted_inputs: Arc<Mutex<Vec<FormattedPromptInput>>>,
+    pub formatted_inputs: Arc<Mutex<Vec<Arc<FormattedPromptInput>>>>,
 
     /// Complete normalized input retained for fail-open dispatch if a
     /// transport cannot establish a fresh non-inheriting provider baseline.
@@ -162,8 +161,6 @@ pub struct Prompt {
     /// external MCP servers.
     pub tools: Arc<ToolSchemaArtifact>,
 
-    /// Whether parallel tool calls are permitted for this prompt.
-    pub parallel_tool_calls: bool,
 
     /// Keep schemas stable while forbidding calls on a terminal continuation.
     pub tool_calls_disabled: bool,
@@ -183,13 +180,9 @@ pub struct Prompt {
     pub output_schema_strict: bool,
 
     /// Longest provider silence tolerated while waiting for response progress.
-    /// Does not change HTTP header or WebSocket send timeouts.
+    /// Does not change WebSocket connect or send timeouts.
     /// `None` keeps the provider's stream idle timeout. Never serialized.
     pub stream_progress_timeout: Option<Duration>,
-
-    /// HTTP Responses header allowance, independent of response progress silence.
-    /// `None` keeps the provider default. Never serialized.
-    pub http_response_header_timeout: Option<Duration>,
 }
 
 impl Default for Prompt {
@@ -208,7 +201,6 @@ impl Default for Prompt {
             prompt_provenance: PromptProvenanceSidecar::default(),
             digests: PromptDigests::default(),
             tools: Arc::new(ToolSchemaArtifact::default()),
-            parallel_tool_calls: false,
             tool_calls_disabled: false,
             tool_ban_local_only: false,
             soft_limit_waiver: false,
@@ -216,7 +208,6 @@ impl Default for Prompt {
             output_schema: None,
             output_schema_strict: true,
             stream_progress_timeout: None,
-            http_response_header_timeout: None,
         }
     }
 }
@@ -283,33 +274,24 @@ impl Prompt {
         &self,
         input: Arc<[ResponseItem]>,
         input_start: usize,
-        is_openai: bool,
     ) -> PromptCalibrationBasis {
-        self.calibration_basis_for_provider_view(input.into(), input_start, is_openai)
+        self.calibration_basis_for_provider_view(input.into(), input_start)
     }
 
     pub fn calibration_basis_for_provider_view(
         &self,
         mut input: ResponsesInput,
         input_start: usize,
-        is_openai: bool,
     ) -> PromptCalibrationBasis {
         input.rewrite_items(|item| {
             let strip_id = item.id().is_some_and(|id| {
-                !is_openai || !id.is_prefixed() || (id.len() > 64 && id.chars().take(65).count() > 64)
+                !id.is_prefixed() || (id.len() > 64 && id.chars().take(65).count() > 64)
             });
-            if !strip_id
-                && (is_openai || item.internal_chat_message_metadata_passthrough().is_none())
-            {
+            if !strip_id {
                 return None;
             }
             let mut replacement = item.clone();
-            if strip_id {
-                replacement.set_id(None);
-            }
-            if !is_openai {
-                replacement.clear_internal_chat_message_metadata_passthrough();
-            }
+            replacement.set_id(None);
             Some(replacement)
         });
         self.calibration_basis_for_view(input, input_start)
@@ -383,102 +365,56 @@ impl Prompt {
         )
     }
 
-    pub fn get_formatted_input_for_request(
-        &self,
-        use_responses_lite: bool,
-    ) -> Arc<[ResponseItem]> {
-        self.formatted_contiguous_input(&self.input, use_responses_lite)
-    }
-
-    fn formatted_input(&self, source: &Arc<[ResponseItem]>, use_lite: bool) -> ResponsesInput {
-        ResponsesInput::from(Arc::clone(source))
-            .with_history_overrides(self.formatted_overrides(source, use_lite))
-    }
-
-    fn formatted_contiguous_input(
-        &self,
-        source: &Arc<[ResponseItem]>,
-        use_lite: bool,
-    ) -> Arc<[ResponseItem]> {
-        let input = self.formatted_input(source, use_lite);
+    fn history_projection(&self, source: &Arc<[ResponseItem]>) -> Arc<FormattedPromptInput> {
         let identity = Arc::downgrade(source);
-        let contiguous = self.formatted_inputs.lock()
+        let matches = |entry: &&Arc<FormattedPromptInput>| Weak::ptr_eq(&entry.source, &identity);
+        if let Some(projection) = self
+            .formatted_inputs
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter().find(|entry| {
-                entry.use_lite == use_lite && Weak::ptr_eq(&entry.source, &identity)
-            }).map(|entry| Arc::clone(&entry.contiguous));
-        contiguous.map_or_else(
-            || Arc::clone(input.history()),
-            |cached| Arc::clone(cached.get_or_init(|| Arc::clone(input.history()))),
-        )
-    }
-
-    fn formatted_overrides(
-        &self,
-        source: &Arc<[ResponseItem]>,
-        use_lite: bool,
-    ) -> Arc<PromptItemOverrides> {
-        let identity = Arc::downgrade(source);
-        let matches = |entry: &&FormattedPromptInput| {
-            entry.use_lite == use_lite && Weak::ptr_eq(&entry.source, &identity)
-        };
-        if let Some(overrides) = self.formatted_inputs.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter().find(matches).map(|entry| Arc::clone(&entry.overrides))
+            .iter()
+            .find(matches)
+            .cloned()
         {
-            return overrides;
+            return projection;
         }
         // Work on the selected complete request, never borrowing a reference
         // owner from a different prompt or fallback that may not reach the model.
-        let overrides = if use_lite {
-            let mut overrides = self.formatted_overrides(source, false);
-            for (index, original) in source.iter().enumerate() {
-                let item = overrides.get(&index).map_or(original, Arc::as_ref);
-                if has_image_details(item) {
-                    let mut replacement = item.clone();
-                    strip_image_details(std::slice::from_mut(&mut replacement));
-                    Arc::make_mut(&mut overrides).insert(index, Arc::new(replacement));
+        let mut overrides = repeated_bodies::deduplicate(source);
+        for (index, item) in source.iter().enumerate() {
+            if matches!(item, ResponseItem::Message { id: Some(id), role, .. }
+                if role == "user" && is_hook_prompt_message_id(id))
+            {
+                let projected = project_hook_prompt_messages_for_model(Arc::from([item.clone()]));
+                if &projected[0] != item {
+                    overrides.insert(index, Arc::new(projected[0].clone()));
                 }
             }
-            overrides
-        } else {
-            let mut overrides = repeated_bodies::deduplicate(source);
-            for (index, item) in source.iter().enumerate() {
-                if matches!(item, ResponseItem::Message { id: Some(id), role, .. }
-                    if role == "user" && is_hook_prompt_message_id(id))
-                {
-                    let projected = project_hook_prompt_messages_for_model(
-                        Arc::from([item.clone()]),
-                    );
-                    if &projected[0] != item {
-                        overrides.insert(index, Arc::new(projected[0].clone()));
-                    }
-                }
-            }
-            Arc::new(overrides)
-        };
-        let mut cached = self.formatted_inputs.lock()
+        }
+        let mut cached = self
+            .formatted_inputs
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = cached.iter().find(matches) {
-            return Arc::clone(&entry.overrides);
+            return Arc::clone(entry);
         }
         cached.retain(|entry| entry.source.strong_count() != 0);
         if cached.len() == 8 {
             cached.remove(0);
         }
-        cached.push(FormattedPromptInput {
+        let projection = Arc::new(FormattedPromptInput {
             source: identity,
-            use_lite,
-            overrides: Arc::clone(&overrides),
-            contiguous: Arc::default(),
+            dispatch_overrides: Arc::new(overrides),
+            admission_overrides: OnceLock::new(),
         });
-        overrides
+        cached.push(Arc::clone(&projection));
+        projection
     }
 
     /// Sparse views of each distinct admission candidate, including fallbacks.
-    pub fn get_formatted_admission_views(&self, use_responses_lite: bool) -> Vec<ResponsesInput> {
+    pub fn get_formatted_admission_views(&self) -> Vec<ResponsesInput> {
         self.distinct_admission_sources()
-            .map(|source| self.formatted_input(source, use_responses_lite))
+            .map(|source| self.history_projection(source).admission_view(source))
             .collect()
     }
 
@@ -495,36 +431,6 @@ impl Prompt {
         })
     }
 
-    /// Contiguous compatibility API; internal admission uses the sparse view.
-    pub fn get_formatted_admission_inputs(
-        &self,
-        use_responses_lite: bool,
-    ) -> Vec<Arc<[ResponseItem]>> {
-        self.distinct_admission_sources()
-            .map(|source| self.formatted_contiguous_input(source, use_responses_lite))
-            .collect()
-    }
-
-    pub fn get_formatted_fallback_input_for_request(
-        &self,
-        use_responses_lite: bool,
-    ) -> Arc<[ResponseItem]> {
-        self.formatted_contiguous_input(&self.stable_context_fallback_input, use_responses_lite)
-    }
-
-    pub fn get_formatted_tool_history_fallback_input_for_request(
-        &self,
-        use_responses_lite: bool,
-        use_stable_context_fallback: bool,
-    ) -> Arc<[ResponseItem]> {
-        let input = if use_stable_context_fallback {
-            &self.stable_context_tool_history_fallback_input
-        } else {
-            &self.tool_history_fallback_input
-        };
-        self.formatted_contiguous_input(input, use_responses_lite)
-    }
-
     pub(crate) fn formatted_request_projection(
         &self,
         stable_context_fallback: bool,
@@ -536,8 +442,9 @@ impl Prompt {
             (false, true) => &self.tool_history_fallback_input,
             (true, true) => &self.stable_context_tool_history_fallback_input,
         };
-        // Dispatch must resize Original before stripping detail for Lite.
-        (Arc::clone(source), self.formatted_overrides(source, false))
+        // Dispatch needs the original detail to choose whether to resize an image.
+        let projection = self.history_projection(source);
+        (Arc::clone(source), Arc::clone(&projection.dispatch_overrides))
     }
 
     pub fn tool_history_substitutions_for_request(
@@ -705,32 +612,23 @@ impl PromptCalibrationBasis {
     }
 }
 
-fn has_image_details(item: &ResponseItem) -> bool {
-    match item {
-        ResponseItem::Message { content, .. } => content.iter().any(|content_item| {
-            matches!(
-                content_item,
-                ContentItem::InputImage {
-                    detail: Some(_),
-                    ..
+impl FormattedPromptInput {
+    fn admission_view(&self, source: &Arc<[ResponseItem]>) -> ResponsesInput {
+        // Admission estimates the detail-free wire shape without resizing image
+        // bytes or raising delivery errors. Dispatch handles those separately.
+        let overrides = self.admission_overrides.get_or_init(|| {
+            let mut overrides = Arc::clone(&self.dispatch_overrides);
+            for (index, original) in source.iter().enumerate() {
+                let item = overrides.get(&index).map_or(original, Arc::as_ref);
+                if crate::image_preparation::has_image_details(item) {
+                    let mut replacement = item.clone();
+                    strip_image_details(std::slice::from_mut(&mut replacement));
+                    Arc::make_mut(&mut overrides).insert(index, Arc::new(replacement));
                 }
-            )
-        }),
-        ResponseItem::FunctionCallOutput { output, .. }
-        | ResponseItem::CustomToolCallOutput { output, .. } => {
-            output.content_items().is_some_and(|content| {
-                content.iter().any(|content_item| {
-                    matches!(
-                        content_item,
-                        FunctionCallOutputContentItem::InputImage {
-                            detail: Some(_),
-                            ..
-                        }
-                    )
-                })
-            })
-        }
-        _ => false,
+            }
+            overrides
+        });
+        ResponsesInput::from(Arc::clone(source)).with_history_overrides(Arc::clone(overrides))
     }
 }
 
@@ -759,17 +657,14 @@ pub(crate) fn strip_image_details(items: &mut [ResponseItem]) {
             ResponseItem::AdditionalTools { .. }
             | ResponseItem::Reasoning { .. }
             | ResponseItem::AgentMessage { .. }
-            | ResponseItem::LocalShellCall { .. }
             | ResponseItem::FunctionCall { .. }
             | ResponseItem::ToolSearchCall { .. }
             | ResponseItem::CustomToolCall { .. }
             | ResponseItem::ToolSearchOutput { .. }
-            | ResponseItem::WebSearchCall { .. }
             | ResponseItem::ImageGenerationCall { .. }
             | ResponseItem::Compaction { .. }
             | ResponseItem::CompactionTrigger { .. }
             | ResponseItem::ConfigurationUpdate { .. }
-            | ResponseItem::ContextCompaction { .. }
             | ResponseItem::Other => {}
         }
     }

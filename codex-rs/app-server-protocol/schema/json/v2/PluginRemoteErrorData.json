@@ -4,7 +4,6 @@
     "PluginRemoteErrorReason": {
       "enum": [
         "authenticationRequired",
-        "unsupportedAuthMode",
         "accessDenied",
         "notFound",
         "transient",

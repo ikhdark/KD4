@@ -40,23 +40,9 @@ pub enum PlanType {
 
 /// Account state returned by a model provider before it is adapted to an app-facing wire type.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProviderAccount {
-    ApiKey,
-    Chatgpt {
-        email: Option<String>,
-        plan_type: PlanType,
-    },
-    AmazonBedrock {
-        credential_source: AmazonBedrockCredentialSource,
-    },
-}
-
-#[derive(Serialize, Deserialize, Copy, Clone, Debug, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub enum AmazonBedrockCredentialSource {
-    CodexManaged,
-    AwsManaged,
+pub struct ProviderAccount {
+    pub email: Option<String>,
+    pub plan_type: PlanType,
 }
 
 impl PlanType {

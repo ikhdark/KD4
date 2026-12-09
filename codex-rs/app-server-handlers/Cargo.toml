@@ -65,20 +65,16 @@ codex-tools = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 codex-utils-build-info = { workspace = true }
 codex-utils-path-uri = { workspace = true }
-codex-utils-output-truncation = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
-fs2 = { workspace = true }
 hex = { workspace = true }
 indexmap = { workspace = true }
-noyalib = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 time = { workspace = true }
 toml = { workspace = true }
-toml_edit = { workspace = true }
 tokio = { workspace = true, features = [
     "io-std",
     "macros",

@@ -8,7 +8,6 @@ mod otlp;
 mod targets;
 
 use crate::metrics::Result as MetricsResult;
-use codex_protocol::auth::AuthMode;
 use serde::Serialize;
 use strum_macros::Display;
 
@@ -24,12 +23,10 @@ pub use crate::events::session_telemetry::ModelAttemptProviderBaseline;
 pub use crate::events::session_telemetry::ModelAttemptRequestKind;
 pub use crate::events::session_telemetry::ModelAttemptRetryReason;
 pub use crate::events::session_telemetry::ModelAttemptTelemetry;
-pub use crate::events::session_telemetry::ModelAttemptTransport;
 pub use crate::events::session_telemetry::ModelContextComponentTelemetry;
 pub use crate::events::session_telemetry::ModelPromptContextCategoryTelemetry;
 pub use crate::events::session_telemetry::ModelToolResultTelemetry;
 pub use crate::events::session_telemetry::ModelToolSchemaTelemetry;
-pub use crate::events::session_telemetry::ResponseStartTelemetry;
 pub use crate::events::session_telemetry::SessionTelemetry;
 pub use crate::events::session_telemetry::SessionTelemetryMetadata;
 pub use crate::events::session_telemetry::ToolResultOutputStats;
@@ -64,24 +61,6 @@ pub enum ToolDecisionSource {
 }
 
 /// Coarsens the authentication domain into the dimensions used by telemetry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
-pub enum TelemetryAuthMode {
-    ApiKey,
-    Chatgpt,
-}
-
-impl From<AuthMode> for TelemetryAuthMode {
-    fn from(mode: AuthMode) -> Self {
-        match mode {
-            AuthMode::ApiKey | AuthMode::BedrockApiKey => Self::ApiKey,
-            AuthMode::Chatgpt
-            | AuthMode::ChatgptAuthTokens
-            | AuthMode::Headers
-            | AuthMode::AgentIdentity
-            | AuthMode::PersonalAccessToken => Self::Chatgpt,
-        }
-    }
-}
 
 /// Start a metrics timer using the globally installed metrics client.
 pub fn start_global_timer(name: &str, tags: &[(&str, &str)]) -> MetricsResult<Timer> {

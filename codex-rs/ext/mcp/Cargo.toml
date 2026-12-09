@@ -19,7 +19,6 @@ codex-config = { workspace = true }
 codex-connectors-extension = { workspace = true }
 codex-exec-server = { workspace = true }
 codex-extension-api = { workspace = true }
-codex-features = { workspace = true }
 codex-mcp = { workspace = true }
 codex-plugin = { workspace = true }
 codex-protocol = { workspace = true }

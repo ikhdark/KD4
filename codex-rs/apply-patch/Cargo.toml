@@ -8,10 +8,6 @@ license.workspace = true
 name = "codex_apply_patch"
 path = "src/lib.rs"
 
-[[bin]]
-name = "apply_patch"
-path = "src/main.rs"
-
 [lints]
 workspace = true
 
@@ -19,7 +15,6 @@ workspace = true
 anyhow = { workspace = true }
 async-io = { workspace = true }
 codex-exec-server = { workspace = true }
-codex-utils-absolute-path = { workspace = true }
 codex-utils-path-uri = { workspace = true }
 hex = { workspace = true }
 similar = { workspace = true }
@@ -29,7 +24,6 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tree-sitter = { workspace = true }
-tree-sitter-bash = { workspace = true }
 tree-sitter-python = { workspace = true }
 tree-sitter-rust = { workspace = true }
 tracing = { workspace = true }

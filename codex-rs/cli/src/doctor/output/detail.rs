@@ -429,17 +429,6 @@ fn config_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<H
     push_row_if_present(&mut out, parsed, "mcp servers", "MCP servers");
     push_feature_flags(&mut out, parsed, options);
 
-    for detail in parsed
-        .iter()
-        .filter(|detail| detail.label == "legacy feature flag")
-    {
-        out.push(HumanDetail::Row {
-            label: "legacy alias".to_string(),
-            value: detail.value.clone(),
-            expected: detail.expected.clone(),
-        });
-    }
-
     push_remaining(
         &mut out,
         parsed,
@@ -454,7 +443,6 @@ fn config_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<H
             "feature flags enabled",
             "enabled feature flags",
             "feature flag overrides",
-            "legacy feature flag",
             "config.toml",
             "config.toml parse",
             "config.toml read",

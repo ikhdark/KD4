@@ -344,7 +344,7 @@ pub(crate) fn executable_for_pid(pid: u32) -> Option<String> {
     };
 
     // Most paths need only the stack buffer. Keep long-path support without
-    // allocating the maximum-sized buffer for each pre-started root.
+    // allocating the maximum-sized buffer for each started root.
     let mut buffer = [0; 512];
     let image = match query(&mut buffer) {
         Err(error) if error.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32) => {

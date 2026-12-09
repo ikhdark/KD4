@@ -89,7 +89,7 @@ impl TurnAborted {
             "Some child commands may still be running; inspect their OS-level state only if relevant before repeating work."
         };
         format!(
-            "Recovery detected a lost process, not a user interruption. The previous turn has no recorded completion. Its retained history contains {tool_calls} tool call(s) and {tool_results} tool result(s). Recorded results remain evidence; calls without results may have taken effect. {process_guidance} The previous app-server's exec session IDs are no longer registered: do not call write_stdin with those old IDs. Reconcile affected workspace state before repeating commands. The exact loss time and duration are unknown; this notice records discovery on resume. Continue with the user's latest direction."
+            "Recovery detected a lost process, not a user interruption. The previous turn has no recorded completion. Its retained history contains {tool_calls} tool call(s) and {tool_results} tool result(s). Recorded results remain evidence; calls without results may have taken effect. {process_guidance} The previous app-server's exec session IDs are no longer registered: do not send those old IDs to manage_process/interact. Reconcile affected workspace state before repeating commands. The exact loss time and duration are unknown; this notice records discovery on resume. Continue with the user's latest direction."
         )
     }
 

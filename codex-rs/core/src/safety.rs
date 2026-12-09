@@ -4,12 +4,9 @@ use std::path::PathBuf;
 
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::protocol::AskForApproval;
-use codex_sandboxing::SandboxType;
-use codex_sandboxing::get_platform_sandbox;
 use codex_utils_path_uri::PathUri;
 
 const PATCH_REJECTED_OUTSIDE_PROJECT_REASON: &str =
@@ -19,10 +16,7 @@ const PATCH_REJECTED_READ_ONLY_REASON: &str =
 
 #[derive(Debug, PartialEq)]
 pub enum SafetyCheck {
-    AutoApprove {
-        sandbox_type: SandboxType,
-        user_explicitly_approved: bool,
-    },
+    AutoApprove,
     AskUser,
     Reject {
         reason: String,
@@ -35,7 +29,6 @@ pub fn assess_patch_safety(
     permission_profile: &PermissionProfile,
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     cwd: &PathUri,
-    windows_sandbox_level: WindowsSandboxLevel,
 ) -> SafetyCheck {
     if action.is_empty() {
         return SafetyCheck::Reject {
@@ -60,45 +53,18 @@ pub fn assess_patch_safety(
             AskForApproval::Granular(granular_config) if !granular_config.sandbox_approval
         );
 
-    // Even though the patch appears to be constrained to writable paths, it is
-    // possible that paths in the patch are hard links to files outside the
-    // writable roots, so we should still run `apply_patch` in a sandbox in that case.
-    if is_write_patch_constrained_to_writable_paths(action, file_system_sandbox_policy, cwd) {
-        if matches!(
+    // Disabled and External profiles intentionally do not apply an outer Codex
+    // filesystem sandbox, so a patch within the writable paths is auto-approved.
+    // Any other profile needs a sandbox to enforce its roots, and none is
+    // available, so the patch falls through to asking the user (or rejection)
+    // because it may touch arbitrary paths outside the project.
+    if is_write_patch_constrained_to_writable_paths(action, file_system_sandbox_policy, cwd)
+        && matches!(
             permission_profile,
             PermissionProfile::Disabled | PermissionProfile::External { .. }
-        ) {
-            // Disabled and External profiles intentionally do not apply an
-            // outer Codex filesystem sandbox.
-            SafetyCheck::AutoApprove {
-                sandbox_type: SandboxType::None,
-                user_explicitly_approved: false,
-            }
-        } else {
-            // Only auto‑approve when we can actually enforce a sandbox. Otherwise
-            // fall back to asking the user because the patch may touch arbitrary
-            // paths outside the project.
-            match get_platform_sandbox(windows_sandbox_level != WindowsSandboxLevel::Disabled) {
-                Some(sandbox_type) => SafetyCheck::AutoApprove {
-                    sandbox_type,
-                    user_explicitly_approved: false,
-                },
-                None => {
-                    if rejects_sandbox_approval {
-                        SafetyCheck::Reject {
-                            reason: patch_rejection_reason(
-                                permission_profile,
-                                file_system_sandbox_policy,
-                                cwd,
-                            )
-                            .to_string(),
-                        }
-                    } else {
-                        SafetyCheck::AskUser
-                    }
-                }
-            }
-        }
+        )
+    {
+        SafetyCheck::AutoApprove
     } else if rejects_sandbox_approval {
         SafetyCheck::Reject {
             reason: patch_rejection_reason(permission_profile, file_system_sandbox_policy, cwd)

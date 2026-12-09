@@ -1,35 +1,32 @@
 use std::collections::HashMap;
 
-use codex_exec_server_protocol::JSONRPCErrorError;
-use codex_sandboxing::SandboxType;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use codex_utils_pty::SpawnedProcess;
 use codex_utils_pty::TerminalSize;
 
-use crate::ExecServerRuntimePaths;
+use crate::ExecServerError;
 use crate::protocol::ExecParams;
-use crate::rpc::internal_error;
-use crate::rpc::invalid_params;
-use crate::rpc::process_start_refused;
+use crate::error::internal_error;
+use crate::error::invalid_params;
+use crate::error::process_start_permission_denied;
 
 pub(crate) struct PreparedExecRequest {
     pub(crate) command: Vec<String>,
     pub(crate) cwd: AbsolutePathBuf,
     pub(crate) env: HashMap<String, String>,
     pub(crate) arg0: Option<String>,
-    pub(crate) sandbox: SandboxType,
 }
 
 impl PreparedExecRequest {
-    pub(crate) async fn spawn(self, tty: bool, pipe_stdin: bool) -> Result<SpawnedProcess, JSONRPCErrorError> {
+    pub(crate) async fn spawn(self, tty: bool, pipe_stdin: bool) -> Result<SpawnedProcess, ExecServerError> {
         let mut request = self;
         // Canonicalize the final map before either pipe or PTY launch consumes it.
         codex_protocol::shell_environment::apply_env_overlay(&mut request.env, HashMap::new());
         request.spawn_direct(tty, pipe_stdin).await
     }
 
-    async fn spawn_direct(self, tty: bool, pipe_stdin: bool) -> Result<SpawnedProcess, JSONRPCErrorError> {
+    async fn spawn_direct(self, tty: bool, pipe_stdin: bool) -> Result<SpawnedProcess, ExecServerError> {
         let (program, args) = self
             .command
             .split_first()
@@ -41,7 +38,7 @@ impl PreparedExecRequest {
                     "process not started: stage=cwd_metadata cwd={} program={program:?}: {error}",
                     self.cwd.as_path().display()
                 );
-                process_launch_io_error(error.kind(), "remote_process_cwd", message)
+                process_launch_io_error(error.kind(), "process_cwd", message)
             })?;
         if !cwd_metadata.is_dir() {
             return Err(internal_error(format!(
@@ -71,7 +68,7 @@ impl PreparedExecRequest {
                 let message = format!(
                     "process not started: stage=executable_metadata program={program:?}: {error}"
                 );
-                process_launch_io_error(error.kind(), "remote_process_executable", message)
+                process_launch_io_error(error.kind(), "process_executable", message)
             })?;
             if !metadata.is_file() {
                 return Err(internal_error(format!(
@@ -117,7 +114,7 @@ impl PreparedExecRequest {
             // cleanup after process creation. Other spawn errors lack that proof.
             #[cfg(windows)]
             if let Some(error) = err.downcast_ref::<codex_utils_pty::pipe::PipeSpawnError>() {
-                return process_launch_io_error(error.0.kind(), "remote_process_launch", message);
+                return process_launch_io_error(error.0.kind(), "process_launch", message);
             }
             internal_error(message)
         })
@@ -128,27 +125,21 @@ fn process_launch_io_error(
     kind: std::io::ErrorKind,
     scope: &'static str,
     message: String,
-) -> JSONRPCErrorError {
+) -> ExecServerError {
     if kind != std::io::ErrorKind::PermissionDenied {
         return internal_error(message);
     }
-    let mut error = process_start_refused(message);
-    error.data = Some(serde_json::json!({
-        "reason": "process_start_permission_denied",
-        "scope": scope,
-    }));
-    error
+    process_start_permission_denied(scope, message)
 }
 
 pub(crate) fn prepare_exec_request_cancellable(
     params: &ExecParams,
     env: HashMap<String, String>,
-    _runtime_paths: Option<&ExecServerRuntimePaths>,
     cancelled: &tokio_util::sync::CancellationToken,
-) -> Result<PreparedExecRequest, JSONRPCErrorError> {
+) -> Result<PreparedExecRequest, ExecServerError> {
     let check_cancelled = || {
         if cancelled.is_cancelled() {
-            Err(crate::rpc::process_start_cancelled_before_launch(format!(
+            Err(crate::error::process_start_cancelled_before_launch(format!(
                 "process {} start was cancelled", params.process_id,
             )))
         } else {
@@ -168,11 +159,10 @@ pub(crate) fn prepare_exec_request_cancellable(
         cwd: native_path(&params.cwd, "cwd")?,
         env,
         arg0: params.arg0.clone(),
-        sandbox: SandboxType::None,
     })
 }
 
-fn native_path(path: &PathUri, label: &str) -> Result<AbsolutePathBuf, JSONRPCErrorError> {
+fn native_path(path: &PathUri, label: &str) -> Result<AbsolutePathBuf, ExecServerError> {
     path.to_abs_path().map_err(|err| {
         invalid_params(format!(
             "{label} URI `{path}` is not valid on this exec-server host: {err}"

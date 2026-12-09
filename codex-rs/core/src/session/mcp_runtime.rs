@@ -36,7 +36,7 @@ impl Drop for McpManagerLifecycle {
     }
 }
 
-/// MCP config, plugin availability, exact environment bindings, and manager for one request.
+/// MCP config, plugin availability, and the local runtime manager for one request.
 pub struct McpRuntimeSnapshot {
     generation: u64,
     config: Arc<McpConfig>,
@@ -44,7 +44,6 @@ pub struct McpRuntimeSnapshot {
     manager: Arc<McpConnectionManager>,
     manager_lifecycle: Arc<McpManagerLifecycle>,
     runtime_context: McpRuntimeContext,
-    available_environment_ids: Vec<String>,
 }
 
 impl McpRuntimeSnapshot {
@@ -54,8 +53,7 @@ impl McpRuntimeSnapshot {
         plugins_available: bool,
         manager: Arc<McpConnectionManager>,
         runtime_context: McpRuntimeContext,
-        available_environment_ids: Vec<String>,
-    ) -> Self {
+        ) -> Self {
         let manager_lifecycle = Arc::new(McpManagerLifecycle::new(Arc::clone(&manager)));
         Self::new_with_manager_lifecycle(
             generation,
@@ -64,7 +62,6 @@ impl McpRuntimeSnapshot {
             manager,
             manager_lifecycle,
             runtime_context,
-            available_environment_ids,
         )
     }
 
@@ -75,8 +72,7 @@ impl McpRuntimeSnapshot {
         manager: Arc<McpConnectionManager>,
         manager_lifecycle: Arc<McpManagerLifecycle>,
         runtime_context: McpRuntimeContext,
-        available_environment_ids: Vec<String>,
-    ) -> Self {
+        ) -> Self {
         debug_assert!(Arc::ptr_eq(&manager, &manager_lifecycle.manager));
         Self {
             generation,
@@ -85,7 +81,6 @@ impl McpRuntimeSnapshot {
             manager,
             manager_lifecycle,
             runtime_context,
-            available_environment_ids,
         }
     }
 
@@ -116,10 +111,6 @@ impl McpRuntimeSnapshot {
 
     pub fn runtime_context(&self) -> &McpRuntimeContext {
         &self.runtime_context
-    }
-
-    pub(crate) fn available_environment_ids(&self) -> &[String] {
-        &self.available_environment_ids
     }
 
 

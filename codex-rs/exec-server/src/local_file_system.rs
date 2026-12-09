@@ -22,7 +22,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CopyOptions;
 use crate::CreateDirectoryOptions;
-use crate::ExecServerRuntimePaths;
 use crate::ExecutorFileSystem;
 use crate::ExecutorFileSystemFuture;
 use crate::FILE_READ_CHUNK_SIZE;
@@ -51,35 +50,17 @@ pub static LOCAL_FS: LazyLock<Arc<dyn ExecutorFileSystem>> =
     LazyLock::new(|| -> Arc<dyn ExecutorFileSystem> { Arc::new(LocalFileSystem::unsandboxed()) });
 
 #[derive(Clone, Default)]
-pub(crate) struct DirectFileSystem {
-    // The legacy RPC receipt uses a Unicode path, unlike in-process receipts.
-    require_wire_recovery_path: bool,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct UnsandboxedFileSystem {
-    file_system: DirectFileSystem,
-}
+pub(crate) struct DirectFileSystem;
 
 #[derive(Clone, Default)]
 pub struct LocalFileSystem {
-    unsandboxed: UnsandboxedFileSystem,
+    unsandboxed: DirectFileSystem,
     discovery_identity: FileSystemDiscoveryIdentity,
 }
 
 impl LocalFileSystem {
     pub fn unsandboxed() -> Self {
         Self::default()
-    }
-
-    pub fn with_runtime_paths(_runtime_paths: ExecServerRuntimePaths) -> Self {
-        Self::unsandboxed()
-    }
-
-    pub(crate) fn for_rpc(runtime_paths: ExecServerRuntimePaths) -> Self {
-        let mut fs = Self::with_runtime_paths(runtime_paths);
-        fs.unsandboxed.file_system.require_wire_recovery_path = true;
-        fs
     }
 
     fn file_system_for<'a>(
@@ -89,32 +70,18 @@ impl LocalFileSystem {
         &'a dyn ExecutorFileSystem,
         Option<&'a FileSystemSandboxContext>,
     )> {
-        // Legacy policy metadata never selects a helper or restricted backend.
+        // Sandbox policy metadata never selects a helper or restricted backend.
         Ok((&self.unsandboxed, None))
     }
 }
 
 impl LocalFileSystem {
-    pub(crate) async fn read_file_capped(
-        &self,
-        path: &PathUri,
-        max_bytes: usize,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<Vec<u8>> {
-        let _ = sandbox;
-        self.unsandboxed
-            .file_system
-            .read_file_capped(path, max_bytes, None)
-            .await
-    }
-
     pub(crate) async fn read_regular_file_capped(
         &self,
         path: &PathUri,
         max_bytes: usize,
         sandbox: Option<&FileSystemSandboxContext>,
     ) -> FileSystemResult<RegularFileRead> {
-        // Use the same local authority and cap as read_file_capped.
         let _ = sandbox;
         let path = path.to_abs_path()?;
         let opened = run_cancellable_file_system_task(move |cancel| {
@@ -141,14 +108,6 @@ impl LocalFileSystem {
             Err(error) => Err(error),
         };
         Ok(RegularFileRead::Selected(result))
-    }
-
-    pub(crate) async fn open_file_for_read(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<tokio::fs::File> {
-        self.unsandboxed.open_file_for_read(path, sandbox).await
     }
 
     async fn canonicalize(
@@ -564,436 +523,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
         Box::pin(LocalFileSystem::copy(
-            self,
-            source_path,
-            destination_path,
-            options,
-            sandbox,
-        ))
-    }
-}
-
-impl UnsandboxedFileSystem {
-    async fn open_file_for_read(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<tokio::fs::File> {
-        let _ = sandbox;
-        self.file_system
-            .open_file_for_read(path, /*sandbox*/ None)
-            .await
-    }
-
-    async fn canonicalize(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<PathUri> {
-        let _ = sandbox;
-        self.file_system.canonicalize(path, /*sandbox*/ None).await
-    }
-
-    async fn read_file(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<Vec<u8>> {
-        let _ = sandbox;
-        self.file_system.read_file(path, /*sandbox*/ None).await
-    }
-
-    async fn read_file_bounded(
-        &self,
-        path: &PathUri,
-        max_bytes: usize,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<Option<Vec<u8>>> {
-        let _ = sandbox;
-        self.file_system
-            .read_file_bounded(path, max_bytes, /*sandbox*/ None)
-            .await
-    }
-
-    async fn read_file_bounded_confined(
-        &self,
-        path: &PathUri,
-        root: &PathUri,
-        max_bytes: usize,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<Option<Vec<u8>>> {
-        let _ = sandbox;
-        self.file_system
-            .read_file_bounded_confined(path, root, max_bytes, /*sandbox*/ None)
-            .await
-    }
-
-    async fn read_file_stream(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<FileSystemReadStream> {
-        let _ = sandbox;
-        self.file_system
-            .read_file_stream(path, /*sandbox*/ None)
-            .await
-    }
-
-    async fn write_file(
-        &self,
-        path: &PathUri,
-        contents: Vec<u8>,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<()> {
-        let _ = sandbox;
-        self.file_system
-            .write_file(path, contents, /*sandbox*/ None)
-            .await
-    }
-
-    async fn create_directory(
-        &self,
-        path: &PathUri,
-        options: CreateDirectoryOptions,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<()> {
-        let _ = sandbox;
-        self.file_system
-            .create_directory(path, options, /*sandbox*/ None)
-            .await
-    }
-
-    async fn get_metadata(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<FileMetadata> {
-        let _ = sandbox;
-        self.file_system.get_metadata(path, /*sandbox*/ None).await
-    }
-
-    async fn read_directory(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<Vec<ReadDirectoryEntry>> {
-        let _ = sandbox;
-        self.file_system
-            .read_directory(path, /*sandbox*/ None)
-            .await
-    }
-
-    async fn read_directory_bounded(
-        &self,
-        path: &PathUri,
-        max_entries: usize,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<ReadDirectoryOutcome> {
-        let _ = sandbox;
-        self.file_system
-            .read_directory_bounded(path, max_entries, /*sandbox*/ None)
-            .await
-    }
-
-    async fn remove(
-        &self,
-        path: &PathUri,
-        options: RemoveOptions,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<()> {
-        let _ = sandbox;
-        self.file_system
-            .remove(path, options, /*sandbox*/ None)
-            .await
-    }
-
-    async fn copy(
-        &self,
-        source_path: &PathUri,
-        destination_path: &PathUri,
-        options: CopyOptions,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<()> {
-        let _ = sandbox;
-        self.file_system
-            .copy(
-                source_path,
-                destination_path,
-                options,
-                /*sandbox*/ None,
-            )
-            .await
-    }
-}
-
-impl ExecutorFileSystem for UnsandboxedFileSystem {
-    fn create_patch_parents<'a>(
-        &'a self,
-        path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>> {
-        self.file_system.create_patch_parents(path, None)
-    }
-
-    fn read_directory_page<'a>(
-        &'a self,
-        path: &'a PathUri,
-        options: ReadDirectoryPageOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, ReadDirectoryPage> {
-        let _ = sandbox;
-        self.file_system.read_directory_page(path, options, None)
-    }
-
-    fn read_file_range<'a>(
-        &'a self,
-        path: &'a PathUri,
-        start: u64,
-        len: usize,
-        expected_revision: Option<&'a str>,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, codex_file_system::FileRangeRead> {
-        Box::pin(async move {
-            let _ = sandbox;
-            self.file_system
-                .read_file_range(path, start, len, expected_revision, None)
-                .await
-        })
-    }
-
-    fn checksum_file<'a>(
-        &'a self,
-        path: &'a PathUri,
-        include_text_diagnostics: bool,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Option<codex_file_system::FileDigest>> {
-        Box::pin(async move {
-            let _ = sandbox;
-            self.file_system.checksum_file(path, include_text_diagnostics, None).await
-        })
-    }
-
-    // Reach the direct backend's batched probe owners; the trait defaults on
-    // this wrapper would issue one guarded blocking task per candidate.
-    fn first_regular_file<'a>(
-        &'a self,
-        candidates: &'a [PathUri],
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Option<PathUri>> {
-        Box::pin(async move {
-            let _ = sandbox;
-            self.file_system.first_regular_file(candidates, None).await
-        })
-    }
-
-    fn lookup_batch<'a>(
-        &'a self,
-        requests: &'a [codex_file_system::FileSystemLookup],
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Vec<codex_file_system::FileSystemLookupResult>> {
-        Box::pin(async move {
-            let _ = sandbox;
-            self.file_system.lookup_batch(requests, None).await
-        })
-    }
-
-    fn mutate_file_if_matches<'a>(
-        &'a self,
-        path: &'a PathUri,
-        expected: Option<Vec<u8>>,
-        replacement: Option<Vec<u8>>,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, codex_file_system::FileMutationOutcome> {
-        Box::pin(async move {
-            let _ = sandbox;
-            self.file_system
-                .mutate_file_if_matches(path, expected, replacement, None)
-                .await
-        })
-    }
-
-    fn mutate_file_if_matches_with_retention<'a>(
-        &'a self,
-        path: &'a PathUri,
-        expected: Option<Vec<u8>>,
-        replacement: Option<Vec<u8>>,
-        retention: codex_file_system::FileMutationRetention,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, codex_file_system::FileMutationOutcome> {
-        Box::pin(async move {
-            let _ = sandbox;
-            self.file_system.mutate_file_if_matches_with_retention(path, expected, replacement, retention, None).await
-        })
-    }
-
-    fn uses_host_native_paths(&self) -> bool {
-        true
-    }
-
-    fn directory_case_sensitive<'a>(
-        &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Option<bool>> {
-        Box::pin(async move {
-            let _ = sandbox;
-            self.file_system.directory_case_sensitive(path, None).await
-        })
-    }
-
-    fn canonicalize<'a>(
-        &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, PathUri> {
-        Box::pin(UnsandboxedFileSystem::canonicalize(self, path, sandbox))
-    }
-
-    fn read_file<'a>(
-        &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Vec<u8>> {
-        Box::pin(UnsandboxedFileSystem::read_file(self, path, sandbox))
-    }
-
-    fn read_file_bounded<'a>(
-        &'a self,
-        path: &'a PathUri,
-        max_bytes: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Option<Vec<u8>>> {
-        Box::pin(UnsandboxedFileSystem::read_file_bounded(
-            self, path, max_bytes, sandbox,
-        ))
-    }
-
-    fn read_file_bounded_with_source<'a>(
-        &'a self,
-        path: &'a PathUri,
-        max_bytes: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<PathBuf>)>> {
-        Box::pin(async move {
-            let _ = sandbox;
-            self.file_system
-                .read_file_bounded_with_source(path, max_bytes, None)
-                .await
-        })
-    }
-
-    fn read_file_bounded_confined<'a>(
-        &'a self,
-        path: &'a PathUri,
-        root: &'a PathUri,
-        max_bytes: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Option<Vec<u8>>> {
-        Box::pin(UnsandboxedFileSystem::read_file_bounded_confined(
-            self, path, root, max_bytes, sandbox,
-        ))
-    }
-
-    fn read_file_stream<'a>(
-        &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream> {
-        Box::pin(UnsandboxedFileSystem::read_file_stream(self, path, sandbox))
-    }
-
-    fn read_file_metadata_stream<'a>(
-        &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream> {
-        Box::pin(async move {
-            let _ = sandbox;
-            self.file_system.read_file_metadata_stream(path, None).await
-        })
-    }
-
-    fn write_file<'a>(
-        &'a self,
-        path: &'a PathUri,
-        contents: Vec<u8>,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(UnsandboxedFileSystem::write_file(
-            self, path, contents, sandbox,
-        ))
-    }
-
-    fn create_directory<'a>(
-        &'a self,
-        path: &'a PathUri,
-        options: CreateDirectoryOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(UnsandboxedFileSystem::create_directory(
-            self, path, options, sandbox,
-        ))
-    }
-
-    fn get_metadata<'a>(
-        &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, FileMetadata> {
-        Box::pin(UnsandboxedFileSystem::get_metadata(self, path, sandbox))
-    }
-
-    fn read_directory<'a>(
-        &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Vec<ReadDirectoryEntry>> {
-        Box::pin(UnsandboxedFileSystem::read_directory(self, path, sandbox))
-    }
-
-    fn read_directory_bounded<'a>(
-        &'a self,
-        path: &'a PathUri,
-        max_entries: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome> {
-        Box::pin(UnsandboxedFileSystem::read_directory_bounded(
-            self,
-            path,
-            max_entries,
-            sandbox,
-        ))
-    }
-
-    fn walk<'a>(
-        &'a self,
-        path: &'a PathUri,
-        options: WalkOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, WalkOutcome> {
-        Box::pin(async move {
-            let _ = sandbox;
-            self.file_system.walk(path, options, None).await
-        })
-    }
-
-    fn remove<'a>(
-        &'a self,
-        path: &'a PathUri,
-        options: RemoveOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(UnsandboxedFileSystem::remove(self, path, options, sandbox))
-    }
-
-    fn copy<'a>(
-        &'a self,
-        source_path: &'a PathUri,
-        destination_path: &'a PathUri,
-        options: CopyOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(UnsandboxedFileSystem::copy(
             self,
             source_path,
             destination_path,
@@ -1468,7 +997,6 @@ impl ExecutorFileSystem for DirectFileSystem {
             let path = path.to_abs_path()?;
             // Like ordinary writes, this owned worker must finish after caller
             // cancellation so publication/recovery can be reconciled truthfully.
-            let require_wire_recovery_path = self.require_wire_recovery_path;
             tokio::task::spawn_blocking(move || {
                 // Preserve existing final-file-symlink write semantics. The
                 // patch delta remains inexact for that nonordinary endpoint.
@@ -1480,17 +1008,6 @@ impl ExecutorFileSystem for DirectFileSystem {
                 } else {
                     path.as_path().to_path_buf()
                 };
-                // Recovery and committed-retention names are generated in the
-                // effective target's parent. Check this after following the
-                // final symlink, but before any mutation can take effect.
-                if require_wire_recovery_path
-                    && target.parent().is_some_and(|parent| parent.to_str().is_none())
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "mutation target directory cannot be represented in a recovery receipt",
-                    ));
-                }
                 codex_file_system::mutate_file_if_matches_with_retention(
                     &target,
                     expected.as_deref(),

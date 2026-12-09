@@ -7,7 +7,6 @@ use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Cursor;
 use std::io::Read;
-use std::io::Seek;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use tokio_util::sync::CancellationToken;

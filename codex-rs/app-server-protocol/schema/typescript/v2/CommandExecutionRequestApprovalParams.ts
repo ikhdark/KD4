@@ -24,10 +24,6 @@ startedAtMs: number,
  */
 approvalId?: string | null,
 /**
- * Environment in which the command will run.
- */
-environmentId: string | null,
-/**
  * Optional explanatory reason (e.g. request for network access).
  */
 reason?: string | null,

@@ -156,6 +156,17 @@ async fn archive_thread_owned(
     })
     .await
     .map_err(super::delete_thread::delete_recovery_error)??;
+    if let Some(ctx) = state_db_ctx.as_ref() {
+        let logical_source = codex_rollout::plain_rollout_path(&canonical_rollout_path);
+        let file_name = logical_source.file_name().ok_or_else(|| ThreadStoreError::Internal {
+            message: "rollout move source has no name".to_string(),
+        })?;
+        ctx.begin_indexed_rollout_move(thread_id, &logical_source, &archive_folder.join(file_name), true)
+            .await
+            .map_err(|error| ThreadStoreError::Internal {
+                message: format!("cannot record rollout move in the thread index: {error}"),
+            })?;
+    }
     let archived_path = codex_rollout::move_rollout_to_directory_with_owner(
         &canonical_rollout_path,
         &archive_folder,
@@ -171,15 +182,19 @@ async fn archive_thread_owned(
         recorder.wait_for_writer_retirement().await;
         super::live_writer::remove_current_recorder(store, thread_id, &recorder).await;
     }
-    if let Some(ctx) = state_db_ctx
-        && let Err(err) = ctx
-            .mark_archived(thread_id, archived_path.as_path(), Utc::now())
-            .await
-    {
-        tracing::warn!(
-            "failed to update archived thread metadata after moving the rollout; \
-             filesystem state remains authoritative until reconciliation: {err}"
-        );
+    if let Some(ctx) = state_db_ctx {
+        let settlement = async {
+            ctx.mark_archived(thread_id, archived_path.as_path(), Utc::now()).await?;
+            ctx.finish_indexed_rollout_move(thread_id).await
+        }.await;
+        if let Err(err) = settlement {
+            return Err(ThreadStoreError::Internal {
+                message: format!(
+                    "thread {thread_id} moved on disk, but SQLite index settlement failed; \
+                     reconciliation is required: {err}"
+                ),
+            });
+        }
     }
     Ok(())
 }

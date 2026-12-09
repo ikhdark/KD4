@@ -39,7 +39,7 @@ use codex_otel::SessionTelemetry;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_rollout::state_integration::StateDbHandle;
 use codex_thread_store::LiveThread;
-use codex_thread_store::ThreadStore;
+use codex_thread_store::LocalThreadStore;
 use tokio::sync::Mutex;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -65,7 +65,6 @@ pub(crate) struct SessionServices {
     pub(crate) elicitations: ElicitationService,
     pub(crate) analytics_events_client: AnalyticsEventsClient,
     pub(crate) hooks: ArcSwap<Hooks>,
-    pub(crate) user_shell: crate::shell::LocalShell,
     pub(crate) show_raw_agent_reasoning: bool,
     pub(crate) exec_policy: Arc<ExecPolicyManager>,
     pub(crate) auth_manager: Arc<AuthManager>,
@@ -87,8 +86,8 @@ pub(crate) struct SessionServices {
     pub(crate) mcp_thread_init: ExtensionDataInit,
     pub(crate) agent_control: AgentControl,
     pub(crate) state_db: Option<StateDbHandle>,
-    pub(crate) live_thread: Option<LiveThread>,
-    pub(crate) thread_store: Arc<dyn ThreadStore>,
+    pub(crate) live_thread: LiveThread,
+    pub(crate) thread_store: Arc<LocalThreadStore>,
     pub(crate) attestation_provider: Option<Arc<dyn AttestationProvider>>,
     /// Session-scoped model client shared across turns.
     pub(crate) model_client: ModelClient,
@@ -106,7 +105,6 @@ impl SessionServices {
         config: Arc<McpConfig>,
         plugins_available: bool,
         runtime_context: McpRuntimeContext,
-        available_environment_ids: Vec<String>,
         manager: McpConnectionManager,
     ) -> Result<()> {
         // Session construction has not published a `Session` yet, so no pending
@@ -115,7 +113,6 @@ impl SessionServices {
             config,
             plugins_available,
             runtime_context,
-            available_environment_ids,
             manager,
         );
         runtime.manager().validate_required_servers().await
@@ -127,7 +124,6 @@ impl SessionServices {
         config: Arc<McpConfig>,
         plugins_available: bool,
         runtime_context: McpRuntimeContext,
-        available_environment_ids: Vec<String>,
         manager: McpConnectionManager,
     ) -> Arc<McpRuntimeSnapshot> {
         self.publish_mcp_runtime_update(
@@ -135,7 +131,6 @@ impl SessionServices {
             config,
             plugins_available,
             runtime_context,
-            available_environment_ids,
             Arc::new(manager),
         )
     }
@@ -146,7 +141,6 @@ impl SessionServices {
         config: Arc<McpConfig>,
         plugins_available: bool,
         runtime_context: McpRuntimeContext,
-        available_environment_ids: Vec<String>,
         existing_runtime: &McpRuntimeSnapshot,
     ) -> Arc<McpRuntimeSnapshot> {
         let next_generation = self.planning_generation().saturating_add(1);
@@ -155,7 +149,6 @@ impl SessionServices {
             config,
             plugins_available,
             runtime_context,
-            available_environment_ids,
             existing_runtime.manager_arc(),
             existing_runtime.manager_lifecycle_arc(),
         );
@@ -170,7 +163,6 @@ impl SessionServices {
         config: Arc<McpConfig>,
         plugins_available: bool,
         runtime_context: McpRuntimeContext,
-        available_environment_ids: Vec<String>,
         manager: Arc<McpConnectionManager>,
     ) -> Arc<McpRuntimeSnapshot> {
         let next_generation = self.planning_generation().saturating_add(1);
@@ -179,7 +171,6 @@ impl SessionServices {
             config,
             plugins_available,
             runtime_context,
-            available_environment_ids,
             manager,
         );
         let published_generation = self.advance_planning_generation(state_owner);
@@ -192,7 +183,6 @@ impl SessionServices {
         config: Arc<McpConfig>,
         plugins_available: bool,
         runtime_context: McpRuntimeContext,
-        available_environment_ids: Vec<String>,
         manager: McpConnectionManager,
     ) -> Arc<McpRuntimeSnapshot> {
         let generation = self.bump_planning_generation_unowned();
@@ -201,7 +191,6 @@ impl SessionServices {
             config,
             plugins_available,
             runtime_context,
-            available_environment_ids,
             Arc::new(manager),
         )
     }
@@ -212,7 +201,6 @@ impl SessionServices {
         config: Arc<McpConfig>,
         plugins_available: bool,
         runtime_context: McpRuntimeContext,
-        available_environment_ids: Vec<String>,
         manager: Arc<McpConnectionManager>,
     ) -> Arc<McpRuntimeSnapshot> {
         {
@@ -229,7 +217,6 @@ impl SessionServices {
             plugins_available,
             manager,
             runtime_context,
-            available_environment_ids,
         ));
         self.mcp_runtime.store(Some(Arc::clone(&runtime)));
         runtime
@@ -243,7 +230,6 @@ impl SessionServices {
         config: Arc<McpConfig>,
         plugins_available: bool,
         runtime_context: McpRuntimeContext,
-        available_environment_ids: Vec<String>,
         manager: Arc<McpConnectionManager>,
         manager_lifecycle: Arc<crate::session::McpManagerLifecycle>,
     ) -> Arc<McpRuntimeSnapshot> {
@@ -254,7 +240,6 @@ impl SessionServices {
             manager,
             manager_lifecycle,
             runtime_context,
-            available_environment_ids,
         ));
         self.mcp_runtime.store(Some(Arc::clone(&runtime)));
         runtime

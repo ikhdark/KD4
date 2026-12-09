@@ -8,15 +8,6 @@
       ],
       "type": "string"
     },
-    "McpAuthStatus": {
-      "enum": [
-        "unsupported",
-        "notLoggedIn",
-        "bearerToken",
-        "oAuth"
-      ],
-      "type": "string"
-    },
     "McpIcon": {
       "properties": {
         "mimeType": {
@@ -132,21 +123,6 @@
     },
     "McpServerStatus": {
       "properties": {
-        "authError": {
-          "description": "Nonfatal auth check failure; the status could not be determined.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "authStatus": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/McpAuthStatus"
-            }
-          ],
-          "description": "When `authError` is present, this value is a compatibility fallback, not a confirmed status."
-        },
         "name": {
           "type": "string"
         },
@@ -198,7 +174,6 @@
         }
       },
       "required": [
-        "authStatus",
         "name",
         "resourceTemplates",
         "resources",

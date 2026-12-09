@@ -1,16 +1,12 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::Range;
-use std::path::PathBuf;
 
 use tree_sitter::Node;
 use tree_sitter::Parser;
 use tree_sitter::Tree;
 use tree_sitter::TreeCursor;
 use tree_sitter_bash::LANGUAGE as BASH;
-
-use crate::shell_detect::ShellType;
-use crate::shell_detect::detect_shell_type;
 
 thread_local! {
     static BASH_PARSER: RefCell<Parser> = RefCell::new(new_bash_parser());
@@ -236,12 +232,9 @@ pub fn extract_bash_command(command: &[String]) -> Option<(&str, &str)> {
     let [shell, flag, script] = command else {
         return None;
     };
-    if !matches!(flag.as_str(), "-lc" | "-c")
-        || !matches!(
-            detect_shell_type(PathBuf::from(shell)),
-            Some(ShellType::Zsh) | Some(ShellType::Bash) | Some(ShellType::Sh)
-        )
-    {
+    let basename = shell.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    let name = basename.strip_suffix(".exe").unwrap_or(&basename);
+    if !matches!(flag.as_str(), "-lc" | "-c") || !matches!(name, "bash" | "zsh" | "sh") {
         return None;
     }
     Some((shell, script))
@@ -253,39 +246,6 @@ pub fn extract_bash_command(command: &[String]) -> Option<(&str, &str)> {
 pub fn parse_shell_lc_plain_commands(command: &[String]) -> Option<Vec<Vec<String>>> {
     let (_, script) = extract_bash_command(command)?;
     parse_shell_script_into_commands(script)
-}
-
-/// Returns the parsed argv for a single shell command in a here-doc style
-/// script (`<<`), as long as the script contains exactly one command node.
-pub fn parse_shell_lc_single_command_prefix(command: &[String]) -> Option<Vec<String>> {
-    let (_, script) = extract_bash_command(command)?;
-    let tree = try_parse_shell(script)?;
-    let root = tree.root_node();
-    if root.has_error() {
-        return None;
-    }
-    let mut cursor = root.walk();
-    let mut statements = root
-        .named_children(&mut cursor)
-        .filter(|node| node.kind() != "comment");
-    let statement = statements.next()?;
-    if statements.next().is_some() {
-        return None;
-    }
-    if !matches!(statement.kind(), "command" | "redirected_statement") {
-        return None;
-    }
-    if statement.kind() == "redirected_statement" {
-        let mut cursor = statement.walk();
-        if statement
-            .named_children(&mut cursor)
-            .any(|node| !matches!(node.kind(), "command" | "heredoc_redirect" | "comment"))
-        {
-            return None;
-        }
-    }
-    let command_node = find_single_quoted_heredoc_command(root, script)?;
-    parse_heredoc_command_words(command_node, script)
 }
 
 fn parse_plain_command_from_node(cmd: tree_sitter::Node, src: &str) -> Option<Vec<String>> {
@@ -345,43 +305,6 @@ fn parse_plain_command_from_node(cmd: tree_sitter::Node, src: &str) -> Option<Ve
     Some(words)
 }
 
-fn parse_heredoc_command_words(cmd: Node<'_>, src: &str) -> Option<Vec<String>> {
-    if cmd.kind() != "command" {
-        return None;
-    }
-
-    let mut words = Vec::new();
-    let mut cursor = cmd.walk();
-    for child in cmd.named_children(&mut cursor) {
-        match child.kind() {
-            "command_name" => {
-                let word_node = child.named_child(0)?;
-                if !matches!(word_node.kind(), "word" | "number")
-                    || !is_literal_word_or_number(word_node)
-                {
-                    return None;
-                }
-                words.push(parse_literal_word(word_node, src)?);
-            }
-            "word" | "number" => {
-                if !is_literal_word_or_number(child) {
-                    return None;
-                }
-                words.push(parse_literal_word(child, src)?);
-            }
-            // Allow heredoc constructs that attach stdin to a single command
-            // without changing argv matching semantics for the executable
-            // prefix. Other file redirects may write outside the sandbox and
-            // must not be collapsed to the executable prefix for execpolicy.
-            "comment" => {}
-            kind if is_allowed_heredoc_attachment_kind(kind) => {}
-            _ => return None,
-        }
-    }
-
-    if words.is_empty() { None } else { Some(words) }
-}
-
 fn parse_literal_word(node: Node<'_>, src: &str) -> Option<String> {
     if !is_literal_word_or_number(node) {
         return None;
@@ -401,59 +324,6 @@ fn is_literal_word_or_number(node: Node<'_>) -> bool {
     }
     let mut cursor = node.walk();
     node.named_children(&mut cursor).next().is_none()
-}
-
-fn is_allowed_heredoc_attachment_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "heredoc_body"
-            | "simple_heredoc_body"
-            | "heredoc_redirect"
-            | "herestring_redirect"
-            | "redirected_statement"
-    )
-}
-
-fn find_single_quoted_heredoc_command<'tree>(root: Node<'tree>, src: &str) -> Option<Node<'tree>> {
-    let mut stack = vec![root];
-    let mut command = None;
-    let mut found_redirect = false;
-    let mut found_delimiter = false;
-    while let Some(node) = stack.pop() {
-        match node.kind() {
-            "command" => {
-                if command.replace(node).is_some() {
-                    return None;
-                }
-            }
-            "file_redirect" | "herestring_redirect" => return None,
-            "heredoc_redirect" => found_redirect = true,
-            "heredoc_start" => {
-                found_delimiter = true;
-                let text = node.utf8_text(src.as_bytes()).ok()?;
-                let text = text.trim();
-                let delimiter = text
-                    .strip_prefix("<<-")
-                    .or_else(|| text.strip_prefix("<<"))
-                    .unwrap_or(text)
-                    .trim();
-                let quoted = (delimiter.starts_with('\'') && delimiter.ends_with('\''))
-                    || (delimiter.starts_with('"') && delimiter.ends_with('"'));
-                if delimiter.len() < 2 || !quoted {
-                    return None;
-                }
-            }
-            _ => {}
-        }
-
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    if found_redirect && found_delimiter {
-        command
-    } else {
-        None
-    }
 }
 
 fn parse_double_quoted_string(node: Node, src: &str) -> Option<String> {

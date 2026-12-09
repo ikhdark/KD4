@@ -7,9 +7,4 @@ export type ConfigBatchWriteParams = { edits: Array<ConfigEdit>,
 /**
  * Path to the config file to write; defaults to the user's `config.toml` when omitted.
  */
-filePath?: string | null, expectedVersion?: string | null,
-/**
- * Legacy compatibility field. The server refreshes the user config for loaded threads
- * after writing, regardless of this value.
- */
-reloadUserConfig?: boolean, };
+filePath?: string | null, expectedVersion?: string | null, };

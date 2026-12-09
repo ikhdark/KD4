@@ -11,14 +11,11 @@ from .v2_all import AccountLoginCompletedNotification
 from .v2_all import AccountRateLimitsUpdatedNotification
 from .v2_all import AccountUpdatedNotification
 from .v2_all import AgentMessageDeltaNotification
-from .v2_all import AppListUpdatedNotification
 from .v2_all import CommandExecOutputDeltaNotification
 from .v2_all import CommandExecutionOutputDeltaNotification
 from .v2_all import ConfigWarningNotification
 from .v2_all import DeprecationNoticeNotification
 from .v2_all import ErrorNotification
-from .v2_all import ExternalAgentConfigImportCompletedNotification
-from .v2_all import ExternalAgentConfigImportProgressNotification
 from .v2_all import FileChangePatchUpdatedNotification
 from .v2_all import FsChangedNotification
 from .v2_all import FuzzyFileSearchSessionCompletedNotification
@@ -27,14 +24,12 @@ from .v2_all import HookCompletedNotification
 from .v2_all import HookStartedNotification
 from .v2_all import ItemCompletedNotification
 from .v2_all import ItemStartedNotification
-from .v2_all import McpServerOauthLoginCompletedNotification
 from .v2_all import McpServerStartupCompletedNotification
 from .v2_all import McpServerStatusUpdatedNotification
 from .v2_all import McpToolCallProgressNotification
 from .v2_all import ModelReroutedNotification
 from .v2_all import ModelSafetyBufferingUpdatedNotification
 from .v2_all import ModelVerificationNotification
-from .v2_all import PlanDeltaNotification
 from .v2_all import ProcessExitUnconfirmedNotification
 from .v2_all import ProcessExitedNotification
 from .v2_all import ProcessOutputDeltaNotification
@@ -66,22 +61,17 @@ from .v2_all import TurnModerationMetadataNotification
 from .v2_all import TurnPlanUpdatedNotification
 from .v2_all import TurnStartedNotification
 from .v2_all import WarningNotification
-from .v2_all import WindowsSandboxSetupCompletedNotification
-from .v2_all import WindowsWorldWritableWarningNotification
 
 GeneratedNotificationPayload: TypeAlias = (
     AccountLoginCompletedNotification
     | AccountRateLimitsUpdatedNotification
     | AccountUpdatedNotification
     | AgentMessageDeltaNotification
-    | AppListUpdatedNotification
     | CommandExecOutputDeltaNotification
     | CommandExecutionOutputDeltaNotification
     | ConfigWarningNotification
     | DeprecationNoticeNotification
     | ErrorNotification
-    | ExternalAgentConfigImportCompletedNotification
-    | ExternalAgentConfigImportProgressNotification
     | FileChangePatchUpdatedNotification
     | FsChangedNotification
     | FuzzyFileSearchSessionCompletedNotification
@@ -90,14 +80,12 @@ GeneratedNotificationPayload: TypeAlias = (
     | HookStartedNotification
     | ItemCompletedNotification
     | ItemStartedNotification
-    | McpServerOauthLoginCompletedNotification
     | McpServerStartupCompletedNotification
     | McpServerStatusUpdatedNotification
     | McpToolCallProgressNotification
     | ModelReroutedNotification
     | ModelSafetyBufferingUpdatedNotification
     | ModelVerificationNotification
-    | PlanDeltaNotification
     | ProcessExitUnconfirmedNotification
     | ProcessExitedNotification
     | ProcessOutputDeltaNotification
@@ -129,21 +117,16 @@ GeneratedNotificationPayload: TypeAlias = (
     | TurnPlanUpdatedNotification
     | TurnStartedNotification
     | WarningNotification
-    | WindowsSandboxSetupCompletedNotification
-    | WindowsWorldWritableWarningNotification
 )
 
 NOTIFICATION_MODELS: dict[str, type[BaseModel]] = {
     "account/login/completed": AccountLoginCompletedNotification,
     "account/rateLimits/updated": AccountRateLimitsUpdatedNotification,
     "account/updated": AccountUpdatedNotification,
-    "app/list/updated": AppListUpdatedNotification,
     "command/exec/outputDelta": CommandExecOutputDeltaNotification,
     "configWarning": ConfigWarningNotification,
     "deprecationNotice": DeprecationNoticeNotification,
     "error": ErrorNotification,
-    "externalAgentConfig/import/completed": ExternalAgentConfigImportCompletedNotification,
-    "externalAgentConfig/import/progress": ExternalAgentConfigImportProgressNotification,
     "fs/changed": FsChangedNotification,
     "fuzzyFileSearch/sessionCompleted": FuzzyFileSearchSessionCompletedNotification,
     "fuzzyFileSearch/sessionUpdated": FuzzyFileSearchSessionUpdatedNotification,
@@ -155,12 +138,10 @@ NOTIFICATION_MODELS: dict[str, type[BaseModel]] = {
     "item/completed": ItemCompletedNotification,
     "item/fileChange/patchUpdated": FileChangePatchUpdatedNotification,
     "item/mcpToolCall/progress": McpToolCallProgressNotification,
-    "item/plan/delta": PlanDeltaNotification,
     "item/reasoning/summaryPartAdded": ReasoningSummaryPartAddedNotification,
     "item/reasoning/summaryTextDelta": ReasoningSummaryTextDeltaNotification,
     "item/reasoning/textDelta": ReasoningTextDeltaNotification,
     "item/started": ItemStartedNotification,
-    "mcpServer/oauthLogin/completed": McpServerOauthLoginCompletedNotification,
     "mcpServer/startup/completed": McpServerStartupCompletedNotification,
     "mcpServer/startupStatus/updated": McpServerStatusUpdatedNotification,
     "model/rerouted": ModelReroutedNotification,
@@ -193,8 +174,6 @@ NOTIFICATION_MODELS: dict[str, type[BaseModel]] = {
     "turn/plan/updated": TurnPlanUpdatedNotification,
     "turn/started": TurnStartedNotification,
     "warning": WarningNotification,
-    "windows/worldWritableWarning": WindowsWorldWritableWarningNotification,
-    "windowsSandbox/setupCompleted": WindowsSandboxSetupCompletedNotification,
 }
 
 DIRECT_TURN_ID_NOTIFICATION_TYPES: tuple[type[BaseModel], ...] = (
@@ -210,7 +189,6 @@ DIRECT_TURN_ID_NOTIFICATION_TYPES: tuple[type[BaseModel], ...] = (
     ModelReroutedNotification,
     ModelSafetyBufferingUpdatedNotification,
     ModelVerificationNotification,
-    PlanDeltaNotification,
     ReasoningSummaryPartAddedNotification,
     ReasoningSummaryTextDeltaNotification,
     ReasoningTextDeltaNotification,

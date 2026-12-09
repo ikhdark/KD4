@@ -18,7 +18,6 @@ use super::command_search::rg_search_path_indices;
 use super::command_search::rg_search_path_operands;
 use super::command_search::rg_search_paths_after_separator;
 use crate::command_shape::CommandInvocation;
-use codex_shell_command::shell_detect::ShellType;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,11 +164,8 @@ impl CommandPreflightRetry {
 }
 
 
-fn preflight_command_issue(
-    command: &[String],
-    shell_type: Option<ShellType>,
-) -> Result<(), CommandPreflightIssue> {
-    preflight_command_issues(command, shell_type, /*literal_glob_advisories*/ None).map(drop)
+fn preflight_command_issue(command: &[String]) -> Result<(), CommandPreflightIssue> {
+    preflight_command_issues(command, /*literal_glob_advisories*/ None).map(drop)
 }
 
 /// With `literal_glob_advisories`, a literal `rg` glob path is collected
@@ -177,11 +173,10 @@ fn preflight_command_issue(
 /// useful output, and `rg` reports the missing path itself.
 fn preflight_command_issues(
     command: &[String],
-    shell_type: Option<ShellType>,
     mut literal_glob_advisories: Option<&mut Vec<CommandPreflightIssue>>,
 ) -> Result<Vec<Vec<String>>, CommandPreflightIssue> {
-    let preflight_shell_type = shell_type.or_else(|| infer_direct_shell_type(command));
-    if preflight_shell_type == Some(ShellType::PowerShell)
+    let syntax = direct_shell_syntax(command);
+    if command.first().is_some_and(codex_shell_command::shell_detect::is_pwsh_executable)
         && let Some(diagnostic) = codex_shell_command::powershell_command_syntax_error(command)
     {
         return Err(CommandPreflightIssue::reject(
@@ -199,17 +194,17 @@ fn preflight_command_issues(
     }
     // Parsing here locates commands for preflight; the target shell owns script
     // syntax and expansion. Heuristic quote/name/path checks can reject valid scripts.
-    let argv_commands = argv_commands(command, preflight_shell_type).unwrap_or_default();
+    let argv_commands = argv_commands(command, syntax).unwrap_or_default();
 
     for argv in &argv_commands {
         // A basename cannot prove that a native executable does not exist.
         if let Some(advisories) = literal_glob_advisories.as_deref_mut()
-            && let Err(issue) = lint_direct_argv_powershell_cmdlet(argv, preflight_shell_type)
+            && let Err(issue) = lint_direct_argv_powershell_cmdlet(argv, syntax)
         {
             advisories.push(issue);
         }
         lint_known_flag_typos(argv)?;
-        if let Err(issue) = lint_rg_literal_glob_paths(argv, preflight_shell_type) {
+        if let Err(issue) = lint_rg_literal_glob_paths(argv, syntax) {
             match literal_glob_advisories.as_deref_mut() {
                 Some(advisories) => advisories.push(issue),
                 None => return Err(issue),
@@ -260,15 +255,13 @@ impl CommandPreflightError {
 pub async fn preflight_invocation_with_equivalent_repair_async(
     invocation: &CommandInvocation,
     command: &[String],
-    shell_type: Option<ShellType>,
 ) -> Result<CommandPreflightOutcome, CommandPreflightError> {
-    analyze_preflight(invocation, command, shell_type, /*advise_source_paging*/ false).await
+    analyze_preflight(invocation, command, /*advise_source_paging*/ false).await
 }
 
 async fn analyze_preflight(
     invocation: &CommandInvocation,
     command: &[String],
-    shell_type: Option<ShellType>,
     advise_source_paging: bool,
 ) -> Result<CommandPreflightOutcome, CommandPreflightError> {
     let invocation = invocation.clone();
@@ -277,7 +270,6 @@ async fn analyze_preflight(
         preflight_invocation_with_equivalent_repair_detailed(
             &invocation,
             &command,
-            shell_type,
             advise_source_paging,
         )
         .map_err(|issue| CommandPreflightError {
@@ -292,23 +284,13 @@ async fn analyze_preflight(
     })?
 }
 
-pub async fn preflight_invocation_for_kd4_runtime(
-    kd4_runtime: bool,
+pub async fn preflight_invocation(
     invocation: &CommandInvocation,
     command: &[String],
-    shell_type: Option<ShellType>,
     local_cwd: Option<&Path>,
 ) -> Result<CommandPreflightOutcome, CommandPreflightError> {
-    if !kd4_runtime {
-        return Ok(CommandPreflightOutcome {
-            invocation: invocation.clone(),
-            validation_invocations: vec![invocation.clone()],
-            repair_notice: None,
-            advisory: None,
-        });
-    }
     let mut outcome =
-        match analyze_preflight(invocation, command, shell_type, local_cwd.is_some()).await {
+        match analyze_preflight(invocation, command, local_cwd.is_some()).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 // Windows cannot name a literal '*' file. Expand only a bounded,
@@ -341,8 +323,7 @@ pub async fn preflight_invocation_for_kd4_runtime(
                 .advisory
                 .as_deref()
                 .is_some_and(|notice| notice.contains("rg_literal_glob_path"))
-            && shell_type.or_else(|| infer_direct_shell_type(command))
-                == Some(ShellType::PowerShell)
+            && direct_shell_syntax(command) == Some(CommandSyntax::PowerShell)
         {
             let invocation = invocation.clone();
             let command = command.to_vec();
@@ -496,7 +477,7 @@ fn repair_rg_leaf_glob(
         return None;
     }
     // Do not chain a typo fix with this expansion.
-    preflight_command_issue(&repaired_argv, None).ok()?;
+    preflight_command_issue(&repaired_argv).ok()?;
     let repaired = CommandInvocation::Argv {
         program: repaired_argv[0].clone(),
         args: repaired_argv[1..].to_vec(),
@@ -558,7 +539,6 @@ fn source_paging_advisory(argv_commands: &[Vec<String>]) -> Option<&'static str>
 fn preflight_invocation_with_equivalent_repair_detailed(
     invocation: &CommandInvocation,
     command: &[String],
-    shell_type: Option<ShellType>,
     advise_source_paging: bool,
 ) -> Result<CommandPreflightOutcome, CommandPreflightIssue> {
     // Direct argv is a single command, so rejecting it costs nothing. A script
@@ -567,7 +547,6 @@ fn preflight_invocation_with_equivalent_repair_detailed(
     let mut literal_glob_advisories = Vec::new();
     let mut issue = match preflight_command_issues(
         command,
-        shell_type,
         (!invocation.is_argv()).then_some(&mut literal_glob_advisories),
     ) {
         Ok(argv_commands) => {
@@ -580,7 +559,7 @@ fn preflight_invocation_with_equivalent_repair_detailed(
                         advisory: None,
                     });
                 };
-                preflight_command_issue(&repaired_command, /*shell_type*/ None)?;
+                preflight_command_issue(&repaired_command)?;
                 return Ok(CommandPreflightOutcome {
                     // Status is already valid. Disabling optional locks and
                     // fsmonitor is normalization, not a retry-admission bypass.
@@ -597,8 +576,7 @@ fn preflight_invocation_with_equivalent_repair_detailed(
             // These stages are for advice only; validation and execution still
             // receive the complete original invocation.
             if advise_source_paging
-                && shell_type.or_else(|| infer_direct_shell_type(command))
-                    == Some(ShellType::PowerShell)
+                && direct_shell_syntax(command) == Some(CommandSyntax::PowerShell)
                 && let Some(notice) = source_paging_advisory(&argv_commands)
             {
                 advisories.push(notice.to_string());
@@ -620,7 +598,7 @@ fn preflight_invocation_with_equivalent_repair_detailed(
     let exact_direct_argv = invocation.to_direct_argv();
     if !matches!(&issue.rejected, CommandPreflightRejected::Argv(argv)
         if exact_direct_argv.as_ref() == Some(argv) && argv.as_slice() == command
-            && shell_type.or_else(|| infer_direct_shell_type(command)).is_none())
+            && direct_shell_syntax(command).is_none())
     {
         // The leaf is not a retry for its wrapper, streams or other stages.
         // Issues without a leaf retry (script syntax, glob paths) keep their
@@ -666,7 +644,7 @@ fn preflight_invocation_with_equivalent_repair_detailed(
     }
     // One repair is the hard limit. If the repaired command has another issue,
     // reject it rather than chaining mechanical transformations.
-    preflight_command_issue(&repaired_command, /*shell_type*/ None)?;
+    preflight_command_issue(&repaired_command)?;
 
     let repair_notice = read_only_repair_notice(issue.code, invocation, &repaired);
     Ok(CommandPreflightOutcome {
@@ -791,32 +769,34 @@ fn command_tail(command: &[String], start: usize) -> Option<Cow<'_, str>> {
     }
 }
 
-pub fn infer_direct_shell_type(command: &[String]) -> Option<ShellType> {
+/// Parser dispatch for actual argv. This never selects a launch executable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandSyntax {
+    PowerShell,
+    Cmd,
+    Posix,
+}
+
+pub fn direct_shell_syntax(command: &[String]) -> Option<CommandSyntax> {
     let program = command.first().map(|program| program_name(program))?;
     if program.eq_ignore_ascii_case("pwsh") || program.eq_ignore_ascii_case("powershell") {
-        Some(ShellType::PowerShell)
+        Some(CommandSyntax::PowerShell)
     } else if program.eq_ignore_ascii_case("cmd") || program.eq_ignore_ascii_case("cmd.exe") {
-        Some(ShellType::Cmd)
-    } else if program.eq_ignore_ascii_case("bash") {
-        Some(ShellType::Bash)
-    } else if program.eq_ignore_ascii_case("zsh") {
-        Some(ShellType::Zsh)
-    } else if program.eq_ignore_ascii_case("sh") {
-        Some(ShellType::Sh)
+        Some(CommandSyntax::Cmd)
+    } else if ["bash", "zsh", "sh"].iter().any(|name| program.eq_ignore_ascii_case(name)) {
+        Some(CommandSyntax::Posix)
     } else {
         None
     }
 }
 
-fn argv_commands(command: &[String], shell_type: Option<ShellType>) -> Option<Vec<Vec<String>>> {
-    match shell_type {
-        Some(ShellType::Bash | ShellType::Zsh | ShellType::Sh) => {
-            codex_shell_command::bash::parse_shell_lc_plain_commands(command)
-        }
-        Some(ShellType::PowerShell) => {
+fn argv_commands(command: &[String], syntax: Option<CommandSyntax>) -> Option<Vec<Vec<String>>> {
+    match syntax {
+        Some(CommandSyntax::Posix) => codex_shell_command::bash::parse_shell_lc_plain_commands(command),
+        Some(CommandSyntax::PowerShell) => {
             codex_shell_command::powershell::parse_powershell_command_into_plain_commands(command)
         }
-        Some(ShellType::Cmd) => parse_cmd_plain_commands(command),
+        Some(CommandSyntax::Cmd) => parse_cmd_plain_commands(command),
         None => {
             if command.is_empty() {
                 Some(Vec::new())
@@ -827,11 +807,8 @@ fn argv_commands(command: &[String], shell_type: Option<ShellType>) -> Option<Ve
     }
 }
 
-pub fn rg_argv_commands(
-    command: &[String],
-    shell_type: Option<ShellType>,
-) -> Result<Vec<Vec<String>>, String> {
-    match argv_commands(command, shell_type) {
+pub fn rg_argv_commands(command: &[String]) -> Result<Vec<Vec<String>>, String> {
+    match argv_commands(command, direct_shell_syntax(command)) {
         Some(commands) => Ok(commands),
         None if command_may_invoke_rg(command) => Err(
             "`rg` search rejected because the shell command could not be parsed precisely enough to verify its search scope. Use direct argv or a statically parseable shell command."
@@ -1181,14 +1158,9 @@ fn lint_known_flag_typos(argv: &[String]) -> Result<(), CommandPreflightIssue> {
 
 fn lint_rg_literal_glob_paths(
     argv: &[String],
-    shell_type: Option<ShellType>,
+    syntax: Option<CommandSyntax>,
 ) -> Result<(), CommandPreflightIssue> {
-    if (!cfg!(windows) && shell_type.is_none())
-        || matches!(
-            shell_type,
-            Some(ShellType::Bash | ShellType::Zsh | ShellType::Sh)
-        )
-    {
+    if (!cfg!(windows) && syntax.is_none()) || syntax == Some(CommandSyntax::Posix) {
         return Ok(());
     }
 
@@ -1215,11 +1187,11 @@ fn lint_rg_literal_glob_paths(
     }
     for arg in rg_search_path_operands(&[argv.to_vec()]).unwrap_or_default() {
         if looks_like_unexpanded_glob_path(&arg) {
-            let detail = match shell_type {
-                Some(ShellType::PowerShell) => format!(
+            let detail = match syntax {
+                Some(CommandSyntax::PowerShell) => format!(
                     "PowerShell does not POSIX-expand native-command wildcard path arguments; `rg` receives `{arg}` as a literal path."
                 ),
-                Some(ShellType::Cmd) => format!(
+                Some(CommandSyntax::Cmd) => format!(
                     "cmd does not POSIX-expand native-command wildcard path arguments; `rg` receives `{arg}` as a literal path."
                 ),
                 _ => format!(
@@ -1313,9 +1285,9 @@ fn rg_glob_option_after_separator(argv: &[String]) -> Option<(&str, Option<Vec<S
 
 fn lint_direct_argv_powershell_cmdlet(
     argv: &[String],
-    shell_type: Option<ShellType>,
+    syntax: Option<CommandSyntax>,
 ) -> Result<(), CommandPreflightIssue> {
-    if shell_type.is_some() {
+    if syntax.is_some() {
         return Ok(());
     }
 

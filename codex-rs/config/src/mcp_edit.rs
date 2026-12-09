@@ -18,10 +18,8 @@ use toml_edit::value;
 
 use crate::AppToolApproval;
 use crate::CONFIG_TOML_FILE;
-use crate::McpServerAuth;
 use crate::McpServerConfig;
 use crate::McpServerEnvVar;
-use crate::McpServerTransportConfig;
 use crate::RawMcpServerConfig;
 use crate::read_or_create_config_document;
 
@@ -39,7 +37,7 @@ pub async fn load_global_mcp_servers(
     Ok(configs)
 }
 
-/// List user-file entries, including overlays that inherit their transport.
+/// List user-file entries, including overlays that inherit their command.
 pub async fn load_global_mcp_server_names(codex_home: &Path) -> std::io::Result<Vec<String>> {
     let mut names = Vec::new();
     for (name, entry) in load_global_mcp_table(codex_home).await? {
@@ -194,7 +192,7 @@ pub fn validate_mcp_replacement(doc: &DocumentMut) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Replace the MCP server map, preserving untouched syntax, unknown fields and
+/// Replace the MCP server map, preserving untouched syntax and
 /// explicit defaults. Return whether the document changed. Reject malformed
 /// existing entries and invalid replacements before making any document edits.
 pub fn replace_mcp_servers(
@@ -267,61 +265,23 @@ fn serialize_mcp_server_table(config: &McpServerConfig) -> TomlTable {
     let mut entry = TomlTable::new();
     entry.set_implicit(false);
 
-    match &config.transport {
-        McpServerTransportConfig::Stdio {
-            command,
-            args,
-            env,
-            env_vars,
-            cwd,
-        } => {
-            entry["command"] = value(command.clone());
-            if !args.is_empty() {
-                entry["args"] = array_from_strings(args);
-            }
-            if let Some(env) = env
-                && !env.is_empty()
-            {
-                entry["env"] = table_from_pairs(env.iter());
-            }
-            if !env_vars.is_empty() {
-                entry["env_vars"] = array_from_env_vars(env_vars);
-            }
-            if let Some(cwd) = cwd {
-                entry["cwd"] = value(cwd.as_str());
-            }
-        }
-        McpServerTransportConfig::StreamableHttp {
-            url,
-            bearer_token_env_var,
-            http_headers,
-            env_http_headers,
-        } => {
-            entry["url"] = value(url.clone());
-            if let Some(env_var) = bearer_token_env_var {
-                entry["bearer_token_env_var"] = value(env_var.clone());
-            }
-            if let Some(headers) = http_headers
-                && !headers.is_empty()
-            {
-                entry["http_headers"] = table_from_pairs(headers.iter());
-            }
-            if let Some(headers) = env_http_headers
-                && !headers.is_empty()
-            {
-                entry["env_http_headers"] = table_from_pairs(headers.iter());
-            }
-        }
+    entry["command"] = value(config.command.clone());
+    if !config.args.is_empty() {
+        entry["args"] = array_from_strings(&config.args);
     }
-
-    if matches!(&config.auth, McpServerAuth::ChatGpt) {
-        entry["auth"] = value("chatgpt");
+    if let Some(env) = &config.env
+        && !env.is_empty()
+    {
+        entry["env"] = table_from_pairs(env.iter());
+    }
+    if !config.env_vars.is_empty() {
+        entry["env_vars"] = array_from_env_vars(&config.env_vars);
+    }
+    if let Some(cwd) = &config.cwd {
+        entry["cwd"] = value(cwd.as_str());
     }
     if !config.enabled {
         entry["enabled"] = value(false);
-    }
-    if !config.is_local_environment() {
-        entry["environment_id"] = value(config.environment_id.clone());
     }
     if config.required {
         entry["required"] = value(true);
@@ -348,21 +308,6 @@ fn serialize_mcp_server_table(config: &McpServerConfig) -> TomlTable {
     }
     if let Some(disabled_tools) = &config.disabled_tools {
         entry["disabled_tools"] = array_from_strings(disabled_tools);
-    }
-    // An explicit empty list suppresses OAuth scope discovery; it is not unset.
-    if let Some(scopes) = &config.scopes {
-        entry["scopes"] = array_from_strings(scopes);
-    }
-    if let Some(oauth) = &config.oauth {
-        let mut oauth_table = TomlTable::new();
-        oauth_table.set_implicit(false);
-        if let Some(client_id) = &oauth.client_id {
-            oauth_table["client_id"] = value(client_id.clone());
-        }
-        entry["oauth"] = TomlItem::Table(oauth_table);
-    }
-    if let Some(resource) = &config.oauth_resource {
-        entry["oauth_resource"] = value(resource.clone());
     }
     if !config.tools.is_empty() {
         let mut tools = TomlTable::new();
@@ -399,32 +344,13 @@ pub fn serialize_mcp_server_inline(config: &McpServerConfig) -> InlineTable {
 // Used only for comparing semantic fields during an edit, never as a new layer.
 fn complete_mcp_server_table(config: &McpServerConfig) -> TomlTable {
     let mut table = serialize_mcp_server_table(config);
-    if matches!(&config.transport, McpServerTransportConfig::StreamableHttp { .. }) {
-        table["auth"] = value(match config.auth {
-            McpServerAuth::OAuth => "oauth",
-            McpServerAuth::ChatGpt => "chatgpt",
-        });
-    }
     table["enabled"] = value(config.enabled);
     table["required"] = value(config.required);
-    table["environment_id"] = value(config.environment_id.clone());
     table["supports_parallel_tool_calls"] = value(config.supports_parallel_tool_calls);
-    match &config.transport {
-        McpServerTransportConfig::Stdio { args, env, env_vars, .. } => {
-            table["args"] = array_from_strings(args);
-            table["env_vars"] = array_from_env_vars(env_vars);
-            if let Some(env) = env {
-                table["env"] = table_from_pairs(env.iter());
-            }
-        }
-        McpServerTransportConfig::StreamableHttp { http_headers, env_http_headers, .. } => {
-            if let Some(headers) = http_headers {
-                table["http_headers"] = table_from_pairs(headers.iter());
-            }
-            if let Some(headers) = env_http_headers {
-                table["env_http_headers"] = table_from_pairs(headers.iter());
-            }
-        }
+    table["args"] = array_from_strings(&config.args);
+    table["env_vars"] = array_from_env_vars(&config.env_vars);
+    if let Some(env) = &config.env {
+        table["env"] = table_from_pairs(env.iter());
     }
     table
 }
@@ -454,7 +380,7 @@ fn decode_mcp_server_entry(entry: TomlItem) -> Option<DecodedMcpServer> {
         _ => return None,
     }
     .ok()?;
-    if raw.command.is_none() && raw.url.is_none() {
+    if raw.command.is_none() {
         raw.validate_partial().ok()?;
         Some(DecodedMcpServer::Partial(raw))
     } else {
@@ -505,75 +431,31 @@ fn edit_mcp_server(
     existing: &TomlItem,
     previous: DecodedMcpServer,
 ) -> Result<Option<TomlItem>, ()> {
-    // Clear the same incompatible keys from the semantic baseline and the
-    // emitted overlay. The old partial entry has already been validated on its
-    // own; it does not have to be valid under the newly requested transport.
-    macro_rules! clear_transport_fields {
-        ($raw:ident, $($field:ident),+ $(,)?) => {{
-            $($raw.$field = None;)+
-            &[$(stringify!($field)),+]
-        }};
-    }
-
     let mut edited = None;
-    let (previous, inherited_transport_key) = match previous {
+    let (previous, inherits_command) = match previous {
         DecodedMcpServer::Complete(previous) if previous == *config => return Ok(None),
-        DecodedMcpServer::Complete(previous) => (previous, None),
+        DecodedMcpServer::Complete(previous) => (previous, false),
         DecodedMcpServer::Partial(mut raw) => {
-            let (key, incompatible): (&str, &[&str]) = match &config.transport {
-                McpServerTransportConfig::Stdio { command, .. } => {
-                    raw.command = Some(command.clone());
-                    (
-                        "command",
-                        clear_transport_fields!(
-                            raw,
-                            bearer_token_env_var,
-                            http_headers,
-                            env_http_headers,
-                            oauth,
-                            oauth_resource,
-                            auth,
-                        ),
-                    )
-                }
-                McpServerTransportConfig::StreamableHttp { url, .. } => {
-                    raw.url = Some(url.clone());
-                    ("url", clear_transport_fields!(raw, args, env, env_vars, cwd))
-                }
-            };
-            let mut item = existing.clone();
-            let table = item.as_table_like_mut().ok_or(())?;
-            for key in incompatible {
-                table.remove(key);
-            }
-            edited = Some(item);
-            (McpServerConfig::try_from(raw).map_err(|_| ())?, Some(key))
+            raw.command = Some(config.command.clone());
+            (McpServerConfig::try_from(raw).map_err(|_| ())?, true)
         }
     };
     let before = complete_mcp_server_table(&previous);
-    let mut after = complete_mcp_server_table(config);
-    if matches!(&previous.transport, McpServerTransportConfig::Stdio { .. })
-        && config.auth == McpServerAuth::OAuth
-    {
-        // Changing transport does not request an explicit default auth field.
-        // HTTP-to-stdio still removes the old HTTP-only key.
-        after.remove("auth");
-    }
+    let after = complete_mcp_server_table(config);
     let keys = before
         .iter()
         .chain(after.iter())
         .map(|(key, _)| key)
         .collect::<std::collections::BTreeSet<_>>();
     for key in keys {
-        if Some(key) != inherited_transport_key && same_mcp_field(before.get(key), after.get(key)) {
+        if !(inherits_command && key == "command")
+            && same_mcp_field(before.get(key), after.get(key))
+        {
             continue;
         }
         let item = edited.get_or_insert_with(|| existing.clone());
         let inline = item.is_inline_table();
         let table = item.as_table_like_mut().ok_or(())?;
-        if key == "startup_timeout_sec" {
-            table.remove("startup_timeout_ms");
-        }
         edit_mcp_field(table, inline, key, before.get(key), after.get(key))?;
     }
     Ok(edited)
@@ -618,7 +500,7 @@ fn edit_mcp_field(
         && let Some(children) = existing.as_table_like_mut()
     {
         // Edit recognized child settings without replacing unknown children
-        // or decorations on the existing table (notably the OAuth table).
+        // or decorations on the existing table.
         let keys = previous
             .iter()
             .chain(next.iter())

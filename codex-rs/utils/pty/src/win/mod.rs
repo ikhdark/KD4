@@ -62,7 +62,6 @@ mod psuedocon;
 pub use conpty::ConPtySystem;
 pub use job::JobObject;
 pub use psuedocon::PsuedoCon;
-pub use psuedocon::conpty_supported;
 
 // These kernel32 declarations mirror winapi's optional threadpoolapiset
 // module. Unlike a dedicated waiter thread they use the Windows shared pool.

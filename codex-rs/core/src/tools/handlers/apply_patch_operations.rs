@@ -19,35 +19,20 @@ const LOCAL_RECEIPT_OWNER: &str = "local-filesystem-v1";
 pub(super) struct Binding {
     patch: String,
     environments: Vec<Value>,
-    legacy_environments: Option<Vec<Value>>,
 }
 
 pub(super) fn binding(patch: String, snapshot: &TurnEnvironmentSnapshot) -> Binding {
-    let environments = &snapshot.turn_environments;
-    let mut scope = environments
-        .iter()
-        .map(|e| json!({"id": e.environment_id, "owner": e.owner_id(), "cwd": e.cwd()}))
-        .collect::<Vec<_>>();
-    // Only a fully known native-local scope can outlive its approval owners.
-    // Keep the exact sampled IDs, order and absolute cwd URIs. For remote,
-    // mixed or incomplete scopes, preserve the prior runtime-owner binding.
-    let durable_local = snapshot.starting.is_empty()
-        && !environments.is_empty()
-        && environments.iter().all(|e| {
-            !e.environment.is_remote() && e.runtime.is_none() && e.cwd().to_abs_path().is_ok()
-        });
-    let legacy_environments = durable_local.then(|| {
-        let legacy = scope.clone();
-        for environment in &mut scope {
-            environment["owner"] = json!(LOCAL_RECEIPT_OWNER);
-        }
-        legacy
-    });
-    Binding {
-        patch,
-        environments: scope,
-        legacy_environments,
-    }
+    // Keep the current sealed journal binding for a ready local workspace.
+    // Its stable owner supports recovery across restart without accepting
+    // historical bindings to a different execution owner.
+    let environments = snapshot
+        .primary()
+        .map(|workspace| {
+            json!({"id": workspace.environment_id, "owner": LOCAL_RECEIPT_OWNER, "cwd": workspace.cwd()})
+        })
+        .into_iter()
+        .collect();
+    Binding { patch, environments }
 }
 
 pub(super) enum Admission {
@@ -113,8 +98,7 @@ fn unknown(message: impl Into<String>) -> FunctionCallError {
     FunctionCallError::structured(ToolFailure::new(ToolFailureCode::UncertainEffects, message))
 }
 
-/// Dedicated-tool headers are not part of the standalone/shell patch language.
-/// Strip only envelope headers, never hunk contents.
+/// Separate the operation ID from the native patch envelope without changing hunk contents.
 pub(super) fn split(input: &str) -> Result<(Option<String>, String), FunctionCallError> {
     // The patch parser trims leading whitespace, so a nested call may send it
     // before the envelope; headers must still be recognised there.
@@ -145,10 +129,7 @@ pub(super) fn split(input: &str) -> Result<(Option<String>, String), FunctionCal
     }
     let next = if declaration.is_some() { lines.next() } else { Some(second) };
     let mut patch = first.to_string();
-    // Ignore the retired metadata so older clients can recover by operation ID.
-    if let Some(next) = next
-        && !next.starts_with("*** Evidence Review:")
-    {
+    if let Some(next) = next {
         patch.push_str(next);
     }
     patch.extend(lines);
@@ -262,21 +243,16 @@ pub(super) fn begin(
                 "Patch operation {id} has an unreadable reservation: {e}"
             ))
         })?;
-    let require_seal = match original.as_object_mut()
+    if original
+        .as_object_mut()
         .and_then(|value| value.remove("terminal_integrity"))
+        .as_ref()
+        != Some(&json!("sha256-v1"))
     {
-        Some(value) if value == "sha256-v1" => true,
-        Some(_) => return Err(receipt_identity_error()),
-        None => false,
-    };
-    let mut matches = reservation_matches(id, &original, &binding.patch, &patch, &binding.environments)?;
-    if !matches && let Some(legacy_environments) = &binding.legacy_environments {
-        // No provenance conversion: a legacy ":local" suffix is also used
-        // when a remote runtime is absent, and a v2 digest hides the scope
-        // entirely. Match legacy records only against the full current
-        // ephemeral ownership identity, for both reservation formats.
-        matches = reservation_matches(id, &original, &binding.patch, &patch, legacy_environments)?;
+        return Err(receipt_identity_error());
     }
+    let digest = normalized_binding_hash(id, &patch, &binding.environments)?;
+    let matches = original == json!({"version":3, "operation_id":id, "binding_sha256":digest});
     if !matches {
         return Err(FunctionCallError::structured(ToolFailure::no_effects(
             ToolFailureCode::InvalidInput,
@@ -289,9 +265,6 @@ pub(super) fn begin(
         Some(bytes) => bytes,
         None => match File::open(checkpoint_path) {
             Ok(file) => {
-                if !require_seal {
-                    return Err(receipt_identity_error());
-                }
                 let mut bytes = Vec::new();
                 file.take(MAX_JOURNAL_BYTES as u64).read_to_end(&mut bytes)
                     .map_err(|error| unknown(format!("Cannot read native patch checkpoint: {error}. Do not reapply.")))?;
@@ -328,7 +301,7 @@ pub(super) fn begin(
         verify_inline_receipt(&mut receipt, terminal_bytes, &key)?;
     } else if receipt["receipt_storage"] == RECEIPT_STORAGE {
         receipt = read_receipt_payload(&payload_path, &receipt)?;
-    } else if require_seal {
+    } else {
         return Err(receipt_identity_error());
     }
     if !receipt["success"].is_boolean() || receipt["operation_id"] != id {
@@ -341,52 +314,12 @@ fn mutation_binding_text(input: &str) -> Result<std::borrow::Cow<'_, str>, Funct
     let trimmed = input.trim_start();
     let mut lines = trimmed.lines();
     if lines.next() == Some("*** Begin Patch") && let Some(second) = lines.next() {
-        if second.starts_with("*** Operation ID: ") || second.starts_with("*** Evidence Review:") {
+        if second.starts_with("*** Operation ID: ") {
             return split(input).map(|(_, patch)| std::borrow::Cow::Owned(patch));
         }
         return Ok(std::borrow::Cow::Borrowed(trimmed));
     }
     Ok(std::borrow::Cow::Borrowed(input))
-}
-
-fn reservation_matches(
-    id: &str,
-    original: &Value,
-    supplied: &str,
-    patch: &str,
-    environments: &[Value],
-) -> Result<bool, FunctionCallError> {
-    match original["version"].as_u64() {
-        Some(1) => {
-            if original["operation_id"] != id
-                || original["binding"]["environments"].as_array().map(Vec::as_slice) != Some(environments)
-            {
-                return Ok(false);
-            }
-            let Some(prior) = original["binding"]["patch"].as_str() else { return Ok(false) };
-            Ok(prior == supplied || mutation_binding_text(prior).is_ok_and(|prior| prior == patch))
-        }
-        Some(2) => {
-            // Only journal recovery needs the legacy serialized object.
-            for candidate in [supplied, patch] {
-                let value = json!({"version":1, "operation_id":id,
-                    "binding":{"patch":candidate, "environments":environments}});
-                let bytes = serde_json::to_vec(&value).map_err(|e| unknown(e.to_string()))?;
-                if *original == hashed_reservation(id, &bytes) {
-                    return Ok(true);
-                }
-                if supplied == patch {
-                    break;
-                }
-            }
-            Ok(false)
-        }
-        Some(3) => {
-            let digest = normalized_binding_hash(id, patch, environments)?;
-            Ok(*original == json!({"version":3, "operation_id":id, "binding_sha256":digest}))
-        }
-        _ => Ok(false),
-    }
 }
 
 fn normalized_binding_hash(id: &str, patch: &str, environments: &[Value]) -> Result<String, FunctionCallError> {
@@ -407,14 +340,6 @@ fn normalized_binding_hash(id: &str, patch: &str, environments: &[Value]) -> Res
     serde_json::to_writer(&mut hash, &(3, id, patch, environments))
         .map_err(|error| unknown(error.to_string()))?;
     Ok(hex::encode(hash.0.finalize()))
-}
-
-fn hashed_reservation(id: &str, serialized: &[u8]) -> Value {
-    json!({
-        "version": 2,
-        "operation_id": id,
-        "binding_sha256": hex::encode(Sha256::digest(serialized)),
-    })
 }
 
 fn receipt_identity_error() -> FunctionCallError {

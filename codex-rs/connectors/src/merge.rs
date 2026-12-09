@@ -125,8 +125,7 @@ where
 pub fn plugin_connector_to_app_info(connector_id: String) -> Option<AppInfo> {
     let connector_id = canonical_connector_id(&connector_id)?.to_string();
     // Leave the placeholder name as the connector id so merge_connectors() can
-    // replace it with canonical app metadata from directory fetches or
-    // connector_name values from codex_apps tool discovery.
+    // replace it with canonical app metadata from directory fetches.
     let install_url = connector_install_url(&connector_id, &connector_id);
     Some(AppInfo {
         name: connector_id.clone(),

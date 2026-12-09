@@ -6,17 +6,6 @@
         "error": {
           "type": "string"
         },
-        "failureReason": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/McpServerStartupFailureReason"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Typed reason from this attempt's failed status, when known."
-        },
         "server": {
           "type": "string"
         }
@@ -26,12 +15,6 @@
         "server"
       ],
       "type": "object"
-    },
-    "McpServerStartupFailureReason": {
-      "enum": [
-        "reauthenticationRequired"
-      ],
-      "type": "string"
     }
   },
   "properties": {

@@ -9,9 +9,8 @@ use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::ThreadHistoryMode;
 
-use crate::policy::is_persisted_rollout_item_with_activity;
+use crate::policy::is_persisted_rollout_item;
 
 const ITEM_BYTES_METRIC: &str = "codex.rollout.persistence.item_bytes";
 const APPEND_METRIC: &str = "codex.rollout.persistence.append";
@@ -97,16 +96,6 @@ struct TurnMeasurementUpdate {
 /// Measures logical JSON sizes while applying the shared rollout persistence policy once.
 pub fn measure_and_filter_rollout_items(
     items: &[RolloutItem],
-    history_mode: ThreadHistoryMode,
-) -> (Vec<RolloutItem>, RolloutPersistenceBatchMeasurement) {
-    measure_and_filter_rollout_items_with_activity(items, history_mode, false)
-}
-
-/// Use the same opt-in policy for telemetry and the canonical append path.
-pub fn measure_and_filter_rollout_items_with_activity(
-    items: &[RolloutItem],
-    history_mode: ThreadHistoryMode,
-    capture_activity: bool,
 ) -> (Vec<RolloutItem>, RolloutPersistenceBatchMeasurement) {
     let mut persisted = Vec::new();
     let mut measurement = RolloutPersistenceBatchMeasurement {
@@ -115,7 +104,7 @@ pub fn measure_and_filter_rollout_items_with_activity(
     };
 
     for item in items {
-        let kept = is_persisted_rollout_item_with_activity(item, history_mode, capture_activity);
+        let kept = is_persisted_rollout_item(item);
         let decision = if kept {
             PersistenceDecision::Kept
         } else {
@@ -243,7 +232,6 @@ fn rollout_item_type(item: &RolloutItem) -> Cow<'static, str> {
         RolloutItem::SessionDiagnostics(_) => Cow::Borrowed("session_diagnostics"),
         RolloutItem::ContextReplay { .. } => Cow::Borrowed("context_replay"),
         RolloutItem::ResponseItem(item) => Cow::Borrowed(response_item_type(item)),
-        RolloutItem::InterAgentCommunication(_) => Cow::Borrowed("inter_agent_communication"),
         RolloutItem::InterAgentCommunicationMetadata { .. } => {
             Cow::Borrowed("inter_agent_communication_metadata")
         }
@@ -264,13 +252,11 @@ fn turn_item_type(item: &TurnItem) -> &'static str {
         TurnItem::UserMessage(_) => "user_message",
         TurnItem::HookPrompt(_) => "hook_prompt",
         TurnItem::AgentMessage(_) => "agent_message",
-        TurnItem::Plan(_) => "plan",
         TurnItem::Reasoning(_) => "reasoning",
         TurnItem::CommandExecution(_) => "command_execution",
         TurnItem::DynamicToolCall(_) => "dynamic_tool_call",
         TurnItem::CollabAgentToolCall(_) => "collab_agent_tool_call",
         TurnItem::SubAgentActivity(_) => "sub_agent_activity",
-        TurnItem::WebSearch(_) => "web_search",
         TurnItem::ImageView(_) => "image_view",
         TurnItem::Sleep(_) => "sleep",
         TurnItem::Extension(_) => "extension",
@@ -289,19 +275,16 @@ fn response_item_type(item: &ResponseItem) -> &'static str {
         ResponseItem::AdditionalTools { .. } => "response.additional_tools",
         ResponseItem::AgentMessage { .. } => "response.agent_message",
         ResponseItem::Reasoning { .. } => "response.reasoning",
-        ResponseItem::LocalShellCall { .. } => "response.local_shell_call",
         ResponseItem::FunctionCall { .. } => "response.function_call",
         ResponseItem::ToolSearchCall { .. } => "response.tool_search_call",
         ResponseItem::FunctionCallOutput { .. } => "response.function_call_output",
         ResponseItem::ToolSearchOutput { .. } => "response.tool_search_output",
         ResponseItem::CustomToolCall { .. } => "response.custom_tool_call",
         ResponseItem::CustomToolCallOutput { .. } => "response.custom_tool_call_output",
-        ResponseItem::WebSearchCall { .. } => "response.web_search_call",
         ResponseItem::ImageGenerationCall { .. } => "response.image_generation_call",
         ResponseItem::Compaction { .. } => "response.compaction",
         ResponseItem::ConfigurationUpdate { .. } => "response.configuration_update",
         ResponseItem::CompactionTrigger { .. } => "response.compaction_trigger",
-        ResponseItem::ContextCompaction { .. } => "response.context_compaction",
         ResponseItem::Other => "response.other",
     }
 }

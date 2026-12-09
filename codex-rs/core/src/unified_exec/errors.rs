@@ -5,10 +5,6 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub(crate) enum UnifiedExecError {
-    #[error("Remote process start outcome: {error}")]
-    RemoteStart {
-        error: Box<codex_exec_server::ExecServerError>,
-    },
     #[error("Failed to create unified exec process: {message}")]
     CreateProcess {
         message: String,
@@ -21,7 +17,7 @@ pub(crate) enum UnifiedExecError {
     #[error("Command approval did not permit execution: {}", .0.message)]
     ApprovalRefused(Box<codex_protocol::tool_failure::ToolFailure>),
     /// Cancellation won before the request reached its launch boundary: no
-    /// spawn, remote start or prepared-host hand-off was attempted.
+    /// native spawn was attempted.
     #[error("unified exec cancelled before launch; the command was not started")]
     CancelledBeforeLaunch,
     #[error("Unified exec process failed: {message}")]
@@ -46,8 +42,6 @@ pub(crate) enum UnifiedExecError {
         "Process session_id {process_id} is not live. This does not establish whether the command completed; inspect recorded output and uncertain effects before rerunning it."
     )]
     UnknownProcessId { process_id: u32 },
-    #[error("failed to write to stdin")]
-    WriteToStdin,
     #[error("stdin chunk contains {actual} bytes; limit is {limit} bytes; input was not accepted")]
     StdinInputTooLarge { actual: usize, limit: usize },
     #[error(

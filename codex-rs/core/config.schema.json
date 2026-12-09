@@ -6,14 +6,6 @@
       "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
       "type": "string"
     },
-    "AfterAgentPolicy": {
-      "description": "Ordering policy for the AfterAgent hook at turn completion.",
-      "enum": [
-        "legacy",
-        "mutating_finalizer"
-      ],
-      "type": "string"
-    },
     "AgentRoleToml": {
       "additionalProperties": false,
       "properties": {
@@ -47,27 +39,6 @@
         "interrupt_message": {
           "description": "Whether to record a model-visible message when an agent turn is interrupted. Defaults to true.",
           "type": "boolean"
-        },
-        "job_max_runtime_seconds": {
-          "description": "Default maximum runtime in seconds for agent job workers.",
-          "format": "uint64",
-          "maximum": 9223372036854775807,
-          "minimum": 1.0,
-          "type": "integer"
-        },
-        "max_depth": {
-          "description": "Legacy nesting-depth setting; root sessions start at depth 0. Multi-agent V2 does not apply this setting and uses runtime admission limits instead.",
-          "format": "int32",
-          "maximum": 2147483647,
-          "minimum": 1.0,
-          "type": "integer"
-        },
-        "max_threads": {
-          "description": "Maximum concurrent non-root agent threads for the legacy runtime. When unset, the runtime default applies. In V2, this legacy cap is only used with the default V2 slot count. Use `features.multi_agent_v2.max_concurrent_threads_per_session` for a custom V2 cap.",
-          "format": "uint",
-          "maximum": 9223372036854775807,
-          "minimum": 1.0,
-          "type": "integer"
         }
       },
       "type": "object"
@@ -268,41 +239,8 @@
         }
       ]
     },
-    "AuthCredentialsStoreMode": {
-      "description": "Determine where Codex should store CLI auth credentials.",
-      "oneOf": [
-        {
-          "description": "Persist credentials in CODEX_HOME/auth.json.",
-          "enum": [
-            "file"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Persist credentials in the keyring. Fail if unavailable.",
-          "enum": [
-            "keyring"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Prefer keyring storage. Read CODEX_HOME/auth.json only when the keyring has no credentials; keyring read errors do not select fallback credentials.",
-          "enum": [
-            "auto"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Store credentials in memory only for the current process.",
-          "enum": [
-            "ephemeral"
-          ],
-          "type": "string"
-        }
-      ]
-    },
     "AutoCompactTokenLimitScope": {
-      "description": "Selects which part of the active context is charged against `model_auto_compact_token_limit`.",
+      "description": "Selects which part of the active context is charged against the model's auto-compaction limit.",
       "oneOf": [
         {
           "description": "Count the full active context against the limit.",
@@ -319,26 +257,6 @@
           "type": "string"
         }
       ]
-    },
-    "CodeModeConfigToml": {
-      "additionalProperties": false,
-      "properties": {
-        "direct_only_tool_namespaces": {
-          "description": "Exact tool namespaces to expose only as direct model tools. These tools bypass deferral, remain top-level in code-mode-only sessions, and are omitted from the nested code-mode tool surface.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "excluded_tool_namespaces": {
-          "description": "Exact tool namespaces to omit from the code-mode nested tool surface.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "type": "object"
     },
     "DebugConfigLockToml": {
       "additionalProperties": false,
@@ -379,16 +297,6 @@
       },
       "type": "object"
     },
-    "ExperimentalRequestUserInput": {
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {
-          "default": true,
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
     "FeedbackConfigToml": {
       "additionalProperties": false,
       "properties": {
@@ -401,22 +309,12 @@
     },
     "FileSystemAccessMode": {
       "description": "Access mode for a filesystem entry.\n\nWhen two equally specific entries target the same path, we compare these by conflict precedence rather than by capability breadth: `deny` beats `write`, and `write` beats `read`.",
-      "oneOf": [
-        {
-          "enum": [
-            "read",
-            "write"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "`none` is a legacy input alias retained temporarily for compatibility.",
-          "enum": [
-            "deny"
-          ],
-          "type": "string"
-        }
-      ]
+      "enum": [
+        "read",
+        "write",
+        "deny"
+      ],
+      "type": "string"
     },
     "FilesystemAccessModeInput": {
       "anyOf": [
@@ -469,13 +367,6 @@
         }
       ],
       "description": "Backward-compatible shape for ChatGPT workspace login restrictions in config.toml."
-    },
-    "ForcedLoginMethod": {
-      "enum": [
-        "chatgpt",
-        "api"
-      ],
-      "type": "string"
     },
     "GranularApprovalConfig": {
       "properties": {
@@ -554,12 +445,6 @@
       "oneOf": [
         {
           "additionalProperties": false,
-          "not": {
-            "required": [
-              "commandWindows",
-              "command_windows"
-            ]
-          },
           "properties": {
             "async": {
               "default": false,
@@ -569,9 +454,6 @@
               "type": "string"
             },
             "commandWindows": {
-              "type": "string"
-            },
-            "command_windows": {
               "type": "string"
             },
             "statusMessage": {
@@ -874,25 +756,6 @@
       },
       "type": "object"
     },
-    "McpServerAuth": {
-      "description": "Authentication flow Codex attempts after resolving an HTTP MCP server's configured bearer token and authorization headers, which always take precedence. ChatGPT authentication falls back to stored OAuth credentials when its session provider is unavailable; both modes ultimately fall back to an unauthenticated connection.",
-      "oneOf": [
-        {
-          "description": "Use stored MCP OAuth credentials when available. Starting an OAuth login is a separate operation.",
-          "enum": [
-            "oauth"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Use the current ChatGPT session for servers on the trusted first-party ChatGPT origin. If no ChatGPT session provider is available, startup can still fall back to stored OAuth credentials.",
-          "enum": [
-            "chatgpt"
-          ],
-          "type": "string"
-        }
-      ]
-    },
     "McpServerEnvVar": {
       "anyOf": [
         {
@@ -914,17 +777,6 @@
           "type": "object"
         }
       ]
-    },
-    "McpServerOAuthConfig": {
-      "additionalProperties": false,
-      "description": "OAuth client settings used when Codex launches an MCP OAuth flow.",
-      "properties": {
-        "client_id": {
-          "description": "Explicit OAuth client identifier to present during authorization and token exchange.",
-          "type": "string"
-        }
-      },
-      "type": "object"
     },
     "McpServerToolConfig": {
       "additionalProperties": false,
@@ -950,196 +802,9 @@
       },
       "type": "object"
     },
-    "ModelProviderAuthInfo": {
-      "additionalProperties": false,
-      "description": "Configuration for obtaining a provider bearer token from a command.",
-      "properties": {
-        "args": {
-          "default": [],
-          "description": "Command arguments.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "command": {
-          "description": "Non-blank command to execute. Bare names are resolved via `PATH`; paths are resolved against `cwd`.",
-          "minLength": 1,
-          "type": "string"
-        },
-        "cwd": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/AbsolutePathBuf"
-            }
-          ],
-          "description": "Working directory used when running the token command."
-        },
-        "refresh_interval_ms": {
-          "default": 300000,
-          "description": "Maximum age for the cached token before rerunning the command. Set to `0` to disable proactive refresh and only rerun after a 401 retry path.",
-          "format": "uint64",
-          "maximum": 9223372036854775807,
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "timeout_ms": {
-          "default": 5000,
-          "description": "Maximum time to wait for the token command to exit successfully.",
-          "format": "uint64",
-          "maximum": 9223372036854775807,
-          "minimum": 1.0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "command"
-      ],
-      "type": "object"
-    },
-    "ModelProviderAwsAuthInfo": {
-      "additionalProperties": false,
-      "description": "AWS SigV4 auth configuration for a model provider.",
-      "properties": {
-        "profile": {
-          "description": "AWS profile name to use. When unset, the AWS SDK default chain decides.",
-          "type": "string"
-        },
-        "region": {
-          "description": "AWS region to use for provider-specific endpoints.",
-          "type": "string"
-        }
-      },
-      "type": "object"
-    },
-    "ModelProviderInfo": {
-      "additionalProperties": false,
-      "description": "Serializable representation of a provider definition.",
-      "properties": {
-        "auth": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/ModelProviderAuthInfo"
-            }
-          ],
-          "description": "Command-backed bearer-token configuration for this provider."
-        },
-        "aws": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/ModelProviderAwsAuthInfo"
-            }
-          ],
-          "description": "AWS SigV4 auth configuration for this provider."
-        },
-        "base_url": {
-          "description": "Base URL for the provider's OpenAI-compatible API.",
-          "type": "string"
-        },
-        "env_http_headers": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "Optional HTTP headers to include in requests to this provider where the (key, value) pairs are the header name and _environment variable_ whose value should be used. If the environment variable is not set, or the value is empty, the header will not be included in the request.",
-          "type": "object"
-        },
-        "env_key": {
-          "description": "Environment variable that stores the user's API key for this provider.",
-          "type": "string"
-        },
-        "env_key_instructions": {
-          "description": "Optional instructions to help the user get a valid value for the variable and set it.",
-          "type": "string"
-        },
-        "experimental_bearer_token": {
-          "description": "Value to use with `Authorization: Bearer <token>` header. Use of this config is discouraged in favor of `env_key` for security reasons, but this may be necessary when using this programmatically.",
-          "type": "string"
-        },
-        "http_headers": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "Additional HTTP headers to include in requests to this provider where the (key, value) pairs are the header name and value.",
-          "type": "object"
-        },
-        "name": {
-          "default": "",
-          "description": "Friendly display name.",
-          "type": "string"
-        },
-        "query_params": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "Optional query parameters to append to the base URL.",
-          "type": "object"
-        },
-        "request_max_retries": {
-          "description": "Maximum number of times to retry a failed HTTP request to this provider.",
-          "format": "uint64",
-          "maximum": 9223372036854775807,
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "request_output_logprobs": {
-          "description": "Opt in to output-text token logprobs on a supporting Responses provider; absent is off.",
-          "type": "boolean"
-        },
-        "requires_openai_auth": {
-          "default": false,
-          "description": "Does this provider require an OpenAI API Key or ChatGPT login token? If true, user is presented with login screen on first run, and login preference and token/key are stored in auth.json. If false (which is the default), login screen is skipped, and API key (if needed) comes from the \"env_key\" environment variable.",
-          "type": "boolean"
-        },
-        "stream_idle_timeout_ms": {
-          "description": "Idle timeout (in milliseconds) to wait for activity on a streaming response before treating the connection as lost.",
-          "format": "uint64",
-          "maximum": 9223372036854775807,
-          "minimum": 1.0,
-          "type": "integer"
-        },
-        "stream_max_retries": {
-          "description": "Number of times to retry reconnecting a dropped streaming response before failing.",
-          "format": "uint64",
-          "maximum": 9223372036854775807,
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "supports_hosted_web_search": {
-          "default": false,
-          "description": "Whether this provider accepts the hosted Responses `web_search` tool. Custom providers must opt in; Responses transport alone does not imply support.",
-          "type": "boolean"
-        },
-        "supports_websockets": {
-          "default": false,
-          "description": "Whether this provider supports the Responses API WebSocket transport.",
-          "type": "boolean"
-        },
-        "websocket_connect_timeout_ms": {
-          "description": "Maximum time (in milliseconds) to wait for a websocket connection attempt before treating it as failed.",
-          "format": "uint64",
-          "maximum": 9223372036854775807,
-          "minimum": 1.0,
-          "type": "integer"
-        },
-        "wire_api": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/WireApi"
-            }
-          ],
-          "default": "responses",
-          "description": "Which wire protocol this provider expects."
-        }
-      },
-      "type": "object"
-    },
     "MultiAgentV2ConfigToml": {
       "additionalProperties": false,
       "properties": {
-        "allow_full_history_forks": {
-          "description": "Allows the high-token-cost `fork_turns = \"all\"` mode. Disabled by default.",
-          "type": "boolean"
-        },
         "default_wait_timeout_ms": {
           "maximum": 3600000.0,
           "minimum": 60000.0,
@@ -1149,6 +814,7 @@
           "type": "boolean"
         },
         "max_concurrent_threads_per_session": {
+          "description": "Maximum concurrent agent threads in a session, including the root. A value of 1 leaves no capacity for child threads.",
           "maximum": 9223372036854775807,
           "minimum": 1.0,
           "type": "integer"
@@ -1162,12 +828,6 @@
           "maximum": 3600000.0,
           "minimum": 60000.0,
           "type": "integer"
-        },
-        "multi_agent_mode_hint_text": {
-          "type": "string"
-        },
-        "non_code_mode_only": {
-          "type": "boolean"
         },
         "root_agent_usage_hint_text": {
           "type": "string"
@@ -1262,55 +922,6 @@
           "type": "array"
         }
       ]
-    },
-    "OAuthCredentialsStoreMode": {
-      "description": "Determine where Codex should store and read MCP credentials.",
-      "oneOf": [
-        {
-          "description": "`Keyring` when available; otherwise, `File`. Credentials stored in the keyring will only be readable by Codex unless the user explicitly grants access via OS-level keyring access.",
-          "enum": [
-            "auto"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "CODEX_HOME/.credentials.json This file will be readable to Codex and other applications running as the same user.",
-          "enum": [
-            "file"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Keyring when available, otherwise fail.",
-          "enum": [
-            "keyring"
-          ],
-          "type": "string"
-        }
-      ]
-    },
-    "OrchestratorFeatureToml": {
-      "additionalProperties": false,
-      "description": "Settings for a feature owned by the orchestrator.",
-      "properties": {
-        "enabled": {
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
-    "OrchestratorToml": {
-      "additionalProperties": false,
-      "description": "Orchestrator-owned feature settings.",
-      "properties": {
-        "mcp": {
-          "$ref": "#/definitions/OrchestratorFeatureToml"
-        },
-        "skills": {
-          "$ref": "#/definitions/OrchestratorFeatureToml"
-        }
-      },
-      "type": "object"
     },
     "OtelConfigToml": {
       "additionalProperties": false,
@@ -1576,23 +1187,13 @@
     },
     "RawMcpServerConfig": {
       "additionalProperties": false,
-      "description": "Raw MCP config shape used for deserialization and supported-field JSON Schema generation.\n\nIndividual config layers may inherit their transport from another layer, so the raw schema leaves transport selection to conversion of the effective config. Fields that are accepted only to produce targeted validation errors should be skipped in the generated schema.\n\nKeep `TryFrom<RawMcpServerConfig> for McpServerConfig` exhaustively destructuring this struct so new TOML fields cannot be added here without updating the validation/mapping logic that produces [`McpServerConfig`].",
+      "description": "Raw MCP config shape used for deserialization and supported-field JSON Schema generation.\n\nIndividual config layers may inherit the subprocess command from another layer, so only the effective config requires `command`.\n\nKeep `TryFrom<RawMcpServerConfig> for McpServerConfig` exhaustively destructuring this struct so new TOML fields cannot be added here without updating the validation/mapping logic that produces [`McpServerConfig`].",
       "properties": {
         "args": {
           "items": {
             "type": "string"
           },
           "type": "array"
-        },
-        "auth": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/McpServerAuth"
-            }
-          ]
-        },
-        "bearer_token_env_var": {
-          "type": "string"
         },
         "command": {
           "type": "string"
@@ -1632,55 +1233,14 @@
           },
           "type": "object"
         },
-        "env_http_headers": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "type": "object"
-        },
         "env_vars": {
           "items": {
             "$ref": "#/definitions/McpServerEnvVar"
           },
           "type": "array"
         },
-        "environment_id": {
-          "type": "string"
-        },
-        "http_headers": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "type": "object"
-        },
-        "name": {
-          "description": "Legacy display-name field accepted for backward compatibility.",
-          "type": "string"
-        },
-        "oauth": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/McpServerOAuthConfig"
-            }
-          ]
-        },
-        "oauth_resource": {
-          "type": "string"
-        },
         "required": {
           "type": "boolean"
-        },
-        "scopes": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "startup_timeout_ms": {
-          "format": "uint64",
-          "maximum": 9223372036854775807,
-          "minimum": 0.0,
-          "type": "integer"
         },
         "startup_timeout_sec": {
           "format": "double",
@@ -1700,9 +1260,6 @@
             "$ref": "#/definitions/McpServerToolConfig"
           },
           "type": "object"
-        },
-        "url": {
-          "type": "string"
         }
       },
       "type": "object"
@@ -1731,39 +1288,6 @@
           "type": "string"
         }
       ]
-    },
-    "SandboxMode": {
-      "enum": [
-        "read-only",
-        "workspace-write",
-        "danger-full-access"
-      ],
-      "type": "string"
-    },
-    "SandboxWorkspaceWrite": {
-      "additionalProperties": false,
-      "properties": {
-        "exclude_slash_tmp": {
-          "default": false,
-          "type": "boolean"
-        },
-        "exclude_tmpdir_env_var": {
-          "default": false,
-          "type": "boolean"
-        },
-        "network_access": {
-          "default": false,
-          "type": "boolean"
-        },
-        "writable_roots": {
-          "default": [],
-          "items": {
-            "$ref": "#/definitions/AbsolutePathBuf"
-          },
-          "type": "array"
-        }
-      },
-      "type": "object"
     },
     "SessionPickerViewMode": {
       "description": "Preferred layout for the resume/fork session picker.",
@@ -1890,24 +1414,6 @@
       },
       "type": "object"
     },
-    "ThreadStoreToml": {
-      "oneOf": [
-        {
-          "properties": {
-            "type": {
-              "enum": [
-                "local"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "type": "object"
-        }
-      ]
-    },
     "ToolSuggestConfig": {
       "additionalProperties": false,
       "properties": {
@@ -1970,15 +1476,13 @@
     "ToolsToml": {
       "additionalProperties": false,
       "properties": {
-        "experimental_request_user_input": {
-          "$ref": "#/definitions/ExperimentalRequestUserInput"
-        },
         "web_search": {
           "allOf": [
             {
               "$ref": "#/definitions/WebSearchToolConfig"
             }
-          ]
+          ],
+          "description": "Operation parameters for `web.run`."
         }
       },
       "type": "object"
@@ -3267,15 +2771,6 @@
       },
       "type": "object"
     },
-    "WebSearchMode": {
-      "enum": [
-        "disabled",
-        "cached",
-        "indexed",
-        "live"
-      ],
-      "type": "string"
-    },
     "WebSearchToolConfig": {
       "additionalProperties": false,
       "properties": {
@@ -3294,37 +2789,10 @@
       },
       "type": "object"
     },
-    "WindowsSandboxModeToml": {
-      "enum": [
-        "elevated",
-        "unelevated"
-      ],
-      "type": "string"
-    },
     "WindowsToml": {
       "additionalProperties": false,
-      "properties": {
-        "sandbox": {
-          "$ref": "#/definitions/WindowsSandboxModeToml"
-        },
-        "sandbox_private_desktop": {
-          "description": "Defaults to `true`. Set to `false` to launch the final sandboxed child process on `Winsta0\\\\Default` instead of a private desktop.",
-          "type": "boolean"
-        }
-      },
+      "description": "The `[windows]` table. `ConfigToml` rejects unknown top-level tables, so this stays declared to keep existing user files with a `[windows]` table loading; it carries no runtime setting.",
       "type": "object"
-    },
-    "WireApi": {
-      "description": "Wire protocol that the provider speaks.",
-      "oneOf": [
-        {
-          "description": "The Responses API exposed by OpenAI at `/v1/responses`.",
-          "enum": [
-            "responses"
-          ],
-          "type": "string"
-        }
-      ]
     },
     "WorkspaceRootsToml": {
       "additionalProperties": {
@@ -3335,15 +2803,6 @@
   },
   "description": "Base config deserialized from ~/.codex/config.toml.",
   "properties": {
-    "after_agent_policy": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/AfterAgentPolicy"
-        }
-      ],
-      "default": "legacy",
-      "description": "Ordering policy for the AfterAgent hook at turn completion."
-    },
     "agents": {
       "allOf": [
         {
@@ -3381,10 +2840,6 @@
       ],
       "description": "Settings for app-specific controls."
     },
-    "apps_mcp_product_sku": {
-      "description": "Optional product SKU forwarded on host-owned Codex Apps MCP requests.",
-      "type": "string"
-    },
     "background_terminal_max_timeout": {
       "description": "Maximum poll window for background terminal output (`write_stdin`), in milliseconds. Default: `300000` (5 minutes).",
       "format": "uint64",
@@ -3393,28 +2848,16 @@
       "type": "integer"
     },
     "chatgpt_base_url": {
-      "description": "Base URL for requests to ChatGPT (as opposed to the OpenAI API).",
+      "description": "Base URL for ChatGPT backend services other than model inference.",
       "type": "string"
     },
     "check_for_update_on_startup": {
       "description": "When `true`, checks for Codex updates on startup and surfaces update prompts. Set to `false` only if your Codex updates are centrally managed. Defaults to `true`.",
       "type": "boolean"
     },
-    "cli_auth_credentials_store": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/AuthCredentialsStoreMode"
-        }
-      ],
-      "description": "Preferred backend for storing CLI auth credentials. file (default): Use a file in the Codex home directory. keyring: Use an OS-specific keyring service. auto: Use the keyring if available, otherwise use a file."
-    },
-    "compact_prompt": {
-      "description": "Compact prompt used for history compaction.",
-      "type": "string"
-    },
     "config_version": {
       "default": 1,
-      "description": "Version of the persisted configuration shape. Unversioned files are upgraded by the loader before this structure is deserialized.",
+      "description": "Version of the persisted configuration shape. An absent value is the current version; any other value is rejected.",
       "format": "uint32",
       "maximum": 4294967295,
       "minimum": 0.0,
@@ -3445,28 +2888,14 @@
       "description": "When true, disables burst-paste detection for typed input entirely. All characters are inserted as they are received, and no buffering or placeholder replacement will occur for fast keypress bursts.",
       "type": "boolean"
     },
-    "experimental_compact_prompt_file": {
-      "$ref": "#/definitions/AbsolutePathBuf"
-    },
     "experimental_thread_config_endpoint": {
       "description": "Experimental / do not use. When set, app-server fetches thread-scoped config from a remote service at this endpoint.",
       "type": "string"
-    },
-    "experimental_thread_store": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/ThreadStoreToml"
-        }
-      ],
-      "description": "Experimental / do not use. Selects the thread store implementation."
     },
     "features": {
       "additionalProperties": false,
       "description": "Centralized feature flags (new). Prefer this over individual toggles.",
       "properties": {
-        "apps": {
-          "type": "boolean"
-        },
         "auth_elicitation": {
           "type": "boolean"
         },
@@ -3479,22 +2908,10 @@
         "browser_use_full_cdp_access": {
           "type": "boolean"
         },
-        "code_mode": {
-          "$ref": "#/definitions/CodeModeConfigToml"
-        },
         "computer_use": {
           "type": "boolean"
         },
-        "enable_request_compression": {
-          "type": "boolean"
-        },
-        "exec_permission_approvals": {
-          "type": "boolean"
-        },
         "fast_mode": {
-          "type": "boolean"
-        },
-        "hooks": {
           "type": "boolean"
         },
         "in_app_browser": {
@@ -3512,52 +2929,10 @@
         "in_app_updates": {
           "type": "boolean"
         },
-        "local_thread_store_compression": {
-          "type": "boolean"
-        },
         "multi_agent_v2": {
           "$ref": "#/definitions/MultiAgentV2ConfigToml"
         },
         "personality": {
-          "type": "boolean"
-        },
-        "plugin_sharing": {
-          "type": "boolean"
-        },
-        "plugins": {
-          "type": "boolean"
-        },
-        "remote_plugin": {
-          "type": "boolean"
-        },
-        "request_permissions_tool": {
-          "type": "boolean"
-        },
-        "respect_system_proxy": {
-          "type": "boolean"
-        },
-        "rollout_activity": {
-          "type": "boolean"
-        },
-        "secret_auth_storage": {
-          "type": "boolean"
-        },
-        "shell_snapshot": {
-          "type": "boolean"
-        },
-        "shell_tool": {
-          "type": "boolean"
-        },
-        "skill_mcp_dependency_install": {
-          "type": "boolean"
-        },
-        "tool_call_mcp_elicitation": {
-          "type": "boolean"
-        },
-        "unified_exec": {
-          "type": "boolean"
-        },
-        "use_agent_identity": {
           "type": "boolean"
         }
       },
@@ -3587,14 +2962,6 @@
       ],
       "description": "When set, restricts ChatGPT login to one or more workspace identifiers."
     },
-    "forced_login_method": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/ForcedLoginMethod"
-        }
-      ],
-      "description": "When set, restricts the login mechanism users may use."
-    },
     "hide_agent_reasoning": {
       "default": false,
       "description": "When set to `true`, `AgentReasoning` events will be hidden from the UI/output. Defaults to `false`.",
@@ -3618,10 +2985,6 @@
         }
       ],
       "description": "Lifecycle hooks configured inline in TOML plus user-level overrides."
-    },
-    "include_collaboration_mode_instructions": {
-      "description": "Whether to inject the `<collaboration_mode>` developer block.",
-      "type": "boolean"
     },
     "include_environment_context": {
       "description": "Whether to inject the `<environment_context>` user block.",
@@ -3651,25 +3014,6 @@
       "description": "User-level marketplace entries keyed by marketplace name.",
       "type": "object"
     },
-    "mcp_oauth_callback_port": {
-      "description": "Optional fixed port for the local HTTP callback server used during MCP OAuth login. When unset, use the port from a plain HTTP loopback callback URL, or an OS-chosen ephemeral port. Plugin-install OAuth logins that share a fixed port run one at a time.",
-      "format": "uint16",
-      "maximum": 65535,
-      "minimum": 0.0,
-      "type": "integer"
-    },
-    "mcp_oauth_callback_url": {
-      "description": "Optional redirect URI to use during MCP OAuth login. When set, this URI is used in the OAuth authorization request instead of the local listener address. For forwarding, use `mcp_oauth_callback_port` to set the local listener port independently of the advertised URI.",
-      "type": "string"
-    },
-    "mcp_oauth_credentials_store": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/OAuthCredentialsStoreMode"
-        }
-      ],
-      "description": "Preferred backend for storing MCP OAuth credentials. keyring: Use an OS-specific keyring service. https://github.com/openai/codex/blob/main/codex-rs/rmcp-client/src/oauth.rs#L2 file: Use a file in the Codex home directory. auto (default): Use the OS-specific keyring service if available, otherwise use a file."
-    },
     "mcp_servers": {
       "additionalProperties": {
         "$ref": "#/definitions/RawMcpServerConfig"
@@ -3682,35 +3026,13 @@
       "description": "Optional override of model selection.",
       "type": "string"
     },
-    "model_auto_compact_token_limit": {
-      "description": "Positive token usage threshold triggering auto-compaction of conversation history.",
-      "format": "int64",
-      "maximum": 9223372036854775807,
-      "minimum": 1.0,
-      "type": "integer"
-    },
     "model_auto_compact_token_limit_scope": {
       "allOf": [
         {
           "$ref": "#/definitions/AutoCompactTokenLimitScope"
         }
       ],
-      "description": "Controls whether the auto-compaction limit applies to the full context or only to tokens after the carried prefix in the current compaction window."
-    },
-    "model_catalog_json": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/AbsolutePathBuf"
-        }
-      ],
-      "description": "Optional path to a JSON model catalog. Threads that reuse the startup provider's model manager also reuse its catalog; a differing override is reported and not applied. A new provider manager uses the thread's catalog."
-    },
-    "model_context_window": {
-      "description": "Positive size of the context window for the model, in tokens.",
-      "format": "int64",
-      "maximum": 9223372036854775807,
-      "minimum": 1.0,
-      "type": "integer"
+      "description": "Controls whether the model's auto-compaction limit applies to the full context or only to tokens after the carried prefix in the current window."
     },
     "model_instructions_file": {
       "allOf": [
@@ -3719,18 +3041,6 @@
         }
       ],
       "description": "Optional path to a file containing model instructions that will override the built-in instructions for the selected model. Users are STRONGLY DISCOURAGED from using this field, as deviating from the instructions sanctioned by Codex will likely degrade model performance."
-    },
-    "model_provider": {
-      "description": "Provider to use from the model_providers map.",
-      "type": "string"
-    },
-    "model_providers": {
-      "additionalProperties": {
-        "$ref": "#/definitions/ModelProviderInfo"
-      },
-      "default": {},
-      "description": "User-defined provider entries that extend the built-in list. Built-in IDs cannot be overridden.",
-      "type": "object"
     },
     "model_reasoning_effort": {
       "$ref": "#/definitions/ReasoningEffort"
@@ -3754,27 +3064,8 @@
       ],
       "description": "Collection of in-product notices (different from notifications) See [`crate::types::Notice`] for more details"
     },
-    "notify": {
-      "description": "Optional external command to spawn for end-user notifications.",
-      "items": {
-        "type": "string"
-      },
-      "type": "array"
-    },
     "openai_base_url": {
-      "description": "Base URL override for the built-in `openai` model provider.",
-      "type": "string"
-    },
-    "orchestrator": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/OrchestratorToml"
-        }
-      ],
-      "description": "Orchestrator-owned feature settings."
-    },
-    "oss_provider": {
-      "description": "Preferred OSS provider for local models, e.g. \"lmstudio\" or \"ollama\".",
+      "description": "Loopback endpoint (for example a local scripted test server) that serves the Codex Responses contract in place of ChatGPT: the `responses` WebSocket and the `models` catalog under this base. Only `http` or `https` URLs whose host is a loopback IP address are accepted.",
       "type": "string"
     },
     "otel": {
@@ -3799,9 +3090,6 @@
         }
       ],
       "description": "Optionally specify a personality for the model"
-    },
-    "plan_mode_reasoning_effort": {
-      "$ref": "#/definitions/ReasoningEffort"
     },
     "plugins": {
       "additionalProperties": {
@@ -3843,22 +3131,6 @@
     "review_model": {
       "description": "Review model override used by the `/review` feature.",
       "type": "string"
-    },
-    "sandbox_mode": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/SandboxMode"
-        }
-      ],
-      "description": "Sandbox mode to use."
-    },
-    "sandbox_workspace_write": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/SandboxWorkspaceWrite"
-        }
-      ],
-      "description": "Sandbox configuration to apply if `sandbox` is `WorkspaceWrite`."
     },
     "service_tier": {
       "description": "Optional explicit service tier request id for new turns (for example `default`, `priority`, or `flex`).",
@@ -3934,15 +3206,7 @@
           "$ref": "#/definitions/ValidationMode"
         }
       ],
-      "description": "Compatibility field. Full .5 (`full.5`) is the only policy; legacy settings are read as Full .5."
-    },
-    "web_search": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/WebSearchMode"
-        }
-      ],
-      "description": "Controls the web search tool mode: disabled, cached, indexed, or live."
+      "description": "Validation policy marker. Full .5 (`full.5`) is the only accepted value."
     },
     "windows": {
       "allOf": [

@@ -5,7 +5,6 @@ use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::TurnStatus;
 
-use crate::event_processor::EvidenceDigest;
 use crate::event_processor::authoritative_final_message;
 use crate::event_processor::final_message_candidate;
 use crate::event_processor::item_is_in_progress;
@@ -68,8 +67,7 @@ impl ExecRecoveryState {
                     return;
                 }
                 let revision = match item {
-                    ThreadItem::Plan { text, .. } if text.is_empty() => return,
-                    ThreadItem::Plan { text, .. } => Some(EvidenceDigest::of_text(text)),
+                    ThreadItem::OmittedTool { .. } => return,
                     _ => None,
                 };
                 if self.completed.get(id) == Some(&revision) {

@@ -1,5 +1,4 @@
 use codex_protocol::config_types::SandboxMode;
-use codex_protocol::config_types::WebSearchMode;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
@@ -173,10 +172,10 @@ pub struct ConfigRequirements {
     pub approval_policy: ConstrainedWithSource<AskForApproval>,
     pub permission_profile: ConstrainedWithSource<PermissionProfile>,
     pub windows_sandbox_mode: ConstrainedWithSource<Option<WindowsSandboxModeToml>>,
-    pub web_search_mode: ConstrainedWithSource<WebSearchMode>,
     pub allow_managed_hooks_only: Option<Sourced<bool>>,
     pub allow_appshots: Option<Sourced<bool>>,
     pub allow_remote_control: Option<Sourced<bool>>,
+    pub allow_chatgpt_login: Option<Sourced<bool>>,
     pub computer_use: Option<Sourced<ComputerUseRequirementsToml>>,
     pub feature_requirements: Option<Sourced<FeatureRequirementsToml>>,
     pub managed_hooks: Option<ConstrainedWithSource<ManagedHooksRequirementsToml>>,
@@ -206,13 +205,10 @@ impl Default for ConfigRequirements {
                 Constrained::allow_any(/*initial_value*/ None),
                 /*source*/ None,
             ),
-            web_search_mode: ConstrainedWithSource::new(
-                Constrained::allow_any(WebSearchMode::Cached),
-                /*source*/ None,
-            ),
             allow_managed_hooks_only: None,
             allow_appshots: None,
             allow_remote_control: None,
+            allow_chatgpt_login: None,
             computer_use: None,
             feature_requirements: None,
             managed_hooks: None,
@@ -626,48 +622,6 @@ fn is_glob_metacharacter(ch: char) -> bool {
     matches!(ch, '*' | '?' | '[')
 }
 
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum WebSearchModeRequirement {
-    Disabled,
-    Cached,
-    Indexed,
-    Live,
-}
-
-impl From<WebSearchMode> for WebSearchModeRequirement {
-    fn from(mode: WebSearchMode) -> Self {
-        match mode {
-            WebSearchMode::Disabled => WebSearchModeRequirement::Disabled,
-            WebSearchMode::Cached => WebSearchModeRequirement::Cached,
-            WebSearchMode::Indexed => WebSearchModeRequirement::Indexed,
-            WebSearchMode::Live => WebSearchModeRequirement::Live,
-        }
-    }
-}
-
-impl From<WebSearchModeRequirement> for WebSearchMode {
-    fn from(mode: WebSearchModeRequirement) -> Self {
-        match mode {
-            WebSearchModeRequirement::Disabled => WebSearchMode::Disabled,
-            WebSearchModeRequirement::Cached => WebSearchMode::Cached,
-            WebSearchModeRequirement::Indexed => WebSearchMode::Indexed,
-            WebSearchModeRequirement::Live => WebSearchMode::Live,
-        }
-    }
-}
-
-impl fmt::Display for WebSearchModeRequirement {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            WebSearchModeRequirement::Disabled => write!(f, "disabled"),
-            WebSearchModeRequirement::Cached => write!(f, "cached"),
-            WebSearchModeRequirement::Indexed => write!(f, "indexed"),
-            WebSearchModeRequirement::Live => write!(f, "live"),
-        }
-    }
-}
-
 #[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ComputerUseRequirementsToml {
     pub allow_locked_computer_use: Option<bool>,
@@ -791,19 +745,21 @@ pub(crate) fn merge_app_requirements_descending(
 
 /// Base config deserialized from system `requirements.toml` or MDM.
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigRequirementsToml {
     pub allowed_approval_policies: Option<Vec<AskForApproval>>,
     pub allowed_sandbox_modes: Option<Vec<SandboxModeRequirement>>,
     pub allowed_permission_profiles: Option<BTreeMap<String, bool>>,
     pub default_permissions: Option<String>,
     pub remote_sandbox_config: Option<Vec<RemoteSandboxConfigToml>>,
-    pub allowed_web_search_modes: Option<Vec<WebSearchModeRequirement>>,
     pub allow_managed_hooks_only: Option<bool>,
     pub allow_appshots: Option<bool>,
     pub allow_remote_control: Option<bool>,
+    /// When false, denies ChatGPT sign-in and use of existing ChatGPT credentials.
+    pub allow_chatgpt_login: Option<bool>,
     pub computer_use: Option<ComputerUseRequirementsToml>,
     pub windows: Option<WindowsRequirementsToml>,
-    #[serde(rename = "features", alias = "feature_requirements")]
+    #[serde(rename = "features")]
     pub feature_requirements: Option<FeatureRequirementsToml>,
     pub hooks: Option<ManagedHooksRequirementsToml>,
     pub mcp_servers: Option<BTreeMap<String, McpServerRequirement>>,
@@ -878,10 +834,10 @@ pub struct ConfigRequirementsWithSources {
     pub allowed_sandbox_modes: Option<Sourced<Vec<SandboxModeRequirement>>>,
     pub allowed_permission_profiles: Option<Sourced<BTreeMap<String, bool>>>,
     pub default_permissions: Option<Sourced<String>>,
-    pub allowed_web_search_modes: Option<Sourced<Vec<WebSearchModeRequirement>>>,
     pub allow_managed_hooks_only: Option<Sourced<bool>>,
     pub allow_appshots: Option<Sourced<bool>>,
     pub allow_remote_control: Option<Sourced<bool>>,
+    pub allow_chatgpt_login: Option<Sourced<bool>>,
     pub computer_use: Option<Sourced<ComputerUseRequirementsToml>>,
     pub windows: Option<Sourced<WindowsRequirementsToml>>,
     pub feature_requirements: Option<Sourced<FeatureRequirementsToml>>,
@@ -904,10 +860,10 @@ impl ConfigRequirementsWithSources {
             && self.allowed_sandbox_modes.is_none()
             && self.allowed_permission_profiles.is_none()
             && self.default_permissions.is_none()
-            && self.allowed_web_search_modes.is_none()
             && self.allow_managed_hooks_only.is_none()
             && self.allow_appshots.is_none()
             && self.allow_remote_control.is_none()
+            && self.allow_chatgpt_login.is_none()
             && self
                 .computer_use
                 .as_deref()
@@ -970,10 +926,10 @@ impl ConfigRequirementsWithSources {
             allowed_permission_profiles: _,
             default_permissions: _,
             remote_sandbox_config: _,
-            allowed_web_search_modes: _,
             allow_managed_hooks_only: _,
             allow_appshots: _,
             allow_remote_control: _,
+            allow_chatgpt_login: _,
             computer_use: _,
             windows: _,
             feature_requirements: _,
@@ -999,10 +955,10 @@ impl ConfigRequirementsWithSources {
                 allowed_sandbox_modes,
                 allowed_permission_profiles,
                 default_permissions,
-                allowed_web_search_modes,
                 allow_managed_hooks_only,
                 allow_appshots,
                 allow_remote_control,
+                allow_chatgpt_login,
                 computer_use,
                 windows,
                 feature_requirements,
@@ -1035,10 +991,10 @@ impl ConfigRequirementsWithSources {
             allowed_sandbox_modes,
             allowed_permission_profiles,
             default_permissions,
-            allowed_web_search_modes,
             allow_managed_hooks_only,
             allow_appshots,
             allow_remote_control,
+            allow_chatgpt_login,
             computer_use,
             windows,
             feature_requirements,
@@ -1059,10 +1015,10 @@ impl ConfigRequirementsWithSources {
             allowed_permission_profiles: allowed_permission_profiles.map(|sourced| sourced.value),
             default_permissions: default_permissions.map(|sourced| sourced.value),
             remote_sandbox_config: None,
-            allowed_web_search_modes: allowed_web_search_modes.map(|sourced| sourced.value),
             allow_managed_hooks_only: allow_managed_hooks_only.map(|sourced| sourced.value),
             allow_appshots: allow_appshots.map(|sourced| sourced.value),
             allow_remote_control: allow_remote_control.map(|sourced| sourced.value),
+            allow_chatgpt_login: allow_chatgpt_login.map(|sourced| sourced.value),
             computer_use: computer_use.map(|sourced| sourced.value),
             windows: windows.map(|sourced| sourced.value),
             feature_requirements: feature_requirements.map(|sourced| sourced.value),
@@ -1149,10 +1105,10 @@ impl ConfigRequirementsToml {
             && self.allowed_permission_profiles.is_none()
             && self.default_permissions.is_none()
             && self.remote_sandbox_config.is_none()
-            && self.allowed_web_search_modes.is_none()
             && self.allow_managed_hooks_only.is_none()
             && self.allow_appshots.is_none()
             && self.allow_remote_control.is_none()
+            && self.allow_chatgpt_login.is_none()
             && self
                 .computer_use
                 .as_ref()
@@ -1225,10 +1181,10 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             allowed_sandbox_modes,
             allowed_permission_profiles: _,
             default_permissions: _,
-            allowed_web_search_modes,
             allow_managed_hooks_only,
             allow_appshots,
             allow_remote_control,
+            allow_chatgpt_login,
             computer_use,
             windows,
             feature_requirements,
@@ -1352,51 +1308,6 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             }
             None => None,
         };
-        let web_search_mode = match allowed_web_search_modes {
-            Some(Sourced {
-                value: modes,
-                source: requirement_source,
-            }) => {
-                let mut accepted = modes.into_iter().collect::<std::collections::BTreeSet<_>>();
-                accepted.insert(WebSearchModeRequirement::Disabled);
-                let allowed_for_error = format!(
-                    "{:?}",
-                    accepted
-                        .iter()
-                        .copied()
-                        .map(WebSearchMode::from)
-                        .collect::<Vec<_>>()
-                );
-
-                let initial_value = if accepted.contains(&WebSearchModeRequirement::Cached) {
-                    WebSearchMode::Cached
-                } else if accepted.contains(&WebSearchModeRequirement::Indexed) {
-                    WebSearchMode::Indexed
-                } else if accepted.contains(&WebSearchModeRequirement::Live) {
-                    WebSearchMode::Live
-                } else {
-                    WebSearchMode::Disabled
-                };
-                let requirement_source_for_error = requirement_source.clone();
-                let constrained = Constrained::new(initial_value, move |candidate| {
-                    if accepted.contains(&(*candidate).into()) {
-                        Ok(())
-                    } else {
-                        Err(ConstraintError::InvalidValue {
-                            field_name: "web_search_mode",
-                            candidate: format!("{candidate:?}"),
-                            allowed: allowed_for_error.clone(),
-                            requirement_source: requirement_source_for_error.clone(),
-                        })
-                    }
-                })?;
-                ConstrainedWithSource::new(constrained, Some(requirement_source))
-            }
-            None => ConstrainedWithSource::new(
-                Constrained::allow_any(WebSearchMode::Cached),
-                /*source*/ None,
-            ),
-        };
         let feature_requirements =
             feature_requirements.filter(|requirements| !requirements.value.is_empty());
         let managed_hooks = hooks
@@ -1459,10 +1370,10 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             approval_policy,
             permission_profile,
             windows_sandbox_mode,
-            web_search_mode,
             allow_managed_hooks_only,
             allow_appshots,
             allow_remote_control,
+            allow_chatgpt_login,
             computer_use,
             feature_requirements,
             managed_hooks,

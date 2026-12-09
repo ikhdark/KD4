@@ -7,7 +7,6 @@
         "notFound",
         "notLoaded",
         "notMaterialized",
-        "ephemeralTurnsUnavailable",
         "parentNotLoaded"
       ],
       "type": "string"

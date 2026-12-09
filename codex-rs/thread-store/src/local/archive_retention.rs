@@ -13,7 +13,9 @@ impl LocalThreadStore {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return self;
         };
-        let worker = Self::new(self.config.clone(), self.state_db.clone());
+        let config = self.config.clone();
+        let state_db = self.state_db.clone();
+        let compression_worker = Arc::downgrade(&self.compression_worker);
         let (owner, mut stop) = tokio::sync::watch::channel(());
         self.archive_retention = Some(Arc::new(owner));
         runtime.spawn(async move {
@@ -21,7 +23,12 @@ impl LocalThreadStore {
                 if stop.has_changed().is_err() {
                     break;
                 }
-                if let Err(err) = worker.run_archive_retention().await {
+                let Some(compressor) = compression_worker.upgrade() else {
+                    break;
+                };
+                if let Err(err) =
+                    Self::run_archive_retention(config.clone(), state_db.clone(), compressor).await
+                {
                     tracing::warn!(%err, "home retention incomplete");
                 }
                 tokio::select! {

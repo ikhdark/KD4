@@ -5,15 +5,9 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
-use codex_config::types::WindowsSandboxModeToml;
-use codex_features::Feature;
-use codex_model_provider::create_model_provider;
-use codex_models_manager::manager::RefreshStrategy;
-use codex_models_manager::manager::SharedModelsManager;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::openai_models::ReasoningEffort;
@@ -192,7 +186,6 @@ fn build_agent_shared_config(turn: &TurnContext) -> Result<Config, FunctionCallE
     let base_config = turn.config.clone();
     let mut config = (*base_config).clone();
     config.model = Some(turn.model_info.slug.clone());
-    config.model_provider = turn.provider.info().clone();
     config.model_reasoning_effort = turn
         .current_reasoning_effort()
         .or_else(|| turn.model_info.default_reasoning_level.clone());
@@ -211,36 +204,8 @@ pub(crate) fn apply_spawn_agent_runtime_overrides(
     config: &mut Config,
     turn: &TurnContext,
 ) -> Result<(), FunctionCallError> {
+    // Per-turn config already contains the live profile, id and roots together.
     config.permissions = turn.config.permissions.clone();
-    config
-        .permissions
-        .set_permission_profile(turn.permission_profile())
-        .map_err(|err| {
-            FunctionCallError::RespondToModel(format!("permission_profile is invalid: {err}"))
-        })?;
-    config.permissions.windows_sandbox_mode = match turn.windows_sandbox_level {
-        WindowsSandboxLevel::Elevated => Some(WindowsSandboxModeToml::Elevated),
-        WindowsSandboxLevel::RestrictedToken => Some(WindowsSandboxModeToml::Unelevated),
-        WindowsSandboxLevel::Disabled => {
-            config
-                .features
-                .disable(Feature::WindowsSandboxElevated)
-                .map_err(|err| {
-                    FunctionCallError::RespondToModel(format!(
-                        "windows sandbox feature state is invalid: {err}"
-                    ))
-                })?;
-            config
-                .features
-                .disable(Feature::WindowsSandbox)
-                .map_err(|err| {
-                    FunctionCallError::RespondToModel(format!(
-                        "windows sandbox feature state is invalid: {err}"
-                    ))
-                })?;
-            None
-        }
-    };
     config
         .permissions
         .approval_policy
@@ -269,13 +234,21 @@ pub(crate) async fn worker_startup_preflight(
     }
     let model = config.model.as_deref().filter(|model| !model.trim().is_empty())
         .ok_or_else(|| FunctionCallError::RespondToModel("worker preflight requires a resolved model".into()))?;
-    let info = models_manager_for_spawn_config(session, turn, config)
-        .get_model_info(model, &config.to_models_manager_config()).await;
+    let info = session.services.models_manager
+        .get_model_info(
+            model,
+            &config.to_models_manager_config(),
+            config.http_client_factory(),
+        )
+        .await
+        .map_err(|error| FunctionCallError::RespondToModel(format!(
+            "worker preflight could not resolve model metadata: {error}"
+        )))?;
     let effort = crate::client::request_effort_for_model(&info, config.model_reasoning_effort.clone());
     crate::client::validate_request_effort_for_model(&info, effort.as_ref())
         .map_err(FunctionCallError::RespondToModel)?;
     let cwd = codex_utils_path_uri::PathUri::from_abs_path(&config.cwd);
-    let mut sandbox = turn.file_system_sandbox_context(None, &cwd);
+    let mut sandbox = codex_file_system::FileSystemSandboxContext::default();
     sandbox.permissions = config.permissions.permission_profile().clone().into();
     sandbox.workspace_roots = config.workspace_roots.iter()
         .map(codex_utils_path_uri::PathUri::from_abs_path).collect();
@@ -290,19 +263,12 @@ pub(crate) async fn worker_startup_preflight(
     );
     info.validate_explicit_flex(selected_tier.as_deref())
         .map_err(FunctionCallError::RespondToModel)?;
-    let provider_info = &config.model_provider;
-    let tier_at_preflight = provider_info.responses_service_tier(
-        provider_info.effective_base_url(session.services.auth_manager.auth_mode()),
-        &info,
-        selected_tier,
-    );
+    let tier_at_preflight = info.service_tier_for_request(selected_tier);
     super::backend_capabilities::effective_snapshot(
         environment, &cwd, sandbox,
         serde_json::json!({
-            "model_provider_id": config.model_provider_id,
-            "model_provider_revision": super::backend_capabilities::configuration_identity(&config.model_provider)?,
-            "model": model, "model_metadata_fallback": info.used_fallback_model_metadata,
-            "input_modalities": info.input_modalities, "responses_lite": info.use_responses_lite,
+            "model": model,
+            "input_modalities": info.input_modalities,
             "reasoning_effort": effort, "service_tier": config.service_tier,
             "service_tier_at_preflight": tier_at_preflight,
             "developer_instructions_revision": super::backend_capabilities::configuration_identity(&config.developer_instructions)?,
@@ -325,21 +291,18 @@ pub(crate) enum SpawnAgentDefaults {
 
 /// Resolves explicit per-spawn model settings and built-in defaults.
 ///
-/// Provider catalogs may qualify the built-in model slug, so default resolution accepts a
-/// provider prefix while explicit model
-/// overrides continue to require an exact advertised model name. Omitted settings fall back to
-/// the effective provider catalog and supported effort.
+/// Explicit model overrides require an exact advertised model name. Omitted settings use
+/// the effective model catalog and supported effort.
 pub(crate) async fn apply_spawn_agent_model_defaults_and_overrides(
     session: &Session,
-    turn: &TurnContext,
     config: &mut Config,
     defaults: SpawnAgentDefaults,
     requested_model: Option<&str>,
     requested_reasoning_effort: Option<ReasoningEffort>,
 ) -> Result<(), FunctionCallError> {
-    let models_manager = models_manager_for_spawn_config(session, turn, config);
+    let models_manager = &session.services.models_manager;
     let available_models = models_manager
-        .list_models_shared(RefreshStrategy::Offline, config.http_client_factory())
+        .list_models_shared(config.http_client_factory())
         .await
         .map_err(|error| {
             // Leading text matched by multi_agents_v2/spawn.rs pre_effect_settings_refusal.
@@ -362,15 +325,22 @@ pub(crate) async fn apply_spawn_agent_model_defaults_and_overrides(
 
     config.model = Some(selected_model_name.clone());
     let selected_model_info = models_manager
-        .get_model_info(&selected_model_name, &config.to_models_manager_config())
-        .await;
+        .get_model_info(
+            &selected_model_name,
+            &config.to_models_manager_config(),
+            config.http_client_factory(),
+        )
+        .await
+        .map_err(|error| FunctionCallError::RespondToModel(format!(
+            "could not resolve the child model catalog: {error}"
+        )))?;
     // Resolved catalog limits are not configuration overrides. Bounded forks
     // resolve their admission budget from the selected model at admission.
     let reasoning_effort = requested_reasoning_effort.or_else(|| {
         // The preferred read-only effort belongs to the selected read-only model,
-        // not an explicitly chosen different model or a provider fallback.
+        // not an explicitly chosen different model or a different catalog default.
         let preferred = if defaults == SpawnAgentDefaults::ReadOnly
-            && matches_spawn_model_slug(&selected_model_name, DEFAULT_READ_ONLY_AGENT_MODEL)
+            && selected_model_name == DEFAULT_READ_ONLY_AGENT_MODEL
         {
             DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT
         } else {
@@ -410,7 +380,6 @@ fn spawn_service_tier_is_supported(
 
 pub(crate) async fn apply_spawn_agent_service_tier(
     session: &Session,
-    turn: &TurnContext,
     config: &mut Config,
     defaults: SpawnAgentDefaults,
     requested_service_tier: Option<&str>,
@@ -436,10 +405,17 @@ pub(crate) async fn apply_spawn_agent_service_tier(
             "spawn_agent could not resolve the child model for service tier validation".to_string(),
         )
     })?;
-    let models_manager = models_manager_for_spawn_config(session, turn, config);
+    let models_manager = &session.services.models_manager;
     let model_info = models_manager
-        .get_model_info(model.as_str(), &config.to_models_manager_config())
-        .await;
+        .get_model_info(
+            model.as_str(),
+            &config.to_models_manager_config(),
+            config.http_client_factory(),
+        )
+        .await
+        .map_err(|error| FunctionCallError::RespondToModel(format!(
+            "spawn_agent could not resolve the child model for service tier validation: {error}"
+        )))?;
 
     if let Some(requested_service_tier) = requested_service_tier
         && !spawn_service_tier_is_supported(&model_info, requested_service_tier)
@@ -471,23 +447,6 @@ pub(crate) async fn apply_spawn_agent_service_tier(
     Ok(())
 }
 
-fn models_manager_for_spawn_config(
-    session: &Session,
-    turn: &TurnContext,
-    config: &Config,
-) -> SharedModelsManager {
-    if config.model_provider_id == turn.config.model_provider_id
-        && config.model_provider == turn.config.model_provider
-    {
-        return session.services.models_manager.clone();
-    }
-
-    create_model_provider(config.model_provider.clone(), turn.auth_manager.clone()).models_manager(
-        &config.model_provider_id,
-        config.codex_home.to_path_buf(),
-        config.model_catalog.clone(),
-    )
-}
 
 fn find_spawn_agent_model_name(
     available_models: &[codex_protocol::openai_models::ModelPreset],
@@ -560,11 +519,6 @@ fn find_default_spawn_agent_model_name(
         available_models
             .iter()
             .find(|model| model.model == slug)
-            .or_else(|| {
-                available_models
-                    .iter()
-                    .find(|model| matches_spawn_model_slug(&model.model, slug))
-            })
     };
     let read_only_model = match defaults {
         SpawnAgentDefaults::ReadOnly => preferred(DEFAULT_READ_ONLY_AGENT_MODEL),
@@ -597,13 +551,6 @@ fn find_default_spawn_agent_model_name(
         })
 }
 
-fn matches_spawn_model_slug(model: &str, slug: &str) -> bool {
-    model == slug
-        || model
-            .strip_suffix(slug)
-            .and_then(|prefix| prefix.strip_suffix('.'))
-            .is_some_and(|provider| !provider.is_empty())
-}
 
 fn default_spawn_reasoning_effort(
     preferred: ReasoningEffort,

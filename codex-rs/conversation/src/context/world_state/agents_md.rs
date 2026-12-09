@@ -750,7 +750,6 @@ fn without_replacement_notice(text: &str) -> std::borrow::Cow<'_, str> {
 fn is_real_user_message(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Message { role, .. } if role == "user")
         && codex_context_fragments::is_user_turn_boundary(item)
-        && !crate::compact::is_compaction_summary_item(item)
         && !crate::stable_context::is_trusted_stable_context_item(item)
 }
 

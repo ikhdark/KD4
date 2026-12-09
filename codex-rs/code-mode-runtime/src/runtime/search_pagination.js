@@ -2,11 +2,10 @@
 // Missing old-host provenance remains unknown, including on empty searches.
 const __codex_search_scope = (options, result) => {
   const receipt = result?.environment_receipt;
-  const environments = [...(receipt?.roots ?? []), ...(receipt?.shared_instance_references ?? [])]
-    .map(root => root.environment).filter(env => Array.isArray(env?.search_roots));
-  if (Array.isArray(receipt?.unobserved_launch_environment?.search_roots))
-    environments.push(receipt.unobserved_launch_environment);
-  const environment = environments[0];
+  const environment = [...(receipt?.roots ?? []), ...(receipt?.shared_instance_references ?? [])]
+    .map(root => root.environment).find(env => Array.isArray(env?.search_roots)) ??
+    (Array.isArray(receipt?.unobserved_launch_environment?.search_roots)
+      ? receipt.unobserved_launch_environment : undefined);
   const paths = typeof options.path === "string" ? [options.path] : options.path ?? ["."];
   const globs = typeof options.glob === "string" ? [options.glob] : options.glob ?? [];
   const roots = environment?.search_roots ?? paths.map(requested => ({ requested, resolved: null,
@@ -85,10 +84,11 @@ const __codex_paginate_search = (search) => {
     for (const glob of options.glob) args.push("--glob", glob);
     args.push("--", ...options.path);
     const nativeSearch = typeof globalThis.resolve_tool === "function"
-      ? globalThis.resolve_tool("file_search") : undefined;
+      ? globalThis.resolve_tool("inspect_files") : undefined;
     let result = typeof nativeSearch === "function"
-      ? await nativeSearch({ paths: options.path, globs: options.glob,
-          hidden: options.hidden, no_ignore: options.no_ignore, inventory: true })
+      ? await nativeSearch({ operation: "search", arguments: {
+          paths: options.path, globs: options.glob,
+          hidden: options.hidden, no_ignore: options.no_ignore, inventory: true } })
       : await tools.exec_command({ program: "rg", args, force_fresh: true });
     if (result?.session_id != null) {
       try {
@@ -129,21 +129,21 @@ const __codex_paginate_search = (search) => {
     return { paths, receipt };
   };
   const identities = async (scope) => {
-    const acquire = async (path, environment_id) => {
-      const source = await tools.checksum_file({ path, ...(environment_id ? { environment_id } : {}) });
-      if (typeof source.environment_id !== "string" ||
-          (environment_id !== undefined && source.environment_id !== environment_id) || typeof source.path !== "string" ||
+    const environment = scope.receipt.environment_id;
+    if (scope.paths.length && (typeof environment !== "string" || !environment))
+      throw new Error("search inventory owner unavailable");
+    const acquire = async (path) => {
+      const source = await tools.inspect_files({ operation: "checksum", arguments: { path } });
+      if (source.environment_id !== environment || typeof source.path !== "string" ||
           !/^[0-9a-f]{64}$/.test(source.sha256) || typeof source.source_identity !== "string")
         throw new Error("source identity unavailable");
       return { path: source.path, environment_id: source.environment_id, sha256: source.sha256,
         source_identity: source.source_identity, bytes_hashed: source.bytes_hashed };
     };
-    if (!scope.paths.length) return [];
-    const first = await acquire(scope.paths[0]);
-    const sources = [first];
-    for (let offset = 1; offset < scope.paths.length; offset += 8) {
+    const sources = [];
+    for (let offset = 0; offset < scope.paths.length; offset += 8) {
       const requests = scope.paths.slice(offset, offset + 8);
-      const settled = await Promise.allSettled(requests.map(path => acquire(path, first.environment_id)));
+      const settled = await Promise.allSettled(requests.map(acquire));
       for (const result of settled) {
         if (result.status === "rejected") throw result.reason;
         sources.push(result.value);
@@ -156,11 +156,11 @@ const __codex_paginate_search = (search) => {
     // Keep the same guarded raw checksums and the same inventory sandwiches.
     // Batch only the dispatch, not the freshness decision or the observation time.
     const check = typeof globalThis.resolve_tool === "function"
-      ? globalThis.resolve_tool("check_snapshot_freshness") : undefined;
+      ? globalThis.resolve_tool("inspect_files") : undefined;
     const environment = scope.receipt.environment_id;
     if (!Array.isArray(expected) || expected.length !== scope.paths.length) return false;
     if (expected.length < 2 || typeof check !== "function" ||
-        typeof tools.checksum_file !== "function" || typeof environment !== "string")
+        typeof tools.inspect_files !== "function" || typeof environment !== "string")
       return same(await identities(scope), expected);
     if (!expected.every(source => source?.environment_id === environment)) return false;
 
@@ -170,10 +170,10 @@ const __codex_paginate_search = (search) => {
       // The new inventory supplies the paths. Stored identities are only
       // expectations, never authority to check a different file or environment.
       const checks = sources.map((source, index) => ({
-        path: scope.paths[offset + index], environment_id: environment,
+        path: scope.paths[offset + index],
         source_sha256: source.sha256,
       }));
-      const { results } = await check({ checks });
+      const { results } = await check({ operation: "freshness", arguments: { checks } });
       if (!Array.isArray(results) || results.length !== checks.length)
         throw new Error("incomplete search source freshness batch");
       for (let index = 0; index < results.length; ++index) {
@@ -207,8 +207,13 @@ const __codex_paginate_search = (search) => {
     return result;
   };
   return async function search_files(pattern, options = {}) {
-    if (!options || typeof options !== "object" || Array.isArray(options))
-      throw new TypeError("search_files expects an options object; specify the root as { path: ... }");
+    if (!options || typeof options !== "object" || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(key => ![
+          "path", "glob", "ignore_case", "fixed", "hidden", "no_ignore", "lines", "max_per_file", "force_fresh",
+          "hydrate", "enclosing", "context_lines", "max_hydrated_files", "preferred_paths", "count_only",
+          "overlapping", "page_size", "cursor",
+        ].includes(key)))
+      throw new TypeError("search_files expects local search options; specify the root as { path: ... }");
     // Preferred paths only affect hydration. Keep an explicit false (and
     // count-only searches), but do not silently drop an unqualified preference.
     const defaultHydration = options.count_only !== true &&

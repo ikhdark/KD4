@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use crate::connectors;
 use crate::mcp_tool_exposure::build_mcp_tool_exposure;
 use crate::mcp_tool_exposure::resolve_selected_skill_mcp_exposure;
 use crate::session::session::Session;
@@ -15,7 +14,6 @@ use crate::tools::ToolRouter;
 use crate::tools::exposure::AgentSurfaceStage;
 use crate::tools::exposure::DirectMcpToolEntrypoint;
 use crate::tools::exposure::DynamicToolExposureIdentity;
-use crate::tools::exposure::EnvironmentSurfaceMode;
 use crate::tools::exposure::GoalSurfaceState;
 use crate::tools::exposure::ToolExposureIdentity;
 use crate::tools::router::ToolRouterParams;
@@ -24,18 +22,14 @@ use crate::tools::router::ToolSuggestPresentation;
 use crate::tools::router::extension_tool_surface_revision;
 use crate::tools::router::extension_tool_surface_snapshot;
 use crate::tools::spec_plan::search_tool_enabled;
-use crate::tools::spec_plan::tool_suggest_enabled;
 use crate::turn_timing::TurnLocalPhase;
-use codex_agent_task_store::AssignmentAdmissionOrigin;
 use codex_analytics::SkillInvocation;
 use codex_async_utils::OrCancelExt;
 use codex_core_plugins::PluginLoadOutcome;
 use codex_core_plugins::RecommendedPluginCandidatesInput;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_tools::ToolName;
-use codex_tools::request_user_input_available_modes;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
@@ -61,9 +55,6 @@ pub(super) async fn finalized_router_matches_current_exposure(
         return false;
     }
     let turn_context = step_context.turn.as_ref();
-    if !tool_suggest_enabled(turn_context) {
-        return router.tool_suggest_candidates.is_none();
-    }
     let loaded_plugins = sess
         .services
         .plugins_manager
@@ -79,9 +70,6 @@ async fn cached_tool_suggest_candidates(
     turn_context: &TurnContext,
     loaded_plugins: &PluginLoadOutcome,
 ) -> Option<ToolSuggestCandidates> {
-    if !tool_suggest_enabled(turn_context) {
-        return None;
-    }
     let auth = sess.services.auth_manager.auth().await;
     let plugins_config = turn_context.config.plugins_config_input();
     sess.services
@@ -111,18 +99,9 @@ async fn current_dynamic_tool_exposure_identity(
         extension_tool_surface_revision: extension_tool_surface_revision(sess),
         mcp_tool_catalog_revision: mcp_tool_snapshot.revision,
         mcp_resources_available: mcp_tool_snapshot.resources_available,
-        request_user_input_eligible: request_user_input_eligible(step_context.turn.as_ref()),
-        collaboration_mode: step_context.turn.collaboration_mode.mode,
-        environment_mode: EnvironmentSurfaceMode::from_count(
-            step_context.environments.turn_environments.len(),
-        ),
-        environment_starting: !step_context.environments.starting.is_empty(),
-        native_environment_contract: crate::tools::spec_plan::native_environment_contract(
-            step_context,
-        ),
-        windows_shell_guidance: crate::tools::spec_plan::requires_windows_shell_guidance(
-            step_context,
-        ),
+        request_user_input_eligible: step_context.turn.supports_interactive_user_input(),
+        environment_starting: step_context.environments.starting().is_some(),
+        environment_ready: step_context.environments.primary().is_some(),
         shell_approval_surface: crate::tools::spec_plan::shell_approval_surface(
             step_context.turn.as_ref(),
         ),
@@ -156,7 +135,6 @@ async fn worker_tool_exposure(sess: &Session, step_context: &StepContext) -> (bo
         Ok(authorization) => {
             let patch_exposed = !authorization.assignment.write_scope.is_empty();
             let scoped_read_only_assignment = !patch_exposed
-                && authorization.admission_origin == AssignmentAdmissionOrigin::Typed
                 && !authorization.assignment.read_scope.is_empty();
             (patch_exposed, scoped_read_only_assignment)
         }
@@ -305,8 +283,7 @@ pub(super) async fn built_tools_for_pending_turn(
     skip_all,
     fields(
         turn_id = %step_context.turn.sub_id,
-        model = %step_context.turn.model_info.slug,
-        apps_enabled = step_context.turn.apps_enabled()
+        model = %step_context.turn.model_info.slug
     )
 )]
 pub(crate) async fn built_tools(
@@ -320,15 +297,6 @@ pub(crate) async fn built_tools(
         .turn_timing_state
         .begin_local_phase(TurnLocalPhase::RouterBuild);
     let mut phases = crate::StartupPhaseLog::start("router_build");
-    if turn_context.config.web_search_mode.value()
-        != codex_protocol::config_types::WebSearchMode::Disabled
-    {
-        turn_context
-            .provider
-            .prepare_hosted_web_search()
-            .or_cancel(cancellation_token)
-            .await??;
-    }
     let mcp_connection_manager = step_context.mcp.manager();
     let has_mcp_servers = mcp_connection_manager.has_servers();
     let mcp_tool_snapshot = step_context
@@ -366,32 +334,10 @@ pub(crate) async fn built_tools(
         extension_snapshot.revision,
         worker_exposure,
     );
-    let connector_snapshot = step_context.mcp.config().connector_snapshot.clone();
-
-    let apps_enabled = turn_context.apps_enabled();
-    let accessible_connectors =
-        apps_enabled.then(|| connectors::accessible_connectors_from_mcp_tools(all_mcp_tools));
-    let connectors = if apps_enabled {
-        let connectors = codex_connectors::merge::merge_plugin_connectors_with_accessible(
-            connector_snapshot
-                .connector_ids()
-                .iter()
-                .map(|connector_id| connector_id.0.clone()),
-            accessible_connectors.clone().unwrap_or_default(),
-        );
-        Some(connectors::with_app_enabled_state(
-            connectors,
-            &turn_context.config,
-        ))
-    } else {
-        None
-    };
     let tool_suggest_candidates =
         cached_tool_suggest_candidates(sess, turn_context, &loaded_plugins).await;
     let mcp_tool_exposure = build_mcp_tool_exposure(
         all_mcp_tools,
-        connectors.as_deref(),
-        &turn_context.config,
         search_tool_enabled(turn_context),
         &selected_skill_mcp_exposure.selection,
     );
@@ -448,10 +394,7 @@ fn derive_tool_exposure_identity(
     let agent_surface_stage = agent_surface_stage(sess, turn_context);
     let goal_surface_state = goal_surface_state(extension_tool_executors);
     let tool_search_available = search_tool_enabled(turn_context);
-    let request_user_input_eligible = request_user_input_eligible(turn_context);
-    let environment_mode =
-        EnvironmentSurfaceMode::from_count(step_context.environments.turn_environments.len());
-    let environment_starting = !step_context.environments.starting.is_empty();
+    let environment_starting = step_context.environments.starting().is_some();
 
     ToolExposureIdentity {
         selected_skill_direct_mcp_entrypoints: selected_skill_direct_mcp_entrypoints.to_vec(),
@@ -461,30 +404,20 @@ fn derive_tool_exposure_identity(
         mcp_tool_catalog_revision,
         mcp_resources_available,
         tool_search_available,
-        request_user_input_eligible,
-        collaboration_mode: turn_context.collaboration_mode.mode,
-        environment_mode,
+        request_user_input_eligible: turn_context.supports_interactive_user_input(),
         environment_starting,
-        native_environment_contract: crate::tools::spec_plan::native_environment_contract(
-            step_context,
-        ),
-        windows_shell_guidance: crate::tools::spec_plan::requires_windows_shell_guidance(
-            step_context,
-        ),
+        environment_ready: step_context.environments.primary().is_some(),
         shell_approval_surface: crate::tools::spec_plan::shell_approval_surface(turn_context),
         worker_patch_exposed,
         scoped_read_only_assignment,
     }
 }
 
-pub(super) fn request_user_input_eligible(turn_context: &TurnContext) -> bool {
-    let available_modes = request_user_input_available_modes(turn_context.config.features.get());
-    turn_context.config.experimental_request_user_input_enabled
-        && available_modes.contains(&turn_context.collaboration_mode.mode)
-}
-
 pub(in crate::session) fn agent_surface_stage(sess: &Session, turn_context: &TurnContext) -> AgentSurfaceStage {
-    let spawn_eligible = turn_context.multi_agent_version != MultiAgentVersion::Disabled;
+    let spawn_eligible = !turn_context.session_source.is_non_root_agent();
+    if !spawn_eligible && turn_context.session_source.get_agent_path().is_none() {
+        return AgentSurfaceStage::Prohibited;
+    }
     let control = &sess.services.agent_control;
     agent_surface_stage_from_snapshot(
         spawn_eligible,

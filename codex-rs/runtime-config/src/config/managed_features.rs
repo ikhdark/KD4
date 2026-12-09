@@ -42,36 +42,12 @@ impl ManagedFeatures {
         configured_features: Features,
         feature_requirements: Option<Sourced<FeatureRequirementsToml>>,
     ) -> std::io::Result<Self> {
-        Self::from_configured_with_optional_warnings(
-            configured_features,
-            feature_requirements,
-            /*startup_warnings*/ None,
-        )
-    }
-
-    pub(crate) fn from_configured_with_warnings(
-        configured_features: Features,
-        feature_requirements: Option<Sourced<FeatureRequirementsToml>>,
-        startup_warnings: &mut Vec<String>,
-    ) -> std::io::Result<Self> {
-        Self::from_configured_with_optional_warnings(
-            configured_features,
-            feature_requirements,
-            Some(startup_warnings),
-        )
-    }
-
-    fn from_configured_with_optional_warnings(
-        configured_features: Features,
-        feature_requirements: Option<Sourced<FeatureRequirementsToml>>,
-        startup_warnings: Option<&mut Vec<String>>,
-    ) -> std::io::Result<Self> {
         let (pinned_features, source) = match feature_requirements {
             Some(Sourced {
                 value: feature_requirements,
                 source,
             }) => (
-                parse_feature_requirements(feature_requirements, &source, startup_warnings)?,
+                parse_feature_requirements(feature_requirements, &source)?,
                 Some(source),
             ),
             None => (BTreeMap::new(), None),
@@ -189,45 +165,22 @@ fn feature_requirements_display(feature_requirements: &BTreeMap<Feature, bool>) 
 fn parse_feature_requirements(
     feature_requirements: FeatureRequirementsToml,
     source: &RequirementSource,
-    mut startup_warnings: Option<&mut Vec<String>>,
 ) -> std::io::Result<BTreeMap<Feature, bool>> {
-    let mut pinned_features: BTreeMap<Feature, (String, bool)> = BTreeMap::new();
-    for (key, enabled) in feature_requirements.entries {
-        if let Some(feature) = feature_requirement_for_key(&key) {
-            if let Some((previous_key, previous_enabled)) = pinned_features.get(&feature)
-                && *previous_enabled != enabled
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "Conflicting `features` requirements `{previous_key}={previous_enabled}` and `{key}={enabled}` from {source}"
-                    ),
-                ));
-            }
-            pinned_features.insert(feature, (key, enabled));
-            continue;
-        }
-
-        push_feature_requirement_warning(
-            &mut startup_warnings,
-            format!("Ignoring unknown `features` requirement `{key}` from {source}"),
-        );
-    }
-
-    Ok(pinned_features
+    feature_requirements
+        .entries
         .into_iter()
-        .map(|(feature, (_, enabled))| (feature, enabled))
-        .collect())
-}
-
-fn push_feature_requirement_warning(
-    startup_warnings: &mut Option<&mut Vec<String>>,
-    message: String,
-) {
-    tracing::warn!(target: "codex_core::config::managed_features", "{message}");
-    if let Some(startup_warnings) = startup_warnings.as_deref_mut() {
-        startup_warnings.push(message);
-    }
+        .map(|(key, enabled)| {
+            let feature = feature_requirement_for_key(&key).ok_or_else(|| {
+                // A mandatory requirement that this build cannot enforce is
+                // not permission to proceed without it.
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Unknown `features` requirement `{key}` from {source}"),
+                )
+            })?;
+            Ok((feature, enabled))
+        })
+        .collect()
 }
 
 fn explicit_feature_settings_in_config(cfg: &ConfigToml) -> Vec<(String, Feature, bool)> {
@@ -255,11 +208,7 @@ pub(crate) fn validate_explicit_feature_settings_in_config_toml(
         return Ok(());
     };
 
-    let pinned_features = parse_feature_requirements(
-        feature_requirements.clone(),
-        source,
-        /*startup_warnings*/ None,
-    )?;
+    let pinned_features = parse_feature_requirements(feature_requirements.clone(), source)?;
     if pinned_features.is_empty() {
         return Ok(());
     }

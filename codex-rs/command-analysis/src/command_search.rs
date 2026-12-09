@@ -7,15 +7,18 @@ use std::time::Duration;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use codex_shell_command::shell_detect::ShellType;
-
 use super::command_preflight::is_rg_program;
 use super::command_preflight::rg_argv_commands;
 use super::command_preflight::rg_option_consumes_next;
 
 /// Classify an attributable search exit without filesystem probes or result reuse.
-pub fn rg_search_no_match_eligible(command: &[String], shell_type: Option<ShellType>) -> bool {
-    let Ok(commands) = rg_argv_commands(command, shell_type) else { return false };
+pub fn rg_search_no_match_eligible(command: &[String], shell_wrapper_is_owned: bool) -> bool {
+    // Explicit shell argv keeps the shell's exit status. Only an actual rg
+    // process or an owned PowerShell wrapper can attribute exit 1 to rg.
+    if !shell_wrapper_is_owned && !command.first().is_some_and(|program| is_rg_program(program)) {
+        return false;
+    }
+    let Ok(commands) = rg_argv_commands(command) else { return false };
     let [argv] = commands.as_slice() else { return false };
     if !argv.first().is_some_and(|program| is_rg_program(program)) { return false; }
     let roles = RgArgumentRoles::parse(argv);

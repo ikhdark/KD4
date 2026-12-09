@@ -14,6 +14,7 @@ use super::BackendRequestError;
 use super::BackendWorkspaceMessage;
 use super::BackendWorkspaceMessageType;
 use super::BackendWorkspaceMessagesResponse;
+use super::CLIENT_ID;
 use super::CODEX_OPEN_APP_URL;
 use super::CancelLoginAccountParams;
 use super::CancelLoginAccountResponse;
@@ -26,7 +27,6 @@ use super::ConfigManager;
 use super::config_errors::ConfigLoadResultExt;
 use super::ConnectionRequestId;
 use super::Duration;
-use super::ForcedLoginMethod;
 use super::GetAccountParams;
 use super::GetAccountRateLimitsResponse;
 use super::GetAccountResponse;
@@ -39,7 +39,6 @@ use super::IoError;
 use super::JSONRPCErrorError;
 use super::LoginAccountParams;
 use super::LoginAccountResponse;
-use super::LoginApiKeyParams;
 use super::LoginAppBrand;
 use super::LoginServerOptions;
 use super::LoginSuccessPage;
@@ -61,14 +60,11 @@ use super::WorkspaceMessageType;
 use super::create_model_provider;
 use super::internal_error;
 use super::invalid_request;
-use super::login_with_api_key;
-use super::oauth_client_id;
 use super::oneshot;
 use super::prepare_device_code_login;
 use super::request_device_code;
 use super::run_login_server_async;
 use super::warn;
-use crate::external_auth::ExternalAuthBridge;
 use chrono::DateTime;
 
 mod rate_limit_resets;
@@ -325,19 +321,6 @@ impl AccountRequestProcessor {
         Self::cancel_active_login_locked(&mut guard).await;
     }
 
-    pub(crate) async fn clear_external_auth(&self) {
-        self.auth_manager.clear_external_auth();
-        let plugins_manager = self.thread_manager.plugins_manager();
-        let auth_mode_changed =
-            plugins_manager.set_auth_mode(self.auth_manager.get_api_auth_mode());
-        let remote_plugins_changed = Self::invalidate_account_plugin_caches(&plugins_manager).await;
-        if auth_mode_changed || remote_plugins_changed {
-            Self::spawn_effective_plugins_changed_task(
-                Arc::clone(&self.thread_manager),
-                self.config_manager.clone(),
-            );
-        }
-    }
 
     async fn invalidate_account_plugin_caches(
         manager: &Arc<codex_core_plugins::PluginsManager>,
@@ -361,7 +344,7 @@ impl AccountRequestProcessor {
         AccountUpdatedNotification {
             auth_mode: auth
                 .as_ref()
-                .map(CodexAuth::api_auth_mode)
+                .map(CodexAuth::auth_mode)
                 .map(AuthMode::from),
             plan_type: auth.as_ref().and_then(CodexAuth::account_plan_type),
         }
@@ -374,7 +357,7 @@ impl AccountRequestProcessor {
     ) {
         let plugins_manager = thread_manager.plugins_manager();
         let auth_mode_changed =
-            plugins_manager.set_auth_mode(auth.as_ref().map(CodexAuth::api_auth_mode));
+            plugins_manager.set_auth_mode(auth.as_ref().map(CodexAuth::auth_mode));
         let remote_plugins_changed = Self::invalidate_account_plugin_caches(&plugins_manager).await;
         if auth_mode_changed || remote_plugins_changed {
             Self::spawn_effective_plugins_changed_task(
@@ -429,10 +412,6 @@ impl AccountRequestProcessor {
         params: LoginAccountParams,
     ) -> Result<(), JSONRPCErrorError> {
         match params {
-            LoginAccountParams::ApiKey { api_key } => {
-                self.login_api_key_v2(request_id, LoginApiKeyParams { api_key })
-                    .await;
-            }
             LoginAccountParams::Chatgpt {
                 app_brand,
                 codex_streamlined_login,
@@ -458,100 +437,14 @@ impl AccountRequestProcessor {
             LoginAccountParams::ChatgptDeviceCode => {
                 self.login_chatgpt_device_code_v2(request_id).await;
             }
-            LoginAccountParams::ChatgptAuthTokens {
-                access_token,
-                chatgpt_account_id,
-                chatgpt_plan_type,
-            } => {
-                self.login_chatgpt_auth_tokens(
-                    request_id,
-                    access_token,
-                    chatgpt_account_id,
-                    chatgpt_plan_type,
-                )
-                .await;
-            }
         }
         Ok(())
     }
 
-    fn external_auth_active_error(&self) -> JSONRPCErrorError {
-        invalid_request(
-            "External auth is active. Use account/login/start (chatgptAuthTokens) to update it or account/logout to clear it.",
-        )
-    }
-
-    async fn login_api_key_common(
-        &self,
-        params: &LoginApiKeyParams,
-    ) -> std::result::Result<(), JSONRPCErrorError> {
-        let config = self.current_config().await?;
-        let mut guard = Arc::clone(&self.active_login).lock_owned().await;
-        if self.auth_manager.is_external_chatgpt_auth_active() {
-            return Err(self.external_auth_active_error());
-        }
-
-        if !self.auth_manager.is_login_method_allowed(ForcedLoginMethod::Api) {
-            return Err(invalid_request(
-                "API key login is disabled. Use ChatGPT login instead.",
-            ));
-        }
-        Self::cancel_active_login_locked(&mut guard).await;
-
-        let processor = self.clone();
-        let api_key = params.api_key.clone();
-        // The detached owner retains the transition lock if the caller is
-        // cancelled. A blocking credential writer must settle before logout or
-        // another login can acquire this lock.
-        tokio::spawn(async move {
-            let home = config.codex_home.clone();
-            let store_mode = config.cli_auth_credentials_store_mode;
-            let keyring_backend = config.auth_keyring_backend_kind();
-            tokio::task::spawn_blocking(move || {
-                login_with_api_key(&home, &api_key, store_mode, keyring_backend)
-            })
-            .await
-            .map_err(|err| internal_error(format!("api key persistence task failed: {err}")))?
-            .map_err(|err| internal_error(format!("failed to save api key: {err}")))?;
-            Self::publish_saved_login(&processor.auth_manager, AuthMode::ApiKey)
-                .await
-                .map_err(internal_error)?;
-            processor.config_manager
-                .complete_auth_transition(
-                    processor.auth_manager.clone(),
-                    config.chatgpt_base_url.clone(),
-                    config.http_client_factory(),
-                )
-                .await;
-            drop(guard);
-            Ok(())
-        })
-        .await
-        .map_err(|err| internal_error(format!("api key login task failed: {err}")))?
-    }
-
-    async fn login_api_key_v2(&self, request_id: ConnectionRequestId, params: LoginApiKeyParams) {
-        let result = self
-            .login_api_key_common(&params)
-            .await
-            .map(|()| LoginAccountResponse::ApiKey {});
-        let logged_in = result.is_ok();
-        self.outgoing.send_result(request_id, result).await;
-
-        if logged_in {
-            self.send_login_success_notifications(/*login_id*/ None)
-                .await;
-        }
-    }
-
     fn validate_chatgpt_login(&self) -> Result<(), JSONRPCErrorError> {
-        if self.auth_manager.is_external_chatgpt_auth_active() {
-            return Err(self.external_auth_active_error());
-        }
-
-        if !self.auth_manager.is_login_method_allowed(ForcedLoginMethod::Chatgpt) {
+        if !self.auth_manager.is_chatgpt_login_allowed() {
             return Err(invalid_request(
-                "ChatGPT login is disabled. Use API key login instead.",
+                "Authentication requirements do not permit ChatGPT login.",
             ));
         }
         Ok(())
@@ -572,10 +465,8 @@ impl AccountRequestProcessor {
             login_success_page,
             ..LoginServerOptions::new(
                 config.codex_home.to_path_buf(),
-                oauth_client_id(),
+                CLIENT_ID.to_string(),
                 self.auth_manager.effective_chatgpt_workspaces(),
-                config.cli_auth_credentials_store_mode,
-                config.auth_keyring_backend_kind(),
                 config.auth_route_config(),
             )
         };
@@ -859,111 +750,6 @@ impl AccountRequestProcessor {
         Ok(CancelLoginAccountResponse { status })
     }
 
-    async fn login_chatgpt_auth_tokens(
-        &self,
-        request_id: ConnectionRequestId,
-        access_token: String,
-        chatgpt_account_id: String,
-        chatgpt_plan_type: Option<String>,
-    ) {
-        let result = self
-            .login_chatgpt_auth_tokens_response(
-                request_id.connection_id,
-                access_token,
-                chatgpt_account_id,
-                chatgpt_plan_type,
-            )
-            .await;
-        let logged_in = result.is_ok();
-        self.outgoing.send_result(request_id, result).await;
-
-        if logged_in {
-            self.send_login_success_notifications(/*login_id*/ None)
-                .await;
-        }
-    }
-
-    async fn login_chatgpt_auth_tokens_response(
-        &self,
-        owner: crate::transport::ConnectionId,
-        access_token: String,
-        chatgpt_account_id: String,
-        chatgpt_plan_type: Option<String>,
-    ) -> Result<LoginAccountResponse, JSONRPCErrorError> {
-        let config = self.current_config().await?;
-        if !self.auth_manager.is_login_method_allowed(ForcedLoginMethod::Chatgpt) {
-            return Err(invalid_request(
-                "External ChatGPT auth is disabled. Use API key login instead.",
-            ));
-        }
-
-        if let Some(expected_workspaces) = self.auth_manager.effective_chatgpt_workspaces()
-            && !expected_workspaces.contains(&chatgpt_account_id)
-        {
-            return Err(invalid_request(format!(
-                "External auth must use one of workspace(s) {expected_workspaces:?}, but received {chatgpt_account_id:?}.",
-            )));
-        }
-
-        let auth = tokio::task::spawn_blocking(move || {
-            CodexAuth::from_external_chatgpt_tokens(
-                &access_token,
-                &chatgpt_account_id,
-                chatgpt_plan_type.as_deref(),
-            )
-        })
-        .await
-        .map_err(|err| internal_error(format!("external auth validation task failed: {err}")))?
-        .map_err(|err| internal_error(format!("failed to set external auth: {err}")))?;
-        // Replace an active login only after the new credentials pass validation.
-        let mut guard = Arc::clone(&self.active_login).lock_owned().await;
-        Self::cancel_active_login_locked(&mut guard).await;
-        let processor = self.clone();
-        tokio::spawn(async move {
-            processor.auth_manager
-                .set_external_auth(Arc::new(ExternalAuthBridge::new(
-                    Arc::clone(&processor.outgoing),
-                    owner,
-                    auth,
-                )))
-                .await
-                .map_err(|err| internal_error(format!("failed to set external auth: {err}")))?;
-            processor.config_manager
-                .complete_auth_transition(
-                    processor.auth_manager.clone(),
-                    config.chatgpt_base_url.clone(),
-                    config.http_client_factory(),
-                )
-                .await;
-            drop(guard);
-            Ok(LoginAccountResponse::ChatgptAuthTokens {})
-        })
-        .await
-        .map_err(|err| internal_error(format!("external login task failed: {err}")))?
-    }
-
-    async fn send_login_success_notifications(&self, login_id: Option<Uuid>) {
-        Self::maybe_refresh_plugin_caches_for_current_config(
-            &self.config_manager,
-            &self.thread_manager,
-            self.auth_manager.auth_cached(),
-        )
-        .await;
-
-        let payload_login_completed = AccountLoginCompletedNotification {
-            login_id: login_id.map(|id| id.to_string()),
-            success: true,
-            error: None,
-        };
-        self.outgoing
-            .send_server_notification(ServerNotification::AccountLoginCompleted(
-                payload_login_completed,
-            ))
-            .await;
-
-        self.send_current_account_updated().await;
-    }
-
     async fn send_current_account_updated(&self) {
         let Some(permit) = self.outgoing.reserve_server_notification().await else { return; };
         let _guard = self.active_login.lock().await;
@@ -1047,7 +833,7 @@ impl AccountRequestProcessor {
             let _guard = active_login.lock().await;
             let auth = thread_manager.auth_manager().auth_cached();
             permit.send(ServerNotification::AccountUpdated(AccountUpdatedNotification {
-                auth_mode: auth.as_ref().map(CodexAuth::api_auth_mode).map(AuthMode::from),
+                auth_mode: auth.as_ref().map(CodexAuth::auth_mode).map(AuthMode::from),
                 plan_type: auth.as_ref().and_then(CodexAuth::account_plan_type),
             }));
         }
@@ -1088,7 +874,7 @@ impl AccountRequestProcessor {
             .await;
 
             Ok(processor.auth_manager.auth_cached().as_ref()
-                .map(CodexAuth::api_auth_mode)
+                .map(CodexAuth::auth_mode)
                 .map(AuthMode::from))
         })
         .await
@@ -1109,9 +895,6 @@ impl AccountRequestProcessor {
     }
 
     async fn refresh_token_if_requested(&self, do_refresh: bool) -> RefreshTokenRequestOutcome {
-        if self.auth_manager.is_external_chatgpt_auth_active() {
-            return RefreshTokenRequestOutcome::NotAttemptedOrSucceeded;
-        }
         if do_refresh && let Err(err) = self.auth_manager.refresh_token().await {
             let failed_reason = err.failed_reason();
             if failed_reason.is_none() {
@@ -1127,7 +910,7 @@ impl AccountRequestProcessor {
         &self,
         params: GetAuthStatusParams,
     ) -> Result<GetAuthStatusResponse, JSONRPCErrorError> {
-        let config = self.current_config().await?;
+        self.current_config().await?;
         let include_token = params.include_token.unwrap_or(false);
         let do_refresh = params.refresh_token.unwrap_or(false);
 
@@ -1135,75 +918,48 @@ impl AccountRequestProcessor {
             .await
             .into_request_result()?;
 
-        // Determine whether auth is required based on the active model provider.
-        // If a custom provider is configured with `requires_openai_auth == false`,
-        // then no auth step is required; otherwise, default to requiring auth.
-        let requires_openai_auth = config.model_provider.requires_openai_auth;
-
-        let auth = if do_refresh || !requires_openai_auth {
+        let auth = if do_refresh {
             self.auth_manager.auth_cached()
         } else {
             self.auth_manager.auth().await
         };
         let auth_epoch = self.account_read_epoch(auth.as_ref())?;
-        let response = if !requires_openai_auth {
-            GetAuthStatusResponse {
+        let response = match auth {
+            Some(auth) => {
+                let auth_mode = AuthMode::from(auth.auth_mode());
+                let project = |auth: &CodexAuth| match auth.get_token() {
+                    Ok(token) if !token.is_empty() => {
+                        let tok = if include_token { Some(token) } else { None };
+                        (Some(auth_mode), tok)
+                    }
+                    Ok(_) => (None, None),
+                    Err(err) => {
+                        tracing::warn!("failed to get token for auth status: {err}");
+                        (None, None)
+                    }
+                };
+                let (reported_auth_method, token_opt) = if include_token {
+                    // A cached identity is still reportable during a load
+                    // failure, but exporting a credential requires a live
+                    // publication under the same auth lock.
+                    self.auth_manager.with_usable_auth(auth_epoch, |current, _, refresh_failed| {
+                        if refresh_failed {
+                            (Some(auth_mode), None)
+                        } else {
+                            project(current)
+                        }
+                    }).unwrap_or((Some(auth_mode), None))
+                } else {
+                    project(&auth)
+                };                GetAuthStatusResponse {
+                    auth_method: reported_auth_method,
+                    auth_token: token_opt,
+                }
+            }
+            None => GetAuthStatusResponse {
                 auth_method: None,
                 auth_token: None,
-                requires_openai_auth: Some(false),
-            }
-        } else {
-            match auth {
-                Some(auth) => {
-                    let auth_mode = AuthMode::from(auth.api_auth_mode());
-                    let (reported_auth_method, token_opt) = if matches!(
-                        auth,
-                        CodexAuth::Headers(_)
-                            | CodexAuth::AgentIdentity(_)
-                            | CodexAuth::PersonalAccessToken(_)
-                    ) {
-                        // This response cannot represent the metadata needed to reuse these
-                        // credentials.
-                        (Some(auth_mode), None)
-                    } else {
-                        let project = |auth: &CodexAuth| match auth.get_token() {
-                            Ok(token) if !token.is_empty() => {
-                                let tok = if include_token { Some(token) } else { None };
-                                (Some(auth_mode), tok)
-                            }
-                            Ok(_) => (None, None),
-                            Err(err) => {
-                                tracing::warn!("failed to get token for auth status: {err}");
-                                (None, None)
-                            }
-                        };
-                        if include_token {
-                            // A cached identity is still reportable during a load
-                            // failure, but exporting a credential requires a live
-                            // publication under the same auth lock.
-                            self.auth_manager.with_usable_auth(auth_epoch, |current, _, refresh_failed| {
-                                if refresh_failed {
-                                    (Some(auth_mode), None)
-                                } else {
-                                    project(current)
-                                }
-                            }).unwrap_or((Some(auth_mode), None))
-                        } else {
-                            project(&auth)
-                        }
-                    };
-                    GetAuthStatusResponse {
-                        auth_method: reported_auth_method,
-                        auth_token: token_opt,
-                        requires_openai_auth: Some(true),
-                    }
-                }
-                None => GetAuthStatusResponse {
-                    auth_method: None,
-                    auth_token: None,
-                    requires_openai_auth: Some(true),
-                },
-            }
+            },
         };
 
         self.finish_account_read(auth_epoch, response)
@@ -1220,17 +976,14 @@ impl AccountRequestProcessor {
             .into_request_result()?;
 
         let config = self.current_config().await?;
-        let provider = create_model_provider(
-            config.model_provider.clone(),
-            Some(self.auth_manager.clone()),
-        );
+        let provider = create_model_provider(Some(self.auth_manager.clone()));
         let auth_epoch = self.account_read_epoch(self.auth_manager.auth_cached().as_ref())?;
         let account_state = match provider.account_state() {
             Ok(account_state) => account_state,
             Err(err) => return Err(invalid_request(err.to_string())),
         };
-        let account = account_state.account.map(Account::from);
-        let workspace_routing = if matches!(account, Some(Account::Chatgpt { .. })) {
+        let account = account_state.map(Account::from);
+        let workspace_routing = if account.is_some() {
             self.workspace_routing(&config).await
         } else {
             None
@@ -1238,7 +991,6 @@ impl AccountRequestProcessor {
 
         self.finish_account_read(auth_epoch, GetAccountResponse {
             account,
-            requires_openai_auth: account_state.requires_openai_auth,
             workspace_routing,
         })
     }
@@ -1252,12 +1004,6 @@ impl AccountRequestProcessor {
                 "codex account authentication required to read rate limits",
             ));
         };
-
-        if !auth.uses_codex_backend() {
-            return Err(invalid_request(
-                "chatgpt authentication required to read rate limits",
-            ));
-        }
 
         let client = self.backend_client_for_auth(&auth, &config)
             .with_request_timeout(ACCOUNT_BACKEND_REQUEST_TIMEOUT);
@@ -1333,12 +1079,6 @@ impl AccountRequestProcessor {
             ));
         };
 
-        if !auth.uses_codex_backend() {
-            return Err(invalid_request(
-                "chatgpt authentication required to read token usage",
-            ));
-        }
-
         let client = self.backend_client_for_auth(&auth, &config);
         let auth_epoch = self.account_read_epoch(Some(&auth))?;
         let profile = tokio::time::timeout(
@@ -1360,12 +1100,6 @@ impl AccountRequestProcessor {
                 "codex account authentication required to read workspace messages",
             ));
         };
-
-        if !auth.uses_codex_backend() {
-            return Err(invalid_request(
-                "chatgpt authentication required to read workspace messages",
-            ));
-        }
 
         let client = self.backend_client_for_auth(&auth, &config);
         let auth_epoch = self.account_read_epoch(Some(&auth))?;
@@ -1463,12 +1197,6 @@ impl AccountRequestProcessor {
                 "codex account authentication required to notify workspace owner",
             ));
         };
-
-        if !auth.uses_codex_backend() {
-            return Err(invalid_request(
-                "chatgpt authentication required to notify workspace owner",
-            ));
-        }
 
         let client = self.backend_client_for_auth(&auth, &config)
             .with_request_timeout(ACCOUNT_BACKEND_REQUEST_TIMEOUT);

@@ -588,8 +588,7 @@ pub(crate) struct EnabledToolCatalog {
     namespace_aliases: BTreeMap<(String, String), usize>,
     by_global_name: HashMap<String, usize>,
     by_requested_name: HashMap<String, Option<usize>>,
-    operation_routes: HashMap<usize, BTreeMap<String, usize>>,
-    compatibility_tools: HashSet<usize>,
+    operation_semantics: HashMap<usize, BTreeMap<String, ToolName>>,
     read_file_full_snapshot: bool,
     input_bytes: usize,
 }
@@ -623,7 +622,17 @@ impl EnabledToolCatalog {
             definitions
                 .iter()
                 .map(|definition| EnabledToolMetadata {
-                    global_name: normalize_code_mode_identifier(&definition.name),
+                    global_name: match &definition.tool_name.namespace {
+                        Some(namespace)
+                            if definition.name == format!("{namespace}.{}", definition.tool_name.name)
+                                && normalize_code_mode_identifier(namespace) == *namespace
+                                && normalize_code_mode_identifier(&definition.tool_name.name)
+                                    == definition.tool_name.name =>
+                        {
+                            definition.name.clone()
+                        }
+                        _ => normalize_code_mode_identifier(&definition.name),
+                    },
                     tool_name: definition.tool_name.clone(),
                     description: Arc::clone(&definition.description),
                     namespace_description: definition.namespace_description.clone(),
@@ -634,7 +643,7 @@ impl EnabledToolCatalog {
                 })
                 .collect(),
         )?;
-        catalog.configure_native_routes(definitions)?;
+        catalog.configure_operation_semantics(definitions)?;
         // A newer host can serve an older CLI. Use the admitted producer's
         // argument schema, not the host's release or a rejected probe call.
         catalog.read_file_full_snapshot = definitions.iter().any(|definition| {
@@ -648,82 +657,75 @@ impl EnabledToolCatalog {
         Ok(catalog)
     }
 
-    fn configure_native_routes(
+    fn configure_operation_semantics(
         &mut self,
         definitions: &[codex_code_mode_protocol::ToolDefinition],
     ) -> Result<(), String> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Policy {
-            #[serde(default)]
-            compatibility: bool,
-            #[serde(default)]
             operations: BTreeMap<String, ToolName>,
         }
+
         for (index, definition) in definitions.iter().enumerate() {
-            let Some(annotation) = definition.input_schema.as_ref()
-                .and_then(|schema| schema.get("x-codex-native-routing-v1")) else { continue; };
+            let Some(annotation) = definition
+                .input_schema
+                .as_ref()
+                .and_then(|schema| schema.get("x-codex-native-routing-v1"))
+            else {
+                continue;
+            };
             let policy: Policy = serde_json::from_value(annotation.clone())
                 .map_err(|error| format!("invalid native catalog policy: {error}"))?;
             self.input_bytes = self.input_bytes
                 .saturating_add(annotation.to_string().len())
                 .saturating_add(std::mem::size_of::<Policy>());
-            if policy.compatibility {
-                self.compatibility_tools.insert(index);
+            if policy.operations.is_empty() {
+                continue;
             }
-            if policy.operations.is_empty() { continue; }
             if definition.kind != CodeModeToolKind::Function {
                 return Err("native operation groups must be function tools".into());
             }
-            let mut routes = BTreeMap::new();
-            for (operation, name) in policy.operations {
-                let target = self.tools.iter().position(|tool| tool.tool_name == name)
-                    .ok_or_else(|| format!("native operation target {name} is unavailable"))?;
-                if target == index || name.namespace != definition.tool_name.namespace
-                    || self.tools[target].kind != CodeModeToolKind::Function
+            for (operation, name) in &policy.operations {
+                if name == &definition.tool_name || name.namespace != definition.tool_name.namespace
                 {
-                    return Err("native operation target has an incompatible identity or kind".into());
+                    return Err("native operation has an incompatible semantic identity".into());
                 }
-                self.input_bytes = self.input_bytes.saturating_add(operation.len())
-                    .saturating_add(std::mem::size_of::<(String, usize)>());
-                routes.insert(operation, target);
+                self.input_bytes = self.input_bytes
+                    .saturating_add(operation.len())
+                    .saturating_add(name.name.len())
+                    .saturating_add(name.namespace.as_ref().map_or(0, String::len))
+                    .saturating_add(std::mem::size_of::<(String, ToolName)>());
             }
-            self.operation_routes.insert(index, routes);
-        }
-        if self.operation_routes.values().any(|routes| {
-            routes.values().any(|target| self.operation_routes.contains_key(target))
-        }) {
-            return Err("nested native operation groups are not supported".into());
+            // The operation owner is metadata, not a callable catalog entry.
+            self.operation_semantics.insert(index, policy.operations);
         }
         Ok(())
     }
 
-    fn is_advertised(&self, index: usize) -> bool {
-        !self.compatibility_tools.contains(&index)
-    }
-
-    fn resolve_operation(
-        &self,
+    fn operation_semantics<'a>(
+        &'a self,
         index: usize,
-        input: Option<JsonValue>,
-    ) -> Result<(usize, Option<JsonValue>), String> {
-        let Some(routes) = self.operation_routes.get(&index) else { return Ok((index, input)); };
-        let Some(JsonValue::Object(mut fields)) = input else {
+        input: Option<&'a JsonValue>,
+    ) -> Result<Option<(&'a ToolName, &'a JsonValue)>, String> {
+        let Some(operations) = self.operation_semantics.get(&index) else {
+            return Ok(None);
+        };
+        let Some(JsonValue::Object(fields)) = input else {
             return Err("native groups require { operation, arguments }".into());
         };
-        let Some(JsonValue::String(operation)) = fields.remove("operation") else {
+        let Some(JsonValue::String(operation)) = fields.get("operation") else {
             return Err("native group operation must be a string".into());
         };
-        let Some(arguments @ JsonValue::Object(_)) = fields.remove("arguments") else {
+        let Some(arguments @ JsonValue::Object(_)) = fields.get("arguments") else {
             return Err("native group arguments must be an object".into());
         };
-        if !fields.is_empty() {
+        if fields.len() != 2 {
             return Err("native groups accept only operation and arguments".into());
         }
-        let target = routes.get(&operation).copied().ok_or_else(|| {
-            format!("native operation {operation:?} is unavailable")
-        })?;
-        Ok((target, Some(arguments)))
+        let name = operations.get(operation)
+            .ok_or_else(|| format!("native operation {operation:?} is unavailable"))?;
+        Ok(Some((name, arguments)))
     }
 
     pub(crate) fn input_bytes(&self) -> usize {
@@ -744,11 +746,16 @@ impl EnabledToolCatalog {
         }
         let mut by_requested_name = HashMap::new();
         for (index, tool) in tools.iter().enumerate() {
-            let mut aliases = vec![tool.global_name.clone(), tool.tool_name.to_string()];
-            if let Some(namespace) = &tool.tool_name.namespace
-                && !namespace.contains('.')
-            {
-                aliases.push(format!("{namespace}.{}", tool.tool_name.name));
+            let mut aliases = vec![tool.global_name.clone()];
+            // Explicit qualified registrations are namespace-only, not a
+            // projection over the generated flat and short aliases.
+            if !tool.global_name.contains('.') {
+                aliases.push(tool.tool_name.to_string());
+                if let Some(namespace) = &tool.tool_name.namespace
+                    && !namespace.contains('.')
+                {
+                    aliases.push(format!("{namespace}.{}", tool.tool_name.name));
+                }
             }
             for alias in aliases {
                 by_requested_name
@@ -761,43 +768,41 @@ impl EnabledToolCatalog {
                     .or_insert(Some(index));
             }
         }
-        let namespace_roots = tools.iter().flat_map(|tool| {
-            tool.tool_name.namespace.as_deref().into_iter().chain(
-                tool.global_name.split_once("__").filter(|(_, member)| !member.contains("__"))
-                    .map(|(namespace, _)| namespace),
-            )
-        }).map(str::to_owned).collect::<HashSet<_>>();
+        let namespace_roots = tools
+            .iter()
+            .filter_map(|tool| tool.tool_name.namespace.as_deref())
+            .collect::<HashSet<_>>();
         let candidates = tools.iter().map(|tool| {
             if tool.tool_name.namespace.is_none()
                 && normalize_code_mode_identifier(&tool.tool_name.name) == tool.tool_name.name
             { return None; }
-            // Only shorten our historical generated alias, never arbitrary
+            // Only shorten the generated canonical name, never arbitrary
             // registration names. A digest prefix is presentation, not identity.
-            if tool.global_name != codex_code_mode_protocol::legacy_code_mode_identifier(&tool.tool_name) {
+            if tool.global_name != codex_code_mode_protocol::canonical_code_mode_identifier(&tool.tool_name) {
                 return None;
             }
             let (prefix, digest) = tool.global_name.rsplit_once("__")?;
             (digest.len() == 64).then(|| format!("{}__{}", &prefix[..prefix.len().min(24)], &digest[..12]))
-                .filter(|alias| !namespace_roots.contains(alias))
+                .filter(|alias| !namespace_roots.contains(alias.as_str()))
         }).collect::<Vec<_>>();
         let short_aliases = admit_short_aliases(&candidates, &by_global_name, &by_requested_name);
         for (index, alias) in short_aliases.iter().enumerate() {
             if let Some(alias) = alias { by_requested_name.insert(alias.clone(), Some(index)); }
         }
-        // Discovery and installation must admit precisely the same paths,
-        // including collisions between registered identities and legacy names.
+        // Discovery and installation share the same registered namespace paths.
+        // A separator inside a flat name does not create a namespace.
         let mut aliases = BTreeMap::new();
         for (index, tool) in tools.iter().enumerate() {
-            let legacy = tool.global_name.split_once("__")
-                .filter(|(_, member)| !member.contains("__"));
-            let registered = tool.tool_name.namespace.as_deref()
-                .map(|namespace| (namespace, tool.tool_name.name.as_str()));
-            for (namespace, member) in legacy.into_iter().chain(registered) {
-                if namespace.is_empty() || member.is_empty() { continue; }
-                aliases.entry((namespace.to_owned(), member.to_owned()))
-                    .and_modify(|owner| { if *owner != Some(index) { *owner = None; } })
-                    .or_insert(Some(index));
+            let member = &tool.tool_name.name;
+            let Some(namespace) = &tool.tool_name.namespace else {
+                continue;
+            };
+            if namespace.is_empty() || member.is_empty() {
+                continue;
             }
+            aliases.entry((namespace.clone(), member.clone()))
+                .and_modify(|owner| { if *owner != Some(index) { *owner = None; } })
+                .or_insert(Some(index));
         }
         let namespace_aliases = aliases.into_iter().filter_map(|((namespace, member), owner)| {
             owner.filter(|_| !by_global_name.contains_key(&namespace))
@@ -811,7 +816,13 @@ impl EnabledToolCatalog {
                 let safe = |name: &str| !name.is_empty()
                     && normalize_code_mode_identifier(name) == name;
                 let qualified = format!("{namespace}.{member}");
-                if safe(namespace) && safe(member)
+                if tool.global_name == qualified
+                    && (namespace_aliases.get(&(namespace.clone(), member.clone())) != Some(&index)
+                        || by_requested_name.get(&qualified) != Some(&Some(index)))
+                {
+                    return Err(format!("code mode namespace identity collision: {qualified}"));
+                }
+                if tool.global_name != qualified && safe(namespace) && safe(member)
                     && short_aliases[index].as_ref().is_none_or(|alias| qualified.len() <= alias.len())
                     && namespace_aliases.get(&(namespace.clone(), member.clone())) == Some(&index)
                     && by_requested_name.get(&qualified) == Some(&Some(index))
@@ -869,8 +880,7 @@ impl EnabledToolCatalog {
             namespace_aliases,
             by_global_name,
             by_requested_name,
-            operation_routes: HashMap::new(),
-            compatibility_tools: HashSet::new(),
+            operation_semantics: HashMap::new(),
             read_file_full_snapshot: false,
             input_bytes,
         })
@@ -900,16 +910,21 @@ impl EnabledToolCatalog {
 
     /// `resolve_tool` also accepts the spellings scripts copy from call sites
     /// (`tools.x`) and provider namespaces (`functions.x`), and the bare local
-    /// name harness text uses for a namespaced tool (`get_agent_task`) when
+    /// name a provider uses for a namespaced tool when
     /// exactly one tool has it. Registered and ambiguous identities keep their
     /// exact meaning.
     fn script_resolution<'a>(&self, requested_name: &'a str) -> ScriptToolResolution<'a> {
         let name = if self.by_requested_name.contains_key(requested_name) {
             requested_name
         } else {
-            ["tools.", "functions."]
-                .into_iter()
-                .find_map(|prefix| requested_name.strip_prefix(prefix))
+            requested_name
+                .strip_prefix("tools.")
+                .or_else(|| {
+                    requested_name.strip_prefix("functions.").filter(|name| {
+                        !self.resolve_requested_name(name)
+                            .is_some_and(|index| self.tools[index].global_name.contains('.'))
+                    })
+                })
                 .unwrap_or(requested_name)
         };
         match self.by_requested_name.get(name) {
@@ -921,7 +936,7 @@ impl EnabledToolCatalog {
             .tools
             .iter()
             .enumerate()
-            .filter(|(_, tool)| tool.tool_name.name == name)
+            .filter(|(_, tool)| !tool.global_name.contains('.') && tool.tool_name.name == name)
             .map(|(index, _)| index);
         match (local_matches.next(), local_matches.next()) {
             (Some(index), None) => ScriptToolResolution::Resolved(index),
@@ -945,10 +960,10 @@ impl EnabledToolCatalog {
             Some(ScriptToolResolution::Ambiguous { name, registered }) => {
                 let matches = self.tools.iter().filter(|tool| {
                     if !registered {
-                        return tool.tool_name.name == name;
+                        return !tool.global_name.contains('.') && tool.tool_name.name == name;
                     }
                     tool.global_name == name
-                        || tool.tool_name.to_string() == name
+                        || (!tool.global_name.contains('.') && tool.tool_name.to_string() == name)
                         || name.split_once('.').is_some_and(|(namespace, local_name)| {
                             tool.tool_name.namespace.as_deref() == Some(namespace)
                                 && tool.tool_name.name == local_name
@@ -990,6 +1005,7 @@ pub(super) struct RuntimeState {
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     causal: causal::Capture,
     monotonic_origin: std::time::Instant,
+    // The stored identity selects the local projection, not the wire callable.
     pending_tool_calls: HashMap<String, (v8::Global<v8::PromiseResolver>, ToolName)>,
     graph_observations: HashMap<String, codex_protocol::timing::observations::Span>,
     output_projector: v8::Global<v8::Function>,

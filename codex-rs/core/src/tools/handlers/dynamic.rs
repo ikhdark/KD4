@@ -18,6 +18,7 @@ use base64::read::DecoderReader;
 use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem;
 use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
+use codex_protocol::dynamic_tools::DynamicToolOutcome;
 use codex_protocol::dynamic_tools::DynamicToolResponse;
 use codex_protocol::items::DynamicToolCallItem;
 use codex_protocol::items::DynamicToolCallStatus;
@@ -569,93 +570,49 @@ async fn request_dynamic_tool(
         () = cancellation_token.cancelled() => None,
         recorded = &mut append => Some(recorded),
     };
-    let canonical_start = if recorded.is_some() {
+    // A pending send is cancellable. Channel acceptance and recording its
+    // receipt have no suspension point between them.
+    let acceptance = if recorded.is_some() {
         tokio::select! {
             biased;
             () = cancellation_token.cancelled() => None,
-            start = session.dispatch_dynamic_tool_canonical_start(turn_context, start_event) => Some(start),
+            accepted = session.dispatch_dynamic_tool_start(turn_context, start_event) => Some(accepted),
         }
     } else {
         None
     };
-    let mut early_response = None;
-    let mut pending_legacy = None;
-    let legacy_dispatch_possible = canonical_start.is_some();
-    let (canonical_accepted, legacy_accepted, dispatch_finished) =
-        if let Some((canonical_accepted, legacy_events)) = canonical_start {
-            let legacy_session = Arc::clone(session);
-            let legacy_turn = Arc::clone(turn_context);
-            let mut legacy = Box::pin(async move {
-                legacy_session.dispatch_dynamic_tool_legacy_start(&legacy_turn, legacy_events).await
-            });
-            let (legacy_accepted, dispatch_finished) = tokio::select! {
-                biased;
-                response = &mut rx_response, if canonical_accepted => {
-                    early_response = Some(response.ok());
-                    if early_response.as_ref().is_some_and(Option::is_some) {
-                        pending_legacy = Some(legacy);
-                    }
-                    (false, false)
-                }
-                () = cancellation_token.cancelled() => (false, false),
-                accepted = &mut legacy => (accepted, true),
-            };
-            (canonical_accepted, legacy_accepted, dispatch_finished)
-        } else {
-            (false, false, false)
-        };
-    let returned_before_legacy = pending_legacy.is_some();
-    let dispatched = canonical_accepted || legacy_accepted;
-    let response = if !dispatched {
-        None
-    } else if let Some(response) = early_response {
-        response
-    } else {
+    let dispatched = acceptance == Some(true);
+    let outcome = if dispatched {
         tokio::select! {
             biased;
             response = &mut rx_response => response.ok(),
             () = cancellation_token.cancelled() => None,
         }
+    } else {
+        None
     };
-
-    let missing_response = match (canonical_accepted, legacy_accepted, dispatch_finished) {
-        (true, true, _) => {
-            "dynamic tool call was cancelled or disconnected after dispatch; completion unknown; inspect before retrying"
-        }
-        (true, false, _) => {
-            "dynamic tool canonical start was accepted but the legacy request was not; completion unknown; inspect before retrying"
-        }
-        (false, true, _) => {
-            "dynamic tool legacy request was accepted but the canonical start was not; completion unknown; inspect before retrying"
-        }
-        (false, false, true) => "dynamic tool start was rejected by the event channel; not dispatched",
-        (false, false, false) if legacy_dispatch_possible => {
-            "dynamic tool dispatch was interrupted without an acceptance receipt; completion unknown; inspect before retrying"
-        }
-        (false, false, false) => "dynamic tool call was cancelled before dispatch; not dispatched",
+    let (response, missing_response) = match outcome {
+        Some(DynamicToolOutcome::Completed(response)) => (Some(response), String::new()),
+        Some(DynamicToolOutcome::Unknown { message }) => (None, message),
+        None => (None, match acceptance {
+            Some(true) => "dynamic tool call was cancelled or disconnected after dispatch; completion unknown; inspect before retrying",
+            Some(false) => "dynamic tool start was rejected by the event channel; not dispatched",
+            None => "dynamic tool call was cancelled before dispatch; not dispatched",
+        }.to_string()),
     };
-    let missing_failure = || {
-        if dispatched {
-            failure(
-                ToolFailure::new(ToolFailureCode::UncertainEffects, missing_response),
-                "response_missing_after_dispatch",
-            )
-        } else if dispatch_finished {
-            failure(
-                dynamic_not_admitted(ToolFailureCode::Failed, missing_response),
-                "start_rejected",
-            )
-        } else if legacy_dispatch_possible {
-            failure(
-                ToolFailure::new(ToolFailureCode::Cancelled, missing_response),
-                "start_interrupted",
-            )
-        } else {
-            failure(
-                dynamic_not_admitted(ToolFailureCode::Cancelled, missing_response),
-                "cancelled_before_dispatch",
-            )
-        }
+    let missing_failure = || match acceptance {
+        Some(true) => failure(
+            ToolFailure::new(ToolFailureCode::UncertainEffects, missing_response.clone()),
+            "response_missing_after_dispatch",
+        ),
+        Some(false) => failure(
+            dynamic_not_admitted(ToolFailureCode::Failed, &missing_response),
+            "start_rejected",
+        ),
+        None => failure(
+            dynamic_not_admitted(ToolFailureCode::Cancelled, &missing_response),
+            "cancelled_before_dispatch",
+        ),
     };
     let response = match response {
         Some(response) => {
@@ -691,10 +648,14 @@ async fn request_dynamic_tool(
             namespace,
             tool,
             arguments,
-            status: DynamicToolCallStatus::Failed,
-            content_items: Some(Vec::new()),
-            success: Some(false),
-            error: Some(missing_response.to_string()),
+            status: match acceptance {
+                Some(true) => DynamicToolCallStatus::Unknown,
+                Some(false) => DynamicToolCallStatus::Failed,
+                None => DynamicToolCallStatus::Cancelled,
+            },
+            content_items: None,
+            success: None,
+            error: Some(missing_response.clone()),
             duration: Some(started_at.elapsed()),
         },
     };
@@ -711,14 +672,8 @@ async fn request_dynamic_tool(
     let terminal_turn = Arc::clone(turn_context);
     let mut terminal = session.terminal_tasks.spawn(async move {
         let item = TurnItem::DynamicToolCall(item);
-        if let Some(legacy_start) = pending_legacy {
-            terminal_session
-                .emit_dynamic_completion_after_legacy_start(&terminal_turn, item, legacy_start)
-                .await;
-        } else if dispatched {
-            terminal_session
-                .emit_turn_item_completed_with_legacy_events(&terminal_turn, item, legacy_accepted)
-                .await;
+        if dispatched {
+            terminal_session.emit_turn_item_completed(&terminal_turn, item).await;
         } else if recorded == Some(true) || (recorded.is_none() && append.await) {
             // If cancellation won during ordered append, settle that same
             // future here. It may already own a writer admission. Do not
@@ -728,23 +683,20 @@ async fn request_dynamic_tool(
                 .await;
         }
     });
-    if !returned_before_legacy {
-        // Bound only the observation. Dropping the join handle detaches the one
-        // tracked publisher without interrupting persistence or either event path.
-        tokio::select! {
-            result = tokio::time::timeout(std::time::Duration::from_secs(30), &mut terminal) => {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::warn!(call_id = %event_id, %error, "dynamic tool completion publisher failed");
-                    }
-                    Err(_) => {
-                        tracing::warn!(call_id = %event_id, "dynamic tool completion observation timed out; publication remains owned");
-                    }
+    // Bound observation only; the tracked publisher remains the sole owner.
+    tokio::select! {
+        result = tokio::time::timeout(std::time::Duration::from_secs(30), &mut terminal) => {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(call_id = %event_id, %error, "dynamic tool completion publisher failed");
+                }
+                Err(_) => {
+                    tracing::warn!(call_id = %event_id, "dynamic tool completion observation timed out; publication remains owned");
                 }
             }
-            _ = cancellation_token.cancelled() => {},
         }
+        _ = cancellation_token.cancelled() => {},
     }
 
     response.ok_or_else(missing_failure)

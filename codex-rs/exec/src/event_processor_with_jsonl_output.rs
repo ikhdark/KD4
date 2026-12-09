@@ -13,11 +13,10 @@ use codex_app_server_protocol::PatchApplyStatus;
 use codex_app_server_protocol::PatchChangeKind;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::WebSearchAction as AppServerWebSearchAction;
 use codex_app_server_protocol::ThreadTokenUsage;
 use codex_app_server_protocol::TurnStatus;
-use codex_app_server_protocol::WebSearchAction as AppServerWebSearchAction;
 use codex_core::config::Config;
-use codex_protocol::models::WebSearchAction;
 use codex_protocol::protocol::SessionConfiguredEvent;
 
 pub use crate::event_processor::CodexStatus;
@@ -64,6 +63,7 @@ use crate::exec_events::TurnCompletedEvent;
 use crate::exec_events::TurnFailedEvent;
 use crate::exec_events::TurnStartedEvent;
 use crate::exec_events::Usage;
+use crate::exec_events::WebSearchAction;
 use crate::exec_events::WebSearchItem;
 
 pub struct EventProcessorWithJsonOutput {
@@ -261,10 +261,7 @@ impl EventProcessorWithJsonOutput {
                 id: make_id(),
                 details: ThreadItemDetails::AgentMessage(AgentMessageItem { text, phase, interruption }),
             }),
-            ThreadItem::Plan { text, .. } => Some(ExecThreadItem {
-                id: make_id(),
-                details: ThreadItemDetails::Plan(crate::exec_events::PlanItem { text }),
-            }),
+            ThreadItem::OmittedTool { .. } => None,
             ThreadItem::Reasoning { summary, .. } => {
                 let text = summary.join("\n");
                 if text.trim().is_empty() {
@@ -337,6 +334,8 @@ impl EventProcessorWithJsonOutput {
                                 DynamicToolCallStatus::InProgress => CodeModeCellStatus::InProgress,
                                 DynamicToolCallStatus::Completed => CodeModeCellStatus::Completed,
                                 DynamicToolCallStatus::Failed => CodeModeCellStatus::Failed,
+                                DynamicToolCallStatus::Cancelled => CodeModeCellStatus::Cancelled,
+                                DynamicToolCallStatus::Unknown => CodeModeCellStatus::Unknown,
                             },
                         },
                         error: error.unwrap_or_default(),
@@ -511,9 +510,9 @@ impl EventProcessorWithJsonOutput {
                     },
                 }),
             }),
-            ThreadItem::ContextCompaction { .. } => Some(ExecThreadItem {
+            ThreadItem::ContextCompaction { status, .. } => Some(ExecThreadItem {
                 id: make_id(),
-                details: ThreadItemDetails::ContextCompaction {},
+                details: ThreadItemDetails::ContextCompaction { status },
             }),
             _ => None,
         }
@@ -552,7 +551,7 @@ impl EventProcessorWithJsonOutput {
 
     fn map_started_item(&mut self, item: ThreadItem) -> Option<ExecThreadItem> {
         match item {
-            ThreadItem::Plan { .. } | ThreadItem::Reasoning { .. } => None,
+            ThreadItem::Reasoning { .. } => None,
             other => {
                 let raw_id = other.id().to_owned();
                 Self::map_item_with_id(other, || self.started_item_id(&raw_id))
@@ -566,7 +565,7 @@ impl EventProcessorWithJsonOutput {
         recovered: bool,
         accepted_receipt_item: bool,
     ) -> Option<ThreadEvent> {
-        if matches!(&item, ThreadItem::Plan { text, .. } if text.is_empty()) {
+        if matches!(&item, ThreadItem::OmittedTool { .. }) {
             return None;
         }
         let raw_id = item.id().to_owned();
@@ -583,23 +582,11 @@ impl EventProcessorWithJsonOutput {
                 ThreadEvent::ItemUpdated(ItemUpdatedEvent { item })
             });
         }
-        let text_like = matches!(&item, ThreadItem::Plan { .. } | ThreadItem::AgentMessage { .. });
-        // Core retries can revise a plan in place. A history snapshot cannot
-        // roll back an observed revision unless the accepted receipt names it.
-        // Agent messages are otherwise immutable once finalized.
+        // A replay without an accepted receipt cannot replace a finalized message.
         if previous.is_some()
-            && ((recovered && text_like && !accepted_receipt_item)
-                || (!recovered && matches!(&item, ThreadItem::AgentMessage { .. })))
+            && matches!(&item, ThreadItem::AgentMessage { .. })
+            && (!recovered || !accepted_receipt_item)
         {
-            return None;
-        }
-        // Check unchanged plan replays before they can reclaim equal rank
-        // from a later plan under a different logical ID.
-        let plan_digest = match &item {
-            ThreadItem::Plan { text, .. } => Some(EvidenceDigest::of_text(text)),
-            _ => None,
-        };
-        if plan_digest.is_some() && previous.is_some_and(|old| old.digest == plan_digest) {
             return None;
         }
         let selected = !recovered && final_message_candidate(&item).is_some();
@@ -607,7 +594,7 @@ impl EventProcessorWithJsonOutput {
             self.streamed_final_message.observe(&item);
         }
         let mut item = Self::map_item_with_id(item, String::new)?;
-        let digest = plan_digest.or_else(|| EvidenceDigest::of_record(&item.details));
+        let digest = EvidenceDigest::of_record(&item.details);
         let updated = previous.is_some();
         if let Some(previous) = previous {
             if digest.is_some() && digest == previous.digest {

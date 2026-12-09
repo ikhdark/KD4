@@ -149,7 +149,6 @@ pub(super) fn deduplicate(source: &[ResponseItem]) -> BTreeMap<usize, Arc<Respon
                     text,
                     &location,
                     is_direct_plan,
-                    is_exec_evidence,
                     is_successful_exec || is_successful_exec_wait,
                 ))
             else {
@@ -439,7 +438,6 @@ impl<'a> IncludedContent<'a> {
         text: &'a str,
         location: &Value,
         is_plan: bool,
-        is_exec_evidence: bool,
         is_code_mode_result: bool,
     ) -> Option<String> {
         if text.len() < MIN_BODY_BYTES {

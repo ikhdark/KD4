@@ -133,345 +133,13 @@
     "AgentPath": {
       "type": "string"
     },
-    "AppBranding": {
-      "description": "App metadata returned by app-list APIs.",
-      "properties": {
-        "category": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "developer": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "isDiscoverableApp": {
-          "type": "boolean"
-        },
-        "privacyPolicy": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "termsOfService": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "website": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "isDiscoverableApp"
-      ],
-      "type": "object"
-    },
-    "AppInfo": {
-      "description": "App metadata returned by app-list APIs.",
-      "properties": {
-        "appMetadata": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AppMetadata"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "branding": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AppBranding"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "description": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "distributionChannel": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "iconAssets": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "iconDarkAssets": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "id": {
-          "type": "string"
-        },
-        "installUrl": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "isAccessible": {
-          "default": false,
-          "type": "boolean"
-        },
-        "isEnabled": {
-          "default": true,
-          "description": "Whether this app is enabled in config.toml. Example: ```toml [apps.bad_app] enabled = false ```",
-          "type": "boolean"
-        },
-        "labels": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "logoUrl": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "logoUrlDark": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "pluginDisplayNames": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "id",
-        "name"
-      ],
-      "type": "object"
-    },
-    "AppListUpdatedNotification": {
-      "description": "Advisory snapshot of the global app catalog, not a page or delta. Thread-scoped lists do not emit this notification. Loading may emit intermediate snapshots, so omission alone does not establish removal. Use a completed `app/list` result to reconcile removals.",
-      "properties": {
-        "data": {
-          "items": {
-            "$ref": "#/definitions/AppInfo"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "data"
-      ],
-      "type": "object"
-    },
-    "AppMetadata": {
-      "properties": {
-        "categories": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "developer": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "firstPartyRequiresInstall": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "firstPartyType": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "review": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AppReview"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "screenshots": {
-          "items": {
-            "$ref": "#/definitions/AppScreenshot"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "seoDescription": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "showInComposerWhenUnlinked": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "subCategories": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "version": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "versionId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "versionNotes": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "AppReview": {
-      "properties": {
-        "status": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "status"
-      ],
-      "type": "object"
-    },
-    "AppScreenshot": {
-      "properties": {
-        "fileId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "url": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "userPrompt": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "userPrompt"
-      ],
-      "type": "object"
-    },
     "AuthMode": {
-      "description": "Authentication mode for OpenAI-backed providers.",
+      "description": "Authentication mode for the Codex backend.",
       "oneOf": [
-        {
-          "description": "OpenAI API key provided by the caller and stored by Codex.",
-          "enum": [
-            "apikey"
-          ],
-          "type": "string"
-        },
         {
           "description": "ChatGPT OAuth managed by Codex (tokens persisted and refreshed by Codex).",
           "enum": [
             "chatgpt"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "[UNSTABLE] FOR OPENAI INTERNAL USE ONLY - DO NOT USE.\n\nChatGPT auth tokens are supplied by an external host app and are only stored in memory. Token refresh must be handled by the external host app.",
-          "enum": [
-            "chatgptAuthTokens"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Backend auth supplied as request headers.",
-          "enum": [
-            "headers"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Programmatic Codex auth backed by a registered Agent Identity.",
-          "enum": [
-            "agentIdentity"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Programmatic Codex auth backed by a personal access token.",
-          "enum": [
-            "personalAccessToken"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Amazon Bedrock bearer token managed by Codex.",
-          "enum": [
-            "bedrockApiKey"
           ],
           "type": "string"
         }
@@ -691,17 +359,6 @@
     },
     "CollabAgentState": {
       "properties": {
-        "completion": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/HistoricalTaskCompletionGate"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Recorded v1 gate result, independent of the execution lifecycle status."
-        },
         "lastAgentMessage": {
           "type": [
             "string",
@@ -1106,6 +763,16 @@
       ],
       "type": "object"
     },
+    "ContextCompactionStatus": {
+      "enum": [
+        "inProgress",
+        "completed",
+        "failed",
+        "cancelled",
+        "unknown"
+      ],
+      "type": "string"
+    },
     "CreditsSnapshot": {
       "properties": {
         "balance": {
@@ -1209,25 +876,11 @@
       "enum": [
         "inProgress",
         "completed",
-        "failed"
+        "failed",
+        "cancelled",
+        "unknown"
       ],
       "type": "string"
-    },
-    "EnvironmentProvenance": {
-      "properties": {
-        "environmentId": {
-          "type": "string"
-        },
-        "ownerId": {
-          "description": "Opaque registration/logical-session identity captured before dispatch.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "environmentId",
-        "ownerId"
-      ],
-      "type": "object"
     },
     "ErrorNotification": {
       "properties": {
@@ -1257,167 +910,6 @@
       "enum": [
         "stdout",
         "stderr"
-      ],
-      "type": "string"
-    },
-    "ExternalAgentConfigImportCompletedNotification": {
-      "description": "Full terminal outcomes; replace any advisory progress for this import ID.",
-      "properties": {
-        "historyPersisted": {
-          "description": "False when durable SQLite history was not confirmed. The outcome may still be recoverable by ID from a pending journal. Omitted otherwise. This does not change the terminal outcomes of the import.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "importId": {
-          "type": "string"
-        },
-        "itemTypeResults": {
-          "items": {
-            "$ref": "#/definitions/ExternalAgentConfigImportTypeResult"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "importId",
-        "itemTypeResults"
-      ],
-      "type": "object"
-    },
-    "ExternalAgentConfigImportItemTypeFailure": {
-      "properties": {
-        "cwd": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "errorType": {
-          "description": "Machine-readable error code when the failure has a specific classification.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "failureStage": {
-          "description": "Machine-readable phase; present even for unclassified errors.",
-          "type": "string"
-        },
-        "itemType": {
-          "$ref": "#/definitions/ExternalAgentConfigMigrationItemType"
-        },
-        "message": {
-          "description": "Human-readable diagnostic; do not parse it to identify the selection.",
-          "type": "string"
-        },
-        "source": {
-          "description": "Source identity within this category (for example a skill name, session path, or plugin key), when the failure applies to one identifiable entry.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "failureStage",
-        "itemType",
-        "message"
-      ],
-      "type": "object"
-    },
-    "ExternalAgentConfigImportItemTypeSuccess": {
-      "properties": {
-        "cwd": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "itemType": {
-          "$ref": "#/definitions/ExternalAgentConfigMigrationItemType"
-        },
-        "source": {
-          "description": "Source identity within this category, when available.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "target": {
-          "description": "Destination identity within this category, when available.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "itemType"
-      ],
-      "type": "object"
-    },
-    "ExternalAgentConfigImportProgressNotification": {
-      "description": "Advisory incremental outcomes for one import. Append received outcomes to progress for the same import ID; this is neither a snapshot nor a replacement for an earlier group of the same type. Progress can be dropped under load. The completion notification contains the full terminal outcomes.",
-      "properties": {
-        "importId": {
-          "type": "string"
-        },
-        "itemTypeResults": {
-          "items": {
-            "$ref": "#/definitions/ExternalAgentConfigImportTypeResult"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "importId",
-        "itemTypeResults"
-      ],
-      "type": "object"
-    },
-    "ExternalAgentConfigImportTypeResult": {
-      "properties": {
-        "failures": {
-          "items": {
-            "$ref": "#/definitions/ExternalAgentConfigImportItemTypeFailure"
-          },
-          "type": "array"
-        },
-        "itemType": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/ExternalAgentConfigMigrationItemType"
-            }
-          ],
-          "description": "Category shared by every outcome in this group."
-        },
-        "successes": {
-          "items": {
-            "$ref": "#/definitions/ExternalAgentConfigImportItemTypeSuccess"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "failures",
-        "itemType",
-        "successes"
-      ],
-      "type": "object"
-    },
-    "ExternalAgentConfigMigrationItemType": {
-      "enum": [
-        "AGENTS_MD",
-        "CONFIG",
-        "SKILLS",
-        "PLUGINS",
-        "MCP_SERVER_CONFIG",
-        "SUBAGENTS",
-        "HOOKS",
-        "COMMANDS",
-        "SESSIONS"
       ],
       "type": "string"
     },
@@ -1887,39 +1379,6 @@
         "delivery",
         "processCleanup",
         "readyToSample"
-      ],
-      "type": "string"
-    },
-    "HistoricalTaskCompletionGate": {
-      "description": "Historical diagnostics, not a live acceptance decision.",
-      "properties": {
-        "evidencePath": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "reasons": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "status": {
-          "$ref": "#/definitions/HistoricalTaskCompletionStatus"
-        }
-      },
-      "required": [
-        "status"
-      ],
-      "type": "object"
-    },
-    "HistoricalTaskCompletionStatus": {
-      "description": "Disposition of the retired v1 task completion gate.",
-      "enum": [
-        "passed",
-        "partial",
-        "blocked"
       ],
       "type": "string"
     },
@@ -2614,41 +2073,6 @@
     "LegacyAppPathString": {
       "type": "string"
     },
-    "McpServerOauthLoginCompletedNotification": {
-      "properties": {
-        "error": {
-          "description": "Diagnostic for this attempt's failure; omitted on success.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "loginId": {
-          "description": "Matches the explicit login response; automatic plugin login has no request ID.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "success": {
-          "type": "boolean"
-        },
-        "threadId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "name",
-        "success"
-      ],
-      "type": "object"
-    },
     "McpServerStartupCompletedNotification": {
       "properties": {
         "cancelled": {
@@ -2703,17 +2127,6 @@
         "error": {
           "type": "string"
         },
-        "failureReason": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/McpServerStartupFailureReason"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Typed reason from this attempt's failed status, when known."
-        },
         "server": {
           "type": "string"
         }
@@ -2723,12 +2136,6 @@
         "server"
       ],
       "type": "object"
-    },
-    "McpServerStartupFailureReason": {
-      "enum": [
-        "reauthenticationRequired"
-      ],
-      "type": "string"
     },
     "McpServerStartupState": {
       "enum": [
@@ -2747,17 +2154,6 @@
             "string",
             "null"
           ]
-        },
-        "failureReason": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/McpServerStartupFailureReason"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Typed reason for the failed state, when known."
         },
         "name": {
           "type": "string"
@@ -3138,30 +2534,6 @@
     },
     "PathUri": {
       "type": "string"
-    },
-    "PlanDeltaNotification": {
-      "description": "Proposed plan streaming deltas for plan items. Clients should not assume concatenated deltas match the completed plan item content.",
-      "properties": {
-        "delta": {
-          "type": "string"
-        },
-        "itemId": {
-          "type": "string"
-        },
-        "threadId": {
-          "type": "string"
-        },
-        "turnId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "delta",
-        "itemId",
-        "threadId",
-        "turnId"
-      ],
-      "type": "object"
     },
     "PlanType": {
       "enum": [
@@ -3829,10 +3201,6 @@
           ],
           "description": "Working directory captured for the thread."
         },
-        "ephemeral": {
-          "description": "Whether the thread is ephemeral and should not be materialized on disk.",
-          "type": "boolean"
-        },
         "forkedFromId": {
           "description": "Source thread id when this thread was created by forking another thread.",
           "type": [
@@ -3851,21 +3219,12 @@
           ],
           "description": "Optional Git metadata captured when the thread was created."
         },
-        "historyMode": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/ThreadHistoryMode"
-            }
-          ],
-          "default": "legacy",
-          "description": "Persisted thread history contract selected when this thread was created. Older servers may omit this field; the compatibility default is `legacy`."
-        },
         "id": {
           "description": "Identifier for this thread. Codex-generated thread IDs are UUIDv7.",
           "type": "string"
         },
         "modelProvider": {
-          "description": "Model provider used for this thread (for example, 'openai').",
+          "description": "Recorded provider provenance for this thread; not a provider selector.",
           "type": "string"
         },
         "name": {
@@ -3960,7 +3319,6 @@
         "cliVersion",
         "createdAt",
         "cwd",
-        "ephemeral",
         "id",
         "modelProvider",
         "preview",
@@ -4012,13 +3370,6 @@
         "threadId"
       ],
       "type": "object"
-    },
-    "ThreadHistoryMode": {
-      "enum": [
-        "legacy",
-        "paginated"
-      ],
-      "type": "string"
     },
     "ThreadId": {
       "type": "string"
@@ -4127,28 +3478,24 @@
           "type": "object"
         },
         {
-          "description": "Proposed plan item content. The completed plan item is authoritative and may not match the concatenation of `PlanDelta` text.",
+          "description": "A historical tool item whose payload was intentionally omitted.",
           "properties": {
             "id": {
               "type": "string"
             },
-            "text": {
-              "type": "string"
-            },
             "type": {
               "enum": [
-                "plan"
+                "omittedTool"
               ],
-              "title": "PlanThreadItemType",
+              "title": "OmittedToolThreadItemType",
               "type": "string"
             }
           },
           "required": [
             "id",
-            "text",
             "type"
           ],
-          "title": "PlanThreadItem",
+          "title": "OmittedToolThreadItem",
           "type": "object"
         },
         {
@@ -4221,16 +3568,6 @@
               "type": [
                 "integer",
                 "null"
-              ]
-            },
-            "environment": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/EnvironmentProvenance"
-                },
-                {
-                  "type": "null"
-                }
               ]
             },
             "executionId": {
@@ -4345,16 +3682,6 @@
               "anyOf": [
                 {
                   "$ref": "#/definitions/FileChangeEffects"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "environment": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/EnvironmentProvenance"
                 },
                 {
                   "type": "null"
@@ -4680,7 +4007,7 @@
               "type": "string"
             },
             "status": {
-              "description": "Absent on historical/hosted items whose terminal outcome was not recorded.",
+              "description": "Lifecycle status of the standalone search.",
               "type": [
                 "string",
                 "null"
@@ -4704,16 +4031,6 @@
         },
         {
           "properties": {
-            "environment": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/EnvironmentProvenance"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
             "id": {
               "type": "string"
             },
@@ -4916,6 +4233,9 @@
                 "null"
               ]
             },
+            "status": {
+              "$ref": "#/definitions/ContextCompactionStatus"
+            },
             "tokensAfter": {
               "description": "Active context tokens after the replacement.",
               "format": "int64",
@@ -4946,6 +4266,7 @@
           },
           "required": [
             "id",
+            "status",
             "type"
           ],
           "title": "ContextCompactionThreadItem",
@@ -6615,19 +5936,12 @@
     "TurnTimingAttemptKind": {
       "enum": [
         "primary",
-        "retry",
-        "fallback"
+        "retry"
       ],
       "type": "string"
     },
     "TurnTimingAttemptKindCounts": {
       "properties": {
-        "fallback": {
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
         "primary": {
           "format": "uint32",
           "maximum": 4294967295,
@@ -6642,7 +5956,6 @@
         }
       },
       "required": [
-        "fallback",
         "primary",
         "retry"
       ],
@@ -6760,7 +6073,6 @@
             }
           ],
           "default": {
-            "fallback": 0,
             "primary": 0,
             "retry": 0
           }
@@ -6788,7 +6100,7 @@
         },
         "continuationAfterTruncationCount": {
           "default": 0,
-          "description": "Tool-result generations immediately following provider-visible output that actually omitted or truncated canonical tool information. Temporal succession only: this does not establish an extra generation caused by truncation. Historical causal spelling is accepted on input.",
+          "description": "Tool-result generations immediately following provider-visible output that actually omitted or truncated canonical tool information. Temporal succession only: this does not establish an extra generation caused by truncation.",
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -6896,13 +6208,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "modelFallbackCount": {
-          "description": "Schema 37+: unique fallback entries. A subset of model_retry_count.",
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
         "modelRequestCount": {
           "format": "uint32",
           "maximum": 4294967295,
@@ -6918,7 +6223,7 @@
           "type": "integer"
         },
         "modelRetryCount": {
-          "description": "Schema 37+: unique physical retry/fallback transport entries, not plans.",
+          "description": "Unique physical same-transport retries, not plans.",
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -7247,7 +6552,6 @@
         "clockRegressionCount",
         "invalidTransitionCount",
         "mcpElicitationWaitCount",
-        "modelFallbackCount",
         "modelRequestCount",
         "modelRetryCount",
         "permissionWaitCount",
@@ -7961,7 +7265,6 @@
     "TurnTimingGenerationPurposeCounts": {
       "properties": {
         "artifactContinuation": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -7974,7 +7277,6 @@
           "type": "integer"
         },
         "coordination": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -7987,14 +7289,12 @@
           "type": "integer"
         },
         "implementationDecision": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
         "initialReasoning": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -8007,7 +7307,6 @@
           "type": "integer"
         },
         "terminalCompletionReasoning": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -8027,9 +7326,14 @@
         }
       },
       "required": [
+        "artifactContinuation",
         "compactionRecovery",
+        "coordination",
         "failureDiagnosis",
+        "implementationDecision",
+        "initialReasoning",
         "repair",
+        "terminalCompletionReasoning",
         "validationInterpretation",
         "wait"
       ],
@@ -8041,9 +7345,7 @@
         "tool_continuation",
         "compaction",
         "subagent",
-        "other",
-        "completion_review",
-        "completion_repair_rereview"
+        "other"
       ],
       "type": "string"
     },
@@ -8662,7 +7964,7 @@
           "type": "integer"
         },
         "physicalAttemptIds": {
-          "description": "Physical provider attempts observed for this logical request, including retries and transport fallbacks.",
+          "description": "Physical provider attempts observed for this logical request, including same-transport retries.",
           "items": {
             "type": "string"
           },
@@ -8998,13 +8300,7 @@
         "workspace_mutation",
         "validation_result",
         "failure_observation",
-        "new_source_evidence",
-        "new_input",
-        "plan_change",
-        "completion_state",
-        "structured_action_change",
-        "new_named_evidence",
-        "source_closure"
+        "new_source_evidence"
       ],
       "type": "string"
     },
@@ -10157,7 +9453,7 @@
           }
         }
       ],
-      "description": "Reconciliation summary for all accepted tool executions in a turn.\n\n`complete` is true for a turn with no accepted calls. Otherwise it requires every accepted execution to have a timing record, terminal outcome, and exactly-once persisted projection, with no orphan or duplicate lifecycle records and no ledger overflow.",
+      "description": "Reconciliation summary for all accepted tool executions in a turn.\n\n`complete` requires every accepted execution to have a timing record, terminal outcome, and exactly-once persisted projection. Even with no accepted calls, orphan or duplicate lifecycle records and ledger overflow prevent completeness.",
       "properties": {
         "acceptedCount": {
           "default": 0,
@@ -10849,60 +10145,6 @@
           "type": "object"
         }
       ]
-    },
-    "WindowsSandboxSetupCompletedNotification": {
-      "description": "Legacy completion shape. KD4 compatibility setup requests do not start a provisioning task or emit this notification.",
-      "properties": {
-        "error": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "mode": {
-          "$ref": "#/definitions/WindowsSandboxSetupMode"
-        },
-        "success": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "mode",
-        "success"
-      ],
-      "type": "object"
-    },
-    "WindowsSandboxSetupMode": {
-      "enum": [
-        "elevated",
-        "unelevated"
-      ],
-      "type": "string"
-    },
-    "WindowsWorldWritableWarningNotification": {
-      "properties": {
-        "extraCount": {
-          "format": "uint",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "failedScan": {
-          "type": "boolean"
-        },
-        "samplePaths": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "extraCount",
-        "failedScan",
-        "samplePaths"
-      ],
-      "type": "object"
     }
   },
   "description": "Notification sent from the server to the client.",
@@ -11331,27 +10573,6 @@
       "type": "object"
     },
     {
-      "description": "Proposed plan streaming deltas for plan items.",
-      "properties": {
-        "method": {
-          "enum": [
-            "item/plan/delta"
-          ],
-          "title": "Item/plan/deltaNotificationMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/PlanDeltaNotification"
-        }
-      },
-      "required": [
-        "method",
-        "params"
-      ],
-      "title": "Item/plan/deltaNotification",
-      "type": "object"
-    },
-    {
       "description": "Stream base64-encoded stdout/stderr chunks for a running `command/exec` session.",
       "properties": {
         "method": {
@@ -11476,26 +10697,6 @@
       "properties": {
         "method": {
           "enum": [
-            "mcpServer/oauthLogin/completed"
-          ],
-          "title": "McpServer/oauthLogin/completedNotificationMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/McpServerOauthLoginCompletedNotification"
-        }
-      },
-      "required": [
-        "method",
-        "params"
-      ],
-      "title": "McpServer/oauthLogin/completedNotification",
-      "type": "object"
-    },
-    {
-      "properties": {
-        "method": {
-          "enum": [
             "mcpServer/startupStatus/updated"
           ],
           "title": "McpServer/startupStatus/updatedNotificationMethod",
@@ -11576,26 +10777,6 @@
       "properties": {
         "method": {
           "enum": [
-            "app/list/updated"
-          ],
-          "title": "App/list/updatedNotificationMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/AppListUpdatedNotification"
-        }
-      },
-      "required": [
-        "method",
-        "params"
-      ],
-      "title": "App/list/updatedNotification",
-      "type": "object"
-    },
-    {
-      "properties": {
-        "method": {
-          "enum": [
             "remoteControl/status/changed"
           ],
           "title": "RemoteControl/status/changedNotificationMethod",
@@ -11610,46 +10791,6 @@
         "params"
       ],
       "title": "RemoteControl/status/changedNotification",
-      "type": "object"
-    },
-    {
-      "properties": {
-        "method": {
-          "enum": [
-            "externalAgentConfig/import/progress"
-          ],
-          "title": "ExternalAgentConfig/import/progressNotificationMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/ExternalAgentConfigImportProgressNotification"
-        }
-      },
-      "required": [
-        "method",
-        "params"
-      ],
-      "title": "ExternalAgentConfig/import/progressNotification",
-      "type": "object"
-    },
-    {
-      "properties": {
-        "method": {
-          "enum": [
-            "externalAgentConfig/import/completed"
-          ],
-          "title": "ExternalAgentConfig/import/completedNotificationMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/ExternalAgentConfigImportCompletedNotification"
-        }
-      },
-      "required": [
-        "method",
-        "params"
-      ],
-      "title": "ExternalAgentConfig/import/completedNotification",
       "type": "object"
     },
     {
@@ -11890,47 +11031,6 @@
         "params"
       ],
       "title": "FuzzyFileSearch/sessionCompletedNotification",
-      "type": "object"
-    },
-    {
-      "description": "Notifies the user of world-writable directories on Windows, which cannot be protected by the sandbox.",
-      "properties": {
-        "method": {
-          "enum": [
-            "windows/worldWritableWarning"
-          ],
-          "title": "Windows/worldWritableWarningNotificationMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/WindowsWorldWritableWarningNotification"
-        }
-      },
-      "required": [
-        "method",
-        "params"
-      ],
-      "title": "Windows/worldWritableWarningNotification",
-      "type": "object"
-    },
-    {
-      "properties": {
-        "method": {
-          "enum": [
-            "windowsSandbox/setupCompleted"
-          ],
-          "title": "WindowsSandbox/setupCompletedNotificationMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/WindowsSandboxSetupCompletedNotification"
-        }
-      },
-      "required": [
-        "method",
-        "params"
-      ],
-      "title": "WindowsSandbox/setupCompletedNotification",
       "type": "object"
     },
     {

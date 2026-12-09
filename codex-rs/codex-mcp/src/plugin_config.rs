@@ -1,22 +1,18 @@
 use codex_config::McpServerConfig;
-use codex_config::McpServerEnvVar;
-use codex_config::McpServerTransportConfig;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use serde_json::Map as JsonMap;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::path::Path;
-use tracing::warn;
 
 #[derive(Clone, Copy, Debug)]
 enum PluginMcpSource<'a> {
     Host {
         root: &'a Path,
     },
-    Environment {
+    SelectedRoot {
         root: &'a PathUri,
-        environment_id: &'a str,
     },
 }
 
@@ -34,16 +30,15 @@ pub struct PluginMcpConfigParseOutcome {
     pub errors: Vec<PluginMcpServerParseError>,
 }
 
-fn declares_transport(value: &JsonValue) -> bool {
+fn declares_command(value: &JsonValue) -> bool {
     value.get("command").is_some_and(JsonValue::is_string)
-        || value.get("url").is_some_and(JsonValue::is_string)
 }
 
 fn plugin_mcp_server_map(
     mut servers: BTreeMap<String, JsonValue>,
 ) -> Result<BTreeMap<String, JsonValue>, serde_json::Error> {
     let is_wrapper_candidate = |key: &str| {
-        servers.get(key).is_some_and(|value| value.is_object() && !declares_transport(value))
+        servers.get(key).is_some_and(|value| value.is_object() && !declares_command(value))
     };
     let wrapper = match (is_wrapper_candidate("mcpServers"), is_wrapper_candidate("mcp_servers")) {
         (true, true) => {
@@ -55,9 +50,9 @@ fn plugin_mcp_server_map(
         (false, true) => "mcp_servers",
         (false, false) => return Ok(servers),
     };
-    // A sibling transport is a bare server declaration, not wrapper metadata.
-    // Keep it even if the alias-named bare server has malformed transport fields.
-    if servers.iter().any(|(key, value)| key != wrapper && declares_transport(value)) {
+    // A sibling command is a bare server declaration, not wrapper metadata.
+    // Keep it even if the alias-named bare server has malformed command fields.
+    if servers.iter().any(|(key, value)| key != wrapper && declares_command(value)) {
         return Ok(servers);
     }
     let Some(JsonValue::Object(wrapped)) = servers.remove(wrapper) else {
@@ -77,29 +72,13 @@ pub fn parse_plugin_mcp_config(
     parse_plugin_mcp_config_from(contents, PluginMcpSource::Host { root: plugin_root })
 }
 
-/// Parses executor-owned plugin MCP config without interpreting the plugin root
-/// as a path on the orchestrator host.
+/// Parses MCP config from a selected local capability root, keeping its
+/// stdio cwd within the plugin's package.
 pub fn parse_executor_plugin_mcp_config(
     plugin_root: &PathUri,
     contents: &str,
-    environment_id: &str,
 ) -> Result<PluginMcpConfigParseOutcome, serde_json::Error> {
-    parse_plugin_mcp_config_from(
-        contents,
-        PluginMcpSource::Environment {
-            root: plugin_root,
-            environment_id,
-        },
-    )
-}
-
-impl PluginMcpSource<'_> {
-    fn display(self) -> String {
-        match self {
-            Self::Host { root } => root.display().to_string(),
-            Self::Environment { root, .. } => root.to_string(),
-        }
-    }
+    parse_plugin_mcp_config_from(contents, PluginMcpSource::SelectedRoot { root: plugin_root })
 }
 
 fn parse_plugin_mcp_config_from(
@@ -128,38 +107,26 @@ fn normalize_plugin_mcp_server(
     source: PluginMcpSource<'_>,
 ) -> Result<McpServerConfig, String> {
     let mut object = normalize_plugin_mcp_server_value(value, source);
-    if let PluginMcpSource::Environment {
-        root,
-        environment_id,
-    } = source
+    if let PluginMcpSource::SelectedRoot { root } = source
+        && object.contains_key("command")
     {
-        object.insert(
-            "environment_id".to_string(),
-            JsonValue::String(environment_id.to_string()),
-        );
-        if object.contains_key("command") {
-            match object.remove("cwd") {
-                Some(JsonValue::String(cwd)) => object.insert(
-                    "cwd".to_string(),
-                    JsonValue::String(environment_cwd(root, Some(&cwd))?.into_string()),
+        match object.remove("cwd") {
+            Some(JsonValue::String(cwd)) => object.insert(
+                "cwd".to_string(),
+                JsonValue::String(environment_cwd(root, Some(&cwd))?.into_string()),
+            ),
+            Some(JsonValue::Null) | None => object.insert(
+                "cwd".to_string(),
+                JsonValue::String(
+                    environment_cwd(root, /*configured_cwd*/ None)?.into_string(),
                 ),
-                Some(JsonValue::Null) | None => object.insert(
-                    "cwd".to_string(),
-                    JsonValue::String(
-                        environment_cwd(root, /*configured_cwd*/ None)?.into_string(),
-                    ),
-                ),
-                Some(value) => object.insert("cwd".to_string(), value),
-            };
-        }
+            ),
+            Some(value) => object.insert("cwd".to_string(), value),
+        };
     }
 
-    let mut config = serde_json::from_value::<McpServerConfig>(JsonValue::Object(object))
-        .map_err(|err| err.to_string())?;
-    if matches!(source, PluginMcpSource::Environment { .. }) {
-        bind_environment_env_vars(&mut config)?;
-    }
-    Ok(config)
+    serde_json::from_value::<McpServerConfig>(JsonValue::Object(object))
+        .map_err(|err| err.to_string())
 }
 
 fn environment_cwd(
@@ -180,69 +147,6 @@ fn environment_cwd(
     Ok(cwd.into())
 }
 
-fn bind_environment_env_vars(config: &mut McpServerConfig) -> Result<(), String> {
-    let is_local_environment = config.is_local_environment();
-    let env_vars = match &mut config.transport {
-        McpServerTransportConfig::Stdio { env_vars, .. } => env_vars,
-        // Never resolve executor-owned environment references in the host process.
-        // Remove this rejection once the owning executor resolves these fields.
-        McpServerTransportConfig::StreamableHttp {
-            bearer_token_env_var,
-            env_http_headers,
-            ..
-        } => {
-            if is_local_environment {
-                return Ok(());
-            }
-            if bearer_token_env_var.is_some() {
-                return Err(
-                    "`bearer_token_env_var` requires executor-side environment resolution for an executor-owned HTTP MCP"
-                        .to_string(),
-                );
-            }
-            if env_http_headers
-                .as_ref()
-                .is_some_and(|headers| !headers.is_empty())
-            {
-                return Err(
-                    "`env_http_headers` requires executor-side environment resolution for an executor-owned HTTP MCP"
-                        .to_string(),
-                );
-            }
-            return Ok(());
-        }
-    };
-    for env_var in env_vars {
-        match env_var {
-            McpServerEnvVar::Name(name) if !is_local_environment => {
-                *env_var = McpServerEnvVar::Config {
-                    name: std::mem::take(name),
-                    source: Some("remote".to_string()),
-                };
-            }
-            McpServerEnvVar::Name(_) => {}
-            McpServerEnvVar::Config { name, source } => {
-                match (is_local_environment, source.as_deref()) {
-                    (true, None | Some("local")) | (false, Some("remote")) => {}
-                    (true, Some("remote")) => {
-                        return Err(format!(
-                            "env_vars entry `{name}` cannot use source `remote` in a local environment"
-                        ));
-                    }
-                    (false, None) => *source = Some("remote".to_string()),
-                    (false, Some("local")) => {
-                        return Err(format!(
-                            "env_vars entry `{name}` cannot use source `local` in an executor-owned plugin"
-                        ));
-                    }
-                    (_, Some(source)) => unreachable!("validated env_vars source `{source}`"),
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn normalize_plugin_mcp_server_value(
     value: JsonValue,
     source: PluginMcpSource<'_>,
@@ -251,38 +155,6 @@ fn normalize_plugin_mcp_server_value(
         JsonValue::Object(object) => object,
         _ => return JsonMap::new(),
     };
-
-    if let Some(JsonValue::String(transport_type)) = object.remove("type") {
-        match transport_type.as_str() {
-            "http" | "streamable_http" | "streamable-http" | "stdio" => {}
-            other => {
-                let plugin_display = source.display();
-                warn!(
-                    plugin = %plugin_display,
-                    transport = other,
-                    "plugin MCP server uses an unknown transport type"
-                );
-            }
-        }
-    }
-
-    if let Some(JsonValue::Object(oauth)) = object.get_mut("oauth") {
-        if oauth.remove("callbackPort").is_some() {
-            let plugin_display = source.display();
-            warn!(
-                plugin = %plugin_display,
-                "plugin MCP server OAuth callbackPort is ignored; Codex uses global MCP OAuth callback settings"
-            );
-        }
-
-        if let Some(client_id) = oauth.remove("clientId") {
-            oauth.entry("client_id".to_string()).or_insert(client_id);
-        }
-
-        if oauth.is_empty() {
-            object.remove("oauth");
-        }
-    }
 
     if let PluginMcpSource::Host { root } = source
         && let Some(JsonValue::String(cwd)) = object.get("cwd")

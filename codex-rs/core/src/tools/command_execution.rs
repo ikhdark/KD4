@@ -1,5 +1,4 @@
 use codex_protocol::protocol::ToolExecutionId;
-use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
@@ -7,8 +6,6 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::io;
-use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,7 +18,6 @@ use crate::tools::command_output_artifact::RawOutputArtifact;
 
 const MAX_TRACKED_COMMANDS: usize = 128;
 const MAX_RETAINED_STREAM_BYTES: usize = 4 * crate::unified_exec::UNIFIED_EXEC_OUTPUT_MAX_BYTES;
-const COMMAND_EXECUTION_CACHE_SCHEMA_VERSION: u32 = 6;
 const COMMAND_FINGERPRINT_VERSION: &str = "v3";
 static NEXT_COMMAND_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -48,9 +44,6 @@ pub(crate) struct CommandAttemptKey {
 
 impl CommandAttemptKey {
     pub(crate) fn local_cwd(&self) -> Option<PathBuf> {
-        if self.environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID {
-            return None;
-        }
         codex_utils_path_uri::PathUri::parse(&self.cwd)
             .ok()?
             .to_abs_path()
@@ -148,7 +141,7 @@ fn fingerprint_value<T: Serialize + ?Sized>(value: &T) -> String {
     hasher.update(COMMAND_FINGERPRINT_VERSION.as_bytes());
     hasher.update(b"\0");
     if let Err(error) = serde_json::to_writer(DigestWriter(&mut hasher), value) {
-        tracing::warn!(%error, "command fingerprint unavailable; disabling equivalent-attempt reuse");
+        tracing::warn!(%error, "command fingerprint unavailable; using a distinct identity");
         // A unique value fails open for execution without equating two
         // authorization contexts that could not be serialized.
         return format!(
@@ -169,109 +162,6 @@ fn workspace_identity_hash(identity: &crate::git_workspace::WorkspaceEvidenceIde
         Err(error) => unreachable!("workspace evidence identity must serialize: {error}"),
     };
     hex::encode(Sha256::digest(bytes))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CommandAttemptBlocked {
-    pub(crate) fingerprint: String,
-    reason: CommandAttemptBlockedReason,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CommandAttemptBlockedReason {
-    DeterministicFailure(DeterministicFailureRecord),
-    PersistedInputFailure(PersistedInputFailure),
-}
-
-impl CommandAttemptBlocked {
-
-    pub(crate) fn render_for_model(&self) -> String {
-        match &self.reason {
-            CommandAttemptBlockedReason::DeterministicFailure(prior_failure) => {
-                let (artifact_id, _, _) = prior_failure.evidence.model_projection();
-                let evidence = artifact_id.map_or_else(
-                    || "original output artifact unavailable".to_string(),
-                    |id| format!("read_tool_output artifact `{id}`"),
-                );
-                format!(
-                    "Command failed: exact repeat of deterministic `{}` failure from the original attempt (fingerprint `{}`, exit code {}, {evidence}); execution was suppressed. Correct the invocation before retrying. For current filesystem evidence, use read_file or list_files when available; recovering the original artifact does not refresh it.",
-                    prior_failure.proof.outcome_class(),
-                    self.fingerprint,
-                    prior_failure.exit_code,
-                )
-            }
-            CommandAttemptBlockedReason::PersistedInputFailure(failure) => format!(
-                "Command suppressed: this exact input and execution context previously produced an input-determined `{}` rejection (fingerprint `{}`, exit code {}). This is a persisted failure receipt, not a fresh execution or filesystem observation. Correct the invocation before retrying.",
-                failure.proof.outcome_class(),
-                self.fingerprint,
-                failure.exit_code,
-            ),
-        }
-    }
-}
-
-/// Closed proof classes whose outcome is determined before a process starts or
-/// mutable filesystem state is inspected. Keep this enum closed: ordinary
-/// command failures and filesystem-dependent patch verification must remain
-/// retryable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum InputStateDetermined {
-    ApplyPatchImplicitInvocation,
-    ApplyPatchEnvironmentIdMismatch,
-}
-
-impl InputStateDetermined {
-    fn outcome_class(self) -> &'static str {
-        match self {
-            Self::ApplyPatchImplicitInvocation => "apply_patch implicit invocation",
-            Self::ApplyPatchEnvironmentIdMismatch => "apply_patch environment mismatch",
-        }
-    }
-
-    pub(crate) fn evidence_description(self) -> &'static str {
-        match self {
-            Self::ApplyPatchImplicitInvocation => {
-                "input-determined apply_patch rejection: explicit invocation required"
-            }
-            Self::ApplyPatchEnvironmentIdMismatch => {
-                "input-determined apply_patch rejection: selected environment mismatch"
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DeterministicFailureRecord {
-    proof: InputStateDetermined,
-    pub(crate) evidence: RawOutputArtifact,
-    pub(crate) exit_code: i32,
-}
-
-impl DeterministicFailureRecord {
-    fn from_input_state_determined(
-        proof: InputStateDetermined,
-        evidence: RawOutputArtifact,
-        exit_code: i32,
-    ) -> Self {
-        Self {
-            proof,
-            evidence,
-            exit_code,
-        }
-    }
-}
-
-/// Only closed, input-determined rejection classes survive restart. Arbitrary
-/// command failures and their possibly expired artifact handles never do.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PersistedInputFailure {
-    proof: InputStateDetermined,
-    exit_code: i32,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct AttemptEntry {
-    deterministic_failure: Option<DeterministicFailureRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -315,20 +205,6 @@ struct CommandCompletionReceipt {
     terminal_facts: Option<CommandTerminalFacts>,
 }
 
-#[derive(Debug, Clone)]
-struct CommandExecutionPersistence {
-    cache_path: PathBuf,
-    cwd: PathBuf,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CommandExecutionCacheDocument {
-    schema_version: u32,
-    workspace_identity: crate::git_workspace::WorkspaceEvidenceIdentity,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    input_failures: BTreeMap<String, PersistedInputFailure>,
-}
-
 #[derive(Default)]
 struct CommandProcessState {
     running: HashMap<u32, RunningCommand>,
@@ -367,27 +243,13 @@ impl CommandProcessState {
 #[derive(Default)]
 struct CommandRepositoryState {
     epoch: u64,
-    workspace_identity_observation_epoch: Option<u64>,
     observed_workspace_identity: Option<(u64, crate::git_workspace::WorkspaceEvidenceIdentity)>,
     observed_workspace_identity_hash: Option<(u64, String)>,
     observed_turn_mutation_revisions: HashMap<String, u64>,
-
-}
-
-
-#[derive(Default)]
-struct CommandRetryState {
-    persisted_cache_loaded: bool,
-    attempts: HashMap<CommandAttemptKey, AttemptEntry>,
-    insertion_order: VecDeque<CommandAttemptKey>,
-    input_failures: BTreeMap<String, PersistedInputFailure>,
-    revision: u64,
 }
 
 #[derive(Default)]
 struct CommandExecutionState {
-    persisted_revision: Option<(crate::git_workspace::WorkspaceEvidenceIdentity, u64)>,
-    retry: CommandRetryState,
     process: CommandProcessState,
     repository: CommandRepositoryState,
 }
@@ -395,22 +257,8 @@ struct CommandExecutionState {
 pub(crate) struct CommandExecutionLedger {
     state: Mutex<CommandExecutionState>,
     workspace_identity_refresh: tokio::sync::Semaphore,
-    persistence: Option<CommandExecutionPersistence>,
-    workspace_cache: Option<Arc<crate::git_workspace::GitWorkspaceCache>>,
-    cache_persist: Arc<Mutex<()>>,
-}
-
-
-impl Default for CommandExecutionLedger {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(CommandExecutionState::default()),
-            workspace_identity_refresh: tokio::sync::Semaphore::new(/*permits*/ 1),
-            persistence: None,
-            workspace_cache: None,
-            cache_persist: Arc::new(Mutex::new(())),
-        }
-    }
+    workspace_cwd: PathBuf,
+    workspace_cache: Arc<crate::git_workspace::GitWorkspaceCache>,
 }
 
 impl CommandExecutionLedger {
@@ -418,32 +266,17 @@ impl CommandExecutionLedger {
         CommandExecutionId(NEXT_COMMAND_EXECUTION_ID.fetch_add(1, Ordering::Relaxed))
     }
 
-    pub(crate) async fn load_or_new(codex_home: PathBuf, thread_id: String, cwd: &Path) -> Self {
-        let persistence = CommandExecutionPersistence {
-            cache_path: codex_home
-                .join("command-execution-cache")
-                .join(format!("{thread_id}.json")),
-            cwd: cwd.to_path_buf(),
-        };
-        let ledger = Self {
+    pub(crate) fn new(
+        cwd: &Path,
+        workspace_cache: Arc<crate::git_workspace::GitWorkspaceCache>,
+    ) -> Self {
+        Self {
             state: Mutex::new(CommandExecutionState::default()),
             workspace_identity_refresh: tokio::sync::Semaphore::new(/*permits*/ 1),
-            persistence: Some(persistence),
-            workspace_cache: Some(crate::git_workspace::GitWorkspaceCache::new()),
-            cache_persist: Arc::new(Mutex::new(())),
-        };
-        ledger.refresh_workspace_identity(None, 0, None).await;
-        ledger
+            workspace_cwd: cwd.to_path_buf(),
+            workspace_cache,
+        }
     }
-
-    pub(crate) fn with_workspace_cache(
-        mut self,
-        cache: Arc<crate::git_workspace::GitWorkspaceCache>,
-    ) -> Self {
-        self.workspace_cache = Some(cache);
-        self
-    }
-
 
     /// Invalidate cached command observations without acquiring a workspace
     /// snapshot. The next command admission owns any required fresh capture.
@@ -457,7 +290,6 @@ impl CommandExecutionLedger {
         state.repository.epoch = state.repository.epoch.saturating_add(delta);
         state.repository.observed_workspace_identity = None;
         state.repository.observed_workspace_identity_hash = None;
-        state.repository.workspace_identity_observation_epoch = None;
     }
 
     pub(crate) async fn observe_repository_revision(
@@ -465,98 +297,57 @@ impl CommandExecutionLedger {
         turn_id: &str,
         mutation_revision: u64,
     ) -> u64 {
-        self.observe_repository_revision_with_identity(turn_id, mutation_revision, None)
-            .await
-    }
-
-    pub(crate) async fn observe_repository_revision_with_identity(
-        &self,
-        turn_id: &str,
-        mutation_revision: u64,
-        observed_workspace_identity: Option<crate::git_workspace::WorkspaceEvidenceIdentity>,
-    ) -> u64 {
         self.invalidate_repository_revision(turn_id, mutation_revision).await;
         let epoch = self.state.lock().await.repository.epoch;
-        self.refresh_workspace_identity(Some((turn_id, mutation_revision)), epoch, observed_workspace_identity).await
-    }
-
-    async fn refresh_workspace_identity(
-        &self,
-        turn: Option<(&str, u64)>,
-        epoch: u64,
-        observed: Option<crate::git_workspace::WorkspaceEvidenceIdentity>,
-    ) -> u64 {
         // The semaphore is never closed; if it were, skip this refresh.
         let Ok(_refresh) = self.workspace_identity_refresh.acquire().await else {
             return epoch;
         };
         {
             let state = self.state.lock().await;
-            if state.repository.epoch != epoch || turn.is_some_and(|(id, revision)| {
-                state.repository.observed_turn_mutation_revisions.get(id) != Some(&revision)
-            }) {
+            if state.repository.epoch != epoch
+                || state.repository.observed_turn_mutation_revisions.get(turn_id)
+                    != Some(&mutation_revision)
+            {
                 return state.repository.epoch;
             }
-            if observed.is_none()
-                && state.repository.workspace_identity_observation_epoch == Some(epoch)
-                && state.retry.persisted_cache_loaded
+            if state
+                .repository
+                .observed_workspace_identity_hash
+                .as_ref()
+                .is_some_and(|(observed_epoch, _)| *observed_epoch == epoch)
             {
                 return epoch;
             }
         }
-        let identity = match observed.filter(|identity| !identity.unavailable) {
-            Some(identity) => Some(identity),
-            None => match (self.workspace_cache.as_ref(), self.persistence.as_ref()) {
-                (Some(cache), Some(persistence)) => cache.command_receipt_workspace_identity(&persistence.cwd).await,
-                _ => None,
-            },
+        let Some(identity) = self
+            .workspace_cache
+            .command_receipt_workspace_identity(&self.workspace_cwd)
+            .await
+        else {
+            return epoch;
         };
-        let Some(identity) = identity else { return epoch; };
         let identity_hash = workspace_identity_hash(&identity);
-        // Refresh -> serialized cache owner -> state. Filesystem work never
-        // holds state, and a retired turn cannot publish a late capture.
-        let _commit = Arc::clone(&self.cache_persist).lock_owned().await;
-        let load = !self.state.lock().await.retry.persisted_cache_loaded;
-        let cached = if load {
-            if let Some(persistence) = self.persistence.clone() {
-                tokio::task::spawn_blocking(move || read_cache_document(&persistence.cache_path))
-                    .await.ok().flatten()
-            } else { None }
-        } else { None };
+        // Filesystem work never holds state, and a retired turn cannot
+        // publish a late capture.
         let mut state = self.state.lock().await;
-        if state.repository.epoch != epoch || turn.is_some_and(|(id, revision)| {
-            state.repository.observed_turn_mutation_revisions.get(id) != Some(&revision)
-        }) {
+        if state.repository.epoch != epoch
+            || state.repository.observed_turn_mutation_revisions.get(turn_id)
+                != Some(&mutation_revision)
+        {
             return state.repository.epoch;
-        }
-        if load {
-            state.retry.persisted_cache_loaded = true;
-            if let Some(document) = cached.filter(|document| document.workspace_identity == identity) {
-                for (fingerprint, failure) in document.input_failures {
-                    state.retry.input_failures.entry(fingerprint).or_insert(failure);
-                }
-                while state.retry.input_failures.len() > MAX_TRACKED_COMMANDS {
-                    state.retry.input_failures.pop_first();
-                }
-            }
         }
         state.repository.observed_workspace_identity = Some((epoch, identity));
         state.repository.observed_workspace_identity_hash = Some((epoch, identity_hash));
-        state.repository.workspace_identity_observation_epoch = Some(epoch);
         epoch
     }
 
     pub(crate) fn current_workspace_identity_hash<'a>(
         &'a self,
-        environment_id: &'a str,
         cwd: &'a Path,
     ) -> impl std::future::Future<Output = Option<String>> + Send + 'a {
         async move {
-            if environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID {
-                return None;
-            }
-            let persisted_cwd = &self.persistence.as_ref()?.cwd;
-            let command_root = if persisted_cwd != cwd {
+            let command_root = if self.workspace_cwd != cwd {
                 {
                     let state = self.state.lock().await;
                     let (epoch, _) = state.repository.observed_workspace_identity_hash.as_ref()?;
@@ -591,55 +382,6 @@ impl CommandExecutionLedger {
             }
             Some(identity_hash.clone())
         }
-    }
-
-
-    pub(crate) async fn begin_attempt_with_freshness(
-        &self,
-        key: &CommandAttemptKey,
-        repaired: bool,
-        force_fresh: bool,
-    ) -> Result<(), CommandAttemptBlocked> {
-        if codex_protocol::timing::observations::runtime_async_enabled()
-            && let Some(dispatch) = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing()
-            && let Some(timing) = dispatch.turn_timing_state()
-            && timing.runtime_async_observations_enabled()
-        {
-            timing.observe_runtime_queued("command_attempt_admission", &dispatch.execution_id().0,
-                serde_json::json!({"attempt_fingerprint":key.fingerprint(),
-                    "repaired":repaired, "force_fresh":force_fresh,
-                    "state_coverage":"owner_observed_revisions_not_arbitrary_external_state"}));
-        }
-        let mut state = self.state.lock().await;
-        if !repaired && !force_fresh {
-            if let Some(prior_failure) = state
-                .retry
-                .attempts
-                .get(key)
-                .and_then(|entry| entry.deterministic_failure.clone())
-            {
-                return Err(CommandAttemptBlocked {
-                    fingerprint: key.fingerprint(),
-                    reason: CommandAttemptBlockedReason::DeterministicFailure(prior_failure),
-                });
-            }
-            let fingerprint = key.fingerprint();
-            if let Some(failure) = state.retry.input_failures.get(&fingerprint) {
-                return Err(CommandAttemptBlocked {
-                    fingerprint,
-                    reason: CommandAttemptBlockedReason::PersistedInputFailure(failure.clone()),
-                });
-            }
-        }
-        // Admission still owns cache insertion/eviction order even though the
-        // retired per-entry attempt counters had no consumers.
-        attempt_entry_locked(&mut state, key);
-        Ok(())
-    }
-
-    pub(crate) async fn record_exit(&self, key: &CommandAttemptKey, exit_code: i32) {
-        let mut state = self.state.lock().await;
-        record_exit_locked(&mut state, key, exit_code);
     }
 
     /// Enrich the existing identity even when an exit-only watcher got there
@@ -722,33 +464,6 @@ impl CommandExecutionLedger {
             }
         }
     }
-
-    pub(crate) async fn record_input_state_determined_failure(
-        &self,
-        key: &CommandAttemptKey,
-        proof: InputStateDetermined,
-        evidence: RawOutputArtifact,
-        exit_code: i32,
-    ) {
-        {
-            let mut state = self.state.lock().await;
-            let entry = attempt_entry_locked(&mut state, key);
-            entry.deterministic_failure = Some(
-                DeterministicFailureRecord::from_input_state_determined(proof, evidence, exit_code),
-            );
-            state.retry.input_failures.insert(
-                key.fingerprint(),
-                PersistedInputFailure { proof, exit_code },
-            );
-            while state.retry.input_failures.len() > MAX_TRACKED_COMMANDS {
-                state.retry.input_failures.pop_first();
-            }
-            state.retry.revision = state.retry.revision.wrapping_add(1);
-        }
-        self.persist_cache().await;
-    }
-
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn track_running_process_with_execution_id(
         &self,
@@ -1023,73 +738,11 @@ impl CommandExecutionLedger {
     }
 
     pub(crate) async fn finish_turn_before_terminal(&self, turn_id: &str) {
-        self.forget_turn_repository_revision(turn_id).await;
-    }
-
-    pub(crate) async fn persist_cache_after_terminal(&self) {
-        self.persist_cache().await;
-    }
-
-
-    async fn persist_cache(&self) {
-        let Some(persistence) = self.persistence.clone() else {
-            return;
-        };
-        let commit_guard = Arc::clone(&self.cache_persist).lock_owned().await;
-        let Some((
-            workspace_identity,
-            retry_revision,
-            input_failures,
-        )) = ({
-            let state = self.state.lock().await;
-            state
-                .repository
-                .observed_workspace_identity
-                .as_ref()
-                .filter(|(epoch, _)| *epoch == state.repository.epoch)
-                .filter(|(_, identity)| {
-                    state.persisted_revision.as_ref().is_none_or(
-                        |(persisted, retry_revision)| {
-                            persisted != identity
-                                || *retry_revision != state.retry.revision
-                        },
-                    )
-                })
-                .map(|(_, workspace_identity)| {
-                    (
-                        workspace_identity.clone(),
-                        state.retry.revision,
-                        state.retry.input_failures.clone(),
-                    )
-                })
-        })
-        else {
-            return;
-        };
-        let document = CommandExecutionCacheDocument {
-            schema_version: COMMAND_EXECUTION_CACHE_SCHEMA_VERSION,
-            workspace_identity: workspace_identity.clone(),
-            input_failures,
-        };
-        let Ok(bytes) = serde_json::to_vec_pretty(&document) else {
-            return;
-        };
-        match write_cache_document(persistence.cache_path, bytes, commit_guard).await {
-            Ok(_commit_guard) => {
-                self.state.lock().await.persisted_revision =
-                    Some((workspace_identity, retry_revision));
-            }
-            Err(error) => tracing::warn!(%error, "failed to persist command execution cache"),
-        }
-    }
-
-    async fn forget_turn_repository_revision(&self, turn_id: &str) {
         let mut state = self.state.lock().await;
         state
             .repository
             .observed_turn_mutation_revisions
             .remove(turn_id);
-
     }
 
     pub(crate) async fn update_running_artifact(
@@ -1151,8 +804,6 @@ impl CommandExecutionLedger {
                     && let Some(code) = exit_code
                 {
                     pending.command.completed_exit_code = Some(code);
-                    let key = pending.command.key.clone();
-                    record_exit_locked(&mut state, &key, code);
                     return CompletionApplyResult::Applied;
                 }
                 return CompletionApplyResult::AlreadyApplied;
@@ -1179,9 +830,6 @@ impl CommandExecutionLedger {
             };
             running.completed_exit_code = exit_code;
             running.exit_observed = true;
-            if let Some(exit_code) = exit_code {
-                record_running_exit_locked(&mut state, &running, exit_code);
-            }
             state.process.pending_by_execution_id.insert(
                 execution_id,
                 PendingCommandCompletion {
@@ -1223,9 +871,6 @@ impl CommandExecutionLedger {
             pending.process_id,
             pending.command,
         );
-        while state.retry.attempts.len() > MAX_TRACKED_COMMANDS
-            && evict_oldest_inactive_attempt_locked(&mut state)
-        {}
         debug_assert_command_execution_invariants(&state);
         CompletionApplyResult::Applied
     }
@@ -1270,7 +915,6 @@ impl CommandExecutionLedger {
             {
                 running.completed_exit_code = Some(exit_code);
                 running.exit_observed = true;
-                record_running_exit_locked(&mut state, &running, exit_code);
             }
             insert_completion_receipt(&mut state, execution_id, process_id, running);
         } else if let Some(pending) = state.process.pending_by_execution_id.get(&execution_id) {
@@ -1287,7 +931,6 @@ impl CommandExecutionLedger {
             {
                 pending.command.completed_exit_code = Some(code);
                 pending.command.exit_observed = true;
-                record_running_exit_locked(&mut state, &pending.command, code);
             }
             insert_completion_receipt(
                 &mut state,
@@ -1298,9 +941,6 @@ impl CommandExecutionLedger {
         } else {
             return CompletionApplyResult::Missing;
         }
-        while state.retry.attempts.len() > MAX_TRACKED_COMMANDS
-            && evict_oldest_inactive_attempt_locked(&mut state)
-        {}
         debug_assert_command_execution_invariants(&state);
         CompletionApplyResult::Applied
     }
@@ -1394,154 +1034,3 @@ fn debug_assert_command_execution_invariants(state: &CommandExecutionState) {
             })
     );
 }
-
-fn record_running_exit_locked(
-    state: &mut CommandExecutionState,
-    running: &RunningCommand,
-    exit_code: i32,
-) {
-    record_exit_locked(state, &running.key, exit_code);
-}
-
-fn record_exit_locked(state: &mut CommandExecutionState, key: &CommandAttemptKey, _exit_code: i32) {
-    // A fresh execution supersedes a cached diagnosis, even if it failed for a
-    // different reason. Never promote an ordinary failure into semantic memory.
-    if state
-        .retry
-        .input_failures
-        .remove(&key.fingerprint())
-        .is_some()
-    {
-        state.retry.revision = state.retry.revision.wrapping_add(1);
-    }
-    let entry = attempt_entry_locked(state, key);
-    entry.deterministic_failure = None;
-}
-
-fn attempt_entry_locked<'a>(
-    state: &'a mut CommandExecutionState,
-    key: &CommandAttemptKey,
-) -> &'a mut AttemptEntry {
-    if !state.retry.attempts.contains_key(key) {
-        while state.retry.attempts.len() >= MAX_TRACKED_COMMANDS
-            && evict_oldest_inactive_attempt_locked(state)
-        {}
-        state.retry.insertion_order.push_back(key.clone());
-    }
-    state.retry.attempts.entry(key.clone()).or_default()
-}
-
-fn evict_oldest_inactive_attempt_locked(state: &mut CommandExecutionState) -> bool {
-    if let Some(position) = state
-        .retry
-        .insertion_order
-        .iter()
-        .position(|key| !command_attempt_is_active(state, key))
-        && let Some(oldest) = state.retry.insertion_order.remove(position)
-    {
-        state.retry.attempts.remove(&oldest);
-        return true;
-    }
-    let Some(unordered_key) = state
-        .retry
-        .attempts
-        .keys()
-        .find(|key| !command_attempt_is_active(state, key))
-        .cloned()
-    else {
-        return false;
-    };
-    state.retry.attempts.remove(&unordered_key);
-    true
-}
-
-fn command_attempt_is_active(state: &CommandExecutionState, key: &CommandAttemptKey) -> bool {
-    state
-        .process
-        .running
-        .values()
-        .any(|running| running.key == *key)
-}
-
-async fn write_cache_document(
-    cache_path: PathBuf,
-    bytes: Vec<u8>,
-    commit_guard: tokio::sync::OwnedMutexGuard<()>,
-) -> io::Result<tokio::sync::OwnedMutexGuard<()>> {
-    tokio::task::spawn_blocking(move || {
-        // Cancellation must not let a later commit overtake a running disk write.
-        write_cache_document_blocking(&cache_path, &bytes).map(|_| commit_guard)
-    })
-    .await
-    .map_err(|error| io::Error::other(format!("command cache task failed: {error}")))?
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DurableCacheCommit;
-
-fn read_cache_document(cache_path: &Path) -> Option<CommandExecutionCacheDocument> {
-    if !cache_path.is_file() { return None; }
-    let parent = cache_path.parent()?;
-    let _residency = if parent.file_name().is_some_and(|name| name == "command-execution-cache") {
-        let home = parent.parent()?;
-        let id = cache_path.file_stem()?.to_str()?;
-        let owner = crate::tools::command_output_artifact::artifact_residency_file(home, id, false).ok()?;
-        if home.join("tool-history").join(format!("{id}.retired")).try_exists().ok()? {
-            return None;
-        }
-        Some(owner)
-    } else { None };
-    let document: CommandExecutionCacheDocument = serde_json::from_slice(&std::fs::read(cache_path).ok()?).ok()?;
-    if document.schema_version != COMMAND_EXECUTION_CACHE_SCHEMA_VERSION
-        || document.workspace_identity.unavailable
-        || document.input_failures.len() > MAX_TRACKED_COMMANDS
-        || document.input_failures.iter().any(|(key, failure)| {
-            failure.exit_code == 0 || key.strip_prefix(&format!("{COMMAND_FINGERPRINT_VERSION}:"))
-                .is_none_or(|digest| digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        })
-    {
-        return None;
-    }
-    Some(document)
-}
-
-fn write_cache_document_blocking(
-    cache_path: &Path,
-    bytes: &[u8],
-) -> io::Result<DurableCacheCommit> {
-    let Some(parent) = cache_path.parent() else {
-        return Err(io::Error::other("command cache path has no parent"));
-    };
-    std::fs::create_dir_all(parent)?;
-    let _residency = if parent
-        .file_name()
-        .is_some_and(|name| name == "command-execution-cache")
-    {
-        let home = parent
-            .parent()
-            .ok_or_else(|| io::Error::other("command cache has no home"))?;
-        let id = cache_path
-            .file_stem()
-            .and_then(|id| id.to_str())
-            .ok_or_else(|| io::Error::other("command cache has no thread identity"))?;
-        let owner =
-            crate::tools::command_output_artifact::artifact_residency_file(home, id, false)?;
-        if home
-            .join("tool-history")
-            .join(format!("{id}.retired"))
-            .try_exists()?
-        {
-            return Err(io::Error::other("thread storage was permanently retired"));
-        }
-        Some(owner)
-    } else {
-        None
-    };
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    persist_synced_file(temporary, cache_path, parent)?;
-    Ok(DurableCacheCommit)
-}
-
-pub(crate) use codex_file_system::persist_synced_file;

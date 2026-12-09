@@ -26,7 +26,6 @@ pub(crate) struct BackendCapabilitiesHandler;
 struct Arguments {
     #[serde(default)]
     operations: Vec<String>,
-    environment_id: Option<String>,
     #[serde(default)]
     preflight: bool,
 }
@@ -89,12 +88,8 @@ pub(crate) fn configuration_identity(value: &impl serde::Serialize) -> Result<St
 
 pub(crate) fn turn_configuration(turn: &crate::session::turn_context::TurnContext) -> Result<serde_json::Value, FunctionCallError> {
     Ok(json!({
-        "model_provider_id": turn.config.model_provider_id,
-        "model_provider_revision": configuration_identity(turn.provider.info())?,
         "model": turn.model_info.slug,
-        "model_metadata_fallback": turn.model_info.used_fallback_model_metadata,
         "input_modalities": turn.model_info.input_modalities,
-        "responses_lite": turn.model_info.use_responses_lite,
         "reasoning_effort": turn.request_reasoning_effort(),
         "service_tier": turn.config.service_tier,
         "developer_instructions_revision": configuration_identity(&turn.developer_instructions)?,
@@ -134,12 +129,11 @@ impl ToolExecutor<ToolInvocation> for BackendCapabilitiesHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: "backend_capabilities".into(),
-            description: "Refresh versioned, advisory operation support for the selected execution backend and configuration. Optional operations are exact method IDs (for example process/startOwned, fs/readFileRange, fs/mutateFileIfMatches, http/request), not tool names. Returns supported, unsupported or unknown; an incomplete native inventory or legacy peer cannot establish lack of support. Omit operations to enumerate known methods. Backend manifest binds incarnation, version and runtime configuration; configuration_revision additionally binds the selected cwd and execution configuration. Support is method-level, not a guarantee for particular arguments, resources or callers. It never grants permission, approves a command, changes policy or replaces execution-time validation. Capabilities may change immediately; execute through the normal owning tool, which revalidates support and permissions. Stale revisions require fresh discovery and reconsideration, never automatic replay. Does not probe by executing operations or fall back to the host.".into(),
+            description: "Refresh versioned, advisory operation support for the local execution backend and configuration. Optional operations are exact method IDs (for example process/startOwned, fs/readFileRange, fs/mutateFileIfMatches), not tool names. Returns supported, unsupported or unknown; an incomplete native inventory cannot establish lack of support. Omit operations to enumerate known methods. Backend manifest binds incarnation, version and runtime configuration; configuration_revision additionally binds the selected cwd and execution configuration. Support is method-level, not a guarantee for particular arguments, resources or callers. It never grants permission, approves a command, changes policy or replaces execution-time validation. Capabilities may change immediately; execute through the normal owning tool, which revalidates support and permissions. Stale revisions require fresh discovery and reconsideration, never automatic replay. Does not probe by executing operations or fall back to the host.".into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("operations".into(), JsonSchema::array(JsonSchema::string(None), Some("At most 64 exact operation IDs, each 1-128 UTF-8 bytes without control characters. Empty enumerates known methods.".into()))),
-                ("environment_id".into(), JsonSchema::string(Some("Omit for the selected primary environment; no host fallback.".into()))),
                 ("preflight".into(), JsonSchema::boolean(Some("Also verify workspace directory availability through the selected backend under inherited permissions. Returns effective model/restriction configuration identity. This is an observation, not launch permission; startup and generation recheck sensitive conditions.".into()))),
             ]), None, Some(false.into())),
             output_schema: Some(json!({
@@ -175,7 +169,6 @@ impl ToolExecutor<ToolInvocation> for BackendCapabilitiesHandler {
                 .map_err(|error| FunctionCallError::RespondToModel(error.into()))?;
             let environment = wait_for_tool_environment(
                 &invocation.step_context.environments,
-                args.environment_id.as_deref(),
                 &invocation.cancellation_token,
             )
             .await?
@@ -194,17 +187,12 @@ impl ToolExecutor<ToolInvocation> for BackendCapabilitiesHandler {
                 turn.config.features.enabled(codex_features::Feature::FastMode),
                 &turn.model_info,
             );
-            let provider_info = turn.provider.info();
             configuration["configured_service_tier"] = json!(configured_tier);
             configuration["catalog_default_service_tier"] = json!(turn.model_info.default_service_tier);
-            configuration["service_tier"] = json!(provider_info.responses_service_tier(
-                provider_info.effective_base_url(invocation.session.services.auth_manager.auth_mode()),
-                &turn.model_info,
-                service_tier,
-            ));
+            configuration["service_tier"] = json!(turn.model_info.service_tier_for_request(service_tier));
             let value = effective_snapshot(
                 &environment, environment.cwd(),
-                turn.file_system_sandbox_context(None, environment.cwd()),
+                codex_file_system::FileSystemSandboxContext::default(),
                 configuration, query, args.preflight,
                 &invocation.cancellation_token,
             ).await?;

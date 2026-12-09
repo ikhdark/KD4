@@ -345,8 +345,7 @@ fn has_shell_output_redirect(script: &str) -> bool {
 fn is_known_mutating_program(program: &str) -> bool {
     matches!(
         command_basename(program),
-        "apply_patch"
-            | "add-content"
+        "add-content"
             | "chmod"
             | "chown"
             | "chgrp"

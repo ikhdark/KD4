@@ -25,19 +25,10 @@ pub(super) fn normalize_tool_history(items: &mut Vec<ResponseItem>) -> bool {
     let paired = tool_occurrence::pairs(items);
     let missing_outputs_to_insert =
         collect_missing_call_outputs_with_pairs(items, &paired, MissingOutputUse::Prompt);
-    // Inserting outputs changes the occurrence positions. Without insertions, making
-    // a legacy shell key explicit below preserves its historical pairing identity.
+    // Inserting outputs changes the occurrence positions.
     let inserted = !missing_outputs_to_insert.is_empty();
     let paired = (!inserted).then_some(paired);
     insert_items_after(items, missing_outputs_to_insert);
-
-    // Make the historical result key explicit on the replay copy. Never
-    // rewrite the stored item ID or add a dispatchable shell tool.
-    for item in items.iter_mut() {
-        if let Some(call_id) = tool_occurrence::legacy_local_shell_item_id(item).map(str::to_owned) {
-            tool_occurrence::set_call_id(item, call_id);
-        }
-    }
 
     let paired = paired.unwrap_or_else(|| tool_occurrence::pairs(items));
     remove_orphan_outputs(items, &paired);
@@ -97,10 +88,7 @@ fn collect_missing_call_outputs(
     items: &[ResponseItem],
     usage: MissingOutputUse,
 ) -> Vec<(usize, ResponseItem)> {
-    let paired = match usage {
-        MissingOutputUse::Durable => tool_occurrence::explicit_pairs(items),
-        MissingOutputUse::Prompt | MissingOutputUse::Estimate => tool_occurrence::pairs(items),
-    };
+    let paired = tool_occurrence::pairs(items);
     collect_missing_call_outputs_with_pairs(items, &paired, usage)
 }
 
@@ -109,7 +97,6 @@ fn collect_missing_call_outputs_with_pairs(
     paired: &[Option<usize>],
     usage: MissingOutputUse,
 ) -> Vec<(usize, ResponseItem)> {
-    let historical = !matches!(usage, MissingOutputUse::Durable);
     let report_prompt_invariant_violations = matches!(usage, MissingOutputUse::Prompt);
 
     // Collect synthetic outputs to insert immediately after their calls.
@@ -161,37 +148,6 @@ fn collect_missing_call_outputs_with_pairs(
                         id: synthetic_output_id("ctco", id.as_deref()),
                         call_id: call_id.clone(),
                         name: None,
-                        output: missing_tool_result(call_id),
-                        internal_chat_message_metadata_passthrough: None,
-                    },
-                ));
-            }
-            // LocalShellCall uses a FunctionCallOutput, including in legacy replay.
-            ResponseItem::LocalShellCall {
-                id,
-                call_id: explicit_id,
-                ..
-            } if paired[idx].is_none() => {
-                let identity = if historical {
-                    tool_occurrence::history_identity(item)
-                } else {
-                    tool_occurrence::identity(item)
-                };
-                let Some((_, _, call_id)) = identity else {
-                    continue;
-                };
-                // A missing historical result is unknown, not a violation of
-                // the live dispatch owner's output invariant.
-                if report_prompt_invariant_violations && explicit_id.is_some() {
-                    error_or_panic(format!(
-                        "Local shell call output is missing for call id: {call_id}"
-                    ));
-                }
-                missing_outputs_to_insert.push((
-                    idx,
-                    ResponseItem::FunctionCallOutput {
-                        id: synthetic_output_id("fco", id.as_deref()),
-                        call_id: call_id.to_owned(),
                         output: missing_tool_result(call_id),
                         internal_chat_message_metadata_passthrough: None,
                     },

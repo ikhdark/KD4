@@ -26,7 +26,6 @@ use codex_protocol::protocol::PatchApplyStatus;
 use codex_protocol::protocol::TurnDiffEvent;
 use codex_shell_command::parse_command::parse_command;
 use codex_shell_command::parse_command::parse_command_with_path_rebase;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use codex_utils_string::truncate_middle_with_token_budget;
@@ -50,7 +49,6 @@ pub(crate) struct ToolEventCtx<'a> {
     pub runtime_tool_call_id: Option<&'a str>,
     pub execution_id: Option<&'a str>,
     pub observed_exit_code: Option<Option<i32>>,
-    legacy_shell_search_no_match: bool,
     pub output_metadata: Option<&'a codex_protocol::items::CommandExecutionOutputMetadata>,
     pub record_background_append: Option<&'a (dyn Fn(BackgroundCommandAppendReceipt) + Sync)>,
 }
@@ -73,15 +71,9 @@ impl<'a> ToolEventCtx<'a> {
             runtime_tool_call_id: None,
             execution_id: None,
             observed_exit_code: None,
-            legacy_shell_search_no_match: false,
             output_metadata: None,
             record_background_append: None,
         }
-    }
-
-    pub(super) fn with_legacy_shell_search_no_match(mut self, search_no_match: bool) -> Self {
-        self.legacy_shell_search_no_match = search_no_match;
-        self
     }
 
     pub fn with_call_source(mut self, source: &'a ToolCallSource) -> Self {
@@ -205,15 +197,6 @@ fn exec_command_begin_item(
 }
 // Concrete, allocation-free emitter: avoid trait objects and boxed futures.
 pub(crate) enum ToolEmitter {
-    Shell {
-        captured_environment: Option<crate::session::turn_context::TurnEnvironment>,
-        command: Vec<String>,
-        max_output_tokens: Option<usize>,
-        model_command_text: Option<String>,
-        cwd: PathUri,
-        source: ExecCommandSource,
-        parsed_cmd: Vec<ParsedCommand>,
-    },
     ApplyPatch {
         changes: HashMap<PathBuf, FileChange>,
         auto_approved: bool,
@@ -223,7 +206,6 @@ pub(crate) enum ToolEmitter {
     UnifiedExec {
         captured_environment: Option<crate::session::turn_context::TurnEnvironment>,
         command: Vec<String>,
-        model_command_text: Option<String>,
         cwd: PathUri,
         source: ExecCommandSource,
         parsed_cmd: Vec<ParsedCommand>,
@@ -245,19 +227,6 @@ pub(crate) fn parse_command_for_path_uri(command: &[String], cwd: &PathUri) -> V
 }
 
 impl ToolEmitter {
-    pub fn shell(command: Vec<String>, cwd: AbsolutePathBuf, source: ExecCommandSource) -> Self {
-        let parsed_cmd = parse_command(&command);
-        Self::Shell {
-            captured_environment: None,
-            command,
-            max_output_tokens: None,
-            model_command_text: None,
-            cwd: PathUri::from_abs_path(&cwd),
-            source,
-            parsed_cmd,
-        }
-    }
-
     pub fn apply_patch_for_environment(
         changes: HashMap<PathBuf, FileChange>,
         auto_approved: bool,
@@ -279,10 +248,6 @@ impl ToolEmitter {
             captured_environment,
             ..
         }
-        | Self::Shell {
-            captured_environment,
-            ..
-        }
         | Self::UnifiedExec {
             captured_environment,
             ..
@@ -301,35 +266,11 @@ impl ToolEmitter {
         Self::UnifiedExec {
             captured_environment: None,
             command: command.to_vec(),
-            model_command_text: None,
             cwd,
             source,
             parsed_cmd,
             process_id,
         }
-    }
-
-    pub fn with_max_output_tokens(mut self, requested_limit: Option<usize>) -> Self {
-        if let Self::Shell {
-            max_output_tokens, ..
-        } = &mut self
-        {
-            *max_output_tokens = requested_limit;
-        }
-        self
-    }
-
-    pub fn with_model_command_text(mut self, command_text: String) -> Self {
-        match &mut self {
-            Self::Shell {
-                model_command_text, ..
-            }
-            | Self::UnifiedExec {
-                model_command_text, ..
-            } => *model_command_text = Some(command_text),
-            Self::ApplyPatch { .. } => {}
-        }
-        self
     }
 
     pub async fn emit<'a>(
@@ -341,41 +282,12 @@ impl ToolEmitter {
             captured_environment,
             ..
         }
-        | Self::Shell {
-            captured_environment,
-            ..
-        }
         | Self::UnifiedExec {
             captured_environment,
             ..
         }) = self;
         ctx.patch_environment = captured_environment.as_ref();
         match (self, stage) {
-            (
-                Self::Shell {
-                    command,
-                    cwd,
-                    source,
-                    parsed_cmd,
-                    ..
-                },
-                stage,
-            ) => {
-                emit_exec_stage(
-                    ctx,
-                    ExecCommandInput::new(
-                        command,
-                        cwd,
-                        parsed_cmd,
-                        *source,
-                        /*interaction_input*/ None,
-                        /*process_id*/ None,
-                    ),
-                    stage,
-                )
-                .await?;
-            }
-
             (
                 Self::ApplyPatch {
                     changes,
@@ -583,31 +495,13 @@ impl ToolEmitter {
         ctx: ToolEventCtx<'_>,
     ) -> String {
         let truncation_policy = ctx.turn.model_info.truncation_policy.into();
-        let requested_limit = match self {
-            Self::Shell {
-                max_output_tokens, ..
-            } => *max_output_tokens,
-            _ => None,
-        };
         match self {
-            Self::Shell {
-                command,
-                model_command_text,
-                ..
-            }
-            | Self::UnifiedExec {
-                command,
-                model_command_text,
-                ..
-            } => {
-                let command_text = model_command_text
-                    .as_deref()
-                    .map(std::borrow::Cow::Borrowed)
-                    .unwrap_or_else(|| std::borrow::Cow::Owned(command.join(" ")));
+            Self::UnifiedExec { command, .. } => {
+                let command_text = command.join(" ");
                 let projected = super::project_exec_output_for_model_with_budget(
                     output,
                     truncation_policy,
-                    requested_limit,
+                    /*requested_limit*/ None,
                     Some(&command_text),
                 );
                 projected.text
@@ -639,10 +533,7 @@ impl ToolEmitter {
                     applied_patch_delta,
                     formatted_output: Some(content.clone()),
                 };
-                let result = if exit_code == 0
-                    || (matches!(self, Self::Shell { .. })
-                        && exit_code == 1 && ctx.legacy_shell_search_no_match)
-                {
+                let result = if exit_code == 0 {
                     Ok(content)
                 } else {
                     Err(FunctionCallError::RespondToModel(content))
@@ -700,7 +591,7 @@ impl ToolEmitter {
             Err(ToolError::ApprovalRefused(mut failure)) => {
                 let denied = failure.code == codex_protocol::tool_failure::ToolFailureCode::PermissionDenied;
                 let display = match (failure.message.as_str(), self) {
-                    ("rejected by user", Self::Shell { .. } | Self::UnifiedExec { .. }) =>
+                    ("rejected by user", Self::UnifiedExec { .. }) =>
                         "exec command rejected by user".to_string(),
                     ("rejected by user", Self::ApplyPatch { .. }) => "patch rejected by user".to_string(),
                     _ => std::mem::take(&mut failure.message),
@@ -722,7 +613,7 @@ impl ToolEmitter {
                 // a clear, consistent phrase.
                 let normalized = if msg == "rejected by user" {
                     match self {
-                        Self::Shell { .. } | Self::UnifiedExec { .. } => {
+                        Self::UnifiedExec { .. } => {
                             "exec command rejected by user".to_string()
                         }
                         Self::ApplyPatch { .. } => "patch rejected by user".to_string(),
@@ -856,7 +747,6 @@ async fn emit_exec_stage(
                 status: if !failed
                     && !output.timed_out
                     && (exit_code == Some(0)
-                        || (exit_code == Some(1) && ctx.legacy_shell_search_no_match)
                         || ctx
                             .output_metadata
                             .is_some_and(|metadata| metadata.search_no_match))
@@ -1040,13 +930,7 @@ async fn emit_patch_end(
         ctx.turn.full_suite_budget.record_compilation_input_changes(environment, &changed_paths);
     }
     let local_delta = match &tracker_update {
-        TurnDiffTrackerUpdate::Track { delta, .. }
-            if ctx
-                .patch_environment
-                .is_some_and(|environment| !environment.environment.is_remote()) =>
-        {
-            Some(*delta)
-        }
+        TurnDiffTrackerUpdate::Track { delta, .. } if ctx.patch_environment.is_some() => Some(*delta),
         _ => None,
     };
     // Prepare only immutable payload identities on the blocking pool. Publish

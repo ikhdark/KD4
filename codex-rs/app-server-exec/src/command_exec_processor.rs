@@ -22,9 +22,6 @@ use codex_core::exec::ExecExpiration;
 use codex_core::exec::ExecParams;
 use codex_core::exec_env::create_env;
 use codex_core::sandboxing::SandboxPermissions;
-use codex_core::windows_sandbox::WindowsSandboxLevelExt;
-use codex_exec_server::EnvironmentManager;
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 use tokio_util::sync::CancellationToken;
@@ -46,8 +43,7 @@ struct CommandExecLogMetadata {
     timeout_present: bool,
     cwd_present: bool,
     size_present: bool,
-    sandbox_policy_present: bool,
-    permission_profile_present: bool,
+    permissions_present: bool,
 }
 
 fn command_exec_log_metadata(params: &CommandExecParams) -> CommandExecLogMetadata {
@@ -64,8 +60,7 @@ fn command_exec_log_metadata(params: &CommandExecParams) -> CommandExecLogMetada
         timeout_present: params.timeout_ms.is_some(),
         cwd_present: params.cwd.is_some(),
         size_present: params.size.is_some(),
-        sandbox_policy_present: params.sandbox_policy.is_some(),
-        permission_profile_present: params.permission_profile.is_some(),
+        permissions_present: params.permissions.is_some(),
     }
 }
 
@@ -85,79 +80,9 @@ fn log_command_exec_request(params: &CommandExecParams) {
         timeout_present = metadata.timeout_present,
         cwd_present = metadata.cwd_present,
         size_present = metadata.size_present,
-        sandbox_policy_present = metadata.sandbox_policy_present,
-        permission_profile_present = metadata.permission_profile_present,
+        permissions_present = metadata.permissions_present,
         "command request"
     );
-}
-
-async fn legacy_command_exec_config(
-    mut config: Config,
-    cwd: &AbsolutePathBuf,
-    sandbox_policy: codex_protocol::protocol::SandboxPolicy,
-) -> Result<Config, JSONRPCErrorError> {
-    config.cwd = cwd.clone();
-    let workspace_write = matches!(
-        sandbox_policy,
-        codex_protocol::protocol::SandboxPolicy::WorkspaceWrite { .. }
-    );
-    let apply_policy = move || {
-        config.set_legacy_sandbox_policy(sandbox_policy)?;
-        Ok(config)
-    };
-
-    // Workspace-write conversion probes protected metadata and can read a worktree's .git file.
-    // Await the conversion before handing the command to the execution manager.
-    let result: codex_core::config::ConstraintResult<Config> = if workspace_write {
-        let span = tracing::Span::current();
-        let conversion = tokio::task::spawn_blocking(move || {
-            span.in_scope(|| {
-                tracing::trace_span!("legacy_workspace_write_policy_conversion")
-                    .in_scope(apply_policy)
-            })
-        });
-        // If the request is dropped, abort queued work; a running probe only owns the snapshot.
-        tokio_util::task::AbortOnDropHandle::new(conversion)
-            .await
-            .map_err(|err| {
-                internal_error(format!("sandbox policy conversion worker failed: {err}"))
-            })?
-    } else {
-        apply_policy()
-    };
-    result.map_err(|err| invalid_request(format!("invalid sandbox policy: {err}")))
-}
-
-/// Loads the config a `permissionProfile` request runs under.
-async fn permission_profile_command_exec_config(
-    config_manager: &ConfigManager,
-    base_cwd: &AbsolutePathBuf,
-    cwd: &AbsolutePathBuf,
-    permission_profile: String,
-) -> Result<Config, JSONRPCErrorError> {
-    let overrides = ConfigOverrides {
-        cwd: Some(cwd.to_path_buf()),
-        default_permissions: Some(permission_profile),
-        ..Default::default()
-    };
-    let config = config_manager
-        .load_for_cwd(
-            /*request_overrides*/ None,
-            overrides,
-            Some(base_cwd.to_path_buf()),
-        )
-        .await
-        .map_err(|err| invalid_request(format!("invalid permission profile: {err}")))?;
-    if let Some(warning) = config
-        .startup_warnings
-        .iter()
-        .find(|warning| warning.contains("Configured value for `permission_profile` is disallowed"))
-    {
-        return Err(invalid_request(format!(
-            "invalid permission profile: {warning}"
-        )));
-    }
-    Ok(config)
 }
 
 #[derive(Clone)]
@@ -165,7 +90,6 @@ pub struct CommandExecRequestProcessor {
     fallback_cwd: AbsolutePathBuf,
     outgoing: Arc<OutgoingMessageSender>,
     config_manager: ConfigManager,
-    environment_manager: Arc<EnvironmentManager>,
     command_exec_manager: CommandExecManager,
 }
 
@@ -174,13 +98,11 @@ impl CommandExecRequestProcessor {
         config: Arc<Config>,
         outgoing: Arc<OutgoingMessageSender>,
         config_manager: ConfigManager,
-        environment_manager: Arc<EnvironmentManager>,
-    ) -> Self {
+        ) -> Self {
         Self {
             fallback_cwd: config.cwd.clone(),
             outgoing,
             config_manager,
-            environment_manager,
             command_exec_manager: CommandExecManager::default(),
         }
     }
@@ -191,7 +113,6 @@ impl CommandExecRequestProcessor {
         params: CommandExecParams,
         rpc_gate: &ConnectionRpcGate,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.require_local_environment()?;
         self.exec_one_off_command_inner(request_id.clone(), params, rpc_gate)
             .await
             .map(|()| None)
@@ -241,14 +162,6 @@ impl CommandExecRequestProcessor {
         self.command_exec_manager.drain_run_tasks().await;
     }
 
-    fn require_local_environment(&self) -> Result<(), JSONRPCErrorError> {
-        self.environment_manager
-            .try_local_environment()
-            .is_some()
-            .then_some(())
-            .ok_or_else(|| internal_error("local environment is not configured"))
-    }
-
     async fn exec_one_off_command_inner(
         &self,
         request_id: ConnectionRequestId,
@@ -274,14 +187,8 @@ impl CommandExecRequestProcessor {
             cwd,
             env: env_overrides,
             size,
-            sandbox_policy,
-            permission_profile,
+            permissions,
         } = params;
-        if sandbox_policy.is_some() && permission_profile.is_some() {
-            return Err(invalid_request(
-                "`permissionProfile` cannot be combined with `sandboxPolicy`",
-            ));
-        }
 
         if size.is_some() && !tty {
             return Err(invalid_params("command/exec size requires tty: true"));
@@ -316,38 +223,27 @@ impl CommandExecRequestProcessor {
             .map_err(|_| invalid_params(format!("command/exec timeoutMs must be non-negative, got {timeout}")))).transpose()?;
         let cwd = cwd.map_or_else(|| self.fallback_cwd.clone(), |cwd| self.fallback_cwd.join(cwd));
         crate::command_exec::enforce_command_admission(&command, cwd.as_path()).await?;
-        // Resolve every execution setting from one effective snapshot. In particular,
-        // sandbox setup and persisted permission changes must not leave one-off
-        // commands using the server's startup environment or Windows backend.
-        let config = if let Some(permission_profile) = permission_profile {
-            permission_profile_command_exec_config(
-                &self.config_manager,
-                &self.fallback_cwd,
-                &cwd,
-                permission_profile,
+        // Resolve the profile and execution settings from the same current config snapshot.
+        let has_explicit_permissions = permissions.is_some();
+        let config = self
+            .config_manager
+            .load_for_cwd(
+                None,
+                ConfigOverrides {
+                    cwd: Some(cwd.to_path_buf()),
+                    default_permissions: permissions,
+                    ..Default::default()
+                },
+                Some(self.fallback_cwd.to_path_buf()),
             )
-            .await?
-        } else {
-            let config = self
-                .config_manager
-                .load_for_cwd(
-                    None,
-                    ConfigOverrides {
-                        cwd: Some(cwd.to_path_buf()),
-                        ..Default::default()
-                    },
-                    Some(self.fallback_cwd.to_path_buf()),
-                )
-                .await
-                .map_err(|err| {
+            .await
+            .map_err(|err| {
+                if has_explicit_permissions {
+                    invalid_request(format!("invalid permission profile: {err}"))
+                } else {
                     internal_error(format!("failed to load command configuration: {err}"))
-                })?;
-            if let Some(policy) = sandbox_policy.map(|policy| policy.to_core()) {
-                legacy_command_exec_config(config, &cwd, policy).await?
-            } else {
-                config
-            }
-        };
+                }
+            })?;
         let mut env = create_env(
             &config.permissions.shell_environment_policy,
             /*thread_id*/ None,
@@ -356,7 +252,6 @@ impl CommandExecRequestProcessor {
             super::process_exec_processor::EnvironmentOverrides::new(overrides, "command/exec")?
                 .apply(&mut env);
         }
-        let windows_sandbox_level = WindowsSandboxLevel::from_config(&config);
         let output_bytes_cap = if disable_output_cap {
             None
         } else {
@@ -380,8 +275,6 @@ impl CommandExecRequestProcessor {
         let windows_sandbox_workspace_roots = config.effective_workspace_roots();
         tracing::debug!(target: "codex_app_server::desktop_benchmark",
             kdr_desktop_event = "command_config",
-            windows_sandbox_level = ?windows_sandbox_level,
-            private_desktop = config.permissions.windows_sandbox_private_desktop,
             permissions_disabled = matches!(&effective_permission_profile,
                 codex_protocol::models::PermissionProfile::Disabled),
             environment_keys = env.len(),
@@ -394,8 +287,6 @@ impl CommandExecRequestProcessor {
             capture_policy,
             env,
             sandbox_permissions: SandboxPermissions::UseDefault,
-            windows_sandbox_level,
-            windows_sandbox_private_desktop: config.permissions.windows_sandbox_private_desktop,
             justification: None,
             arg0: None,
         };

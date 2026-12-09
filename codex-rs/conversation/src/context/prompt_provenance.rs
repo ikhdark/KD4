@@ -174,7 +174,6 @@ pub enum PromptContextCategory {
     Plugins,
     PluginCatalog,
     AppDesktop,
-    Collaboration,
     EnvironmentPermissions,
     TaskInput,
     History,
@@ -185,7 +184,7 @@ pub enum PromptContextCategory {
 }
 
 impl PromptContextCategory {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 15] = [
         Self::BaseSystem,
         Self::ToolSchemas,
         Self::DiscoveredToolSchemas,
@@ -196,7 +195,6 @@ impl PromptContextCategory {
         Self::Plugins,
         Self::PluginCatalog,
         Self::AppDesktop,
-        Self::Collaboration,
         Self::EnvironmentPermissions,
         Self::TaskInput,
         Self::History,
@@ -204,7 +202,7 @@ impl PromptContextCategory {
         Self::OtherInjected,
     ];
 
-    pub const FIXED_PREFIX: [Self; 12] = [
+    pub const FIXED_PREFIX: [Self; 11] = [
         Self::BaseSystem,
         Self::ToolSchemas,
         Self::Repository,
@@ -214,7 +212,6 @@ impl PromptContextCategory {
         Self::Plugins,
         Self::PluginCatalog,
         Self::AppDesktop,
-        Self::Collaboration,
         Self::EnvironmentPermissions,
         Self::OtherInjected,
     ];
@@ -231,7 +228,6 @@ impl PromptContextCategory {
             Self::Plugins => "plugins",
             Self::PluginCatalog => "plugin_catalog",
             Self::AppDesktop => "app_desktop",
-            Self::Collaboration => "collaboration",
             Self::EnvironmentPermissions => "environment_permissions",
             Self::TaskInput => "task_input",
             Self::History => "history",
@@ -254,7 +250,6 @@ impl PromptContextCategory {
                 | Self::Skills
                 | Self::Plugins
                 | Self::AppDesktop
-                | Self::Collaboration
                 | Self::EnvironmentPermissions
                 | Self::TaskInput
                 | Self::History
@@ -718,7 +713,7 @@ impl PromptProvenanceSidecar {
             .chain(std::iter::repeat(None))
     }
 
-    /// Rebuild alignment only when transport fallback replay changes the
+    /// Rebuild alignment only when a full reseed changes the
     /// assembled sequence. Canonical fingerprints are recovery hints here;
     /// ordinary requests retain occurrence-specific aligned attribution.
     pub fn for_reprojected_items(
@@ -1714,7 +1709,6 @@ fn category_for_stable_kind(kind: StableContextKind) -> PromptContextCategory {
         StableContextKind::Repository | StableContextKind::RepositoryObservation => {
             PromptContextCategory::Repository
         }
-        StableContextKind::Collaboration => PromptContextCategory::Collaboration,
         StableContextKind::SkillUsage | StableContextKind::SelectedSkill => {
             PromptContextCategory::Skills
         }

@@ -6,6 +6,7 @@ use std::sync::Mutex as StdMutex;
 
 use tokio::sync::broadcast;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::ExecServerError;
 use crate::ProcessId;
@@ -26,7 +27,7 @@ pub struct StartedExecProcess {
 /// stdout, stderr, or pty bytes. `Exited` reports the process exit status, while
 /// `Closed` means all output streams have ended and no more output events will
 /// arrive. `Failed` is used when the process session cannot continue, for
-/// example because the remote environment connection disconnected.
+/// example if native exit observation was lost.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecProcessEvent {
     Output(ProcessOutputChunk),
@@ -35,7 +36,7 @@ pub enum ExecProcessEvent {
         through_seq: u64,
         /// Set when this gap is the producer's own capture loss for one
         /// stream (no EOF receipt), occupying only `through_seq`. Absent for
-        /// retention eviction, recovery gaps and legacy peers.
+        /// retention eviction and recovery gaps.
         capture_incomplete: Option<crate::protocol::ExecOutputStream>,
     },
     Exited {
@@ -103,10 +104,6 @@ impl ExecProcessEvent {
 }
 
 impl ExecProcessEventLog {
-    pub(crate) fn same_instance(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
     pub(crate) fn new(event_capacity: usize, byte_capacity: usize) -> Self {
         let (live_tx, _live_rx) = broadcast::channel(event_capacity);
         Self {
@@ -254,13 +251,6 @@ pub trait ExecProcess: Send + Sync {
 
     fn terminate(&self) -> ExecProcessFuture<'_, ()>;
 
-    /// The pinned owner can no longer recover; a fresh session is not this process.
-    fn termination_is_unreachable(&self) -> bool {
-        false
-    }
-
-    /// Preserve unknown outcome outside active task/persistence barriers.
-    fn record_unresolved_termination(&self, _reason: &str) {}
 }
 
 pub type ExecProcessFuture<'a, T> =
@@ -268,6 +258,10 @@ pub type ExecProcessFuture<'a, T> =
 
 pub trait ExecBackend: Send + Sync {
     fn start(&self, params: ExecParams) -> ExecBackendFuture<'_>;
+
+    /// Start under the backend's absolute deadline and existing cleanup custody.
+    /// A deadline error alone does not prove that native execution never began.
+    fn start_before(&self, params: ExecParams, deadline: Instant) -> ExecBackendFuture<'_>;
 }
 
 pub type ExecBackendFuture<'a> =

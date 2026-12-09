@@ -13,50 +13,10 @@ use sha2::Sha256;
 
 use crate::agent::status::AgentHandoff;
 use crate::context::InterAgentCompletionMessage;
-use crate::context::SubagentNotification;
 
 const COMPLETION_MESSAGE_MAX_TOKENS: usize = 4_000;
-const COMPLETION_MESSAGE_ENVELOPE_TOKEN_RESERVE: usize = 100;
-const ERROR_MAX_TOKENS: usize =
-    COMPLETION_MESSAGE_MAX_TOKENS - COMPLETION_MESSAGE_ENVELOPE_TOKEN_RESERVE;
-const ERROR_NEXT_ACTION: &str = "This agent's turn failed. The full sealed error remains available through get_agent_task; retrieve it with the assignment id returned by spawn_agent before deciding whether to retry. If you still need this agent, use the available collaboration tools to give it another task.";
-const TYPED_COMPLETION_NEXT_ACTION: &str = "The full sealed receipt remains available through get_agent_task; retrieve it with the assignment id returned by spawn_agent.";
-
-// Helpers for model-visible session state markers that are stored in user-role
-// messages but are not user intent.
-
-// TODO(jif) unify with structured schema
-pub(crate) fn format_subagent_notification_message(
-    agent_reference: &str,
-    status: &AgentStatus,
-) -> String {
-    match status {
-        AgentStatus::Errored(error) => {
-            format_bounded_subagent_error_notification(agent_reference, error)
-        }
-        status => SubagentNotification::new(agent_reference, status.clone()).render(),
-    }
-}
-
-fn format_bounded_subagent_error_notification(agent_reference: &str, error: &str) -> String {
-    let mut error_budget = ERROR_MAX_TOKENS.min(approx_token_count(error));
-    loop {
-        let error = truncate_text(error, TruncationPolicy::Tokens(error_budget));
-        let message =
-            SubagentNotification::new(agent_reference, AgentStatus::Errored(error)).render();
-        let message_tokens = approx_token_count(&message);
-        if message_tokens < COMPLETION_MESSAGE_MAX_TOKENS || error_budget == 0 {
-            return message;
-        }
-
-        // JSON escaping can expand control characters after raw-text truncation, so tighten the
-        // source budget until the rendered notification itself fits the completion envelope.
-        let next_budget = error_budget
-            .saturating_mul(COMPLETION_MESSAGE_MAX_TOKENS.saturating_sub(1))
-            / message_tokens;
-        error_budget = next_budget.min(error_budget.saturating_sub(1));
-    }
-}
+const ERROR_NEXT_ACTION: &str = "This agent's turn failed. The full sealed error remains available through agent_task/get; retrieve it with the assignment id returned by spawn_agent before deciding whether to retry. If you still need this agent, use the available collaboration tools to give it another task.";
+const TYPED_COMPLETION_NEXT_ACTION: &str = "The full sealed receipt remains available through agent_task/get; retrieve it with the assignment id returned by spawn_agent.";
 
 pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     control: &crate::agent::AgentControl,
@@ -75,7 +35,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     }
     let receipt = binding.map(|binding| {
         format!(
-            "Receipt: get_agent_task({{\"assignment_id\":\"{}\",\"attempt_id\":\"{}\"}})\nProducer attempt: {}",
+            "Receipt: agent_task({{\"operation\":\"get\",\"arguments\":{{\"assignment_id\":\"{}\",\"attempt_id\":\"{}\"}}}})\nProducer attempt: {}",
             binding.assignment_id, binding.attempt_id, binding.attempt_id,
         )
     });

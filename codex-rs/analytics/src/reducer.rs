@@ -114,7 +114,6 @@ use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::TurnSteerResponse;
 use codex_app_server_protocol::UserInput;
 use codex_app_server_protocol::WebSearchAction;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::models::PermissionProfile;
@@ -1611,7 +1610,6 @@ impl AnalyticsReducer {
                     app_server_client,
                     runtime: connection_state.runtime.clone(),
                     model,
-                    ephemeral: thread.ephemeral,
                     thread_source: thread_metadata.thread_source,
                     initialization_mode,
                     subagent_source: thread_metadata.subagent_source.clone(),
@@ -2166,7 +2164,7 @@ pub(crate) fn tracked_tool_item_id(item: &ThreadItem) -> Option<&str> {
         ThreadItem::UserMessage { .. }
         | ThreadItem::HookPrompt { .. }
         | ThreadItem::AgentMessage { .. }
-        | ThreadItem::Plan { .. }
+        | ThreadItem::OmittedTool { .. }
         | ThreadItem::Reasoning { .. }
         | ThreadItem::SubAgentActivity { .. }
         | ThreadItem::ImageView { .. }
@@ -2812,6 +2810,8 @@ fn dynamic_tool_call_outcome(
 ) -> Option<(ToolItemTerminalStatus, Option<ToolItemFailureKind>)> {
     match status {
         DynamicToolCallStatus::InProgress => None,
+        DynamicToolCallStatus::Cancelled => Some((ToolItemTerminalStatus::Interrupted, None)),
+        DynamicToolCallStatus::Unknown => Some((ToolItemTerminalStatus::Unknown, None)),
         DynamicToolCallStatus::Completed => Some((ToolItemTerminalStatus::Completed, None)),
         DynamicToolCallStatus::Failed => Some((
             ToolItemTerminalStatus::Failed,
@@ -2996,7 +2996,6 @@ fn codex_turn_event_params(
         app_server_client,
         runtime,
         submission_type: config.and_then(|config| config.submission_type),
-        ephemeral: config.map(|config| config.ephemeral),
         thread_source: thread_metadata.thread_source.clone(),
         initialization_mode: thread_metadata.initialization_mode,
         subagent_source: thread_metadata.subagent_source.clone(),
@@ -3013,7 +3012,6 @@ fn codex_turn_event_params(
         }),
         approval_policy: config.map(|config| config.approval_policy.to_string()),
         sandbox_network_access: config.map(|config| config.sandbox_network_access),
-        collaboration_mode: config.map(|config| collaboration_mode_mode(config.collaboration_mode)),
         personality: config.and_then(|config| personality_mode(config.personality)),
         workspace_kind: config.and_then(|config| config.workspace_kind.clone()),
         num_input_images: turn_state.num_input_images,
@@ -3081,13 +3079,6 @@ fn sandbox_policy_mode(permission_profile: &PermissionProfile, cwd: &Path) -> &'
                 "workspace_write"
             }
         }
-    }
-}
-
-fn collaboration_mode_mode(mode: ModeKind) -> &'static str {
-    match mode {
-        ModeKind::Plan => "plan",
-        ModeKind::Default | ModeKind::PairProgramming | ModeKind::Execute => "default",
     }
 }
 

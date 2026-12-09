@@ -16,7 +16,6 @@ use super::CodexErrorInfo;
 use super::CodexResult;
 use super::CodexThread;
 use super::CodexThreadSettingsOverrides;
-use super::CollaborationMode;
 use super::Config;
 use super::ConfigManager;
 use super::ConfigOverrides;
@@ -25,7 +24,6 @@ use super::CoreInputItem;
 use super::INPUT_TOO_LARGE_ERROR_CODE;
 use super::InputError;
 use super::JSONRPCErrorError;
-use super::LOCAL_ENVIRONMENT_ID;
 use super::MAX_USER_INPUT_TEXT_CHARS;
 use super::Op;
 use super::OutgoingMessageSender;
@@ -43,8 +41,6 @@ use super::ThreadSettingsUpdateParams;
 use super::ThreadSettingsUpdateResponse;
 use super::ThreadStateManager;
 use super::Turn;
-use super::TurnEnvironmentSelection;
-use super::TurnEnvironmentSelections;
 use super::TurnError;
 use super::TurnInterruptParams;
 use super::TurnInterruptResponse;
@@ -56,13 +52,11 @@ use super::TurnSteerParams;
 use super::TurnSteerRequestError;
 use super::TurnSteerResponse;
 use super::V2UserInput;
-use super::builtin_collaboration_mode_presets;
 use super::internal_error;
 use super::invalid_params;
 use super::invalid_request;
 use super::resolve_request_cwd;
 use super::resolve_runtime_workspace_roots;
-use super::resolve_turn_environment_selections;
 use crate::thread_state::DirectTurnStartRegistration;
 use crate::thread_state::PendingDirectTurnStart;
 use codex_app_server_protocol_types::BugCreateStatus;
@@ -70,15 +64,11 @@ use codex_core::CodexResponsesMetadata;
 use codex_core::ModelClient;
 use codex_core::Prompt;
 use codex_core::ResponseEvent;
-use codex_features::Feature;
-use codex_login::auth::AgentIdentityAuthPolicy;
-use codex_model_provider::provider_uses_first_party_auth_path;
-use codex_model_provider_info::ModelProviderInfo;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ThreadId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::AdditionalContextEntry as CoreAdditionalContextEntry;
 use codex_protocol::protocol::AdditionalContextKind as CoreAdditionalContextKind;
@@ -101,8 +91,8 @@ use std::collections::HashMap;
 
 use crate::image_url::image_url_error;
 
-const DIRECT_INPUT_TO_MULTI_AGENT_V2_SUBAGENT_ERROR: &str =
-    "direct app-server input is not allowed for multi-agent v2 sub-agents";
+const DIRECT_INPUT_TO_SPAWNED_WORKER_ERROR: &str =
+    "direct app-server input is not allowed for spawned workers";
 const MAX_ADDITIONAL_CONTEXT_ENTRIES: usize = 64;
 const MAX_ADDITIONAL_CONTEXT_SOURCE_BYTES: usize = 256;
 const MAX_ADDITIONAL_CONTEXT_AGGREGATE_RAW_BYTES: usize = 128 * 1_024;
@@ -223,17 +213,12 @@ fn task_fingerprint_envelope(
     ]))
 }
 
-async fn environment_fallback_cwd(
-    selections: &[TurnEnvironmentSelection],
-    fallback: impl std::future::Future<Output = AbsolutePathBuf>,
-) -> AbsolutePathBuf {
-    match selections
-        .iter()
-        .find(|selection| selection.environment_id == LOCAL_ENVIRONMENT_ID)
-        .and_then(|selection| selection.cwd.to_abs_path().ok())
-    {
-        Some(cwd) => cwd,
-        None => fallback.await,
+fn preserve_local_turn_request_digest(request: &mut Value) {
+    // Before selection was removed, omitting it serialized as null in the
+    // durable input receipt fingerprint. Retain those receipts across upgrades.
+    // This is hash-format padding only; the RPC rejects the old field.
+    if let Value::Object(request) = request {
+        request.insert("environments".to_string(), Value::Null);
     }
 }
 
@@ -243,6 +228,7 @@ fn canonical_turn_request(params: &TurnStartParams) -> Value {
     if let Value::Object(request) = &mut request {
         request.remove("clientUserMessageId");
     }
+    preserve_local_turn_request_digest(&mut request);
     canonicalize_task_fingerprint_json(&mut request);
     request
 }
@@ -535,17 +521,14 @@ fn validate_response_item_image_urls(items: &[ResponseItem]) -> Result<(), JSONR
         }
         ResponseItem::Reasoning { .. }
         | ResponseItem::AgentMessage { .. }
-        | ResponseItem::LocalShellCall { .. }
         | ResponseItem::FunctionCall { .. }
         | ResponseItem::ToolSearchCall { .. }
         | ResponseItem::CustomToolCall { .. }
         | ResponseItem::ToolSearchOutput { .. }
-        | ResponseItem::WebSearchCall { .. }
         | ResponseItem::ImageGenerationCall { .. }
         | ResponseItem::Compaction { .. }
         | ResponseItem::CompactionTrigger { .. }
         | ResponseItem::ConfigurationUpdate { .. }
-        | ResponseItem::ContextCompaction { .. }
         | ResponseItem::AdditionalTools { .. }
         | ResponseItem::Other => None,
     }) {
@@ -758,18 +741,14 @@ fn estimated_additional_context_rendered_bytes(
 }
 
 struct ThreadSettingsBuildParams {
-    method: &'static str,
-    environments: Option<TurnEnvironmentSelections>,
+    cwd: Option<AbsolutePathBuf>,
     runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
     approval_policy: Option<codex_app_server_protocol_types::AskForApproval>,
-    sandbox_policy: Option<codex_app_server_protocol_types::SandboxPolicy>,
-    permission_profile: Option<PermissionProfile>,
     permissions: Option<String>,
     model: Option<String>,
     service_tier: Option<Option<String>>,
     effort: Option<ReasoningEffort>,
     summary: Option<ReasoningSummary>,
-    collaboration_mode: Option<CollaborationMode>,
     personality: Option<Personality>,
 }
 
@@ -916,30 +895,15 @@ impl TurnRequestProcessor {
         }
         let (thread_id, thread) = self.load_thread(&params.thread_id).await?;
         let (snapshot, config, auth_manager) = thread.config_snapshot_with_runtime_config().await;
-        let selected_environment = snapshot.environment_selections().first();
-        let local_cwd = match selected_environment {
-            Some(selection) => self.thread_manager.environment_manager()
-                .get_environment(&selection.environment_id)
-                .filter(|environment| !environment.is_remote())
-                .and_then(|_| selection.cwd.to_abs_path().ok()),
-            None => Some(snapshot.cwd().clone()),
-        };
-        let cwd = local_cwd.as_ref()
-            .map(|cwd| cwd.to_string_lossy().into_owned())
-            .or_else(|| selected_environment.map(|selection| selection.cwd.to_string()))
-            .unwrap_or_else(|| snapshot.cwd().to_string_lossy().into_owned());
-        let git_enrichment_cwd = local_cwd
-            .as_ref()
-            .map(|cwd| PathUri::from_abs_path(cwd).to_string());
+        let cwd = snapshot.cwd().to_string_lossy().into_owned();
+        let git_enrichment_cwd = PathUri::from_abs_path(snapshot.cwd()).to_string();
         // Capture identity, not the current credentials. A later login/logout
         // cannot authorize an already accepted report, but token refresh for
         // that same managed identity remains the provider owner's decision.
-        let managed_auth_epoch = if provider_uses_first_party_auth_path(&config.model_provider) {
-            Some(auth_manager.policy_auth_snapshot()
-                .map_err(|_| internal_error("could not snapshot classifier authentication"))?.0)
-        } else {
-            None
-        };
+        let managed_auth_epoch = auth_manager
+            .policy_auth_snapshot()
+            .map_err(|_| internal_error("could not snapshot classifier authentication"))?
+            .0;
         let route = BugClassifierRoute {
             config,
             auth_manager,
@@ -966,7 +930,7 @@ impl TurnRequestProcessor {
                 raw_text: &params.raw_text,
                 thread_id: &params.thread_id,
                 cwd: Some(&cwd),
-                git_enrichment_cwd: git_enrichment_cwd.as_deref(),
+                git_enrichment_cwd: Some(&git_enrichment_cwd),
                 repository_root: None,
                 git_commit: None,
             }, &self.bug_dispatch.owner, &route_id)
@@ -1095,13 +1059,10 @@ impl TurnRequestProcessor {
         let route = self.bug_dispatch.accepted_routes.lock().await.get(route_id);
         classify_bug_claim(store, &self.bug_worker_shutdown, claim, async {
             let route = route.ok_or(BugClassificationFailure::ProviderContextUnavailable)?;
-            if let Some(epoch) = route.managed_auth_epoch {
-                route.auth_manager.check_auth_load()
-                    .and_then(|()| route.auth_manager.with_policy_auth_epoch(epoch, || ()))
-                    .map_err(|_| BugClassificationFailure::ProviderContextUnavailable)?;
-            }
-            let context = self.bug_classifier_context(&route).await;
-            Ok(context)
+            route.auth_manager.check_auth_load()
+                .and_then(|()| route.auth_manager.with_policy_auth_epoch(route.managed_auth_epoch, || ()))
+                .map_err(|_| BugClassificationFailure::ProviderContextUnavailable)?;
+            self.bug_classifier_context(&route).await
         }).await;
 
         // Keep the exact route for the existing bounded older-retry policy.
@@ -1114,14 +1075,12 @@ impl TurnRequestProcessor {
         }
     }
 
-    async fn bug_classifier_context(&self, route: &BugClassifierRoute) -> BugClassifierContext {
+    async fn bug_classifier_context(
+        &self,
+        route: &BugClassifierRoute,
+    ) -> Result<BugClassifierContext, BugClassificationFailure> {
         let config = Arc::clone(&route.config);
-        let provider = config.model_provider.clone();
-        let provider_id = config.model_provider_id.clone();
-        let manager = if provider_id == self.config.model_provider_id
-            && provider == self.config.model_provider
-            && Arc::ptr_eq(&route.auth_manager, &self.thread_manager.auth_manager())
-            && config.model_catalog == self.config.model_catalog
+        let manager = if Arc::ptr_eq(&route.auth_manager, &self.thread_manager.auth_manager())
             && config.codex_home == self.config.codex_home
         {
             self.thread_manager.get_models_manager()
@@ -1129,20 +1088,26 @@ impl TurnRequestProcessor {
             codex_core::build_models_manager(&config, Arc::clone(&route.auth_manager))
         };
         let model_info = manager
-            .get_model_info(route.requested_model.as_str(), &config.to_models_manager_config())
-            .await;
-        BugClassifierContext {
+            .get_model_info(
+                route.requested_model.as_str(),
+                &config.to_models_manager_config(),
+                config.http_client_factory(),
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "could not resolve verified model metadata for bug classification");
+                BugClassificationFailure::ProviderContextUnavailable
+            })?;
+        Ok(BugClassifierContext {
             auth_manager: Arc::clone(&route.auth_manager),
             managed_auth_epoch: route.managed_auth_epoch,
             config,
-            provider,
-            provider_id,
             requested_model: route.requested_model.clone(),
             model_info,
             session_source: route.session_source.clone(),
             originator: route.originator.clone(),
             shutdown: self.bug_worker_shutdown.clone(),
-        }
+        })
     }
 
     fn track_error_response(
@@ -1183,31 +1148,14 @@ impl TurnRequestProcessor {
             .config_snapshot()
             .await
             .session_source
-            .accepts_direct_user_input(thread.multi_agent_version())
+            .accepts_direct_user_input()
         {
-            let error = invalid_request(DIRECT_INPUT_TO_MULTI_AGENT_V2_SUBAGENT_ERROR);
+            let error = invalid_request(DIRECT_INPUT_TO_SPAWNED_WORKER_ERROR);
             self.track_error_response(request_id, /*error_type*/ None);
             return Err(error);
         }
 
         Ok(())
-    }
-
-    fn normalize_collaboration_mode(
-        &self,
-        mut collaboration_mode: CollaborationMode,
-    ) -> CollaborationMode {
-        if collaboration_mode.settings.developer_instructions.is_none()
-            && let Some(instructions) = builtin_collaboration_mode_presets()
-                .into_iter()
-                .find(|preset| preset.mode == Some(collaboration_mode.mode))
-                .and_then(|preset| preset.developer_instructions.flatten())
-                .filter(|instructions| !instructions.is_empty())
-        {
-            collaboration_mode.settings.developer_instructions = Some(instructions);
-        }
-
-        collaboration_mode
     }
 
     async fn request_trace_context(
@@ -1262,19 +1210,17 @@ impl TurnRequestProcessor {
             }).collect::<Vec<_>>(),
             "developerInstructions": snapshot.developer_instructions,
             "model": snapshot.model,
-            "modelProviderId": snapshot.model_provider_id,
+            "modelProviderId": OPENAI_PROVIDER_ID,
             "serviceTier": snapshot.service_tier,
             "approvalPolicy": format!("{:?}", snapshot.approval_policy),
             "permissionProfile": format!("{:?}", snapshot.permission_profile),
             "activePermissionProfile": format!("{:?}", snapshot.active_permission_profile),
             "windowsSandboxLevel": format!("{:?}", snapshot.windows_sandbox_level),
-            "environments": format!("{:?}", snapshot.environments),
-            "ephemeral": snapshot.ephemeral,
+            // Preserve the legacy fingerprint of durable threads.
+            "ephemeral": false,
             "reasoningEffort": format!("{:?}", snapshot.reasoning_effort),
             "reasoningSummary": format!("{:?}", snapshot.reasoning_summary),
             "personality": format!("{:?}", snapshot.personality),
-            "collaborationMode": format!("{:?}", snapshot.collaboration_mode),
-            "historyMode": format!("{:?}", snapshot.history_mode),
         })
         .to_string();
         let (task, request) =
@@ -1414,6 +1360,9 @@ impl TurnRequestProcessor {
         let submission_fingerprint = if params.client_user_message_id.is_some() {
             let mut value = serde_json::to_value((&params, &additional_context))
                 .map_err(|error| internal_error(format!("failed to fingerprint input: {error}")))?;
+            if let Some(request) = value.get_mut(0) {
+                preserve_local_turn_request_digest(request);
+            }
             canonicalize_task_fingerprint_json(&mut value);
             let mut writer = Sha256Writer(Sha256::new());
             serde_json::to_writer(&mut writer, &value).map_err(|error| internal_error(error.to_string()))?;
@@ -1542,8 +1491,6 @@ impl TurnRequestProcessor {
                 Some((task, request)) => (Some(task), (!queued).then_some(request)),
                 None => (None, None),
             };
-        let environment_selections =
-            resolve_turn_environment_selections(self.thread_manager.as_ref(), params.environments)?;
 
         // Map v2 input items to core input items.
         let mapped_items: Vec<CoreInputItem> = params
@@ -1553,25 +1500,18 @@ impl TurnRequestProcessor {
             .collect();
         let client_user_message_id = params.client_user_message_id;
         let cwd = resolve_request_cwd(params.cwd)?;
-        let environments = self
-            .build_environment_override(thread.as_ref(), cwd, environment_selections)
-            .await;
         let thread_settings = self
             .build_thread_settings_overrides(
                 thread.as_ref(),
                 ThreadSettingsBuildParams {
-                    method: "turn/start",
-                    environments,
+                    cwd,
                     runtime_workspace_roots: params.runtime_workspace_roots,
                     approval_policy: params.approval_policy,
-                    sandbox_policy: params.sandbox_policy,
-                    permission_profile: params.permission_profile,
                     permissions: params.permissions,
                     model: params.model,
                     service_tier: params.service_tier,
                     effort: params.effort,
                     summary: params.summary,
-                    collaboration_mode: params.collaboration_mode,
                     personality: params.personality,
                 },
             )
@@ -1769,115 +1709,46 @@ impl TurnRequestProcessor {
         Ok(TurnStartResponse { turn })
     }
 
-    async fn build_environment_override(
-        &self,
-        thread: &CodexThread,
-        cwd: Option<AbsolutePathBuf>,
-        environment_selections: Option<Vec<TurnEnvironmentSelection>>,
-    ) -> Option<TurnEnvironmentSelections> {
-        match (cwd, environment_selections) {
-            (None, None) => None,
-            (Some(cwd), None) => {
-                // A legacy host cwd updates local paths, not the selected identities.
-                let mut environment_selections =
-                    thread.config_snapshot().await.environments.environments;
-                for selection in &mut environment_selections {
-                    if selection.environment_id == LOCAL_ENVIRONMENT_ID {
-                        selection.cwd = codex_utils_path_uri::PathUri::from_abs_path(&cwd);
-                    }
-                }
-                Some(TurnEnvironmentSelections::new(cwd, environment_selections))
-            }
-            (cwd, Some(environment_selections)) => {
-                let legacy_fallback_cwd = match cwd {
-                    Some(cwd) => cwd,
-                    None => environment_fallback_cwd(&environment_selections, async {
-                        thread.config_snapshot().await.cwd().clone()
-                    }).await,
-                };
-                Some(TurnEnvironmentSelections::new(
-                    legacy_fallback_cwd,
-                    environment_selections,
-                ))
-            }
-        }
-    }
-
     async fn build_thread_settings_overrides(
         &self,
         thread: &CodexThread,
         params: ThreadSettingsBuildParams,
     ) -> Result<codex_protocol::protocol::ThreadSettingsOverrides, JSONRPCErrorError> {
         let ThreadSettingsBuildParams {
-            method,
-            environments,
+            cwd,
             runtime_workspace_roots,
             approval_policy,
-            sandbox_policy,
-            permission_profile: inline_permission_profile,
             permissions,
             model,
             service_tier,
             effort,
             summary,
-            collaboration_mode,
             personality,
         } = params;
 
-        if permissions.is_some()
-            && (sandbox_policy.is_some() || inline_permission_profile.is_some())
-        {
-            return Err(invalid_request(
-                "`permissions` cannot be combined with `sandboxPolicy` or `permissionProfile`",
-            ));
-        }
-
-        let collaboration_mode =
-            collaboration_mode.map(|mode| self.normalize_collaboration_mode(mode));
         let runtime_workspace_roots_request = runtime_workspace_roots;
-        let has_environment_override = environments.is_some();
         // `thread/settings/update` only acknowledges that the update was queued.
         // Clients that send dependent partial updates should wait for
         // `thread/settings/updated` or combine the fields in one request.
-        let snapshot = if permissions.is_some() {
-            Some(thread.config_snapshot().await)
-        } else {
-            None
-        };
-
-        let has_any_overrides = has_environment_override
+        let has_any_overrides = cwd.is_some()
             || runtime_workspace_roots_request.is_some()
             || approval_policy.is_some()
-            || sandbox_policy.is_some()
-            || inline_permission_profile.is_some()
             || permissions.is_some()
             || model.is_some()
             || service_tier.is_some()
             || effort.is_some()
             || summary.is_some()
-            || collaboration_mode.is_some()
             || personality.is_some();
 
         let runtime_workspace_roots =
             runtime_workspace_roots_request.map(resolve_runtime_workspace_roots);
         let approval_policy =
             approval_policy.map(codex_app_server_protocol_types::AskForApproval::to_core);
-        let sandbox_policy = if inline_permission_profile.is_some() {
-            None
-        } else {
-            sandbox_policy.map(|policy| policy.to_core())
-        };
         let (permission_profile, active_permission_profile, profile_workspace_roots) =
             if let Some(permissions) = permissions {
-                let Some(snapshot) = snapshot.as_ref() else {
-                    return Err(internal_error(format!(
-                        "{method} permission selection missing thread snapshot"
-                    )));
-                };
+                let snapshot = thread.config_snapshot().await;
                 let overrides = ConfigOverrides {
-                    cwd: environments
-                        .as_ref()
-                        .map(|environments| environments.legacy_fallback_cwd.to_path_buf()),
+                    cwd: cwd.as_ref().map(AbsolutePathBuf::to_path_buf),
                     workspace_roots: Some(
                         runtime_workspace_roots
                             .clone()
@@ -1895,23 +1766,11 @@ impl TurnRequestProcessor {
                     )
                     .await
                     .map_config_load_error()?;
-                // Startup config is allowed to fall back when requirements
-                // disallow a configured profile. An explicit settings update
-                // is different: reject it before accepting the request.
-                if let Some(warning) = config.startup_warnings.iter().find(|warning| {
-                    warning.contains("Configured value for `permission_profile` is disallowed")
-                }) {
-                    return Err(invalid_request(format!(
-                        "invalid thread settings override: {warning}"
-                    )));
-                }
                 (
                     Some(config.permissions.permission_profile().clone()),
                     config.permissions.active_permission_profile(),
                     Some(config.permissions.profile_workspace_roots().to_vec()),
                 )
-            } else if let Some(permission_profile) = inline_permission_profile {
-                (Some(permission_profile), None, Some(Vec::new()))
             } else {
                 (None, None, None)
             };
@@ -1920,10 +1779,9 @@ impl TurnRequestProcessor {
         if has_any_overrides {
             thread
                 .preview_thread_settings_overrides(CodexThreadSettingsOverrides {
-                    environments: environments.clone(),
+                    cwd: cwd.clone(),
                     workspace_roots: runtime_workspace_roots.clone(),
                     approval_policy,
-                    sandbox_policy: sandbox_policy.clone(),
                     permission_profile: permission_profile.clone(),
                     active_permission_profile: active_permission_profile.clone(),
                     profile_workspace_roots: profile_workspace_roots.clone(),
@@ -1932,7 +1790,6 @@ impl TurnRequestProcessor {
                     effort: effort.clone(),
                     summary,
                     service_tier: service_tier.clone(),
-                    collaboration_mode: collaboration_mode.clone(),
                     personality,
                 })
                 .await
@@ -1942,11 +1799,10 @@ impl TurnRequestProcessor {
         }
 
         Ok(codex_protocol::protocol::ThreadSettingsOverrides {
-            environments,
+            cwd,
             workspace_roots: runtime_workspace_roots,
             profile_workspace_roots,
             approval_policy,
-            sandbox_policy,
             permission_profile,
             active_permission_profile,
             windows_sandbox_level: None,
@@ -1954,7 +1810,6 @@ impl TurnRequestProcessor {
             effort,
             summary,
             service_tier,
-            collaboration_mode,
             personality,
         })
     }
@@ -1966,25 +1821,18 @@ impl TurnRequestProcessor {
     ) -> Result<ThreadSettingsUpdateResponse, JSONRPCErrorError> {
         let (thread_id, thread) = self.load_thread(&params.thread_id).await?;
         let cwd = resolve_request_cwd(params.cwd)?;
-        let environments = self
-            .build_environment_override(thread.as_ref(), cwd, /*environment_selections*/ None)
-            .await;
         let thread_settings = self
             .build_thread_settings_overrides(
                 thread.as_ref(),
                 ThreadSettingsBuildParams {
-                    method: "thread/settings/update",
-                    environments,
+                    cwd,
                     runtime_workspace_roots: None,
                     approval_policy: params.approval_policy,
-                    sandbox_policy: params.sandbox_policy,
-                    permission_profile: params.permission_profile,
                     permissions: params.permissions,
                     model: params.model,
                     service_tier: params.service_tier,
                     effort: params.effort,
                     summary: params.summary,
-                    collaboration_mode: params.collaboration_mode,
                     personality: params.personality,
                 },
             )
@@ -2068,9 +1916,9 @@ impl TurnRequestProcessor {
             .config_snapshot()
             .await
             .session_source
-            .accepts_direct_user_input(thread.multi_agent_version())
+            .accepts_direct_user_input()
         {
-            return Err(invalid_request(DIRECT_INPUT_TO_MULTI_AGENT_V2_SUBAGENT_ERROR));
+            return Err(invalid_request(DIRECT_INPUT_TO_SPAWNED_WORKER_ERROR));
         }
 
         let mut items = params
@@ -2406,7 +2254,7 @@ impl BugClassifierRoutes {
 struct BugClassifierRoute {
     config: Arc<Config>,
     auth_manager: Arc<AuthManager>,
-    managed_auth_epoch: Option<u64>,
+    managed_auth_epoch: u64,
     requested_model: String,
     session_source: SessionSource,
     originator: String,
@@ -2560,10 +2408,8 @@ async fn discover_bug_git(
 #[derive(Clone)]
 struct BugClassifierContext {
     auth_manager: Arc<AuthManager>,
-    managed_auth_epoch: Option<u64>,
+    managed_auth_epoch: u64,
     config: Arc<Config>,
-    provider: ModelProviderInfo,
-    provider_id: String,
     requested_model: String,
     model_info: ModelInfo,
     session_source: SessionSource,
@@ -2680,7 +2526,7 @@ async fn classify_bug_claim(
             affected_components_json: &classification.affected_components_json,
             stated_cause: classification.stated_cause.as_deref(),
             required_repair: classification.required_repair.as_deref(),
-            classifier_provider_id: &context.provider_id,
+            classifier_provider_id: OPENAI_PROVIDER_ID,
             classifier_requested_model: &context.requested_model,
             classifier_resolved_model: Some(context.model_info.slug.as_str()),
             classifier_reasoning_effort: "low",
@@ -2782,27 +2628,16 @@ async fn classify_bug_report(
     }
     let classifier_thread_id =
         ThreadId::from_string(&claim.attempt_id).map_err(|_| BugClassificationFailure::Provider)?;
-    let agent_identity_policy = if context.config.features.enabled(Feature::UseAgentIdentity) {
-        AgentIdentityAuthPolicy::ChatGptAuth
-    } else {
-        AgentIdentityAuthPolicy::JwtOnly
-    };
     let model_client = ModelClient::new(
         Some(Arc::clone(&context.auth_manager)),
-        agent_identity_policy,
         classifier_thread_id,
-        context.provider.clone(),
         context.session_source.clone(),
         context.originator.clone(),
         context.config.model_verbosity,
-        context
-            .config
-            .features
-            .enabled(Feature::EnableRequestCompression),
         None,
         None,
         context.config.http_client_factory(),
-    ).with_expected_managed_auth_epoch(context.managed_auth_epoch);
+    ).with_expected_managed_auth_epoch(Some(context.managed_auth_epoch));
 
     let mut prompt = Prompt::default();
     prompt.input = vec![ResponseItem::Message {

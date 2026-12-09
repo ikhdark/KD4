@@ -59,11 +59,8 @@ impl FsRequestProcessor {
         }
     }
 
-    fn file_system(&self) -> Result<Arc<dyn ExecutorFileSystem>, JSONRPCErrorError> {
-        self.environment_manager
-            .try_local_environment()
-            .map(|environment| environment.get_filesystem())
-            .ok_or_else(|| internal_error("local filesystem is not configured"))
+    fn file_system(&self) -> Arc<dyn ExecutorFileSystem> {
+        self.environment_manager.environment().get_filesystem()
     }
 
     pub(crate) async fn connection_closed(&self, connection_id: ConnectionId) {
@@ -89,7 +86,6 @@ impl FsRequestProcessor {
         let path = PathUri::from_abs_path(&params.path);
         let bytes = self
             .file_system()
-            .inspect_err(|_| finish_fs_observation(&mut observation, "filesystem_unavailable", || serde_json::Value::Null))?
             .read_file_bounded(&path, max_bytes, /*sandbox*/ None)
             .await
             .inspect_err(|error| observe_fs_error(&mut observation, error))
@@ -129,7 +125,6 @@ impl FsRequestProcessor {
         let path = PathUri::from_abs_path(&params.path);
         let read = self
             .file_system()
-            .inspect_err(|_| finish_fs_observation(&mut observation, "filesystem_unavailable", || serde_json::Value::Null))?
             .read_file_range(
                 &path,
                 params.start,
@@ -167,7 +162,7 @@ impl FsRequestProcessor {
             return Err(write_file_size_error());
         }
         let path = PathUri::from_abs_path(&params.path);
-        self.file_system()?
+        self.file_system()
             .write_file(&path, bytes, /*sandbox*/ None)
             .await
             .map_err(map_fs_error)?;
@@ -179,7 +174,7 @@ impl FsRequestProcessor {
         params: FsCreateDirectoryParams,
     ) -> Result<FsCreateDirectoryResponse, JSONRPCErrorError> {
         let path = PathUri::from_abs_path(&params.path);
-        self.file_system()?
+        self.file_system()
             .create_directory(
                 &path,
                 CreateDirectoryOptions {
@@ -201,8 +196,6 @@ impl FsRequestProcessor {
         let path = PathUri::from_abs_path(&params.path);
         let metadata = self
             .file_system()
-            .inspect_err(|_| finish_fs_observation(&mut observation, "filesystem_unavailable", || serde_json::Value::Null))
-            .map_err(|error| with_metadata_error_data(error, "filesystem_unavailable", None))?
             .get_metadata(&path, /*sandbox*/ None)
             .await
             .inspect_err(|error| observe_fs_error(&mut observation, error))
@@ -237,11 +230,7 @@ impl FsRequestProcessor {
             );
         }
         let path = PathUri::from_abs_path(&params.path);
-        let file_system = self.file_system().inspect_err(|_| {
-            finish_fs_observation(&mut observation, "filesystem_unavailable", || {
-                serde_json::Value::Null
-            });
-        })?;
+        let file_system = self.file_system();
         if let Some(pagination) = params.pagination {
             let page = file_system
                 .read_directory_page(
@@ -356,7 +345,7 @@ impl FsRequestProcessor {
         params: FsRemoveParams,
     ) -> Result<FsRemoveResponse, JSONRPCErrorError> {
         let path = PathUri::from_abs_path(&params.path);
-        self.file_system()?
+        self.file_system()
             .remove(
                 &path,
                 RemoveOptions {
@@ -376,7 +365,7 @@ impl FsRequestProcessor {
     ) -> Result<FsCopyResponse, JSONRPCErrorError> {
         let source_path = PathUri::from_abs_path(&params.source_path);
         let destination_path = PathUri::from_abs_path(&params.destination_path);
-        self.file_system()?
+        self.file_system()
             .copy(
                 &source_path,
                 &destination_path,
@@ -396,7 +385,6 @@ impl FsRequestProcessor {
         params: FsWatchParams,
         rpc_gate: &ConnectionRpcGate,
     ) -> Result<FsWatchResponse, JSONRPCErrorError> {
-        self.file_system()?;
         self.fs_watch_manager
             .watch_with_gate(connection_id, params, rpc_gate)
             .await
@@ -407,7 +395,6 @@ impl FsRequestProcessor {
         connection_id: ConnectionId,
         params: FsUnwatchParams,
     ) -> Result<FsUnwatchResponse, JSONRPCErrorError> {
-        self.file_system()?;
         self.fs_watch_manager.unwatch(connection_id, params).await
     }
 }

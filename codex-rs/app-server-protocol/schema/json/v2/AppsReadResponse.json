@@ -1,30 +1,8 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
-    "AppToolSummary": {
-      "description": "Metadata returned by app/read.",
-      "properties": {
-        "description": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        },
-        "title": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "description",
-        "name"
-      ],
-      "type": "object"
-    },
     "ConnectorMetadata": {
-      "description": "Metadata returned by app/read.",
+      "description": "Directory metadata returned by app/read; it does not indicate installation.",
       "properties": {
         "description": {
           "type": [
@@ -68,15 +46,6 @@
             "type": "string"
           },
           "type": "array"
-        },
-        "toolSummaries": {
-          "items": {
-            "$ref": "#/definitions/AppToolSummary"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
         }
       },
       "required": [

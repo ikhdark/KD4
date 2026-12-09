@@ -4,6 +4,6 @@
 import type { InstalledApp } from "./InstalledApp";
 
 /**
- * The installed connectors in one committed runtime snapshot.
+ * Installed connectors from one committed snapshot. Missing runtime evidence is an RPC error.
  */
 export type AppsInstalledResponse = { apps: Array<InstalledApp>, };

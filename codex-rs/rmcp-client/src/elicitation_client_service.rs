@@ -28,7 +28,6 @@ use crate::rmcp_client::ElicitationPauseRegistry;
 use crate::rmcp_client::ElicitationResponse;
 use crate::rmcp_client::SendElicitation;
 use crate::rmcp_client::SendProgress;
-use crate::rmcp_client::SendResourceChanged;
 use crate::rmcp_client::SendToolListChanged;
 use crate::rmcp_client::SessionLiveness;
 
@@ -50,7 +49,6 @@ pub(crate) struct ElicitationClientService {
     handler: LoggingClientHandler,
     supports_openai_form: bool,
     send_elicitation: Arc<SendElicitation>,
-    send_tool_list_changed: Arc<SendToolListChanged>,
     pause_state: ElicitationPauseRegistry,
     liveness: Arc<Mutex<SessionLiveness>>,
 }
@@ -61,7 +59,6 @@ impl ElicitationClientService {
         send_elicitation: SendElicitation,
         send_progress: SendProgress,
         send_tool_list_changed: SendToolListChanged,
-        send_resource_changed: SendResourceChanged,
         pause_state: ElicitationPauseRegistry,
     ) -> Self {
         let supports_openai_form = client_info
@@ -70,28 +67,18 @@ impl ElicitationClientService {
             .as_ref()
             .is_some_and(|extensions| extensions.contains_key(OPENAI_FORM_METHOD));
         let send_elicitation = Arc::new(send_elicitation);
-        let send_tool_list_changed = Arc::new(send_tool_list_changed);
-        let changed = Arc::clone(&send_tool_list_changed);
         Self {
             handler: LoggingClientHandler::new(
                 client_info,
                 clone_send_elicitation(Arc::clone(&send_elicitation)),
                 send_progress,
-                Box::new(move || changed()),
-                send_resource_changed,
+                send_tool_list_changed,
             ),
             supports_openai_form,
             send_elicitation,
-            send_tool_list_changed,
             pause_state,
             liveness: Arc::default(),
         }
-    }
-
-    pub(crate) fn with_fresh_progress_routes(mut self) -> Self {
-        self.handler.progress_routes = Arc::default();
-        self.liveness = Arc::default();
-        self
     }
 
     pub(crate) fn liveness(&self) -> &Arc<Mutex<SessionLiveness>> {
@@ -100,10 +87,6 @@ impl ElicitationClientService {
 
     pub(crate) fn progress_routes(&self) -> &Arc<ProgressRoutes> {
         &self.handler.progress_routes
-    }
-
-    pub(crate) async fn notify_session_changed(&self) {
-        (self.send_tool_list_changed)().await;
     }
 
     async fn create_elicitation(

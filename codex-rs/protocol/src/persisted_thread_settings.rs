@@ -6,7 +6,6 @@
 //! to their resume or fork boundary, then remove fields covered by explicit
 //! request or startup CLI overrides before applying the result.
 
-use crate::config_types::CollaborationMode;
 use crate::config_types::Personality;
 use crate::config_types::ReasoningSummary;
 use crate::config_types::WindowsSandboxLevel;
@@ -16,10 +15,8 @@ use crate::openai_models::ReasoningEffort;
 use crate::protocol::AskForApproval;
 use crate::protocol::EventMsg;
 use crate::protocol::RolloutItem;
-use crate::protocol::SandboxPolicy;
 use crate::protocol::ThreadSettingsSnapshot;
 use crate::protocol::TurnContextItem;
-use crate::protocol::TurnEnvironmentSelections;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 /// Presence-aware persistent settings reconstructed from a rollout prefix.
@@ -31,21 +28,18 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PersistedThreadSettings {
     pub model: Option<String>,
-    pub model_provider_id: Option<String>,
     pub service_tier: Option<Option<String>>,
     pub developer_instructions: Option<Option<String>>,
     pub approval_policy: Option<AskForApproval>,
     pub permission_profile: Option<PermissionProfile>,
     pub active_permission_profile: Option<Option<ActivePermissionProfile>>,
-    pub environments: Option<TurnEnvironmentSelections>,
+    pub cwd: Option<AbsolutePathBuf>,
     pub workspace_roots: Option<Vec<AbsolutePathBuf>>,
     pub profile_workspace_roots: Option<Vec<AbsolutePathBuf>>,
-    pub sandbox_policy: Option<SandboxPolicy>,
     pub windows_sandbox_level: Option<WindowsSandboxLevel>,
     pub reasoning_effort: Option<Option<ReasoningEffort>>,
     pub reasoning_summary: Option<Option<ReasoningSummary>>,
     pub personality: Option<Option<Personality>>,
-    pub collaboration_mode: Option<CollaborationMode>,
 }
 
 impl PersistedThreadSettings {
@@ -54,9 +48,6 @@ impl PersistedThreadSettings {
     pub fn remove_explicit_overrides(&mut self, mask: &PersistedThreadSettingsOverrideMask) {
         if mask.model {
             self.model = None;
-        }
-        if mask.model_provider_id {
-            self.model_provider_id = None;
         }
         if mask.service_tier {
             self.service_tier = None;
@@ -73,17 +64,14 @@ impl PersistedThreadSettings {
         if mask.active_permission_profile {
             self.active_permission_profile = None;
         }
-        if mask.environments {
-            self.environments = None;
+        if mask.cwd {
+            self.cwd = None;
         }
         if mask.workspace_roots {
             self.workspace_roots = None;
         }
         if mask.profile_workspace_roots {
             self.profile_workspace_roots = None;
-        }
-        if mask.sandbox_policy {
-            self.sandbox_policy = None;
         }
         if mask.windows_sandbox_level {
             self.windows_sandbox_level = None;
@@ -97,9 +85,6 @@ impl PersistedThreadSettings {
         if mask.personality {
             self.personality = None;
         }
-        if mask.collaboration_mode {
-            self.collaboration_mode = None;
-        }
     }
 }
 
@@ -107,21 +92,18 @@ impl PersistedThreadSettings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PersistedThreadSettingsOverrideMask {
     pub model: bool,
-    pub model_provider_id: bool,
     pub service_tier: bool,
     pub developer_instructions: bool,
     pub approval_policy: bool,
     pub permission_profile: bool,
     pub active_permission_profile: bool,
-    pub environments: bool,
+    pub cwd: bool,
     pub workspace_roots: bool,
     pub profile_workspace_roots: bool,
-    pub sandbox_policy: bool,
     pub windows_sandbox_level: bool,
     pub reasoning_effort: bool,
     pub reasoning_summary: bool,
     pub personality: bool,
-    pub collaboration_mode: bool,
 }
 
 impl PersistedThreadSettingsOverrideMask {
@@ -135,7 +117,7 @@ impl PersistedThreadSettingsOverrideMask {
 pub struct PersistedThreadSettingsReducer {
     settings: PersistedThreadSettings,
     saw_initial_session_meta: bool,
-    saw_authoritative_environments: bool,
+    saw_authoritative_cwd: bool,
     /// Turn most recently started in rollout order.
     last_started_turn_id: Option<String>,
     /// Turn that had already started when the latest settings snapshot was
@@ -149,7 +131,7 @@ impl PersistedThreadSettingsReducer {
         Self {
             settings: fallback,
             saw_initial_session_meta: false,
-            saw_authoritative_environments: false,
+            saw_authoritative_cwd: false,
             last_started_turn_id: None,
             stale_turn_id: None,
         }
@@ -169,28 +151,19 @@ impl PersistedThreadSettingsReducer {
         turn.turn_id.is_none() || turn.turn_id != self.stale_turn_id
     }
 
-    /// Legacy turn contexts no longer supply cwd after a full environment snapshot.
-    pub fn accepts_turn_context_environments(&self) -> bool {
-        !self.saw_authoritative_environments
+    /// Legacy turn contexts no longer supply cwd after a full settings snapshot.
+    pub fn accepts_turn_context_cwd(&self) -> bool {
+        !self.saw_authoritative_cwd
     }
 
     pub fn apply_item(&mut self, item: &RolloutItem) {
         match item {
             RolloutItem::SessionMeta(meta_line) if !self.saw_initial_session_meta => {
                 self.saw_initial_session_meta = true;
-                if let Some(provider) = meta_line
-                    .meta
-                    .model_provider
-                    .as_ref()
-                    .filter(|provider| !provider.is_empty())
-                {
-                    self.settings.model_provider_id = Some(provider.clone());
-                }
                 if !meta_line.meta.cwd.as_os_str().is_empty()
                     && let Ok(cwd) = AbsolutePathBuf::from_absolute_path(&meta_line.meta.cwd)
                 {
-                    self.settings.environments =
-                        Some(TurnEnvironmentSelections::new(cwd, Vec::new()));
+                    self.settings.cwd = Some(cwd);
                 }
             }
             RolloutItem::TurnContext(turn_context) => {
@@ -216,7 +189,6 @@ impl PersistedThreadSettingsReducer {
             | RolloutItem::ReasoningGeneration(_)
             | RolloutItem::SessionDiagnostics(_)
             | RolloutItem::ResponseItem(_)
-            | RolloutItem::InterAgentCommunication(_)
             | RolloutItem::InterAgentCommunicationMetadata { .. }
             | RolloutItem::Compacted(_)
             | RolloutItem::WorldState(_)
@@ -231,13 +203,11 @@ impl PersistedThreadSettingsReducer {
             self.settings.reasoning_effort = Some(effort.clone());
         }
         self.settings.approval_policy = Some(turn_context.approval_policy);
-        self.settings.permission_profile = Some(turn_context.permission_profile());
-        self.settings.sandbox_policy = Some(turn_context.sandbox_policy.clone());
-        if !self.saw_authoritative_environments {
-            self.settings.environments = Some(TurnEnvironmentSelections::new(
-                turn_context.cwd.clone(),
-                Vec::new(),
-            ));
+        if let Some(permission_profile) = turn_context.permission_profile.clone() {
+            self.settings.permission_profile = Some(permission_profile);
+        }
+        if self.accepts_turn_context_cwd() {
+            self.settings.cwd = Some(turn_context.cwd.clone());
         }
         if let Some(workspace_roots) = turn_context.workspace_roots.clone() {
             self.settings.workspace_roots = Some(workspace_roots);
@@ -245,20 +215,10 @@ impl PersistedThreadSettingsReducer {
         if let Some(personality) = turn_context.personality {
             self.settings.personality = Some(personality);
         }
-        if let Some(collaboration_mode) = turn_context.collaboration_mode.clone() {
-            self.settings.collaboration_mode = Some(collaboration_mode);
-        } else if let Some(collaboration_mode) = self.settings.collaboration_mode.clone() {
-            self.settings.collaboration_mode = Some(collaboration_mode.with_updates(
-                Some(turn_context.model.clone()),
-                turn_context.effort.clone(),
-                /*developer_instructions*/ None,
-            ));
-        }
     }
 
     fn apply_snapshot(&mut self, snapshot: &ThreadSettingsSnapshot) {
         self.settings.model = Some(snapshot.model.clone());
-        self.settings.model_provider_id = Some(snapshot.model_provider_id.clone());
         if let Some(service_tier) = snapshot.service_tier.as_ref() {
             self.settings.service_tier = Some(service_tier.clone());
         }
@@ -270,24 +230,13 @@ impl PersistedThreadSettingsReducer {
         if let Some(active_permission_profile) = snapshot.active_permission_profile.as_ref() {
             self.settings.active_permission_profile = Some(active_permission_profile.clone());
         }
-        if let Some(environments) = snapshot.environments.clone() {
-            self.settings.environments = Some(environments);
-            self.saw_authoritative_environments = true;
-        } else {
-            self.settings.environments = Some(TurnEnvironmentSelections::new(
-                snapshot.cwd.clone(),
-                Vec::new(),
-            ));
-            self.saw_authoritative_environments = true;
-        }
+        self.settings.cwd = Some(snapshot.cwd.clone());
+        self.saw_authoritative_cwd = true;
         if let Some(workspace_roots) = snapshot.workspace_roots.clone() {
             self.settings.workspace_roots = Some(workspace_roots);
         }
         if let Some(profile_workspace_roots) = snapshot.profile_workspace_roots.clone() {
             self.settings.profile_workspace_roots = Some(profile_workspace_roots);
-        }
-        if let Some(sandbox_policy) = snapshot.sandbox_policy.clone() {
-            self.settings.sandbox_policy = Some(sandbox_policy);
         }
         if let Some(windows_sandbox_level) = snapshot.windows_sandbox_level {
             self.settings.windows_sandbox_level = Some(windows_sandbox_level);
@@ -301,7 +250,6 @@ impl PersistedThreadSettingsReducer {
         if let Some(personality) = snapshot.personality {
             self.settings.personality = Some(personality);
         }
-        self.settings.collaboration_mode = Some(snapshot.collaboration_mode.clone());
     }
 }
 

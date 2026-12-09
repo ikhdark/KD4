@@ -1,5 +1,3 @@
-pub(crate) mod agent_jobs;
-pub(crate) mod agent_jobs_spec;
 pub(crate) mod apply_patch;
 pub(crate) mod apply_patch_operations;
 pub(crate) mod apply_patch_retries;
@@ -46,8 +44,7 @@ pub(crate) mod request_plugin_install_spec;
 mod request_user_input;
 pub(crate) mod request_user_input_spec;
 mod save_turn_diff;
-mod shell;
-pub(crate) use shell::validation_diagnostic_range;
+pub(crate) use crate::validation_task::validation_diagnostic_range;
 pub(crate) mod shell_spec;
 mod snapshot_freshness;
 pub(crate) mod source_path_repair;
@@ -105,7 +102,6 @@ pub(crate) use file_search::{FileSearchHandler, cancelled_before_launch as file_
 pub(crate) use list_processes::ListProcessesHandler;
 pub(crate) use lookup_executable::LookupExecutableHandler;
 pub use mcp::McpHandler;
-pub use mcp_resource::ListMcpResourceTemplatesHandler;
 pub use mcp_resource::ListMcpResourcesHandler;
 pub use mcp_resource::ReadMcpResourceHandler;
 pub use plan::PlanHandler;
@@ -122,9 +118,9 @@ pub(crate) use read_tool_output::route_audit_to_readable_owner;
 pub use request_plugin_install::RequestPluginInstallHandler;
 pub use request_user_input::RequestUserInputHandler;
 pub(crate) use save_turn_diff::SaveTurnDiffHandler;
-pub use shell::ShellCommandHandler;
-pub(crate) use shell::ShellCommandHandlerOptions;
-pub(crate) use shell::VALIDATION_COMMAND_TIMEOUT_MS;
+const SHELL_OVERRIDE_REMOVED: &str =
+    "`shell` is not supported; omit it. Script commands use the environment's PowerShell 7 executable.";
+
 pub(crate) use snapshot_freshness::CheckSnapshotFreshnessHandler;
 pub(crate) use tool_search::ToolSearchHandler;
 pub(crate) use tool_search::ToolSearchHandlerCache;
@@ -354,94 +350,39 @@ where
     parse_arguments(arguments)
 }
 
-fn resolve_workdir_base_path(
-    arguments: &str,
-    default_cwd: &AbsolutePathBuf,
-) -> Result<AbsolutePathBuf, FunctionCallError> {
-    let arguments: Value = parse_arguments(arguments)?;
-    Ok(arguments
-        .get("workdir")
-        .and_then(Value::as_str)
-        .filter(|workdir| !workdir.is_empty())
-        .map_or_else(|| default_cwd.clone(), |workdir| default_cwd.join(workdir)))
+pub(crate) fn resolve_tool_environment(
+    environments: &TurnEnvironmentSnapshot,
+) -> Result<Option<&TurnEnvironment>, FunctionCallError> {
+    if environments.starting().is_some() {
+        return Err(FunctionCallError::RespondToModel(
+            "The local execution environment is not ready.".into(),
+        ));
+    }
+    Ok(environments.primary())
 }
 
-pub(crate) fn resolve_tool_environment<'a>(
-    environments: &'a TurnEnvironmentSnapshot,
-    environment_id: Option<&str>,
-) -> Result<Option<&'a TurnEnvironment>, FunctionCallError> {
-    environment_id.map_or_else(
-        || {
-            if environments.starting.iter().any(|environment| environment.selection_index == 0) {
-                return Err(FunctionCallError::RespondToModel(
-                    "the selected primary environment is not ready; no other environment was selected".into(),
-                ));
-            }
-            Ok(environments.primary())
-        },
-        |environment_id| {
-            environments
-                .turn_environments
-                .iter()
-                .find(|environment| environment.environment_id == environment_id)
-                .map(Some)
-                .ok_or_else(|| {
-                    FunctionCallError::RespondToModel(format!(
-                        "unknown turn environment id `{environment_id}`"
-                    ))
-                })
-        },
-    )
-}
-
-/// Read-only tools may wait for the captured environment to finish startup.
+/// Read-only tools may wait for the captured local environment to finish startup.
 pub(crate) async fn wait_for_tool_environment(
     environments: &TurnEnvironmentSnapshot,
-    environment_id: Option<&str>,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<TurnEnvironment>, FunctionCallError> {
-    let ready = match environment_id {
-        Some(id) => environments
-            .turn_environments
-            .iter()
-            .find(|environment| environment.environment_id == id),
-        None => environments.primary(),
-    };
-    if let Some(ready) = ready {
-        let mut ready = ready.clone();
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return Err(FunctionCallError::RespondToModel("environment wait cancelled".into())),
-            result = ready.refresh_runtime() => result.map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?,
+    if let Some(ready) = environments.primary() {
+        if cancellation.is_cancelled() {
+            return Err(FunctionCallError::RespondToModel("environment wait cancelled".into()));
         }
-        return Ok(Some(ready));
+        return Ok(Some(ready.clone()));
     }
-    let starting = match environment_id {
-        Some(id) => environments
-            .starting
-            .iter()
-            .find(|environment| environment.selection.environment_id == id),
-        None => environments
-            .starting
-            .iter()
-            .find(|environment| environment.selection_index == 0),
+    let Some(starting) = environments.starting() else {
+        return Ok(None);
     };
-    let Some(starting) = starting else {
-        return resolve_tool_environment(environments, environment_id).map(Option::<&_>::cloned);
-    };
-    let mut ready = tokio::select! {
+    let ready = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(FunctionCallError::RespondToModel(
             "Cancelled while waiting for execution environment startup; no operation was started.".into())),
         result = starting.wait_until_ready() => result.map_err(|error|
             FunctionCallError::RespondToModel(format!(
-                "environment `{}` failed to start: {error}", starting.selection.environment_id))),
+                "The local execution environment failed to start: {error}"))),
     }?;
-    tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => return Err(FunctionCallError::RespondToModel("environment wait cancelled".into())),
-        result = ready.refresh_runtime() => result.map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?,
-    }
     Ok(Some(ready))
 }
 
@@ -450,27 +391,19 @@ pub(crate) async fn wait_for_tool_environment(
 /// that action; the next sampling refresh discovers the newly ready scope.
 pub(crate) async fn wait_for_observed_tool_environment(
     environments: &TurnEnvironmentSnapshot,
-    environment_id: Option<&str>,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<TurnEnvironment>, FunctionCallError> {
-    let ready = wait_for_tool_environment(environments, environment_id, cancellation).await?;
-    if let Some(environment) = &ready
-        && !environments.turn_environments.iter().any(|sampled| {
-            sampled.environment_id == environment.environment_id
-                && sampled.cwd() == environment.cwd()
-                && sampled.owner_id() == environment.owner_id()
-        })
-    {
-        return Err(FunctionCallError::RespondToModel(format!(
-            "Environment `{}` became ready after this action was sampled. No operation was started. Its applicable AGENTS.md instructions were not observed for that sampling step. Reconsider the action after the next instruction refresh; do not replay it automatically.",
-            environment.environment_id,
-        )));
+    let ready = wait_for_tool_environment(environments, cancellation).await?;
+    if ready.is_some() && environments.primary().is_none() {
+        return Err(FunctionCallError::RespondToModel(
+            "The local execution environment became ready after this action was sampled. No operation was started. Its applicable AGENTS.md instructions were not observed for that sampling step. Reconsider the action after the next instruction refresh; do not replay it automatically.".into(),
+        ));
     }
     Ok(ready)
 }
 
-/// For `exec_command` and `shell_command` returns made before the handler
-/// intercepts a patch, reserves a process or starts anything: the failure then
+/// For `exec_command` returns made before the handler
+/// reserves a process or starts anything: the failure then
 /// says nothing ran instead of the legacy unknown certainty, which blocks an
 /// unchanged retry. Some of these returns hold a validation-policy permit; it
 /// is released on drop.
@@ -524,59 +457,28 @@ pub(crate) fn allows_inline_sandbox_approval(policy: AskForApproval) -> bool {
     }
 }
 
-/// Validates feature/policy constraints for `with_additional_permissions` and
-/// normalizes any path-based permissions. Errors if the request is invalid.
-/// Both callers validate before they start anything, so a refusal says so.
-pub(crate) fn normalize_and_validate_additional_permissions(
-    additional_permissions_allowed: bool,
-    approval_policy: AskForApproval,
-    sandbox_permissions: SandboxPermissions,
-    additional_permissions: Option<AdditionalPermissionProfile>,
-    permissions_preapproved: bool,
-) -> Result<Option<AdditionalPermissionProfile>, FunctionCallError> {
-    normalize_and_validate_permission_profile(
-        additional_permissions_allowed,
-        approval_policy,
-        sandbox_permissions,
-        additional_permissions,
-        permissions_preapproved,
-        normalize_additional_permissions,
-        AdditionalPermissionProfile::is_empty,
-    )
-}
-
-/// Retains foreign environment paths through permission validation. The native
-/// conversion is only a compatibility projection, never the grant authority.
+/// Permission URI paths must convert to native paths before normalization.
 pub(super) fn normalize_and_validate_additional_permissions_uri(
-    additional_permissions_allowed: bool,
     approval_policy: AskForApproval,
     sandbox_permissions: SandboxPermissions,
     additional_permissions: Option<UriAdditionalPermissionProfile>,
     permissions_preapproved: bool,
 ) -> Result<Option<UriAdditionalPermissionProfile>, FunctionCallError> {
     normalize_and_validate_permission_profile(
-        additional_permissions_allowed,
         approval_policy,
         sandbox_permissions,
         additional_permissions,
         permissions_preapproved,
         |permissions| {
-            match AdditionalPermissionProfile::try_from(permissions.clone()) {
-                // Preserve native path normalization for existing local callers.
-                Ok(native) => normalize_additional_permissions(native).map(Into::into),
-                Err(_) => {
-                    codex_sandboxing::policy_transforms::normalize_uri_additional_permissions(
-                        permissions,
-                    )
-                }
-            }
+            let native = AdditionalPermissionProfile::try_from(permissions)
+                .map_err(|error| error.to_string())?;
+            normalize_additional_permissions(native).map(Into::into)
         },
         UriAdditionalPermissionProfile::is_empty,
     )
 }
 
 fn normalize_and_validate_permission_profile<T>(
-    additional_permissions_allowed: bool,
     approval_policy: AskForApproval,
     sandbox_permissions: SandboxPermissions,
     additional_permissions: Option<T>,
@@ -588,16 +490,6 @@ fn normalize_and_validate_permission_profile<T>(
         sandbox_permissions,
         SandboxPermissions::WithAdditionalPermissions
     );
-
-    if !permissions_preapproved
-        && !additional_permissions_allowed
-        && (uses_additional_permissions || additional_permissions.is_some())
-    {
-        return Err(command_argument_refusal(
-            "additional permissions are disabled; enable `features.exec_permission_approvals` before using `with_additional_permissions`"
-                .to_string(),
-        ));
-    }
 
     if uses_additional_permissions {
         if !permissions_preapproved && !allows_inline_sandbox_approval(approval_policy) {
@@ -633,26 +525,8 @@ fn normalize_and_validate_permission_profile<T>(
 
 pub(super) struct EffectiveAdditionalPermissions {
     pub sandbox_permissions: SandboxPermissions,
-    pub additional_permissions: Option<AdditionalPermissionProfile>,
     pub additional_permissions_uri: Option<UriAdditionalPermissionProfile>,
     pub permissions_preapproved: bool,
-}
-
-pub(super) fn implicit_granted_permissions(
-    sandbox_permissions: SandboxPermissions,
-    additional_permissions: Option<&AdditionalPermissionProfile>,
-    effective_additional_permissions: &EffectiveAdditionalPermissions,
-) -> Option<AdditionalPermissionProfile> {
-    if !sandbox_permissions.uses_additional_permissions()
-        && !matches!(sandbox_permissions, SandboxPermissions::RequireEscalated)
-        && additional_permissions.is_none()
-    {
-        effective_additional_permissions
-            .additional_permissions
-            .clone()
-    } else {
-        None
-    }
 }
 
 pub(super) async fn apply_granted_turn_permissions(
@@ -685,8 +559,7 @@ pub(super) async fn apply_granted_turn_permissions_uri(
     if matches!(sandbox_permissions, SandboxPermissions::RequireEscalated) {
         return EffectiveAdditionalPermissions {
             sandbox_permissions,
-            additional_permissions_uri: additional_permissions.clone().map(Into::into),
-            additional_permissions,
+            additional_permissions_uri: additional_permissions.map(Into::into),
             permissions_preapproved: false,
         };
     }
@@ -709,10 +582,6 @@ pub(super) async fn apply_granted_turn_permissions_uri(
         _ => false,
     };
 
-    let effective_permissions = effective_permissions_uri
-        .clone()
-        .and_then(|permissions| AdditionalPermissionProfile::try_from(permissions).ok());
-
     let sandbox_permissions = if effective_permissions_uri.is_some()
         && !sandbox_permissions.uses_additional_permissions()
     {
@@ -723,7 +592,6 @@ pub(super) async fn apply_granted_turn_permissions_uri(
 
     EffectiveAdditionalPermissions {
         sandbox_permissions,
-        additional_permissions: effective_permissions,
         additional_permissions_uri: effective_permissions_uri,
         permissions_preapproved,
     }

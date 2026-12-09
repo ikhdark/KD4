@@ -91,6 +91,7 @@ def _is_control_request(method: str, params: JsonObject | None) -> bool:
         and "objective" not in params
     )
 
+
 _LOGGER = logging.getLogger(__name__)
 # Mirrors MAX_DEVICE_CODE_LIFETIME in codex-login. The native token exchange
 # can take another 30 seconds; allow 30 more for publication and delivery.
@@ -800,8 +801,6 @@ class CodexClient:
         except MethodNotFoundError as exc:
             if method.startswith("thread/goal/"):
                 raise MethodNotFoundError(exc.code, "This runtime has retired thread goals. Use thread/turn operations; historical goal methods require an older compatible runtime.", exc.data) from exc
-            if method.startswith("externalAgentConfig/"):
-                raise MethodNotFoundError(exc.code, "This runtime does not support the legacy external-agent import API. Import with a compatible runtime version; no migration was performed.", exc.data) from exc
             raise
         if not isinstance(result, dict):
             raise CodexError(f"{method} response must be a JSON object")
@@ -1200,7 +1199,7 @@ class CodexClient:
                 -32600,
                 f"thread must be idle before starting a goal: {thread_id}",
             )
-        if thread.ephemeral or thread.path is None:
+        if thread.path is None:
             raise InvalidRequestError(
                 -32600,
                 f"thread must be persisted before starting a goal: {thread_id}",

@@ -32,7 +32,6 @@ use tracing::warn;
 use crate::rmcp_client::Elicitation;
 use crate::rmcp_client::SendElicitation;
 use crate::rmcp_client::SendProgress;
-use crate::rmcp_client::SendResourceChanged;
 use crate::rmcp_client::SendToolListChanged;
 
 // One table per transport session: rmcp's numeric tokens restart on reconnect.
@@ -90,7 +89,6 @@ pub(crate) struct LoggingClientHandler {
     send_elicitation: Arc<SendElicitation>,
     send_progress: Arc<SendProgress>,
     send_tool_list_changed: Arc<SendToolListChanged>,
-    send_resource_changed: Arc<SendResourceChanged>,
     pub(crate) progress_routes: Arc<ProgressRoutes>,
 }
 
@@ -100,14 +98,12 @@ impl LoggingClientHandler {
         send_elicitation: SendElicitation,
         send_progress: SendProgress,
         send_tool_list_changed: SendToolListChanged,
-        send_resource_changed: SendResourceChanged,
     ) -> Self {
         Self {
             client_info,
             send_elicitation: Arc::new(send_elicitation),
             send_progress: Arc::new(send_progress),
             send_tool_list_changed: Arc::new(send_tool_list_changed),
-            send_resource_changed: Arc::new(send_resource_changed),
             progress_routes: Arc::default(),
         }
     }
@@ -178,12 +174,10 @@ impl ClientHandler for LoggingClientHandler {
         _context: NotificationContext<RoleClient>,
     ) {
         info!("MCP server resource updated (uri: {})", params.uri);
-        (self.send_resource_changed)().await;
     }
 
     async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
         info!("MCP server resource list changed");
-        (self.send_resource_changed)().await;
     }
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {

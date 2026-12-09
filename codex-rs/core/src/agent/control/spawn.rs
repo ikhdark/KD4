@@ -1,11 +1,9 @@
 use super::residency::is_v2_resident_session_source;
 use super::*;
 use crate::context::ContextualUserFragment;
-use crate::context::EffectiveMultiAgentMode;
-use crate::context::MultiAgentModeInstructions;
 use crate::context::TaskCapsuleFragment;
+use codex_agent_task_store::AgentTaskBindingDraft;
 use codex_extension_api::ExtensionDataInit;
-use codex_protocol::protocol::DiagnosticOrigins;
 use tracing::Instrument;
 
 const AGENT_NAMES: &str = include_str!("../agent_names.txt");
@@ -23,7 +21,6 @@ struct SpawnAgentThreadInheritance {
 /// asynchronous worktree or task-store preparation. Dropping an unconsumed value
 /// releases every reservation exactly once.
 pub(crate) struct PreparedTypedSpawn {
-    multi_agent_version: MultiAgentVersion,
     reservation: crate::agent::registry::SpawnReservation,
     session_source: SessionSource,
     agent_metadata: AgentMetadata,
@@ -39,7 +36,6 @@ impl std::fmt::Debug for PreparedTypedSpawn {
 
 /// Revalidated logical capacity consumed immediately before durable assignment creation.
 pub(crate) struct ConsumedTypedSpawn {
-    multi_agent_version: MultiAgentVersion,
     reservation: crate::agent::registry::SpawnReservation,
     session_source: SessionSource,
     agent_metadata: AgentMetadata,
@@ -48,18 +44,11 @@ pub(crate) struct ConsumedTypedSpawn {
 }
 
 impl PreparedTypedSpawn {
-    async fn consume(
+    fn consume(
         self,
-        state: &Arc<ThreadManagerState>,
-        config: &Config,
-        requested_source: Option<&SessionSource>,
+        requested_source: &SessionSource,
         parent_thread_id: Option<ThreadId>,
     ) -> CodexResult<ConsumedTypedSpawn> {
-        let requested_source = requested_source.ok_or_else(|| {
-            CodexErr::InvalidRequest(
-                "prepared typed spawn requires a thread-spawn session source".to_string(),
-            )
-        })?;
         if !typed_spawn_sources_match(&self.session_source, requested_source) {
             return Err(CodexErr::InvalidRequest(
                 "prepared typed spawn no longer matches the requested source".to_string(),
@@ -73,22 +62,7 @@ impl PreparedTypedSpawn {
                 "prepared typed spawn parent does not match the requested parent".to_string(),
             ));
         }
-        let current_version = state
-            .effective_multi_agent_version_for_spawn(
-                &InitialHistory::New,
-                Some(requested_source),
-                parent_thread_id,
-                /*forked_from_thread_id*/ None,
-                config,
-            )
-            .await;
-        if current_version != self.multi_agent_version || current_version != MultiAgentVersion::V2 {
-            return Err(CodexErr::InvalidRequest(
-                "prepared typed spawn configuration changed before consumption".to_string(),
-            ));
-        }
         Ok(ConsumedTypedSpawn {
-            multi_agent_version: self.multi_agent_version,
             reservation: self.reservation,
             session_source: self.session_source,
             agent_metadata: self.agent_metadata,
@@ -96,23 +70,6 @@ impl PreparedTypedSpawn {
             cleanup_admission: self.cleanup_admission,
         })
     }
-}
-
-fn validate_typed_binding_path(
-    options: &SpawnAgentOptions,
-    metadata: &AgentMetadata,
-) -> CodexResult<()> {
-    if let Some(binding) = options.typed_task_binding.as_ref() {
-        let path = metadata.agent_path.as_ref().map(ToString::to_string);
-        if path.as_deref() != Some(binding.agent_path.as_str()) {
-            return Err(CodexErr::InvalidRequest(format!(
-                "typed task binding path {} does not match spawned agent path {}",
-                binding.agent_path,
-                path.as_deref().unwrap_or("<missing>")
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn typed_spawn_sources_match(prepared: &SessionSource, requested: &SessionSource) -> bool {
@@ -140,18 +97,6 @@ fn typed_spawn_sources_match(prepared: &SessionSource, requested: &SessionSource
         }
         _ => false,
     }
-}
-
-/// Initial input delivered after a spawned agent acquires execution capacity.
-///
-/// V2 communication spawns keep the communication and its context paired so centralized
-/// submission and lifecycle logging cannot receive one without the other. Other spawn sources
-/// provide user input directly, making an uncontextualized inter-agent communication
-/// unrepresentable.
-enum SpawnInitialInput {
-    UserInput(Vec<UserInput>),
-    InterAgentCommunication(InterAgentCommunication, AgentCommunicationContext),
-    TaskCapsule(String),
 }
 
 // Before publication, capacity belongs to the created child even when its caller
@@ -474,161 +419,6 @@ pub(super) fn agent_nickname_candidates<'a>(config: &'a Config, role_name: Optio
     default_agent_nickname_list()
 }
 
-fn keep_forked_rollout_item(item: &RolloutItem, preserve_reference_context_item: bool) -> bool {
-    match item {
-        // A fork borrows conversation, not the parent's task-completion authority.
-        RolloutItem::ResponseItem(item)
-            if crate::plan_store::plan_snapshot_from_item(item).is_some() => false,
-        RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::PlanUpdate(_)) => false,
-        RolloutItem::ResponseItem(ResponseItem::Message { role, phase, .. }) => match role.as_str()
-        {
-            "system" | "developer" | "user" => true,
-            "assistant" => *phase == Some(MessagePhase::FinalAnswer),
-            _ => false,
-        },
-        RolloutItem::ResponseItem(
-            ResponseItem::AdditionalTools { .. }
-            | ResponseItem::AgentMessage { .. }
-            | ResponseItem::Reasoning { .. }
-            | ResponseItem::LocalShellCall { .. }
-            | ResponseItem::FunctionCall { .. }
-            | ResponseItem::ToolSearchCall { .. }
-            | ResponseItem::FunctionCallOutput { .. }
-            | ResponseItem::CustomToolCall { .. }
-            | ResponseItem::CustomToolCallOutput { .. }
-            | ResponseItem::ToolSearchOutput { .. }
-            | ResponseItem::WebSearchCall { .. }
-            | ResponseItem::ImageGenerationCall { .. }
-            | ResponseItem::Compaction { .. }
-            | ResponseItem::CompactionTrigger { .. }
-            | ResponseItem::ConfigurationUpdate { .. }
-            | ResponseItem::ContextCompaction { .. }
-            | ResponseItem::Other,
-        ) => false,
-        RolloutItem::InterAgentCommunication(_)
-        | RolloutItem::InterAgentCommunicationMetadata { .. } => false,
-        RolloutItem::ToolManifest(_) => false,
-        // Full-history forks retain the inherited context baseline and can keep diffing
-        // from the parent's durable baseline. Truncated forks drop part of that prompt,
-        // so they must rebuild context on their first child turn.
-        RolloutItem::TurnContext(_) | RolloutItem::WorldState(_) => preserve_reference_context_item,
-        RolloutItem::Compacted(_)
-        | RolloutItem::AdditionalContextState { .. }
-        | RolloutItem::ContextReplay { .. }
-        | RolloutItem::SamplingBoundary(_)
-        | RolloutItem::ReasoningGeneration(_)
-        | RolloutItem::SessionDiagnostics(_)
-        | RolloutItem::EventMsg(_)
-        | RolloutItem::SessionMeta(_) => true,
-    }
-}
-
-fn keep_forked_replacement_item(item: &ResponseItem, delegation: &ForkedDelegationContext) -> bool {
-    let allowed = match item {
-        ResponseItem::Message { role, phase, .. } => match role.as_str() {
-            "system" | "developer" | "user" => true,
-            "assistant" => *phase == Some(MessagePhase::FinalAnswer),
-            _ => false,
-        },
-        ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. } => true,
-        _ => false,
-    };
-    allowed
-        && crate::plan_store::plan_snapshot_from_item(item).is_none()
-        && !delegation.excludes_message(item)
-}
-
-fn clone_forked_rollout_item(item: &RolloutItem, delegation: &ForkedDelegationContext) -> RolloutItem {
-    if let RolloutItem::Compacted(compacted) = item {
-        RolloutItem::Compacted(codex_protocol::protocol::CompactedItem {
-            message: compacted.message.clone(),
-            provenance: compacted.provenance.clone(),
-            replacement_history: compacted.replacement_history.as_ref().map(|history| {
-                history.iter()
-                    .filter(|item| keep_forked_replacement_item(item, delegation))
-                    .cloned()
-                    .map(|mut item| {
-                        delegation.remove_root_mode(&mut item);
-                        item
-                    })
-                    .collect()
-            }),
-            window_number: compacted.window_number,
-            first_window_id: compacted.first_window_id.clone(),
-            previous_window_id: compacted.previous_window_id.clone(),
-            window_id: compacted.window_id.clone(),
-        })
-    } else {
-        item.clone()
-    }
-}
-
-struct ForkedDelegationContext {
-    usage_hints: Vec<String>,
-    root_mode_to_drop: Option<String>,
-    configured_policy_marker: String,
-}
-
-impl ForkedDelegationContext {
-    fn excludes_message(&self, item: &ResponseItem) -> bool {
-        is_multi_agent_v2_usage_hint_message(item, &self.usage_hints)
-            || matches!(item, ResponseItem::Message { content, .. }
-                if content.len() == 1 && self.root_mode_index(item).is_some())
-    }
-
-    fn root_mode_index(&self, item: &ResponseItem) -> Option<usize> {
-        let root_mode = self.root_mode_to_drop.as_ref()?;
-        if !crate::stable_context::is_trusted_stable_context_item(item) {
-            return None;
-        }
-        let ResponseItem::Message { role, content, .. } = item else {
-            return None;
-        };
-        if role != "developer" {
-            return None;
-        }
-        // The configured policy marker is followed by arbitrary authored text.
-        // Do not treat an exact quote in that slot as the root-owned mode.
-        content.iter().enumerate().find_map(|(index, part)| {
-            matches!(part, ContentItem::InputText { text } if text == root_mode)
-                .then_some(index)
-                .filter(|index| {
-                    index.checked_sub(1).is_none_or(|previous| {
-                        !matches!(&content[previous], ContentItem::InputText { text }
-                            if text == &self.configured_policy_marker)
-                    })
-                })
-        })
-    }
-
-    fn remove_root_mode(&self, item: &mut ResponseItem) {
-        if let Some(index) = self.root_mode_index(item)
-            && let ResponseItem::Message { content, .. } = item
-        {
-            content.remove(index);
-        }
-    }
-}
-
-fn is_multi_agent_v2_usage_hint_message(item: &ResponseItem, usage_hint_texts: &[String]) -> bool {
-    if crate::stable_context::is_multi_agent_usage_hint_item(item) {
-        return true;
-    }
-    let ResponseItem::Message { role, content, .. } = item else {
-        return false;
-    };
-    if role != "developer" {
-        return false;
-    }
-    let [ContentItem::InputText { text }] = content.as_slice() else {
-        return false;
-    };
-
-    usage_hint_texts
-        .iter()
-        .any(|usage_hint_text| usage_hint_text == text)
-}
-
 impl AgentControl {
     /// Reserves all bounded logical capacity needed by a typed spawn before any durable
     /// assignment is created.
@@ -674,27 +464,11 @@ impl AgentControl {
             agent_role,
         });
         let state = self.upgrade()?;
-        let multi_agent_version = state
-            .effective_multi_agent_version_for_spawn(
-                &InitialHistory::New,
-                Some(&requested_source),
-                parent_thread_id,
-                /*forked_from_thread_id*/ None,
-                config,
-            )
-            .await;
-        if multi_agent_version != MultiAgentVersion::V2
-            || !is_v2_resident_session_source(&requested_source)
-        {
-            return Err(CodexErr::InvalidRequest(
-                "durable typed assignments require MultiAgentV2 residency".to_string(),
-            ));
-        }
         let cleanup_admission = PendingSpawnCleanupAdmission::try_reserve()?;
-        self.check_execution_capacity(multi_agent_version, &requested_source)?;
+        self.check_execution_capacity(&requested_source)?;
         // V2 residency owns the configured resident limit. The registry token still reserves
         // identity/path state, but must not apply that same bound a second time.
-        let mut reservation = self.state.reserve_spawn_slot(/*max_threads*/ None)?;
+        let mut reservation = self.state.reserve_spawn();
         let (prepared_source, agent_metadata) = match requested_source {
             SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                 parent_thread_id,
@@ -714,11 +488,10 @@ impl AgentControl {
             _ => unreachable!("requested source was validated above"),
         };
         let residency_slot = Some(
-            self.reserve_v2_residency_slot(&state, config, /*protected_thread_id*/ None)
+            self.reserve_v2_residency_slot(&state, /*protected_thread_id*/ None)
                 .await?,
         );
         Ok(PreparedTypedSpawn {
-            multi_agent_version,
             reservation,
             session_source: prepared_source,
             agent_metadata,
@@ -730,77 +503,26 @@ impl AgentControl {
     /// Atomically consumes and revalidates a prepared typed reservation immediately before the
     /// caller creates its durable assignment. The consumed value continues to own every logical
     /// capacity token until thread retention succeeds or the operation unwinds.
-    pub(crate) async fn consume_prepared_typed_spawn(
+    pub(crate) fn consume_prepared_typed_spawn(
         &self,
         prepared: PreparedTypedSpawn,
-        config: &Config,
         session_source: &SessionSource,
         parent_thread_id: Option<ThreadId>,
     ) -> CodexResult<ConsumedTypedSpawn> {
-        prepared
-            .consume(
-                &self.upgrade()?,
-                config,
-                Some(session_source),
-                parent_thread_id,
-            )
-            .await
+        let _manager = self.upgrade()?;
+        prepared.consume(session_source, parent_thread_id)
     }
 
-
-    /// Spawn an agent thread with some metadata.
-    pub(crate) async fn spawn_agent_with_metadata(
-        &self,
-        config: Config,
-        initial_input: Vec<UserInput>,
-        session_source: Option<SessionSource>,
-        options: SpawnAgentOptions, // TODO(jif) drop with new fork.
-    ) -> CodexResult<LiveAgent> {
-        Box::pin(self.spawn_agent_internal(
-            config,
-            SpawnInitialInput::UserInput(initial_input),
-            session_source,
-            options,
-            None,
-        ))
-        .await
-    }
-
-    pub(crate) async fn spawn_agent_with_prepared_typed_communication(
-        &self,
-        config: Config,
-        communication: InterAgentCommunication,
-        context: AgentCommunicationContext,
-        session_source: SessionSource,
-        options: SpawnAgentOptions,
-        prepared: ConsumedTypedSpawn,
-    ) -> CodexResult<LiveAgent> {
-        Box::pin(self.spawn_agent_internal(
-            config,
-            SpawnInitialInput::InterAgentCommunication(communication, context),
-            Some(session_source),
-            options,
-            Some(prepared),
-        ))
-        .await
-    }
 
     pub(crate) async fn spawn_agent_with_prepared_typed_task_capsule(
         &self,
         config: Config,
-        canonical_payload: String,
-        session_source: SessionSource,
+        payload: String,
+        binding: AgentTaskBindingDraft,
         options: SpawnAgentOptions,
         prepared: ConsumedTypedSpawn,
     ) -> CodexResult<LiveAgent> {
-        Box::pin(self.spawn_agent_internal(
-            config,
-            SpawnInitialInput::TaskCapsule(canonical_payload),
-            Some(session_source),
-            options,
-            Some(prepared),
-        ))
-        .await
+        Box::pin(self.launch_typed_spawn(config, payload, binding, options, prepared)).await
     }
 
     pub(crate) async fn ensure_v2_agent_loaded(
@@ -1079,17 +801,16 @@ impl AgentControl {
                 (initial_history, stored_source, stored_parent_thread_id)
             }
         };
-        if initial_history.get_multi_agent_version() != Some(MultiAgentVersion::V2) {
+        let (session_source, _) = initial_history
+            .get_resumed_session_sources()
+            .unwrap_or((stored_source, None));
+        if !is_v2_resident_session_source(&session_source) {
             return Err(CodexErr::ThreadNotFound(thread_id));
         }
         let cleanup_admission = PendingSpawnCleanupAdmission::try_reserve()?;
         let residency_slot = self
-            .reserve_v2_residency_slot(state, &config, Some(thread_id))
+            .reserve_v2_residency_slot(state, Some(thread_id))
             .await?;
-
-        let (session_source, _) = initial_history
-            .get_resumed_session_sources()
-            .unwrap_or((stored_source, None));
         let parent_thread_id = initial_history
             .get_resumed_parent_thread_id()
             .or(stored_parent_thread_id);
@@ -1160,34 +881,20 @@ impl AgentControl {
 
 
 
-    async fn spawn_agent_internal(
+    async fn launch_typed_spawn(
         &self,
         mut config: Config,
-        initial_input: SpawnInitialInput,
-        session_source: Option<SessionSource>,
-        options: SpawnAgentOptions,
-        consumed_typed_spawn: Option<ConsumedTypedSpawn>,
+        payload: String,
+        mut binding: AgentTaskBindingDraft,
+        mut options: SpawnAgentOptions,
+        consumed: ConsumedTypedSpawn,
     ) -> CodexResult<LiveAgent> {
-        let mut options = options;
-        if let Some(consumed) = consumed_typed_spawn.as_ref()
-            && let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id, ..
-            }) = &consumed.session_source
-        {
-            options.parent_thread_id = Some(*parent_thread_id);
-        }
-        let effective_source = consumed_typed_spawn
-            .as_ref()
-            .map(|token| &token.session_source)
-            .or(session_source.as_ref());
         let state = self.upgrade()?;
+        let parent = consumed.session_source.parent_thread_id().ok_or_else(|| {
+            CodexErr::InvalidRequest("task capsule launch requires a parent thread".into())
+        })?;
         let mut child_control = self.clone();
-        if let Some(parent) = options.parent_thread_id.or(match effective_source {
-            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn { parent_thread_id, .. })) => {
-                Some(*parent_thread_id)
-            }
-            _ => None,
-        }) {
+        {
             let current = match state.get_thread(parent).await {
                 Ok(thread) => {
                     let active = thread.codex.session.active_turn.lock().await;
@@ -1209,163 +916,52 @@ impl AgentControl {
         if let Some(validation) = child_control.inherited_validation_context.as_ref() {
             config.validation_mode = validation.mode;
         }
-        if options.fork_mode.is_some() {
-            if options.fork_parent_spawn_call_id.is_none() {
-                return Err(CodexErr::Fatal(
-                    "spawn_agent fork requires a parent spawn call id".to_string(),
-                ));
-            }
-            if !matches!(
-                effective_source,
-                Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }))
-            ) {
-                return Err(CodexErr::Fatal(
-                    "spawn_agent fork requires a thread-spawn session source".to_string(),
-                ));
-            }
-        }
-        let (
-            multi_agent_version,
+        let ConsumedTypedSpawn {
             reservation,
             session_source,
             mut agent_metadata,
             residency_slot,
             cleanup_admission,
-        ) = if let Some(consumed) = consumed_typed_spawn {
-            validate_typed_binding_path(&options, &consumed.agent_metadata)?;
-            (
-                consumed.multi_agent_version,
-                consumed.reservation,
-                Some(consumed.session_source),
-                consumed.agent_metadata,
-                consumed.residency_slot,
-                Some(consumed.cleanup_admission),
-            )
-        } else {
-            let multi_agent_version = state
-                .effective_multi_agent_version_for_spawn(
-                    &InitialHistory::New,
-                    session_source.as_ref(),
-                    options.parent_thread_id,
-                    /*forked_from_thread_id*/ None,
-                    &config,
-                )
-                .await;
-            if let Some(session_source) = session_source.as_ref() {
-                self.check_execution_capacity(multi_agent_version, session_source)?;
-            }
-            let agent_max_threads = config.effective_agent_max_threads(multi_agent_version);
-            let spawn_uses_v2_residency = multi_agent_version == MultiAgentVersion::V2
-                && session_source
-                    .as_ref()
-                    .is_some_and(is_v2_resident_session_source);
-            let reservation_max_threads = if spawn_uses_v2_residency {
-                None
-            } else {
-                agent_max_threads
-            };
-            let mut reservation = self.state.reserve_spawn_slot(reservation_max_threads)?;
-            // Bulk workers keep their reporting source label, but their explicit
-            // parent participates in the existing tree fence and retained graph.
-            if options.agent_job_binding.is_some()
-                && let Some(parent) = options.parent_thread_id
-            {
-                reservation.reserve_parent_thread(parent)?;
-            }
-            let (session_source, agent_metadata) = match session_source {
-                Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                    parent_thread_id,
-                    depth,
-                    agent_path,
-                    agent_role,
-                    ..
-                })) => {
-                    let (session_source, agent_metadata) = self.prepare_thread_spawn(
-                        &mut reservation,
-                        &config,
-                        parent_thread_id,
-                        depth,
-                        agent_path,
-                        agent_role,
-                        /*preferred_agent_nickname*/ None,
-                    )?;
-                    (Some(session_source), agent_metadata)
-                }
-                other => (other, AgentMetadata::default()),
-            };
-            validate_typed_binding_path(&options, &agent_metadata)?;
-            let residency_slot = if spawn_uses_v2_residency {
-                Some(
-                    self.reserve_v2_residency_slot(
-                        &state, &config, /*protected_thread_id*/ None,
-                    )
-                    .await?,
-                )
-            } else {
-                None
-            };
-            (
-                multi_agent_version,
-                reservation,
-                session_source,
-                agent_metadata,
-                residency_slot,
-                None,
-            )
-        };
+        } = consumed;
+        let path = agent_metadata.agent_path.as_ref().map(ToString::to_string);
+        if path.as_deref() != Some(binding.agent_path.as_str()) {
+            return Err(CodexErr::InvalidRequest(format!(
+                "typed task binding path {} does not match spawned agent path {}",
+                binding.agent_path,
+                path.as_deref().unwrap_or("<missing>")
+            )));
+        }
+
+        let graph = Self::require_agent_graph(&state)?;
         let notification_source = session_source.clone();
         let inheritance = SpawnAgentThreadInheritance {
             environments: match &options.captured_environments {
                 Some(captured) => Some(captured.clone()),
-                None => {
-                    self.inherited_environments_for_source(&state, session_source.as_ref())
-                        .await
-                }
+                None => self.inherited_environments_for_source(&state, Some(&session_source)).await,
             },
             exec_policy: self
-                .inherited_exec_policy_for_source(&state, session_source.as_ref(), &config)
+                .inherited_exec_policy_for_source(&state, Some(&session_source), &config)
                 .await,
         };
 
-        let cleanup_admission = match cleanup_admission {
-            Some(admission) => admission,
-            None => PendingSpawnCleanupAdmission::try_reserve()?,
-        };
-        // The same `AgentControl` is sent to spawn the thread.
-        let new_thread = match (session_source, options.fork_mode.as_ref(), inheritance) {
-            (Some(session_source), Some(_), inheritance) => {
-                Box::pin(child_control.spawn_forked_thread(
-                    &state,
-                    config,
-                    session_source,
-                    &options,
-                    inheritance,
-                    multi_agent_version,
-                ))
-                .await?
-            }
-            (Some(session_source), None, inheritance) => {
-                // Legacy callers supply ownership in ThreadSpawn rather than
-                // SpawnAgentOptions. Persist that creation parent as well.
-                let parent_thread_id = options
-                    .parent_thread_id
-                    .or_else(|| session_source.parent_thread_id());
-                Box::pin(state.spawn_new_thread_with_source(
-                    config,
-                    child_control.clone(),
-                    session_source,
-                    parent_thread_id,
-                    /*forked_from_thread_id*/ None,
-                    /*thread_source*/ Some(ThreadSource::Subagent),
-                    /*metrics_service_name*/ None,
-                    inheritance.environments,
-                    inheritance.exec_policy,
-                    options.environments.clone(),
-                ))
-                .await?
-            }
-            (None, _, _) => Box::pin(state.spawn_new_thread(config, child_control)).await?,
-        };
+        // The admitted capsule starts with no conversation history. Parent
+        // identity and capability roots describe lineage and authority.
+        let parent_thread = state.get_thread(parent).await?;
+        let mut extension_init = ExtensionDataInit::default();
+        extension_init.insert(parent_thread.codex.session.services.selected_capability_roots.clone());
+        drop(parent_thread);
+        let new_thread = Box::pin(state.spawn_new_thread_with_source(
+            config,
+            child_control,
+            session_source,
+            Some(parent),
+            /*thread_source*/ Some(ThreadSource::Subagent),
+            /*metrics_service_name*/ None,
+            inheritance.environments,
+            inheritance.exec_policy,
+            extension_init,
+        ))
+        .await?;
         let mut pending_cleanup = PendingSpawnCleanup::new(
             self.clone(),
             Arc::clone(&new_thread.thread),
@@ -1376,30 +972,28 @@ impl AgentControl {
         );
         agent_metadata.agent_id = Some(new_thread.thread_id);
 
-        if let Err(error) = self
-            .persist_thread_spawn_edge_for_source(
-                new_thread.thread.as_ref(),
+        if let Err(error) = graph
+            .upsert_thread_spawn_edge(
+                parent,
                 new_thread.thread_id,
-                notification_source.as_ref(),
+                codex_agent_graph_store::ThreadSpawnEdgeStatus::Open,
             )
             .await
         {
-            return Err(pending_cleanup.rollback(error).await);
+            return Err(pending_cleanup
+                .rollback(CodexErr::Fatal(format!("failed to persist thread-spawn edge: {error}")))
+                .await);
         }
 
-        if let Some(mut binding) = options.typed_task_binding.clone() {
-            binding.thread_id = Some(new_thread.thread_id.to_string());
-            if let Err(error) = self.task_coordinator().bind_agent_task(binding).await {
-                return Err(pending_cleanup
-                    .rollback(CodexErr::Fatal(format!(
-                        "failed to bind typed task before starting spawned agent: {error}"
-                    )))
-                    .await);
-            }
+        binding.thread_id = Some(new_thread.thread_id.to_string());
+        if let Err(error) = self.task_coordinator().bind_agent_task(binding).await {
+            return Err(pending_cleanup
+                .rollback(CodexErr::Fatal(format!(
+                    "failed to bind typed task before starting spawned agent: {error}"
+                )))
+                .await);
         }
-        if options.typed_task_binding.is_some()
-            && let Some(agent_path) = agent_metadata.agent_path.clone()
-        {
+        if let Some(agent_path) = agent_metadata.agent_path.clone() {
             self.start_typed_actor_heartbeat_watcher(
                 agent_path,
                 new_thread.thread_id,
@@ -1407,549 +1001,138 @@ impl AgentControl {
             );
         }
 
-        if let Some(binding) = options.agent_job_binding.as_ref() {
-            // Publish the exact candidate before awaiting the binding: an error
-            // can return after SQLite has committed the assignment.
-            let _ = binding.spawned_thread.set(new_thread.thread_id);
-            let spawned_thread_id = new_thread.thread_id.to_string();
-            let bound = binding
-                .state_db
-                .mark_agent_job_item_running_with_thread(
-                    binding.job_id.as_str(),
-                    binding.item_id.as_str(),
-                    binding.pending_attempt,
-                    spawned_thread_id.as_str(),
-                )
-                .await;
-            match bound {
-                Ok(true) => {
-                    if !new_thread.thread.config_snapshot().await.ephemeral
-                        && let Some(parent) = options.parent_thread_id
-                        && let Some(graph) = state.agent_graph_store()
-                        && let Err(error) = graph
-                            .upsert_thread_spawn_edge(
-                                parent,
-                                new_thread.thread_id,
-                                codex_agent_graph_store::ThreadSpawnEdgeStatus::Open,
-                            )
-                            .await
-                    {
-                        return Err(pending_cleanup
-                            .rollback(CodexErr::Fatal(format!(
-                                "failed to publish bulk worker parent: {error}"
-                            )))
-                            .await);
-                    }
-                }
-                Ok(false) => {
-                    return Err(pending_cleanup
-                        .rollback(CodexErr::Fatal(format!(
-                            "agent job item {}/{} is no longer claimable",
-                            binding.job_id, binding.item_id
-                        )))
-                        .await);
-                }
-                Err(error) => {
-                    return Err(pending_cleanup
-                        .rollback(CodexErr::Fatal(format!(
-                                "failed to bind agent job item {}/{} before starting spawned agent: {error}",
-                                binding.job_id, binding.item_id
-                            )))
-                        .await);
-                }
+        if let Some(turn_id) = options.parent_turn_id.as_deref() {
+            match graph.set_thread_spawn_turn_owner(parent, new_thread.thread_id, turn_id).await {
+                Ok(true) => {}
+                result => return Err(pending_cleanup.rollback(CodexErr::Fatal(format!(
+                    "failed to retain child creation-turn ownership: {result:?}"
+                ))).await),
             }
         }
-
-        if let Some(parent) = options.parent_thread_id
-            .or_else(|| notification_source.as_ref().and_then(SessionSource::parent_thread_id)) {
-            let ephemeral = new_thread.thread.config_snapshot().await.ephemeral;
-            let graph = state.agent_graph_store();
-            if !ephemeral
-                && let Some(graph) = graph.as_ref()
-            {
-                if let Some(turn_id) = options.parent_turn_id.as_deref() {
-                    match graph.set_thread_spawn_turn_owner(parent, new_thread.thread_id, turn_id).await {
-                        Ok(true) => {}
-                        result => return Err(pending_cleanup.rollback(CodexErr::Fatal(format!(
-                            "failed to retain child creation-turn ownership: {result:?}"
-                        ))).await),
-                    }
-                }
-                let snapshot = crate::thread_manager::capture_inherited_user_instructions(
-                    parent, new_thread.thread.codex.session.user_instructions().await,
-                )?;
-                match graph.retain_thread_spawn_instruction_snapshot(parent, new_thread.thread_id, &snapshot).await {
-                    Ok(true) => {}
-                    result => return Err(pending_cleanup.rollback(CodexErr::Fatal(format!(
-                        "failed to retain child inherited instructions: {result:?}"
-                    ))).await),
-                }
-            }
-            if (ephemeral || graph.is_none()) && let Some(turn_id) = options.parent_turn_id.as_deref() {
-                self.state.record_turn_spawn_owner(new_thread.thread_id, parent, turn_id.to_string());
-            }
+        let snapshot = crate::thread_manager::capture_inherited_user_instructions(
+            parent, new_thread.thread.codex.session.user_instructions().await,
+        )?;
+        match graph.retain_thread_spawn_instruction_snapshot(parent, new_thread.thread_id, &snapshot).await {
+            Ok(true) => {}
+            result => return Err(pending_cleanup.rollback(CodexErr::Fatal(format!(
+                "failed to retain child inherited instructions: {result:?}"
+            ))).await),
         }
 
-        let initial_last_task_message = match &initial_input {
-            SpawnInitialInput::UserInput(input) => {
-                non_empty_task_message(render_input_preview(input))
-            }
-            SpawnInitialInput::InterAgentCommunication(communication, _) => {
-                last_task_message_from_communication(communication)
-            }
-            SpawnInitialInput::TaskCapsule(_) => Some("TaskCapsuleV1".to_string()),
-        };
-        // Construction before this point cannot execute the worker. From the
-        // possible-start boundary onward its deadline also covers a stalled
-        // publication/metadata handoff. Timeout drops the existing rollback
-        // owner, never an unowned running child.
         let causal_spawn = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing()
             .and_then(|timing| timing.turn_timing_state().map(|turn| {
                 let at = turn.monotonic_offset_ms();
                 (turn, timing.execution_id().0.clone(), at)
             }));
-        let execution_started_at = tokio::time::Instant::now();
-        let execution_deadline = options
-            .agent_job_binding
-            .as_ref()
-            .and_then(|binding| binding.runtime_timeout)
-            .and_then(|timeout| execution_started_at.checked_add(timeout));
-        let finish_spawn = async {
-            agent_metadata.last_task_message = initial_last_task_message.clone();
-            let has_residency_slot = pending_cleanup.capacity.residency_slot.is_some();
-            let mut publish = |lease: Option<&crate::thread_manager::ThreadRegistryLease>| {
-                let execution_guard = notification_source.as_ref().map(|source| {
-                    self.reserve_execution_capacity(multi_agent_version, source)
-                }).transpose()?.flatten();
-                #[expect(
-                    clippy::expect_used,
-                    reason = "PendingSpawnCleanup owns the reservation until this commit consumes it"
-                )]
-                let reservation = pending_cleanup
-                    .capacity
-                    .reservation
-                    .as_mut()
-                    .expect("created child retains its uncommitted spawn reservation");
-                reservation.try_commit(agent_metadata.clone())?;
-                drop(pending_cleanup.capacity.reservation.take());
-                if let Some(lease) = lease
-                    && let Some(slot) = pending_cleanup.capacity.residency_slot.take()
-                {
-                    slot.commit(lease, new_thread.thread_id, &new_thread.thread);
-                }
-                CodexResult::Ok(execution_guard)
-            };
-            // Publish identity and its rooted lineage before delivering initial
-            // input. Once admitted, a concurrent close can find and stop this
-            // exact child; a parent already closing never receives new work.
-            let published = state.with_current_thread_generation(
-                new_thread.thread_id,
-                &new_thread.thread,
-                |lease| publish(has_residency_slot.then_some(lease)),
-            ).await;
-            let execution_guard = match published {
-                Some(Ok(guard)) => guard,
-                Some(Err(err)) => return Err(pending_cleanup.rollback(err).await),
-                None => {
-                    // The old generation may have been replaced under the same
-                    // ID. Do not run ID-keyed rollback against the replacement.
-                    pending_cleanup.dispatch(PendingSpawnCleanupAction::ConfirmDetach);
-                    return Err(CodexErr::InvalidRequest(format!(
-                        "agent {} stopped before spawn publication",
-                        new_thread.thread_id
-                    )));
-                }
-            };
-
-            let initial_submission_result = match initial_input {
-                SpawnInitialInput::UserInput(input) => new_thread.thread
-                    .submit_with_preacquired_execution_guard(input.into(), execution_guard).await,
-                SpawnInitialInput::InterAgentCommunication(communication, context) => {
-                    self.submit_inter_agent_communication_with_preview(
-                        new_thread.thread_id,
-                        &state,
-                        &new_thread.thread,
-                        communication,
-                        context,
-                        execution_guard,
-                        initial_last_task_message,
-                    ).await
-                }
-                SpawnInitialInput::TaskCapsule(canonical_payload) => {
-                    let input = vec![UserInput::Text {
-                        text: TaskCapsuleFragment::new(canonical_payload).render(),
-                        text_elements: Vec::new(),
-                    }];
-                    new_thread.thread
-                        .submit_with_preacquired_execution_guard(input.into(), execution_guard).await
-                }
-            };
-            if let Err(error) = initial_submission_result {
-                return Err(pending_cleanup.rollback(error).await);
-            }
-            if let Some((turn, execution, at)) = &causal_spawn {
-                turn.record_causal_agent("spawn", &new_thread.thread_id.to_string(), execution, *at);
-            }
-            // Notify only after the initial work is queued and the child becomes path-addressable.
-            state
-                .notify_thread_created(new_thread.thread_id, &new_thread.thread)
-                .await;
-
-            if let Some(SessionSource::SubAgent(
-                subagent_source @ SubAgentSource::ThreadSpawn {
-                    parent_thread_id, ..
-                },
-            )) = notification_source.as_ref()
+        agent_metadata.last_task_message = Some("TaskCapsuleV1".to_string());
+        let has_residency_slot = pending_cleanup.capacity.residency_slot.is_some();
+        let mut publish = |lease: Option<&crate::thread_manager::ThreadRegistryLease>| {
+            let execution_guard = self.reserve_execution_capacity(&notification_source)?;
+            #[expect(
+                clippy::expect_used,
+                reason = "PendingSpawnCleanup owns the reservation until this commit consumes it"
+            )]
+            let reservation = pending_cleanup
+                .capacity
+                .reservation
+                .as_mut()
+                .expect("created child retains its uncommitted spawn reservation");
+            reservation.try_commit(agent_metadata.clone())?;
+            drop(pending_cleanup.capacity.reservation.take());
+            if let Some(lease) = lease
+                && let Some(slot) = pending_cleanup.capacity.residency_slot.take()
             {
-                let client_metadata = match state.get_thread(*parent_thread_id).await {
-                    Ok(parent_thread) => {
-                        parent_thread
-                            .codex
-                            .session
-                            .app_server_client_metadata()
-                            .await
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            error = %error,
-                            parent_thread_id = %parent_thread_id,
-                            "skipping subagent thread analytics: failed to load parent thread metadata"
-                        );
-                        crate::session::session::AppServerClientMetadata {
-                            client_name: None,
-                            client_version: None,
-                        }
-                    }
-                };
-                let thread_config = new_thread.thread.codex.thread_config_snapshot().await;
-                let parent_thread_id = thread_config.parent_thread_id;
-                emit_subagent_session_started(
-                    &new_thread
-                        .thread
+                slot.commit(lease, new_thread.thread_id, &new_thread.thread);
+            }
+            CodexResult::Ok(execution_guard)
+        };
+        // Publish identity and its rooted lineage before delivering initial
+        // input. Once admitted, a concurrent close can find and stop this
+        // exact child; a parent already closing never receives new work.
+        let published = state.with_current_thread_generation(
+            new_thread.thread_id,
+            &new_thread.thread,
+            |lease| publish(has_residency_slot.then_some(lease)),
+        ).await;
+        let execution_guard = match published {
+            Some(Ok(guard)) => guard,
+            Some(Err(err)) => return Err(pending_cleanup.rollback(err).await),
+            None => {
+                // The old generation may have been replaced under the same
+                // ID. Do not run ID-keyed rollback against the replacement.
+                pending_cleanup.dispatch(PendingSpawnCleanupAction::ConfirmDetach);
+                return Err(CodexErr::InvalidRequest(format!(
+                    "agent {} stopped before spawn publication",
+                    new_thread.thread_id
+                )));
+            }
+        };
+
+        let input = vec![UserInput::Text {
+            text: TaskCapsuleFragment::new(payload).render(),
+            text_elements: Vec::new(),
+        }];
+        let initial_submission_result = new_thread.thread
+            .submit_with_preacquired_execution_guard(input.into(), execution_guard).await;
+        if let Err(error) = initial_submission_result {
+            return Err(pending_cleanup.rollback(error).await);
+        }
+        if let Some((turn, execution, at)) = &causal_spawn {
+            turn.record_causal_agent("spawn", &new_thread.thread_id.to_string(), execution, *at);
+        }
+        // Notify only after the initial work is queued and the child becomes path-addressable.
+        state
+            .notify_thread_created(new_thread.thread_id, &new_thread.thread)
+            .await;
+
+        if let SessionSource::SubAgent(
+            subagent_source @ SubAgentSource::ThreadSpawn { parent_thread_id, .. },
+        ) = &notification_source
+        {
+            let client_metadata = match state.get_thread(*parent_thread_id).await {
+                Ok(parent_thread) => {
+                    parent_thread
                         .codex
                         .session
-                        .services
-                        .analytics_events_client,
-                    client_metadata,
-                    new_thread.thread.codex.session.session_id(),
-                    new_thread.thread_id,
-                    parent_thread_id,
-                    thread_config,
-                    subagent_source.clone(),
-                );
-            }
-            if multi_agent_version != MultiAgentVersion::V2 {
-                let child_reference = agent_metadata
-                    .agent_path
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| new_thread.thread_id.to_string());
-                let _ = self.maybe_start_completion_watcher(
-                    new_thread.thread_id,
-                    notification_source,
-                    child_reference,
-                    agent_metadata.agent_path.clone(),
-                );
-            }
-
-            // Metadata collection can still suspend after publication.
-            // Retain rollback ownership until the completed result is handed back.
-            pending_cleanup.disarm();
-            Ok(LiveAgent {
-                thread_id: new_thread.thread_id,
-                metadata: agent_metadata,
-                execution_started_at,
-            })
-        };
-        if let Some(deadline) = execution_deadline {
-            tokio::time::timeout_at(deadline, finish_spawn)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(CodexErr::Fatal(
-                        "worker exceeded max runtime during spawn handoff".into(),
-                    ))
-                })
-        } else {
-            finish_spawn.await
-        }
-    }
-
-    pub(super) fn estimate_forked_rollout_tokens(items: &[RolloutItem]) -> i64 {
-        crate::session::Session::reconstruct_model_history_from_rollout(items)
-            .iter()
-            .map(crate::context_manager::estimate_item_token_count)
-            .fold(0_i64, i64::saturating_add)
-    }
-
-    pub(super) fn validate_forked_rollout_token_limit(
-        items: &[RolloutItem],
-        limit: i64,
-    ) -> CodexResult<()> {
-        let estimated_tokens = Self::estimate_forked_rollout_tokens(items);
-        if estimated_tokens >= limit {
-            return Err(CodexErr::InvalidRequest(format!(
-                "selected fork history is approximately {estimated_tokens} tokens, which meets or exceeds the child token limit of {limit}; use fork_turns=\"none\" or fewer turns"
-            )));
-        }
-        Ok(())
-    }
-
-    async fn spawn_forked_thread(
-        &self,
-        state: &Arc<ThreadManagerState>,
-        config: Config,
-        session_source: SessionSource,
-        options: &SpawnAgentOptions,
-        inheritance: SpawnAgentThreadInheritance,
-        multi_agent_version: MultiAgentVersion,
-    ) -> CodexResult<crate::thread_manager::NewThread> {
-        let SpawnAgentThreadInheritance {
-            environments: inherited_environments,
-            exec_policy: inherited_exec_policy,
-        } = inheritance;
-        let Some(fork_mode) = options.fork_mode.as_ref() else {
-            return Err(CodexErr::Fatal(
-                "spawn_agent fork requires a fork mode".to_string(),
-            ));
-        };
-        let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-            parent_thread_id, ..
-        }) = &session_source
-        else {
-            return Err(CodexErr::Fatal(
-                "spawn_agent fork requires a thread-spawn session source".to_string(),
-            ));
-        };
-
-        let parent_thread_id = *parent_thread_id;
-        if matches!(fork_mode, SpawnAgentForkMode::TaskCapsule) {
-            // Capability selection is thread metadata, not conversation history.
-            // Reuse the parent's selected roots; child resolution still applies
-            // its own environment and permission policy.
-            let roots = if let Ok(parent) = state.get_thread(parent_thread_id).await {
-                parent.codex.session.services.selected_capability_roots.clone()
-            } else {
-                let parent = state.read_stored_thread(ReadThreadParams {
-                    thread_id: parent_thread_id, include_archived: true, include_history: false,
-                }).await?;
-                let header_roots = match parent.rollout_path.as_deref() {
-                    Some(path) => codex_rollout::read_session_meta_line(path).await.ok()
-                        .filter(|header| header.meta.id == parent_thread_id)
-                        .map(|header| header.meta.selected_capability_roots),
-                    None => None,
-                };
-                if let Some(roots) = header_roots {
-                    roots
-                } else {
-                    // Custom stores without local paths and recoverable damaged
-                    // headers retain the existing full-history fallback.
-                    state.read_stored_thread(ReadThreadParams {
-                        thread_id: parent_thread_id, include_archived: true, include_history: true,
-                    }).await?.history.map(|history| {
-                        history.items.iter().find_map(|item| match item {
-                            RolloutItem::SessionMeta(meta) => Some(meta.meta.selected_capability_roots.clone()),
-                            _ => None,
-                        }).unwrap_or_default()
-                    }).unwrap_or_default()
+                        .app_server_client_metadata()
+                        .await
                 }
-            };
-            let mut extension_init = ExtensionDataInit::new();
-            extension_init.insert(roots);
-            return state
-                .fork_thread_with_source(
-                    config.clone(),
-                    InitialHistory::Forked(Vec::new()),
-                    DiagnosticOrigins::new(),
-                    self.clone(),
-                    session_source,
-                    /*thread_source*/ Some(ThreadSource::Subagent),
-                    /*parent_thread_id*/ Some(parent_thread_id),
-                    /*forked_from_thread_id*/ Some(parent_thread_id),
-                    inherited_environments,
-                    inherited_exec_policy,
-                    options.environments.clone(),
-                    extension_init,
-                )
-                .await;
-        }
-        let parent_thread = state.get_thread(parent_thread_id).await.ok();
-        if let Some(parent_thread) = parent_thread.as_ref() {
-            // `record_conversation_items` only queues persistence writes asynchronously.
-            // Flush before snapshotting store history for a fork.
-            parent_thread.ensure_rollout_materialized().await;
-            parent_thread.flush_rollout().await?;
-        }
-
-        let shared_history = match parent_thread.as_ref() {
-            Some(parent_thread) => {
-                parent_thread
-                    .fork_history_snapshot()
-                    .await
-                    .map_err(|error| {
-                        CodexErr::Fatal(format!("failed to snapshot parent history: {error}"))
-                    })?
-            }
-            None => None,
-        };
-        let parent_history = if let Some(history) = shared_history {
-            history
-        } else {
-            Arc::new(
-                state
-                    .read_stored_thread(ReadThreadParams {
-                        thread_id: parent_thread_id,
-                        include_archived: true,
-                        include_history: true,
-                    })
-                    .await?
-                    .history
-                    .ok_or_else(|| {
-                        CodexErr::Fatal(format!(
-                            "parent thread history unavailable for fork: {parent_thread_id}"
-                        ))
-                    })?,
-            )
-        };
-
-        let selected_capability_roots = parent_history
-            .items
-            .iter()
-            .find_map(|item| {
-                let RolloutItem::SessionMeta(meta_line) = item else {
-                    return None;
-                };
-                Some(meta_line.meta.selected_capability_roots.clone())
-            })
-            .unwrap_or_default();
-        let multi_agent_v2_usage_hint_texts_to_filter: Vec<String> =
-            if let Some(parent_thread) = parent_thread.as_ref() {
-                if multi_agent_version == MultiAgentVersion::V2 {
-                    let parent_config = parent_thread.codex.session.get_config().await;
-                    [
-                        parent_config
-                            .multi_agent_v2
-                            .root_agent_usage_hint_text
-                            .clone(),
-                        parent_config
-                            .multi_agent_v2
-                            .subagent_usage_hint_text
-                            .clone(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect()
-                } else {
-                    Vec::new()
-                }
-            } else if multi_agent_version == MultiAgentVersion::V2 {
-                [
-                    config.multi_agent_v2.root_agent_usage_hint_text.clone(),
-                    config.multi_agent_v2.subagent_usage_hint_text.clone(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect()
-            } else {
-                Vec::new()
-            };
-        // Borrow the conversation, not the root's delegation authority. The
-        // retained reference snapshot still drives the child's first mode update.
-        let root_mode_to_drop = (multi_agent_version == MultiAgentVersion::V2)
-            .then(|| MultiAgentModeInstructions::new(EffectiveMultiAgentMode::ScopeBasedRoot))
-            .filter(|root_mode| {
-                config.multi_agent_v2.multi_agent_mode_hint_text.as_deref()
-                    != Some(root_mode.body().as_ref())
-            })
-            .map(|root_mode| root_mode.render());
-        let configured_policy_marker = root_mode_to_drop
-            .as_deref()
-            .and_then(|mode| {
-                crate::stable_context::configured_developer_instructions_sections(Some(mode))
-                    .into_iter()
-                    .next()
-            })
-            .unwrap_or_default();
-        let delegation = ForkedDelegationContext {
-            usage_hints: multi_agent_v2_usage_hint_texts_to_filter,
-            root_mode_to_drop,
-            configured_policy_marker,
-        };
-        let preserve_reference_context_item = matches!(fork_mode, SpawnAgentForkMode::FullHistory);
-        let keep = |item: &RolloutItem| {
-            keep_forked_rollout_item(item, preserve_reference_context_item)
-                && !matches!(item, RolloutItem::ResponseItem(response_item)
-                    if delegation.excludes_message(response_item))
-        };
-        let (mut forked_rollout_items, fork_origins) = match fork_mode {
-            SpawnAgentForkMode::LastNTurns(last_n_turns) => {
-                let (selected, origins) = truncate_rollout_to_last_n_fork_turns(
-                    &parent_history.items, &parent_history.diagnostic_origins, *last_n_turns,
-                )?;
-                crate::thread_rollout_truncation::filter_rollout_preserving_rollbacks(
-                    selected, &origins, keep,
-                )
-            }
-            _ => crate::thread_rollout_truncation::filter_borrowed_rollout_preserving_rollbacks(
-                &parent_history.items, &parent_history.diagnostic_origins, keep,
-                |item| clone_forked_rollout_item(item, &delegation),
-            ),
-        };
-        for item in &mut forked_rollout_items {
-            match item {
-                RolloutItem::ResponseItem(item) => delegation.remove_root_mode(item),
-                RolloutItem::Compacted(compacted)
-                    if matches!(fork_mode, SpawnAgentForkMode::LastNTurns(_)) =>
-                {
-                    if let Some(replacement_history) = compacted.replacement_history.as_mut() {
-                        replacement_history.retain_mut(|item| {
-                            if keep_forked_replacement_item(item, &delegation) {
-                                delegation.remove_root_mode(item);
-                                true
-                            } else {
-                                false
-                            }
-                        });
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        parent_thread_id = %parent_thread_id,
+                        "skipping subagent thread analytics: failed to load parent thread metadata"
+                    );
+                    crate::session::session::AppServerClientMetadata {
+                        client_name: None,
+                        client_version: None,
                     }
                 }
-                _ => {}
-            }
+            };
+            let thread_config = new_thread.thread.codex.thread_config_snapshot().await;
+            let parent_thread_id = thread_config.parent_thread_id;
+            emit_subagent_session_started(
+                &new_thread
+                    .thread
+                    .codex
+                    .session
+                    .services
+                    .analytics_events_client,
+                client_metadata,
+                new_thread.thread.codex.session.session_id(),
+                new_thread.thread_id,
+                parent_thread_id,
+                thread_config,
+                subagent_source.clone(),
+            );
         }
-        if preserve_reference_context_item && multi_agent_version == MultiAgentVersion::V2 {
-            let subagent_usage_hint_sections =
-                crate::stable_context::multi_agent_usage_hint_sections(
-                    config.multi_agent_v2.subagent_usage_hint_text.as_deref(),
-                );
-            if let Some(subagent_usage_hint_message) =
-                crate::context_manager::updates::build_developer_update_item(
-                    subagent_usage_hint_sections,
-                )
-            {
-                forked_rollout_items.push(RolloutItem::ResponseItem(subagent_usage_hint_message));
-            }
-        }
-        if matches!(fork_mode, SpawnAgentForkMode::LastNTurns(_))
-            && let Some(limit) = state.fork_context_token_limit(&config).await?
-        {
-            Self::validate_forked_rollout_token_limit(&forked_rollout_items, limit)?;
-        }
-        let mut thread_extension_init = ExtensionDataInit::new();
-        thread_extension_init.insert(selected_capability_roots);
-
-        state
-            .fork_thread_with_source(
-                config.clone(),
-                InitialHistory::Forked(forked_rollout_items),
-                fork_origins,
-                self.clone(),
-                session_source,
-                /*thread_source*/ Some(ThreadSource::Subagent),
-                /*parent_thread_id*/ Some(parent_thread_id),
-                /*forked_from_thread_id*/ Some(parent_thread_id),
-                inherited_environments,
-                inherited_exec_policy,
-                options.environments.clone(),
-                thread_extension_init,
-            )
-            .await
+        // Metadata collection can still suspend after publication.
+        // Retain rollback ownership until the completed result is handed back.
+        pending_cleanup.disarm();
+        Ok(LiveAgent {
+            thread_id: new_thread.thread_id,
+            metadata: agent_metadata,
+        })
     }
+
 }

@@ -25,7 +25,6 @@ use codex_app_server_protocol_types::ServerNotification;
 use codex_core::exec::ExecExpiration;
 use codex_core::exec::ExecExpirationOutcome;
 use codex_core::exec::IO_DRAIN_TIMEOUT_MS;
-use codex_exec_server::EnvironmentManager;
 use codex_protocol::exec_output::bytes_to_string_smart_with_truncation;
 #[cfg(windows)]
 use codex_protocol::shell_environment::WindowsEnvironmentKey;
@@ -115,7 +114,6 @@ fn log_process_spawn_request(params: &ProcessSpawnParams) {
 #[derive(Clone)]
 pub struct ProcessExecRequestProcessor {
     outgoing: Arc<OutgoingMessageSender>,
-    environment_manager: Arc<EnvironmentManager>,
     sessions: Arc<Mutex<ProcessSessions>>,
     run_tasks: tokio_util::task::TaskTracker,
 }
@@ -123,11 +121,9 @@ pub struct ProcessExecRequestProcessor {
 impl ProcessExecRequestProcessor {
     pub fn new(
         outgoing: Arc<OutgoingMessageSender>,
-        environment_manager: Arc<EnvironmentManager>,
-    ) -> Self {
+        ) -> Self {
         Self {
             outgoing,
-            environment_manager,
             sessions: Arc::default(),
             run_tasks: tokio_util::task::TaskTracker::new(),
         }
@@ -139,7 +135,6 @@ impl ProcessExecRequestProcessor {
         params: ProcessSpawnParams,
         rpc_gate: &ConnectionRpcGate,
     ) -> Result<(), JSONRPCErrorError> {
-        self.require_local_environment()?;
         log_process_spawn_request(&params);
         let ProcessSpawnParams {
             command,
@@ -257,13 +252,6 @@ impl ProcessExecRequestProcessor {
         self.run_tasks.wait().await;
     }
 
-    fn require_local_environment(&self) -> Result<(), JSONRPCErrorError> {
-        self.environment_manager
-            .try_local_environment()
-            .is_some()
-            .then_some(())
-            .ok_or_else(|| internal_error("local environment is not configured"))
-    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

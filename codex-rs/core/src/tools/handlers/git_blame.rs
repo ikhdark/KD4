@@ -35,7 +35,6 @@ struct Arguments {
     end: usize,
     revision: Option<String>,
     source: Option<Source>,
-    environment_id: Option<String>,
 }
 
 impl ToolExecutor<ToolInvocation> for GitBlameHandler {
@@ -63,7 +62,6 @@ impl ToolExecutor<ToolInvocation> for GitBlameHandler {
                 ("end".into(), JsonSchema { minimum: Some(1.into()), ..JsonSchema::integer(Some("Last line, inclusive; at most 200 requested lines.".into())) }),
                 ("revision".into(), JsonSchema::string(Some("Commit revision resolved once; default HEAD, including the working-tree baseline.".into()))),
                 ("source".into(), JsonSchema { enum_values: Some(vec!["revision".into(), "working_tree".into()]), ..JsonSchema::string(Some("Default revision; working_tree explicitly opts into captured uncommitted bytes.".into())) }),
-                ("environment_id".into(), JsonSchema::string(Some("Selected local execution environment.".into()))),
             ]), Some(vec!["path".into(), "start".into(), "end".into()]), Some(false.into())),
             output_schema: Some(crate::tools::context::exact_or_retained_output_schema(json!({"type":"object","additionalProperties":false,"properties":{
                 "environment_id":{"type":"string"},"repository_root":nullable_string,"path":{"type":"string"},"revision":{"type":"string"},
@@ -96,7 +94,6 @@ impl ToolExecutor<ToolInvocation> for GitBlameHandler {
             }
             let environment = prepare_git_read(
                 &invocation,
-                args.environment_id.as_deref(),
                 "git_blame",
                 "remote/restricted Git reads are not supported",
             )

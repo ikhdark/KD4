@@ -9,7 +9,7 @@ use crate::environment_selection::ThreadEnvironments;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use codex_config::ConfigLayerStack;
 use codex_extension_api::UserInstructions;
-use codex_protocol::protocol::TurnEnvironmentSelection;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -51,7 +51,9 @@ pub(crate) struct AgentsMdObservation {
 
 #[derive(Clone, Debug, PartialEq)]
 struct AgentsMdEnvironmentKey {
-    selection: TurnEnvironmentSelection,
+    cwd: AbsolutePathBuf,
+    owner_id: String,
+    environment_id: String,
     environment_identity: usize,
 }
 
@@ -59,8 +61,8 @@ struct AgentsMdEnvironmentKey {
 struct AgentsMdCacheKey {
     active_cwd: PathUri,
     environment_generation: u64,
-    ready_environments: Vec<AgentsMdEnvironmentKey>,
-    starting_environments: Vec<TurnEnvironmentSelection>,
+    ready: Option<AgentsMdEnvironmentKey>,
+    starting_cwd: Option<AbsolutePathBuf>,
     project_doc_max_bytes: usize,
     fallback_filenames: Vec<String>,
     project_root_markers: Vec<String>,
@@ -70,15 +72,30 @@ impl AgentsMdCacheKey {
     /// Persist scope evidence, not process-local Arc addresses. A resumed
     /// aggregate without matching evidence remains an opaque original-scope
     /// fallback; it must not seed the current environment's source cache.
-    fn persisted_scope(&self, environments: &TurnEnvironmentSnapshot) -> serde_json::Value {
+    fn persisted_scope(&self) -> serde_json::Value {
+        // Keep the existing persisted shape readable without making these
+        // serialized scopes execution selectors.
+        let ready = self.ready.iter().map(|workspace| {
+            (
+                serde_json::json!({
+                    "environment_id": workspace.environment_id,
+                    "cwd": PathUri::from_abs_path(&workspace.cwd),
+                }),
+                &workspace.owner_id,
+            )
+        });
+        let starting = self.starting_cwd.iter().map(|cwd| {
+            serde_json::json!({
+                "environment_id": codex_exec_server::LOCAL_ENVIRONMENT_ID,
+                "cwd": PathUri::from_abs_path(cwd),
+            })
+        });
         serde_json::json!({
             "version": 1,
             "active_cwd": self.active_cwd,
             "environment_generation": self.environment_generation,
-            "ready_environments": environments.turn_environments.iter()
-                .map(|environment| (environment.selection(), environment.owner_id()))
-                .collect::<Vec<_>>(),
-            "starting_environments": self.starting_environments,
+            "ready_environments": ready.collect::<Vec<_>>(),
+            "starting_environments": starting.collect::<Vec<_>>(),
             "project_doc_max_bytes": self.project_doc_max_bytes,
             "fallback_filenames": self.fallback_filenames,
             "project_root_markers": self.project_root_markers,
@@ -93,20 +110,13 @@ impl AgentsMdCacheKey {
         Self {
             active_cwd: PathUri::from_abs_path(&config.cwd),
             environment_generation: environments.generation,
-            ready_environments: environments
-                .turn_environments
-                .iter()
-                .map(|environment| AgentsMdEnvironmentKey {
-                    selection: environment.selection(),
-                    environment_identity: Arc::as_ptr(&environment.environment).cast::<()>()
-                        as usize,
-                })
-                .collect(),
-            starting_environments: environments
-                .starting
-                .iter()
-                .map(|environment| environment.selection.clone())
-                .collect(),
+            ready: environments.primary().map(|environment| AgentsMdEnvironmentKey {
+                cwd: environment.native_cwd().clone(),
+                owner_id: environment.owner_id(),
+                environment_id: environment.environment_id.clone(),
+                environment_identity: Arc::as_ptr(&environment.environment).cast::<()>() as usize,
+            }),
+            starting_cwd: environments.starting().map(|workspace| workspace.cwd.clone()),
             project_doc_max_bytes: config.project_doc_max_bytes,
             fallback_filenames: config.project_doc_fallback_filenames.clone(),
             project_root_markers: project_root_markers.to_vec(),
@@ -181,7 +191,7 @@ impl AgentsMdManager {
             environments,
             &self.project_root_markers(config),
         );
-        if value.get("observation_scope") != Some(&key.persisted_scope(environments)) {
+        if value.get("observation_scope") != Some(&key.persisted_scope()) {
             return;
         }
         let mut cache = self.cache.lock().await;
@@ -294,7 +304,7 @@ impl AgentsMdManager {
             Ok(Some((snapshot, permit))) => (snapshot, Some(permit)),
             _ => {
                 // Capture ready identities without awaiting a stalled resolver.
-                (environments.snapshot_now().await, None)
+                (environments.snapshot().await, None)
             }
         };
         let refresh = Box::pin(async {
@@ -405,7 +415,7 @@ impl AgentsMdManager {
                 (None, None) => true,
                 _ => false,
             };
-        let scope = key.persisted_scope(environments);
+        let scope = key.persisted_scope();
         let snapshot_unchanged = semantically_unchanged
             && cache.retained_sources == load.retained_sources
             && cache.stable_context.as_ref().and_then(|bundle| bundle.source_snapshot.as_deref())

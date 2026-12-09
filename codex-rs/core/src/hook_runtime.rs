@@ -26,16 +26,15 @@ use codex_hooks::UserPromptSubmitRequest;
 use codex_otel::HOOK_RUN_DURATION_METRIC;
 use codex_otel::HOOK_RUN_METRIC;
 use codex_protocol::items::HookPromptFragment;
-use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
 use codex_protocol::items::build_hook_prompt_message;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
-use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::HookEventName;
+use codex_protocol::protocol::HookOutputEntryKind;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookRunSummary;
 use codex_protocol::protocol::HookStartedEvent;
@@ -43,13 +42,13 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::WarningEvent;
 use codex_thread_store::ReadThreadParams;
+use codex_thread_store::ThreadStore;
 use codex_utils_output_truncation::approx_token_count;
 use serde_json::Value;
 use tracing::instrument;
 
 use crate::context::ContextualUserFragment;
 use crate::context::HookAdditionalContext;
-use crate::event_mapping::parse_turn_item;
 use crate::session::TurnInput;
 use crate::session::paired_lifecycle::StartHookInvocation;
 use crate::session::session::Session;
@@ -57,17 +56,11 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::sandboxing::PermissionRequestPayload;
 
-/// Converts a tool-reported execution cwd into hook stdin `cwd`. Hooks run on
-/// the host, so only a host-native absolute path can replace the host cwd;
-/// anything else keeps the turn cwd, as before.
+/// Uses a native tool cwd for hook stdin, or leaves the turn cwd in effect.
 fn hook_tool_cwd(
     tool_cwd: Option<codex_utils_path_uri::PathUri>,
 ) -> Option<codex_utils_absolute_path::AbsolutePathBuf> {
-    let tool_cwd = tool_cwd?;
-    if tool_cwd.infer_path_convention() != Some(codex_utils_path_uri::PathConvention::native()) {
-        return None;
-    }
-    tool_cwd.to_abs_path().ok()
+    tool_cwd?.to_abs_path().ok()
 }
 
 #[derive(Default)]
@@ -83,13 +76,10 @@ pub(crate) enum PreToolUseHookResult {
     ContextRecordingFailed(String),
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct LegacyAfterAgentHookOutcome {
-    pub(crate) aborted: bool,
-}
-
+#[derive(Default)]
 pub(crate) struct TurnStopHookOutcome {
     pub(crate) stop: StopOutcome,
+    pub(crate) failed: bool,
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -373,7 +363,7 @@ pub(crate) async fn run_turn_stop_hooks(
             )
         }
         SessionSource::SubAgent(_) => {
-            return TurnStopHookOutcome { stop: StopOutcome::default() };
+            return TurnStopHookOutcome::default();
         }
         _ => (StopHookTarget::Stop, None),
     };
@@ -390,7 +380,7 @@ pub(crate) async fn run_turn_stop_hooks(
     };
     let preview_runs = hooks.preview_stop(&request, dispatched_mcp_servers);
     if preview_runs.is_empty() {
-        return TurnStopHookOutcome { stop: StopOutcome::default() };
+        return TurnStopHookOutcome::default();
     }
     if let (Some(parent_thread_id), StopHookTarget::SubagentStop { agent_transcript_path, .. }) =
         (parent_thread_id, &mut request.target)
@@ -417,6 +407,13 @@ pub(crate) async fn run_turn_stop_hooks(
     emit_hook_started_events(sess, turn_context, preview_runs).await;
 
     let mut outcome = hooks.run_stop(request, dispatched_mcp_servers).await;
+    // Failed execution or unusable output cannot authorize replay, even if a
+    // sibling hook supplied an explicit blocking decision requesting repair.
+    let failed = outcome.hook_events.iter().any(|event| {
+        event.run.status == HookRunStatus::Failed
+            || (event.run.status == HookRunStatus::Blocked
+                && event.run.entries.iter().any(|entry| entry.kind == HookOutputEntryKind::Error))
+    });
     emit_hook_completed_events(sess, turn_context, std::mem::take(&mut outcome.hook_events)).await;
     match admit_stop_hook_fragments(
         sess,
@@ -435,7 +432,7 @@ pub(crate) async fn run_turn_stop_hooks(
             );
         }
     }
-    TurnStopHookOutcome { stop: outcome }
+    TurnStopHookOutcome { stop: outcome, failed }
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -538,7 +535,6 @@ pub(crate) async fn run_post_compact_hooks(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     trigger: CompactionTrigger,
-    compaction_summary: Option<&str>,
 ) -> PostCompactHookOutcome {
     let request = codex_hooks::PostCompactRequest {
         session_id: sess.session_id().into(),
@@ -548,7 +544,6 @@ pub(crate) async fn run_post_compact_hooks(
         transcript_path: sess.hook_transcript_path().await,
         model: turn_context.model_info.slug.clone(),
         trigger: compaction_trigger_label(trigger).to_string(),
-        compaction_summary: compaction_summary.map(str::to_owned),
     };
     let preview_runs = sess.hooks().preview_post_compact(&request);
     emit_hook_started_events(sess, turn_context, preview_runs).await;
@@ -568,97 +563,13 @@ pub(crate) async fn run_post_compact_hook_gate(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     trigger: CompactionTrigger,
-    compaction_summary: Option<&str>,
 ) -> bool {
-    match run_post_compact_hooks(sess, turn_context, trigger, compaction_summary).await {
+    match run_post_compact_hooks(sess, turn_context, trigger).await {
         PostCompactHookOutcome::Continue => false,
         PostCompactHookOutcome::Stopped { reason } => {
             emit_hook_stop_reason(sess, turn_context, "PostCompact", reason.as_deref()).await;
             true
         }
-    }
-}
-
-#[instrument(level = "trace", skip_all)]
-pub(crate) async fn run_legacy_after_agent_hook(
-    sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
-    input: &[ResponseItem],
-    last_assistant_message: Option<String>,
-) -> LegacyAfterAgentHookOutcome {
-    let hooks = sess.hooks();
-    if !hooks.has_legacy_after_agent_hooks() {
-        return LegacyAfterAgentHookOutcome { aborted: false };
-    }
-    let mut abort_message = None;
-    let input_messages = input
-        .iter()
-        .filter(|item| matches!(item, ResponseItem::Message { role, .. } if role == "user"))
-        .filter_map(|item| match parse_turn_item(item) {
-            Some(TurnItem::UserMessage(user_message)) => Some(user_message.message()),
-            _ => None,
-        })
-        .collect();
-    for hook_outcome in hooks
-        .dispatch(codex_hooks::HookPayload {
-            session_id: sess.session_id().into(),
-            cwd: turn_context.cwd().clone(),
-            client: turn_context.app_server_client_name.clone(),
-            triggered_at: chrono::Utc::now(),
-            hook_event: codex_hooks::HookEvent::AfterAgent {
-                event: codex_hooks::HookEventAfterAgent {
-                    thread_id: sess.thread_id,
-                    turn_id: turn_context.sub_id.clone(),
-                    input_messages,
-                    last_assistant_message,
-                },
-            },
-        })
-        .await
-    {
-        let hook_name = hook_outcome.hook_name;
-        let (error, should_abort) = match hook_outcome.result {
-            codex_hooks::HookResult::Success => continue,
-            codex_hooks::HookResult::FailedContinue(error) => (error, false),
-            codex_hooks::HookResult::FailedAbort(error) => (error, true),
-        };
-        let action = if should_abort {
-            "aborting operation"
-        } else {
-            "continuing"
-        };
-        tracing::warn!(
-            turn_id = %turn_context.sub_id,
-            hook_name = %hook_name,
-            error = %error,
-            "after_agent hook failed; {action}"
-        );
-        if !should_abort {
-            sess.send_event(
-                turn_context,
-                EventMsg::Warning(WarningEvent {
-                    message: format!(
-                        "after_agent hook '{hook_name}' failed; continuing turn completion: {error}"
-                    ),
-                }),
-            )
-            .await;
-        }
-        if should_abort && abort_message.is_none() {
-            abort_message = Some(format!(
-                "after_agent hook '{hook_name}' failed and aborted turn completion: {error}"
-            ));
-        }
-    }
-    if let Some(message) = abort_message {
-        let event = EventMsg::Error(codex_protocol::protocol::ErrorEvent {
-            message,
-            codex_error_info: Some(CodexErrorInfo::Other),
-        });
-        sess.send_event(turn_context, event).await;
-        LegacyAfterAgentHookOutcome { aborted: true }
-    } else {
-        LegacyAfterAgentHookOutcome { aborted: false }
     }
 }
 

@@ -70,13 +70,9 @@ waitGenerationsWithSameRevisionCount: number, planningGenerationCount: number, p
  */
 modelRequestDetailEvictionCount: number, physicalAttemptDetailEvictionCount: number, modelRequestCount: number,
 /**
- * Schema 37+: unique physical retry/fallback transport entries, not plans.
+ * Unique physical same-transport retries, not plans.
  */
-modelRetryCount: number,
-/**
- * Schema 37+: unique fallback entries. A subset of model_retry_count.
- */
-modelFallbackCount: number, toolCallCount: number, approvalWaitCount: number, permissionWaitCount: number, userInputWaitCount: number, mcpElicitationWaitCount: number, waitOnlyGenerationCount: number, internallyDrainedWaitCount: number, noProgressDirectiveCount: number, provenLoopActivationCount: number,
+modelRetryCount: number, toolCallCount: number, approvalWaitCount: number, permissionWaitCount: number, userInputWaitCount: number, mcpElicitationWaitCount: number, waitOnlyGenerationCount: number, internallyDrainedWaitCount: number, noProgressDirectiveCount: number, provenLoopActivationCount: number,
 /**
  * Cross-continuation guard notices; each is also a no-progress directive.
  */
@@ -97,6 +93,6 @@ attributableRecoveryGenerationCount: number,
  * Tool-result generations immediately following provider-visible output
  * that actually omitted or truncated canonical tool information.
  * Temporal succession only: this does not establish an extra generation
- * caused by truncation. Historical causal spelling is accepted on input.
+ * caused by truncation.
  */
 continuationAfterTruncationCount: number, invalidTransitionCount: number, clockRegressionCount: number, saturationCount: number, };

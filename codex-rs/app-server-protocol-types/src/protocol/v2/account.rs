@@ -1,6 +1,5 @@
 use crate::protocol::common::AuthMode;
 use codex_experimental_api_macros::ExperimentalApi;
-use codex_protocol::account::AmazonBedrockCredentialSource;
 use codex_protocol::account::PlanType;
 use codex_protocol::account::ProviderAccount;
 use codex_protocol::protocol::CreditsSnapshot as CoreCreditsSnapshot;
@@ -19,10 +18,6 @@ use ts_rs::TS;
 #[ts(tag = "type")]
 #[ts(export_to = "v2/")]
 pub enum Account {
-    #[serde(rename = "apiKey", rename_all = "camelCase")]
-    #[ts(rename = "apiKey", rename_all = "camelCase")]
-    ApiKey {},
-
     #[serde(rename = "chatgpt", rename_all = "camelCase")]
     #[ts(rename = "chatgpt", rename_all = "camelCase")]
     Chatgpt {
@@ -33,27 +28,13 @@ pub enum Account {
         email: Option<String>,
         plan_type: PlanType,
     },
-
-    #[serde(rename = "amazonBedrock", rename_all = "camelCase")]
-    #[ts(rename = "amazonBedrock", rename_all = "camelCase")]
-    AmazonBedrock {
-        #[serde(default = "default_bedrock_credential_source")]
-        credential_source: AmazonBedrockCredentialSource,
-    },
-}
-
-fn default_bedrock_credential_source() -> AmazonBedrockCredentialSource {
-    AmazonBedrockCredentialSource::AwsManaged
 }
 
 impl From<ProviderAccount> for Account {
     fn from(account: ProviderAccount) -> Self {
-        match account {
-            ProviderAccount::ApiKey => Self::ApiKey {},
-            ProviderAccount::Chatgpt { email, plan_type } => Self::Chatgpt { email, plan_type },
-            ProviderAccount::AmazonBedrock { credential_source } => {
-                Self::AmazonBedrock { credential_source }
-            }
+        Self::Chatgpt {
+            email: account.email,
+            plan_type: account.plan_type,
         }
     }
 }
@@ -63,13 +44,6 @@ impl From<ProviderAccount> for Account {
 #[ts(tag = "type")]
 #[ts(export_to = "v2/")]
 pub enum LoginAccountParams {
-    #[serde(rename = "apiKey", rename_all = "camelCase")]
-    #[ts(rename = "apiKey", rename_all = "camelCase")]
-    ApiKey {
-        #[serde(rename = "apiKey")]
-        #[ts(rename = "apiKey")]
-        api_key: String,
-    },
     #[serde(rename = "chatgpt", rename_all = "camelCase")]
     #[ts(rename = "chatgpt", rename_all = "camelCase")]
     Chatgpt {
@@ -84,24 +58,6 @@ pub enum LoginAccountParams {
     #[serde(rename = "chatgptDeviceCode")]
     #[ts(rename = "chatgptDeviceCode")]
     ChatgptDeviceCode,
-    /// [UNSTABLE] FOR OPENAI INTERNAL USE ONLY - DO NOT USE.
-    /// The access token must contain the same scopes that Codex-managed ChatGPT auth tokens have.
-    #[experimental("account/login/start.chatgptAuthTokens")]
-    #[serde(rename = "chatgptAuthTokens", rename_all = "camelCase")]
-    #[ts(rename = "chatgptAuthTokens", rename_all = "camelCase")]
-    ChatgptAuthTokens {
-        /// Access token (JWT) supplied by the client.
-        /// This token is used for backend API requests and email extraction.
-        access_token: String,
-        /// Workspace/account identifier supplied by the client.
-        chatgpt_account_id: String,
-        /// Optional plan type supplied by the client.
-        ///
-        /// When `null`, Codex attempts to derive the plan type from access-token
-        /// claims. If unavailable, the plan defaults to `unknown`.
-        #[ts(optional = nullable)]
-        chatgpt_plan_type: Option<String>,
-    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
@@ -119,9 +75,6 @@ pub enum LoginAppBrand {
 #[ts(tag = "type")]
 #[ts(export_to = "v2/")]
 pub enum LoginAccountResponse {
-    #[serde(rename = "apiKey", rename_all = "camelCase")]
-    #[ts(rename = "apiKey", rename_all = "camelCase")]
-    ApiKey {},
     #[serde(rename = "chatgpt", rename_all = "camelCase")]
     #[ts(rename = "chatgpt", rename_all = "camelCase")]
     Chatgpt {
@@ -144,9 +97,6 @@ pub enum LoginAccountResponse {
         /// One-time code the user must enter after signing in.
         user_code: String,
     },
-    #[serde(rename = "chatgptAuthTokens", rename_all = "camelCase")]
-    #[ts(rename = "chatgptAuthTokens", rename_all = "camelCase")]
-    ChatgptAuthTokens {},
 }
 
 // The login producer parses the OAuth issuer and allows both HTTP and HTTPS.
@@ -199,38 +149,6 @@ pub struct CancelLoginAccountResponse {
 #[ts(export_to = "v2/")]
 pub struct LogoutAccountResponse {}
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum ChatgptAuthTokensRefreshReason {
-    /// Codex attempted a backend request and received `401 Unauthorized`.
-    Unauthorized,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ChatgptAuthTokensRefreshParams {
-    pub reason: ChatgptAuthTokensRefreshReason,
-    /// Workspace/account identifier that Codex was previously using.
-    ///
-    /// Clients that manage multiple accounts/workspaces can use this as a hint
-    /// to refresh the token for the correct workspace.
-    ///
-    /// This may be `null` when the prior auth state did not include a workspace
-    /// identifier (`chatgpt_account_id`).
-    #[ts(optional = nullable)]
-    pub previous_account_id: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ChatgptAuthTokensRefreshResponse {
-    pub access_token: String,
-    pub chatgpt_account_id: String,
-    pub chatgpt_plan_type: Option<String>,
-}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -437,9 +355,7 @@ pub enum AddCreditsNudgeEmailStatus {
 pub struct GetAccountParams {
     /// When `true`, requests a proactive token refresh before returning.
     ///
-    /// In managed auth mode this triggers the normal refresh-token flow. In
-    /// external auth mode this flag is ignored. Clients should refresh tokens
-    /// themselves and call `account/login/start` with `chatgptAuthTokens`.
+    /// This triggers the normal refresh-token flow.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refresh_token: bool,
 }
@@ -449,7 +365,6 @@ pub struct GetAccountParams {
 #[ts(export_to = "v2/")]
 pub struct GetAccountResponse {
     pub account: Option<Account>,
-    pub requires_openai_auth: bool,
     /// Authoritative routing for the signed-in ChatGPT workspace, when available.
     #[serde(default)]
     pub workspace_routing: Option<WorkspaceRouting>,
@@ -481,116 +396,6 @@ pub enum AccountRoutingOverride {
 pub struct AccountUpdatedNotification {
     pub auth_mode: Option<AuthMode>,
     pub plan_type: Option<PlanType>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/", rename_all = "camelCase")]
-pub enum GatewayOAuthStatus {
-    NotReady,
-    Started,
-    Succeeded,
-    Failed,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, TS)]
-#[serde(rename_all = "camelCase", try_from = "GatewayOAuthReadWire")]
-#[ts(export_to = "v2/")]
-pub struct GatewayOAuthReadResponse {
-    pub provider_id: String,
-    pub provider_name: String,
-    /// Whether the selected provider uses gateway OAuth, even when already signed in.
-    pub required: bool,
-    /// Null exactly when the effective provider does not use gateway OAuth.
-    pub status: Option<GatewayOAuthStatus>,
-    pub error: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-#[schemars(rename = "GatewayOAuthReadResponse")]
-struct GatewayOAuthReadWire {
-    provider_id: String,
-    provider_name: String,
-    /// Whether the selected provider uses gateway OAuth, even when already signed in.
-    required: bool,
-    /// Null exactly when the effective provider does not use gateway OAuth.
-    #[serde(deserialize_with = "deserialize_gateway_oauth_status")]
-    #[schemars(required, schema_with = "nullable_gateway_oauth_status_schema")]
-    status: Option<GatewayOAuthStatus>,
-    error: Option<String>,
-}
-
-fn deserialize_gateway_oauth_status<'de, D>(
-    deserializer: D,
-) -> Result<Option<GatewayOAuthStatus>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<GatewayOAuthStatus>::deserialize(deserializer)
-}
-
-fn nullable_gateway_oauth_status_schema(
-    generator: &mut schemars::r#gen::SchemaGenerator,
-) -> schemars::schema::Schema {
-    generator.subschema_for::<Option<GatewayOAuthStatus>>()
-}
-
-impl TryFrom<GatewayOAuthReadWire> for GatewayOAuthReadResponse {
-    type Error = &'static str;
-
-    fn try_from(wire: GatewayOAuthReadWire) -> Result<Self, Self::Error> {
-        if wire.required != wire.status.is_some() {
-            return Err("gateway OAuth status must be present exactly when OAuth is required");
-        }
-        Ok(Self {
-            provider_id: wire.provider_id,
-            provider_name: wire.provider_name,
-            required: wire.required,
-            status: wire.status,
-            error: wire.error,
-        })
-    }
-}
-
-impl JsonSchema for GatewayOAuthReadResponse {
-    fn schema_name() -> String {
-        GatewayOAuthReadWire::schema_name()
-    }
-
-    fn schema_id() -> std::borrow::Cow<'static, str> {
-        GatewayOAuthReadWire::schema_id()
-    }
-
-    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-        use schemars::schema::Schema;
-        use schemars::schema::SchemaObject;
-
-        let property = |name: &str, predicate: Schema| -> Schema {
-            let mut schema = SchemaObject::default();
-            let object = schema.object();
-            object.required.insert(name.to_owned());
-            object.properties.insert(name.to_owned(), predicate);
-            schema.into()
-        };
-        let required_true = SchemaObject {
-            const_value: Some(serde_json::Value::Bool(true)),
-            ..Default::default()
-        };
-        let null = SchemaObject {
-            const_value: Some(serde_json::Value::Null),
-            ..Default::default()
-        };
-        let mut schema = GatewayOAuthReadWire::json_schema(generator).into_object();
-        let subschemas = schema.subschemas();
-        subschemas.if_schema = Some(Box::new(property("required", required_true.into())));
-        subschemas.then_schema = Some(Box::new(property(
-            "status",
-            generator.subschema_for::<GatewayOAuthStatus>(),
-        )));
-        subschemas.else_schema = Some(Box::new(property("status", null.into())));
-        schema.into()
-    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -766,23 +571,10 @@ pub struct AccountLoginCompletedNotification {
     pub error: Option<String>,
 }
 
-impl std::fmt::Debug for ChatgptAuthTokensRefreshResponse {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChatgptAuthTokensRefreshResponse")
-            .field("access_token", &"[REDACTED]")
-            .field("chatgpt_account_id", &self.chatgpt_account_id)
-            .field("chatgpt_plan_type", &self.chatgpt_plan_type)
-            .finish()
-    }
-}
 
 impl std::fmt::Debug for LoginAccountParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ApiKey { .. } => f
-                .debug_struct("ApiKey")
-                .field("api_key", &"[REDACTED]")
-                .finish(),
             Self::Chatgpt {
                 codex_streamlined_login,
                 use_hosted_login_success_page,
@@ -797,16 +589,6 @@ impl std::fmt::Debug for LoginAccountParams {
                 .field("app_brand", app_brand)
                 .finish(),
             Self::ChatgptDeviceCode => f.write_str("ChatgptDeviceCode"),
-            Self::ChatgptAuthTokens {
-                chatgpt_account_id,
-                chatgpt_plan_type,
-                ..
-            } => f
-                .debug_struct("ChatgptAuthTokens")
-                .field("access_token", &"[REDACTED]")
-                .field("chatgpt_account_id", chatgpt_account_id)
-                .field("chatgpt_plan_type", chatgpt_plan_type)
-                .finish(),
         }
     }
 }

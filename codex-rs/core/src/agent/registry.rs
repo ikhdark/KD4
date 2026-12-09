@@ -12,20 +12,14 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-/// This structure is used to add some limits on the multi-agent capabilities for Codex. In
-/// the current implementation, it limits:
-/// * Total number of sub-agents (i.e. threads) per user session
-///
-/// This structure is shared by all agents in the same user session (because the `AgentControl`
-/// is).
+/// Owns agent identity and lifecycle registration for the shared session tree.
+/// Execution and residency admission apply the session capacity separately.
 pub(crate) struct AgentRegistry {
     active_agents: Mutex<ActiveAgents>,
     spawn_graph_revision: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub(crate) resource_locks: super::resource_locks::AgentResourceLocks,
-    total_count: AtomicUsize,
     capacity_updates: tokio::sync::watch::Sender<u64>,
     /// Latches on the first registered sub-agent and never clears.
     ///
@@ -42,7 +36,6 @@ impl Default for AgentRegistry {
             active_agents: Mutex::default(),
             spawn_graph_revision: None,
             resource_locks: Default::default(),
-            total_count: AtomicUsize::new(0),
             capacity_updates: tokio::sync::watch::channel(0).0,
             ever_had_live_agents: AtomicBool::new(false),
         }
@@ -54,8 +47,6 @@ struct ActiveAgents {
     agent_tree: HashMap<String, AgentMetadata>,
     // Residency is not lineage: keep the edge through cold/pathless intermediates.
     parents: HashMap<ThreadId, ThreadId>,
-    // Ephemeral creation provenance retires with the existing lineage edge.
-    turn_spawn_owners: HashMap<ThreadId, (ThreadId, String)>,
     // After an actual follow-up start, the branch must not be stopped via
     // creation provenance. Its new owner can stop the exact associated turn.
     followup_started: HashSet<ThreadId>,
@@ -125,32 +116,18 @@ impl AgentRegistry {
         }
     }
 
-    pub(crate) fn subscribe_capacity_changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.capacity_updates.subscribe()
-    }
-
     pub(crate) fn notify_execution_capacity_released(&self) {
         self.capacity_updates
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
-    pub(crate) fn reserve_spawn_slot(
-        self: &Arc<Self>,
-        max_threads: Option<usize>,
-    ) -> Result<SpawnReservation> {
-        if let Some(max_threads) = max_threads {
-            if !self.try_increment_spawned(max_threads) {
-                return Err(CodexErr::AgentLimitReached { max_threads });
-            }
-        } else {
-            self.total_count.fetch_add(1, Ordering::AcqRel);
-        }
-        Ok(SpawnReservation {
+    pub(crate) fn reserve_spawn(self: &Arc<Self>) -> SpawnReservation {
+        SpawnReservation {
             state: Arc::clone(self),
             active: true,
             reserved_agent_path: None,
             parent_thread_id: None,
-        })
+        }
     }
 
     pub(crate) fn begin_closing_agent_tree(
@@ -179,7 +156,6 @@ impl AgentRegistry {
             active_agents.input_queues.remove(&thread_id);
             active_agents.followup_turns.remove(&thread_id);
             if !active_agents.parents.contains_key(&thread_id) {
-                active_agents.turn_spawn_owners.remove(&thread_id);
                 active_agents.followup_started.remove(&thread_id);
             }
             let removed = removed_key
@@ -203,14 +179,12 @@ impl AgentRegistry {
                     break;
                 };
                 self.note_spawn_edge_change();
-                active_agents.turn_spawn_owners.remove(&retired);
                 active_agents.followup_started.remove(&retired);
                 retired = parent;
             }
             removed
         };
         if removed_counted_agent {
-            self.total_count.fetch_sub(1, Ordering::AcqRel);
             self.capacity_updates
                 .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
@@ -460,11 +434,6 @@ impl AgentRegistry {
             .collect()
     }
 
-    pub(crate) fn record_turn_spawn_owner(&self, child: ThreadId, parent: ThreadId, turn: String) {
-        self.active_agents.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .turn_spawn_owners.insert(child, (parent, turn));
-    }
-
     pub(crate) fn is_direct_spawn_child(&self, parent: ThreadId, child: ThreadId) -> bool {
         let agents = self.active_agents.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         agents.parents.get(&child) == Some(&parent)
@@ -500,9 +469,12 @@ impl AgentRegistry {
             .followup_started.contains(&child)
     }
 
-    pub(crate) fn turn_spawn_owners(&self) -> (HashMap<ThreadId, (ThreadId, String)>, HashSet<ThreadId>) {
-        let agents = self.active_agents.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (agents.turn_spawn_owners.clone(), agents.followup_started.clone())
+    pub(crate) fn followup_started_children(&self) -> HashSet<ThreadId> {
+        self.active_agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .followup_started
+            .clone()
     }
 
     pub(crate) fn is_closing_agent_or_parent(&self, child: ThreadId, parent: Option<ThreadId>) -> bool {
@@ -593,7 +565,6 @@ impl AgentRegistry {
             self.note_spawn_edge_change();
         }
         active.agent_tree.insert(path, metadata);
-        self.total_count.fetch_add(1, Ordering::AcqRel);
         self.ever_had_live_agents.store(true, Ordering::Release);
         Ok(())
     }
@@ -764,23 +735,6 @@ impl AgentRegistry {
         }
     }
 
-    fn try_increment_spawned(&self, max_threads: usize) -> bool {
-        let mut current = self.total_count.load(Ordering::Acquire);
-        loop {
-            if current >= max_threads {
-                return false;
-            }
-            match self.total_count.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(updated) => current = updated,
-            }
-        }
-    }
 }
 
 fn parent_closing_error(parent_thread_id: ThreadId) -> CodexErr {
@@ -899,7 +853,6 @@ impl Drop for SpawnReservation {
             if let Some(agent_path) = self.reserved_agent_path.take() {
                 self.state.release_reserved_agent_path(&agent_path);
             }
-            self.state.total_count.fetch_sub(1, Ordering::AcqRel);
             self.state
                 .capacity_updates
                 .send_modify(|generation| *generation = generation.wrapping_add(1));

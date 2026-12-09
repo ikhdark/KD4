@@ -55,7 +55,15 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
             response_id,
             token_usage,
         },
-        ApiError::ProviderFailure { code, message } => CodexErr::ProviderFailure { code, message },
+        ApiError::ProviderFailure { code, message } => {
+            let unknown_outcome = code.as_deref() == Some("dispatch_outcome_unknown");
+            let source = CodexErr::ProviderFailure { code, message };
+            if unknown_outcome {
+                CodexErr::ResponseDispatchOutcomeUnknown { source: Box::new(source) }
+            } else {
+                source
+            }
+        }
         ApiError::WebsocketConnect(message) => {
             CodexErr::ConnectionFailed(ConnectionFailedError {
                 message,
@@ -63,9 +71,8 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
             })
         }
         ApiError::WebsocketClosed { code, message } => {
-            // RFC policy/protocol/payload rejection cannot be repaired by
-            // replaying the same inference over another transport. Other codes
-            // (notably 1011, an unexpected server condition) retain recovery.
+            // Reconnecting cannot repair a policy, protocol, or payload rejection.
+            // Other closes are reported with their code for the retry owner.
             if matches!(code, Some(1002 | 1003 | 1007 | 1008 | 1009 | 1010)) {
                 CodexErr::ProviderFailure {
                     code: code.map(|code| format!("websocket_close_{code}")),
@@ -84,10 +91,8 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
             }
         }
         ApiError::Stream(message) => {
-            // A close that invites a reconnect is recoverable by rebuilding the
-            // transport. Provider silence is only classified: post-dispatch
-            // stalls still spend the bounded retry budget. Classify before the
-            // message is moved into the error.
+            // Identify transport symptoms without inferring replay safety.
+            // The retry owner uses the request's dispatch evidence.
             let idle_timeout = crate::error::is_stream_idle_timeout_message(&message);
             let reconnectable_close = crate::error::is_reconnectable_close_message(&message);
             // The marker carried the close code past the frame; it is routing
@@ -185,8 +190,8 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                     }
                 } else if status == http::StatusCode::INTERNAL_SERVER_ERROR
                     // Upgrade rejections retain their normalized ws(s) URL. Keep them
-                    // transport-class so exhausted WebSocket retries can fall back to HTTP;
-                    // HTTP responses and established-stream errors remain provider-class.
+                    // transport-class for bounded WebSocket setup retries. Unary
+                    // HTTP responses and established-stream errors keep their classification.
                     && !websocket_upgrade
                 {
                     CodexErr::InternalServerError { retry_after }

@@ -35,13 +35,18 @@ use tracing::warn;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseAttemptIdentity;
 
+use super::logical_context_hash::LOGICAL_PROMPT_FRAMING_BYTES;
+use super::logical_context_hash::LOGICAL_PROMPT_HEAD;
+use super::logical_context_hash::LOGICAL_PROMPT_SEPARATOR;
+use super::logical_context_hash::LOGICAL_PROMPT_TAIL;
+
 /// Independent component serialization adds small JSON wrappers that are represented as envelope
 /// overhead in the final request. This is a diagnostic bound, not a request-building requirement.
 const MODEL_ATTEMPT_RECONCILIATION_TOLERANCE_BYTES: i64 = 256;
 pub(super) const MATCHED_TASK_CACHE_COVERAGE_BASELINE_BPS: u64 = 8_500;
 
 fn embedded_base_index(request: &ResponsesApiRequest, base: &str) -> Option<usize> {
-    if base.is_empty() || !request.instructions.is_empty() {
+    if base.is_empty() {
         return None;
     }
     request
@@ -318,9 +323,9 @@ fn serialized_digest(
 }
 
 /// Request settings that shape the provider's rendered prompt or cache
-/// routing. `instructions`, `tools`, and `input` already have category and
-/// per-item digests; transport fields such as `client_metadata` change per
-/// request by design and are excluded.
+/// routing. Input (including embedded policy and tools) already has category
+/// and per-item digests. Transport fields such as `client_metadata` change
+/// per request by design and are excluded.
 const REQUEST_SETTING_FIELDS: [&str; 6] = [
     "model",
     "reasoning",
@@ -332,13 +337,9 @@ const REQUEST_SETTING_FIELDS: [&str; 6] = [
 
 type RequestSettingDigests = [Option<[u8; 32]>; REQUEST_SETTING_FIELDS.len()];
 
-/// Request sections rendered ahead of every input item, in wire order.
-///
-/// These are the only categories whose whole-request hash can invalidate the
-/// provider's cached prefix on its own. Everything else reaches the model as
-/// input items and is compared by per-item digest over the leading fixed run,
-/// so it must not be blamed for a break. Reuse eligibility and the telemetry
-/// that explains it share this list so they cannot diverge.
+/// Lite input categories checked by whole-category hash in addition to
+/// the leading fixed run. Reuse eligibility and the telemetry that explains it
+/// share this list so they cannot diverge.
 const ORDERED_FIXED_PREFIX_SECTIONS: [PromptContextCategory; 2] = [
     PromptContextCategory::BaseSystem,
     PromptContextCategory::ToolSchemas,
@@ -619,25 +620,25 @@ fn measure_image_part(
 }
 
 fn independent_logical_prompt_estimate(
-    envelope: [&[u8]; 3],
+    text: &[u8],
     input_bytes: usize,
     items: &[LogicalItemMeasurement],
-    envelope_has_image_marker: bool,
+    text_has_image_marker: bool,
     cancellation: Option<&CancellationToken>,
 ) -> serde_json::Result<u64> {
-    let ordinary_bytes = envelope
-        .iter()
-        .fold(5usize.saturating_add(input_bytes), |bytes, part| {
-            bytes.saturating_add(part.len())
-        });
+    let ordinary_bytes = LOGICAL_PROMPT_FRAMING_BYTES
+        .saturating_add(input_bytes)
+        .saturating_add(text.len());
     let ordinary = approx_tokens_from_byte_count(ordinary_bytes);
-    if !envelope_has_image_marker && !items.iter().any(|item| item.has_image_marker) {
+    if !text_has_image_marker && !items.iter().any(|item| item.has_image_marker) {
         return Ok(ordinary);
     }
 
     // Count the tuple and input delimiters once and round after summing all
     // canonical bytes. Images contribute independently rounded budgets.
-    let mut canonical_bytes = 7usize.saturating_add(items.len().saturating_sub(1));
+    let mut canonical_bytes = LOGICAL_PROMPT_FRAMING_BYTES
+        .saturating_add(2)
+        .saturating_add(items.len().saturating_sub(1));
     let mut image_tokens = 0u64;
     for item in items {
         ensure_measurement_not_cancelled(cancellation)?;
@@ -648,18 +649,16 @@ fn independent_logical_prompt_estimate(
         image_tokens = image_tokens.saturating_add(part.image_tokens);
     }
     let mut scratch = Vec::new();
-    for field in envelope {
-        let Ok(part) = measure_image_part(
-            field,
-            PromptPartPosition::EnvelopeField,
-            &mut scratch,
-            cancellation,
-        )? else {
-            return Ok(ordinary);
-        };
-        canonical_bytes = canonical_bytes.saturating_add(part.canonical_bytes);
-        image_tokens = image_tokens.saturating_add(part.image_tokens);
-    }
+    let Ok(part) = measure_image_part(
+        text,
+        PromptPartPosition::EnvelopeField,
+        &mut scratch,
+        cancellation,
+    )? else {
+        return Ok(ordinary);
+    };
+    canonical_bytes = canonical_bytes.saturating_add(part.canonical_bytes);
+    image_tokens = image_tokens.saturating_add(part.image_tokens);
     if image_tokens == 0 {
         return Ok(ordinary);
     }
@@ -667,44 +666,30 @@ fn independent_logical_prompt_estimate(
 }
 
 fn independent_encoded_prompt_estimate(
-    fields: [&[u8]; 4],
+    input: &[u8],
+    text: &[u8],
     cancellation: Option<&CancellationToken>,
 ) -> serde_json::Result<u64> {
-    // For ordinary text, the tuple costs five punctuation bytes and the
-    // estimator is just serialized UTF-8 bytes / 4, rounded up. Only build the
-    // independent tuple when the image-aware estimator may inspect its JSON.
-    const IMAGE_MARKER: &[u8] = b"\"input_image\"";
-    let mut has_image_marker = false;
-    let mut bytes = 5_usize;
-    for field in fields {
-        bytes = bytes.saturating_add(field.len());
-        if has_image_marker {
-            continue;
-        }
-        for start in (0..field.len()).step_by(MEASUREMENT_CHUNK_BYTES) {
-            ensure_measurement_not_cancelled(cancellation)?;
-            let end = start
-                .saturating_add(MEASUREMENT_CHUNK_BYTES + IMAGE_MARKER.len() - 1)
-                .min(field.len());
-            if field[start..end]
-                .windows(IMAGE_MARKER.len())
-                .any(|part| part == IMAGE_MARKER)
-            {
-                has_image_marker = true;
-                break;
-            }
-        }
-    }
-    if !has_image_marker {
+    // Only build the independent tuple when the image-aware estimator may
+    // inspect its JSON. The fixed framing keeps the Lite estimate comparable.
+    if !serialized_contains_image_marker(input, cancellation)?
+        && !serialized_contains_image_marker(text, cancellation)?
+    {
+        let bytes = LOGICAL_PROMPT_FRAMING_BYTES
+            .saturating_add(input.len())
+            .saturating_add(text.len());
         return Ok(approx_tokens_from_byte_count(bytes));
     }
     let mut tuple = CancellableWriter::new(Vec::new(), cancellation);
-    for (index, field) in fields.into_iter().enumerate() {
-        tuple.write_all(if index == 0 { b"[" } else { b"," })
-            .and_then(|()| tuple.write_all(field))
-            .map_err(serde_json::Error::io)?;
+    for part in [
+        LOGICAL_PROMPT_HEAD,
+        input,
+        LOGICAL_PROMPT_SEPARATOR,
+        text,
+        LOGICAL_PROMPT_TAIL,
+    ] {
+        tuple.write_all(part).map_err(serde_json::Error::io)?;
     }
-    tuple.write_all(b"]").map_err(serde_json::Error::io)?;
     ensure_measurement_not_cancelled(cancellation)?;
     Ok(codex_conversation::context::content_aware_serialized_tokens(&tuple.inner))
 }
@@ -775,7 +760,6 @@ impl ModelRequestMeasurements {
             PromptContextCategory::Plugins,
             PromptContextCategory::PluginCatalog,
             PromptContextCategory::AppDesktop,
-            PromptContextCategory::Collaboration,
             PromptContextCategory::EnvironmentPermissions,
             PromptContextCategory::OtherInjected,
         ]
@@ -850,17 +834,10 @@ impl ModelRequestMeasurements {
         logical_input_measurements: &LogicalInputMeasurementTicket,
     ) -> serde_json::Result<Self> {
         ensure_measurement_not_cancelled(cancellation)?;
-        let instructions = serialize_cancellable(&request.instructions, cancellation)?;
-        let tools = serialize_cancellable(&request.tools, cancellation)?;
         let text = serialize_cancellable(&request.text, cancellation)?;
-        let envelope_has_image_marker = serialized_contains_image_marker(&instructions, cancellation)?
-            || serialized_contains_image_marker(&tools, cancellation)?
-            || serialized_contains_image_marker(&text, cancellation)?;
-        let item_measurements = logical_input_measurements.measure(
-            &request.input,
-            envelope_has_image_marker,
-            cancellation,
-        )?;
+        let text_has_image_marker = serialized_contains_image_marker(&text, cancellation)?;
+        let item_measurements =
+            logical_input_measurements.measure(&request.input, text_has_image_marker, cancellation)?;
         // Compact JSON array syntax: brackets plus one comma between items.
         let input_bytes = item_measurements.iter()
             .fold(2usize.saturating_add(item_measurements.len().saturating_sub(1)), |bytes, item| {
@@ -889,42 +866,17 @@ impl ModelRequestMeasurements {
             &|| ensure_measurement_not_cancelled(cancellation),
         )?;
         ensure_measurement_not_cancelled(cancellation)?;
-        if !request.instructions.is_empty() {
-            context.record_serialized(
-                PromptContextCategory::BaseSystem,
-                &instructions,
-            );
-        }
-        let mut tool_schema_breakdown =
-            measure_input_tool_schemas(&request.input, None, cancellation)?;
-        if let Some(tools) = request.tools.as_deref() {
-            for (index, tool) in tools.iter().enumerate() {
-                ensure_measurement_not_cancelled(cancellation)?;
-                let serialized_tool = serialize_cancellable(tool, cancellation)?;
-                context.record_serialized(PromptContextCategory::ToolSchemas, &serialized_tool);
-                tool_schema_breakdown.extend(measure_tool_schemas(
-                    tool,
-                    index,
-                    &serialized_tool,
-                    cancellation,
-                )?);
-            }
-            context.record_sequence_envelope(
-                PromptContextCategory::ToolSchemas,
-                tools.len(),
-                b"tool_schema_array_envelope",
-            );
-        }
+        let tool_schema_breakdown = measure_input_tool_schemas(&request.input, None, cancellation)?;
         if request.text.is_some() {
             context.record_serialized(PromptContextCategory::OtherInjected, &text);
         }
         Self::from_context(
             logical_request_bytes,
             independent_logical_prompt_estimate(
-                [&instructions, &tools, &text],
+                &text,
                 input_bytes,
                 &item_measurements,
-                envelope_has_image_marker,
+                text_has_image_marker,
                 cancellation,
             )?,
             context,
@@ -954,18 +906,10 @@ impl ModelRequestMeasurements {
 
         ensure_measurement_not_cancelled(cancellation)?;
         let input_bytes = field_bytes(fields, "input").ok_or_else(|| missing_field("input"))?;
-        let tools_bytes = field_bytes(fields, "tools");
-        let encoded_tools = tools_bytes
-            .map(|bytes| parse_measurement_items(bytes, cancellation))
-            .transpose()?;
-        ensure_measurement_not_cancelled(cancellation)?;
-        if input.len() != request.input.len()
-            || encoded_tools.as_ref().map(Vec::len)
-                != request.tools.as_deref().map(<[serde_json::Value]>::len)
-        {
+        if input.len() != request.input.len() {
             return Err(serde_json::Error::io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "encoded full request does not match the logical input or tools",
+                "encoded full request does not match the logical input",
             )));
         }
         let embedded_base_index = embedded_base_index(request, base_instructions);
@@ -978,38 +922,8 @@ impl ModelRequestMeasurements {
             &|| ensure_measurement_not_cancelled(cancellation),
         )?;
         ensure_measurement_not_cancelled(cancellation)?;
-        let instructions = field_bytes(fields, "instructions");
-        if !request.instructions.is_empty() {
-            context.record_serialized(
-                PromptContextCategory::BaseSystem,
-                instructions.ok_or_else(|| missing_field("instructions"))?,
-            );
-        }
-        let mut tool_schema_breakdown =
+        let tool_schema_breakdown =
             measure_input_tool_schemas(&request.input, Some(input), cancellation)?;
-        if let (Some(tools), Some(serialized_tools)) =
-            (request.tools.as_deref(), encoded_tools.as_deref())
-        {
-            for (index, (tool, serialized_tool)) in
-                tools.iter().zip(serialized_tools.iter()).enumerate()
-            {
-                ensure_measurement_not_cancelled(cancellation)?;
-                let serialized_tool_bytes = serialized_tool;
-                context
-                    .record_serialized(PromptContextCategory::ToolSchemas, serialized_tool_bytes);
-                tool_schema_breakdown.extend(measure_tool_schemas_from_encoded(
-                    tool,
-                    index,
-                    serialized_tool,
-                    cancellation,
-                )?);
-            }
-            context.record_sequence_envelope(
-                PromptContextCategory::ToolSchemas,
-                tools.len(),
-                b"tool_schema_array_envelope",
-            );
-        }
         let text = field_bytes(fields, "text");
         if request.text.is_some() {
             context.record_serialized(
@@ -1018,12 +932,8 @@ impl ModelRequestMeasurements {
             );
         }
         let full_prompt_estimated_tokens = independent_encoded_prompt_estimate(
-            [
-                instructions.unwrap_or(b"\"\""),
-                input_bytes,
-                tools_bytes.unwrap_or(b"null"),
-                text.unwrap_or(b"null"),
-            ],
+            input_bytes,
+            text.unwrap_or(b"null"),
             cancellation,
         )?;
         let input_item_digests = input
@@ -1071,7 +981,6 @@ impl ModelRequestMeasurements {
             PromptContextCategory::Plugins,
             PromptContextCategory::PluginCatalog,
             PromptContextCategory::AppDesktop,
-            PromptContextCategory::Collaboration,
             PromptContextCategory::EnvironmentPermissions,
             PromptContextCategory::OtherInjected,
         ]
@@ -1160,11 +1069,10 @@ impl ModelRequestMeasurements {
             .iter()
             .map(|measurement| (measurement.category, measurement.hash))
             .collect::<BTreeMap<_, _>>();
-        // Instructions and tool schemas are request sections ahead of every
-        // input item. Fixed input items are compared below by exact per-item
-        // digest over the leading fixed run, so whole-request category hashes
-        // must not decide reuse: context appended after history (such as a
-        // developer notice) would otherwise make an intact prefix look changed.
+        // The Lite policy and tool catalog are attributed from input. Compare
+        // their category hashes and check the leading fixed run below by exact
+        // per-item digest, without blaming other categories for context appended
+        // after history (such as a developer notice).
         let ordered_fixed_hashes = ORDERED_FIXED_PREFIX_SECTIONS
             .map(|category| category_hashes.get(category.as_str()).copied());
         self.changed_request_settings.clear();
@@ -1494,9 +1402,7 @@ impl SelectedOutputTools {
         let key = match item {
             ResponseItem::FunctionCall { name, namespace, .. }
             | ResponseItem::CustomToolCall { name, namespace, .. } => Some((namespace.clone(), name.clone())),
-            ResponseItem::LocalShellCall { .. } => Some((None, "local_shell".to_string())),
             ResponseItem::ToolSearchCall { .. } => Some((None, "tool_search".to_string())),
-            ResponseItem::WebSearchCall { .. } => Some((None, "web_search".to_string())),
             ResponseItem::ImageGenerationCall { .. } => Some((None, "image_generation".to_string())),
             _ => None,
         };
@@ -1520,9 +1426,8 @@ pub(super) fn selected_tool_schema_breakdown(
                 || (schema.namespace.is_none()
                     && selected.iter().any(|(namespace, name)| {
                         namespace.is_none()
-                            && ((name == "web_search" && schema.name.starts_with("web_search"))
-                                || (name == "image_generation"
-                                    && schema.name.starts_with("image_generation")))
+                            && name == "image_generation"
+                            && schema.name.starts_with("image_generation")
                     }));
             schema
         })

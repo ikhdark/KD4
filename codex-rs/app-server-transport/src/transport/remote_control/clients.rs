@@ -11,7 +11,6 @@ use codex_app_server_protocol_types::RemoteControlClientsListParams;
 use codex_app_server_protocol_types::RemoteControlClientsListResponse;
 use codex_app_server_protocol_types::RemoteControlClientsRevokeParams;
 use codex_app_server_protocol_types::RemoteControlClientsRevokeResponse;
-use codex_http_client::HttpClient;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthManager;
 use serde::Deserialize;
@@ -70,7 +69,7 @@ struct ClientManagementResponse {
 
 
 pub(super) async fn list_remote_control_clients_with_client(
-    client: &HttpClient,
+    client: &RouteAwareClientPool,
     request_state: &super::RemoteControlEnrollmentState,
     remote_control_url: &str,
     auth_manager: &Arc<AuthManager>,
@@ -129,7 +128,7 @@ pub(super) async fn list_remote_control_clients_with_pool(
     let client = http_clients
         .client_for_url(url.as_str())
         .await
-        .map_err(|_| io::Error::other("failed to select remote control client route"))?;
+        .map_err(|error| io::Error::other(error.without_url()))?;
     list_remote_control_clients_with_client(
         &client, request_state, remote_control_url, auth_manager, params,
     )
@@ -157,7 +156,7 @@ fn validate_client_list_params(params: &RemoteControlClientsListParams) -> io::R
 
 
 pub(super) async fn revoke_remote_control_client_with_client(
-    client: &HttpClient,
+    client: &RouteAwareClientPool,
     request_state: &super::RemoteControlEnrollmentState,
     remote_control_url: &str,
     auth_manager: &Arc<AuthManager>,
@@ -211,7 +210,7 @@ pub(super) async fn revoke_remote_control_client_with_pool(
     let client = http_clients
         .client_for_url(url.as_str())
         .await
-        .map_err(|_| io::Error::other("failed to select remote control client route"))?;
+        .map_err(|error| io::Error::other(error.without_url()))?;
     revoke_remote_control_client_with_client(
         &client, request_state, remote_control_url, auth_manager, params,
     )
@@ -235,7 +234,7 @@ fn validate_client_revoke_params(params: &RemoteControlClientsRevokeParams) -> i
 }
 
 async fn send_client_management_request(
-    client: &HttpClient,
+    client: &RouteAwareClientPool,
     request_state: &super::RemoteControlEnrollmentState,
     auth_manager: &Arc<AuthManager>,
     request: ClientManagementRequest<'_>,
@@ -258,7 +257,7 @@ async fn send_client_management_request(
 }
 
 async fn send_client_management_request_once(
-    client: &HttpClient,
+    client: &RouteAwareClientPool,
     request_state: &super::RemoteControlEnrollmentState,
     auth: &RemoteControlConnectionAuth,
     request: &ClientManagementRequest<'_>,

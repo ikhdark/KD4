@@ -27,7 +27,6 @@ pub use delete_thread::thread_mailbox_path;
 use codex_git_utils::RepositoryContext;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::StateDbHandle;
 use std::collections::HashMap;
@@ -62,20 +61,12 @@ use crate::UpdateProjectParams;
 use crate::UpdateThreadMetadataParams;
 use crate::UpdatedProject;
 
-/// Local filesystem/SQLite-backed implementation of [`ThreadStore`].
+/// Local thread store with JSONL history and a SQLite metadata index.
 ///
-/// Local storage has two compatibility surfaces. Rollout JSONL files are the
-/// durable replay format and remain readable without SQLite, including older
-/// files that encode metadata in `SessionMeta` items and name-index entries.
-/// The SQLite state DB, when available, owns explicit names/clears and supplies
-/// the metadata index for list/read paths. Canonical read errors must not be
-/// treated as missing rows when consulting compatibility names.
-///
-/// Live appends still write canonical JSONL history, but append-derived
-/// metadata is observed above the store and applied through
-/// [`ThreadStore::update_thread_metadata`]. This implementation applies that
-/// patch literally to SQLite while keeping the JSONL/name-index compatibility
-/// behavior needed for SQLite-less reads, repair, and old local rollout files.
+/// The rollout maintenance owner establishes coverage of active and archived
+/// history. Listing and metadata queries use the covered index; they do not
+/// construct answers by scanning rollouts. History reads still open the indexed
+/// rollout and verify its thread identity.
 #[derive(Clone)]
 pub struct LocalThreadStore {
     pub(super) config: LocalThreadStoreConfig,
@@ -87,15 +78,11 @@ pub struct LocalThreadStore {
     metadata_update_slots: Arc<tokio::sync::Semaphore>,
     metadata_update_order: Arc<std::sync::Mutex<HashMap<ThreadId, std::sync::Weak<Mutex<()>>>>>,
     archive_retention: Option<Arc<tokio::sync::watch::Sender<()>>>,
-    compression_worker: Option<Arc<codex_rollout::RolloutCompressionWorker>>,
+    compression_worker: Arc<codex_rollout::RolloutCompressionWorker>,
 }
 
 struct LiveRecorderEntry {
     recorder: RolloutRecorder,
-    // Local rollout files are materialized lazily, but metadata updates can arrive before the
-    // canonical SessionMeta is durable. Retain the mode captured when live persistence was opened
-    // so missing SQLite rows can still be seeded.
-    history_mode: ThreadHistoryMode,
     git_compatibility_needs_check: bool,
 }
 
@@ -107,8 +94,6 @@ struct LiveRecorderEntry {
 pub struct LocalThreadStoreConfig {
     pub codex_home: PathBuf,
     pub sqlite_home: PathBuf,
-    /// Provider used only when older local metadata does not contain one.
-    pub default_model_provider_id: String,
 }
 
 impl LocalThreadStoreConfig {
@@ -116,7 +101,6 @@ impl LocalThreadStoreConfig {
         Self {
             codex_home: config.codex_home().to_path_buf(),
             sqlite_home: config.sqlite_home().to_path_buf(),
-            default_model_provider_id: config.model_provider_id().to_string(),
         }
     }
 }
@@ -170,7 +154,7 @@ impl LocalThreadStore {
         {
             return Ok(lease);
         }
-        codex_rollout::acquire_thread_writer(&self.config.codex_home, id)
+        let lease = codex_rollout::acquire_thread_writer(&self.config.codex_home, id)
             .await
             .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -184,11 +168,63 @@ impl LocalThreadStore {
                         message: format!("thread {id} ownership: {error}"),
                     }
                 }
-            })
+            })?;
+        // The free lease proves that no earlier owner can settle this thread's
+        // publication witness. Settle it here, before this owner may wait on a
+        // certificate that the witness withholds and that only a lease holder
+        // can restore. Never reenter `state_db()`; delete recovery acquires leases.
+        if let Some(state_db) = self.state_db.as_deref()
+            && let Err(error) = codex_rollout::state_integration::settle_abandoned_rollout_publication(
+                state_db,
+                &self.config.codex_home,
+                id,
+            )
+            .await
+        {
+            tracing::warn!(thread_id = %id, %error, "abandoned rollout publication remains pending");
+        }
+        Ok(lease)
+    }
+
+    /// Commit the publication witness before any rollout byte of this live thread can
+    /// reach disk ahead of its indexed row. `None` means there is no index to protect.
+    /// The caller owns the returned epoch and settles exactly that epoch.
+    pub(crate) async fn begin_rollout_publication(
+        &self,
+        thread_id: ThreadId,
+    ) -> ThreadStoreResult<Option<i64>> {
+        live_writer::begin_rollout_publication(self, thread_id).await
+    }
+
+    /// Retire the epoch after the owner's metadata covered everything published
+    /// under it. A newer epoch is never cleared by an older settlement.
+    pub(crate) async fn settle_rollout_publication(
+        &self,
+        thread_id: ThreadId,
+        generation: i64,
+    ) -> ThreadStoreResult<()> {
+        live_writer::settle_rollout_publication(self, thread_id, generation).await
     }
 
     /// Create a local store using an already initialized state DB handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime, which runs local store maintenance.
     pub fn new(config: LocalThreadStoreConfig, state_db: Option<StateDbHandle>) -> Self {
+        let compression_worker =
+            codex_rollout::spawn_rollout_compression_worker(config.codex_home.clone())
+                .expect("local thread store requires a Tokio runtime");
+        Self::with_registered_compression(config, state_db, compression_worker)
+    }
+
+    // Archive expiry uses fresh recorder state so it never pauses a live writer.
+    // It shares the registered compressor for the duration of a pass only.
+    fn with_registered_compression(
+        config: LocalThreadStoreConfig,
+        state_db: Option<StateDbHandle>,
+        compression_worker: Arc<codex_rollout::RolloutCompressionWorker>,
+    ) -> Self {
         Self {
             config,
             live_recorders: Arc::new(Mutex::new(HashMap::new())),
@@ -199,13 +235,17 @@ impl LocalThreadStore {
             metadata_update_slots: Arc::new(tokio::sync::Semaphore::new(32)),
             metadata_update_order: Default::default(),
             archive_retention: None,
-            compression_worker: None,
+            compression_worker,
         }
     }
 
     /// Bound to a private opt-in marker, not enabled for other Codex homes.
-    pub async fn run_archive_retention(&self) -> ThreadStoreResult<()> {
-        let home = self.config.codex_home.clone();
+    async fn run_archive_retention(
+        config: LocalThreadStoreConfig,
+        state_db: Option<StateDbHandle>,
+        compression_worker: Arc<codex_rollout::RolloutCompressionWorker>,
+    ) -> ThreadStoreResult<()> {
+        let home = config.codex_home.clone();
         let guard = tokio::task::spawn_blocking(move || {
             if !codex_rollout::home_retention_enabled(&home) {
                 return Ok(None);
@@ -230,22 +270,15 @@ impl LocalThreadStore {
         let Some(_guard) = guard else {
             return Ok(());
         };
-        let maintenance = Self::new(self.config.clone(), self.state_db.clone());
+        let maintenance = Self::with_registered_compression(config, state_db, compression_worker);
         delete_thread::expire_archives(&maintenance, chrono::Utc::now().timestamp() - 7 * 86400)
             .await?;
-        codex_rollout::collect_home_payloads(&self.config.codex_home)
+        codex_rollout::collect_home_payloads(&maintenance.config.codex_home)
             .await
             .map_err(|err| ThreadStoreError::Internal {
                 message: err.to_string(),
             })?;
         Ok(())
-    }
-
-    /// Retain shared maintenance for exactly this store's lifetime.
-    pub fn with_compression_worker(mut self) -> Self {
-        self.compression_worker =
-            codex_rollout::spawn_rollout_compression_worker(self.config.codex_home.to_path_buf());
-        self
     }
 
     /// Make one bounded recovery pass for idle threads at local-store startup.
@@ -277,91 +310,6 @@ impl LocalThreadStore {
             })
             .await;
         self.state_db.clone()
-    }
-
-    /// Session import reservations require both a durable rollout and a SQLite receipt.
-    pub fn supports_durable_session_import(&self) -> bool {
-        self.state_db.is_some()
-    }
-
-    /// Commit the import patch together with proof for this exact reservation.
-    pub async fn commit_imported_session_metadata(
-        &self,
-        params: UpdateThreadMetadataParams,
-        content_sha256: &str,
-    ) -> ThreadStoreResult<()> {
-        self.session_import_db()?;
-        update_thread_metadata::commit_imported_session_metadata(self, params, content_sha256).await
-    }
-
-    /// Check the historical commit, not the thread's current editable metadata.
-    pub async fn has_imported_session_metadata_receipt(
-        &self,
-        thread_id: ThreadId,
-        content_sha256: &str,
-    ) -> ThreadStoreResult<bool> {
-        self.session_import_db()?
-            .has_imported_thread_metadata_receipt(thread_id, content_sha256)
-            .await
-            .map_err(|error| ThreadStoreError::Internal {
-                message: format!("failed to read session import metadata receipt for {thread_id}: {error}"),
-            })
-    }
-
-    /// A history miss alone does not exclude a live writer, SQLite-only row,
-    /// or a rollout that is moving between the active and archived namespaces.
-    pub async fn reserved_import_thread_is_absent(
-        &self,
-        thread_id: ThreadId,
-    ) -> ThreadStoreResult<bool> {
-        let db = self.session_import_db()?;
-        let maintenance_busy = || ThreadStoreError::Conflict {
-            message: "rollout maintenance is busy; session import recovery deferred".into(),
-        };
-        match delete_thread::recover_deletes_for_threads(self, &[thread_id]).await? {
-            delete_thread::DeleteRecovery::Complete => {}
-            delete_thread::DeleteRecovery::More => {
-                return Err(ThreadStoreError::Conflict {
-                    message: "more staged deletion recovery remains; session import deferred".into(),
-                });
-            }
-            delete_thread::DeleteRecovery::Busy => return Err(maintenance_busy()),
-        }
-        if self.live_recorder(thread_id).await.is_ok() {
-            return Ok(false);
-        }
-        let _lease = self.acquire_writer_lease(thread_id, false).await?;
-        let _moves = codex_rollout::try_lock_rollout_moves(&self.config.codex_home)
-            .await
-            .map_err(|error| ThreadStoreError::Internal {
-                message: format!("failed to inspect reserved import thread {thread_id}: {error}"),
-            })?
-            .ok_or_else(maintenance_busy)?;
-        if db
-            .get_thread(thread_id)
-            .await
-            .map_err(|error| ThreadStoreError::Internal {
-                message: format!("failed to read reserved import thread {thread_id}: {error}"),
-            })?
-            .is_some()
-        {
-            return Ok(false);
-        }
-        // Only the import ledger allocates this reserved ID. Creation obtains
-        // the normal exclusive writer lease again; an absence check never
-        // confers ownership of an existing writer.
-        codex_rollout::find_thread_rollout_paths(&self.config.codex_home, thread_id)
-            .await
-            .map(|paths| paths.is_empty())
-            .map_err(|error| ThreadStoreError::Internal {
-                message: format!("failed to inspect reserved import rollout {thread_id}: {error}"),
-            })
-    }
-
-    fn session_import_db(&self) -> ThreadStoreResult<&StateDbHandle> {
-        self.state_db.as_ref().ok_or(ThreadStoreError::Unsupported {
-            operation: "durable_session_import",
-        })
     }
 
     /// Remove all local persistence for a newly created thread that failed to start.
@@ -401,34 +349,30 @@ impl LocalThreadStore {
         live_writer::rollout_path(self, thread_id).await
     }
 
-    /// Check index-backed visibility against the committed rollout location.
-    /// A filesystem fallback can also repair the stale SQLite archive state.
-    pub async fn indexed_thread_is_archived(
-        &self,
-        metadata: &mut codex_state::ThreadMetadata,
-    ) -> ThreadStoreResult<bool> {
-        read_thread::resolve_sqlite_rollout_location(self, metadata).await?;
-        Ok(metadata.archived_at.is_some()
-            || helpers::rollout_path_is_archived(
-                self.config.codex_home.as_path(),
-                metadata.rollout_path.as_path(),
-            ))
-    }
-
     /// Resolve an existing rollout using the same live/active/archive policy as reads.
     pub async fn resolve_existing_rollout_path(
         &self,
         thread_id: ThreadId,
         include_archived: bool,
     ) -> ThreadStoreResult<Option<PathBuf>> {
-        helpers::resolve_rollout_path(
-            self,
-            thread_id,
-            include_archived,
-            /*require_materialized*/ true,
-        )
-        .await
-        .map(|resolved| resolved.map(|resolved| resolved.path))
+        let path = match read_thread::read_thread_rollout_path(self, thread_id, include_archived)
+            .await
+        {
+            Ok(Some(path)) => path,
+            Ok(None) | Err(ThreadStoreError::ThreadNotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(resolved) = codex_rollout::try_existing_rollout_path(&path)
+            .await
+            .map_err(crate::error::thread_store_io_error)?
+        else {
+            return Ok(None);
+        };
+        let matches_thread = codex_rollout::verified_rollout_thread_id(&resolved)
+            .await
+            .map_err(crate::error::thread_store_io_error)?
+            == thread_id;
+        Ok(matches_thread.then_some(resolved))
     }
 
     pub(super) async fn live_recorder(
@@ -459,7 +403,6 @@ impl LocalThreadStore {
         &self,
         thread_id: ThreadId,
         recorder: RolloutRecorder,
-        history_mode: ThreadHistoryMode,
     ) -> ThreadStoreResult<RolloutRecorder> {
         match self.live_recorders.lock().await.entry(thread_id) {
             Entry::Occupied(entry) => Err(ThreadStoreError::InvalidRequest {
@@ -468,7 +411,6 @@ impl LocalThreadStore {
             Entry::Vacant(entry) => {
                 entry.insert(LiveRecorderEntry {
                     recorder: recorder.clone(),
-                    history_mode,
                     git_compatibility_needs_check: false,
                 });
                 Ok(recorder)
@@ -499,18 +441,12 @@ impl LocalThreadStore {
                     message: format!("thread {} is archived", params.thread_id),
                 });
             }
-            return read_thread::read_thread_by_rollout_path_with_payload_versions(
-                self,
-                rollout_path,
-                /*include_archived*/ true,
-                /*include_history*/ true,
+            return read_thread::load_history_at_known_path(
+                params.thread_id,
+                &rollout_path,
                 payload_versions,
             )
-            .await?
-            .history
-            .ok_or_else(|| ThreadStoreError::Internal {
-                message: format!("failed to load history for thread {}", params.thread_id),
-            });
+            .await;
         }
 
         read_thread::read_thread_with_payload_versions(
@@ -577,10 +513,6 @@ impl LocalThreadStore {
 }
 
 impl ThreadStore for LocalThreadStore {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
     fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()> {
         Box::pin(async move {
             let thread_id = params.thread_id;
@@ -619,10 +551,7 @@ impl ThreadStore for LocalThreadStore {
     fn append_items(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()> {
         Box::pin(async move {
             let thread_id = params.thread_id;
-            let persisted_items = codex_rollout::persisted_rollout_items(
-                params.items.as_slice(),
-                ThreadHistoryMode::Legacy,
-            );
+            let persisted_items = codex_rollout::persisted_rollout_items(&params.items);
             if persisted_items.is_empty() {
                 return Ok(());
             }
@@ -647,10 +576,7 @@ impl ThreadStore for LocalThreadStore {
     fn append_items_ordered(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()> {
         Box::pin(async move {
             let thread_id = params.thread_id;
-            let persisted_items = codex_rollout::persisted_rollout_items(
-                params.items.as_slice(),
-                ThreadHistoryMode::Legacy,
-            );
+            let persisted_items = codex_rollout::persisted_rollout_items(&params.items);
             if persisted_items.is_empty() {
                 return Ok(());
             }

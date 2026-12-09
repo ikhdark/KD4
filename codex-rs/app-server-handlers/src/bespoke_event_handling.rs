@@ -3,6 +3,7 @@ use crate::error_code::invalid_request;
 use crate::outgoing_message::ClientRequestResult;
 use crate::outgoing_message::PendingClientRequest;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
+use crate::outgoing_message::client_request_unavailable;
 use crate::request_processors::normalize_thread_turns_status;
 use crate::request_processors::populate_thread_turns_from_history;
 use crate::request_processors::thread_from_stored_thread;
@@ -16,13 +17,10 @@ use crate::thread_status::ThreadWatchManager;
 use codex_app_server_protocol_types::AccountRateLimitsUpdatedNotification;
 use codex_app_server_protocol_types::AdditionalPermissionProfile as V2AdditionalPermissionProfile;
 use codex_app_server_protocol_types::CodexErrorInfo as V2CodexErrorInfo;
-use codex_app_server_protocol_types::CommandAction as V2ParsedCommand;
 use codex_app_server_protocol_types::CommandExecutionApprovalDecision;
 use codex_app_server_protocol_types::CommandExecutionOutputDeltaNotification;
 use codex_app_server_protocol_types::CommandExecutionRequestApprovalParams;
 use codex_app_server_protocol_types::CommandExecutionRequestApprovalResponse;
-use codex_app_server_protocol_types::CommandExecutionSource;
-use codex_app_server_protocol_types::CommandExecutionStatus;
 use codex_app_server_protocol_types::DeprecationNoticeNotification;
 use codex_app_server_protocol_types::DynamicToolCallParams;
 use codex_app_server_protocol_types::ErrorNotification;
@@ -34,8 +32,6 @@ use codex_app_server_protocol_types::FileChangeRequestApprovalResponse;
 use codex_app_server_protocol_types::GrantedPermissionProfile as V2GrantedPermissionProfile;
 use codex_app_server_protocol_types::HookCompletedNotification;
 use codex_app_server_protocol_types::HookStartedNotification;
-use codex_app_server_protocol_types::ItemCompletedNotification;
-use codex_app_server_protocol_types::ItemStartedNotification;
 use codex_app_server_protocol_types::McpServerElicitationAction;
 use codex_app_server_protocol_types::McpServerElicitationRequestParams;
 use codex_app_server_protocol_types::McpServerElicitationRequestResponse;
@@ -49,14 +45,12 @@ use codex_app_server_protocol_types::ModelSafetyBufferingUpdatedNotification;
 use codex_app_server_protocol_types::ModelVerificationNotification;
 use codex_app_server_protocol_types::NetworkApprovalContext as V2NetworkApprovalContext;
 use codex_app_server_protocol_types::NetworkPolicyAmendment as V2NetworkPolicyAmendment;
-use codex_app_server_protocol_types::NetworkPolicyRuleAction as V2NetworkPolicyRuleAction;
 use codex_app_server_protocol_types::PermissionsRequestApprovalParams;
 use codex_app_server_protocol_types::PermissionsRequestApprovalResponse;
 use codex_app_server_protocol_types::RawResponseItemCompletedNotification;
 use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequestPayload;
-use codex_app_server_protocol_types::ThreadItem;
 use codex_app_server_protocol_types::ThreadRollbackResponse;
 use codex_app_server_protocol_types::ThreadSettingsUpdateRejectedNotification;
 use codex_app_server_protocol_types::ThreadSettingsUpdatedNotification;
@@ -86,6 +80,7 @@ use codex_core::CodexThread;
 use codex_protocol::protocol::AgentStatus;
 use codex_core::ThreadManager;
 use codex_protocol::ThreadId;
+use codex_protocol::approvals::ElicitationReplyFailure;
 use codex_protocol::items::CollabAgentTool as CoreCollabAgentTool;
 use codex_protocol::items::TurnItem as CoreTurnItem;
 use codex_protocol::plan_tool::UpdatePlanArgs;
@@ -111,21 +106,13 @@ use codex_protocol::request_user_input::RequestUserInputQuestion;
 use codex_protocol::request_user_input::RequestUserInputResponse as CoreRequestUserInputResponse;
 use codex_sandboxing::policy_transforms::intersect_uri_permission_profiles;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 use tokio::sync::Mutex;
 use tokio::sync::oneshot;
 use tracing::error;
-
-enum CommandExecutionApprovalPresentation {
-    Network(V2NetworkApprovalContext),
-    Command(CommandExecutionCompletionItem),
-}
 
 fn mcp_tool_call_progress_notification(
     conversation_id: ThreadId,
@@ -239,13 +226,6 @@ impl CommandOutputDecoder {
     }
 }
 
-#[derive(Debug, PartialEq)]
-struct CommandExecutionCompletionItem {
-    command: String,
-    cwd: LegacyAppPathString,
-    command_actions: Vec<V2ParsedCommand>,
-}
-
 #[allow(clippy::too_many_arguments)]
 #[expect(
     clippy::await_holding_invalid_type,
@@ -260,7 +240,6 @@ pub(crate) async fn apply_bespoke_event_handling(
     thread_state: Arc<tokio::sync::Mutex<ThreadState>>,
     thread_watch_manager: ThreadWatchManager,
     thread_list_state_permit: Arc<crate::request_processors::ThreadListState>,
-    fallback_model_provider: String,
     queue_pause_error: Option<JSONRPCErrorError>,
     command_output: &mut CommandOutputDecoder,
 ) {
@@ -352,20 +331,18 @@ pub(crate) async fn apply_bespoke_event_handling(
             }
         }
         EventMsg::McpStartupUpdate(update) => {
-            let (status, error, failure_reason) = match update.status {
+            let (status, error) = match update.status {
                 codex_protocol::protocol::McpStartupStatus::Starting => {
-                    (McpServerStartupState::Starting, None, None)
+                    (McpServerStartupState::Starting, None)
                 }
                 codex_protocol::protocol::McpStartupStatus::Ready => {
-                    (McpServerStartupState::Ready, None, None)
+                    (McpServerStartupState::Ready, None)
                 }
-                codex_protocol::protocol::McpStartupStatus::Failed { error, reason } => (
-                    McpServerStartupState::Failed,
-                    Some(error),
-                    reason.map(Into::into),
-                ),
+                codex_protocol::protocol::McpStartupStatus::Failed { error, .. } => {
+                    (McpServerStartupState::Failed, Some(error))
+                }
                 codex_protocol::protocol::McpStartupStatus::Cancelled => {
-                    (McpServerStartupState::Cancelled, None, None)
+                    (McpServerStartupState::Cancelled, None)
                 }
             };
             let notification = McpServerStatusUpdatedNotification {
@@ -375,7 +352,6 @@ pub(crate) async fn apply_bespoke_event_handling(
                 name: update.server,
                 status,
                 error,
-                failure_reason,
             };
             outgoing
                 .send_server_notification(ServerNotification::McpServerStatusUpdated(notification))
@@ -393,7 +369,6 @@ pub(crate) async fn apply_bespoke_event_handling(
                     .map(|failure| McpServerStartupFailure {
                         server: failure.server,
                         error: failure.error,
-                        failure_reason: failure.reason.map(Into::into),
                     })
                     .collect(),
                 cancelled: completed.cancelled,
@@ -503,11 +478,9 @@ pub(crate) async fn apply_bespoke_event_handling(
                 call_id,
                 approval_id,
                 turn_id,
-                environment_id,
                 started_at_ms,
                 command,
                 cwd,
-                cwd_uri,
                 reason,
                 network_approval_context,
                 proposed_execpolicy_amendment,
@@ -516,53 +489,21 @@ pub(crate) async fn apply_bespoke_event_handling(
                 parsed_cmd,
                 ..
             } = ev;
-            let completion_cwd = cwd_uri.unwrap_or_else(|| PathUri::from_abs_path(&cwd));
-            let command_actions = codex_app_server_protocol_types::command_actions_for_path_uri(
-                &parsed_cmd,
-                &completion_cwd,
-            );
-            let presentation = if let Some(network_approval_context) =
-                network_approval_context.map(V2NetworkApprovalContext::from)
-            {
-                CommandExecutionApprovalPresentation::Network(network_approval_context)
+            // Approval can be shown from its own request fields. A declined
+            // request never starts an execution item; the command owner alone
+            // publishes the execution lifecycle if a process is admitted.
+            let network_approval_context =
+                network_approval_context.map(V2NetworkApprovalContext::from);
+            let (command, cwd, command_actions) = if network_approval_context.is_some() {
+                (None, None, None)
             } else {
-                let command_string = codex_app_server_protocol_types::command_display_string_for_path_uri(&command, &completion_cwd);
-                let completion_item = CommandExecutionCompletionItem {
-                    command: command_string,
-                    cwd: completion_cwd.into(),
-                    command_actions: command_actions.clone(),
-                };
-                CommandExecutionApprovalPresentation::Command(completion_item)
-            };
-            let (network_approval_context, command, cwd, command_actions, completion_item) =
-                match presentation {
-                    CommandExecutionApprovalPresentation::Network(network_approval_context) => {
-                        (Some(network_approval_context), None, None, None, None)
-                    }
-                    CommandExecutionApprovalPresentation::Command(completion_item) => (
-                        None,
-                        Some(completion_item.command.clone()),
-                        Some(completion_item.cwd.clone()),
-                        Some(completion_item.command_actions.clone()),
-                        Some(completion_item),
-                    ),
-                };
-            if approval_id.is_none()
-                && let Some(completion_item) = completion_item.as_ref()
-            {
-                start_command_execution_item(
-                    &conversation_id,
-                    event_turn_id.clone(),
-                    call_id.clone(),
-                    completion_item.command.clone(),
-                    completion_item.cwd.clone(),
-                    completion_item.command_actions.clone(),
-                    CommandExecutionSource::Agent,
-                    &outgoing,
-                    &thread_state,
+                let cwd = PathUri::from_abs_path(&cwd);
+                (
+                    Some(codex_app_server_protocol_types::command_display_string_for_path_uri(&command, &cwd)),
+                    Some(cwd.clone().into()),
+                    Some(codex_app_server_protocol_types::command_actions_for_path_uri(&parsed_cmd, &cwd)),
                 )
-                .await;
-            }
+            };
             let proposed_execpolicy_amendment_v2 =
                 proposed_execpolicy_amendment.map(V2ExecPolicyAmendment::from);
             let proposed_network_policy_amendments_v2 =
@@ -581,7 +522,6 @@ pub(crate) async fn apply_bespoke_event_handling(
                 item_id: call_id.clone(),
                 started_at_ms,
                 approval_id: approval_id.clone(),
-                environment_id,
                 reason,
                 network_approval_context,
                 command,
@@ -603,11 +543,9 @@ pub(crate) async fn apply_bespoke_event_handling(
                     conversation_id,
                     approval_id,
                     call_id,
-                    completion_item,
                     pending_request_id,
                     rx,
                     conversation,
-                    outgoing,
                     thread_state.clone(),
                     permission_guard,
                 )
@@ -742,6 +680,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                             decision: codex_protocol::approvals::ElicitationAction::Cancel,
                             content: None,
                             meta: None,
+                            failure: None,
                         })
                         .await
                     {
@@ -800,48 +739,15 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .note_permission_requested(&conversation_id.to_string())
                 .await;
             let requested_permissions = request.permissions.clone();
-            let config_snapshot = conversation.config_snapshot().await;
-            let request_cwd_uri = if let Some(cwd_uri) = request
-                .cwd_uri
-                .clone()
-                .or_else(|| request.cwd.as_ref().map(PathUri::from_abs_path))
-            {
-                cwd_uri
-            } else {
-                let environments = config_snapshot.environment_selections();
-                let mut matching = environments.iter().filter(|environment| {
-                    request.environment_id.as_deref().is_none_or(|id| id == environment.environment_id)
-                });
-                match (matching.next(), matching.next()) {
-                    (Some(environment), None) => environment.cwd.clone(),
-                    (None, None) if request.environment_id.is_none() && environments.is_empty() =>
-                        PathUri::from_abs_path(config_snapshot.cwd()),
-                    _ => {
-                        error!("permission request has no unambiguous environment working directory");
-                        if let Err(err) = conversation
-                            .submit(Op::RequestPermissionsResponse {
-                                id: request.call_id,
-                                response: CoreRequestPermissionsResponse {
-                                    permissions: Default::default(),
-                                    scope: CorePermissionGrantScope::Turn,
-                                },
-                            })
-                            .await
-                        {
-                            error!("failed to submit RequestPermissionsResponse: {err}");
-                        }
-                        return;
-                    }
-                }
+            let request_cwd = match request.cwd.clone() {
+                Some(cwd) => cwd,
+                None => conversation.config_snapshot().await.cwd().clone(),
             };
-            let request_cwd = request.cwd.clone()
-                .or_else(|| request_cwd_uri.to_abs_path().ok())
-                .unwrap_or_else(|| config_snapshot.cwd().clone());
+            let request_cwd_uri = PathUri::from_abs_path(&request_cwd);
             let params = PermissionsRequestApprovalParams {
                 thread_id: conversation_id.to_string(),
                 turn_id: request.turn_id.clone(),
                 item_id: request.call_id.clone(),
-                environment_id: request.environment_id.clone(),
                 started_at_ms: request.started_at_ms,
                 cwd: request_cwd,
                 cwd_uri: request_cwd_uri.clone(),
@@ -864,32 +770,6 @@ pub(crate) async fn apply_bespoke_event_handling(
                 on_request_permissions_response(pending_response, conversation, thread_state).await;
             });
         }
-        EventMsg::DynamicToolCallRequest(_)
-        | EventMsg::DynamicToolCallResponse(_)
-        | EventMsg::CollabAgentSpawnBegin(_)
-        | EventMsg::CollabAgentSpawnEnd(_)
-        | EventMsg::CollabAgentInteractionBegin(_)
-        | EventMsg::CollabAgentInteractionEnd(_)
-        | EventMsg::CollabWaitingBegin(_)
-        | EventMsg::CollabWaitingEnd(_)
-        | EventMsg::CollabCloseBegin(_)
-        | EventMsg::CollabCloseEnd(_)
-        | EventMsg::CollabResumeBegin(_)
-        | EventMsg::CollabResumeEnd(_)
-        | EventMsg::SubAgentActivity(_)
-        | EventMsg::ExecCommandBegin(_)
-        | EventMsg::EnteredReviewMode(_)
-        | EventMsg::ExitedReviewMode(_) => {
-            // Deprecated item lifecycle events are still fanned out for raw-event and rollout
-            // compatibility consumers.
-            // App-server v2 receives TurnItem lifecycle instead, and dispatches dynamic tool
-            // requests from DynamicToolCall starts.
-        }
-        EventMsg::ExecCommandEnd(event) => {
-            // Older producers may only emit the legacy terminal. When both
-            // terminals are present, the first one drains the suffix.
-            command_output.finish(conversation_id, &event.turn_id, &event.call_id, &outgoing).await;
-        }
         EventMsg::McpToolCallProgress(event) => {
             outgoing
                 .send_server_notification(mcp_tool_call_progress_notification(
@@ -902,13 +782,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                 ))
                 .await;
         }
-        EventMsg::McpToolCallBegin(_) | EventMsg::McpToolCallEnd(_) => {
-            // Deprecated MCP tool-call events are still fanned out for raw-event and rollout
-            // compatibility consumers.
-            // App-server v2 receives the canonical TurnItem::McpToolCall lifecycle instead.
-        }
         msg @ (EventMsg::AgentMessageContentDelta(_)
-        | EventMsg::PlanDelta(_)
         | EventMsg::ReasoningContentDelta(_)
         | EventMsg::ReasoningRawContentDelta(_)
         | EventMsg::AgentReasoningSectionBreak(_)) => {
@@ -929,11 +803,6 @@ pub(crate) async fn apply_bespoke_event_handling(
                 ).map(|receipt| receipt.id);
             }
             outgoing.send_server_notification(notification).await;
-        }
-        EventMsg::ContextCompacted(..) => {
-            // Core still fans out this deprecated event for raw-event and rollout compatibility
-            // consumers;
-            // v2 clients receive the canonical ContextCompaction item instead.
         }
         EventMsg::DeprecationNotice(event) => {
             let notification = DeprecationNoticeNotification {
@@ -1031,23 +900,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                 }))
                 .await;
         }
-        // The legacy ImageView projection duplicates the canonical item events
-        // forwarded below as item/started and item/completed notifications.
-        EventMsg::ViewImageToolCall(_) => {}
         EventMsg::ItemStarted(event) => {
-            let should_emit = match &event.item {
-                // An approval placeholder is not a canonical start: execution
-                // identity and lineage only become available on this event.
-                CoreTurnItem::CommandExecution(item) => thread_state
-                    .lock()
-                    .await
-                    .turn_summary_for_mut(&event.turn_id)
-                    .is_none_or(|summary| {
-                        summary.command_execution_started.insert(item.id.clone());
-                        summary.command_execution_canonical_started.insert(item.id.clone())
-                    }),
-                _ => true,
-            };
             let dynamic_tool_call_params = match &event.item {
                 CoreTurnItem::DynamicToolCall(item)
                     if item.namespace.as_deref() == Some("codex.internal")
@@ -1065,14 +918,12 @@ pub(crate) async fn apply_bespoke_event_handling(
                 }),
                 _ => None,
             };
-            if should_emit {
-                let notification = item_event_to_server_notification(
-                    EventMsg::ItemStarted(event),
-                    &conversation_id.to_string(),
-                    &event_turn_id,
-                );
-                outgoing.send_server_notification(notification).await;
-            }
+            let notification = item_event_to_server_notification(
+                EventMsg::ItemStarted(event),
+                &conversation_id.to_string(),
+                &event_turn_id,
+            );
+            outgoing.send_server_notification(notification).await;
             if let Some(params) = dynamic_tool_call_params {
                 let turn_id = params.turn_id.clone();
                 let call_id = params.call_id.clone();
@@ -1092,8 +943,6 @@ pub(crate) async fn apply_bespoke_event_handling(
             apply_canonical_item_completed_side_effects(
                 &thread_manager,
                 &thread_watch_manager,
-                &thread_state,
-                &event.turn_id,
                 &event.item,
             )
             .await;
@@ -1189,11 +1038,6 @@ pub(crate) async fn apply_bespoke_event_handling(
             )
             .await;
         }
-        EventMsg::PatchApplyBegin(_) | EventMsg::PatchApplyEnd(_) => {
-            // Core still fans out these deprecated events for raw-event and rollout compatibility
-            // consumers;
-            // v2 clients receive the canonical FileChange item instead.
-        }
         EventMsg::ExecCommandOutputDelta(exec_command_output_delta_event) => {
             if let Some(notification) =
                 command_output.push(conversation_id, event_turn_id, exec_command_output_delta_event)
@@ -1283,7 +1127,6 @@ pub(crate) async fn apply_bespoke_event_handling(
                 let response = match thread_rollback_response_from_stored_thread(
                     stored_thread,
                     conversation.session_configured().session_id.to_string(),
-                    fallback_model_provider.as_str(),
                     &fallback_cwd,
                     loaded_status,
                     live_turn_id.as_deref(),
@@ -1354,20 +1197,9 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .await;
         }
 
-        EventMsg::AgentMessage(_)
-        | EventMsg::ImportedTurnClosed(_)
-        | EventMsg::UserMessage(_)
-        | EventMsg::AgentReasoning(_)
-        | EventMsg::AgentReasoningRawContent(_)
-        | EventMsg::SessionConfigured(_)
-        | EventMsg::WebSearchBegin(_)
-        | EventMsg::WebSearchEnd(_)
-        | EventMsg::ImageGenerationBegin(_)
-        | EventMsg::ImageGenerationEnd(_) => {
-            // These legacy/raw events have no direct v2 projection. Their
-            // user-visible equivalents arrive through canonical item events or
-            // request responses. Keep this list exhaustive so a new EventMsg
-            // cannot become silently invisible to app-server clients.
+        EventMsg::ImportedTurnClosed(_) | EventMsg::SessionConfigured(_) => {
+            // Rollout-only terminal and session initialization have no direct v2
+            // notification here. Keep the match exhaustive for new live events.
         }
     }
 }
@@ -1394,7 +1226,6 @@ async fn handle_turn_plan_update(
     plan_update_event: UpdatePlanArgs,
     outgoing: &ThreadScopedOutgoingMessageSender,
 ) {
-    // `update_plan` is a todo/checklist tool; it is not related to plan-mode updates
     let notification = TurnPlanUpdatedNotification {
         thread_id: conversation_id.to_string(),
         turn_id: event_turn_id.to_string(),
@@ -1459,17 +1290,9 @@ async fn emit_turn_completed_with_status(
 async fn apply_canonical_item_completed_side_effects(
     thread_manager: &Arc<ThreadManager>,
     thread_watch_manager: &ThreadWatchManager,
-    thread_state: &Arc<Mutex<ThreadState>>,
-    turn_id: &str,
     item: &CoreTurnItem,
 ) {
     match item {
-        CoreTurnItem::CommandExecution(item) => {
-            if let Some(summary) = thread_state.lock().await.turn_summary_for_mut(turn_id) {
-                summary.command_execution_started.remove(&item.id);
-                summary.command_execution_canonical_started.remove(&item.id);
-            }
-        }
         CoreTurnItem::SubAgentActivity(activity)
             if activity.kind == SubAgentActivityKind::Interrupted =>
         {
@@ -1499,111 +1322,6 @@ async fn remove_missing_thread_watch(
             .remove_thread(&thread_id.to_string())
             .await;
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn start_command_execution_item(
-    conversation_id: &ThreadId,
-    turn_id: String,
-    item_id: String,
-    command: String,
-    cwd: LegacyAppPathString,
-    command_actions: Vec<V2ParsedCommand>,
-    source: CommandExecutionSource,
-    outgoing: &ThreadScopedOutgoingMessageSender,
-    thread_state: &Arc<Mutex<ThreadState>>,
-) -> bool {
-    let first_start = {
-        let mut state = thread_state.lock().await;
-        state
-            .turn_summary_for_mut(&turn_id)
-            .is_none_or(|summary| summary.command_execution_started.insert(item_id.clone()))
-    };
-    if first_start {
-        let notification = ItemStartedNotification {
-            thread_id: conversation_id.to_string(),
-            turn_id,
-            started_at_ms: now_unix_timestamp_ms(),
-            item: ThreadItem::CommandExecution {
-                environment: None,
-                output_metadata: None,
-                stdout: None,
-                stderr: None,
-                id: item_id,
-                command,
-                cwd,
-                process_id: None,
-                parent_call_id: None,
-                parent_cell_id: None,
-                runtime_tool_call_id: None,
-                execution_id: None,
-                source,
-                status: CommandExecutionStatus::InProgress,
-                command_actions,
-                aggregated_output: None,
-                exit_code: None,
-                duration_ms: None,
-            },
-        };
-        outgoing
-            .send_server_notification(ServerNotification::ItemStarted(notification))
-            .await;
-    }
-    first_start
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn complete_command_execution_item(
-    conversation_id: &ThreadId,
-    turn_id: String,
-    item_id: String,
-    command: String,
-    cwd: LegacyAppPathString,
-    process_id: Option<String>,
-    source: CommandExecutionSource,
-    command_actions: Vec<V2ParsedCommand>,
-    status: CommandExecutionStatus,
-    outgoing: &ThreadScopedOutgoingMessageSender,
-    thread_state: &Arc<Mutex<ThreadState>>,
-) {
-    let should_emit = thread_state
-        .lock()
-        .await
-        .turn_summary_for_mut(&turn_id)
-        .is_some_and(|summary| summary.command_execution_started.remove(&item_id));
-    if !should_emit {
-        return;
-    }
-
-    let item = ThreadItem::CommandExecution {
-        environment: None,
-        output_metadata: None,
-        stdout: None,
-        stderr: None,
-        id: item_id,
-        command,
-        cwd,
-        process_id,
-        parent_call_id: None,
-        parent_cell_id: None,
-        runtime_tool_call_id: None,
-        execution_id: None,
-        source,
-        status,
-        command_actions,
-        aggregated_output: None,
-        exit_code: None,
-        duration_ms: None,
-    };
-    let notification = ItemCompletedNotification {
-        thread_id: conversation_id.to_string(),
-        turn_id,
-        completed_at_ms: now_unix_timestamp_ms(),
-        item,
-    };
-    outgoing
-        .send_server_notification(ServerNotification::ItemCompleted(notification))
-        .await;
 }
 
 async fn maybe_emit_raw_response_item_completed(
@@ -1719,14 +1437,13 @@ async fn handle_thread_rollback_failed(
 fn thread_rollback_response_from_stored_thread(
     stored_thread: codex_thread_store::StoredThread,
     session_id: String,
-    fallback_model_provider: &str,
     fallback_cwd: &AbsolutePathBuf,
     loaded_status: ThreadStatus,
     live_turn_id: Option<&str>,
 ) -> std::result::Result<ThreadRollbackResponse, String> {
     let thread_id = stored_thread.thread_id;
     let (mut thread, history) =
-        thread_from_stored_thread(stored_thread, fallback_model_provider, fallback_cwd);
+        thread_from_stored_thread(stored_thread, fallback_cwd);
     thread.session_id = session_id;
     let Some(history) = history else {
         return Err(format!(
@@ -1982,8 +1699,12 @@ pub(crate) async fn with_startup_mcp_elicitation<F: std::future::Future>(
                     Some(thread_id),
                 )
                 .await;
-            let response =
-                mcp_server_elicitation_response_from_client_result(result, response_mode);
+            let response = mcp_server_elicitation_response_from_client_result(result, response_mode)
+                .unwrap_or(McpServerElicitationRequestResponse {
+                    action: McpServerElicitationAction::Decline,
+                    content: None,
+                    meta: None,
+                });
             let action = match response.action {
                 McpServerElicitationAction::Accept => codex_rmcp_client::ElicitationAction::Accept,
                 McpServerElicitationAction::Decline => {
@@ -2015,7 +1736,7 @@ async fn on_mcp_server_elicitation_response(
     server_name: String,
     request_id: codex_protocol::mcp::RequestId,
     pending_request_id: Option<RequestId>,
-    response: McpServerElicitationRequestResponse,
+    reply: Result<McpServerElicitationRequestResponse, ElicitationReplyFailure>,
     conversation: Arc<CodexThread>,
     thread_state: Arc<Mutex<ThreadState>>,
     permission_guard: ThreadWatchActiveGuard,
@@ -2031,6 +1752,17 @@ async fn on_mcp_server_elicitation_response(
     }
     drop(permission_guard);
 
+    let (response, failure) = match reply {
+        Ok(response) => (response, None),
+        Err(failure) => (
+            McpServerElicitationRequestResponse {
+                action: McpServerElicitationAction::Decline,
+                content: None,
+                meta: None,
+            },
+            Some(failure),
+        ),
+    };
     if let Err(err) = conversation
         .submit(Op::ResolveElicitation {
             server_name,
@@ -2038,6 +1770,7 @@ async fn on_mcp_server_elicitation_response(
             decision: response.action.to_core(),
             content: response.content,
             meta: response.meta,
+            failure,
         })
         .await
     {
@@ -2047,6 +1780,7 @@ async fn on_mcp_server_elicitation_response(
 
 #[derive(Clone, Copy)]
 enum McpElicitationResponseMode {
+    ToolApproval,
     Form,
     Url,
     OpenAiForm,
@@ -2056,7 +1790,16 @@ impl From<&codex_protocol::approvals::ElicitationRequest> for McpElicitationResp
     fn from(request: &codex_protocol::approvals::ElicitationRequest) -> Self {
         use codex_protocol::approvals::ElicitationRequest;
 
+        use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY;
+        use codex_protocol::mcp_approval_meta::APPROVAL_KIND_MCP_TOOL_CALL;
+
         match request {
+            ElicitationRequest::Form { meta: Some(meta), .. }
+                if meta.get(APPROVAL_KIND_KEY).and_then(serde_json::Value::as_str)
+                    == Some(APPROVAL_KIND_MCP_TOOL_CALL) =>
+            {
+                Self::ToolApproval
+            }
             ElicitationRequest::Form { .. } => Self::Form,
             ElicitationRequest::Url { .. } => Self::Url,
             ElicitationRequest::OpenAiForm { .. } => Self::OpenAiForm,
@@ -2075,6 +1818,16 @@ impl McpElicitationResponseMode {
         if response.meta.as_ref().is_some_and(|meta| !meta.is_object()) {
             return Err("MCP elicitation _meta must be an object");
         }
+        if matches!(self, Self::ToolApproval)
+            && response.action == McpServerElicitationAction::Accept
+            && !response
+                .content
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(serde_json::Map::is_empty)
+        {
+            return Err("MCP tool approval acceptance requires an empty form object");
+        }
         if let Some(content) = &response.content {
             if matches!(self, Self::Url) {
                 return Err("MCP URL elicitation responses cannot contain form content");
@@ -2090,42 +1843,45 @@ impl McpElicitationResponseMode {
 fn mcp_server_elicitation_response_from_client_result(
     response: std::result::Result<ClientRequestResult, oneshot::error::RecvError>,
     mode: McpElicitationResponseMode,
-) -> McpServerElicitationRequestResponse {
-    match response {
+) -> Result<McpServerElicitationRequestResponse, ElicitationReplyFailure> {
+    let reply = match response {
         Ok(Ok(value)) => serde_json::from_value::<McpServerElicitationRequestResponse>(value)
             .map_err(|_| "invalid response envelope")
             .and_then(|response| mode.validate_response(&response).map(|()| response))
-            .unwrap_or_else(|reason| {
+            .map_err(|reason| {
                 error!(reason, "invalid MCP server elicitation response from client");
-                McpServerElicitationRequestResponse {
-                    action: McpServerElicitationAction::Decline,
-                    content: None,
-                    meta: None,
-                }
+                ElicitationReplyFailure::InvalidResponse
             }),
         Ok(Err(err)) if is_turn_transition_server_request_error(&err) => {
-            McpServerElicitationRequestResponse {
+            Ok(McpServerElicitationRequestResponse {
                 action: McpServerElicitationAction::Cancel,
                 content: None,
                 meta: None,
-            }
+            })
         }
         Ok(Err(err)) => {
-            error!("request failed with client error: {err:?}");
-            McpServerElicitationRequestResponse {
-                action: McpServerElicitationAction::Decline,
-                content: None,
-                meta: None,
-            }
+            error!("MCP elicitation request failed: {err:?}");
+            Err(if client_request_unavailable(&err) {
+                ElicitationReplyFailure::ClientUnavailable
+            } else {
+                ElicitationReplyFailure::InvalidResponse
+            })
         }
         Err(err) => {
-            error!("request failed: {err:?}");
-            McpServerElicitationRequestResponse {
-                action: McpServerElicitationAction::Decline,
-                content: None,
-                meta: None,
-            }
+            error!("MCP elicitation response channel closed: {err:?}");
+            Err(ElicitationReplyFailure::MissingResponse)
         }
+    };
+    if matches!(mode, McpElicitationResponseMode::ToolApproval) {
+        reply
+    } else {
+        // Server-initiated forms and install suggestions still receive the
+        // normal MCP denial response for a failed client interaction.
+        Ok(reply.unwrap_or(McpServerElicitationRequestResponse {
+            action: McpServerElicitationAction::Decline,
+            content: None,
+            meta: None,
+        }))
     }
 }
 
@@ -2310,11 +2066,9 @@ async fn on_command_execution_request_approval_response(
     conversation_id: ThreadId,
     approval_id: Option<String>,
     item_id: String,
-    completion_item: Option<CommandExecutionCompletionItem>,
     pending_request_id: Option<RequestId>,
     receiver: PendingClientRequest,
     conversation: Arc<CodexThread>,
-    outgoing: ThreadScopedOutgoingMessageSender,
     thread_state: Arc<Mutex<ThreadState>>,
     permission_guard: ThreadWatchActiveGuard,
 ) {
@@ -2342,7 +2096,7 @@ async fn on_command_execution_request_approval_response(
         );
     }
     drop(permission_guard);
-    let (decision, completion_status) = match response {
+    let decision = match response {
         Ok(Ok(value)) => {
             let response = serde_json::from_value::<CommandExecutionRequestApprovalResponse>(value)
                 .unwrap_or_else(|err| {
@@ -2351,97 +2105,31 @@ async fn on_command_execution_request_approval_response(
                         decision: CommandExecutionApprovalDecision::Decline,
                     }
                 });
-
-            let decision = response.decision;
-
-            let (decision, completion_status) = match decision {
-                CommandExecutionApprovalDecision::Accept => (ReviewDecision::Approved, None),
-                CommandExecutionApprovalDecision::AcceptForSession => {
-                    (ReviewDecision::ApprovedForSession, None)
-                }
-                CommandExecutionApprovalDecision::AcceptWithExecpolicyAmendment {
-                    execpolicy_amendment,
-                } => (
+            match response.decision {
+                CommandExecutionApprovalDecision::Accept => ReviewDecision::Approved,
+                CommandExecutionApprovalDecision::AcceptForSession => ReviewDecision::ApprovedForSession,
+                CommandExecutionApprovalDecision::AcceptWithExecpolicyAmendment { execpolicy_amendment } =>
                     ReviewDecision::ApprovedExecpolicyAmendment {
                         proposed_execpolicy_amendment: execpolicy_amendment.into_core(),
                     },
-                    None,
-                ),
-                CommandExecutionApprovalDecision::ApplyNetworkPolicyAmendment {
-                    network_policy_amendment,
-                } => {
-                    let completion_status = match network_policy_amendment.action {
-                        V2NetworkPolicyRuleAction::Allow => None,
-                        V2NetworkPolicyRuleAction::Deny => Some(CommandExecutionStatus::Declined),
-                    };
-                    (
-                        ReviewDecision::NetworkPolicyAmendment {
-                            network_policy_amendment: network_policy_amendment.into_core(),
-                        },
-                        completion_status,
-                    )
-                }
-                CommandExecutionApprovalDecision::Decline => (
-                    ReviewDecision::Denied,
-                    Some(CommandExecutionStatus::Declined),
-                ),
-                CommandExecutionApprovalDecision::Cancel => (
-                    ReviewDecision::Abort,
-                    Some(CommandExecutionStatus::Declined),
-                ),
-            };
-            (decision, completion_status)
+                CommandExecutionApprovalDecision::ApplyNetworkPolicyAmendment { network_policy_amendment } =>
+                    ReviewDecision::NetworkPolicyAmendment {
+                        network_policy_amendment: network_policy_amendment.into_core(),
+                    },
+                CommandExecutionApprovalDecision::Decline => ReviewDecision::Denied,
+                CommandExecutionApprovalDecision::Cancel => ReviewDecision::Abort,
+            }
         }
         Ok(Err(err)) if is_turn_transition_server_request_error(&err) => return,
         Ok(Err(err)) => {
             error!("request failed with client error: {err:?}");
-            (ReviewDecision::Denied, Some(CommandExecutionStatus::Failed))
+            ReviewDecision::Denied
         }
         Err(err) => {
             error!("request failed: {err:?}");
-            (ReviewDecision::Denied, Some(CommandExecutionStatus::Failed))
+            ReviewDecision::Denied
         }
     };
-
-    let suppress_subcommand_completion_item = {
-        // Subcommand approvals carry an approval ID and point at the parent
-        // command item.
-        if approval_id.is_some() {
-            let state = thread_state.lock().await;
-            state
-                .turn_summary_for(&event_turn_id)
-                .is_some_and(|summary| summary.command_execution_started.contains(&item_id))
-        } else {
-            // Core already began this item, so its canonical completion
-            // reports the refusal; a placeholder would complete it twice.
-            let state = thread_state.lock().await;
-            state.turn_summary_for(&event_turn_id).is_some_and(|summary| {
-                summary
-                    .command_execution_canonical_started
-                    .contains(&item_id)
-            })
-        }
-    };
-
-    if let Some(status) = completion_status
-        && !suppress_subcommand_completion_item
-        && let Some(completion_item) = completion_item
-    {
-        complete_command_execution_item(
-            &conversation_id,
-            event_turn_id.clone(),
-            item_id.clone(),
-            completion_item.command,
-            completion_item.cwd,
-            /*process_id*/ None,
-            CommandExecutionSource::Agent,
-            completion_item.command_actions,
-            status,
-            &outgoing,
-            &thread_state,
-        )
-        .await;
-    }
 
     if let Err(err) = conversation
         .submit(Op::ExecApproval {
@@ -2458,10 +2146,4 @@ async fn on_command_execution_request_approval_response(
     }
 }
 
-fn now_unix_timestamp_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or_default()
-}
 

@@ -1,12 +1,12 @@
 use super::*;
 use crate::agent::status::is_final;
+use crate::agent::task_coordinator::TypedFollowupAttempt;
 use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
 use crate::session::InputQueueActivity;
 use crate::tools::handlers::multi_agents_spec::WaitAgentTimeoutOptions;
 use crate::tools::handlers::multi_agents_spec::create_wait_agent_tool_v2;
 use codex_agent_task_store::AgentTask;
-use codex_agent_task_store::AssignmentAdmissionOrigin;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::AttemptState;
@@ -201,9 +201,9 @@ impl Handler {
         // Once admitted, finish this paired lifecycle publication. It cannot
         // be dropped safely between the rollout append and live delivery.
         session
-            .emit_turn_item_started(
+            .emit_collab_wait_started(
                 &turn,
-                &TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
+                CollabAgentToolCallItem {
                     id: call_id.clone(),
                     tool: CollabAgentTool::Wait,
                     status: CollabAgentToolCallStatus::InProgress,
@@ -214,8 +214,7 @@ impl Handler {
                     model: None,
                     reasoning_effort: None,
                     agents_states: Default::default(),
-                    historical_agent_completions: None,
-                }),
+                },
             )
             .await;
 
@@ -358,25 +357,6 @@ impl Handler {
                 input_only!(outcome, parsed_cursor);
             }
             let coordinator = session.services.agent_control.task_coordinator();
-            // Already-pending input does not need durable task-store state. Avoid
-            // delaying immediate mailbox or steering delivery on store startup.
-            if coordinator.store().is_none() {
-                before_delivery!(coordinator
-                    .initialize_for_workspace_coordination(
-                        session.services.state_db.clone(),
-                        turn.config.sqlite_home.clone(),
-                        turn.config.model_provider_id.clone(),
-                        session.services.agent_control.session_id().to_string(),
-                        turn.config.ephemeral,
-                    ), parsed_cursor)
-                    .map_err(|error| {
-                        task_store_context_error(
-                            "wait_agent",
-                            "wait_agent could not initialize durable typed-task progress",
-                            error,
-                        )
-                    })?;
-            }
             let store = coordinator.store();
             if let Some(targets) = &args.acceptance {
                 let root = coordinator.root_session_id().ok_or_else(||
@@ -981,7 +961,7 @@ impl Handler {
                         "created_at": event.created_at,
                         "historical": true,
                         "receipt": {
-                            "source": "get_agent_task",
+                            "source": "agent_task/get",
                             "assignment_id": event.assignment_id,
                             "attempt_id": event.attempt_id,
                             "availability": "not_observed"
@@ -1171,7 +1151,7 @@ impl Handler {
                         "wait_agent delivery commit owner failed: {error}"
                     )))??;
                     if !published {
-                        return Err(FunctionCallError::RespondToModel("wait_agent concurrent consumer advanced the cursor; call wait_agent again to recover its retained delivery".to_string()));
+                        return Err(FunctionCallError::RespondToModel("agent_team/wait concurrent consumer advanced the cursor; call agent_team/wait again to recover its retained delivery".to_string()));
                     }
                     if deadline.is_some() {
                         record_delivered_wait(&turn, outcome, wait_started);
@@ -1245,9 +1225,9 @@ impl Handler {
                 "receiver_enrichment_incomplete":receivers.enrichment_incomplete,
                 "join_scope":"observed_wait_result_not_all_descendants"}));
         session
-            .emit_turn_item_completed(
+            .emit_collab_wait_completed(
                 &turn,
-                TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
+                CollabAgentToolCallItem {
                     id: call_id,
                     tool: CollabAgentTool::Wait,
                     status: if result.is_ok() {
@@ -1262,8 +1242,7 @@ impl Handler {
                     model: None,
                     reasoning_effort: None,
                     agents_states: receivers.states,
-                    historical_agent_completions: None,
-                }),
+                },
             )
             .await;
 
@@ -1389,7 +1368,7 @@ fn record_delivered_wait(
 fn durable_receipt_pointer(assignment_id: String, available: bool, attempt_id: Option<AttemptId>) -> JsonValue {
     json!({
         "available": available,
-        "source": "get_agent_task",
+        "source": "agent_task/get",
         "assignment_id": assignment_id,
         "attempt_id": attempt_id,
     })
@@ -1703,11 +1682,7 @@ fn wait_owner_is_settled(assignments: &HydratedAssignments) -> bool {
 }
 
 fn has_pending_required_gates(task: &AgentTask) -> bool {
-    matches!(
-        task.assignment.admission_origin,
-        AssignmentAdmissionOrigin::Typed
-    ) && task
-        .workspace_status
+    task.workspace_status
         .pending_gates
         .iter()
         .any(|gate| !gate.is_waivable())
@@ -1917,8 +1892,8 @@ fn completion_fold_note(count: usize) -> String {
     )
 }
 
-/// Admission, including a legacy follow-up's new attempt, is lifecycle
-/// bookkeeping rather than progress (`ObservationKind::is_meaningful_progress`).
+/// Admission is lifecycle bookkeeping rather than progress
+/// (`ObservationKind::is_meaningful_progress`).
 /// A page that lost events to retention still carries a deliverable signal.
 fn is_admission_only(wake_read: &WakeRead) -> bool {
     wake_read.lost_to_retention_count == 0
@@ -2634,8 +2609,14 @@ async fn deliver_stalled_nudge(
         }
     }
     let communication = stalled_assignment_nudge(author, receiver_path);
-    let context = AgentCommunicationContext::new(AgentCommunicationKind::Message, session.thread_id);
-    match control.send_inter_agent_communication(thread_id, communication, context).await {
+    let context = AgentCommunicationContext::new(AgentCommunicationKind::Nudge, session.thread_id);
+    let attempt = TypedFollowupAttempt {
+        assignment_id: binding.assignment_id,
+        attempt_id: binding.attempt_id,
+    };
+    match control.send_inter_agent_communication_for_attempt(
+        thread_id, communication, context, Some(attempt),
+    ).await {
         Ok(_) => true,
         Err(CodexErr::InvalidRequest(_) | CodexErr::ThreadNotFound(_)
             | CodexErr::AgentLimitReached { .. } | CodexErr::ResumeParentNotLoaded(_)) => {
@@ -2656,7 +2637,7 @@ fn stalled_assignment_nudge(author: AgentPath, recipient: AgentPath) -> InterAge
     communication_from_plaintext_message(
         author,
         recipient,
-        "Coordination nudge: no durable progress has been observed. Continue the assigned work if possible; if blocked, finish with one final report naming the blocker. Do not send progress messages or restart a stale validation loop."
+        "Coordination nudge: no durable progress has been observed. Continue the assigned work if possible; if blocked, seal a receipt naming the blocker before your final report. Do not send progress messages or restart a stale validation loop."
             .to_string(),
     )
 }

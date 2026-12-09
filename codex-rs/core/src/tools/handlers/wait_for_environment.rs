@@ -21,31 +21,9 @@ const WAIT_FOR_ENVIRONMENT_TOOL_NAME: &str = "wait_for_environment";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WaitForEnvironmentArgs {
-    environment_id: Option<String>,
-}
+struct WaitForEnvironmentArgs {}
 
 pub(crate) struct WaitForEnvironmentHandler;
-
-fn resolve_environment_id<'a>(
-    requested: Option<String>,
-    starting: impl IntoIterator<Item = &'a str>,
-) -> Result<String, FunctionCallError> {
-    if let Some(environment_id) = requested {
-        return Ok(environment_id);
-    }
-    let mut starting = starting.into_iter();
-    match (starting.next(), starting.next()) {
-        (Some(environment_id), None) => Ok(environment_id.to_string()),
-        (None, _) => Err(FunctionCallError::RespondToModel(
-            "No environment is starting; provide environment_id to check a ready environment."
-                .to_string(),
-        )),
-        _ => Err(FunctionCallError::RespondToModel(
-            "Multiple environments are starting; provide environment_id to select one.".to_string(),
-        )),
-    }
-}
 
 impl ToolExecutor<ToolInvocation> for WaitForEnvironmentHandler {
     fn tool_name(&self) -> ToolName {
@@ -61,17 +39,12 @@ impl ToolExecutor<ToolInvocation> for WaitForEnvironmentHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: WAIT_FOR_ENVIRONMENT_TOOL_NAME.to_string(),
-            description: "Wait for environment readiness only. Filesystem tools already wait internally for their selected environment: call the desired available operation directly instead of waiting first. Use this tool for readiness-only requests or when the desired tool surface is unavailable."
+            description: "Wait for environment readiness only. Filesystem tools already wait internally for the local environment: call the desired available operation directly instead of waiting first. Use this tool for readiness-only requests or when the desired tool surface is unavailable."
                 .to_string(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(
-                BTreeMap::from([(
-                    "environment_id".to_string(),
-                    JsonSchema::string(Some(
-                        "The id of a starting or ready environment. Omit when exactly one environment is starting.".to_string(),
-                    )),
-                )]),
+                BTreeMap::new(),
                 /*required*/ None,
                 /*additional_properties*/ Some(false.into()),
             ),
@@ -95,33 +68,24 @@ impl ToolExecutor<ToolInvocation> for WaitForEnvironmentHandler {
                     )));
                 }
             };
-            let args: WaitForEnvironmentArgs = parse_arguments(&arguments)
+            let _: WaitForEnvironmentArgs = parse_arguments(&arguments)
                 .map_err(super::read_tool_output::settled_recovery_failure)?;
-            let environment_id = resolve_environment_id(
-                args.environment_id,
-                step_context
-                    .environments
-                    .starting
-                    .iter()
-                    .map(|environment| environment.selection.environment_id.as_str()),
-            )
-            // Selecting nothing waited on or changed anything: a settled failure.
-            .map_err(super::read_tool_output::settled_recovery_failure)?;
-            if let Err(error) = super::wait_for_tool_environment(
+            let ready = super::wait_for_tool_environment(
                 &step_context.environments,
-                Some(&environment_id),
                 &cancellation_token,
-            )
-            .await
-            {
-                return Ok(boxed_tool_output(FunctionToolOutput::from_text(
-                    format!("Environment `{environment_id}` is unavailable: {error}"),
+            ).await;
+            let environment = match ready {
+                Ok(Some(environment)) => environment,
+                Ok(None) => return Err(super::read_tool_output::settled_recovery_failure(
+                    FunctionCallError::RespondToModel("No local execution environment is available.".into()),
+                )),
+                Err(error) => return Ok(boxed_tool_output(FunctionToolOutput::from_text(
+                    format!("The local execution environment is unavailable: {error}"),
                     Some(false),
-                )));
-            }
-
+                ))),
+            };
             Ok(boxed_tool_output(JsonToolOutput::new(json!({
-                "environment_id": environment_id,
+                "environment_id": environment.environment_id,
                 "status": "ready",
             }))))
         })

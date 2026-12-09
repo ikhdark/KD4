@@ -250,12 +250,8 @@ fn nested_tool_timeout_override(
             Some(extended_nested_tool_timeout_ms(
                 crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS,
             ))
-        } else if tool == &ToolName::plain("write_stdin") {
+        } else if tool == &ToolName::plain("manage_process") {
             Some(extended_nested_tool_timeout_ms(terminal_poll_ms))
-        } else if tool == &ToolName::plain("shell_command") {
-            Some(extended_nested_tool_timeout_ms(
-                crate::tools::handlers::VALIDATION_COMMAND_TIMEOUT_MS,
-            ))
         } else {
             None
         }
@@ -322,16 +318,13 @@ impl CodeModeExecuteHandler {
         });
         let mut native_routing = registered
             .iter()
-            .filter(|tool| tool.authorization_class() != TypedToolClass::DynamicExternal)
             .filter_map(|tool| {
                 let operations = tool.runtime().operation_routes();
-                let compatibility =
-                    tool.exposure() == crate::tools::registry::ToolExposure::Compatibility;
-                (compatibility || !operations.is_empty()).then(|| {
+                (!operations.is_empty()).then(|| {
                     (
                         tool.tool_name().clone(),
                         serde_json::json!({
-                            "x-codex-native-routing-v1": { "compatibility": compatibility, "operations": operations }
+                            "x-codex-native-routing-v1": { "operations": operations }
                         }),
                     )
                 })
@@ -466,18 +459,14 @@ impl CodeModeExecuteHandler {
             .enabled_tools
             .iter()
             .map(|tool| {
-                // Native agent waits and CSV batches own their deadlines and cleanup.
+                // Native agent waits own their deadlines and cleanup.
                 // Match the registered owner, not an external tool with the same leaf.
                 // Explicit per-call timeouts still override the host-owned zero.
                 let owner_manages_deadline = router.is_some_and(|router| {
                     let name = &tool.tool_name;
-                    (name.name == "wait_agent"
+                    name.name == "wait_agent"
                         && router.classify_tool_name(&step_context.turn, name)
-                            == TypedToolClass::AgentCommunication)
-                        || (name.namespace.is_none()
-                            && name.name == "spawn_agents_on_csv"
-                            && router.classify_tool_name(&step_context.turn, name)
-                                == TypedToolClass::RootTaskControl)
+                            == TypedToolClass::AgentCommunication
                 });
                 let mut tool = tool.clone();
                 tool.default_timeout_ms = if owner_manages_deadline {
@@ -521,18 +510,6 @@ impl CodeModeExecuteHandler {
             .map(|timing| timing.execution_id().clone());
         let args =
             codex_code_mode::parse_exec_source(&code).map_err(FunctionCallError::RespondToModel)?;
-        if args.deliver
-            && !step_context
-                .turn
-                .config
-                .features
-                .enabled(codex_features::Feature::Kd4Runtime)
-        {
-            return Err(FunctionCallError::RespondToModel(
-                "exec `deliver: true` is unavailable when `kd4_runtime` is disabled; no cell was started. Omit `deliver` and return the answer in a normal final response."
-                    .to_string(),
-            ));
-        }
         // Apply the public ceiling before crossing either session transport.
         // The remote wire uses i32, while the pragma accepts safe integers.
         let context_token_limit = tokio::select! {

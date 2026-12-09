@@ -8,6 +8,8 @@ use crate::tasks::InterruptedTurnHistoryMarker;
 use crate::tasks::interrupted_turn_history_marker;
 use codex_app_server_protocol::ThreadHistoryBuilder;
 use codex_app_server_protocol::TurnStatus;
+use codex_protocol::items::AgentMessageContent;
+use codex_protocol::items::TurnItem;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::protocol::DiagnosticOrigins;
 use codex_protocol::protocol::EventMsg;
@@ -19,13 +21,6 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForkSnapshot {
-    /// Fork the committed prefix prepared for the most recent physical model
-    /// attempt. Metadata after the marker is deliberately excluded.
-    ///
-    /// Legacy marker-less histories fall back to the active turn's opening
-    /// boundary, while histories already between turns remain unchanged.
-    TruncateToLastSamplingBoundary,
-
     /// Fork a committed prefix ending strictly before the nth user message.
     ///
     /// When `n` is within range, this cuts before that 0-based user-message
@@ -188,20 +183,26 @@ fn implicit_legacy_turn_is_unfinished(
     rollout_items: &[RolloutItem],
     active_turn_start_index: usize,
 ) -> Option<bool> {
-    // Legacy input opens the implicit turn itself, or joins the raw user item
-    // that opened it as that item's mirror.
-    let has_legacy_input = match rollout_items.get(active_turn_start_index) {
-        Some(RolloutItem::EventMsg(EventMsg::UserMessage(_))) => true,
-        Some(RolloutItem::ResponseItem(item))
-            if crate::context_manager::is_user_turn_boundary(item) =>
+    // A model-only rollout doesn't prove that a request was interrupted.
+    // Require its canonical user item, either at the opening boundary or
+    // later in the turn with the same durable input ID.
+    let has_user_input = match rollout_items.get(active_turn_start_index) {
+        Some(RolloutItem::EventMsg(EventMsg::ItemCompleted(event))) => {
+            matches!(&event.item, TurnItem::UserMessage(_))
+        }
+        Some(RolloutItem::ResponseItem(response))
+            if crate::context_manager::is_user_turn_boundary(response) =>
         {
-            rollout_items[active_turn_start_index + 1..]
-                .iter()
-                .any(|item| matches!(item, RolloutItem::EventMsg(EventMsg::UserMessage(_))))
+            response.id().is_some_and(|id| {
+                rollout_items[active_turn_start_index + 1..].iter().any(|item| {
+                    matches!(item, RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+                        if matches!(&event.item, TurnItem::UserMessage(user) if user.id == id.as_str()))
+                })
+            })
         }
         _ => false,
     };
-    if !has_legacy_input {
+    if !has_user_input {
         return None;
     }
 
@@ -212,9 +213,13 @@ fn implicit_legacy_turn_is_unfinished(
         .any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::AgentMessage(message))
-                    if !message.message.is_empty()
-                        && matches!(message.phase, None | Some(MessagePhase::FinalAnswer))
+                RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+                    if matches!(&event.item, TurnItem::AgentMessage(message)
+                        if message.interruption.is_none()
+                            && matches!(message.phase, None | Some(MessagePhase::FinalAnswer))
+                            && message.content.iter().any(|part| matches!(
+                                part, AgentMessageContent::Text { text } if !text.is_empty()
+                            )))
             ) || matches!(
                 item,
                 RolloutItem::EventMsg(
@@ -246,7 +251,6 @@ pub(super) fn fork_history_from_snapshot(
     origins: &mut DiagnosticOrigins,
 ) -> InitialHistory {
     match snapshot {
-        ForkSnapshot::TruncateToLastSamplingBoundary => truncate_to_last_sampling_boundary(history, origins),
         ForkSnapshot::TruncateBeforeNthUserMessage(nth_user_message) => {
             truncate_before_nth_user_message(history, nth_user_message, origins)
         }
@@ -273,34 +277,6 @@ pub(super) fn fork_history_from_snapshot(
     }
 }
 
-fn truncate_to_last_sampling_boundary(
-    history: InitialHistory,
-    origins: &mut DiagnosticOrigins,
-) -> InitialHistory {
-    let items = history.get_rollout_items();
-    if let Some(boundary) = items
-        .iter()
-        .rposition(|item| matches!(item, RolloutItem::SamplingBoundary(_)))
-    {
-        return truncate_owned_initial_history(history, boundary + 1, origins);
-    }
-    let snapshot_state = snapshot_turn_state(&history);
-    let items = history.get_rollout_items();
-    let cut = if snapshot_state.ends_mid_turn {
-        snapshot_state
-            .active_turn_start_index
-            .or_else(|| {
-                truncation::user_message_positions_in_rollout(items)
-                    .last()
-                    .copied()
-            })
-            .unwrap_or(0)
-    } else {
-        items.len()
-    };
-    truncate_owned_initial_history(history, cut, origins)
-}
-
 fn truncate_owned_initial_history(
     history: InitialHistory,
     cut: usize,
@@ -317,9 +293,7 @@ fn truncate_owned_initial_history(
             .iter()
             .flat_map(|item| match item {
                 RolloutItem::ResponseItem(item) => std::slice::from_ref(item),
-                RolloutItem::Compacted(item) => {
-                    item.replacement_history.as_deref().unwrap_or_default()
-                }
+                RolloutItem::Compacted(item) => item.replacement_history.as_slice(),
                 _ => &[],
             })
             .filter(|item| codex_rollout::is_rollout_reconstruction_notice(item))

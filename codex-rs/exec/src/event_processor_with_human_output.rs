@@ -5,6 +5,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use codex_app_server_protocol::CommandExecutionStatus;
+use codex_app_server_protocol::ContextCompactionStatus;
 use codex_app_server_protocol::McpToolCallStatus;
 use codex_app_server_protocol::PatchApplyStatus;
 use codex_app_server_protocol::ServerNotification;
@@ -12,7 +13,6 @@ use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadTokenUsage;
 use codex_app_server_protocol::TurnStatus;
 use codex_core::config::Config;
-use codex_model_provider_info::WireApi;
 use codex_protocol::protocol::FinalOutput;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_utils_sandbox_summary::summarize_permission_profile;
@@ -21,7 +21,6 @@ use owo_colors::Style;
 
 use crate::event_processor::CodexStatus;
 use crate::event_processor::EventProcessor;
-use crate::event_processor::EvidenceDigest;
 use crate::event_processor::FallibleStderr;
 use crate::event_processor::bounded_progress_text;
 use crate::event_processor::handle_last_message;
@@ -233,8 +232,7 @@ impl EventProcessorWithHumanOutput {
         let in_progress = crate::event_processor::item_is_in_progress(&item);
         if !in_progress {
             let revision = match &item {
-                ThreadItem::Plan { text, .. } if text.is_empty() => return,
-                ThreadItem::Plan { text, .. } => Some(EvidenceDigest::of_text(text)),
+                ThreadItem::OmittedTool { .. } => return,
                 _ => None,
             };
             let can_track_new = item.id().len() <= 512 && self.terminal_items.len() < 32_768;
@@ -394,8 +392,15 @@ impl EventProcessorWithHumanOutput {
                     stderrln!(self, "{error}");
                 }
             }
-            ThreadItem::ContextCompaction { .. } => {
-                stderrln!(self, "{}", "context compacted".style(self.dimmed));
+            ThreadItem::ContextCompaction { status, .. } => {
+                let text = match status {
+                    ContextCompactionStatus::InProgress => "compacting context",
+                    ContextCompactionStatus::Completed => "context compacted",
+                    ContextCompactionStatus::Failed => "context compaction failed",
+                    ContextCompactionStatus::Cancelled => "context compaction cancelled",
+                    ContextCompactionStatus::Unknown => "context compaction outcome unknown",
+                };
+                stderrln!(self, "{}", text.style(self.dimmed));
             }
             _ => {}
         }
@@ -816,23 +821,21 @@ fn config_summary_entries(
             ),
         ),
     ];
-    if config.model_provider.wire_api == WireApi::Responses {
-        entries.push((
-            "reasoning effort",
-            session_configured_event
-                .reasoning_effort
-                .as_ref()
-                .map(std::string::ToString::to_string)
-                .unwrap_or_else(|| "none".to_string()),
-        ));
-        entries.push((
-            "reasoning summaries",
-            config
-                .model_reasoning_summary
-                .map(|summary| summary.to_string())
-                .unwrap_or_else(|| "none".to_string()),
-        ));
-    }
+    entries.push((
+        "reasoning effort",
+        session_configured_event
+            .reasoning_effort
+            .as_ref()
+            .map(std::string::ToString::to_string)
+            .unwrap_or_else(|| "none".to_string()),
+    ));
+    entries.push((
+        "reasoning summaries",
+        config
+            .model_reasoning_summary
+            .map(|summary| summary.to_string())
+            .unwrap_or_else(|| "none".to_string()),
+    ));
     entries.push((
         "session id",
         session_configured_event.session_id.to_string(),

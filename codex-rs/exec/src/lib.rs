@@ -75,11 +75,7 @@ use codex_core::config::ConfigOverrides;
 use codex_core::config::ConfigTomlLoadResult;
 use codex_core::config::find_codex_home_async;
 use codex_core::config::load_config_toml_with_layer_stack;
-use codex_core::config::resolve_bootstrap_auth_keyring_backend_kind;
-use codex_core::config::resolve_bootstrap_auth_route_config;
-use codex_core::config::resolve_oss_provider;
 use codex_core::config::resolve_profile_v2_config_path;
-use codex_core::find_thread_meta_by_name_str;
 use codex_core::format_exec_policy_error_with_source;
 use codex_feedback::CodexFeedback;
 use codex_git_utils::get_git_repo_root;
@@ -87,14 +83,10 @@ use codex_login::AuthConfig;
 use codex_login::default_client::set_default_client_residency_requirement;
 use codex_login::default_client::set_default_originator;
 use codex_login::enforce_login_restrictions;
-use codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID;
-use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
-use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_otel::set_parent_from_context;
 use codex_otel::traceparent_context_from_env;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
-use codex_protocol::config_types::SandboxMode;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
@@ -105,8 +97,6 @@ use codex_utils_absolute_path as path_utils;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::canonicalize_existing_preserving_symlinks;
 use codex_utils_cli::SharedCliOptions;
-use codex_utils_oss::ensure_oss_provider_ready;
-use codex_utils_oss::get_default_model_for_oss_provider;
 use event_processor_with_human_output::EventProcessorWithHumanOutput;
 pub use event_processor_with_jsonl_output::CodexStatus;
 pub use event_processor_with_jsonl_output::CollectedThreadEvents;
@@ -136,7 +126,6 @@ pub use exec_events::McpToolCallItemResult;
 pub use exec_events::McpToolCallStatus;
 pub use exec_events::PatchApplyStatus;
 pub use exec_events::PatchChangeKind;
-pub use exec_events::PlanItem;
 pub use exec_events::ReasoningItem;
 pub use exec_events::ThreadErrorEvent;
 pub use exec_events::ThreadEvent;
@@ -160,7 +149,6 @@ use std::path::PathBuf;
 use supports_color::Stream;
 use tokio::sync::mpsc;
 use tracing::Instrument;
-use tracing::error;
 use tracing::field;
 use tracing::info;
 use tracing::info_span;
@@ -269,15 +257,12 @@ struct ExecRunArgs {
     cloud_config_bundle: CloudConfigBundleLoader,
     command: Option<ExecCommand>,
     config: Config,
-    dangerously_bypass_approvals_and_sandbox: bool,
     exec_span: tracing::Span,
     initial_operation: InitialOperation,
     prompt_summary: String,
     json_mode: bool,
     json_progress: bool,
     last_message_file: Option<PathBuf>,
-    model_provider: Option<String>,
-    oss: bool,
     skip_git_repo_check: bool,
     stderr_with_ansi: bool,
 }
@@ -304,7 +289,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         anyhow::bail!("review requests are not available through the app-server protocol");
     }
     if let Some(ExecCommand::Resume(args)) = cli.command.as_ref() {
-        anyhow::ensure!(!cli.ephemeral, "--ephemeral cannot be used with resume");
         anyhow::ensure!(
             args.last || args.session_id.is_some(),
             "resume requires a session ID or name, or the --last flag"
@@ -319,7 +303,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         strict_config,
         shared,
         skip_git_repo_check,
-        ephemeral,
         ignore_user_config,
         ignore_rules,
         color,
@@ -336,11 +319,8 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     let SharedCliOptions {
         mut images,
         model: model_cli_arg,
-        oss,
-        oss_provider,
         config_profile_v2,
-        sandbox_mode: sandbox_mode_cli_arg,
-        dangerously_bypass_approvals_and_sandbox,
+        permissions,
         bypass_hook_trust,
         cwd,
         add_dir,
@@ -363,14 +343,8 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         cli::Color::Never => false,
         cli::Color::Auto => supports_color::on_cached(Stream::Stderr).is_some(),
     };
-    let sandbox_mode = if dangerously_bypass_approvals_and_sandbox {
-        Some(SandboxMode::DangerFullAccess)
-    } else {
-        sandbox_mode_cli_arg.map(Into::<SandboxMode>::into)
-    };
-
     // Parse `-c` overrides from the CLI.
-    let mut cli_kv_overrides = match config_overrides.parse_overrides() {
+    let cli_kv_overrides = match config_overrides.parse_overrides() {
         Ok(v) => v,
         #[allow(clippy::print_stderr)]
         Err(e) => {
@@ -378,13 +352,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             std::process::exit(1);
         }
     };
-    // Exec cannot answer request_user_input: the request is rejected below and
-    // that interrupts the turn. Do not offer the tool to the model at all.
-    cli_kv_overrides.push((
-        "tools.experimental_request_user_input.enabled".to_string(),
-        codex_config::TomlValue::Boolean(false),
-    ));
-
     let resolved_cwd = cwd.clone();
     let config_cwd = match resolved_cwd.as_deref() {
         Some(path) => {
@@ -430,95 +397,37 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             .as_deref()
             .unwrap_or(DEFAULT_CHATGPT_BASE_URL),
     );
-    let auth_route_config = resolve_bootstrap_auth_route_config(
-        bootstrap_config_toml,
-        bootstrap_config
-            .config_layer_stack
-            .requirements()
-            .feature_requirements
-            .as_ref(),
-    )?;
     let cloud_config_bundle = cloud_config_bundle_loader_for_storage(
         codex_home.to_path_buf(),
-        /*enable_codex_api_key_env*/ false,
-        bootstrap_config_toml
-            .cli_auth_credentials_store
-            .unwrap_or_default(),
-        resolve_bootstrap_auth_keyring_backend_kind(&bootstrap_config)?,
         chatgpt_base_url,
-        auth_route_config,
     )
     .await;
-    let run_cli_overrides = cli_kv_overrides.clone();
+    let mut run_cli_overrides = cli_kv_overrides.clone();
+    // The embedded server reloads from the CLI layer, not the harness overrides.
+    if let Some(profile) = &permissions {
+        run_cli_overrides.push((
+            "default_permissions".to_string(),
+            codex_config::TomlValue::String(profile.clone()),
+        ));
+    }
     let run_loader_overrides = loader_overrides.clone();
     let run_cloud_config_bundle = cloud_config_bundle.clone();
 
-    let model_provider = if oss {
-        let bootstrap_config_with_cloud_config;
-        let config_toml_for_oss = if oss_provider.is_none() {
-            // The first load intentionally skips cloud config so we can read
-            // auth/base-url settings needed to fetch the bundle. If OSS mode
-            // needs a default provider from config, reload with the bundle.
-            bootstrap_config_with_cloud_config = load_bootstrap_config_or_exit(
-                &codex_home,
-                Some(&config_cwd),
-                cli_kv_overrides.clone(),
-                loader_overrides.clone(),
-                strict_config,
-                cloud_config_bundle.clone(),
-            )
-            .await;
-            &bootstrap_config_with_cloud_config.config_toml
-        } else {
-            bootstrap_config_toml
-        };
-
-        let resolved = resolve_oss_provider(oss_provider.as_deref(), config_toml_for_oss);
-
-        if let Some(provider) = resolved {
-            Some(provider)
-        } else {
-            return Err(anyhow::anyhow!(
-                "No default OSS provider configured. Use --local-provider=provider or set oss_provider to one of: {LMSTUDIO_OSS_PROVIDER_ID}, {OLLAMA_OSS_PROVIDER_ID} in config.toml"
-            ));
-        }
-    } else {
-        None // No OSS mode enabled
-    };
-
-    // When using `--oss`, let the bootstrapper pick the model based on selected provider
-    let model = if let Some(model) = model_cli_arg {
-        Some(model)
-    } else if oss {
-        model_provider
-            .as_ref()
-            .and_then(|provider_id| get_default_model_for_oss_provider(provider_id))
-            .map(std::borrow::ToOwned::to_owned)
-    } else {
-        None // No model specified, will use the default.
-    };
-
     let overrides = ConfigOverrides {
-        model,
+        model: model_cli_arg,
         review_model: None,
         // Default to never ask for approvals in headless mode.
-        approval_policy: dangerously_bypass_approvals_and_sandbox.then_some(AskForApproval::Never),
-        headless_approval_policy: (!dangerously_bypass_approvals_and_sandbox)
-            .then_some(AskForApproval::Never),
-        sandbox_mode,
-        permission_profile: None,
-        default_permissions: None,
+        approval_policy: None,
+        headless_approval_policy: Some(AskForApproval::Never),
+        default_permissions: permissions,
         cwd: resolved_cwd,
         workspace_roots: None,
-        model_provider: model_provider.clone(),
         service_tier: None,
         codex_self_exe: arg0_paths.codex_self_exe.clone(),
         base_instructions: None,
         developer_instructions: None,
         personality: None,
-        compact_prompt: None,
-        show_raw_agent_reasoning: oss.then_some(true),
-        ephemeral: ephemeral.then_some(true),
+        show_raw_agent_reasoning: None,
         bypass_hook_trust: bypass_hook_trust.then_some(true),
         additional_writable_roots: add_dir,
     };
@@ -549,18 +458,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
 
     set_default_client_residency_requirement(config.enforce_residency.value());
 
-    let auth_route_config = config.auth_route_config();
-    if let Err(err) = enforce_login_restrictions(&AuthConfig {
-        codex_home: config.codex_home.to_path_buf(),
-        auth_credentials_store_mode: config.cli_auth_credentials_store_mode,
-        keyring_backend_kind: config.auth_keyring_backend_kind(),
-        forced_login_method: config.forced_login_method,
-        forced_chatgpt_workspace_id: config.forced_chatgpt_workspace_id.clone(),
-        managed_auth_policy: Default::default(),
-        chatgpt_base_url: Some(config.chatgpt_base_url.clone()),
-        auth_route_config,
-    })
-    .await
+    if let Err(err) = enforce_login_restrictions(&AuthConfig::from_config(&config)).await
     {
         eprintln!("{err}");
         std::process::exit(1);
@@ -597,15 +495,12 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         cloud_config_bundle: run_cloud_config_bundle,
         command,
         config,
-        dangerously_bypass_approvals_and_sandbox,
         exec_span: exec_span.clone(),
         initial_operation,
         prompt_summary,
         json_mode,
         json_progress,
         last_message_file,
-        model_provider,
-        oss,
         skip_git_repo_check,
         stderr_with_ansi,
     })
@@ -763,15 +658,12 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
         cloud_config_bundle,
         command,
         config,
-        dangerously_bypass_approvals_and_sandbox,
         exec_span,
         initial_operation,
         prompt_summary,
         json_mode,
         json_progress,
         last_message_file,
-        model_provider,
-        oss,
         skip_git_repo_check,
         stderr_with_ansi,
     } = args;
@@ -784,31 +676,11 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
             last_message_file.clone(),
         )),
     };
-    if oss {
-        // We're in the oss section, so provider_id should be Some
-        // Let's handle None case gracefully though just in case
-        let provider_id = match model_provider.as_ref() {
-            Some(id) => id,
-            None => {
-                error!("OSS provider unexpectedly not set when oss flag is used");
-                return Err(anyhow::anyhow!(
-                    "OSS provider not set but oss flag was used"
-                ));
-            }
-        };
-        ensure_oss_provider_ready(provider_id, &config).await?;
-    }
-
     let default_cwd = config.cwd.to_path_buf();
     let default_approval_policy = config.permissions.approval_policy.value();
     let default_effort = config.model_reasoning_effort.clone();
 
-    // When --yolo (dangerously_bypass_approvals_and_sandbox) is set, also skip the git repo check
-    // since the user is explicitly running in an externally sandboxed environment.
-    if !skip_git_repo_check
-        && !dangerously_bypass_approvals_and_sandbox
-        && get_git_repo_root(&default_cwd).is_none()
-    {
+    if !skip_git_repo_check && get_git_repo_root(&default_cwd).is_none() {
         eprintln!("Not inside a trusted directory and --skip-git-repo-check was not specified.");
         std::process::exit(1);
     }
@@ -830,18 +702,9 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
     let local_runtime_paths =
         ExecServerRuntimePaths::from_optional_path(arg0_paths.codex_self_exe.clone())?;
     let state_db = codex_core::init_state_db(&config).await;
-    let environment_manager = if loader_overrides.ignore_user_config {
-        EnvironmentManager::from_env_with_http_client_factory(Some(local_runtime_paths), config.http_client_factory()).await?
-    } else {
-        EnvironmentManager::from_codex_home_with_http_client_factory(config.codex_home.clone(), Some(local_runtime_paths), config.http_client_factory())
-            .await?
-    };
+    let environment_manager = EnvironmentManager::local(local_runtime_paths);
     // Unlike shared in-process handles, this command owns one runtime home.
-    // An ephemeral invocation does not introduce a durable diagnostic store.
-    let record_diagnostics = !config.ephemeral;
-    if record_diagnostics {
-        codex_protocol::timing::observations::configure_process(config.codex_home.as_path());
-    }
+    codex_protocol::timing::observations::configure_process(config.codex_home.as_path());
     let in_process_start_args = InProcessClientStartArgs {
         arg0_paths,
         config: std::sync::Arc::new(config.clone()),
@@ -855,7 +718,6 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
         environment_manager: std::sync::Arc::new(environment_manager),
         config_warnings: Vec::new(),
         session_source: SessionSource::Exec,
-        enable_codex_api_key_env: true,
         client_name: "codex_exec".to_string(),
         client_version: env!("CARGO_PKG_VERSION").to_string(),
         experimental_api: true,
@@ -887,7 +749,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
     // Handle resume subcommand through existing `thread/list` + `thread/resume`
     // APIs so exec no longer reaches into rollout storage directly.
     let mut bootstrap_events = std::collections::VecDeque::new();
-    let (primary_thread_id, thread_ephemeral, fallback_session_configured) =
+    let (primary_thread_id, fallback_session_configured) =
         if let Some(ExecCommand::Resume(args)) = command.as_ref() {
             let thread_id =
                 resolve_resume_thread_id(&client, &config, state_db.as_ref(), args).await?;
@@ -903,13 +765,8 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
             .await
             .map_err(anyhow::Error::msg)?;
             let session_configured =
-                session_configured_from_thread_resume_response(&response, &config)
-                    .map_err(anyhow::Error::msg)?;
-            (
-                session_configured.thread_id,
-                response.thread.ephemeral,
-                session_configured,
-            )
+                session_configured_from_thread_resume_response(&response).map_err(anyhow::Error::msg)?;
+            (session_configured.thread_id, session_configured)
         } else {
             let response: ThreadStartResponse = send_bootstrap_request_with_response(
                 &mut client,
@@ -923,13 +780,8 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
             .await
             .map_err(anyhow::Error::msg)?;
             let session_configured =
-                session_configured_from_thread_start_response(&response, &config)
-                    .map_err(anyhow::Error::msg)?;
-            (
-                session_configured.thread_id,
-                response.thread.ephemeral,
-                session_configured,
-            )
+                session_configured_from_thread_start_response(&response).map_err(anyhow::Error::msg)?;
+            (session_configured.thread_id, session_configured)
         };
 
     let primary_thread_id_for_span = primary_thread_id.to_string();
@@ -968,9 +820,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
         mut output_schema,
         allow_no_prose,
     } = initial_operation;
-    if config.model_provider_id == OPENAI_PROVIDER_ID
-        && let Some(schema) = &mut output_schema
-    {
+    if let Some(schema) = &mut output_schema {
         strict_output_schema::lower_disjoint_output_records(schema);
     }
     let turn_cwd = session_configured.cwd.to_path_buf();
@@ -1003,13 +853,10 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
                                 input: items.into_iter().map(Into::into).collect(),
                                 responsesapi_client_metadata: None,
                                 additional_context: None,
-                                environments: None,
                                 // Preserve the launch cwd after contention isolation.
                                 cwd: Some(turn_cwd),
                                 runtime_workspace_roots: None,
                                 approval_policy: Some(default_approval_policy.into()),
-                                sandbox_policy: None,
-                                permission_profile: None,
                                 permissions: None,
                                 model: None,
                                 service_tier: None,
@@ -1018,7 +865,6 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
                                 personality: None,
                                 output_schema,
                                 allow_no_prose: allow_no_prose.then_some(true),
-                                collaboration_mode: None,
                             },
                         },
                         "turn/start",
@@ -1101,10 +947,9 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
                         }
                         let received_at = u64::try_from(codex_protocol::timing::process_monotonic_ns()).ok();
                         recovery_state.backfill_complete_stream(&mut notification);
-                        if should_backfill_turn_completed_items(thread_ephemeral, &notification) {
+                        if should_backfill_turn_completed_items(&notification) {
                             let read_handle = client.request_handle();
                             let preparation = prepare_server_notification(
-                                thread_ephemeral,
                                 &primary_thread_id_for_span,
                                 &task_id,
                                 streamed_final_message_seen,
@@ -1265,7 +1110,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
     if let Some(reason) = interrupts.forced {
         return Err(ExecForcedShutdown(reason).into());
     }
-    if record_diagnostics && cleanup_finished && shutdown_error.is_none()
+    if cleanup_finished && shutdown_error.is_none()
         && !tokio::task::spawn_blocking(|| {
             codex_protocol::timing::observations::drain_after_normal_shutdown(
                 std::time::Duration::from_secs(2),
@@ -1307,7 +1152,6 @@ fn thread_lifecycle_overrides_from_config(
     exclude_turns: bool,
 ) -> ThreadLifecycleOverrides {
     ThreadLifecycleOverrides {
-        model_provider: Some(config.model_provider_id.clone()),
         cwd: Some(config.cwd.to_string_lossy().to_string()),
         permissions: permissions_selection_from_config(config),
         developer_instructions: None,
@@ -1372,7 +1216,6 @@ where
 
 fn session_configured_from_thread_start_response(
     response: &ThreadStartResponse,
-    config: &Config,
 ) -> Result<SessionConfiguredEvent, String> {
     session_configured_from_thread_response(
         &response.thread.session_id,
@@ -1385,7 +1228,7 @@ fn session_configured_from_thread_start_response(
         response.model_provider.clone(),
         response.service_tier.clone(),
         response.approval_policy.to_core(),
-        config.permissions.effective_permission_profile(),
+        response.permission_profile.clone(),
         response.active_permission_profile.clone().map(Into::into),
         response.cwd.clone(),
         response.reasoning_effort.clone(),
@@ -1394,7 +1237,6 @@ fn session_configured_from_thread_start_response(
 
 fn session_configured_from_thread_resume_response(
     response: &ThreadResumeResponse,
-    config: &Config,
 ) -> Result<SessionConfiguredEvent, String> {
     session_configured_from_thread_response(
         &response.thread.session_id,
@@ -1407,7 +1249,7 @@ fn session_configured_from_thread_resume_response(
         response.model_provider.clone(),
         response.service_tier.clone(),
         response.approval_policy.to_core(),
-        config.permissions.effective_permission_profile(),
+        response.permission_profile.clone(),
         response.active_permission_profile.clone().map(Into::into),
         response.cwd.clone(),
         response.reasoning_effort.clone(),
@@ -1537,7 +1379,6 @@ fn should_process_notification(
 }
 
 async fn prepare_server_notification(
-    thread_ephemeral: bool,
     thread_id: &str,
     turn_id: &str,
     streamed_final_message_seen: bool,
@@ -1549,7 +1390,7 @@ async fn prepare_server_notification(
     if !should_process_notification(notification, thread_id, turn_id) {
         return Ok(false);
     }
-    if !should_backfill_turn_completed_items(thread_ephemeral, notification) {
+    if !should_backfill_turn_completed_items(notification) {
         return Ok(true);
     }
     let ServerNotification::TurnCompleted(payload) = notification else {
@@ -1666,15 +1507,12 @@ async fn recover_completed_turn_items(
 
 /// Returns true only when `exec` can safely recover missing turn items from
 /// rollout-backed thread history.
-fn should_backfill_turn_completed_items(
-    thread_ephemeral: bool,
-    notification: &ServerNotification,
-) -> bool {
+fn should_backfill_turn_completed_items(notification: &ServerNotification) -> bool {
     let ServerNotification::TurnCompleted(payload) = notification else {
         return false;
     };
 
-    !thread_ephemeral && payload.turn.items.is_empty()
+    payload.turn.items.is_empty()
 }
 
 fn turn_items_for_thread(
@@ -1708,62 +1546,33 @@ fn latest_thread_cwd(thread: &AppServerThread) -> &Path {
     thread.cwd.as_path()
 }
 
-async fn resume_candidate_accepts_direct_input(thread: &AppServerThread) -> anyhow::Result<bool> {
-    if !matches!(
-        &thread.source,
-        codex_app_server_protocol::SessionSource::SubAgent(
-            codex_protocol::protocol::SubAgentSource::ThreadSpawn { .. }
-        )
-    ) {
-        return Ok(true);
-    }
-    // Only spawned candidates need hydration. Use the canonical reader and
-    // effective-version reducer, including compressed and legacy histories.
-    let path = thread.path.as_deref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "cannot determine continuation eligibility for thread {}",
-            thread.id
-        )
-    })?;
-    let history = codex_core::RolloutRecorder::get_rollout_history(path).await?;
-    let codex_protocol::protocol::InitialHistory::Resumed(resumed) = &history else {
-        anyhow::bail!("missing thread history");
-    };
-    anyhow::ensure!(
-        Uuid::parse_str(&thread.id)? == Uuid::parse_str(&resumed.conversation_id.to_string())?,
-        "thread history identity mismatch for {}",
-        thread.id
-    );
-    let Some((source, _)) = history.get_resumed_session_sources() else {
-        anyhow::bail!("missing session source for thread {}", thread.id);
-    };
-    Ok(source.accepts_direct_user_input(history.get_multi_agent_version()))
+fn resume_candidate_accepts_direct_input(thread: &AppServerThread) -> bool {
+    codex_protocol::protocol::SessionSource::from(thread.source.clone()).accepts_direct_user_input()
 }
 
 fn cwds_match(current_cwd: &Path, session_cwd: &Path) -> bool {
     path_utils::paths_match_after_normalization(current_cwd, session_cwd)
 }
 
-async fn last_resumable_thread_in_page(
+fn last_resumable_thread_in_page(
     threads: Vec<AppServerThread>,
     cwd: &Path,
     all: bool,
     cwd_filtered_out: &mut bool,
     ineligible_filtered_out: &mut bool,
-) -> anyhow::Result<Option<String>> {
+) -> Option<String> {
     for thread in threads {
-        // Scope the candidate before fallible spawned-worker hydration.
         if !all && !cwds_match(cwd, latest_thread_cwd(&thread)) {
             *cwd_filtered_out = true;
             continue;
         }
-        if !resume_candidate_accepts_direct_input(&thread).await? {
+        if !resume_candidate_accepts_direct_input(&thread) {
             *ineligible_filtered_out = true;
             continue;
         }
-        return Ok(Some(thread.id));
+        return Some(thread.id);
     }
-    Ok(None)
+    None
 }
 
 async fn resolve_resume_thread_id(
@@ -1772,8 +1581,6 @@ async fn resolve_resume_thread_id(
     state_db: Option<&StateDbHandle>,
     args: &crate::cli::ResumeArgs,
 ) -> anyhow::Result<String> {
-    let model_providers = resume_lookup_model_providers(config, args);
-
     if args.last {
         let mut cursor = None;
         let mut cwd_filtered_out = false;
@@ -1789,13 +1596,11 @@ async fn resolve_resume_thread_id(
                         limit: Some(100),
                         sort_key: Some(ThreadSortKey::UpdatedAt),
                         sort_direction: None,
-                        model_providers: model_providers.clone(),
                         source_kinds: Some(all_thread_source_kinds()),
                         archived: Some(false),
                         parent_thread_id: None,
                         ancestor_thread_id: None,
                         cwd: None,
-                        use_state_db_only: None,
                         search_term: None,
                     },
                 },
@@ -1809,28 +1614,19 @@ async fn resolve_resume_thread_id(
                 args.all,
                 &mut cwd_filtered_out,
                 &mut ineligible_filtered_out,
-            )
-            .await?
-            {
+            ) {
                 return Ok(id);
             }
             let Some(next_cursor) = response.next_cursor else {
                 if cwd_filtered_out {
                     anyhow::bail!(
-                        "resumable sessions were found for model provider `{}`, but none match the current working directory `{}`; use --all to ignore the working-directory filter",
-                        config.model_provider_id,
+                        "resumable sessions were found, but none match the current working directory `{}`; use --all to ignore the working-directory filter",
                         config.cwd.display()
                     );
                 }
                 if ineligible_filtered_out {
                     anyhow::bail!(
-                        "no eligible resumable session found: spawned V2 workers do not accept direct user input"
-                    );
-                }
-                if has_resumable_thread_for_any_provider(client).await? {
-                    anyhow::bail!(
-                        "resumable sessions were found, but none match model provider `{}`",
-                        config.model_provider_id
+                        "no eligible resumable session found: spawned workers do not accept direct user input"
                     );
                 }
                 anyhow::bail!("no eligible resumable session found");
@@ -1847,33 +1643,19 @@ async fn resolve_resume_thread_id(
     }
     let mut cwd_filtered_out = false;
     if let Some(state_db) = state_db {
-        // SQLite owns explicit titles. It stores a canonicalized cwd (a verbatim path on Windows),
-        // so compare cwd after normalization like the other lookups instead of in SQL.
+        if !state_db.await_thread_index().await {
+            anyhow::bail!("thread index coverage is incomplete or unavailable");
+        }
         let titled_threads = state_db
-            .find_threads_by_exact_title(
-                session_id,
-                &[],
-                /*model_providers*/ None,
-                /*archived_only*/ false,
-            )
+            .find_threads_by_exact_title(session_id, &[], /*archived_only*/ false)
             .await?;
         for thread in titled_threads {
-            // A first-message fallback is not a name; let genuine legacy names
-            // resolve through the compatibility index below.
+            // A first-message fallback is not a thread name.
             if thread.thread_name() != Some(session_id) {
                 continue;
             }
             if args.all || cwds_match(config.cwd.as_path(), &thread.cwd) {
                 return Ok(thread.id.to_string());
-            }
-            cwd_filtered_out = true;
-        }
-        if let Some((_, session_meta)) =
-            find_thread_meta_by_name_str(&config.codex_home, session_id, Some(state_db.as_ref()))
-                .await?
-        {
-            if args.all || cwds_match(config.cwd.as_path(), &session_meta.meta.cwd) {
-                return Ok(session_meta.meta.id.to_string());
             }
             cwd_filtered_out = true;
         }
@@ -1891,13 +1673,11 @@ async fn resolve_resume_thread_id(
                     limit: Some(100),
                     sort_key: Some(ThreadSortKey::UpdatedAt),
                     sort_direction: None,
-                    model_providers: model_providers.clone(),
                     source_kinds: Some(all_thread_source_kinds()),
                     archived: Some(false),
                     parent_thread_id: None,
                     ancestor_thread_id: None,
                     cwd: None,
-                    use_state_db_only: None,
                     search_term: Some(session_id.to_string()),
                 },
             },
@@ -1924,58 +1704,6 @@ async fn resolve_resume_thread_id(
             anyhow::bail!("no resumable session named `{session_id}` found");
         };
         cursor = Some(next_cursor);
-    }
-}
-
-async fn has_resumable_thread_for_any_provider(
-    client: &InProcessAppServerClient,
-) -> anyhow::Result<bool> {
-    let mut cursor = None;
-    loop {
-        let response: ThreadListResponse = send_request_with_response(
-            client,
-            ClientRequest::ThreadList {
-                request_id: RequestId::Integer(0),
-                params: ThreadListParams {
-                    project_id: None,
-                    cursor,
-                    limit: Some(100),
-                    sort_key: Some(ThreadSortKey::UpdatedAt),
-                    sort_direction: None,
-                    model_providers: Some(Vec::new()),
-                    source_kinds: Some(all_thread_source_kinds()),
-                    archived: Some(false),
-                    parent_thread_id: None,
-                    ancestor_thread_id: None,
-                    cwd: None,
-                    use_state_db_only: None,
-                    search_term: None,
-                },
-            },
-            "thread/list",
-        )
-        .await
-        .map_err(anyhow::Error::msg)?;
-        for thread in response.data {
-            if resume_candidate_accepts_direct_input(&thread).await? {
-                return Ok(true);
-            }
-        }
-        let Some(next_cursor) = response.next_cursor else {
-            return Ok(false);
-        };
-        cursor = Some(next_cursor);
-    }
-}
-
-fn resume_lookup_model_providers(
-    config: &Config,
-    args: &crate::cli::ResumeArgs,
-) -> Option<Vec<String>> {
-    if args.last {
-        Some(vec![config.model_provider_id.clone()])
-    } else {
-        Some(Vec::new())
     }
 }
 
@@ -2106,45 +1834,12 @@ async fn handle_server_request(
             )
             .await
         }
-        ServerRequest::ChatgptAuthTokensRefresh { request_id, .. } => {
-            reject_server_request(
-                client,
-                request_id,
-                "account/chatgptAuthTokens/refresh",
-                "chatgpt auth token refresh is not supported in exec mode".to_string(),
-            )
-            .await
-        }
         ServerRequest::AttestationGenerate { request_id, .. } => {
             reject_server_request(
                 client,
                 request_id,
                 "attestation/generate",
                 "attestation generation is not supported in exec mode".to_string(),
-            )
-            .await
-        }
-        ServerRequest::ApplyPatchApproval { request_id, params } => {
-            reject_server_request(
-                client,
-                request_id,
-                "applyPatchApproval",
-                format!(
-                    "apply_patch approval is not supported in exec mode for thread `{}`",
-                    params.conversation_id
-                ),
-            )
-            .await
-        }
-        ServerRequest::ExecCommandApproval { request_id, params } => {
-            reject_server_request(
-                client,
-                request_id,
-                "execCommandApproval",
-                format!(
-                    "exec command approval is not supported in exec mode for thread `{}`",
-                    params.conversation_id
-                ),
             )
             .await
         }

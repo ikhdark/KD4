@@ -1,7 +1,7 @@
-use codex_app_server_protocol_types::DynamicToolCallOutputContentItem;
 use codex_app_server_protocol_types::DynamicToolCallResponse;
 use codex_core::CodexThread;
 use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as CoreDynamicToolCallOutputContentItem;
+use codex_protocol::dynamic_tools::DynamicToolOutcome;
 use codex_protocol::dynamic_tools::DynamicToolResponse as CoreDynamicToolResponse;
 use codex_protocol::protocol::Op;
 use std::sync::Arc;
@@ -16,31 +16,31 @@ pub(crate) async fn on_call_response(
     receiver: PendingClientRequest,
     conversation: Arc<CodexThread>,
 ) {
-    let response = receiver.await;
-    let response = match response {
+    let response = match receiver.await {
         Ok(Ok(value)) => decode_response(value),
         Ok(Err(err)) if is_turn_transition_server_request_error(&err) => return,
         Ok(Err(err)) => {
-            error!("request failed with client error: {err:?}");
-            fallback_response(&format!(
-                "dynamic tool client error (code {}); execution outcome unknown. Check the operation's state before retrying.",
-                err.code
-            ))
+            error!("request failed with client error code: {}", err.code);
+            DynamicToolOutcome::Unknown {
+                message: format!(
+                    "dynamic tool client error (code {}); execution outcome unknown. Check the operation's state before retrying.",
+                    err.code
+                ),
+            }
         }
         Err(err) => {
             error!("request failed: {err:?}");
-            fallback_response(
-                "dynamic tool reply lost; execution outcome unknown. Check the operation's state before retrying.",
-            )
+            DynamicToolOutcome::Unknown {
+                message: "dynamic tool reply lost; execution outcome unknown. Check the operation's state before retrying.".into(),
+            }
         }
     };
 
-    let core_response = into_core_response(response);
     if let Err(err) = conversation
         .submit(Op::DynamicToolResponse {
             turn_id,
             id: call_id.clone(),
-            response: core_response,
+            response,
         })
         .await
     {
@@ -62,29 +62,20 @@ fn into_core_response(response: DynamicToolCallResponse) -> CoreDynamicToolRespo
     }
 }
 
-fn decode_response(value: serde_json::Value) -> DynamicToolCallResponse {
+fn decode_response(value: serde_json::Value) -> DynamicToolOutcome {
     match serde_json::from_value::<DynamicToolCallResponse>(value) {
-        Ok(response) => response,
+        Ok(response) => DynamicToolOutcome::Completed(into_core_response(response)),
         Err(err) => {
-            error!("failed to deserialize DynamicToolCallResponse: {err}");
             // serde errors can embed arbitrary payload values. Expose location and
             // category without copying untrusted response contents into the error.
-            fallback_response(&format!(
+            let message = format!(
                 "dynamic tool response schema invalid ({:?}, line {}, column {}); execution outcome unknown",
                 err.classify(),
                 err.line(),
                 err.column()
-            ))
+            );
+            error!("{message}");
+            DynamicToolOutcome::Unknown { message }
         }
     }
 }
-
-fn fallback_response(message: &str) -> DynamicToolCallResponse {
-    DynamicToolCallResponse {
-        content_items: vec![DynamicToolCallOutputContentItem::InputText {
-            text: message.to_string(),
-        }],
-        success: false,
-    }
-}
-

@@ -10,15 +10,13 @@ use codex_tools::ToolSpec;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::ListMcpResourceTemplatesHandler;
+use super::list_mcp_resource_templates::list_resource_templates;
 use super::ListResourcesArgs;
 use super::ListResourcesPayload;
 use super::canonical_all_list_resources;
 use super::canonical_single_list_resources;
-use super::ensure_model_can_access_mcp_server;
 use super::execute_resource_call;
 use super::list_mcp_server_page;
-use super::model_can_access_mcp_server;
 use super::parse_args_with_default;
 use super::parse_arguments;
 use super::serialize_function_output;
@@ -110,9 +108,7 @@ impl ListMcpResourcesHandler {
             )));
         }
         if kind == ResourceListKind::Templates {
-            return ListMcpResourceTemplatesHandler
-                .handle_parsed_call(invocation, args, arguments)
-                .await;
+            return list_resource_templates(invocation, args, arguments).await;
         }
 
         let ToolInvocation {
@@ -146,7 +142,6 @@ impl ListMcpResourcesHandler {
             cancellation_token,
             async {
                 let (payload, canonical) = if let Some(server_name) = server.clone() {
-                    ensure_model_can_access_mcp_server(turn.as_ref(), &server_name)?;
                     let result = list_mcp_server_page(
                         cursor.clone(),
                         page_only,
@@ -187,9 +182,7 @@ impl ListMcpResourcesHandler {
                     (payload, canonical)
                 } else {
                     let collection = manager
-                        .list_all_resources(|server_name| {
-                            model_can_access_mcp_server(turn.as_ref(), server_name)
-                        })
+                        .list_all_resources(|_| true)
                         .await;
                     let canonical = canonical_all_list_resources(&collection)?;
                     let payload =

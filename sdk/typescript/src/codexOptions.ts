@@ -4,8 +4,6 @@ export type CodexConfigObject = { [key: string]: CodexConfigValue };
 
 export type CodexOptions = {
   codexPathOverride?: string;
-  baseUrl?: string;
-  apiKey?: string;
   /**
    * Additional `--config key=value` overrides to pass to the Codex CLI.
    *

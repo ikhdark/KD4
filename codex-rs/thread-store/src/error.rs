@@ -1,20 +1,8 @@
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::ThreadHistoryMode;
 use std::path::PathBuf;
 
 /// Result type returned by thread-store operations.
 pub type ThreadStoreResult<T> = Result<T, ThreadStoreError>;
-
-pub(crate) fn reject_paginated_history_mode(
-    history_mode: ThreadHistoryMode,
-) -> ThreadStoreResult<()> {
-    if matches!(history_mode, ThreadHistoryMode::Paginated) {
-        return Err(ThreadStoreError::Unsupported {
-            operation: "paginated_threads",
-        });
-    }
-    Ok(())
-}
 
 pub(crate) fn thread_store_io_error(err: std::io::Error) -> ThreadStoreError {
     ThreadStoreError::Internal {

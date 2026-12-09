@@ -30,7 +30,6 @@ const MAX_CHECKS: usize = 32;
 #[serde(deny_unknown_fields)]
 struct CheckInput {
     path: String,
-    environment_id: Option<String>,
     source_sha256: Option<String>,
     snapshot_id: Option<String>,
 }
@@ -77,9 +76,8 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
     fn spec(&self) -> ToolSpec {
         let fields = BTreeMap::from([
             ("path".into(), JsonSchema::string(Some("Original file path in the selected environment.".into()))),
-            ("environment_id".into(), JsonSchema::string(Some("Original execution environment; omit for the selected default.".into()))),
             ("source_sha256".into(), JsonSchema::string(Some("Whole raw-file SHA-256, 64 hex characters; not a rendered-text or decoded-representation hash. Mutually exclusive with snapshot_id.".into()))),
-            ("snapshot_id".into(), JsonSchema::string(Some("Exact snapshot_id returned by read_status for this path and environment. Missing history remains unknown.".into()))),
+            ("snapshot_id".into(), JsonSchema::string(Some("Exact snapshot_id returned by inspect_files/read_history for this path and environment. Missing history remains unknown.".into()))),
         ]);
         let mut properties = fields.clone();
         properties.insert("checks".into(), JsonSchema {
@@ -231,7 +229,6 @@ async fn check(
 ) -> Result<(), &'static str> {
     let environment = wait_for_tool_environment(
         &invocation.step_context.environments,
-        args.environment_id.as_deref(),
         &invocation.cancellation_token,
     )
     .await
@@ -279,7 +276,7 @@ async fn check(
     let key = (environment.environment_id.clone(), path.to_string());
     if !observations.contains_key(&key) {
         let check_started_at = chrono::Utc::now().to_rfc3339();
-        let checksum = checksum_source(invocation, &args.path, Some(&environment.environment_id))
+        let checksum = checksum_source(invocation, &args.path)
             .await
             .map_err(|failure| failure.reason);
         observations.insert(

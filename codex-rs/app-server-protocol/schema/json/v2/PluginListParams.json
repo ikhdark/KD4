@@ -28,7 +28,7 @@
       ]
     },
     "marketplaceKinds": {
-      "description": "Optional marketplace kind filter. When omitted, only local marketplaces are queried, plus the default remote catalog when enabled by feature flag.",
+      "description": "Optional marketplace kind filter. When omitted, only local marketplaces are queried, plus the default remote catalog when backend authentication is available.",
       "items": {
         "$ref": "#/definitions/PluginListMarketplaceKind"
       },

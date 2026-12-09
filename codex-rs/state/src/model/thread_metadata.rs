@@ -8,7 +8,6 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionSource;
 pub use codex_protocol::protocol::SortDirection;
-use codex_protocol::protocol::ThreadHistoryMode;
 pub use codex_protocol::protocol::ThreadRelationFilter;
 pub use codex_protocol::protocol::ThreadSortKey as SortKey;
 use codex_protocol::protocol::ThreadSource;
@@ -64,6 +63,10 @@ pub struct ThreadMetadata {
     pub id: ThreadId,
     /// Shared session identity, absent until recovered for legacy index rows.
     pub session_id: Option<SessionId>,
+    /// Immutable fork provenance from the canonical rollout header.
+    pub forked_from_id: Option<ThreadId>,
+    /// Original parent in the canonical header, distinct from the current graph edge.
+    pub rollout_parent_thread_id: Option<ThreadId>,
     /// Current incoming graph owner, distinct from immutable rollout provenance.
     pub current_parent_thread_id: Option<ThreadId>,
     /// The absolute rollout path on disk.
@@ -76,8 +79,6 @@ pub struct ThreadMetadata {
     pub recency_at: DateTime<Utc>,
     /// The session source (stringified enum).
     pub source: String,
-    /// Persisted thread history contract selected when this thread was created.
-    pub history_mode: ThreadHistoryMode,
     /// Optional analytics source classification for this thread.
     pub thread_source: Option<ThreadSource>,
     /// Optional random unique nickname assigned to an AgentControl-spawned sub-agent.
@@ -86,7 +87,7 @@ pub struct ThreadMetadata {
     pub agent_role: Option<String>,
     /// Optional canonical agent path assigned to an AgentControl-spawned sub-agent.
     pub agent_path: Option<String>,
-    /// The model provider identifier.
+    /// Provider attribution from recorded history; empty if unknown.
     pub model_provider: String,
     /// The latest observed model for the thread.
     pub model: Option<String>,
@@ -101,6 +102,8 @@ pub struct ThreadMetadata {
     /// Whether `title` is an explicit name, including an explicit empty-name clear.
     /// False preserves legacy fallback to the compatibility name index.
     pub title_is_explicit: bool,
+    /// Compatibility-index name, used only when SQLite has no authoritative name.
+    pub legacy_name: Option<String>,
     /// Best available user-facing preview for discovery and list display.
     pub preview: Option<String>,
     /// The sandbox policy (stringified enum).
@@ -128,6 +131,8 @@ pub struct ThreadMetadataBuilder {
     pub id: ThreadId,
     /// Canonical shared session identity when available in the rollout header.
     pub session_id: Option<SessionId>,
+    /// Immutable fork provenance from the canonical rollout header.
+    pub forked_from_id: Option<ThreadId>,
     /// The absolute rollout path on disk.
     pub rollout_path: PathBuf,
     /// The creation timestamp.
@@ -140,8 +145,6 @@ pub struct ThreadMetadataBuilder {
     pub source: SessionSource,
     /// The explicit parent thread identifier, if present.
     pub parent_thread_id: Option<ThreadId>,
-    /// Persisted thread history contract selected when this thread was created.
-    pub history_mode: ThreadHistoryMode,
     /// Optional analytics source classification for this thread.
     pub thread_source: Option<ThreadSource>,
     /// Optional random unique nickname assigned to the session.
@@ -150,7 +153,7 @@ pub struct ThreadMetadataBuilder {
     pub agent_role: Option<String>,
     /// Optional canonical agent path assigned to the session.
     pub agent_path: Option<String>,
-    /// The model provider identifier, if known.
+    /// Provider attribution from recorded history, if known.
     pub model_provider: Option<String>,
     /// The working directory for the thread.
     pub cwd: PathBuf,
@@ -181,13 +184,13 @@ impl ThreadMetadataBuilder {
         Self {
             id,
             session_id: None,
+            forked_from_id: None,
             rollout_path,
             created_at,
             updated_at: None,
             recency_at: None,
             source,
             parent_thread_id: None,
-            history_mode: ThreadHistoryMode::Legacy,
             thread_source: None,
             agent_nickname: None,
             agent_role: None,
@@ -205,7 +208,7 @@ impl ThreadMetadataBuilder {
     }
 
     /// Build canonical thread metadata, filling missing values from defaults.
-    pub fn build(&self, default_provider: &str) -> ThreadMetadata {
+    pub fn build(&self) -> ThreadMetadata {
         let source = crate::extract::enum_to_string(&self.source);
         let sandbox_policy = crate::extract::enum_to_string(&self.sandbox_policy);
         let approval_mode = crate::extract::enum_to_string(&self.approval_mode);
@@ -222,13 +225,14 @@ impl ThreadMetadataBuilder {
             project_id: None,
             id: self.id,
             session_id: self.session_id,
+            forked_from_id: self.forked_from_id,
+            rollout_parent_thread_id: self.parent_thread_id,
             current_parent_thread_id: None,
             rollout_path: self.rollout_path.clone(),
             created_at,
             updated_at,
             recency_at,
             source,
-            history_mode: self.history_mode,
             thread_source: self.thread_source.clone(),
             agent_nickname: self.agent_nickname.clone(),
             agent_role: self.agent_role.clone(),
@@ -236,16 +240,14 @@ impl ThreadMetadataBuilder {
                 .agent_path
                 .clone()
                 .or_else(|| self.source.get_agent_path().map(Into::into)),
-            model_provider: self
-                .model_provider
-                .clone()
-                .unwrap_or_else(|| default_provider.to_string()),
+            model_provider: self.model_provider.clone().unwrap_or_default(),
             model: None,
             reasoning_effort: None,
             cwd: self.cwd.clone(),
             cli_version: self.cli_version.clone().unwrap_or_default(),
             title: String::new(),
             title_is_explicit: false,
+            legacy_name: None,
             preview: None,
             sandbox_policy,
             approval_mode,
@@ -265,10 +267,13 @@ impl ThreadMetadata {
     /// Resolve a canonical name without confusing a derived first-message title with one.
     pub fn thread_name(&self) -> Option<&str> {
         let title = self.title.trim();
-        (!title.is_empty()
-            && (self.title_is_explicit
-                || self.first_user_message.as_deref().map(str::trim) != Some(title)))
-            .then_some(title)
+        if self.title_is_explicit {
+            return (!title.is_empty()).then_some(title);
+        }
+        if !title.is_empty() && self.first_user_message.as_deref().map(str::trim) != Some(title) {
+            return Some(title);
+        }
+        self.legacy_name.as_deref()
     }
 
     /// Preserve existing non-null Git fields when rollout-derived metadata is reconciled.
@@ -315,13 +320,14 @@ pub(crate) struct ThreadRow {
     project_id: Option<String>,
     id: String,
     session_id: Option<String>,
+    forked_from_id: Option<String>,
+    rollout_parent_thread_id: Option<String>,
     current_parent_thread_id: Option<String>,
     rollout_path: String,
     created_at: i64,
     updated_at: i64,
     recency_at: i64,
     source: String,
-    history_mode: String,
     thread_source: Option<String>,
     agent_nickname: Option<String>,
     agent_role: Option<String>,
@@ -333,6 +339,7 @@ pub(crate) struct ThreadRow {
     cli_version: String,
     title: String,
     title_is_explicit: bool,
+    legacy_name: Option<String>,
     preview: String,
     sandbox_policy: String,
     approval_mode: String,
@@ -349,13 +356,14 @@ impl ThreadRow {
         Ok(Self {
             id: row.try_get("id")?,
             session_id: row.try_get("session_id")?,
+            forked_from_id: row.try_get("forked_from_id")?,
+            rollout_parent_thread_id: row.try_get("rollout_parent_thread_id")?,
             current_parent_thread_id: row.try_get("current_parent_thread_id")?,
             rollout_path: row.try_get("rollout_path")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
             recency_at: row.try_get("recency_at")?,
             source: row.try_get("source")?,
-            history_mode: row.try_get("history_mode")?,
             thread_source: row.try_get("thread_source")?,
             agent_nickname: row.try_get("agent_nickname")?,
             agent_role: row.try_get("agent_role")?,
@@ -367,6 +375,7 @@ impl ThreadRow {
             cli_version: row.try_get("cli_version")?,
             title: row.try_get("title")?,
             title_is_explicit: row.try_get("title_is_explicit")?,
+            legacy_name: row.try_get("legacy_name")?,
             preview: row.try_get("preview")?,
             sandbox_policy: row.try_get("sandbox_policy")?,
             approval_mode: row.try_get("approval_mode")?,
@@ -388,13 +397,14 @@ impl TryFrom<ThreadRow> for ThreadMetadata {
         let ThreadRow {
             id,
             session_id,
+            forked_from_id,
+            rollout_parent_thread_id,
             current_parent_thread_id,
             rollout_path,
             created_at,
             updated_at,
             recency_at,
             source,
-            history_mode,
             thread_source,
             agent_nickname,
             agent_role,
@@ -406,6 +416,7 @@ impl TryFrom<ThreadRow> for ThreadMetadata {
             cli_version,
             title,
             title_is_explicit,
+            legacy_name,
             preview,
             sandbox_policy,
             approval_mode,
@@ -421,10 +432,11 @@ impl TryFrom<ThreadRow> for ThreadMetadata {
             .map(|thread_source| thread_source.parse())
             .transpose()
             .map_err(anyhow::Error::msg)?;
-        let history_mode = history_mode.parse().map_err(anyhow::Error::msg)?;
         Ok(Self {
             id: ThreadId::try_from(id)?,
             session_id: session_id.map(SessionId::try_from).transpose()?,
+            forked_from_id: forked_from_id.map(ThreadId::try_from).transpose()?,
+            rollout_parent_thread_id: rollout_parent_thread_id.map(ThreadId::try_from).transpose()?,
             current_parent_thread_id: current_parent_thread_id
                 .map(ThreadId::try_from)
                 .transpose()?,
@@ -433,7 +445,6 @@ impl TryFrom<ThreadRow> for ThreadMetadata {
             updated_at: epoch_millis_to_datetime(updated_at)?,
             recency_at: epoch_millis_to_datetime(recency_at)?,
             source,
-            history_mode,
             thread_source,
             agent_nickname,
             agent_role,
@@ -446,6 +457,7 @@ impl TryFrom<ThreadRow> for ThreadMetadata {
             cli_version,
             title,
             title_is_explicit,
+            legacy_name,
             preview: (!preview.is_empty()).then_some(preview),
             sandbox_policy,
             approval_mode,

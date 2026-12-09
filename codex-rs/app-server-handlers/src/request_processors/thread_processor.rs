@@ -48,7 +48,6 @@ use super::ResponseItem;
 use super::Result;
 use super::ResumedHistory;
 use super::RolloutItem;
-use super::SandboxMode;
 use super::SecondsFormat;
 use super::ServerNotification;
 use super::SessionConfiguredEvent;
@@ -62,13 +61,11 @@ use super::StoreGitInfoPatch;
 use super::StoreListItemsParams;
 use super::StoreListThreadsParams;
 use super::StoreListTurnsParams;
-use super::StoreReadThreadByRolloutPathParams;
 use super::StoreReadThreadParams;
 use super::StoreSearchThreadsParams;
 use super::StoreSortDirection;
 use super::StoreStoredTurnItemsView;
 use super::StoreStoredTurnStatus;
-use super::StoreThreadListStorageMode;
 use super::StoreThreadMetadataPatch;
 use super::StoreThreadRelationFilter;
 use super::StoreThreadSortKey;
@@ -133,6 +130,7 @@ use super::ThreadState;
 use super::ThreadStateManager;
 use super::ThreadStatus;
 use super::ThreadStore;
+use codex_thread_store::LocalThreadStore;
 use super::ThreadStoreError;
 use super::ThreadTurnsListParams;
 use super::ThreadTurnsListResponse;
@@ -146,7 +144,6 @@ use super::ThreadWatchManager;
 use super::TomlValue;
 use super::TrustLevel;
 use super::Turn;
-use super::TurnEnvironmentSelection;
 use super::TurnError;
 use super::TurnItemsView;
 use super::TurnStatus;
@@ -166,14 +163,12 @@ use super::resolve_root_git_project_for_trust;
 use super::resolve_runtime_workspace_roots;
 use super::resolve_thread_status;
 use super::retry_owned_thread_retirement;
-use super::resolve_turn_environment_selections;
 use super::send_thread_token_usage_update_to_connection;
 use super::set_thread_status_and_interrupt_stale_turns;
 use super::shutdown_idle_thread_for_resume;
 use super::source_kind_matches;
 use super::strip_user_message_prefix;
 use super::thread_response_active_permission_profile;
-use super::thread_response_sandbox_policy;
 use super::thread_started_notification;
 use super::truncate_rollout_after_turn_id;
 use super::wait_for_thread_shutdown;
@@ -190,16 +185,14 @@ use codex_app_server_protocol_types::ThreadCommandOutputReadResponse;
 use codex_app_server_protocol_types::ThreadCommandOutputReadStatus;
 use codex_app_server_protocol_types::ThreadErrorData;
 use codex_app_server_protocol_types::ThreadErrorReason;
-use codex_app_server_protocol_types::ThreadSelectedEnvironment;
 use codex_core::RetainedCommandOutputPage;
+use codex_core::config::PermissionProfileSnapshot;
 use codex_core::read_retained_command_output_page;
 use codex_extension_api::ExtensionDataInit;
-use codex_protocol::models::PermissionProfile;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettings;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettingsOverrideMask;
 use codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings;
-use codex_protocol::protocol::ThreadHistoryMode;
-use codex_protocol::protocol::TurnEnvironmentSelections;
 use codex_tools::validate_dynamic_tools;
 use futures::StreamExt as _;
 use std::collections::VecDeque;
@@ -215,17 +208,6 @@ const MAX_THREAD_RESUME_CONFIG_ATTEMPTS: usize = 3;
 const CODEX_TUI_CLIENT_NAME: &str = "codex-tui";
 const THREAD_ROLLBACK_DEPRECATION_SUMMARY: &str =
     "thread/rollback is deprecated and will be removed soon";
-
-async fn reuse_or_capture_fork_snapshot<T, F, Fut>(captured: Option<T>, capture: F) -> T
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
-    match captured {
-        Some(snapshot) => snapshot,
-        None => capture().await,
-    }
-}
 
 pub(super) fn thread_page_size(limit: Option<u32>) -> usize {
     limit
@@ -249,18 +231,6 @@ fn thread_store_sort_direction(sort_direction: SortDirection) -> StoreSortDirect
     }
 }
 
-pub(super) fn selected_thread_environment(
-    config_snapshot: &ThreadConfigSnapshot,
-) -> Option<ThreadSelectedEnvironment> {
-    config_snapshot
-        .environment_selections()
-        .first()
-        .map(|environment| ThreadSelectedEnvironment {
-            environment_id: environment.environment_id.clone(),
-            cwd: environment.cwd.clone(),
-        })
-}
-
 fn thread_background_terminal_from_core(
     terminal: codex_core::BackgroundTerminalInfo,
 ) -> ThreadBackgroundTerminal {
@@ -278,12 +248,10 @@ fn thread_background_terminal_from_core(
 
 struct ThreadListFilters {
     project_id: StoreClearableField<String>,
-    model_providers: Option<Vec<String>>,
     source_kinds: Option<Vec<ThreadSourceKind>>,
     archived: bool,
     cwd_filters: Option<Vec<PathBuf>>,
     search_term: Option<String>,
-    use_state_db_only: Option<bool>,
     relation_filter: Option<StoreThreadRelationFilter>,
 }
 
@@ -299,14 +267,6 @@ fn collect_resume_override_mismatches(
         mismatch_details.push(format!(
             "model requested={requested_model} active={}",
             config_snapshot.model
-        ));
-    }
-    if let Some(requested_provider) = request.model_provider.as_deref()
-        && requested_provider != config_snapshot.model_provider_id
-    {
-        mismatch_details.push(format!(
-            "model_provider requested={requested_provider} active={}",
-            config_snapshot.model_provider_id
         ));
     }
     if let Some(requested_service_tier) = request.service_tier.as_ref()
@@ -336,17 +296,9 @@ fn collect_resume_override_mismatches(
             ));
         }
     }
-    if let Some(requested_permission_profile) = request.permission_profile.as_ref()
-        && requested_permission_profile != &config_snapshot.permission_profile
-    {
+    if let Some(requested_permissions) = &request.permissions {
         mismatch_details.push(format!(
-            "permission_profile requested={requested_permission_profile:?} active={:?}",
-            config_snapshot.permission_profile
-        ));
-    }
-    if request.permissions.is_some() {
-        mismatch_details.push(format!(
-            "permissions override was provided and ignored while running; active={:?}",
+            "permissions override {requested_permissions:?} requires a cold resume; active={:?}",
             config_snapshot.active_permission_profile
         ));
     }
@@ -368,37 +320,12 @@ fn collect_resume_ignored_overrides(
     base_instructions_match: bool,
 ) -> Vec<&'static str> {
     let mut ignored = Vec::new();
-    // Desktop can resend legacy permission defaults when attaching to a live
-    // runtime. Keep its permissions and report them in ThreadResumeResponse.
-    // Only mismatches belong here: matching hints must not retire an idle cache.
+    // Desktop can resend legacy approval defaults when attaching to a live
+    // runtime. Only mismatches belong here: matching hints must not retire an idle cache.
     if let Some(requested_approval) = request.approval_policy.as_ref() {
         let active_approval: AskForApproval = config_snapshot.approval_policy.into();
         if requested_approval != &active_approval {
             ignored.push("approvalPolicy");
-        }
-    }
-    if request.permission_profile.is_none()
-        && let Some(requested_sandbox) = request.sandbox.as_ref()
-    {
-        let active_sandbox = config_snapshot.sandbox_policy();
-        let sandbox_matches = matches!(
-            (requested_sandbox, &active_sandbox),
-            (
-                SandboxMode::ReadOnly,
-                codex_protocol::protocol::SandboxPolicy::ReadOnly { .. }
-            ) | (
-                SandboxMode::WorkspaceWrite,
-                codex_protocol::protocol::SandboxPolicy::WorkspaceWrite { .. }
-            ) | (
-                SandboxMode::DangerFullAccess,
-                codex_protocol::protocol::SandboxPolicy::DangerFullAccess
-            ) | (
-                SandboxMode::DangerFullAccess,
-                codex_protocol::protocol::SandboxPolicy::ExternalSandbox { .. }
-            )
-        );
-        if !sandbox_matches {
-            ignored.push("sandbox");
         }
     }
     if request
@@ -422,16 +349,11 @@ fn collect_resume_ignored_overrides(
 }
 
 fn persisted_settings_fallback(stored_thread: &StoredThread) -> PersistedThreadSettings {
-    let environments = AbsolutePathBuf::from_absolute_path(&stored_thread.cwd)
-        .ok()
-        .map(|cwd| TurnEnvironmentSelections::new(cwd, Vec::new()));
     PersistedThreadSettings {
         model: stored_thread.model.clone(),
-        model_provider_id: (!stored_thread.model_provider.is_empty())
-            .then(|| stored_thread.model_provider.clone()),
         approval_policy: Some(stored_thread.approval_mode),
         permission_profile: Some(stored_thread.permission_profile.clone()),
-        environments,
+        cwd: AbsolutePathBuf::from_absolute_path(&stored_thread.cwd).ok(),
         reasoning_effort: stored_thread.reasoning_effort.clone().map(Some),
         ..Default::default()
     }
@@ -468,17 +390,11 @@ fn persisted_settings_override_mask(
     // Startup -c values are explicit too. Replaying a saved backend or effort
     // must not override settings already selected by the current invocation.
     let has_override = |key| raw_override_contains(request_overrides, cli_overrides, key);
-    let permission_override = typesafe_overrides.permission_profile.is_some()
-        || typesafe_overrides.default_permissions.is_some()
-        || typesafe_overrides.sandbox_mode.is_some()
-        || has_override("permission_profile")
+    let permission_override = typesafe_overrides.default_permissions.is_some()
         || has_override("default_permissions")
-        || has_override("permissions")
-        || has_override("sandbox_mode");
+        || has_override("permissions");
     PersistedThreadSettingsOverrideMask {
         model: typesafe_overrides.model.is_some() || has_override("model"),
-        model_provider_id: typesafe_overrides.model_provider.is_some()
-            || has_override("model_provider"),
         service_tier: typesafe_overrides.service_tier.is_some() || has_override("service_tier"),
         developer_instructions: typesafe_overrides.developer_instructions.is_some()
             || has_override("developer_instructions"),
@@ -486,31 +402,20 @@ fn persisted_settings_override_mask(
             || has_override("approval_policy"),
         permission_profile: permission_override,
         active_permission_profile: permission_override,
-        environments: typesafe_overrides.cwd.is_some() || has_override("cwd"),
+        cwd: typesafe_overrides.cwd.is_some() || has_override("cwd"),
         workspace_roots: typesafe_overrides.workspace_roots.is_some()
             || has_override("workspace_roots"),
         profile_workspace_roots: permission_override,
-        sandbox_policy: permission_override,
-        windows_sandbox_level: has_override("windows.sandbox")
-            || has_override("windows")
-            || has_override("features.elevated_windows_sandbox")
-            || has_override("features.experimental_windows_sandbox")
-            || has_override("features.enable_experimental_windows_sandbox"),
+        windows_sandbox_level: has_override("windows.sandbox") || has_override("windows"),
         reasoning_effort: has_override("model_reasoning_effort"),
         reasoning_summary: has_override("model_reasoning_summary"),
         personality: typesafe_overrides.personality.is_some() || has_override("personality"),
-        collaboration_mode: has_override("collaboration_mode"),
     }
 }
 
-/// Config loading validates approval and permissions against requirements
-/// before persisted settings are reconstructed. Seed that load with the
-/// thread's saved approval/permission state when the request and startup CLI
-/// did not override them, so a configured default that requirements now reject
-/// cannot block resuming or forking a thread whose saved state is valid.
-/// Explicit overrides keep precedence, and reconstruction still applies and
-/// revalidates the complete saved state afterwards.
-fn seed_persisted_permission_overrides(
+/// Config loading validates approval requirements before reconstruction. Seed it
+/// from saved state only when the current invocation did not override approval.
+fn seed_persisted_approval_policy(
     typesafe_overrides: &mut ConfigOverrides,
     settings: &PersistedThreadSettings,
     explicit_overrides: &PersistedThreadSettingsOverrideMask,
@@ -520,11 +425,30 @@ fn seed_persisted_permission_overrides(
     {
         typesafe_overrides.approval_policy = Some(approval_policy);
     }
-    if !explicit_overrides.permission_profile
-        && let Some(permission_profile) = settings.permission_profile.as_ref()
-    {
-        typesafe_overrides.permission_profile = Some(permission_profile.clone());
+}
+
+/// Load config with the previously resolved policy unless the current
+/// invocation selected permissions explicitly. The persisted name and its
+/// policy were captured together; do not resolve the name against today's
+/// config. Session reconstruction still applies the complete saved state.
+fn persisted_permission_profile_for_config(
+    settings: &PersistedThreadSettings,
+    explicit_overrides: &PersistedThreadSettingsOverrideMask,
+) -> Option<PermissionProfileSnapshot> {
+    if explicit_overrides.permission_profile {
+        return None;
     }
+    let permission_profile = settings.permission_profile.clone()?;
+    Some(match settings.active_permission_profile.clone().flatten() {
+        Some(active_permission_profile) => {
+            PermissionProfileSnapshot::active_with_profile_workspace_roots(
+                permission_profile,
+                active_permission_profile,
+                settings.profile_workspace_roots.clone().unwrap_or_default(),
+            )
+        }
+        None => PermissionProfileSnapshot::legacy(permission_profile),
+    })
 }
 
 fn normalize_thread_list_cwd_filters(
@@ -574,7 +498,7 @@ pub(crate) struct ThreadRequestProcessor {
     pub(super) outgoing: Arc<OutgoingMessageSender>,
     pub(super) config: Arc<Config>,
     pub(super) config_manager: ConfigManager,
-    pub(super) thread_store: Arc<dyn ThreadStore>,
+    pub(super) thread_store: Arc<LocalThreadStore>,
     pub(super) pending_thread_unloads: Arc<PendingThreadUnloads>,
     pub(crate) thread_state_manager: ThreadStateManager,
     pub(crate) thread_watch_manager: ThreadWatchManager,
@@ -743,7 +667,7 @@ impl ThreadRequestProcessor {
         outgoing: Arc<OutgoingMessageSender>,
         config: Arc<Config>,
         config_manager: ConfigManager,
-        thread_store: Arc<dyn ThreadStore>,
+        thread_store: Arc<LocalThreadStore>,
         pending_thread_unloads: Arc<PendingThreadUnloads>,
         thread_state_manager: ThreadStateManager,
         thread_watch_manager: ThreadWatchManager,
@@ -1180,8 +1104,6 @@ impl ThreadRequestProcessor {
             pending_thread_unloads: Arc::clone(&self.pending_thread_unloads),
             thread_watch_manager: self.thread_watch_manager.clone(),
             thread_list_state_permit: self.thread_list_state_permit.clone(),
-            fallback_model_provider: self.config.model_provider_id.clone(),
-            codex_home: self.config.codex_home.to_path_buf(),
             skills_watcher: Arc::clone(&self.skills_watcher),
         }
     }
@@ -1244,14 +1166,10 @@ impl ThreadRequestProcessor {
     ) -> Result<(), JSONRPCErrorError> {
         let ThreadStartParams {
             model,
-            model_provider,
-            allow_provider_model_fallback,
             service_tier,
             cwd,
             runtime_workspace_roots,
             approval_policy,
-            sandbox,
-            permission_profile,
             permissions,
             config,
             service_name,
@@ -1261,32 +1179,10 @@ impl ThreadRequestProcessor {
             selected_capability_roots,
             experimental_raw_events,
             personality,
-            ephemeral,
-            history_mode,
             session_start_source,
             thread_source,
             project_id,
-            environments,
         } = params;
-        // Paginated API reads work with legacy rollouts, but the local store cannot
-        // persist the paginated history contract yet. Select its supported mode
-        // before startup so the writer, live session, and response all agree.
-        let history_mode = match history_mode {
-            Some(ThreadHistoryMode::Paginated)
-                if self
-                    .thread_store
-                    .as_any()
-                    .is::<codex_thread_store::LocalThreadStore>() =>
-            {
-                Some(self.thread_store.default_history_mode())
-            }
-            mode => mode,
-        };
-        if permissions.is_some() && (sandbox.is_some() || permission_profile.is_some()) {
-            return Err(invalid_request(
-                "`permissions` cannot be combined with `sandbox` or `permissionProfile`",
-            ));
-        }
         if let Some(id) = project_id.as_ref() {
             if id.is_empty() {
                 return Err(invalid_request("projectId must not be empty"));
@@ -1305,24 +1201,18 @@ impl ThreadRequestProcessor {
                 return Err(invalid_request(format!("project not found: {id}")));
             }
         }
-        let environment_selections =
-            resolve_turn_environment_selections(self.thread_manager.as_ref(), environments)?;
         let runtime_workspace_roots = runtime_workspace_roots.map(resolve_runtime_workspace_roots);
-        let mut typesafe_overrides = self.build_thread_config_overrides(
+        let typesafe_overrides = self.build_thread_config_overrides(
             model,
-            model_provider,
             service_tier,
             cwd,
             runtime_workspace_roots,
             approval_policy,
-            sandbox,
-            permission_profile,
             permissions,
             base_instructions,
             developer_instructions,
             personality,
         );
-        typesafe_overrides.ephemeral = ephemeral;
         let listener_task_context = self.listener_task_context();
         let request_trace = request_context.request_trace();
         let config_manager = self.config_manager.clone();
@@ -1346,13 +1236,10 @@ impl ThreadRequestProcessor {
                     typesafe_overrides.clone(),
                     dynamic_tools.clone(),
                     selected_capability_roots.clone(),
-                    history_mode,
                     session_start_source,
                     thread_source.clone(),
                     project_id.clone(),
-                    environment_selections.clone(),
                     service_name.clone(),
-                    allow_provider_model_fallback,
                     experimental_raw_events,
                     request_trace.clone(),
                     Arc::clone(&initial_config_warnings),
@@ -1458,7 +1345,7 @@ impl ThreadRequestProcessor {
     #[allow(clippy::too_many_arguments)]
     async fn thread_start_task(
         listener_task_context: ListenerTaskContext,
-        thread_store: Arc<dyn ThreadStore>,
+        thread_store: Arc<LocalThreadStore>,
         config_manager: ConfigManager,
         request_id: ConnectionRequestId,
         app_server_client_name: Option<String>,
@@ -1468,13 +1355,10 @@ impl ThreadRequestProcessor {
         typesafe_overrides: ConfigOverrides,
         dynamic_tools: Option<Vec<DynamicToolSpec>>,
         selected_capability_roots: Vec<SelectedCapabilityRoot>,
-        history_mode: Option<ThreadHistoryMode>,
         session_start_source: Option<codex_app_server_protocol_types::ThreadStartSource>,
         thread_source: Option<codex_protocol::protocol::ThreadSource>,
         project_id: Option<String>,
-        environments: Option<Vec<TurnEnvironmentSelection>>,
         service_name: Option<String>,
-        allow_provider_model_fallback: bool,
         experimental_raw_events: bool,
         request_trace: Option<W3cTraceContext>,
         initial_config_warnings: Arc<Vec<ConfigWarningNotification>>,
@@ -1584,11 +1468,6 @@ impl ThreadRequestProcessor {
         }
 
         phases.mark("execpolicy");
-        let environments = environments.unwrap_or_else(|| {
-            listener_task_context
-                .thread_manager
-                .default_environment_selections(&config.cwd)
-        });
         // Count callable functions rather than top-level namespace containers.
         let dynamic_tool_count: usize = dynamic_tools
             .iter()
@@ -1617,7 +1496,6 @@ impl ThreadRequestProcessor {
             .register_thread_config(
                 &config,
                 listener_task_context.thread_manager.as_ref(),
-                &environments,
             )
             .await
             .unwrap_or_else(|err| {
@@ -1659,7 +1537,6 @@ impl ThreadRequestProcessor {
                 .thread_manager
                 .start_thread_with_options(StartThreadOptions {
                     config,
-                    allow_provider_model_fallback,
                     initial_history: match session_start_source
                         .unwrap_or(codex_app_server_protocol_types::ThreadStartSource::Startup)
                     {
@@ -1670,13 +1547,11 @@ impl ThreadRequestProcessor {
                             InitialHistory::Cleared
                         }
                     },
-                    history_mode,
                     session_source: None,
                     thread_source,
                     dynamic_tools,
                     metrics_service_name: service_name,
                     parent_trace: request_trace,
-                    environments,
                     thread_extension_init,
                     supports_openai_form_elicitation,
                 })
@@ -1717,9 +1592,7 @@ impl ThreadRequestProcessor {
         );
 
         let setup_result = async {
-            if session_configured.rollout_path.is_some()
-                && let Some(id) = project_id.as_ref()
-            {
+            if let Some(id) = project_id.as_ref() {
                 listener_task_context
                     .thread_manager
                     .update_thread_metadata(
@@ -1786,14 +1659,6 @@ impl ThreadRequestProcessor {
                 .register_dynamic_tool_owner(thread_id, request_id.connection_id)
                 .await;
         }
-        if session_configured.rollout_path.is_none()
-            && let Some(id) = project_id.as_ref()
-        {
-            listener_task_context
-                .thread_state_manager
-                .set_volatile_project(thread_id, &thread, id.clone())
-                .await;
-        }
         let instruction_sources = thread.legacy_instruction_sources().await;
         let config_snapshot = thread
             .config_snapshot()
@@ -1832,11 +1697,6 @@ impl ThreadRequestProcessor {
             /*has_in_progress_turn*/ false,
         );
 
-        let sandbox = thread_response_sandbox_policy(
-            &config_snapshot.permission_profile,
-            config_snapshot.cwd().as_path(),
-        );
-        let selected_environment = selected_thread_environment(&config_snapshot);
         let cwd = config_snapshot.cwd().clone();
         let active_permission_profile =
             thread_response_active_permission_profile(config_snapshot.active_permission_profile);
@@ -1847,16 +1707,14 @@ impl ThreadRequestProcessor {
         let response = ThreadStartResponse {
             thread,
             model: config_snapshot.model,
-            model_provider: config_snapshot.model_provider_id,
+            model_provider: OPENAI_PROVIDER_ID.to_string(),
             service_tier: config_snapshot.service_tier,
             cwd,
-            selected_environment,
             runtime_workspace_roots: config_snapshot.workspace_roots,
             instruction_sources,
             approval_policy: config_snapshot.approval_policy.into(),
             approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
-            sandbox,
-            permission_profile: Some(permission_profile),
+            permission_profile,
             active_permission_profile,
             reasoning_effort: config_snapshot.reasoning_effort,
         };
@@ -1894,34 +1752,23 @@ impl ThreadRequestProcessor {
     fn build_thread_config_overrides(
         &self,
         model: Option<String>,
-        model_provider: Option<String>,
         service_tier: Option<Option<String>>,
         cwd: Option<String>,
         runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
         approval_policy: Option<codex_app_server_protocol_types::AskForApproval>,
-        sandbox: Option<SandboxMode>,
-        permission_profile: Option<PermissionProfile>,
         permissions: Option<String>,
         base_instructions: Option<String>,
         developer_instructions: Option<String>,
         personality: Option<Personality>,
     ) -> ConfigOverrides {
-        let sandbox_mode = if permission_profile.is_some() {
-            None
-        } else {
-            sandbox.map(SandboxMode::to_core)
-        };
         ConfigOverrides {
             model,
-            model_provider,
             service_tier,
             cwd: cwd.map(PathBuf::from),
             workspace_roots: runtime_workspace_roots,
             default_permissions: permissions,
-            permission_profile,
             approval_policy: approval_policy
                 .map(codex_app_server_protocol_types::AskForApproval::to_core),
-            sandbox_mode,
             base_instructions,
             developer_instructions,
             personality,
@@ -2047,20 +1894,6 @@ impl ThreadRequestProcessor {
             return Err(error);
         }
         Ok(ThreadArchiveResponse {})
-    }
-
-    pub(super) async fn state_db_spawn_subtree_thread_ids(
-        &self,
-        thread_id: ThreadId,
-    ) -> Result<Vec<ThreadId>, JSONRPCErrorError> {
-        self.thread_manager
-            .list_agent_subtree_thread_ids(thread_id)
-            .await
-            .map_err(|err| {
-                internal_error(format!(
-                    "failed to list spawned descendants for thread id {thread_id}: {err}"
-                ))
-            })
     }
 
     pub(crate) async fn thread_increment_elicitation(
@@ -2292,7 +2125,6 @@ impl ThreadRequestProcessor {
             .map_err(|error| internal_error(format!("thread metadata update task failed: {error}")))??;
         let (mut thread, _) = thread_from_stored_thread(
             updated_thread,
-            self.config.model_provider_id.as_str(),
             &self.config.cwd,
         );
         if let Ok(loaded_thread) = self.thread_manager.get_thread(thread_uuid).await {
@@ -2337,14 +2169,13 @@ impl ThreadRequestProcessor {
         &self,
         thread_id: ThreadId,
     ) -> Result<(ThreadUnarchiveResponse, String), JSONRPCErrorError> {
-        let fallback_provider = self.config.model_provider_id.clone();
         let stored_thread = self
             .thread_store
             .unarchive_thread(StoreArchiveThreadParams { thread_id })
             .await
             .map_err(|err| thread_store_archive_error("unarchive", err))?;
         let (mut thread, _) =
-            thread_from_stored_thread(stored_thread, fallback_provider.as_str(), &self.config.cwd);
+            thread_from_stored_thread(stored_thread, &self.config.cwd);
 
         thread.status = resolve_thread_status(
             self.thread_watch_manager
@@ -2485,11 +2316,8 @@ impl ThreadRequestProcessor {
         }
         let (_, thread) = self.load_thread(&thread_id).await?;
         match thread.primary_environment_has_shell().await {
-            None => return Err(internal_error("thread has no selected environment")),
-            Some(false) => {
-                return Err(internal_error(
-                    "shell is unavailable in the selected environment",
-                ));
+            None | Some(false) => {
+                return Err(internal_error("local shell is unavailable for this thread"));
             }
             Some(true) => {}
         }
@@ -2526,12 +2354,10 @@ impl ThreadRequestProcessor {
             limit,
             sort_key,
             sort_direction,
-            model_providers,
             source_kinds,
             archived,
             project_id,
             cwd,
-            use_state_db_only,
             search_term,
             parent_thread_id,
             ancestor_thread_id,
@@ -2555,11 +2381,6 @@ impl ThreadRequestProcessor {
                 Err(err) => return Err(internal_error(format!("failed to read project: {err}"))),
             }
         }
-        if project_id.is_some() && use_state_db_only == Some(false) {
-            return Err(invalid_request(
-                "project-filtered thread listing requires state DB storage",
-            ));
-        }
         let cwd_filters = normalize_thread_list_cwd_filters(cwd)?;
         let relation_filter = match (parent_thread_id, ancestor_thread_id) {
             (Some(_), Some(_)) => {
@@ -2577,11 +2398,6 @@ impl ThreadRequestProcessor {
             )),
             (None, None) => None,
         };
-        if relation_filter.is_some() && use_state_db_only == Some(false) {
-            return Err(invalid_request(
-                "relationship-filtered thread listing does not support scan-and-repair storage",
-            ));
-        }
 
         let requested_page_size = thread_page_size(limit);
         let store_sort_key = thread_store_sort_key(sort_key);
@@ -2594,24 +2410,20 @@ impl ThreadRequestProcessor {
                 sort_direction,
                 ThreadListFilters {
                     project_id,
-                    model_providers,
                     source_kinds,
                     archived: archived.unwrap_or(false),
                     cwd_filters,
                     search_term,
-                    use_state_db_only,
                     relation_filter,
                 },
                 diagnostic_operation,
             )
             .await?;
         let mut threads = Vec::with_capacity(stored_threads.len());
-        let fallback_provider = self.config.model_provider_id.clone();
 
         for stored_thread in stored_threads {
             let (thread, _) = thread_from_stored_thread(
                 stored_thread,
-                fallback_provider.as_str(),
                 &self.config.cwd,
             );
             threads.push(thread);
@@ -2722,13 +2534,11 @@ impl ThreadRequestProcessor {
 
         let backwards_cursor = search_results.first()
             .and_then(|result| result.backwards_cursor.clone());
-        let fallback_provider = self.config.model_provider_id.clone();
         let mut threads = Vec::with_capacity(search_results.len());
         let mut snippets = Vec::with_capacity(search_results.len());
         for result in search_results {
             let (thread, _) = thread_from_stored_thread(
                 result.thread,
-                fallback_provider.as_str(),
                 &self.config.cwd,
             );
             threads.push(thread);
@@ -3087,7 +2897,6 @@ impl ThreadRequestProcessor {
         thread_id: ThreadId,
         include_turns: bool,
     ) -> Result<Option<Thread>, ThreadReadViewError> {
-        let fallback_provider = self.config.model_provider_id.as_str();
         match self
             .thread_store
             .read_thread(StoreReadThreadParams {
@@ -3099,7 +2908,7 @@ impl ThreadRequestProcessor {
         {
             Ok(stored_thread) => {
                 let (mut thread, history) =
-                    thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd);
+                    thread_from_stored_thread(stored_thread, &self.config.cwd);
                 if include_turns && let Some(history) = history {
                     thread.turns = project_thread_read_turns(history.items).await?;
                 }
@@ -3138,12 +2947,6 @@ impl ThreadRequestProcessor {
         persisted_thread: Option<Thread>,
     ) -> Result<Thread, ThreadReadViewError> {
         let config_snapshot = loaded_thread.config_snapshot().await;
-        if include_turns && config_snapshot.ephemeral {
-            return Err(ThreadReadViewError::ClassifiedInvalidRequest {
-                message: "ephemeral threads do not support includeTurns".to_string(),
-                reason: ThreadErrorReason::EphemeralTurnsUnavailable,
-            });
-        }
         let fallback_thread =
             build_thread_from_loaded_snapshot(thread_id, &config_snapshot, loaded_thread);
         let has_persisted_metadata = persisted_thread.is_some();
@@ -3152,7 +2955,6 @@ impl ThreadRequestProcessor {
                 thread.path = fallback_thread.path.clone();
             }
             thread.session_id.clone_from(&fallback_thread.session_id);
-            thread.ephemeral = fallback_thread.ephemeral;
             thread
         } else {
             fallback_thread
@@ -3163,12 +2965,6 @@ impl ThreadRequestProcessor {
         }
         self.apply_thread_read_store_fields(thread_id, &mut thread, include_turns, loaded_thread)
             .await?;
-        if config_snapshot.ephemeral {
-            thread.project_id = self
-                .thread_state_manager
-                .volatile_project(thread_id, loaded_thread)
-                .await;
-        }
         Ok(thread)
     }
 
@@ -3274,8 +3070,7 @@ impl ThreadRequestProcessor {
                                     StoreStoredTurnItemsView::Full => TurnItemsView::Full,
                                 },
                                 status: match stored.status {
-                                    StoreStoredTurnStatus::Imported
-                                    | StoreStoredTurnStatus::Completed => TurnStatus::Completed,
+                                    StoreStoredTurnStatus::Completed => TurnStatus::Completed,
                                     StoreStoredTurnStatus::Interrupted => TurnStatus::Interrupted,
                                     StoreStoredTurnStatus::Failed => TurnStatus::Failed,
                                     StoreStoredTurnStatus::InProgress => TurnStatus::InProgress,
@@ -3311,7 +3106,7 @@ impl ThreadRequestProcessor {
                 }
                 Err(ThreadStoreError::Unsupported { .. }) => {}
                 // Store absence of a loaded thread means its rollout is not
-                // materialized (or it is ephemeral); the live history path below
+                // materialized; the live history path below
                 // classifies that instead of reporting the thread as missing.
                 Err(ThreadStoreError::ThreadNotFound {
                     thread_id: missing_thread_id,
@@ -3775,14 +3570,6 @@ impl ThreadRequestProcessor {
                 message: format!("thread not loaded: {thread_id}"),
                 reason: ThreadErrorReason::NotLoaded,
             })?;
-        let config_snapshot = thread.config_snapshot().await;
-        if config_snapshot.ephemeral {
-            return Err(ThreadReadViewError::ClassifiedInvalidRequest {
-                message: format!("ephemeral threads do not support {operation}"),
-                reason: ThreadErrorReason::EphemeralTurnsUnavailable,
-            });
-        }
-
         thread
             .load_history(/*include_archived*/ true)
             .await
@@ -4077,19 +3864,6 @@ impl ThreadRequestProcessor {
             });
         }
 
-        if params.permissions.is_some()
-            && (params.sandbox.is_some() || params.permission_profile.is_some())
-        {
-            self.outgoing
-                .send_error(
-                    request_id,
-                    invalid_request(
-                        "`permissions` cannot be combined with `sandbox` or `permissionProfile`",
-                    ),
-                )
-                .await;
-            return Ok(());
-        }
         // Use the outer queue's identity for the inner resume admission.
         // Preserve the existing path validation even if a loaded explicit ID
         // takes precedence; each subsequent read still verifies its own source.
@@ -4139,13 +3913,10 @@ impl ThreadRequestProcessor {
             history,
             path,
             model,
-            model_provider,
             service_tier,
             cwd,
             runtime_workspace_roots,
             approval_policy,
-            sandbox,
-            permission_profile,
             permissions,
             config: request_overrides,
             base_instructions,
@@ -4187,20 +3958,17 @@ impl ThreadRequestProcessor {
             persisted_fallback.clone(),
         );
         let history_cwd = reduced_settings
-            .environments
+            .cwd
             .as_ref()
-            .map(|environments| environments.legacy_fallback_cwd.to_path_buf())
+            .map(AbsolutePathBuf::to_path_buf)
             .or_else(|| thread_history.session_cwd());
         let runtime_workspace_roots = runtime_workspace_roots.map(resolve_runtime_workspace_roots);
         let mut typesafe_overrides = self.build_thread_config_overrides(
             model,
-            model_provider,
             service_tier,
             cwd,
             runtime_workspace_roots,
             approval_policy,
-            sandbox,
-            permission_profile,
             permissions,
             base_instructions,
             developer_instructions,
@@ -4211,7 +3979,7 @@ impl ThreadRequestProcessor {
             &typesafe_overrides,
             &self.config_manager.current_cli_overrides(),
         );
-        seed_persisted_permission_overrides(
+        seed_persisted_approval_policy(
             &mut typesafe_overrides,
             &reduced_settings,
             &explicit_overrides,
@@ -4222,7 +3990,12 @@ impl ThreadRequestProcessor {
         let policy_generation = self.config_manager.policy_generation();
         let config = self
             .config_manager
-            .load_for_cwd(request_overrides, typesafe_overrides, history_cwd)
+            .load_for_cwd_with_persisted_permissions(
+                request_overrides,
+                typesafe_overrides,
+                history_cwd,
+                persisted_permission_profile_for_config(&reduced_settings, &explicit_overrides),
+            )
             .await
             .map_config_load_error();
         finish_resume_phase(config_phase, if config.is_ok() { "loaded" } else { "error" });
@@ -4462,11 +4235,6 @@ impl ThreadRequestProcessor {
                 );
                 self.thread_watch_manager.upsert_thread(&thread).await;
                 let config_snapshot = codex_thread.config_snapshot().await;
-                let sandbox = thread_response_sandbox_policy(
-                    &config_snapshot.permission_profile,
-                    config_snapshot.cwd().as_path(),
-                );
-                let selected_environment = selected_thread_environment(&config_snapshot);
                 let active_permission_profile = thread_response_active_permission_profile(
                     config_snapshot.active_permission_profile,
                 );
@@ -4512,16 +4280,14 @@ impl ThreadRequestProcessor {
                 let response = ThreadResumeResponse {
                     thread,
                     model: session_configured.model,
-                    model_provider: session_configured.model_provider_id,
+                    model_provider: OPENAI_PROVIDER_ID.to_string(),
                     service_tier: session_configured.service_tier,
                     cwd: session_configured.cwd,
-                    selected_environment,
                     runtime_workspace_roots: config_snapshot.workspace_roots,
                     instruction_sources,
                     approval_policy: session_configured.approval_policy.into(),
                     approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
-                    sandbox,
-                    permission_profile: Some(permission_profile),
+                    permission_profile,
                     active_permission_profile,
                     reasoning_effort: session_configured.reasoning_effort,
                     initial_turns_page: initial_turns_page.map(omit_initial_turn_timing),
@@ -4663,18 +4429,10 @@ impl ThreadRequestProcessor {
                 .as_ref()
                 .or(source_thread.rollout_path.as_ref());
             if let (Some(requested_path), Some(active_path)) = (params.path.as_ref(), active_path) {
-                let matches = if self
-                    .thread_store
-                    .as_any()
-                    .is::<codex_thread_store::LocalThreadStore>()
-                {
-                    path_utils::paths_match_after_normalization(
-                        codex_rollout::plain_rollout_path(requested_path),
-                        codex_rollout::plain_rollout_path(active_path),
-                    )
-                } else {
-                    path_utils::paths_match_after_normalization(requested_path, active_path)
-                };
+                let matches = path_utils::paths_match_after_normalization(
+                    codex_rollout::plain_rollout_path(requested_path),
+                    codex_rollout::plain_rollout_path(active_path),
+                );
                 if !matches {
                     return Err(invalid_request(format!(
                         "cannot resume running thread {existing_thread_id} with stale path: requested `{}`, active `{}`",
@@ -4739,14 +4497,14 @@ impl ThreadRequestProcessor {
                         mismatch_details.join("; ")
                     )));
                 }
-                // Desktop can resend legacy permission hints, config and instructions
+                // Desktop can resend legacy approval hints, config and instructions
                 // when attaching. These do not replace the live configuration.
                 // Rejoin without mutating or interrupting the loaded session; cold
                 // resume above still applies them when it is safe to replace it.
                 warn!(
                     thread_id = %existing_thread_id,
                     ignored_overrides = ?ignored_overrides,
-                    "rejoining loaded thread without applying legacy permission, config or instruction overrides"
+                    "rejoining loaded thread without applying legacy approval, config or instruction overrides"
                 );
             }
             let thread_state = self
@@ -4768,7 +4526,6 @@ impl ThreadRequestProcessor {
 
             let mut thread_summary = self.stored_thread_to_api_thread(
                 source_thread,
-                config_snapshot.model_provider_id.as_str(),
                 /*include_turns*/ false,
             );
             thread_summary.session_id = existing_thread.session_configured().session_id.to_string();
@@ -4891,11 +4648,11 @@ impl ThreadRequestProcessor {
     ) -> Result<StoredThread, JSONRPCErrorError> {
         let result = if let Some(path) = path {
             self.thread_store
-                .read_thread_by_rollout_path(StoreReadThreadByRolloutPathParams {
-                    rollout_path: path.clone(),
-                    include_archived: true,
+                .read_thread_by_rollout_path(
+                    path.clone(),
+                    /*include_archived*/ true,
                     include_history,
-                })
+                )
                 .await
         } else {
             let existing_thread_id = thread_id.required()?;
@@ -4911,27 +4668,21 @@ impl ThreadRequestProcessor {
             Err(ThreadStoreError::ThreadNotFound { thread_id })
                 if self.thread_manager.get_thread(thread_id).await.is_ok() =>
             {
-                if self.thread_store.as_any().is::<codex_thread_store::LocalThreadStore>()
-                    && let Ok(live_thread) = self.thread_manager.get_thread(thread_id).await
-                    && !live_thread.config_snapshot().await.ephemeral
-                {
-                    // Explicit reattachment needs an authoritative history snapshot even
-                    // before the first turn. Settle the existing writer, never create a
-                    // replacement runtime or synthesize empty history on a failed read.
-                    // The recorder refuses to recreate a vanished materialized file.
-                    self.thread_store.persist_thread(thread_id).await
-                        .map_err(thread_store_resume_read_error)?;
-                    self.thread_store.read_thread(StoreReadThreadParams {
+                // Explicit reattachment needs an authoritative history snapshot even
+                // before the first turn. Settle the existing writer, never create a
+                // replacement runtime or synthesize empty history on a failed read.
+                // The recorder refuses to recreate a vanished materialized file.
+                self.thread_store
+                    .persist_thread(thread_id)
+                    .await
+                    .map_err(thread_store_resume_read_error)?;
+                self.thread_store
+                    .read_thread(StoreReadThreadParams {
                         thread_id,
                         include_archived: true,
                         include_history,
-                    }).await
-                } else {
-                    Err(ThreadStoreError::RolloutNotMaterialized {
-                        path: PathBuf::from(thread_id.to_string()),
-                        reason: "known live thread has not materialized its rollout".to_string(),
                     })
-                }
+                    .await
             }
             other => other,
         };
@@ -4971,12 +4722,10 @@ impl ThreadRequestProcessor {
     fn stored_thread_to_api_thread(
         &self,
         stored_thread: StoredThread,
-        fallback_provider: &str,
         include_turns: bool,
     ) -> Thread {
         self.stored_thread_to_api_thread_with_token_usage(
             stored_thread,
-            fallback_provider,
             include_turns,
         )
         .0
@@ -4985,11 +4734,10 @@ impl ThreadRequestProcessor {
     fn stored_thread_to_api_thread_with_token_usage(
         &self,
         stored_thread: StoredThread,
-        fallback_provider: &str,
         include_turns: bool,
     ) -> (Thread, Option<TokenUsageReplaySnapshot>) {
         let (mut thread, history) =
-            thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd);
+            thread_from_stored_thread(stored_thread, &self.config.cwd);
         let token_usage_snapshot = include_turns
             .then(|| {
                 let items = history
@@ -5034,18 +4782,17 @@ impl ThreadRequestProcessor {
         let session_id = thread.session_configured().session_id.to_string();
         let thread = match response_history {
             ResumeResponseHistory::Resumed(InitialHistory::Resumed(resumed)) => {
-                let fallback_provider = config_snapshot.model_provider_id.as_str();
                 if let Some(stored_thread) = resume_source_thread {
                     let source_updated_at = stored_thread.updated_at;
                     let source_recency_at = stored_thread.recency_at;
                     let mut stored_thread =
                         if let Some(rollout_path) = stored_thread.rollout_path.clone() {
                             self.thread_store
-                                .read_thread_by_rollout_path(StoreReadThreadByRolloutPathParams {
+                                .read_thread_by_rollout_path(
                                     rollout_path,
-                                    include_archived: true,
-                                    include_history: false,
-                                })
+                                    /*include_archived*/ true,
+                                    /*include_history*/ false,
+                                )
                                 .await
                                 .unwrap_or(StoredThread {
                                     history: None,
@@ -5071,7 +4818,6 @@ impl ThreadRequestProcessor {
                     stored_thread.recency_at = source_recency_at;
                     Ok(thread_from_stored_thread(
                         stored_thread,
-                        fallback_provider,
                         &self.config.cwd,
                     )
                     .0)
@@ -5087,7 +4833,6 @@ impl ThreadRequestProcessor {
                     {
                         Ok(stored_thread) => Ok(thread_from_stored_thread(
                             stored_thread,
-                            fallback_provider,
                             &self.config.cwd,
                         )
                         .0),
@@ -5187,28 +4932,19 @@ impl ThreadRequestProcessor {
             last_turn_id,
             path,
             model,
-            model_provider,
             service_tier,
             cwd,
             runtime_workspace_roots,
             approval_policy,
-            sandbox,
-            permission_profile,
             permissions,
             config: cli_overrides,
             base_instructions,
             developer_instructions,
-            ephemeral,
             thread_source,
             exclude_turns,
         } = params;
         let include_turns = !exclude_turns;
         let parsed_thread_id = ParsedThreadId::parse(&thread_id);
-        if permissions.is_some() && (sandbox.is_some() || permission_profile.is_some()) {
-            return Err(invalid_request(
-                "`permissions` cannot be combined with `sandbox` or `permissionProfile`",
-            ));
-        }
         let mut source_thread = self
             .read_stored_thread_for_resume(
                 &parsed_thread_id,
@@ -5249,34 +4985,30 @@ impl ThreadRequestProcessor {
         let reduced_settings =
             reduce_persisted_thread_settings(&history_items, persisted_fallback.clone());
         let history_cwd = reduced_settings
-            .environments
+            .cwd
             .as_ref()
-            .map(|environments| environments.legacy_fallback_cwd.to_path_buf())
+            .map(AbsolutePathBuf::to_path_buf)
             .or_else(|| use_head_metadata_fallback.then(|| source_thread.cwd.clone()));
 
         let request_overrides = cli_overrides;
         let runtime_workspace_roots = runtime_workspace_roots.map(resolve_runtime_workspace_roots);
         let mut typesafe_overrides = self.build_thread_config_overrides(
             model,
-            model_provider,
             service_tier,
             cwd,
             runtime_workspace_roots,
             approval_policy,
-            sandbox,
-            permission_profile,
             permissions,
             base_instructions,
             developer_instructions,
             /*personality*/ None,
         );
-        typesafe_overrides.ephemeral = ephemeral.then_some(true);
         let explicit_overrides = persisted_settings_override_mask(
             request_overrides.as_ref(),
             &typesafe_overrides,
             &self.config_manager.current_cli_overrides(),
         );
-        seed_persisted_permission_overrides(
+        seed_persisted_approval_policy(
             &mut typesafe_overrides,
             &reduced_settings,
             &explicit_overrides,
@@ -5285,47 +5017,14 @@ impl ThreadRequestProcessor {
         let policy_generation = self.config_manager.policy_generation();
         let config = self
             .config_manager
-            .load_for_cwd(request_overrides, typesafe_overrides, history_cwd)
+            .load_for_cwd_with_persisted_permissions(
+                request_overrides,
+                typesafe_overrides,
+                history_cwd,
+                persisted_permission_profile_for_config(&reduced_settings, &explicit_overrides),
+            )
             .await
             .map_config_load_error()?;
-
-        let prepare_pathless_display = || {
-            let display_source = Arc::clone(&history_items);
-            let source_path = source_thread.rollout_path.clone();
-            tokio::task::spawn_blocking(move || {
-                let preview = preview_from_rollout_items(&display_source);
-                let history = include_turns.then(|| {
-                    let display_history = codex_core::interrupted_fork_history_for_display(
-                        InitialHistory::Resumed(ResumedHistory {
-                            conversation_id: source_thread_id,
-                            history: display_source,
-                            rollout_path: source_path,
-                            diagnostic_origins: Default::default(),
-                        }),
-                    );
-                    let (turns, usage_replay) =
-                        super::token_usage_replay::build_turns_with_token_usage_replay(
-                            display_history.get_rollout_items(),
-                        );
-                    let usage = usage_replay.into_snapshot(&turns);
-                    (turns, usage)
-                });
-                (preview, history)
-            })
-        };
-        let projection_error = |error| {
-            internal_error(format!("fork history projection failed: {error}"))
-        };
-        // An ephemeral fork has no new rollout to read. Its full response
-        // history depends only on the captured source, so build it before
-        // holding project publication admission. Keep the existing path for
-        // persistent forks and other pathless responses.
-        let prepared_pathless_display =
-            if config.ephemeral && include_turns && source_thread.project_id.is_some() {
-                Some(prepare_pathless_display().await.map_err(projection_error)?)
-            } else {
-                None
-            };
 
         // Preparation can overlap unrelated mutations. Revalidate the source
         // and inherited project under publication admission before activation.
@@ -5357,7 +5056,6 @@ impl ThreadRequestProcessor {
             None
         };
 
-        let fallback_model_provider = config.model_provider_id.clone();
         self.config_manager
             .validate_policy_generation(policy_generation)
             .map_config_load_error()?;
@@ -5375,7 +5073,7 @@ impl ThreadRequestProcessor {
                 config,
                 InitialHistory::Resumed(ResumedHistory {
                     conversation_id: source_thread_id,
-                    history: Arc::clone(&history_items),
+                    history: history_items,
                     rollout_path: source_thread.rollout_path.clone(),
                     diagnostic_origins: source_history.diagnostic_origins,
                 }),
@@ -5423,9 +5121,7 @@ impl ThreadRequestProcessor {
                 app_server_client_version,
             )
             .await?;
-            if session_configured.rollout_path.is_some()
-                && (source_thread.project_id.is_some() || source_thread_name.is_some())
-            {
+            if source_thread.project_id.is_some() || source_thread_name.is_some() {
                 self.thread_manager
                     .update_thread_metadata(
                         thread_id,
@@ -5442,66 +5138,30 @@ impl ThreadRequestProcessor {
 
             let instruction_sources = forked_thread.legacy_instruction_sources().await;
 
-            // Persistent forks materialize their own rollout immediately. Ephemeral forks stay
-            // pathless, so reconstruct the same interrupted snapshot for their visible history.
-            let (thread, token_usage_snapshot, config_snapshot) = if session_configured
-                .rollout_path
-                .is_some()
-            {
-                let stored_thread = self
-                    .read_stored_thread_for_new_fork(thread_id, include_turns)
-                    .await?;
-                let (thread, token_usage_snapshot) = if include_turns {
-                    let processor = self.clone();
-                    let provider = fallback_model_provider.clone();
-                    tokio::task::spawn_blocking(move || {
-                        processor.stored_thread_to_api_thread_with_token_usage(
-                            stored_thread,
-                            &provider,
-                            true,
-                        )
-                    })
-                    .await
-                    .map_err(|error| internal_error(format!("fork history projection failed: {error}")))?
-                } else {
-                    self.stored_thread_to_api_thread_with_token_usage(
+            // Core materializes the forked rollout before returning it.
+            let stored_thread = self
+                .read_stored_thread_for_new_fork(thread_id, include_turns)
+                .await?;
+            let (thread, token_usage_snapshot) = if include_turns {
+                let processor = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    processor.stored_thread_to_api_thread_with_token_usage(
                         stored_thread,
-                        &fallback_model_provider,
-                        false,
+                        true,
                     )
-                };
-                (thread, token_usage_snapshot, None)
+                })
+                .await
+                .map_err(|error| internal_error(format!("fork history projection failed: {error}")))?
             } else {
-                let config_snapshot = forked_thread.config_snapshot().await;
-                let mut thread = build_thread_from_snapshot(
-                    thread_id,
-                    session_configured.session_id.to_string(),
-                    &config_snapshot,
-                    /*path*/ None,
-                    forked_thread.fallback_metadata_timestamps(),
-                );
-                thread.forked_from_id = Some(source_thread_id.to_string());
-                thread.project_id = source_thread.project_id.clone();
-                let (preview, history) = match prepared_pathless_display {
-                    Some(display) => display,
-                    None => prepare_pathless_display().await.map_err(projection_error)?,
-                };
-                thread.preview = preview;
-                let token_usage_snapshot = history.and_then(|(turns, usage)| {
-                    thread.turns = turns;
-                    usage
-                });
-                (thread, token_usage_snapshot, Some(config_snapshot))
+                self.stored_thread_to_api_thread_with_token_usage(
+                    stored_thread,
+                    false,
+                )
             };
-            Ok::<_, JSONRPCErrorError>((
-                instruction_sources,
-                thread,
-                token_usage_snapshot,
-                config_snapshot,
-            ))
+            Ok::<_, JSONRPCErrorError>((instruction_sources, thread, token_usage_snapshot))
         }
         .await;
-        let (instruction_sources, mut thread, token_usage_snapshot, config_snapshot) =
+        let (instruction_sources, mut thread, token_usage_snapshot) =
             match fork_setup_result {
                 Ok(result) => result,
                 Err(err) => {
@@ -5525,9 +5185,7 @@ impl ThreadRequestProcessor {
                     return Err(err);
                 }
             };
-        let config_snapshot =
-            reuse_or_capture_fork_snapshot(config_snapshot, || forked_thread.config_snapshot())
-                .await;
+        let config_snapshot = forked_thread.config_snapshot().await;
         if let Some(name) = source_thread_name {
             set_thread_name_from_title(&mut thread, name);
         }
@@ -5561,13 +5219,6 @@ impl ThreadRequestProcessor {
             }
         }
 
-        if session_configured.rollout_path.is_none()
-            && let Some(id) = source_thread.project_id.as_ref()
-        {
-            self.thread_state_manager
-                .set_volatile_project(thread_id, &forked_thread, id.clone())
-                .await;
-        }
         self.thread_watch_manager
             .upsert_thread_silently(&thread)
             .await;
@@ -5578,11 +5229,6 @@ impl ThreadRequestProcessor {
                 .await,
             /*has_in_progress_turn*/ false,
         );
-        let sandbox = thread_response_sandbox_policy(
-            &config_snapshot.permission_profile,
-            config_snapshot.cwd().as_path(),
-        );
-        let selected_environment = selected_thread_environment(&config_snapshot);
         let active_permission_profile =
             thread_response_active_permission_profile(config_snapshot.active_permission_profile);
         let permission_profile = config_snapshot.permission_profile.clone();
@@ -5592,16 +5238,14 @@ impl ThreadRequestProcessor {
         let response = ThreadForkResponse {
             thread,
             model: session_configured.model,
-            model_provider: session_configured.model_provider_id,
+            model_provider: OPENAI_PROVIDER_ID.to_string(),
             service_tier: session_configured.service_tier,
             cwd: session_configured.cwd,
-            selected_environment,
             runtime_workspace_roots: config_snapshot.workspace_roots,
             instruction_sources,
             approval_policy: session_configured.approval_policy.into(),
             approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
-            sandbox,
-            permission_profile: Some(permission_profile),
+            permission_profile,
             active_permission_profile,
             reasoning_effort: session_configured.reasoning_effort,
         };
@@ -5622,9 +5266,8 @@ impl ThreadRequestProcessor {
         // `excludeTurns` is the cheap fork path, so skip restored usage replay
         // instead of rebuilding history only to attribute a historical update.
         if let Some(mut token_usage_snapshot) = token_usage_snapshot {
-            // Ephemeral forks reconstruct the source's display history rather
-            // than reading the child's rewritten rollout. Apply the same cost
-            // boundary while retaining the inherited context estimate.
+            // Preserve the inherited context estimate without charging the
+            // source thread's historical usage to the fork.
             token_usage_snapshot.info = token_usage_snapshot.info.for_fork();
             // Mirror the resume contract for forks: the new thread is usable as soon
             // as the response arrives, so restored usage must follow immediately.
@@ -5647,7 +5290,6 @@ impl ThreadRequestProcessor {
         &self,
         params: GetConversationSummaryParams,
     ) -> Result<GetConversationSummaryResponse, JSONRPCErrorError> {
-        let fallback_provider = self.config.model_provider_id.as_str();
         let read_result = match params {
             GetConversationSummaryParams::ThreadId { conversation_id } => self
                 .thread_store
@@ -5660,17 +5302,17 @@ impl ThreadRequestProcessor {
                 .map_err(|err| conversation_summary_thread_id_read_error(conversation_id, err)),
             GetConversationSummaryParams::RolloutPath { rollout_path } => self
                 .thread_store
-                .read_thread_by_rollout_path(StoreReadThreadByRolloutPathParams {
-                    rollout_path: rollout_path.clone(),
-                    include_archived: true,
-                    include_history: false,
-                })
+                .read_thread_by_rollout_path(
+                    rollout_path.clone(),
+                    /*include_archived*/ true,
+                    /*include_history*/ false,
+                )
                 .await
                 .map_err(|err| conversation_summary_rollout_path_read_error(&rollout_path, err)),
         };
 
         let stored_thread = read_result?;
-        let summary = summary_from_stored_thread(stored_thread, fallback_provider);
+        let summary = summary_from_stored_thread(stored_thread);
         Ok(GetConversationSummaryResponse { summary })
     }
 
@@ -5685,12 +5327,10 @@ impl ThreadRequestProcessor {
     ) -> Result<(Vec<StoredThread>, Option<String>, Option<String>), JSONRPCErrorError> {
         let ThreadListFilters {
             project_id,
-            model_providers,
             source_kinds,
             archived,
             cwd_filters,
             search_term,
-            use_state_db_only,
             relation_filter,
         } = filters;
         let mut cursor_obj = cursor;
@@ -5699,24 +5339,6 @@ impl ThreadRequestProcessor {
         let mut next_cursor: Option<String> = None;
         let mut backwards_cursor: Option<String> = None;
 
-        let model_provider_filter = match model_providers {
-            Some(providers) => {
-                if providers.is_empty() {
-                    None
-                } else {
-                    Some(providers)
-                }
-            }
-            None if relation_filter.is_some() => None,
-            None => {
-                let observation = request_phase_observation(diagnostic_operation, "thread_list_config_resolution");
-                let result = self.config_manager.load_latest_config(None).await.map_config_load_error();
-                if let Some(observation) = observation {
-                    observation.finish(if result.is_ok() { "completed" } else { "error" }, serde_json::Value::Null);
-                }
-                Some(vec![result?.model_provider_id])
-            }
-        };
         let (allowed_sources_vec, source_kind_filter) =
             if relation_filter.is_some() && source_kinds.is_none() {
                 (Vec::new(), None)
@@ -5734,9 +5356,7 @@ impl ThreadRequestProcessor {
                 let _ = codex_protocol::timing::observations::record(
                     "thread_list_storage_selection", "", "", operation,
                     serde_json::json!({"page_size":page_size, "has_cursor":cursor_obj.is_some(),
-                        "storage_mode":match use_state_db_only {
-                            None => "prefer_state_db", Some(true) => "state_db_only", Some(false) => "scan_and_repair"
-                        }}),
+                        "storage_mode":"state_db_only"}),
                 );
             }
             let observation = request_phase_observation(diagnostic_operation, "thread_list_store_page");
@@ -5749,15 +5369,9 @@ impl ThreadRequestProcessor {
                     sort_key,
                     sort_direction: store_sort_direction,
                     allowed_sources: allowed_sources.to_vec(),
-                    model_providers: model_provider_filter.clone(),
                     cwd_filters: cwd_filters.clone(),
                     archived,
                     search_term: search_term.clone(),
-                    storage_mode: match use_state_db_only {
-                        None => StoreThreadListStorageMode::PreferStateDb,
-                        Some(true) => StoreThreadListStorageMode::StateDbOnly,
-                        Some(false) => StoreThreadListStorageMode::ScanAndRepair,
-                    },
                     relation_filter,
                 })
                 .await
@@ -5871,25 +5485,6 @@ fn parse_reconstructed_thread_items_cursor(
     serde_json::from_str(cursor).map_err(|_| invalid_request(format!("invalid cursor: {cursor}")))
 }
 
-fn thread_backwards_cursor_for_sort_key(
-    thread: &StoredThread,
-    sort_key: StoreThreadSortKey,
-    sort_direction: SortDirection,
-) -> Option<String> {
-    let timestamp = match sort_key {
-        StoreThreadSortKey::CreatedAt => thread.created_at,
-        StoreThreadSortKey::UpdatedAt => thread.updated_at,
-        StoreThreadSortKey::RecencyAt => thread.recency_at,
-    };
-    // The state DB stores unique millisecond timestamps. Offset the reverse cursor by one
-    // millisecond so the opposite-direction query includes the page anchor.
-    let timestamp = match sort_direction {
-        SortDirection::Asc => timestamp.checked_add_signed(chrono::Duration::milliseconds(1))?,
-        SortDirection::Desc => timestamp.checked_sub_signed(chrono::Duration::milliseconds(1))?,
-    };
-    Some(timestamp.to_rfc3339_opts(SecondsFormat::Millis, true))
-}
-
 struct ThreadTurnsPage {
     pub(super) turns: Vec<Turn>,
     pub(super) next_cursor: Option<String>,
@@ -6000,9 +5595,7 @@ fn build_thread_turns_page_response(
     options: ThreadTurnsPageOptions<'_>,
 ) -> Result<ThreadTurnsListResponse, JSONRPCErrorError> {
     let mut turns = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_items_view(
-        items.iter().filter(|item| codex_rollout::is_persisted_rollout_item(
-            item, codex_protocol::protocol::ThreadHistoryMode::Legacy,
-        )),
+        items.iter().filter(|item| codex_rollout::is_persisted_rollout_item(item)),
         options.items_view,
     );
     if let Some(active_turn) = active_turn {
@@ -6086,9 +5679,7 @@ pub(super) fn build_thread_resume_initial_turns_page_from_history(
     if active_turn.is_none() {
         let (mut turns, has_more) =
             codex_app_server_protocol_projection::build_first_turns_page_from_rollout_items(
-                items.iter().filter(|item| codex_rollout::is_persisted_rollout_item(
-                    item, codex_protocol::protocol::ThreadHistoryMode::Legacy,
-                )),
+                items.iter().filter(|item| codex_rollout::is_persisted_rollout_item(item)),
                 params.items_view.unwrap_or(TurnItemsView::Summary),
                 thread_page_size(params.limit),
                 params.sort_direction.unwrap_or(SortDirection::Desc) == SortDirection::Desc,
@@ -6412,7 +6003,6 @@ fn set_thread_name_from_title(thread: &mut Thread, title: String) {
 
 pub(crate) fn thread_from_stored_thread(
     thread: StoredThread,
-    fallback_provider: &str,
     fallback_cwd: &AbsolutePathBuf,
 ) -> (Thread, Option<codex_thread_store::StoredThreadHistory>) {
     let path = thread.rollout_path;
@@ -6454,13 +6044,7 @@ pub(crate) fn thread_from_stored_thread(
         forked_from_id: thread.forked_from_id.map(|id| id.to_string()),
         parent_thread_id: thread.parent_thread_id.map(|id| id.to_string()),
         preview: thread.preview,
-        ephemeral: false,
-        history_mode: thread.history_mode,
-        model_provider: if thread.model_provider.is_empty() {
-            fallback_provider.to_string()
-        } else {
-            thread.model_provider
-        },
+        model_provider: thread.model_provider,
         created_at: thread.created_at.timestamp(),
         updated_at: thread.updated_at.timestamp(),
         recency_at: Some(thread.recency_at.timestamp()),
@@ -6481,7 +6065,6 @@ pub(crate) fn thread_from_stored_thread(
 
 fn summary_from_stored_thread(
     thread: StoredThread,
-    fallback_provider: &str,
 ) -> ConversationSummary {
     let path = thread.rollout_path.unwrap_or_default();
     let source = with_thread_spawn_agent_metadata(
@@ -6510,11 +6093,7 @@ fn summary_from_stored_thread(
                 .updated_at
                 .to_rfc3339_opts(SecondsFormat::Millis, true),
         ),
-        model_provider: if thread.model_provider.is_empty() {
-            fallback_provider.to_string()
-        } else {
-            thread.model_provider
-        },
+        model_provider: thread.model_provider,
         cwd: path_utils::normalize_for_native_workdir(thread.cwd.as_path()),
         cli_version: thread.cli_version,
         source,
@@ -6526,7 +6105,6 @@ pub(super) fn preview_from_rollout_items(items: &[RolloutItem]) -> String {
     items
         .iter()
         .find_map(|item| match item {
-            RolloutItem::EventMsg(EventMsg::UserMessage(user)) => Some(user.message.clone()),
             RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => match &event.item {
                 codex_protocol::items::TurnItem::UserMessage(user) => Some(user.message()),
                 _ => None,
@@ -6557,9 +6135,7 @@ fn build_thread_from_snapshot(
         forked_from_id: None,
         parent_thread_id: config_snapshot.parent_thread_id.map(|id| id.to_string()),
         preview: String::new(),
-        ephemeral: config_snapshot.ephemeral,
-        history_mode: config_snapshot.history_mode,
-        model_provider: config_snapshot.model_provider_id.clone(),
+        model_provider: OPENAI_PROVIDER_ID.to_string(),
         created_at,
         updated_at,
         recency_at: Some(updated_at),

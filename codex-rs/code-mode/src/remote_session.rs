@@ -90,23 +90,6 @@ impl CodeModeSessionProvider for ProcessOwnedCodeModeSessionProvider {
     }
 }
 
-/// Used when `features.code_mode_host` is off: Codex never runs cells in its
-/// own process, so no session can be created.
-pub struct DisabledCodeModeSessionProvider;
-
-impl CodeModeSessionProvider for DisabledCodeModeSessionProvider {
-    fn availability(&self) -> Result<(), String> {
-        Err("code-mode host is disabled".to_string())
-    }
-
-    fn create_session<'a>(
-        &'a self,
-        _delegate: Arc<dyn CodeModeSessionDelegate>,
-    ) -> CodeModeSessionProviderFuture<'a> {
-        Box::pin(async { Err("code-mode host is disabled".to_string()) })
-    }
-}
-
 struct ProcessHosts {
     // The second host starts only on session pressure. Bound the total host
     // count as well as each host's retained storage and execution capacity.

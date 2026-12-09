@@ -6,8 +6,6 @@ pub const CODE_MODE_PRAGMA_PREFIX: &str = "// @exec:";
 
 #[derive(Debug, Default, Deserialize)]
 struct CodeModeExecPragma {
-    #[serde(default, rename = "yield_time_ms")]
-    compatibility_yield_time_ms: Option<u64>,
     #[serde(default)]
     max_output_tokens: Option<usize>,
     #[serde(default)]
@@ -77,14 +75,6 @@ pub fn parse_exec_source(input: &str) -> Result<ParsedExecSource<'_>, String> {
         return Err(format!(
             "exec pragma only supports `max_output_tokens`, `deliver`, and `persist`; got `{key}`"
         ));
-    }
-    if pragma
-        .compatibility_yield_time_ms
-        .is_some_and(|yield_time_ms| yield_time_ms > MAX_JS_SAFE_INTEGER)
-    {
-        return Err(
-            "exec pragma field `yield_time_ms` must be a non-negative safe integer".to_string(),
-        );
     }
     if pragma.max_output_tokens.is_some_and(|max_output_tokens| {
         u64::try_from(max_output_tokens)

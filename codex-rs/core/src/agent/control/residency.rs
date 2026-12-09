@@ -2,7 +2,6 @@ use super::AgentControl;
 use crate::agent::AgentStatus;
 use crate::codex_thread::CodexThread;
 use crate::codex_thread::StoppedThreadRetirement;
-use crate::config::Config;
 use crate::thread_manager::ThreadManagerState;
 use crate::thread_manager::ThreadRegistryLease;
 use crate::thread_manager::V2ResidencyOwner;
@@ -10,7 +9,6 @@ use crate::thread_manager::V2ResidencyRegistration;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -122,12 +120,9 @@ impl AgentControl {
     pub(super) async fn reserve_v2_residency_slot(
         &self,
         state: &Arc<ThreadManagerState>,
-        config: &Config,
         protected_thread_id: Option<ThreadId>,
     ) -> CodexResult<V2ResidencySlot> {
-        let capacity = config
-            .effective_agent_max_threads(MultiAgentVersion::V2)
-            .unwrap_or(usize::MAX);
+        let capacity = self.agent_execution_limiter.max_threads();
         Arc::clone(&self.v2_residency)
             .reserve_slot(state, capacity, protected_thread_id)
             .await
@@ -742,12 +737,11 @@ fn touch_resident(residents: &mut VecDeque<ResidentGeneration>, resident: Reside
 }
 
 fn is_resident_candidate(thread: &CodexThread) -> bool {
-    thread.multi_agent_version() == Some(MultiAgentVersion::V2)
-        && is_v2_resident_session_source(&thread.session_source)
+    is_v2_resident_session_source(&thread.session_source)
 }
 
 pub(super) fn is_v2_resident_session_source(session_source: &SessionSource) -> bool {
-    matches!(session_source, SessionSource::SubAgent(_))
+    matches!(session_source, SessionSource::SubAgent(codex_protocol::protocol::SubAgentSource::ThreadSpawn { .. }))
 }
 
 async fn is_unloadable(thread: &CodexThread) -> bool {

@@ -381,7 +381,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         });
     ToolSpec::Function(ResponsesApiTool {
         name: "update_plan".into(),
-        description: "Update a progress checklist or pin task requirements through its existing owner. Unavailable in Plan mode. Use exactly one non-null plan, set, inventory, or nonempty pin. To resolve against stored rows, send nonempty resolve with the exact current expected_revision and no other checklist action. To report a blocker, send report_blocked with expected_revision only. At most one checklist step may be in_progress. Pins survive compaction with stable IDs, authentic input provenance and explicit states; they do not discard other requirements. Checklist statuses are model reports, not proof of task correctness. report_blocked requires expected_revision and exact native evidence; it leaves debt unresolved.".into(),
+        description: "Update a progress checklist or pin task requirements through its existing owner. Use exactly one non-null plan, set, inventory, or nonempty pin. To resolve against stored rows, send nonempty resolve with the exact current expected_revision and no other checklist action. To report a blocker, send report_blocked with expected_revision only. At most one checklist step may be in_progress. Pins survive compaction with stable IDs, authentic input provenance and explicit states; they do not discard other requirements. Checklist statuses are model reports, not proof of task correctness. report_blocked requires expected_revision and exact native evidence; it leaves debt unresolved.".into(),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema {

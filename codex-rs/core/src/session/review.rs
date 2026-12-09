@@ -9,7 +9,7 @@ pub(super) async fn spawn_review_thread(
     parent_turn_context: Arc<TurnContext>,
     sub_id: String,
     resolved: crate::review_prompts::ResolvedReviewRequest,
-) {
+) -> CodexResult<()> {
     let model = config
         .review_model
         .clone()
@@ -20,13 +20,9 @@ pub(super) async fn spawn_review_thread(
         .get_model_info_and_available_models(
             &model,
             &config.to_models_manager_config(),
-            RefreshStrategy::OnlineIfUncached,
             config.http_client_factory(),
         )
-        .await;
-    if let Some(error) = selection.refresh_error {
-        tracing::warn!(%error, "review model refresh failed; using the current scoped catalog");
-    }
+        .await?;
     let review_model_info = selection.model_info;
     let available_models = selection.available_models;
     let review_prompt = resolved.prompt.clone();
@@ -38,7 +34,6 @@ pub(super) async fn spawn_review_thread(
     let mut per_turn_config = (*parent_turn_context.config).clone();
     per_turn_config.model = Some(model.clone());
     if review_model_info.slug != parent_turn_context.model_info.slug
-        && !review_model_info.used_fallback_model_metadata
         && per_turn_config.model_reasoning_effort.is_some()
     {
         let request_effort = crate::client::request_effort_for_model(
@@ -89,9 +84,6 @@ pub(super) async fn spawn_review_thread(
         &session_source,
         thread_source,
         review_turn_id.clone(),
-        &parent_turn_context.permission_profile,
-        parent_turn_context.windows_sandbox_level,
-        false,
         parent_turn_context
             .turn_metadata_state
             .git_metadata_source(),
@@ -112,7 +104,6 @@ pub(super) async fn spawn_review_thread(
         base_instructions: Arc::clone(&parent_turn_context.base_instructions),
         auth_manager: auth_manager_for_context,
         model_info: model_info.clone(),
-        code_mode_available: parent_turn_context.code_mode_available,
         session_telemetry: session_telemetry_for_context,
         provider: provider_for_context,
         configured_reasoning_effort: reasoning_effort.clone(),
@@ -120,7 +111,6 @@ pub(super) async fn spawn_review_thread(
         late_reasoning_effort: Default::default(),
         reasoning_summary,
         session_source,
-        history_mode: parent_turn_context.history_mode,
         parent_thread_id: parent_turn_context.parent_thread_id,
         originator: parent_turn_context.originator.clone(),
         environments: parent_turn_context.environments.clone(),
@@ -129,8 +119,6 @@ pub(super) async fn spawn_review_thread(
         timezone: parent_turn_context.timezone.clone(),
         app_server_client_name: parent_turn_context.app_server_client_name.clone(),
         developer_instructions: None,
-        collaboration_mode: parent_turn_context.collaboration_mode.clone(),
-        multi_agent_version: parent_turn_context.multi_agent_version,
         validation_mode: parent_turn_context.validation_mode,
         validation_root_turn: parent_turn_context.validation_root_turn.clone(),
         personality: parent_turn_context.personality,
@@ -174,14 +162,12 @@ pub(super) async fn spawn_review_thread(
         start_fence: None,
     }];
     let tc = Arc::new(review_turn_context);
-    if !tc.config.ephemeral {
-        tc.turn_timing_state.bind_detail_archive(
-            &tc.config.codex_home, &sess.thread_id.to_string(), &tc.sub_id,
-        );
-    }
+    tc.turn_timing_state.bind_detail_archive(
+        &tc.config.codex_home, &sess.thread_id.to_string(), &tc.sub_id,
+    );
     tc.turn_timing_state
         .bind_live_phase_events(tc.sub_id.clone(), sess.tx_event.clone());
-    if tc.environments.single_local_environment_cwd().is_some() {
+    if tc.environments.primary().is_some() {
         tc.turn_metadata_state.spawn_git_enrichment_task();
     }
     let entered_review_mode = EnteredReviewModeItem {
@@ -195,4 +181,5 @@ pub(super) async fn spawn_review_thread(
         ReviewTask::new(entered_review_mode).with_source_scope(resolved.source_scope),
     )
     .await;
+    Ok(())
 }

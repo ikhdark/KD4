@@ -182,7 +182,6 @@ pub(crate) fn final_message_candidate(item: &ThreadItem) -> Option<(&str, u8)> {
             interruption: None,
             ..
         } => Some((text, 2)),
-        ThreadItem::Plan { text, .. } if !text.is_empty() => Some((text, 1)),
         _ => None,
     }
 }

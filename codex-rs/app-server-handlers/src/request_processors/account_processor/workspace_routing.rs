@@ -8,9 +8,6 @@ use std::time::Duration;
 impl AccountRequestProcessor {
     pub(super) async fn workspace_routing(&self, config: &super::Config) -> Option<WorkspaceRouting> {
         let auth = self.auth_manager.auth_cached()?;
-        if !auth.is_chatgpt_auth() {
-            return None;
-        }
         let account_id = auth.get_account_id().filter(|id| !id.is_empty())?;
         let client = self.backend_client_for_auth(&auth, config);
         let accounts = match tokio::time::timeout(

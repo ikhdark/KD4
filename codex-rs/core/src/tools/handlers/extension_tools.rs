@@ -2,11 +2,9 @@ use std::sync::Arc;
 use std::sync::Weak;
 
 use codex_protocol::items::TurnItem;
-use codex_protocol::protocol::Event;
-use codex_protocol::protocol::EventMsg;
 use codex_tools::ConversationHistory;
 use codex_tools::ConversationHistoryRequirement;
-use codex_tools::ExtensionTurnItem;
+use codex_tools::ExtensionItem;
 use codex_tools::ToolCall as ExtensionToolCall;
 use codex_tools::ToolEnvironment;
 use codex_tools::ToolName;
@@ -107,45 +105,24 @@ struct CoreTurnItemEmitter {
     turn: Weak<TurnContext>,
 }
 
-async fn emit_legacy_events(session: &Session, turn: &TurnContext, legacy_events: Vec<EventMsg>) {
-    for msg in legacy_events {
-        session
-            .send_event_raw(Event {
-                id: turn.sub_id.clone(),
-                msg,
-            })
-            .await;
-    }
-}
-
 impl TurnItemEmitter for CoreTurnItemEmitter {
-    fn emit_started<'a>(&'a self, item: ExtensionTurnItem) -> TurnItemEmissionFuture<'a> {
+    fn emit_started<'a>(&'a self, item: ExtensionItem) -> TurnItemEmissionFuture<'a> {
         Box::pin(async move {
             let (Some(session), Some(turn)) = (self.session.upgrade(), self.turn.upgrade()) else {
                 return;
             };
-            let ExtensionTurnItem {
-                item,
-                legacy_events,
-            } = item;
             let item = TurnItem::Extension(item);
             session.emit_turn_item_started(turn.as_ref(), &item).await;
-            emit_legacy_events(session.as_ref(), turn.as_ref(), legacy_events).await;
         })
     }
 
-    fn emit_completed<'a>(&'a self, item: ExtensionTurnItem) -> TurnItemEmissionFuture<'a> {
+    fn emit_completed<'a>(&'a self, item: ExtensionItem) -> TurnItemEmissionFuture<'a> {
         Box::pin(async move {
             let (Some(session), Some(turn)) = (self.session.upgrade(), self.turn.upgrade()) else {
                 return;
             };
-            let ExtensionTurnItem {
-                item,
-                legacy_events,
-            } = item;
             let item = TurnItem::Extension(item);
             session.emit_turn_item_completed(turn.as_ref(), item).await;
-            emit_legacy_events(session.as_ref(), turn.as_ref(), legacy_events).await;
         })
     }
 }
@@ -164,14 +141,8 @@ async fn to_extension_call(
         ),
         ConversationHistoryRequirement::None => ConversationHistory::default(),
     };
-    let primary_environment_id = invocation
-        .step_context
-        .environments
-        .primary()
-        .map(|environment| environment.environment_id.clone());
-    let mut environments =
-        Vec::with_capacity(invocation.step_context.environments.turn_environments.len());
-    for environment in &invocation.step_context.environments.turn_environments {
+    let snapshot = &invocation.step_context.environments;
+    let local_environment = if let Some(environment) = snapshot.primary() {
         let additional_permissions = apply_granted_turn_permissions_uri(
             invocation.session.as_ref(),
             environment.environment.approval_scope_id(),
@@ -181,22 +152,25 @@ async fn to_extension_call(
         )
         .await
         .additional_permissions_uri;
-        let mut file_system_sandbox_context = invocation
-            .step_context
-            .turn
-            .file_system_sandbox_context(None, environment.cwd());
+        let mut file_system_sandbox_context =
+            codex_file_system::FileSystemSandboxContext::default();
         file_system_sandbox_context.permissions =
             codex_sandboxing::policy_transforms::effective_permission_profile_uri(
                 &invocation.step_context.turn.permission_profile(),
                 additional_permissions.as_ref(),
             );
-        environments.push(ToolEnvironment {
-            environment_id: environment.environment_id.clone(),
+        ToolEnvironment::Ready {
             cwd: environment.cwd().clone(),
             file_system: environment.environment.get_filesystem(),
-            file_system_sandbox_context,
-        });
-    }
+            file_system_sandbox_context: Box::new(file_system_sandbox_context),
+        }
+    } else {
+        match snapshot.starting() {
+            Some(starting) if starting.has_failed() => ToolEnvironment::Failed,
+            Some(_) => ToolEnvironment::Starting,
+            None => ToolEnvironment::Unavailable,
+        }
+    };
     ExtensionToolCall {
         turn_id: invocation.step_context.turn.sub_id.clone(),
         call_id: invocation.call_id.clone(),
@@ -215,8 +189,7 @@ async fn to_extension_call(
             turn: Arc::downgrade(&invocation.step_context.turn),
         }),
         cancellation_token: invocation.cancellation_token.clone(),
-        primary_environment_id,
-        environments,
+        local_environment,
         payload: invocation.payload.clone(),
     }
 }

@@ -97,8 +97,6 @@ impl MailboxInput {
 
     pub(crate) fn is_tool_followup(&self) -> bool {
         self.typed_followup.is_some()
-            || (self.trigger_turn
-                && self.id.as_ref().is_some_and(|id| id.as_str().starts_with("agent-message-")))
     }
 
     pub(super) fn is_recorded(&self) -> bool {
@@ -847,7 +845,7 @@ impl InputQueue {
     /// conversation history. Keep the retry fence across process recovery.
     pub(super) async fn discard_stale_followup(
         &self,
-        rollout: Option<&codex_thread_store::LiveThread>,
+        rollout: &codex_thread_store::LiveThread,
         mail: &MailboxInput,
     ) -> io::Result<()> {
         let mut mailbox = self.mailbox.lock().await;
@@ -857,7 +855,6 @@ impl InputQueue {
         let id = mail.id.as_ref().ok_or_else(|| io::Error::other("stale follow-up has no identity"))?;
         if let Some(storage) = &mut mailbox.storage {
             if !storage.reclamation_is_deferred(id) {
-                let rollout = rollout.ok_or_else(|| io::Error::other("stale follow-up requires its receiver rollout"))?;
                 storage.record_stale_followups(rollout, std::slice::from_ref(id)).await?;
                 storage.defer_reclamation(id);
             }

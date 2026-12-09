@@ -8,7 +8,6 @@ use codex_agent_task_store::AgentTaskAuthorization;
 use codex_agent_task_store::AgentTaskBinding;
 use codex_agent_task_store::AgentTaskBindingDraft;
 use codex_agent_task_store::Assignment;
-use codex_agent_task_store::AssignmentAdmissionOrigin;
 use codex_agent_task_store::AssignmentDraft;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::Attempt;
@@ -30,13 +29,16 @@ use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TurnCompletionAssessment;
 use codex_state::StateRuntime;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::fs::TryLockError;
+use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,6 +47,7 @@ use std::sync::RwLock;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+use uuid::Uuid;
 
 use super::task_metrics::MetricsError;
 use super::task_metrics::TASK_FIRST_MEANINGFUL_PROGRESS_DURATION_METRIC;
@@ -150,10 +153,6 @@ impl TypedFollowupAttempt {
     }
 }
 
-/// A legacy or unscoped tool follow-up must not take on a typed binding
-/// that appeared after the wake was selected.
-pub(crate) struct UnscopedFollowupWake;
-
 pub(crate) struct ActiveTypedFollowup {
     pub(crate) binding: AgentTaskBinding,
     // Drop the guard before releasing the indexed slot owner.
@@ -188,6 +187,88 @@ impl Drop for AssignmentUpdate {
         // Drop this owner's reference before unlocking the index, so two
         // simultaneous drops cannot both leave a counted owner behind.
         drop(lock);
+    }
+}
+
+const TASK_LAUNCH_LEASE_DIR: &str = "agent-task-launch-leases";
+
+/// Custody of one provisional assignment until the launch or rollback settles.
+/// A process exit releases the OS lock even if the pathname remains.
+pub(crate) struct TaskLaunchLease {
+    owner: String,
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl TaskLaunchLease {
+    async fn acquire(home: &Path) -> StoreResult<Self> {
+        let owner = Uuid::new_v4().to_string();
+        let directory = home.join(TASK_LAUNCH_LEASE_DIR);
+        tokio::task::spawn_blocking(move || -> io::Result<Self> {
+            std::fs::create_dir_all(&directory)?;
+            let path = directory.join(&owner);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            let lease = Self {
+                owner,
+                path,
+                file: Some(file),
+            };
+            if let Some(file) = &lease.file {
+                file.try_lock().map_err(io::Error::other)?;
+            }
+            Ok(lease)
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map_err(StoreError::from)
+    }
+
+    async fn is_live(home: &Path, owner: &str) -> StoreResult<bool> {
+        // Only canonical launch IDs may select a pathname.
+        let Ok(id) = Uuid::parse_str(owner) else {
+            return Ok(false);
+        };
+        if id.to_string() != owner {
+            return Ok(false);
+        }
+        let path = home.join(TASK_LAUNCH_LEASE_DIR).join(owner);
+        let owner = owner.to_owned();
+        tokio::task::spawn_blocking(move || -> io::Result<bool> {
+            let file = match OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            match file.try_lock() {
+                Ok(()) => {
+                    // This ID cannot be acquired again: launch uses create_new
+                    // on a freshly generated ID. Reclaim the unlocked marker.
+                    drop(Self {
+                        owner,
+                        path,
+                        file: Some(file),
+                    });
+                    Ok(false)
+                }
+                Err(TryLockError::WouldBlock) => Ok(true),
+                Err(TryLockError::Error(error)) => Err(error),
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map_err(StoreError::from)
+    }
+}
+
+impl Drop for TaskLaunchLease {
+    fn drop(&mut self) {
+        // Close before unlinking so cleanup also works on Windows.
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -228,7 +309,6 @@ pub(crate) struct AuthoredReceiptSealed {
 #[derive(Clone, Default)]
 pub(crate) struct AgentTaskCoordinator {
     store: Arc<OnceCell<InitializedTaskStore>>,
-    fallback_state_runtime: Arc<OnceCell<Arc<StateRuntime>>>,
     binding_updates: Arc<Mutex<AssignmentUpdates>>,
     bindings: Arc<RwLock<BindingIndex>>,
     metrics: Arc<Mutex<TaskMetricIndex>>,
@@ -261,32 +341,6 @@ pub(crate) fn terminal_completion_diagnostics(turn_id: &str, event: &EventMsg) -
             "Host terminal boundary for turn {turn_id}: turn aborted; partial effects may remain."
         )),
         _ => None,
-    }
-}
-
-/// The reasons a terminal assessment declares its task `incomplete`, bounded for a receipt.
-fn declared_incomplete_reasons(
-    assessment: Option<&TurnCompletionAssessment>,
-) -> Vec<String> {
-    let Some(assessment) = assessment.filter(|assessment| {
-        assessment
-            .task_disposition
-            .as_ref()
-            .is_some_and(|disposition| disposition.request_state == "incomplete")
-    }) else {
-        return Vec::new();
-    };
-    let reasons = assessment
-        .failed_checks
-        .iter()
-        .chain(&assessment.verification_gaps)
-        .take(8)
-        .map(|reason| reason.chars().take(192).collect::<String>())
-        .collect::<Vec<_>>();
-    if reasons.is_empty() {
-        vec!["The host declared this turn's task incomplete.".to_string()]
-    } else {
-        reasons
     }
 }
 
@@ -368,9 +422,14 @@ impl AgentTaskCoordinator {
 
     pub(crate) async fn initialize(
         &self,
-        state_runtime: Arc<StateRuntime>,
+        state_runtime: Option<Arc<StateRuntime>>,
         root_session_id: String,
     ) -> StoreResult<()> {
+        let state_runtime = state_runtime.ok_or_else(|| {
+            StoreError::Io(std::io::Error::other(
+                "local state backend unavailable for durable task coordination",
+            ))
+        })?;
         let initialized = self
             .store
             .get_or_try_init(|| async {
@@ -397,36 +456,6 @@ impl AgentTaskCoordinator {
         }
         self.reconcile_pending_terminal_outcomes().await?;
         Ok(())
-    }
-
-    pub(crate) async fn initialize_for_workspace_coordination(
-        &self,
-        state_runtime: Option<Arc<StateRuntime>>,
-        sqlite_home: PathBuf,
-        default_provider: String,
-        root_session_id: String,
-        ephemeral: bool,
-    ) -> StoreResult<()> {
-        // A missing session state runtime can mean intentionally nonpersistent,
-        // not permission to create a separate disk-backed coordination owner.
-        if ephemeral {
-            return Err(StoreError::InvalidAssignment(
-                "ephemeral sessions cannot initialize durable task coordination".to_string(),
-            ));
-        }
-        let state_runtime = match state_runtime {
-            Some(state_runtime) => state_runtime,
-            None => self
-                .fallback_state_runtime
-                .get_or_try_init(|| async move {
-                    StateRuntime::init(sqlite_home, default_provider)
-                        .await
-                        .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))
-                })
-                .await?
-                .clone(),
-        };
-        self.initialize(state_runtime, root_session_id).await
     }
 
     pub(crate) fn store(&self) -> Option<Arc<LocalAgentTaskStore>> {
@@ -517,21 +546,21 @@ impl AgentTaskCoordinator {
         draft: AssignmentDraft,
         agent_path: String,
         task_name: String,
-    ) -> StoreResult<AdmittedAssignment> {
+    ) -> StoreResult<(AdmittedAssignment, TaskLaunchLease)> {
         self.require_root_scope(&draft.root_session_id)?;
-        let store = self.required_store()?;
-        let admitted = store
+        let initialized = self
+            .store
+            .get()
+            .ok_or_else(|| StoreError::InvalidAssignment("task store unavailable".into()))?;
+        let launch_lease = TaskLaunchLease::acquire(initialized.state_runtime.codex_home()).await?;
+        let admitted = initialized
+            .store
             .create_admitted_assignment_for_agent(
                 repo_root,
                 draft,
                 agent_path.clone(),
                 task_name.clone(),
-                self.store
-                    .get()
-                    .ok_or_else(|| StoreError::InvalidAssignment("task store unavailable".into()))?
-                    .state_runtime
-                    .agent_job_runner_instance_id()
-                    .to_string(),
+                launch_lease.owner.clone(),
             )
             .await?;
         // No fallible await after commit: observer cancellation must leave the
@@ -552,7 +581,7 @@ impl AgentTaskCoordinator {
             .attempt_writes
             .insert(admitted.attempt.attempt_id, Default::default());
         self.start_task_metrics(&admitted.assignment, admitted.attempt.attempt_id);
-        Ok(admitted)
+        Ok((admitted, launch_lease))
     }
 
     /// Record paths a patch of this attempt wrote. Ignored for an attempt this
@@ -604,11 +633,7 @@ impl AgentTaskCoordinator {
             .await?
         {
             if let Some(owner) = owner.as_deref()
-                && initialized
-                    .state_runtime
-                    .agent_job_runner_instance_is_live(owner)
-                    .await
-                    .map_err(|error| StoreError::CorruptData(error.to_string()))?
+                && TaskLaunchLease::is_live(initialized.state_runtime.codex_home(), owner).await?
             {
                 continue;
             }
@@ -709,7 +734,7 @@ impl AgentTaskCoordinator {
             ).await?;
             self.record_host_completion_observation(&binding, thread,
                 &format!("{}:parent-delivery", pending.turn_id),
-                format!("Completion retained across recovery; parent delivery is unacknowledged. Read get_agent_task for assignment {} attempt {}; do not replay the child.", binding.assignment_id, binding.attempt_id), None).await?;
+                format!("Completion retained across recovery; parent delivery is unacknowledged. Read agent_task/get for assignment {} attempt {}; do not replay the child.", binding.assignment_id, binding.attempt_id), None).await?;
             // Receipt recovery is not parent delivery. Retain the original
             // event until the delivery owner acknowledges it explicitly.
             Ok(())
@@ -894,14 +919,9 @@ impl AgentTaskCoordinator {
         &self,
         turn: &crate::session::turn_context::TurnContext,
     ) -> Option<AgentTaskBinding> {
-        if turn.multi_agent_version == MultiAgentVersion::V2 {
-            // An unprepared or deliberately unbound V2 turn cannot borrow a
-            // path's current binding, including during terminal publication.
-            return turn.agent_task_binding.get().cloned().flatten();
-        }
-        turn.agent_task_binding
-            .get_or_init(|| self.binding_for_source(&turn.session_source))
-            .clone()
+        // A turn cannot borrow the path's current binding instead of its
+        // exact admitted attempt, including during terminal publication.
+        turn.agent_task_binding.get().cloned().flatten()
     }
 
     pub(crate) fn binding_for_source(
@@ -1036,14 +1056,13 @@ impl AgentTaskCoordinator {
         let summary = terminal_completion_diagnostics(turn_id, event)
             .ok_or_else(|| StoreError::CorruptData("pending terminal event is not terminal".into()))?;
         self.mark_attempt_terminal(binding.assignment_id, binding.attempt_id);
-        let declared_gaps = Some(declared_incomplete_reasons(terminal_assessment(event)));
         let store = self.required_store()?;
         if matches!(status, AgentStatus::Completed(_) | AgentStatus::CompletedWithSurface { .. }) {
             let mut publication = store.record_host_completion_deferred(
                 binding.attempt_id, format!("{thread_id}:{turn_id}"), summary,
             ).await?;
             let result = self.seal_missing_receipt_with_host_completion(
-                agent_path, thread_id, status, binding.attempt_id, declared_gaps, Some(turn_id), Some(&mut publication),
+                agent_path, thread_id, status, binding.attempt_id, Some(turn_id), Some(&mut publication),
             ).await;
             // An existing receipt or unresolved seal still needs its actual
             // host evidence. This is idempotent after an atomic publication.
@@ -1061,7 +1080,7 @@ impl AgentTaskCoordinator {
             // Failures, stops and cancellation are actionable immediately.
             self.record_host_completion_observation(binding, thread_id, turn_id, summary, Some(status)).await?;
             self.seal_missing_receipt_with_host_completion(
-                agent_path, thread_id, status, binding.attempt_id, declared_gaps, Some(turn_id), None,
+                agent_path, thread_id, status, binding.attempt_id, Some(turn_id), None,
             ).await?;
             Ok(())
         }
@@ -1094,21 +1113,6 @@ impl AgentTaskCoordinator {
             .await
     }
 
-    pub(crate) async fn receiver_has_typed_binding(
-        &self,
-        agent_path: &AgentPath,
-        thread_id: ThreadId,
-    ) -> StoreResult<bool> {
-        let thread_id = thread_id.to_string();
-        let Some(binding) = self.binding_for_agent_path(agent_path)
-            .filter(|binding| binding.thread_id.as_deref() == Some(thread_id.as_str()))
-        else {
-            return Ok(false);
-        };
-        let auth = self.get_agent_task_authorization(binding.assignment_id).await?;
-        Ok(auth.admission_origin == AssignmentAdmissionOrigin::Typed)
-    }
-
     /// Qualify the original receiver and attempt, never the path's successor.
     /// The returned lease excludes local amendments while the owner publishes
     /// the mailbox, the turn reservation, or the model-visible history item.
@@ -1129,8 +1133,7 @@ impl AgentTaskCoordinator {
             return Ok(None);
         };
         let authorization = self.get_agent_task_authorization(attempt.assignment_id).await?;
-        if authorization.admission_origin != AssignmentAdmissionOrigin::Typed
-            || authorization.current_attempt.attempt_id != attempt.attempt_id
+        if authorization.current_attempt.attempt_id != attempt.attempt_id
             || authorization.current_attempt.state != AttemptState::Active
         {
             return Ok(None);
@@ -1473,32 +1476,38 @@ impl AgentTaskCoordinator {
 
     #[expect(
         clippy::await_holding_invalid_type,
-        reason = "Serialize follow-up renewal and durable binding cache publication"
+        reason = "Serialize follow-up qualification against durable binding changes"
     )]
-    pub(crate) async fn prepare_legacy_agent_turn(
+    pub(crate) async fn prepare_bound_agent_turn(
         &self,
         turn: &crate::session::turn_context::TurnContext,
         thread_id: ThreadId,
         cancellation_token: &CancellationToken,
     ) -> StoreResult<()> {
-        // Root sources cannot have a binding.
-        let Some(agent_path) = turn.session_source.get_agent_path() else {
+        let codex_protocol::protocol::SessionSource::SubAgent(
+            codex_protocol::protocol::SubAgentSource::ThreadSpawn { agent_path, .. },
+        ) = &turn.session_source
+        else {
             turn.agent_task_binding.get_or_init(|| None);
             return Ok(());
         };
+        let agent_path = agent_path.as_ref().ok_or_else(|| {
+            StoreError::InvalidAssignment("delegated thread has no agent path".into())
+        })?;
         let thread_id_text = thread_id.to_string();
-        let current_binding = || self.binding_for_agent_path(&agent_path).filter(|binding| {
+        let current_binding = || self.binding_for_agent_path(agent_path).filter(|binding| {
             binding.thread_id.as_deref() == Some(thread_id_text.as_str())
         });
         let captured = turn.agent_task_binding.get();
         let mut candidate = captured.cloned().unwrap_or_else(current_binding);
-        let (store, binding, restored_active_attempt) = loop {
+        let (store, binding) = loop {
             if cancellation_token.is_cancelled() {
                 return Ok(()); // The worker reports an interrupted turn.
             }
             let Some(mut binding) = candidate else {
-                turn.agent_task_binding.get_or_init(|| None);
-                return Ok(());
+                return Err(StoreError::InvalidAssignment(format!(
+                    "delegated thread {thread_id} has no current task binding for {agent_path}"
+                )));
             };
             let update = self.assignment_update(binding.assignment_id);
             let _guard = update.lock().await;
@@ -1525,59 +1534,33 @@ impl AgentTaskCoordinator {
             if cancellation_token.is_cancelled() {
                 return Ok(());
             }
+            self.require_root_scope(&authorization.root_session_id)?;
             let active = authorization.current_attempt.attempt_id == binding.attempt_id
                 && authorization.current_attempt.state == AttemptState::Active;
-            let typed_obligations = matches!(authorization.admission_origin, AssignmentAdmissionOrigin::Typed);
-            if typed_obligations
-                && (turn.extension_data.get::<UnscopedFollowupWake>().is_some()
-                    || (captured.is_some()
-                        && (!active || !current_binding().is_some_and(|current| {
-                            current.assignment_id == binding.assignment_id
-                                && current.attempt_id == binding.attempt_id
-                        }))))
+            if captured.is_some()
+                && (!active || !current_binding().is_some_and(|current| {
+                    current.assignment_id == binding.assignment_id
+                        && current.attempt_id == binding.attempt_id
+                }))
             {
-                // The exact wake was superseded at the install-to-worker
-                // boundary. Abort before sampling and recover unrecorded
-                // mail through the existing finalizer.
+                // The exact wake was superseded before sampling. Recover
+                // unrecorded mail through the existing finalizer.
                 cancellation_token.cancel();
                 return Ok(());
             }
             if !active {
-                // Typed attempts cannot be renewed implicitly. Reject before sampling,
-                // rather than spending a model request whose first tool must be blocked.
-                if !matches!(
-                    authorization.admission_origin,
-                    AssignmentAdmissionOrigin::LegacyMessage { .. }
-                ) {
-                    return Err(StoreError::InvalidAssignment(format!(
-                        "typed assignment {} has no active bound attempt; recover its retained receipt with get_agent_task, or explicitly admit new work before requesting another turn",
-                        binding.assignment_id
-                    )));
-                }
-                if captured.is_some() {
-                    return Err(StoreError::InvalidAssignment(format!(
-                        "plain-message assignment {} no longer owns this turn's admitted attempt",
-                        binding.assignment_id
-                    )));
-                }
-                binding = store.begin_legacy_agent_turn(binding.assignment_id).await?;
-                // Publish the durable successor in this poll, before cancellation
-                // can be observed or metric restoration can await.
-                self.remember_binding(binding.clone());
-                self.advance_task_metric_attempt(binding.assignment_id, binding.attempt_id);
+                return Err(StoreError::InvalidAssignment(format!(
+                    "assignment {} has no active bound attempt; recover its retained receipt with agent_task/get, or explicitly admit new work before requesting another turn",
+                    binding.assignment_id
+                )));
             }
             turn.agent_task_binding.get_or_init(|| Some(binding.clone()));
-            if typed_obligations {
-                turn.extension_data.get_or_init(|| TypedFollowupAttempt {
-                    assignment_id: binding.assignment_id,
-                    attempt_id: binding.attempt_id,
-                });
-                turn.extension_data
-                    .get_or_init(super::task_capabilities::CapabilityRefusals::default)
-                    .use_typed_obligations();
-            }
+            turn.extension_data.get_or_init(|| TypedFollowupAttempt {
+                assignment_id: binding.assignment_id,
+                attempt_id: binding.attempt_id,
+            });
             self.register_task_usage(thread_id, turn, &binding);
-            break (store, binding, active);
+            break (store, binding);
         };
 
         if !self.has_task_metric_runtime(binding.assignment_id) {
@@ -1594,7 +1577,7 @@ impl AgentTaskCoordinator {
                         current.assignment_id == binding.assignment_id
                             && current.attempt_id == binding.attempt_id)
                     {
-                        self.activate_task_metric_attempt(&task, restored_active_attempt);
+                        self.activate_task_metric_attempt(&task, /*restored_active_attempt*/ true);
                     }
                 }
                 Ok(_) => {}
@@ -1718,7 +1701,7 @@ impl AgentTaskCoordinator {
         expected_attempt_id: AttemptId,
     ) -> StoreResult<Option<AgentReceipt>> {
         self.seal_missing_receipt_with_host_completion(
-            agent_path, expected_thread_id, status, expected_attempt_id, None, None, None,
+            agent_path, expected_thread_id, status, expected_attempt_id, None, None,
         ).await
     }
 
@@ -1792,7 +1775,6 @@ impl AgentTaskCoordinator {
         expected_thread_id: ThreadId,
         status: &AgentStatus,
         expected_attempt_id: AttemptId,
-        declared_gaps: Option<Vec<String>>,
         retained_turn_id: Option<&str>,
         mut host_completion: Option<&mut codex_agent_task_store::DeferredHostCompletionWake>,
     ) -> StoreResult<Option<AgentReceipt>> {
@@ -1821,13 +1803,11 @@ impl AgentTaskCoordinator {
             }
             return Ok(None);
         }
-        let declared_gaps = match declared_gaps {
-            Some(gaps) => gaps,
-            None if self.terminal_dispatch_pending(store.as_ref(), binding.attempt_id).await? => {
-                return Ok(None);
-            }
-            None => Vec::new(),
-        };
+        if retained_turn_id.is_none()
+            && self.terminal_dispatch_pending(store.as_ref(), binding.attempt_id).await?
+        {
+            return Ok(None);
+        }
         if super::status::is_final(status)
             && task
                 .validation_calls
@@ -1877,10 +1857,6 @@ impl AgentTaskCoordinator {
             .filter(|call| call.attempt_id == binding.attempt_id && call.status.is_terminal())
             .map(|call| call.call_id.clone())
             .collect();
-        let legacy_outcome = matches!(
-            task.assignment.admission_origin,
-            AssignmentAdmissionOrigin::LegacyMessage { .. }
-        );
         let (outcome, summary) = match status {
             AgentStatus::Stopped {
                 last_agent_message,
@@ -1916,13 +1892,7 @@ impl AgentTaskCoordinator {
                 "Agent stopped without a final response.".to_string(),
             ),
         };
-        // A final response ends the turn; it cannot outrank the host's own record
-        // that the turn left work undone. The report still reaches the parent.
-        let unfulfilled = legacy_outcome
-            && outcome == AgentStatusClaim::Completed
-            && !declared_gaps.is_empty();
-        let outcome = if unfulfilled { AgentStatusClaim::NeedsMain } else { outcome };
-        let mut receipt = ReceiptDraft {
+        let receipt = ReceiptDraft {
             status: AgentStatusClaim::NeedsMain,
             summary: format!(
                 "typed agent {agent_path}, attempt {}, stopped with execution outcome {outcome:?} without submitting a receipt: {summary}", binding.attempt_id
@@ -1948,23 +1918,8 @@ impl AgentTaskCoordinator {
             architecture_contract: None,
             host_written_paths: None,
         };
-        if legacy_outcome {
-            receipt.status = outcome;
-            receipt.summary = summary;
-            // A host final response is lifecycle evidence, not a typed
-            // validation/acceptance report.
-            receipt.validation_call_ids.clear();
-            receipt.blockers = if unfulfilled { declared_gaps } else { Vec::new() };
-            receipt.next_action = unfulfilled.then(|| {
-                "Treat this report as unfulfilled until its blockers are resolved; handle them here or send this worker a follow-up.".to_string()
-            });
-        }
         let result = if let Some(publication) = host_completion {
-            publication.seal_receipt(receipt, legacy_outcome).await
-        } else if legacy_outcome {
-            store
-                .record_legacy_agent_outcome(binding.attempt_id, receipt)
-                .await
+            publication.seal_receipt(receipt).await
         } else {
             store
                 .submit_agent_receipt(binding.attempt_id, receipt)
@@ -1989,7 +1944,7 @@ impl AgentTaskCoordinator {
     fn required_store(&self) -> StoreResult<Arc<LocalAgentTaskStore>> {
         self.store().ok_or_else(|| {
             StoreError::CorruptData(
-                "typed agent task store is unavailable for this legacy or uninitialized session"
+                "typed agent task store is unavailable for this session"
                     .to_string(),
             )
         })

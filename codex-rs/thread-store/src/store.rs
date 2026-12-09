@@ -7,8 +7,6 @@ use crate::ProjectMoveOutcome;
 use codex_git_utils::RepositoryContext;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::ThreadHistoryMode;
-use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -49,18 +47,7 @@ pub type ThreadStoreFuture<'a, T> = Pin<Box<dyn Future<Output = ThreadStoreResul
 /// preserve submission order for accepted operations, including work that continues after
 /// cancellation. An error or cancelled future does not prove that no items were accepted;
 /// callers must not blindly replay an append batch.
-pub trait ThreadStore: Any + Send + Sync {
-    /// Return this store as [`Any`] for implementation-owned escape hatches.
-    fn as_any(&self) -> &dyn Any;
-
-    /// Returns the history mode to use when history does not carry a persisted mode.
-    ///
-    /// The default is legacy so existing stores stay compatible. Stores whose durable contract is
-    /// already paginated should override this instead of relying on core to infer storage behavior.
-    fn default_history_mode(&self) -> ThreadHistoryMode {
-        ThreadHistoryMode::Legacy
-    }
-
+pub trait ThreadStore: Send + Sync {
     /// Creates a new live thread.
     fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()>;
 

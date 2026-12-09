@@ -8,19 +8,16 @@ use crate::ProfileV2Name;
 use crate::RequirementsLayerEntry;
 use crate::compose_requirements;
 use crate::config_requirements::RequirementSource;
-use crate::config_requirements::SandboxModeRequirement;
 use crate::config_toml::ConfigToml;
 use crate::config_toml::ProjectConfig;
 use crate::config_toml::ProjectLookup;
 use crate::config_toml::normalize_project_lookup_key;
 use crate::config_toml::normalized_project_lookup_keys;
-use crate::diagnostics::ConfigError;
 use crate::diagnostics::ConfigPathSegment;
 use crate::diagnostics::config_error_for_layered_path;
 use crate::diagnostics::config_error_from_toml;
 use crate::diagnostics::deserialize_layered_config;
 use crate::diagnostics::io_error_from_config_error;
-use crate::merge::is_multi_agent_v2_feature_path;
 use crate::overrides::build_cli_overrides_layer;
 use crate::project_root_markers::default_project_root_markers;
 use crate::project_root_markers::project_root_markers_from_config;
@@ -36,7 +33,6 @@ use crate::thread_config::ThreadConfigContext;
 use crate::thread_config::ThreadConfigLoader;
 use codex_file_system::ExecutorFileSystem;
 use codex_git_utils::resolve_root_git_project_for_trust_from_checkout;
-use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::TrustLevel;
 use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -54,17 +50,7 @@ const DEFAULT_PROGRAM_DATA_DIR_WINDOWS: &str = r"C:\ProgramData";
 // choose where a user's credentials are sent or which local commands are run.
 // These settings are still supported from user, system, managed, and runtime
 // config layers.
-const PROJECT_LOCAL_CONFIG_DENYLIST: &[&str] = &[
-    "openai_base_url",
-    "chatgpt_base_url",
-    "apps_mcp_product_sku",
-    "model_provider",
-    "model_providers",
-    "notify",
-    "profile",
-    "profiles",
-    "otel",
-];
+const PROJECT_LOCAL_CONFIG_DENYLIST: &[&str] = &["openai_base_url", "chatgpt_base_url", "otel"];
 
 /// To build up the set of admin-enforced constraints, requirements layers are
 /// collected in ascending precedence order, matching config layers, and then
@@ -131,7 +117,7 @@ pub async fn load_config_layers_state(
 
         if !ignore_managed_requirements {
             if let Some(layers) = cloud_config_bundle
-                .load_layers(codex_home, strict_config)
+                .load_layers(codex_home, /*strict_config*/ true)
                 .await?
             {
                 cloud_layers = layers;
@@ -151,7 +137,7 @@ pub async fn load_config_layers_state(
             system_overlay_requirements,
         } = cloud_layers;
         let loaded_config_layers =
-            layer_io::load_config_layers_internal(fs, overrides.clone(), strict_config)
+            layer_io::load_config_layers_internal(fs, overrides.clone())
                 .await?;
         if !ignore_managed_requirements {
             requirements_layers.extend(baseline_requirements);
@@ -228,7 +214,7 @@ pub async fn load_config_layers_state(
         let system_layer = load_config_toml_for_required_layer(
             fs,
             &system_config_toml_file,
-            strict_config,
+            /*strict_config*/ true,
             |config_toml| {
                 ConfigLayerEntry::new(
                     ConfigLayerSource::System {
@@ -258,28 +244,6 @@ pub async fn load_config_layers_state(
             strict_config,
         )
         .await?;
-        if let Some(active_user_profile) = active_user_profile.as_ref()
-            && let Some(base_user_config) = base_user_layer.config.as_table()
-        {
-            let legacy_profile_is_selected = base_user_config
-                .get("profile")
-                .and_then(TomlValue::as_str)
-                .is_some_and(|profile| profile == active_user_profile.as_str());
-            let legacy_profile_table_exists = base_user_config
-                .get("profiles")
-                .and_then(TomlValue::as_table)
-                .is_some_and(|profiles| profiles.contains_key(active_user_profile.as_str()));
-            if legacy_profile_is_selected || legacy_profile_table_exists {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "--profile `{active_user_profile}` cannot be used while {} contains legacy `profile = \"{active_user_profile}\"` or `[profiles.{active_user_profile}]` config; move those settings into {} and remove the legacy profile selector/table. See https://developers.openai.com/codex/config-advanced#profiles for more information.",
-                        base_user_file.as_path().display(),
-                        active_user_file.as_path().display()
-                    ),
-                ));
-            }
-        }
         layers.push(base_user_layer);
 
         if active_user_file != base_user_file {
@@ -526,7 +490,6 @@ async fn load_config_toml_for_required_layer(
                     config_error_from_toml(toml_file.as_path(), &contents, err.clone());
                 io_error_from_config_error(io::ErrorKind::InvalidData, config_error, Some(err))
             })?;
-            let config = migrate_config_toml(config, toml_file.as_path())?;
             if strict_config {
                 validate_config_toml_strictly(
                     toml_file.as_path(),
@@ -544,7 +507,7 @@ async fn load_config_toml_for_required_layer(
         }
         Err(e) => {
             if e.kind() == io::ErrorKind::NotFound {
-                migrate_config_toml(TomlValue::Table(toml::map::Map::new()), toml_file.as_path())
+                Ok(TomlValue::Table(toml::map::Map::new()))
             } else {
                 Err(io::Error::new(
                     e.kind(),
@@ -562,320 +525,6 @@ async fn load_config_toml_for_required_layer(
         Some((contents, base_dir)) => entry.with_raw_toml(contents, base_dir),
         None => entry,
     })
-}
-
-const LEGACY_FEATURE_ALIASES: &[(&str, &str)] = &[
-    ("connectors", "apps"),
-    ("experimental_use_unified_exec_tool", "unified_exec"),
-    ("request_permissions", "exec_permission_approvals"),
-    ("imagegenext", "image_generation"),
-    ("collab", "multi_agent"),
-    ("codex_hooks", "hooks"),
-];
-
-const LEGACY_WINDOWS_SANDBOX_FEATURE_KEYS: &[&str] = &[
-    "experimental_windows_sandbox",
-    "elevated_windows_sandbox",
-    "enable_experimental_windows_sandbox",
-];
-
-const REMOVED_FEATURE_KEYS: &[&str] = &[
-    "undo",
-    "js_repl",
-    "js_repl_tools_only",
-    "terminal_resize_reflow",
-    "search_tool",
-    "codex_git_commit",
-    "sqlite",
-    "apply_patch_freeform",
-    "request_rule",
-    "remote_models",
-    "multi_agent_mode",
-    "apps_mcp_path_override",
-    "tool_search",
-    "tool_search_always_defer_mcp_tools",
-    "unavailable_dummy_tools",
-    "plugin_hooks",
-    "external_migration",
-    "resize_all_images",
-    "skill_env_var_dependency_prompt",
-    "mentions_v2",
-    "steer",
-    "collaboration_modes",
-    "remote_control",
-    "image_detail_original",
-    "tui_app_server",
-    "workspace_owner_usage_nudge",
-    "responses_websockets",
-    "responses_websockets_v2",
-    "remote_compaction_v2",
-    "chronicle",
-    "telepathy",
-    "token_budget",
-    "context_management",
-];
-
-/// Apply the same semantic migration used when loading a config file.
-pub fn migrate_config_toml(value: TomlValue, path: &Path) -> io::Result<TomlValue> {
-    migrate_config_toml_for_source(value, &path.display().to_string())
-}
-
-// Preserve TOML value equality except that unchanged NaNs must not trigger a
-// migration or replace a formatted item. Compare NaN bits to retain the sign.
-fn migration_values_equal(left: &TomlValue, right: &TomlValue) -> bool {
-    match (left, right) {
-        (TomlValue::Float(left), TomlValue::Float(right)) if left.is_nan() && right.is_nan() => {
-            left.to_bits() == right.to_bits()
-        }
-        (TomlValue::Array(left), TomlValue::Array(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| migration_values_equal(left, right))
-        }
-        (TomlValue::Table(left), TomlValue::Table(right)) => {
-            left.len() == right.len()
-                && left.iter().all(|(key, left)| {
-                    right
-                        .get(key)
-                        .is_some_and(|right| migration_values_equal(left, right))
-                })
-        }
-        _ => left == right,
-    }
-}
-
-/// Apply the loader's migrations before semantic edits, preserving unrelated
-/// document formatting. Callers must hold the config writer lock.
-pub fn migrate_config_document(
-    document: &mut toml_edit::DocumentMut,
-    path: &Path,
-) -> io::Result<bool> {
-    let original: TomlValue = toml::from_str(&document.to_string())
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    migrate_config_document_from_value(document, &original, path)
-}
-
-/// Apply migrations to a formatted document when its original value has
-/// already been parsed from the same bytes under the config writer lock.
-pub fn migrate_config_document_from_value(
-    document: &mut toml_edit::DocumentMut,
-    original: &TomlValue,
-    path: &Path,
-) -> io::Result<bool> {
-    let migrated = migrate_config_toml(original.clone(), path)?;
-    if migration_values_equal(original, &migrated) {
-        return Ok(false);
-    }
-    let canonical = toml::to_string(&migrated)
-        .map_err(io::Error::other)?
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    let (Some(original_table), Some(migrated_table)) = (original.as_table(), migrated.as_table())
-    else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "config root is not a table",
-        ));
-    };
-    reconcile_migrated_table(
-        document.as_table_mut(),
-        original_table,
-        migrated_table,
-        canonical.as_table(),
-    )?;
-    Ok(true)
-}
-
-fn reconcile_migrated_table(
-    document: &mut dyn toml_edit::TableLike,
-    original: &toml::map::Map<String, TomlValue>,
-    migrated: &toml::map::Map<String, TomlValue>,
-    canonical: &dyn toml_edit::TableLike,
-) -> io::Result<()> {
-    for key in original.keys().filter(|key| !migrated.contains_key(*key)) {
-        document.remove(key);
-    }
-    for (key, value) in migrated {
-        let before = original.get(key);
-        if before.is_some_and(|before| migration_values_equal(before, value)) {
-            continue;
-        }
-        let replacement = canonical.get(key).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("migrated config entry `{key}` was not serialized"),
-            )
-        })?;
-        if let (Some(TomlValue::Table(before)), TomlValue::Table(after)) = (before, value)
-            && let Some(table) = document.get_mut(key).and_then(toml_edit::Item::as_table_like_mut)
-            && let Some(canonical_table) = replacement.as_table_like()
-        {
-            reconcile_migrated_table(table, before, after, canonical_table)?;
-        } else {
-            document.insert(key, replacement.clone());
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn migrate_config_toml_for_source(
-    mut value: TomlValue,
-    source: &str,
-) -> io::Result<TomlValue> {
-    let table = value.as_table_mut().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("config source {source} must contain a TOML table"),
-        )
-    })?;
-    let version = match table.get("config_version") {
-        None => 0,
-        Some(TomlValue::Integer(version)) => *version,
-        Some(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("config_version in {source} must be an integer"),
-            ));
-        }
-    };
-    if version == i64::from(crate::config_toml::CURRENT_CONFIG_VERSION) {
-        remove_obsolete_config_entries(table);
-        return Ok(value);
-    }
-    if version != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "unsupported config_version {version} in {source}; this build supports version {}",
-                crate::config_toml::CURRENT_CONFIG_VERSION
-            ),
-        ));
-    }
-
-    migrate_legacy_config_table(table);
-    table.insert(
-        "config_version".to_string(),
-        TomlValue::Integer(i64::from(crate::config_toml::CURRENT_CONFIG_VERSION)),
-    );
-    Ok(value)
-}
-
-fn migrate_legacy_config_table(table: &mut toml::map::Map<String, TomlValue>) {
-    if let Some(alias_value) = table.remove("experimental_use_unified_exec_tool") {
-        let features = table
-            .entry("features".to_string())
-            .or_insert_with(|| TomlValue::Table(toml::map::Map::new()));
-        if let Some(features) = features.as_table_mut() {
-            features
-                .entry("unified_exec".to_string())
-                .or_insert(alias_value);
-        }
-    }
-
-    remove_obsolete_config_entries(table);
-    migrate_legacy_windows_sandbox_mode(table);
-    if let Some(features) = table.get_mut("features").and_then(TomlValue::as_table_mut) {
-        migrate_legacy_feature_table(features);
-    }
-    if let Some(profiles) = table.get_mut("profiles").and_then(TomlValue::as_table_mut) {
-        for profile in profiles
-            .iter_mut()
-            .filter_map(|(_, value)| TomlValue::as_table_mut(value))
-        {
-            migrate_legacy_config_table(profile);
-            profile.remove("config_version");
-        }
-    }
-}
-
-fn remove_obsolete_config_entries(table: &mut toml::map::Map<String, TomlValue>) {
-    for ignored in [
-        "model_supports_reasoning_summaries",
-        "ghost_snapshot",
-        "js_repl_node_path",
-        "js_repl_node_module_dirs",
-    ] {
-        table.remove(ignored);
-    }
-    if let Some(notice) = table.get_mut("notice").and_then(TomlValue::as_table_mut) {
-        notice.remove("hide_full_access_warning");
-        notice.remove("external_config_migration_prompts");
-    }
-    if let Some(features) = table.get_mut("features").and_then(TomlValue::as_table_mut) {
-        for key in REMOVED_FEATURE_KEYS {
-            features.remove(*key);
-        }
-    }
-    if let Some(profiles) = table.get_mut("profiles").and_then(TomlValue::as_table_mut) {
-        for profile in profiles
-            .iter_mut()
-            .filter_map(|(_, value)| TomlValue::as_table_mut(value))
-        {
-            remove_obsolete_config_entries(profile);
-        }
-    }
-}
-
-fn migrate_legacy_windows_sandbox_mode(table: &mut toml::map::Map<String, TomlValue>) {
-    let legacy_mode = table
-        .get("features")
-        .and_then(TomlValue::as_table)
-        .and_then(|features| {
-            if features
-                .get("elevated_windows_sandbox")
-                .and_then(TomlValue::as_bool)
-                == Some(true)
-            {
-                Some("elevated")
-            } else if [
-                "experimental_windows_sandbox",
-                "enable_experimental_windows_sandbox",
-            ]
-            .iter()
-            .any(|key| features.get(*key).and_then(TomlValue::as_bool) == Some(true))
-            {
-                Some("unelevated")
-            } else {
-                None
-            }
-        });
-
-    let Some(legacy_mode) = legacy_mode else {
-        return;
-    };
-    let windows = table
-        .entry("windows".to_string())
-        .or_insert_with(|| TomlValue::Table(toml::map::Map::new()));
-    if let Some(windows) = windows.as_table_mut() {
-        windows
-            .entry("sandbox".to_string())
-            .or_insert_with(|| TomlValue::String(legacy_mode.to_string()));
-    }
-}
-
-fn migrate_legacy_feature_table(features: &mut toml::map::Map<String, TomlValue>) {
-    for (legacy, canonical) in LEGACY_FEATURE_ALIASES {
-        if legacy == canonical {
-            continue;
-        }
-        if let Some(value) = features.remove(*legacy) {
-            features.entry((*canonical).to_string()).or_insert(value);
-        }
-    }
-    for key in REMOVED_FEATURE_KEYS {
-        features.remove(*key);
-    }
-    for key in LEGACY_WINDOWS_SANDBOX_FEATURE_KEYS {
-        features.remove(*key);
-    }
-    if let Some(multi_agent_v2) = features
-        .get_mut("multi_agent_v2")
-        .and_then(TomlValue::as_table_mut)
-    {
-        multi_agent_v2.remove("usage_hint_enabled");
-    }
 }
 
 fn validate_config_toml_strictly(
@@ -954,15 +603,12 @@ fn overlay_replaces_cli_path(
     path: &[String],
     cli_value: &TomlValue,
 ) -> bool {
-    for (index, segment) in path.iter().enumerate() {
+    for segment in path {
         if let Some(table) = overlay.as_table() {
             let Some(next) = table.get(segment) else {
                 return false;
             };
             overlay = next;
-        } else if overlay.is_bool() && is_multi_agent_v2_feature_path(&path[..index]) {
-            // An upper boolean toggle merges as .enabled into lower settings.
-            return segment == "enabled";
         } else {
             // Non-table overlays replace their entire subtree.
             return true;
@@ -1136,7 +782,7 @@ fn requirements_layers_from_legacy_scheme(
     let Some(config) = &loaded_config_layers.managed_config else {
         return Ok(Vec::new());
     };
-    let fields = ["approval_policy", "sandbox_mode"].into_iter()
+    let fields = ["approval_policy"].into_iter()
         .filter_map(|key| config.managed_config.get(key).map(|value| (key.to_owned(), value.clone())))
         .collect();
     let legacy_config: LegacyManagedConfigToml = TomlValue::Table(fields)
@@ -1155,26 +801,12 @@ fn requirements_layers_from_legacy_scheme(
 fn legacy_requirements_to_toml_value(legacy: LegacyManagedConfigToml) -> io::Result<TomlValue> {
     let LegacyManagedConfigToml {
         approval_policy,
-        sandbox_mode,
     } = legacy;
     let mut table = toml::map::Map::new();
     if let Some(approval_policy) = approval_policy {
         table.insert(
             "allowed_approval_policies".to_string(),
             toml_value_from_serializable(vec![approval_policy])?,
-        );
-    }
-    if let Some(sandbox_mode) = sandbox_mode {
-        let required_mode: SandboxModeRequirement = sandbox_mode.into();
-        // Allowing read-only is a requirement for Codex to function correctly.
-        // So in this backfill path, we append read-only if it's not already specified.
-        let mut allowed_modes = vec![SandboxModeRequirement::ReadOnly];
-        if required_mode != SandboxModeRequirement::ReadOnly {
-            allowed_modes.push(required_mode);
-        }
-        table.insert(
-            "allowed_sandbox_modes".to_string(),
-            toml_value_from_serializable(allowed_modes)?,
         );
     }
     Ok(TomlValue::Table(table))
@@ -1323,11 +955,6 @@ fn sanitize_project_config(config: &mut TomlValue) -> Vec<String> {
             ignored_keys.push((*key).to_string());
         }
     }
-    if let Some(features) = table.get_mut("features").and_then(TomlValue::as_table_mut)
-        && features.remove("respect_system_proxy").is_some()
-    {
-        ignored_keys.push("features.respect_system_proxy".to_string());
-    }
     // Lock replay replaces ordinary layers with authoritative user contents.
     // Repository provenance must never select that replacement (or its output).
     if let Some(debug) = table.get_mut("debug").and_then(TomlValue::as_table_mut)
@@ -1473,15 +1100,6 @@ fn resolve_nested_path_fields(value: &mut TomlValue) -> io::Result<()> {
         }
         Ok(())
     }
-    if let Some(roots) = value
-        .get_mut("sandbox_workspace_write")
-        .and_then(|sandbox| sandbox.get_mut("writable_roots"))
-        .and_then(TomlValue::as_array_mut)
-    {
-        for root in roots {
-            path(root)?;
-        }
-    }
     if let Some(lock) = value
         .get_mut("debug")
         .and_then(|debug| debug.get_mut("config_lockfile"))
@@ -1499,23 +1117,10 @@ fn resolve_nested_path_fields(value: &mut TomlValue) -> io::Result<()> {
             }
         }
     }
-    if let Some(providers) = value.get_mut("model_providers").and_then(TomlValue::as_table_mut) {
-        for (_, provider) in providers.iter_mut() {
-            if let Some(cwd) = provider.get_mut("auth").and_then(|auth| auth.get_mut("cwd")) {
-                path(cwd)?;
-            }
-        }
-    }
     if let Some(profiles) = value.get_mut("profiles").and_then(TomlValue::as_table_mut) {
         for (_, profile) in profiles.iter_mut() {
-            for key in [
-                "model_catalog_json",
-                "model_instructions_file",
-                "experimental_compact_prompt_file",
-            ] {
-                if let Some(value) = profile.get_mut(key) {
-                    path(value)?;
-                }
+            if let Some(value) = profile.get_mut("model_instructions_file") {
+                path(value)?;
             }
         }
     }
@@ -1792,19 +1397,7 @@ async fn load_project_layers(
                         continue;
                     }
                 };
-                let mut config = match migrate_config_toml(config, config_file.as_path()) {
-                    Ok(config) => config,
-                    Err(err) if decision.is_trusted() => return Err(err),
-                    Err(_) => {
-                        layers.push(project_layer_entry(
-                            &dot_codex_abs,
-                            TomlValue::Table(toml::map::Map::new()),
-                            disabled_reason.clone(),
-                            hooks_config_folder_override.clone(),
-                        ));
-                        continue;
-                    }
-                };
+                let mut config = config;
                 let ignored_project_config_keys = sanitize_project_config(&mut config);
                 // Linked worktrees never use their local hooks. The effective
                 // root-checkout subtree is validated against its own source.
@@ -1894,7 +1487,7 @@ async fn merge_root_checkout_project_hooks(
         .await
     {
         Ok(contents) => {
-            let parsed = toml::from_str(&contents).map_err(|err| {
+            let mut parsed: TomlValue = toml::from_str(&contents).map_err(|err| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -1903,7 +1496,6 @@ async fn merge_root_checkout_project_hooks(
                     ),
                 )
             })?;
-            let mut parsed = migrate_config_toml(parsed, hooks_config_file.as_path())?;
             if let Some(hooks) = parsed.as_table_mut().and_then(|table| table.remove("hooks")) {
                 // Only hooks are imported. Check the original value before path
                 // resolution, and use the root-checkout file for diagnostics.
@@ -1955,7 +1547,6 @@ async fn merge_root_checkout_project_hooks(
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
 struct LegacyManagedConfigToml {
     approval_policy: Option<AskForApproval>,
-    sandbox_mode: Option<SandboxMode>,
 }
 
 

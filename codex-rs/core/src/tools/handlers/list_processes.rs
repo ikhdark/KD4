@@ -131,14 +131,12 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
                 ));
             };
             let args: Arguments = parse_arguments(arguments)?;
-            // Registration requires the same gate; host processes are not an
-            // inventory of a remote or read-restricted environment.
+            // Registration requires the same local readiness and read-access gate.
             if !invocation
                 .step_context
                 .environments
-                .turn_environments
-                .iter()
-                .any(|environment| !environment.environment.is_remote())
+                .primary()
+                .is_some()
                 || !invocation
                     .step_context
                     .turn

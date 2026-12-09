@@ -18,16 +18,13 @@ use crate::ReadThreadParams;
 use crate::ResumeThreadParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
-use crate::error::reject_paginated_history_mode;
 use crate::error::thread_store_io_error;
-use crate::types::canonical_history_mode_from_rollout_items;
 
 const ROLLOUT_SIZE_BYTES_METRIC: &str = "codex.rollout.size_bytes";
 
 pub(super) struct StartedRecorder {
     recorder: RolloutRecorder,
     history: Option<Arc<Vec<RolloutItem>>>,
-    history_mode: super::ThreadHistoryMode,
 }
 
 /// Keep startup custody until the observer actually receives the initialized
@@ -83,7 +80,7 @@ where
                     break (operation, order, projection);
                 }
             };
-            let StartedRecorder { recorder, history, history_mode } = start(store.clone()).await?;
+            let StartedRecorder { recorder, history } = start(store.clone()).await?;
             let guard = InitializationGuard {
                 recorder: Some(recorder.clone()),
                 store: store.clone(),
@@ -95,7 +92,7 @@ where
                 history.clone(),
             )
             .await?;
-            store.insert_live_recorder(thread_id, recorder, history_mode).await?;
+            store.insert_live_recorder(thread_id, recorder).await?;
             Ok::<_, ThreadStoreError>((guard, history))
         }
         .await;
@@ -139,14 +136,12 @@ pub(super) async fn create_thread(
     params: CreateThreadParams,
 ) -> ThreadStoreResult<StartedRecorder> {
     let thread_id = params.thread_id;
-    let history_mode = params.history_mode;
     store.ensure_live_recorder_absent(thread_id).await?;
     let recorder = create_thread::create_thread(store, params).await?;
     reject_pending_git_on_create(store, thread_id).await?;
     Ok(StartedRecorder {
         recorder,
         history: None,
-        history_mode,
     })
 }
 
@@ -156,7 +151,6 @@ pub(super) async fn create_thread_with_repository_context(
     repository_context: Option<RepositoryContext>,
 ) -> ThreadStoreResult<StartedRecorder> {
     let thread_id = params.thread_id;
-    let history_mode = params.history_mode;
     store.ensure_live_recorder_absent(thread_id).await?;
     let recorder =
         create_thread::create_thread_with_repository_context(store, params, repository_context)
@@ -165,7 +159,6 @@ pub(super) async fn create_thread_with_repository_context(
     Ok(StartedRecorder {
         recorder,
         history: None,
-        history_mode,
     })
 }
 
@@ -242,8 +235,6 @@ async fn resume_thread_owned(
             message: "resume rollout belongs to a different thread".to_string(),
         });
     }
-    let history_mode = thread.history_mode;
-    reject_paginated_history_mode(history_mode)?;
     let rollout_path = thread
         .rollout_path
         .ok_or_else(|| ThreadStoreError::Internal {
@@ -253,10 +244,8 @@ async fn resume_thread_owned(
         codex_home: store.config.codex_home.clone(),
         sqlite_home: store.config.sqlite_home.clone(),
         cwd,
-        model_provider_id: params.metadata.model_provider.clone(),
     };
     let validate_history = |history: &[RolloutItem]| -> ThreadStoreResult<()> {
-        reject_paginated_history_mode(canonical_history_mode_from_rollout_items(history))?;
         if let Some(RolloutItem::SessionMeta(meta)) = history
             .iter()
             .find(|item| matches!(item, RolloutItem::SessionMeta(_)))
@@ -301,7 +290,6 @@ async fn resume_thread_owned(
     Ok(StartedRecorder {
         recorder,
         history: Some(Arc::new(history)),
-        history_mode,
     })
 }
 
@@ -329,16 +317,7 @@ async fn repair_resume_discovery_metadata(
             // timestamps. It also retains the archived state on resume.
             let archived =
                 super::helpers::rollout_path_is_archived(store.config.codex_home.as_path(), path);
-            if !codex_rollout::state_integration::reconcile_rollout(
-                Some(db),
-                path,
-                &store.config.default_model_provider_id,
-                None,
-                &[],
-                archived.then_some(true),
-            )
-            .await
-            {
+            if !codex_rollout::state_integration::reconcile_rollout(db, path, Some(archived)).await {
                 return Err(thread_store_io_error(std::io::Error::other(
                     "resume metadata reconciliation remains deferred",
                 )));
@@ -378,12 +357,8 @@ async fn repair_resume_discovery_metadata(
                 "resume metadata identity mismatch",
             )));
         }
-        let mut facts = builder.build(&store.config.default_model_provider_id);
-        codex_state::apply_rollout_items(
-            &mut facts,
-            history,
-            &store.config.default_model_provider_id,
-        );
+        let mut facts = builder.build();
+        codex_state::apply_rollout_items(&mut facts, history);
         db.patch_existing_thread_metadata(id, |row| {
             if row.first_user_message.is_none() {
                 row.first_user_message = facts.first_user_message;
@@ -504,8 +479,74 @@ pub(super) async fn persist_recorder(
     thread_id: ThreadId,
     recorder: &RolloutRecorder,
 ) -> ThreadStoreResult<()> {
+    cover_first_publication(store, thread_id, recorder).await?;
     recorder.persist().await.map_err(thread_store_io_error)?;
     sync_materialized_rollout_path(store, thread_id, recorder).await
+}
+
+/// The barrier that creates a deferred rollout publishes a file that has no
+/// indexed row. A live-thread owner commits its own witness before that; a
+/// direct store caller has none, so commit one here, before any byte exists.
+async fn cover_first_publication(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    recorder: &RolloutRecorder,
+) -> ThreadStoreResult<()> {
+    let Some(state_db) = store.state_db.as_ref() else {
+        return Ok(());
+    };
+    if codex_rollout::existing_rollout_path(recorder.rollout_path()).await.is_some() {
+        return Ok(());
+    }
+    let witnessed = state_db
+        .has_rollout_publication(thread_id)
+        .await
+        .map_err(|error| publication_error(thread_id, error))?;
+    if !witnessed {
+        state_db
+            .begin_rollout_publication(thread_id, recorder.rollout_path())
+            .await
+            .map_err(|error| publication_error(thread_id, error))?;
+    }
+    Ok(())
+}
+
+fn publication_error(thread_id: ThreadId, error: impl std::fmt::Display) -> ThreadStoreError {
+    ThreadStoreError::Internal {
+        message: format!("rollout publication witness for {thread_id}: {error}"),
+    }
+}
+
+/// Commit the witness before the rollout of this live thread can run ahead of its
+/// indexed row. The caller owns the returned epoch; `None` means no index exists.
+pub(super) async fn begin_rollout_publication(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+) -> ThreadStoreResult<Option<i64>> {
+    let Some(state_db) = store.state_db.as_ref() else {
+        return Ok(None);
+    };
+    let path = rollout_path(store, thread_id).await?;
+    state_db
+        .begin_rollout_publication(thread_id, &path)
+        .await
+        .map(Some)
+        .map_err(|error| publication_error(thread_id, error))
+}
+
+/// Retire exactly the epoch the caller settled; a newer epoch stays untouched.
+pub(super) async fn settle_rollout_publication(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    generation: i64,
+) -> ThreadStoreResult<()> {
+    let Some(state_db) = store.state_db.as_ref() else {
+        return Ok(());
+    };
+    state_db
+        .finish_rollout_publication(thread_id, generation)
+        .await
+        .map_err(|error| publication_error(thread_id, error))
 }
 
 pub(super) async fn flush_thread(
@@ -636,7 +677,7 @@ async fn sync_materialized_rollout_path(
         matches.map_err(|err| ThreadStoreError::Internal {
             message: format!("failed to update thread metadata for {thread_id}: {err}"),
         })?;
-        state_db
+        let updated = state_db
             .patch_existing_thread_metadata(thread_id, |current| {
                 if !rollout_path.exists() && !rollout_path.with_extension("jsonl.zst").exists() {
                     return;
@@ -647,11 +688,26 @@ async fn sync_materialized_rollout_path(
             .map_err(|err| ThreadStoreError::Internal {
                 message: format!("failed to update thread metadata for {thread_id}: {err}"),
             })?;
+        if !updated {
+            // The first bytes of a live writer can precede its first metadata
+            // barrier, which creates the row. Its witness covers that gap and the
+            // maintenance owner settles it; withdrawing coverage would only add a pass.
+            if state_db.has_rollout_publication(thread_id).await.unwrap_or(false) {
+                return Ok(());
+            }
+            return Err(ThreadStoreError::Internal {
+                message: format!("materialized rollout {thread_id} has no indexed row"),
+            });
+        }
         Ok(())
     }
     .await;
     if let Err(err) = result {
         warn!("failed to sync materialized rollout path for thread {thread_id}: {err}");
+        if let Err(error) = state_db.invalidate_thread_index().await {
+            warn!(%thread_id, %error, "failed to withdraw coverage after rollout publication");
+        }
+        return Err(err);
     }
     Ok(())
 }

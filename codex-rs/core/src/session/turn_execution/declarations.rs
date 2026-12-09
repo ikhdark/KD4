@@ -8,10 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use codex_features::Feature;
 use codex_file_system::ExecutorFileSystem;
 use codex_file_system::FileSystemSandboxContext;
-use codex_protocol::protocol::SessionSource;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
@@ -74,8 +72,7 @@ struct State {
 struct DeclarationState(Mutex<State>);
 
 pub(crate) fn required(turn: &TurnContext) -> bool {
-    turn.config.features.enabled(Feature::Kd4Runtime)
-        && !matches!(turn.session_source, SessionSource::Internal(_) | SessionSource::SubAgent(_))
+    !turn.session_source.is_non_root_agent()
 }
 
 fn valid_text(value: &str, limit: usize) -> bool {
@@ -225,16 +222,12 @@ struct PathComparison {
 
 impl PathComparison {
     fn new(turn: &TurnContext) -> Self {
-        // The declaration input and patch projection have no environment tag.
-        // Never pick the primary as their owner if more than one could own them.
-        let snapshot = &turn.environments;
-        let filesystem = match snapshot.turn_environments.as_slice() {
-            [environment] if snapshot.starting.is_empty() => Some((
+        let filesystem = turn.environments.primary().map(|environment| {
+            (
                 environment.environment.get_filesystem(),
-                turn.file_system_sandbox_context(None, environment.cwd()),
-            )),
-            _ => None,
-        };
+                codex_file_system::FileSystemSandboxContext::default(),
+            )
+        });
         Self { filesystem, case_insensitive: HashMap::new() }
     }
 

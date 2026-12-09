@@ -23,7 +23,6 @@ pub const PLUGIN_STARTER_PROMPT_MAX_LENGTH: u32 = 128;
 #[ts(rename_all = "camelCase", export_to = "v2/")]
 pub enum PluginRemoteErrorReason {
     AuthenticationRequired,
-    UnsupportedAuthMode,
     AccessDenied,
     NotFound,
     Transient,
@@ -164,7 +163,7 @@ pub struct PluginListParams {
     #[ts(optional = nullable)]
     pub cwds: Option<Vec<AbsolutePathBuf>>,
     /// Optional marketplace kind filter. When omitted, only local marketplaces are queried, plus
-    /// the default remote catalog when enabled by feature flag.
+    /// the default remote catalog when backend authentication is available.
     #[ts(optional = nullable)]
     pub marketplace_kinds: Option<Vec<PluginListMarketplaceKind>>,
 }
@@ -723,10 +722,7 @@ pub enum PluginAuthPolicy {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, JsonSchema, TS)]
 #[ts(export_to = "v2/")]
 pub enum PluginAvailability {
-    /// Plugin-service currently sends `"ENABLED"` for available remote plugins.
-    /// Codex app-server exposes `"AVAILABLE"` in its API; the alias keeps
-    /// decoding compatible with that upstream response.
-    #[serde(rename = "AVAILABLE", alias = "ENABLED")]
+    #[serde(rename = "AVAILABLE")]
     #[ts(rename = "AVAILABLE")]
     #[default]
     Available,

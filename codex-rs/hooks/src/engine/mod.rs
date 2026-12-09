@@ -37,14 +37,14 @@ use codex_protocol::protocol::HookTrustStatus;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
 #[derive(Clone)]
 pub(crate) struct CommandShell {
-    pub program: String,
-    pub args: Vec<String>,
+    pub pwsh_path: Option<PathBuf>,
     pub mcp_executor: Option<Arc<dyn crate::mcp::HookMcpExecutor>>,
 }
 
@@ -278,24 +278,12 @@ pub(crate) struct ClaudeHooksEngine {
 
 impl ClaudeHooksEngine {
     pub(crate) fn new(
-        enabled: bool,
         bypass_hook_trust: bool,
         config_layer_stack: Option<&ConfigLayerStack>,
         plugin_hook_sources: Vec<PluginHookSource>,
         plugin_hook_load_warnings: Vec<String>,
         shell: CommandShell,
     ) -> Self {
-        if !enabled {
-            return Self {
-                handlers: Arc::from([]),
-                warnings: Vec::new(),
-                shell,
-                output_spiller: Some(HookOutputSpiller::new()),
-                once_per: Arc::new(HashMap::new()),
-                scoped_runs: Arc::new(Mutex::new(HashMap::new())),
-            };
-        }
-
         let discovered = discovery::discover_handlers(
             config_layer_stack,
             plugin_hook_sources,

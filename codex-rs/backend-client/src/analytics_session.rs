@@ -33,11 +33,10 @@ impl AnalyticsSession {
         http_client_factory: HttpClientFactory,
     ) -> Result<Self, String> {
         let auth_manager =
-            AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await;
+            AuthManager::shared_from_config(config).await;
         let auth = auth_manager
             .auth()
             .await
-            .filter(CodexAuth::is_chatgpt_auth)
             .ok_or("Sign in locally with ChatGPT to view Analytics.")?;
         let (Some(id), Some(_)) = (auth.get_account_id(), auth.get_chatgpt_user_id()) else {
             return Err("Analytics requires a ChatGPT account and user identity.".into());

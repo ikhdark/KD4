@@ -26,19 +26,17 @@ pub(crate) struct PromptTokenEstimates {
     pub(crate) calibrated_tokens: i64,
 }
 
-/// Estimates immutable prepared inputs, including every eligible transport fallback.
-/// No session lock is held while estimating content or preparing Lite images.
+/// Estimates immutable prepared inputs, including their eligible full-reseed representations.
+/// No session lock is held while projecting or estimating admission candidates.
 pub(crate) async fn prompt_token_estimates(
     sess: &Session,
     turn: &TurnContext,
     prompt: &Prompt,
 ) -> PromptTokenEstimates {
-    let lite = turn.model_info.use_responses_lite;
-    let inputs = prompt.get_formatted_admission_views(lite);
-    let is_openai = turn.provider.info().is_openai();
+    let inputs = prompt.get_formatted_admission_views();
     let bases = inputs
         .into_iter()
-        .map(|input| prompt.calibration_basis_for_provider_view(input, 0, is_openai))
+        .map(|input| prompt.calibration_basis_for_provider_view(input, 0))
         .collect::<Vec<_>>();
     let local_tokens = bases
         .iter()
@@ -51,7 +49,6 @@ pub(crate) async fn prompt_token_estimates(
             .iter()
             .map(|basis| {
                 state.prompt_token_calibration.estimate_prompt(
-                    &turn.config.model_provider_id,
                     &turn.model_info.slug,
                     basis,
                 )
@@ -423,7 +420,7 @@ pub(super) async fn choose_provider_read_prompt(
             // This trial includes every verified offer. Fixed sibling results,
             // failure details and notices remain part of the measured input.
             let mandatory_effective_bytes = trial
-                .get_formatted_admission_views(turn.model_info.use_responses_lite)
+                .get_formatted_admission_views()
                 .iter()
                 .filter_map(|input| serde_json::to_vec(input).ok())
                 .map(|bytes| bytes.len())

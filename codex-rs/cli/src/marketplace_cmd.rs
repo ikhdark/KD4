@@ -22,7 +22,6 @@ use codex_core_plugins::marketplace_remove::MarketplaceRemoveOutcome;
 use codex_core_plugins::marketplace_remove::MarketplaceRemoveRequest;
 use codex_core_plugins::marketplace_remove::remove_marketplace;
 use codex_login::CodexAuth;
-use codex_login::auth::read_codex_api_key_from_env;
 use codex_plugin::validate_plugin_segment;
 use codex_protocol::auth::AuthMode;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -614,21 +613,8 @@ pub(crate) fn configured_marketplace_sources(
 }
 
 pub(crate) async fn load_cli_auth_mode(config: &Config) -> std::io::Result<Option<AuthMode>> {
-    if let Some(api_key) = read_codex_api_key_from_env() {
-        return Ok(Some(CodexAuth::from_api_key(&api_key).api_auth_mode()));
-    }
-
-    let auth_route_config = config.auth_route_config();
-    match CodexAuth::from_auth_storage(
-        &config.codex_home,
-        config.cli_auth_credentials_store_mode,
-        Some(&config.chatgpt_base_url),
-        config.auth_keyring_backend_kind(),
-        &auth_route_config,
-    )
-    .await
-    {
-        Ok(auth) => Ok(auth.map(|auth| auth.api_auth_mode())),
+    match CodexAuth::from_auth_storage(&config.codex_home).await {
+        Ok(auth) => Ok(auth.map(|auth| auth.auth_mode())),
         Err(err) if codex_login::AuthFileSizeError::from_io(&err).is_some() => Err(err),
         Err(_) => Ok(None),
     }

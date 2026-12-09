@@ -13,8 +13,7 @@ run a turn::
 """
 
 from importlib import import_module as _import_module
-from typing import TYPE_CHECKING as _TYPE_CHECKING
-from typing import Any as _Any
+from typing import TYPE_CHECKING as _TYPE_CHECKING, Any as _Any
 
 from ._version import __version__
 
@@ -36,7 +35,6 @@ if _TYPE_CHECKING:
         LocalImageInput,
         MentionInput,
         RunInput,
-        Sandbox,
         SkillInput,
         TextInput,
         Thread,
@@ -44,7 +42,6 @@ if _TYPE_CHECKING:
         TurnResult,
     )
     from .client import CodexConfig
-    from .inference import InferenceSlotsExhausted, InferenceWorkflow, latest_in_window
     from .errors import (
         CodexError,
         CodexRpcError,
@@ -59,6 +56,7 @@ if _TYPE_CHECKING:
         TransportClosedError,
         is_retryable_error,
     )
+    from .inference import InferenceSlotsExhausted, InferenceWorkflow, latest_in_window
     from .retry import retry_on_overload
 
 # Resolve the same owning module once on demand. Do not synthesize wrappers:
@@ -68,7 +66,6 @@ _LAZY_EXPORTS = {
     "Codex": ".api",
     "AsyncCodex": ".api",
     "ApprovalMode": ".api",
-    "Sandbox": ".api",
     "ChatgptLoginHandle": ".api",
     "DeviceCodeLoginHandle": ".api",
     "AsyncChatgptLoginHandle": ".api",
@@ -129,7 +126,6 @@ __all__ = [
     "Codex",
     "AsyncCodex",
     "ApprovalMode",
-    "Sandbox",
     "ChatgptLoginHandle",
     "DeviceCodeLoginHandle",
     "AsyncChatgptLoginHandle",

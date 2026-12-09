@@ -15,18 +15,18 @@
       },
       "properties": {
         "callable": {
-          "description": "Whether the connector is enabled and has a non-synthetic, model-visible tool allowed by effective MCP and app/tool policy in the committed runtime snapshot.",
+          "description": "Whether the app is enabled and has a model-visible, allowed tool in the live snapshot.",
           "type": "boolean"
         },
         "enabled": {
-          "description": "Effective enabled state after applying global, workspace, local, and managed configuration at read time.",
+          "description": "Effective enabled state after applying global, workspace, local, and managed policy.",
           "type": "boolean"
         },
         "id": {
           "type": "string"
         },
         "runtimeName": {
-          "description": "Best-effort name carried by the runtime tool catalog. Canonical app metadata remains owned by `app/read`.",
+          "description": "Name carried by the runtime tool catalog, if available. See `app/read` for directory metadata.",
           "type": [
             "string",
             "null"
@@ -51,7 +51,7 @@
       "type": "object"
     }
   },
-  "description": "The installed connectors in one committed runtime snapshot.",
+  "description": "Installed connectors from one committed snapshot. Missing runtime evidence is an RPC error.",
   "properties": {
     "apps": {
       "items": {

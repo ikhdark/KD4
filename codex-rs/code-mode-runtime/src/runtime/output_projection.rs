@@ -2106,7 +2106,7 @@ pub(super) fn tool_result_to_v8<'s>(
             || matches!(tool.name.as_str(), "update_plan" | "apply_patch" | "read_file"
                 | "read_tool_output" | "exec_command" | "write_stdin" | "inspect_files" | "list_files"
                 | "get_agent_task" | "submit_agent_receipt" | "mcp_resources" | "list_mcp_resources"
-                | "list_mcp_resource_templates" | "read_mcp_resource"));
+| "read_mcp_resource"));
     let native = json_to_v8(scope, &serde_json::json!({
         "presentation": presentation,
         "callId": runtime_tool_call_id,

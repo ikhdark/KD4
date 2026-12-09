@@ -1,4 +1,4 @@
-use crate::TelemetryAuthMode;
+use codex_protocol::auth::AuthMode;
 use crate::ToolDecisionSource;
 use crate::events::shared::log_and_trace_event;
 use crate::events::shared::log_event;
@@ -19,14 +19,10 @@ use crate::metrics::RESPONSES_API_ENGINE_SERVICE_TTFT_DURATION_METRIC;
 use crate::metrics::RESPONSES_API_INFERENCE_TIME_DURATION_METRIC;
 use crate::metrics::RESPONSES_API_OVERHEAD_DURATION_METRIC;
 use crate::metrics::Result as MetricsResult;
-use crate::metrics::SSE_EVENT_COUNT_METRIC;
-use crate::metrics::SSE_EVENT_DURATION_METRIC;
-use crate::metrics::SSE_PHASE_DURATION_METRIC;
 use crate::metrics::STARTUP_PHASE_DURATION_METRIC;
 use crate::metrics::SessionMetricTagValues;
 use crate::metrics::TOOL_CALL_COUNT_METRIC;
 use crate::metrics::TOOL_CALL_DURATION_METRIC;
-use crate::metrics::TRANSPORT_PHASE_DURATION_METRIC;
 use crate::metrics::TURN_TTFT_DURATION_METRIC;
 use crate::metrics::WEBSOCKET_EVENT_COUNT_METRIC;
 use crate::metrics::WEBSOCKET_EVENT_DURATION_METRIC;
@@ -36,7 +32,6 @@ use crate::metrics::runtime_metrics::RuntimeMetricsSummary;
 use crate::metrics::timer::Timer;
 use crate::provider::OtelProvider;
 use crate::sanitize_metric_tag_value;
-use codex_api::AgentIdentityTelemetry;
 use codex_api::ApiError;
 use codex_api::ResponseEvent;
 use codex_http_client::HttpError;
@@ -51,8 +46,6 @@ use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::user_input::UserInput;
-use eventsource_stream::Event as StreamEvent;
-use eventsource_stream::EventStreamError as StreamError;
 use opentelemetry::KeyValue;
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use std::borrow::Cow;
@@ -61,10 +54,9 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
-use tokio::time::error::Elapsed;
 use tracing::Span;
 
-const SSE_UNKNOWN_KIND: &str = "unknown";
+const MODEL_ATTEMPT_TRANSPORT: &str = "responses_websocket";
 const WEBSOCKET_UNKNOWN_KIND: &str = "unknown";
 pub(super) const RESPONSES_API_OVERHEAD_FIELD: &str =
     "responses_duration_excl_engine_and_client_tool_time_ms";
@@ -247,11 +239,6 @@ fn summarize_user_prompt(items: &[UserInput], include_prompt: bool) -> UserPromp
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuthEnvTelemetryMetadata {
-    pub openai_api_key_env_present: bool,
-    pub codex_api_key_env_present: bool,
-    pub codex_api_key_env_enabled: bool,
-    pub provider_env_key_name: Option<String>,
-    pub provider_env_key_present: Option<bool>,
     pub refresh_token_url_override_present: bool,
 }
 
@@ -337,12 +324,6 @@ impl ModelAttemptRequestKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModelAttemptTransport {
-    ResponsesHttp,
-    ResponsesWebsocket,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ModelAttemptProviderBaseline {
     ExactPrefixInherited,
@@ -422,15 +403,6 @@ pub struct ModelToolSchemaTelemetry {
     pub selected_by_model: bool,
 }
 
-impl ModelAttemptTransport {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ResponsesHttp => "responses_http",
-            Self::ResponsesWebsocket => "responses_websocket",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelAttemptTelemetry {
     /// Details are optional enrichment, not another physical attempt receipt.
@@ -451,7 +423,6 @@ pub struct ModelAttemptTelemetry {
     pub retry_reason: ModelAttemptRetryReason,
     pub outcome: ModelAttemptOutcome,
     pub request_kind: ModelAttemptRequestKind,
-    pub transport: ModelAttemptTransport,
     pub connection_reused: Option<bool>,
     pub baseline_generation: Option<u64>,
     pub provider_baseline: ModelAttemptProviderBaseline,
@@ -497,18 +468,16 @@ pub struct ModelAttemptTelemetry {
     /// persistence and rollout flush, and any WebSocket dispatch-queue wait. Not
     /// pure queueing; turn timing attributes the persistence share separately.
     pub queue_us: u64,
-    /// Includes failed safe pre-dispatch HTTP tries and their retry backoff.
+    /// Elapsed setup before dispatch, including any safe pre-dispatch retries.
     pub connection_setup_us: u64,
-    /// `connection_setup_us` plus dispatch-ready to `stream_established_us`; inherits
-    /// that boundary's transport-specific meaning.
+    /// `connection_setup_us` plus dispatch-ready to `stream_established_us`.
     pub transport_us: Option<u64>,
     /// The try that actually dispatched; earlier failed safe tries are setup.
     pub dispatch_ready_us: Option<u64>,
-    /// HTTP: response headers received, so it includes the provider's acceptance
-    /// round trip. WebSocket: request frame written; that round trip lands before
+    /// Request frame written. The provider round trip lands before
     /// `first_provider_event_us`. Never later than the first provider event.
     pub stream_established_us: Option<u64>,
-    /// First decoded transport body event, not HTTP response headers.
+    /// First decoded WebSocket response event, not upgrade response headers.
     pub first_provider_event_us: Option<u64>,
     pub first_model_output_us: Option<u64>,
     pub first_actionable_output_us: Option<u64>,
@@ -518,42 +487,6 @@ pub struct ModelAttemptTelemetry {
     /// Versioned content-free chunk summary; absent before stream observation.
     pub stream_delivery_json: Option<String>,
     pub completed_us: u64,
-}
-
-/// Passive enrichment of existing phase records; never a separate log/metric.
-/// IDs identify the enclosing API attempt; the phase's `attempt` field identifies
-/// its lower HTTP retry. All timestamps use protocol::timing's process domain.
-pub struct ResponseStartTelemetry<'a> {
-    pub sampling_request_id: Option<&'a str>,
-    pub physical_attempt_id: Option<&'a str>,
-    pub provider_request_id: Option<&'a str>,
-    pub request_send_started_ns: Option<u64>,
-    pub response_headers_received_ns: Option<u64>,
-    pub first_response_body_byte_ns: Option<u64>,
-    /// Value of openai-processing-ms, not a server inference/queue partition.
-    pub provider_processing_us: Option<u64>,
-}
-
-impl<'a> ResponseStartTelemetry<'a> {
-    pub fn from_transport_timing(
-        timing: &codex_http_client::TransportTiming,
-        sampling_request_id: Option<&'a str>,
-        physical_attempt_id: Option<&'a str>,
-        provider_request_id: Option<&'a str>,
-    ) -> Self {
-        fn timestamp(at: Option<std::time::Instant>) -> Option<u64> {
-            u64::try_from(codex_protocol::timing::process_monotonic_ns_at(at?)?).ok()
-        }
-        Self {
-            sampling_request_id,
-            physical_attempt_id,
-            provider_request_id,
-            request_send_started_ns: timestamp(timing.send_started_at),
-            response_headers_received_ns: timestamp(timing.response_headers_at),
-            first_response_body_byte_ns: timestamp(timing.first_response_body_byte_at),
-            provider_processing_us: None,
-        }
-    }
 }
 
 fn signed_u64_difference(lhs: u64, rhs: u64) -> i64 {
@@ -590,10 +523,6 @@ fn normalized_model_attempt_model(value: &str) -> Option<&str> {
     } else {
         normalized_model_attempt_label(value)
     }
-}
-
-fn phase_duration_us(duration: Duration) -> u64 {
-    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Metric tags must stay low-cardinality: a spawned agent's display form embeds its parent
@@ -963,7 +892,7 @@ impl SessionTelemetry {
         slug: &str,
         account_id: Option<String>,
         account_email: Option<String>,
-        auth_mode: Option<TelemetryAuthMode>,
+        auth_mode: Option<AuthMode>,
         originator: String,
         log_user_prompts: bool,
         terminal_type: String,
@@ -972,7 +901,7 @@ impl SessionTelemetry {
         Self {
             metadata: SessionTelemetryMetadata {
                 conversation_id,
-                auth_mode: auth_mode.map(|m| m.to_string()),
+                auth_mode: auth_mode.map(|_| "Chatgpt".to_string()),
                 auth_env: AuthEnvTelemetryMetadata::default(),
                 account_id,
                 account_email,
@@ -1048,11 +977,6 @@ impl SessionTelemetry {
             common: {
                 event.name = "codex.conversation_starts",
                 provider_name = %provider_name,
-                auth.env_openai_api_key_present = self.metadata.auth_env.openai_api_key_env_present,
-                auth.env_codex_api_key_present = self.metadata.auth_env.codex_api_key_env_present,
-                auth.env_codex_api_key_enabled = self.metadata.auth_env.codex_api_key_env_enabled,
-                auth.env_provider_key_name = self.metadata.auth_env.provider_env_key_name.as_deref(),
-                auth.env_provider_key_present = self.metadata.auth_env.provider_env_key_present,
                 auth.env_refresh_token_url_override_present = self.metadata.auth_env.refresh_token_url_override_present,
                 reasoning_effort = reasoning_effort.as_ref().map(ToString::to_string),
                 reasoning_summary = %reasoning_summary,
@@ -1109,7 +1033,6 @@ impl SessionTelemetry {
             /*cf_ray*/ None,
             /*auth_error*/ None,
             /*auth_error_code*/ None,
-            /*agent_identity_telemetry*/ None,
         );
 
         response
@@ -1132,7 +1055,6 @@ impl SessionTelemetry {
         cf_ray: Option<&str>,
         auth_error: Option<&str>,
         auth_error_code: Option<&str>,
-        agent_identity_telemetry: Option<&AgentIdentityTelemetry>,
     ) {
         self.record_api_request_with_error(
             attempt,
@@ -1149,7 +1071,6 @@ impl SessionTelemetry {
             cf_ray,
             auth_error,
             auth_error_code,
-            agent_identity_telemetry,
         );
     }
 
@@ -1170,7 +1091,6 @@ impl SessionTelemetry {
         cf_ray: Option<&str>,
         auth_error: Option<&str>,
         auth_error_code: Option<&str>,
-        agent_identity_telemetry: Option<&AgentIdentityTelemetry>,
     ) {
         if self.metrics.is_some() {
             let success = status.is_some_and(|code| (200..=299).contains(&code)) && error.is_none();
@@ -1196,16 +1116,9 @@ impl SessionTelemetry {
                 auth.retry_after_unauthorized = retry_after_unauthorized,
                 auth.recovery_mode = recovery_mode,
                 auth.recovery_phase = recovery_phase,
-                auth.env_openai_api_key_present = self.metadata.auth_env.openai_api_key_env_present,
-                auth.env_codex_api_key_present = self.metadata.auth_env.codex_api_key_env_present,
-                auth.env_codex_api_key_enabled = self.metadata.auth_env.codex_api_key_env_enabled,
-                auth.env_provider_key_name = self.metadata.auth_env.provider_env_key_name.as_deref(),
-                auth.env_provider_key_present = self.metadata.auth_env.provider_env_key_present,
                 auth.env_refresh_token_url_override_present = self.metadata.auth_env.refresh_token_url_override_present,
                 auth.request_id = request_id,
                 auth.cf_ray = cf_ray,
-                auth.agent_id = agent_identity_telemetry.map(|metadata| metadata.agent_id.as_str()),
-                auth.task_id = agent_identity_telemetry.map(|metadata| metadata.task_id.as_str()),
             },
             log: {
                 // Only this enabled log callsite evaluates HTTP error Display.
@@ -1248,141 +1161,6 @@ impl SessionTelemetry {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn record_transport_phase(
-        &self,
-        logical_request_id: &str,
-        attempt: u64,
-        phase: &str,
-        duration: Option<Duration>,
-        wire_bytes: Option<u64>,
-        provenance: &str,
-        unavailable_reason: Option<&str>,
-    ) {
-        self.record_transport_phase_with_response_start(
-            logical_request_id, attempt, phase, duration, wire_bytes,
-            provenance, unavailable_reason, None,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_transport_phase_with_response_start(
-        &self,
-        logical_request_id: &str,
-        attempt: u64,
-        phase: &str,
-        duration: Option<Duration>,
-        wire_bytes: Option<u64>,
-        provenance: &str,
-        unavailable_reason: Option<&str>,
-        response_start: Option<&ResponseStartTelemetry<'_>>,
-    ) {
-        let available = unavailable_reason.is_none();
-        let available_str = if available { "true" } else { "false" };
-        let tags = [("phase", phase), ("available", available_str)];
-        if let Some(metrics) = &self.metrics {
-            let record = || -> MetricsResult<()> {
-                let attributes = metrics.attributes_for_tags(self.metric_tags(metrics, &tags)?)?;
-                let tags = MetricTags {
-                    base: Some(attributes.as_ref()),
-                    overrides: &[],
-                };
-                let count_name = "codex.transport_phase.count";
-                if let Some(duration) = duration {
-                    metrics.record_count_and_duration_with_tags(
-                        count_name, TRANSPORT_PHASE_DURATION_METRIC, 1, duration, tags,
-                    )?;
-                } else {
-                    metrics.counter_with_tags(count_name, 1, tags)?;
-                }
-                if let Some(wire_bytes) = wire_bytes.and_then(|value| i64::try_from(value).ok()) {
-                    metrics.histogram_with_tags("codex.transport_phase.wire_bytes", wire_bytes, tags)?;
-                }
-                Ok(())
-            };
-            if let Err(err) = record() {
-                tracing::warn!("transport phase metrics failed: {err}");
-            }
-        }
-        log_and_trace_event!(
-            self,
-            common: {
-                event.name = "codex.transport_phase",
-                clock_id = response_start.map(|_| codex_protocol::timing::process_clock_domain_id()),
-                sampling_request_id = response_start.and_then(|value| value.sampling_request_id),
-                physical_attempt_id = response_start.and_then(|value| value.physical_attempt_id),
-                provider_request_id = response_start.and_then(|value| value.provider_request_id),
-                request_send_started_ns = response_start.and_then(|value| value.request_send_started_ns),
-                request_send_completed_ns = None::<u64>,
-                send_completion_unavailable_reason = response_start.map(|_| "reqwest does not expose upload completion"),
-                response_headers_received_ns = response_start.and_then(|value| value.response_headers_received_ns),
-                provider_processing_us = response_start.and_then(|value| value.provider_processing_us),
-                provider_processing_source = response_start.and_then(|value| value.provider_processing_us.map(|_| "openai-processing-ms")),
-                logical_request_id = logical_request_id,
-                attempt = attempt,
-                phase = phase,
-                duration_ms = duration.map(|value| value.as_millis()),
-                duration_us = duration.map(phase_duration_us),
-                wire_bytes = wire_bytes,
-                provenance = provenance,
-                unavailable_reason = unavailable_reason,
-            },
-            log: {},
-            trace: {},
-        );
-    }
-
-    pub fn record_sse_phase(
-        &self,
-        logical_request_id: &str,
-        attempt: u64,
-        phase: &str,
-        ordinal: Option<u64>,
-        duration: Duration,
-    ) {
-        self.record_sse_phase_with_response_start(
-            logical_request_id, attempt, phase, ordinal, duration, None,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_sse_phase_with_response_start(
-        &self,
-        logical_request_id: &str,
-        attempt: u64,
-        phase: &str,
-        ordinal: Option<u64>,
-        duration: Duration,
-        response_start: Option<&ResponseStartTelemetry<'_>>,
-    ) {
-        let tags = [("phase", phase)];
-        self.record_count_and_duration(
-            "codex.sse_phase.count",
-            SSE_PHASE_DURATION_METRIC,
-            1,
-            duration,
-            &tags,
-        );
-        log_and_trace_event!(
-            self,
-            common: {
-                event.name = "codex.sse_phase",
-                clock_id = response_start.map(|_| codex_protocol::timing::process_clock_domain_id()),
-                sampling_request_id = response_start.and_then(|value| value.sampling_request_id),
-                physical_attempt_id = response_start.and_then(|value| value.physical_attempt_id),
-                first_response_body_byte_ns = response_start.and_then(|value| value.first_response_body_byte_ns),
-                logical_request_id = logical_request_id,
-                attempt = attempt,
-                phase = phase,
-                ordinal = ordinal,
-                duration_ms = %duration.as_millis(),
-                duration_us = phase_duration_us(duration),
-            },
-            log: {},
-            trace: {},
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn record_websocket_connect(
         &self,
         duration: Duration,
@@ -1399,7 +1177,6 @@ impl SessionTelemetry {
         cf_ray: Option<&str>,
         auth_error: Option<&str>,
         auth_error_code: Option<&str>,
-        agent_identity_telemetry: Option<&AgentIdentityTelemetry>,
     ) {
         let success = error.is_none()
             && status
@@ -1418,17 +1195,10 @@ impl SessionTelemetry {
                 auth.retry_after_unauthorized = retry_after_unauthorized,
                 auth.recovery_mode = recovery_mode,
                 auth.recovery_phase = recovery_phase,
-                auth.env_openai_api_key_present = self.metadata.auth_env.openai_api_key_env_present,
-                auth.env_codex_api_key_present = self.metadata.auth_env.codex_api_key_env_present,
-                auth.env_codex_api_key_enabled = self.metadata.auth_env.codex_api_key_env_enabled,
-                auth.env_provider_key_name = self.metadata.auth_env.provider_env_key_name.as_deref(),
-                auth.env_provider_key_present = self.metadata.auth_env.provider_env_key_present,
                 auth.env_refresh_token_url_override_present = self.metadata.auth_env.refresh_token_url_override_present,
                 auth.connection_reused = connection_reused,
                 auth.request_id = request_id,
                 auth.cf_ray = cf_ray,
-                auth.agent_id = agent_identity_telemetry.map(|metadata| metadata.agent_id.as_str()),
-                auth.task_id = agent_identity_telemetry.map(|metadata| metadata.task_id.as_str()),
             },
             log: {
                 error.message = error,
@@ -1448,7 +1218,6 @@ impl SessionTelemetry {
         duration: Duration,
         error: Option<&str>,
         connection_reused: bool,
-        agent_identity_telemetry: Option<&AgentIdentityTelemetry>,
     ) {
         let success_str = if error.is_none() { "true" } else { "false" };
         self.record_count_and_duration(
@@ -1464,15 +1233,8 @@ impl SessionTelemetry {
                 event.name = "codex.websocket_request",
                 duration_ms = %duration.as_millis(),
                 success = success_str,
-                auth.env_openai_api_key_present = self.metadata.auth_env.openai_api_key_env_present,
-                auth.env_codex_api_key_present = self.metadata.auth_env.codex_api_key_env_present,
-                auth.env_codex_api_key_enabled = self.metadata.auth_env.codex_api_key_env_enabled,
-                auth.env_provider_key_name = self.metadata.auth_env.provider_env_key_name.as_deref(),
-                auth.env_provider_key_present = self.metadata.auth_env.provider_env_key_present,
                 auth.env_refresh_token_url_override_present = self.metadata.auth_env.refresh_token_url_override_present,
                 auth.connection_reused = connection_reused,
-                auth.agent_id = agent_identity_telemetry.map(|metadata| metadata.agent_id.as_str()),
-                auth.task_id = agent_identity_telemetry.map(|metadata| metadata.task_id.as_str()),
             },
             log: {
                 error.message = error,
@@ -1560,7 +1322,7 @@ impl SessionTelemetry {
             ]);
         };
         let mut kind = WEBSOCKET_UNKNOWN_KIND;
-        let mut success = true;
+        let success;
 
         match result {
             Ok(Some(Ok(message))) => match message {
@@ -1617,140 +1379,6 @@ impl SessionTelemetry {
         record(&[("kind", kind), ("success", success_str)]);
     }
 
-    pub fn log_sse_event<E>(
-        &self,
-        response: &Result<Option<Result<StreamEvent, StreamError<E>>>, Elapsed>,
-        duration: Duration,
-    ) where
-        E: std::fmt::Display,
-    {
-        match response {
-            Ok(Some(Ok(_))) => {}
-            Ok(Some(Err(error))) => {
-                self.sse_event_failed(/*kind*/ None, duration, error);
-            }
-            Ok(None) => {}
-            Err(_) => {
-                self.sse_event_failed(
-                    /*kind*/ None,
-                    duration,
-                    &"idle timeout waiting for SSE",
-                );
-            }
-        }
-    }
-
-    pub fn log_sse_event_result(
-        &self,
-        kind: &str,
-        duration: Duration,
-        error: Option<&dyn std::fmt::Display>,
-    ) {
-        match error {
-            Some(error) => self.sse_event_failed(Some(kind), duration, error),
-            None => self.sse_event(kind, duration),
-        }
-    }
-
-    fn sse_event(&self, kind: &str, duration: Duration) {
-        self.record_count_and_duration(
-            SSE_EVENT_COUNT_METRIC,
-            SSE_EVENT_DURATION_METRIC,
-            /*inc*/ 1,
-            duration,
-            &[("kind", kind), ("success", "true")],
-        );
-        log_event!(
-            self,
-            event.name = "codex.sse_event",
-            event.kind = %kind,
-            duration_ms = %duration.as_millis(),
-        );
-    }
-
-    pub fn sse_event_failed<T>(&self, kind: Option<&str>, duration: Duration, error: &T)
-    where
-        T: std::fmt::Display + ?Sized,
-    {
-        let kind_str = kind.unwrap_or(SSE_UNKNOWN_KIND);
-        self.record_count_and_duration(
-            SSE_EVENT_COUNT_METRIC,
-            SSE_EVENT_DURATION_METRIC,
-            /*inc*/ 1,
-            duration,
-            &[("kind", kind_str), ("success", "false")],
-        );
-        match kind {
-            Some(kind) => log_event!(
-                self,
-                event.name = "codex.sse_event",
-                event.kind = %kind,
-                duration_ms = %duration.as_millis(),
-                error.message = %error,
-            ),
-            None => log_event!(
-                self,
-                event.name = "codex.sse_event",
-                duration_ms = %duration.as_millis(),
-                error.message = %error,
-            ),
-        }
-        trace_event!(
-            self,
-            event.name = "codex.sse_event",
-            event.kind = %kind_str,
-            duration_ms = %duration.as_millis(),
-            error.present = true,
-        );
-    }
-
-    pub fn see_event_completed_failed<T>(&self, error: &T)
-    where
-        T: std::fmt::Display,
-    {
-        log_and_trace_event!(
-            self,
-            common: {
-                event.name = "codex.sse_event",
-                event.kind = %"response.completed",
-            },
-            log: {
-                error.message = %error,
-            },
-            trace: {
-                error.present = true,
-            },
-        );
-    }
-
-    pub fn sse_event_completed(
-        &self,
-        input_token_count: i64,
-        output_token_count: i64,
-        cached_token_count: Option<i64>,
-        reasoning_token_count: Option<i64>,
-        tool_token_count: i64,
-        ttft_ms: Option<i64>,
-    ) {
-        log_and_trace_event!(
-            self,
-            common: {
-                event.name = "codex.sse_event",
-                event.kind = %"response.completed",
-                input_token_count = %input_token_count,
-                output_token_count = %output_token_count,
-                cached_token_count = cached_token_count,
-                reasoning_token_count = reasoning_token_count,
-                tool_token_count = %tool_token_count,
-                ttft_ms = ttft_ms,
-                ttft_semantics = "decoded_content_v2",
-                model_reasoning_effort = self.metadata.model_reasoning_effort.as_deref(),
-            },
-            log: {},
-            trace: {},
-        );
-    }
-
     /// Emits only the explicit allowlist in [`ModelAttemptTelemetry`].
     pub fn model_attempt_logging_enabled(&self) -> bool {
         tracing::enabled!(
@@ -1787,7 +1415,7 @@ impl SessionTelemetry {
             retry_reason = record.retry_reason.as_str(),
             outcome = record.outcome.as_str(),
             request_kind = record.request_kind.as_str(),
-            transport = record.transport.as_str(),
+            transport = MODEL_ATTEMPT_TRANSPORT,
             diagnostics_available = record.diagnostics_available,
             connection_reused = record.connection_reused,
             baseline_generation = record.baseline_generation,
@@ -1873,7 +1501,7 @@ impl SessionTelemetry {
                 retry_reason = record.retry_reason.as_str(),
                 outcome = record.outcome.as_str(),
                 request_kind = record.request_kind.as_str(),
-                transport = record.transport.as_str(),
+                transport = MODEL_ATTEMPT_TRANSPORT,
                 connection_reused = record.connection_reused,
                 baseline_generation = record.baseline_generation,
                 provider_baseline = record.provider_baseline.as_str(),
@@ -2329,7 +1957,6 @@ impl SessionTelemetry {
             ResponseEvent::SafetyBuffering(_) => "safety_buffering".into(),
             ResponseEvent::ServerReasoningIncluded(_) => "server_reasoning_included".into(),
             ResponseEvent::RateLimits(_) => "rate_limits".into(),
-            ResponseEvent::ModelsEtag(_) => "models_etag".into(),
         }
     }
 
@@ -2339,19 +1966,16 @@ impl SessionTelemetry {
             ResponseItem::Message { role, .. } => format!("message_from_{role}").into(),
             ResponseItem::AgentMessage { .. } => "agent_message".into(),
             ResponseItem::Reasoning { .. } => "reasoning".into(),
-            ResponseItem::LocalShellCall { .. } => "local_shell_call".into(),
             ResponseItem::FunctionCall { .. } => "function_call".into(),
             ResponseItem::ToolSearchCall { .. } => "tool_search_call".into(),
             ResponseItem::FunctionCallOutput { .. } => "function_call_output".into(),
             ResponseItem::ToolSearchOutput { .. } => "tool_search_output".into(),
             ResponseItem::CustomToolCall { .. } => "custom_tool_call".into(),
             ResponseItem::CustomToolCallOutput { .. } => "custom_tool_call_output".into(),
-            ResponseItem::WebSearchCall { .. } => "web_search_call".into(),
             ResponseItem::ImageGenerationCall { .. } => "image_generation_call".into(),
             ResponseItem::Compaction { .. } => "compaction".into(),
             ResponseItem::ConfigurationUpdate { .. } => "configuration_update".into(),
             ResponseItem::CompactionTrigger { .. } => "compaction_trigger".into(),
-            ResponseItem::ContextCompaction { .. } => "context_compaction".into(),
             ResponseItem::Other => "other".into(),
         }
     }

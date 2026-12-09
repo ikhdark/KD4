@@ -32,7 +32,6 @@ struct Arguments {
     names: Option<Vec<String>>,
     #[serde(default)]
     all_matches: bool,
-    environment_id: Option<String>,
 }
 
 fn lookup_input_failure(
@@ -73,14 +72,13 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: "lookup_executable".into(),
-            description: "Resolve a literal executable name/path (`name`) or 1-32 independent names/paths (`names`, mutually exclusive) using the selected Windows execution environment's PATH and PATHEXT, without starting a shell or launching the result. Bare names search PATH directories in order, then PATHEXT suffixes in order. A PATHEXT extension is checked as-is; another dotted name (python3.12) is checked as-is first, then with each PATHEXT suffix. The current directory is searched only when a PATH entry names it (for example `.`) or the name is a path; empty PATH entries are ignored. Relative paths and PATH entries use the selected environment cwd. Missing PATHEXT defaults to .COM;.EXE;.BAT;.CMD; empty PATHEXT stays empty. Uses the executor process environment, not shell profiles, aliases, functions or command-specific env overrides. Reads go through the selected environment's filesystem; inaccessible candidates, unresolvable (for example drive-relative) PATH entries, unsupported remote peers and probe-limit failures are errors, not proof of absence. Returns the first matching regular file or found:false. Set all_matches:true with a single name for the full ordered path census and a shadowed flag. Availability at lookup time does not establish trust, launch permission, successful execution, or future availability. An oversized direct result returns an exact retained-result receipt with read_tool_output arguments instead of repeating the probes. No permission or validation policy is changed.".into(),
+            description: "Resolve a literal executable name/path (`name`) or 1-32 independent names/paths (`names`, mutually exclusive) using the selected Windows execution environment's PATH and PATHEXT, without starting a shell or launching the result. Bare names search PATH directories in order, then PATHEXT suffixes in order. A PATHEXT extension is checked as-is; another dotted name (python3.12) is checked as-is first, then with each PATHEXT suffix. The current directory is searched only when a PATH entry names it (for example `.`) or the name is a path; empty PATH entries are ignored. Relative paths and PATH entries use the selected environment cwd. Missing PATHEXT defaults to .COM;.EXE;.BAT;.CMD; empty PATHEXT stays empty. Uses the executor process environment, not shell profiles, aliases, functions or command-specific env overrides. Reads go through the selected environment's filesystem; inaccessible candidates, unresolvable (for example drive-relative) PATH entries and probe-limit failures are errors, not proof of absence. Returns the first matching regular file or found:false. Set all_matches:true with a single name for the full ordered path census and a shadowed flag. Availability at lookup time does not establish trust, launch permission, successful execution, or future availability. An oversized direct result returns an exact retained-result receipt with read_tool_output arguments instead of repeating the probes. No permission or validation policy is changed.".into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("name".into(), JsonSchema::string(Some("Single literal filename or absolute/cwd-relative path, 1-4096 UTF-8 bytes; mutually exclusive with names.".into()))),
                 ("names".into(), JsonSchema { min_items: Some(1), max_items: Some(32), ..JsonSchema::array(JsonSchema::string(None), Some("1-32 literal executable names/paths. Ordered independent results, including invalid or duplicate names; mutually exclusive with name. Missing is distinct from inaccessible/unknown. At most 16384 candidate probes and 4 MiB of candidate paths per batch; exhausted lookups are unknown, not missing.".into())) }),
                 ("all_matches".into(), JsonSchema::boolean(Some("With name only, return all distinct matching path strings in first-match order. Incomplete/unsupported census is an error, never an empty result. Different paths may reference the same underlying image.".into()))),
-                ("environment_id".into(), JsonSchema::string(Some("Omit to use the primary execution environment; never falls back to the host.".into()))),
             ]), None, Some(false.into())),
             output_schema: Some(crate::tools::context::exact_or_retained_output_schema(json!({
                 "oneOf":[{
@@ -172,20 +170,8 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                 }
             }
             let environments = &invocation.step_context.environments;
-            if let Some(id) = args.environment_id.as_deref()
-                && !environments.turn_environments.iter().any(|entry| entry.environment_id == id)
-                && !environments.starting.iter().any(|entry| entry.selection.environment_id == id)
-            {
-                return Err(lookup_input_failure(
-                    "/environment_id",
-                    "an execution environment selected for this turn",
-                    "Supply a selected environment ID or omit environment_id for the default.",
-                    "lookup_executable requires an environment selected for this turn",
-                ));
-            }
             let environment = wait_for_tool_environment(
                 environments,
-                args.environment_id.as_deref(),
                 &invocation.cancellation_token,
             )
             .await
@@ -200,7 +186,7 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
             if let Some(names) = args.names {
                 let params = codex_exec_server::LookupExecutablesParams {
                     names: names.clone(), cwd: environment.cwd().clone(),
-                    sandbox: Some(invocation.step_context.turn.file_system_sandbox_context(None, environment.cwd())),
+                    sandbox: Some(codex_file_system::FileSystemSandboxContext::default()),
                 };
                 let results = tokio::select! {
                     biased;
@@ -239,12 +225,7 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                 name: name.clone(),
                 all_matches: args.all_matches,
                 cwd: environment.cwd().clone(),
-                sandbox: Some(
-                    invocation
-                        .step_context
-                        .turn
-                        .file_system_sandbox_context(None, environment.cwd()),
-                ),
+                sandbox: Some(codex_file_system::FileSystemSandboxContext::default()),
             };
             let response = tokio::select! {
                 biased;

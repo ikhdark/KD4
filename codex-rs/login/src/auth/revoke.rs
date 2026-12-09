@@ -7,13 +7,12 @@
 use serde::Serialize;
 use std::time::Duration;
 
-use codex_http_client::HttpClient;
-use codex_protocol::auth::AuthMode;
+use codex_http_client::RouteAwareClientPool;
 
+use super::manager::CLIENT_ID;
 use super::manager::REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR;
 use super::manager::REVOKE_TOKEN_URL;
 use super::manager::REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR;
-use super::manager::oauth_client_id;
 use super::storage::AuthDotJson;
 use super::util::try_parse_error_message;
 use crate::auth_body::BoundedAuthBodyError;
@@ -22,7 +21,6 @@ use crate::auth_body::bounded_auth_response;
 use crate::default_client::AuthRequestDeadline;
 use crate::default_client::create_default_auth_client;
 use crate::outbound_proxy::AuthRouteConfig;
-use crate::token_data::TokenData;
 
 const REVOKE_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -39,7 +37,6 @@ impl RevokeTokenKind {
             Self::Refresh => "refresh_token",
         }
     }
-
 }
 
 #[derive(Serialize)]
@@ -68,7 +65,7 @@ pub(super) async fn revoke_auth_tokens(
         RevokeTokenKind::Refresh => Some(
             context
                 .map(|context| context.client_id.clone())
-                .unwrap_or_else(oauth_client_id),
+                .unwrap_or_else(|| CLIENT_ID.to_string()),
         ),
         RevokeTokenKind::Access => None,
     };
@@ -79,7 +76,7 @@ pub(super) async fn revoke_auth_tokens(
 }
 
 fn revocable_token(auth_dot_json: &AuthDotJson) -> Option<(&str, RevokeTokenKind)> {
-    let tokens = managed_chatgpt_tokens(auth_dot_json)?;
+    let tokens = auth_dot_json.tokens.as_ref()?;
     if !tokens.refresh_token.is_empty() {
         Some((tokens.refresh_token.as_str(), RevokeTokenKind::Refresh))
     } else if !tokens.access_token.is_empty() {
@@ -89,26 +86,9 @@ fn revocable_token(auth_dot_json: &AuthDotJson) -> Option<(&str, RevokeTokenKind
     }
 }
 
-fn managed_chatgpt_tokens(auth_dot_json: &AuthDotJson) -> Option<&TokenData> {
-    if resolved_auth_mode(auth_dot_json) == AuthMode::Chatgpt {
-        auth_dot_json.tokens.as_ref()
-    } else {
-        None
-    }
-}
-
-fn resolved_auth_mode(auth_dot_json: &AuthDotJson) -> AuthMode {
-    if let Some(mode) = auth_dot_json.auth_mode {
-        return mode;
-    }
-    if auth_dot_json.openai_api_key.is_some() {
-        return AuthMode::ApiKey;
-    }
-    AuthMode::Chatgpt
-}
 
 async fn revoke_oauth_token(
-    client: &HttpClient,
+    client: &RouteAwareClientPool,
     endpoint: &str,
     token: &str,
     kind: RevokeTokenKind,
@@ -129,7 +109,7 @@ async fn revoke_oauth_token(
     let response = deadline
         .run(request.send())
         .await?
-        .map_err(std::io::Error::other)?;
+        .map_err(|error| std::io::Error::other(error.without_url()))?;
 
     let status = response.status();
     if status.is_success() {

@@ -166,12 +166,12 @@ pub enum ThreadItemDetails {
     /// Response from the agent.
     /// Either a natural-language response or a JSON string when structured output is requested.
     AgentMessage(AgentMessageItem),
-    /// Canonical user-facing plan, not a claim of implemented work.
-    Plan(PlanItem),
     /// Agent's reasoning summary.
     Reasoning(ReasoningItem),
     /// Marks context compaction. The enclosing event distinguishes start from completion.
-    ContextCompaction {},
+    ContextCompaction {
+        status: codex_app_server_protocol::ContextCompactionStatus,
+    },
     /// Tracks a command executed by the agent. The item starts when the command is
     /// spawned, and completes when the process exits with an exit code.
     CommandExecution(CommandExecutionItem),
@@ -211,17 +211,42 @@ pub struct AgentMessageItem {
     pub interruption: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
-pub struct PlanItem {
-    pub text: String,
+/// Web operation in the exec JSONL item format.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WebSearchAction {
+    Search {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        queries: Option<Vec<String>>,
+    },
+    OpenPage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        url: Option<String>,
+    },
+    FindInPage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pattern: Option<String>,
+    },
+
+    #[serde(other)]
+    Other,
 }
 
-/// Exec owns the enclosing item ID; provider identity is separate.
+/// Exec owns the enclosing item ID; the extension supplies the call ID.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
 pub struct WebSearchItem {
     pub call_id: String,
     pub query: String,
-    pub action: codex_protocol::models::WebSearchAction,
+    pub action: WebSearchAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub status: Option<String>,
@@ -323,6 +348,8 @@ pub enum CodeModeCellStatus {
     Completed,
     Terminated,
     Failed,
+    Cancelled,
+    Unknown,
 }
 
 /// A set of file changes by the agent.

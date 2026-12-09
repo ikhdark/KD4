@@ -36,6 +36,7 @@ fn budget_observation(value: serde_json::Value) {
 }
 
 pub(super) struct RemoteCompactV2Attempt {
+    pub(super) source_history: crate::context_manager::ContextManager,
     pub(super) retained_input: crate::compact::history::TaskInputCheckpoint,
     pub(super) compaction_output: ResponseItem,
     pub(super) token_usage: Option<TokenUsage>,
@@ -246,12 +247,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         window_id,
         CodexResponsesRequestKind::Compaction(compaction_metadata),
     );
-    prompt.stream_progress_timeout = Some(super::remote_compaction_progress_timeout(
-        turn_context.provider.info(),
-    ));
-    prompt.http_response_header_timeout = Some(super::remote_compaction_http_header_timeout(
-        turn_context.provider.info(),
-    ));
+    prompt.stream_progress_timeout = Some(super::remote_compaction_progress_timeout());
     let compaction_output_result = run_remote_compaction_request_v2(
         sess,
         turn_context.as_ref(),
@@ -268,6 +264,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         token_usage,
     } = compaction_output_result?;
     Ok(RemoteCompactV2Attempt {
+        source_history,
         retained_input,
         compaction_output,
         token_usage,
@@ -276,8 +273,8 @@ pub(super) async fn run_remote_compact_v2_attempt(
 }
 
 fn largest_compaction_request_input(prompt: &Prompt) -> Arc<[ResponseItem]> {
-    // Transport fallback still needs the largest complete representation, but
-    // shared representations need only one estimate.
+    // WebSocket reseeding and history repair need a complete representation.
+    // Shared representations need only one estimate.
     let mut measured: Vec<(&Arc<[ResponseItem]>, i64)> = Vec::with_capacity(4);
     for input in [
         &prompt.input,

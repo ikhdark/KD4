@@ -23,7 +23,6 @@ use super::RolloutAppendRecoveryError;
 use super::RolloutLineRef;
 use super::RolloutRecordDecoder;
 use crate::compression::RolloutWireFormat;
-use crate::compression::RolloutWireRow;
 use crate::windows_append_file::WindowsAppendCommit;
 use crate::windows_append_file::WindowsAppendError;
 use crate::windows_append_file::WindowsAppendFile;
@@ -262,10 +261,8 @@ impl VerifiedInlineHistory {
     ) -> Option<()> {
         let text = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?;
         let text = text.strip_suffix('\r').unwrap_or(text);
-        let row = wire.observe_history_line(text).ok()?;
-        if row == RolloutWireRow::DetachedMarker
-            || crate::payload_artifact::may_be_reference(text)
-        {
+        wire.observe_line(text).ok()?;
+        if crate::payload_artifact::may_be_reference(text) {
             return None;
         }
         if !text.trim().is_empty() {

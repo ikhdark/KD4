@@ -23,7 +23,6 @@ pub(crate) struct LineEndingDiagnosticsHandler;
 #[serde(deny_unknown_fields)]
 struct Arguments {
     path: String,
-    environment_id: Option<String>,
 }
 
 impl ToolExecutor<ToolInvocation> for LineEndingDiagnosticsHandler {
@@ -43,7 +42,6 @@ impl ToolExecutor<ToolInvocation> for LineEndingDiagnosticsHandler {
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("path".into(), JsonSchema::string(Some("Regular file path, absolute or relative to the selected environment cwd; follows file symlinks.".into()))),
-                ("environment_id".into(), JsonSchema::string(Some("Omit for the selected default execution environment.".into()))),
             ]), Some(vec!["path".into()]), Some(false.into())),
             output_schema: Some(json!({
                 "type":"object", "additionalProperties":false,
@@ -94,7 +92,6 @@ impl ToolExecutor<ToolInvocation> for LineEndingDiagnosticsHandler {
             let source = stream_source(
                 &invocation,
                 &args.path,
-                args.environment_id.as_deref(),
                 true,
             )
             .await

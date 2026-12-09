@@ -23,14 +23,13 @@ pub enum ByteEncoding {
 
 pub fn binary_recovery(
     path: &PathUri,
-    environment_id: &str,
     start: u64,
     end: u64,
     revision: Option<&str>,
 ) -> serde_json::Value {
     json!(["hex", "base64"].map(|encoding| {
         let mut arguments = json!({
-            "path":path.inferred_native_path_string(), "environment_id":environment_id,
+            "path":path.inferred_native_path_string(),
             "encoding":encoding,
             "selectors":[{"kind":"bytes", "start":start, "end":end.min(start.saturating_add(256))}],
         });
@@ -135,7 +134,7 @@ pub async fn read_ranges(
             let selected_end = end.min(file_bytes.expect("range acquired")).max(start);
             let row = range_row(
                 selector_index, (start, end), bytes, selected_end, args.encoding,
-                path, environment_id, revision.as_deref(),
+                path, revision.as_deref(),
             );
             let delivered = row["exact_bytes"].as_u64().expect("row length") as usize;
             remaining -= delivered;
@@ -215,7 +214,7 @@ pub async fn read_ranges(
             len = len.div_ceil(2).min(len - 1);
             output["results"][0] = range_row(
                 0, requested[0], &bytes[..len], selected_end, args.encoding,
-                path, environment_id, revision.as_deref(),
+                path, revision.as_deref(),
             );
             update(&mut output);
             if fits(&output) {
@@ -233,7 +232,6 @@ fn range_row(
     selected_end: u64,
     encoding: Option<ByteEncoding>,
     path: &PathUri,
-    environment_id: &str,
     revision: Option<&str>,
 ) -> Value {
     let mut row = json!({
@@ -255,7 +253,7 @@ fn range_row(
                 DisplayPage::Unsupported(classification) => {
                     row["classification"] = json!(classification);
                     row["binary_recovery"] = binary_recovery(
-                        path, environment_id, start, start + len as u64, revision,
+                        path, start, start + len as u64, revision,
                     );
                     row["data_base64"] = json!(STANDARD.encode(bytes));
                 }
@@ -308,7 +306,7 @@ fn update_range_coverage(
     output["file_complete"] = json!(file_complete);
     if !complete {
         let mut arguments = json!({
-            "path":output["path"], "environment_id":output["environment_id"],
+            "path":output["path"],
             "if_file_revision":revision, "selectors":pending,
         });
         if let Some(encoding) = encoding {

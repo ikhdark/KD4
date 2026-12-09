@@ -4,7 +4,6 @@ use codex_exec_server::ExecutorFileSystem;
 use codex_plugin::DISCOVERABLE_PLUGIN_MANIFEST_PATHS;
 use codex_plugin::ResolvedPlugin;
 use codex_plugin::ResolvedPluginError;
-use codex_protocol::capabilities::CapabilityRootLocation;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_utils_path_uri::PathUri;
 use codex_utils_path_uri::PathUriParseError;
@@ -15,13 +14,6 @@ use thiserror::Error;
 /// Failure to resolve an environment-owned capability root as a plugin package.
 #[derive(Debug, Error)]
 pub enum ExecutorPluginProviderError {
-    #[error(
-        "selected capability root `{root_id}` references unavailable environment `{environment_id}`"
-    )]
-    UnavailableEnvironment {
-        root_id: String,
-        environment_id: String,
-    },
     #[error("failed to inspect selected capability root `{root_id}` at {path}: {source}")]
     InspectRoot {
         root_id: String,
@@ -106,13 +98,8 @@ impl ExecutorPluginProvider {
     pub fn capture_binding(
         &self,
         selected_root: &SelectedCapabilityRoot,
-    ) -> Result<codex_exec_server::ResolvedSelectedCapabilityRoot, ExecutorPluginProviderError> {
-        let CapabilityRootLocation::Environment { environment_id, .. } = &selected_root.location;
+    ) -> codex_exec_server::ResolvedSelectedCapabilityRoot {
         self.environment_manager.capture_selected_capability_root(selected_root)
-            .ok_or_else(|| ExecutorPluginProviderError::UnavailableEnvironment {
-                root_id: selected_root.id.clone(),
-                environment_id: environment_id.clone(),
-            })
     }
 
     /// Resolves a plugin and retains the exact filesystem used for package access.
@@ -120,7 +107,7 @@ impl ExecutorPluginProvider {
         &self,
         selected_root: &SelectedCapabilityRoot,
     ) -> Result<Option<ResolvedExecutorPlugin>, ExecutorPluginProviderError> {
-        self.resolve_captured(&self.capture_binding(selected_root)?).await
+        self.resolve_captured(&self.capture_binding(selected_root)).await
     }
 
     /// Resolves metadata through the exact owner captured by the sampling step.
@@ -144,8 +131,7 @@ impl ExecutorPluginProvider {
 }
 
 fn selected_plugin_root(selected_root: &SelectedCapabilityRoot) -> PathUri {
-    let CapabilityRootLocation::Environment { path, .. } = &selected_root.location;
-    path.clone()
+    PathUri::from_abs_path(&selected_root.path)
 }
 
 async fn resolve_plugin_root(
@@ -154,7 +140,6 @@ async fn resolve_plugin_root(
     file_system: &dyn ExecutorFileSystem,
 ) -> Result<Option<ResolvedPlugin>, ExecutorPluginProviderError> {
     let root_id = &selected_root.id;
-    let CapabilityRootLocation::Environment { environment_id, .. } = &selected_root.location;
     let root_metadata = file_system
         .get_metadata(&plugin_root, /*sandbox*/ None)
         .await
@@ -225,7 +210,7 @@ async fn resolve_plugin_root(
 
     let plugin = ResolvedPlugin::from_environment(
         root_id.clone(),
-        environment_id.clone(),
+        codex_exec_server::LOCAL_ENVIRONMENT_ID.to_owned(),
         plugin_root,
         manifest_uri,
         manifest,

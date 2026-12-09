@@ -3,29 +3,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use codex_http_client::HttpClientFactory;
-use codex_models_manager::manager::ModelCatalogActivity;
 use codex_models_manager::manager::SharedModelsManager;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const MODELS_REFRESH_INTERVAL: Duration = Duration::from_secs(3 * 60);
-
-struct InitialRefresh(Option<Arc<ModelCatalogActivity>>);
-
-impl InitialRefresh {
-    fn finish(&mut self) {
-        if let Some(activity) = self.0.take() {
-            activity.finish_initial_refresh();
-        }
-    }
-}
-
-impl Drop for InitialRefresh {
-    fn drop(&mut self) {
-        self.finish();
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct ModelsRefreshWorker {
@@ -75,10 +58,6 @@ pub(crate) fn spawn(
     let shutdown = CancellationToken::new();
     let worker_shutdown = shutdown.clone();
     let first_refresh_at = Instant::now() + MODELS_REFRESH_INTERVAL;
-    model_catalog_activity.arm_initial_refresh(first_refresh_at);
-    // Capture the guard before spawning so abortion before the first poll also
-    // releases catalog consumers waiting for this worker.
-    let mut initial_refresh = InitialRefresh(Some(model_catalog_activity));
     let task = tokio::spawn(async move {
         loop {
             let catalog_was_used = *activity_rx.borrow_and_update();
@@ -99,7 +78,7 @@ pub(crate) fn spawn(
         let mut next_refresh_at = first_refresh_at;
         loop {
             // Model-dependent requests refresh an empty cache on demand. Wait
-            // before forcing a refresh so app-server startup does not issue an
+            // before checking freshness so app-server startup does not issue an
             // otherwise unused network request.
             tokio::select! {
                 _ = worker_shutdown.cancelled() => break,
@@ -121,7 +100,6 @@ pub(crate) fn spawn(
                 }
             }
             drop(models_manager);
-            initial_refresh.finish();
             next_refresh_at = Instant::now() + MODELS_REFRESH_INTERVAL;
         }
     });

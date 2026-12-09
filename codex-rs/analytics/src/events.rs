@@ -3,11 +3,9 @@ use crate::facts::AppInvocation;
 use crate::facts::CodexCompactionEvent;
 use crate::facts::CodexErrKind;
 
-use crate::facts::CompactionImplementation;
 use crate::facts::CompactionPhase;
 use crate::facts::CompactionReason;
 use crate::facts::CompactionStatus;
-use crate::facts::CompactionStrategy;
 use crate::facts::CompactionTrigger;
 
 use crate::facts::HookRunFact;
@@ -139,7 +137,6 @@ pub(crate) struct ThreadInitializedEventParams {
     pub(crate) app_server_client: CodexAppServerClientMetadata,
     pub(crate) runtime: CodexRuntimeMetadata,
     pub(crate) model: String,
-    pub(crate) ephemeral: bool,
     pub(crate) thread_source: Option<ThreadSource>,
     pub(crate) initialization_mode: ThreadInitializationMode,
     pub(crate) subagent_source: Option<String>,
@@ -176,6 +173,7 @@ pub(crate) enum ToolItemTerminalStatus {
     Failed,
     Rejected,
     Interrupted,
+    Unknown,
 }
 
 #[allow(dead_code)]
@@ -473,9 +471,9 @@ pub(crate) struct CodexCompactionEventParams {
     pub(crate) parent_thread_id: Option<String>,
     pub(crate) trigger: CompactionTrigger,
     pub(crate) reason: CompactionReason,
-    pub(crate) implementation: CompactionImplementation,
+    pub(crate) implementation: &'static str,
     pub(crate) phase: CompactionPhase,
-    pub(crate) strategy: CompactionStrategy,
+    pub(crate) strategy: &'static str,
     pub(crate) status: CompactionStatus,
     pub(crate) codex_error_kind: Option<CodexErrKind>,
     pub(crate) codex_error_http_status_code: Option<u16>,
@@ -509,7 +507,6 @@ pub(crate) struct CodexTurnEventParams {
     pub(crate) submission_type: Option<TurnSubmissionType>,
     pub(crate) app_server_client: CodexAppServerClientMetadata,
     pub(crate) runtime: CodexRuntimeMetadata,
-    pub(crate) ephemeral: Option<bool>,
     pub(crate) thread_source: Option<ThreadSource>,
     pub(crate) initialization_mode: ThreadInitializationMode,
     pub(crate) subagent_source: Option<String>,
@@ -522,7 +519,6 @@ pub(crate) struct CodexTurnEventParams {
     pub(crate) service_tier: Option<String>,
     pub(crate) approval_policy: Option<String>,
     pub(crate) sandbox_network_access: Option<bool>,
-    pub(crate) collaboration_mode: Option<&'static str>,
     pub(crate) personality: Option<String>,
     pub(crate) workspace_kind: Option<String>,
     pub(crate) num_input_images: Option<usize>,
@@ -789,9 +785,9 @@ pub(crate) fn codex_compaction_event_params(
         parent_thread_id,
         trigger: input.trigger,
         reason: input.reason,
-        implementation: input.implementation,
+        implementation: crate::COMPACTION_IMPLEMENTATION,
         phase: input.phase,
-        strategy: input.strategy,
+        strategy: crate::COMPACTION_STRATEGY,
         status: input.status,
         codex_error_kind: input.codex_error_kind,
         codex_error_http_status_code: input.codex_error_http_status_code,
@@ -868,7 +864,6 @@ pub(crate) fn subagent_thread_started_event_request(
         },
         runtime: current_runtime_metadata(),
         model: input.model,
-        ephemeral: input.ephemeral,
         thread_source: Some(ThreadSource::Subagent),
         initialization_mode: ThreadInitializationMode::New,
         subagent_source: Some(subagent_source_name(&input.subagent_source)),

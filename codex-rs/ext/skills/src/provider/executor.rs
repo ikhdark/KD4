@@ -3,8 +3,7 @@ use std::sync::Arc;
 use codex_core_skills::loader::EnvironmentSkillMetadata;
 use codex_core_skills::loader::load_environment_skills_from_root;
 use codex_exec_server::EnvironmentManager;
-use codex_extension_api::environment_file_system_sandbox;
-use codex_protocol::capabilities::CapabilityRootLocation;
+use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_protocol::protocol::Product;
 use codex_utils_path_uri::PathConvention;
 
@@ -21,6 +20,7 @@ use crate::provider::SkillListQuery;
 use crate::provider::SkillProvider;
 use crate::provider::SkillProviderFuture;
 use crate::provider::SkillReadRequest;
+use crate::provider::local_sandbox_for;
 
 /// Discovers and reads skills through the filesystem owned by an execution environment.
 #[derive(Clone, Debug)]
@@ -52,10 +52,8 @@ impl SkillProvider for ExecutorSkillProvider {
                     .find(|bound| bound.selected_root() == &selected_root)
                     .cloned();
                 let selected_root_id = selected_root.id;
-                let CapabilityRootLocation::Environment {
-                    environment_id,
-                    path,
-                } = selected_root.location;
+                let path = codex_utils_path_uri::PathUri::from_abs_path(&selected_root.path);
+                let environment_id = LOCAL_ENVIRONMENT_ID;
                 let authority =
                     SkillAuthority::new(SkillSourceKind::Executor, selected_root_id.clone());
                 let Some(environment) = binding
@@ -65,8 +63,7 @@ impl SkillProvider for ExecutorSkillProvider {
                         query
                             .bound_executor_roots
                             .is_empty()
-                            .then(|| self.environment_manager.get_environment(&environment_id))
-                            .flatten()
+                            .then(|| self.environment_manager.environment())
                     })
                 else {
                     return Err(SkillProviderError::new(format!(
@@ -75,9 +72,9 @@ impl SkillProvider for ExecutorSkillProvider {
                 };
                 // Discovery runs under the turn's current filesystem permissions, never
                 // with ambient executor access. Without them the root is refused.
-                let Some(sandbox) = environment_file_system_sandbox(
-                    &query.executor_file_system_sandboxes,
-                    &environment_id,
+                let Some(sandbox) = local_sandbox_for(
+                    query.local_file_system_sandbox.as_ref(),
+                    environment_id,
                 ) else {
                     return Err(SkillProviderError::new(format!(
                         "Selected capability root `{selected_root_id}` has no current filesystem permissions for environment `{environment_id}`."
@@ -98,7 +95,7 @@ impl SkillProvider for ExecutorSkillProvider {
                         skill,
                         authority.clone(),
                         &selected_root_id,
-                        &environment_id,
+                        environment_id,
                         binding.clone(),
                         Arc::clone(&environment),
                     )
@@ -129,18 +126,21 @@ impl SkillProvider for ExecutorSkillProvider {
                     "executor skill resource is not bound to an environment",
                 ));
             };
-            let Some(environment) = request
-                .resource
-                .executor_environment()
-            else {
+            if environment_id != LOCAL_ENVIRONMENT_ID {
+                return Err(SkillProviderError::new(format!(
+                    "executor skill resource references unavailable environment `{environment_id}`"
+                ))
+                .with_kind(SkillProviderErrorKind::InvalidResource));
+            }
+            let Some(environment) = request.resource.executor_environment() else {
                 return Err(SkillProviderError::new(format!(
                     "executor skill resource references unavailable environment `{environment_id}`"
                 )));
             };
             // A cached catalog entry never authorizes the read: it runs under the
             // requesting turn's current filesystem permissions or is refused.
-            let Some(sandbox) = environment_file_system_sandbox(
-                &request.executor_file_system_sandboxes,
+            let Some(sandbox) = local_sandbox_for(
+                request.local_file_system_sandbox.as_ref(),
                 environment_id,
             ) else {
                 return Err(SkillProviderError::new(format!(

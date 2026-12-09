@@ -11,7 +11,6 @@ workspace = true
 bytes = { workspace = true }
 codex-analytics = { workspace = true }
 codex-api = { workspace = true }
-codex-client = { workspace = true }
 codex-code-mode-protocol = { workspace = true }
 codex-conversation = { workspace = true }
 codex-feedback = { workspace = true }
@@ -28,7 +27,6 @@ codex-turn-timing = { workspace = true }
 codex-utils-image = { workspace = true }
 codex-utils-output-truncation = { workspace = true }
 codex-utils-string = { workspace = true }
-eventsource-stream = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }

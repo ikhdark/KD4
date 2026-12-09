@@ -13,7 +13,6 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::SessionMetaLine;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -222,21 +221,6 @@ pub async fn remove_threads_name_entries(
         .map_err(std::io::Error::other)?
 }
 
-/// Find the latest thread name for a thread id, if any.
-pub async fn find_thread_name_by_id(
-    codex_home: &Path,
-    thread_id: &ThreadId,
-) -> std::io::Result<Option<String>> {
-    let path = session_index_path(codex_home);
-    let id = *thread_id;
-    tokio::task::spawn_blocking(move || {
-        let mut names = cached_raw_thread_names(&path, &HashSet::from([id]))?;
-        Ok(names.remove(&id))
-    })
-    .await
-    .map_err(std::io::Error::other)?
-}
-
 /// Find the latest thread names for a batch of thread ids.
 pub async fn find_thread_names_by_ids(
     codex_home: &Path,
@@ -264,102 +248,6 @@ pub async fn find_thread_names_by_ids(
     })
     .await
     .map_err(std::io::Error::other)?
-}
-
-/// Locate a recorded thread rollout and read its session metadata by thread name.
-/// Returns the newest indexed name with a readable header that canonical metadata permits.
-pub async fn find_thread_meta_by_name_str(
-    codex_home: &Path,
-    name: &str,
-    state_db_ctx: Option<&codex_state::StateRuntime>,
-) -> std::io::Result<Option<(PathBuf, SessionMetaLine)>> {
-    if name.trim().is_empty() {
-        return Ok(None);
-    }
-    let path = session_index_path(codex_home);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let name = name.to_string();
-    let requested_name = name.clone();
-    // Stream matching ids newest-first instead of stopping at the first name hit: the newest entry
-    // may point at a thread whose rollout was never materialized.
-    // A size-one channel keeps newest-first lookup lazy. Run its blocking
-    // producer away from Tokio's blocking pool: the consumer may need that
-    // same pool for filesystem discovery before it asks for another ID.
-    static NAME_SCAN_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let scan_slot = NAME_SCAN_SLOTS.acquire().await.map_err(std::io::Error::other)?;
-    let (complete, scan) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("rollout-name-index".to_owned())
-        .spawn(move || {
-            let _scan_slot = scan_slot;
-            let result = match stream_thread_ids_from_end_by_name(&path, &name, tx) {
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-                result => result,
-            };
-            let _ = complete.send(result);
-        })?;
-
-    let mut rollout_lookup = super::list::NameRolloutLookup::default();
-    let mut pending = std::collections::VecDeque::new();
-    loop {
-        if pending.is_empty() && matches!(rollout_lookup, super::list::NameRolloutLookup::Batch { .. }) {
-            rollout_lookup = super::list::NameRolloutLookup::TooLarge;
-        }
-        let thread_id = match pending.pop_front() {
-            Some(thread_id) => thread_id,
-            None => {
-                let Some(thread_id) = rx.recv().await else { break };
-                if matches!(rollout_lookup, super::list::NameRolloutLookup::TooLarge) {
-                    const NAME_LOOKUP_BATCH: usize = 64;
-                    while pending.len() + 1 < NAME_LOOKUP_BATCH {
-                        let Some(next) = rx.recv().await else { break };
-                        pending.push_back(next);
-                    }
-                    rollout_lookup = super::list::NameRolloutLookup::Batch {
-                        targets: std::iter::once(thread_id).chain(pending.iter().copied())
-                            .filter_map(|id| uuid::Uuid::parse_str(&id.to_string()).ok())
-                            .collect(),
-                        paths: None,
-                    };
-                }
-                thread_id
-            }
-        };
-        // The index is a compatibility projection, not an alias registry. A committed
-        // rename or clear revokes stale entries even when its index append failed.
-        if let Some(state_db) = state_db_ctx
-            && let Some(metadata) = state_db.get_thread(thread_id).await.map_err(std::io::Error::other)?
-            && (metadata.title_is_explicit || metadata.thread_name().is_some())
-            && metadata.thread_name() != Some(requested_name.as_str())
-        {
-            continue;
-        }
-        // Keep walking until a matching id resolves to a loadable rollout so an unsaved or partial
-        // rename cannot shadow an older persisted session with the same name.
-        if let Some((path, header)) = super::list::find_thread_path_and_meta_by_id_str(
-            codex_home,
-            &thread_id.to_string(),
-            state_db_ctx,
-            &mut rollout_lookup,
-        )
-        .await?
-        {
-            // A successfully verified header is one request-local observation.
-            // Keep the legacy retry only for recoverable header-read failures.
-            let header = match header {
-                Some(header) => Some(header),
-                None => super::list::read_session_meta_line(&path).await.ok(),
-            };
-            if let Some(session_meta) = header {
-                drop(rx);
-                scan.await.map_err(std::io::Error::other)??;
-                return Ok(Some((path, session_meta)));
-            }
-        }
-    }
-    scan.await.map_err(std::io::Error::other)??;
-
-    Ok(None)
 }
 
 fn session_index_path(codex_home: &Path) -> PathBuf {
@@ -559,24 +447,6 @@ fn scan_index_from_end_by_ids(
         Err(error) => return Err(error),
     };
     Ok((names, complete.filter(|_| exhausted)))
-}
-
-fn stream_thread_ids_from_end_by_name(
-    path: &Path,
-    name: &str,
-    tx: tokio::sync::mpsc::Sender<ThreadId>,
-) -> std::io::Result<()> {
-    let mut seen = HashSet::new();
-    let mut file = File::open(path)?;
-    scan_index_from_end_for_each_file(&mut file, |entry| {
-        if tx.is_closed() {
-            return false;
-        }
-        // The first row seen for an id is its latest name. Ignore older rows for that id so a
-        // historical name cannot be treated as the current one after the thread is renamed.
-        !seen.insert(entry.id) || entry.thread_name != name || tx.blocking_send(entry.id).is_ok()
-    })?;
-    Ok(())
 }
 
 /// Return true if the scan reached the start of the file, not if the visitor stopped it.

@@ -95,7 +95,6 @@ impl NativeCaptureAdmission<'_> {
             permission_kind,
             config.permissions.network_sandbox_policy(),
             config.permissions.allow_login_shell,
-            config.web_search_mode.value(),
             features,
         ]);
         Some(hex::encode(Sha256::digest(projection.to_string())))

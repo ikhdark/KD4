@@ -13,15 +13,12 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::codex_thread::BackgroundTerminalInfo;
-use crate::exec_env::CODEX_PERMISSION_PROFILE_ENV_VAR;
-use crate::exec_env::exec_env_policy_from_shell_policy;
 use crate::exec_env::CODEX_THREAD_ID_ENV_VAR;
 use crate::exec_env::create_env;
 use crate::exec_env::inject_permission_profile_env;
 use crate::exec_policy::ExecApprovalRequest;
 use crate::sandboxing::ExecOptions;
 use crate::sandboxing::ExecRequest;
-use crate::sandboxing::ExecServerEnvConfig;
 use crate::session::BackgroundCommandAppendReceipt;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
@@ -58,7 +55,6 @@ use crate::unified_exec::UnifiedExecProcessManager;
 use crate::unified_exec::WriteStdinObservation;
 use crate::unified_exec::WriteStdinRequest;
 use crate::unified_exec::async_watcher::emit_exec_end_for_unified_exec;
-use crate::unified_exec::async_watcher::lagged_output_marker;
 use crate::unified_exec::async_watcher::spawn_exit_watcher;
 use crate::unified_exec::async_watcher::start_streaming_output;
 use crate::unified_exec::async_watcher::wait_for_process_output_drain;
@@ -70,10 +66,9 @@ use crate::unified_exec::process::OutputBuffer;
 use crate::unified_exec::process::OutputHandles;
 use crate::unified_exec::process::SpawnLifecycleHandle;
 use crate::unified_exec::process::UnifiedExecProcess;
-use crate::unified_exec::speculative_shell::SPECULATIVE_COMMIT_UNCERTAIN_MESSAGE;
-use crate::unified_exec::speculative_shell::SpeculativeCommitWatch;
 use codex_protocol::config_types::ShellEnvironmentPolicy;
 use codex_protocol::config_types::ShellEnvironmentPolicyInherit;
+use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::SandboxErr;
 use codex_protocol::protocol::EventMsg;
@@ -237,13 +232,12 @@ fn apply_unified_exec_env(
 
 fn build_unified_exec_environment(
     context: &UnifiedExecContext,
-) -> (HashMap<String, String>, HashMap<String, String>) {
-    let mut local_policy_env = create_env(
+) -> HashMap<String, String> {
+    let mut env = create_env(
         &context.turn.config.permissions.shell_environment_policy,
         /*thread_id*/ None,
     );
-    context.apply_env_overrides(&mut local_policy_env);
-    let mut env = local_policy_env.clone();
+    context.apply_env_overrides(&mut env);
     if cfg!(windows) {
         env.retain(|name, _| !name.eq_ignore_ascii_case(CODEX_THREAD_ID_ENV_VAR));
     }
@@ -253,76 +247,10 @@ fn build_unified_exec_environment(
     );
     let active_permission_profile = context.turn.config.permissions.active_permission_profile();
     inject_permission_profile_env(&mut env, active_permission_profile.as_ref());
-    (
-        apply_unified_exec_env(
-            env,
-            &context.turn.config.permissions.shell_environment_policy,
-        ),
-        local_policy_env,
-    )
-}
-
-fn env_overlay_for_exec_server(
-    request_env: &HashMap<String, String>,
-    local_policy_env: &HashMap<String, String>,
-) -> HashMap<String, String> {
-    request_env
-        .iter()
-        .filter(|(key, value)| {
-            key.as_str() == CODEX_PERMISSION_PROFILE_ENV_VAR
-                || local_policy_env.get(*key) != Some(*value)
-        })
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
-}
-
-
-async fn exec_server_env_for_request(
-    request: &ExecRequest,
-) -> Result<
-    (
-        Option<codex_exec_server::ExecEnvPolicy>,
-        HashMap<String, String>,
-    ),
-    UnifiedExecError,
-> {
-    let request_env = request.env.clone();
-    let Some(env_config) = request.exec_server_env_config.clone() else {
-        return Ok((None, request_env));
-    };
-    tokio::task::spawn_blocking(move || {
-        let env = env_overlay_for_exec_server(&request_env, &env_config.local_policy_env);
-        (Some(env_config.policy), env)
-    })
-    .await
-    .map_err(|err| {
-        UnifiedExecError::create_process(format!("exec-server environment worker failed: {err}"))
-    })
-}
-
-async fn exec_server_params_for_request(
-    process_id: u32,
-    request: &ExecRequest,
-    tty: bool,
-    pipe_stdin: bool,
-) -> Result<codex_exec_server::ExecParams, UnifiedExecError> {
-    let (env_policy, env) = exec_server_env_for_request(request).await?;
-    // Public handles are manager-local; a shared executor needs a fresh ID for
-    // every start, including unsandboxed requests and sandbox retries.
-    let exec_server_process_id = format!("{process_id}-{}", Uuid::new_v4());
-    Ok(codex_exec_server::ExecParams {
-        process_id: exec_server_process_id.into(),
-        argv: request.command.clone(),
-        cwd: request.cwd.clone(),
-        env_policy,
+    apply_unified_exec_env(
         env,
-        tty,
-        pipe_stdin,
-        arg0: request.arg0.clone(),
-        sandbox: None,
-        enforce_managed_network: false,
-        managed_network: None,
-    })
+        &context.turn.config.permissions.shell_environment_policy,
+    )
 }
 
 /// Borrowed process state prepared for a `write_stdin` or poll operation.
@@ -357,8 +285,7 @@ impl FailureOutputContext {
         Self {
             call_id: context.call_id.clone(),
             hook_command: request.hook_command.clone(),
-            hook_cwd: (!request.turn_environment.environment.is_remote())
-                .then(|| request.cwd.clone()),
+            hook_cwd: Some(request.cwd.clone()),
             tty: request.tty,
             executor_cancelled: false,
         }
@@ -463,7 +390,7 @@ impl PendingStartupCompletion {
                     }
                 }
             };
-            // Poll the same live/legacy send after handback if cancellation
+            // Poll the same live send after handback if cancellation
             // wins. Dropping the foreground borrow does not drop or replay it.
             self.begin = StartupBegin::Dispatching {
                 dispatch: Box::pin(std::panic::AssertUnwindSafe(dispatch).catch_unwind()),
@@ -765,11 +692,8 @@ impl PendingProcessRegistration {
             session: Arc::clone(&context.session),
             attempt_key,
             process_id,
-            pending_spawns: PendingSpawnRegistration::with_termination_owner(
-                crate::unified_exec::process::ProcessTerminationOwner {
-                    tasks: context.session.terminal_tasks.clone(),
-                    runtime: tokio::runtime::Handle::current(),
-                },
+            pending_spawns: PendingSpawnRegistration::with_owner_runtime(
+                tokio::runtime::Handle::current(),
             ),
             cleanup_owners: Arc::clone(
                 &context
@@ -1479,7 +1403,7 @@ impl UnifiedExecProcessManager {
             output_ranges: None,
             process_output,
             error: Some(message.clone()),
-            sandbox_denied: process.sandbox_denied(),
+            sandbox_denied: false,
             validation: process.validation(),
             event_call_id: metadata.call_id,
             chunk_id: generate_chunk_id(),
@@ -1516,12 +1440,8 @@ impl UnifiedExecProcessManager {
                 return;
             }
             buffer.collect_pending_output();
-            let lag_marker = buffer.pending_output()
-                .filter(|pending| pending.lagged_chunks() > 0)
-                .map(|pending| lagged_output_marker(pending.lagged_chunks()))
-                .unwrap_or_default();
             let (mut raw_output, output_ranges) =
-                buffer.projected_pending_output(process.output_is_closed(), &lag_marker);
+                buffer.projected_pending_output(process.output_is_closed());
             raw_output.extend_from_slice(&output.raw_output);
             output.raw_output = raw_output;
             output.output_ranges = output_ranges;
@@ -1556,7 +1476,7 @@ impl UnifiedExecProcessManager {
         &self,
         context: &UnifiedExecContext,
     ) -> HashMap<String, String> {
-        build_unified_exec_environment(context).0
+        build_unified_exec_environment(context)
     }
 
     pub(crate) async fn reserve_process_id(&self) -> Result<ProcessIdReservation, UnifiedExecError> {
@@ -1612,17 +1532,6 @@ impl UnifiedExecProcessManager {
         Ok(())
     }
 
-
-
-    pub(crate) async fn release_process_id(&self, process_id: u32) {
-        let removed = {
-            let mut store = self.process_store.lock().await;
-            store.remove(process_id)
-        };
-        // The entry may own the last process handle; drop it outside the store lock.
-        drop(removed);
-    }
-
     pub(crate) async fn exec_command(
         &self,
         mut request: ExecCommandRequest,
@@ -1643,17 +1552,12 @@ impl UnifiedExecProcessManager {
         process_id_reservation.transfer_to_store();
         let request_started_at = Instant::now();
         let mut cancelled = false;
-        let speculative_commit = SpeculativeCommitWatch::current_or_new();
         let launch = registration.pending_spawns();
         let mut result = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => {
                 cancelled = true;
-                if speculative_commit.is_uncertain() {
-                    Err(UnifiedExecError::process_failed(
-                        SPECULATIVE_COMMIT_UNCERTAIN_MESSAGE.to_string(),
-                    ))
-                } else if !launch.launch_attempted() {
+                if !launch.launch_attempted() {
                     // The launch owner never reached its spawn boundary, so
                     // this request ran nothing. Say so instead of the generic
                     // failure, whose unknown effects refuse an unchanged reissue.
@@ -1664,13 +1568,13 @@ impl UnifiedExecProcessManager {
                     ))
                 }
             }
-            result = speculative_commit.clone().scope(self.exec_command_inner(
+            result = self.exec_command_inner(
                 &mut request,
                 &mut process_id_reservation,
                 context,
                 &mut registration,
                 validation_owner,
-            )) => result,
+            ) => result,
         };
         let failure_bound = failure_handback_bound(context.source.nested_deadline());
         let startup_delivery_pending = registration
@@ -1778,8 +1682,7 @@ impl UnifiedExecProcessManager {
         validation_owner: &mut crate::validation_task::ExecValidationOwner,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
         let cwd = request.cwd.clone();
-        // Hooks run on the host; only a local command cwd can replace the host cwd.
-        let hook_cwd = (!request.turn_environment.environment.is_remote()).then(|| cwd.clone());
+        let hook_cwd = Some(cwd.clone());
         let mut tool_history_error = None;
         self.reserve_process_capacity(process_id_reservation)
             .await?;
@@ -2051,7 +1954,7 @@ impl UnifiedExecProcessManager {
                 None
             },
             error: failure.clone(),
-            sandbox_denied: process.sandbox_denied(),
+            sandbox_denied: false,
             validation: process.validation(),
             environment_receipt: process.environment_receipt(),
             event_call_id: context.call_id.clone(),
@@ -2423,8 +2326,8 @@ impl UnifiedExecProcessManager {
         if input_operation {
             let process = &prepared_handles.process;
             let interrupt = !prepared_handles.tty && request.input == INTERRUPT;
-            // The token prevents first dispatch; once polled, use the existing
-            // bounded delivery/cleanup path rather than abandoning remote effects.
+            // Prevent first dispatch after cancellation, but keep the existing bounded
+            // delivery path once an operation has been polled.
             let mut started = false;
             let write = poll_stdin_before(Some(deadline), None, async {
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -2458,21 +2361,17 @@ impl UnifiedExecProcessManager {
             } else {
                 let write = match write {
                     Some(write) => write,
-                    // The backend guarantees the abandoned write queued nothing, so the
-                    // process keeps running. Input carrying Ctrl-C still ends it below,
-                    // because the interrupt it asked for was not delivered.
-                    None
-                        if process.cancelled_write_is_unsent()
-                            && !request.input.contains(INTERRUPT) =>
-                    {
+                    // The native send has no await after queue admission; cancellation
+                    // before that point leaves the input unsent. Preserve the cleanup
+                    // path for a write containing an undelivered interrupt.
+                    None if !request.input.contains(INTERRUPT) => {
                         return Err(UnifiedExecError::process_failed(
                             "stdin was not written before the yield deadline; nothing was queued, so retrying is safe and the session remains available".to_string(),
                         ));
                     }
                     None => {
-                        // Delivery may have reached the executor before its acknowledgement.
-                        // Do not replay uncertain bytes. Confirm termination with its separate
-                        // cleanup bound, retaining custody if confirmation fails.
+                        // The abandoned write contained Ctrl-C. Keep custody on the
+                        // existing termination path rather than automatically resending it.
                         return Err(self
                             .fail_process_with_message(
                                 process_id,
@@ -2496,17 +2395,6 @@ impl UnifiedExecProcessManager {
                                 error => format!("Input delivery was not acknowledged: {error}. Delivery is uncertain; do not resend automatically. The process exit is independent."),
                             });
                             status_after_write = status;
-                        } else if let UnifiedExecError::ProcessFailed { message } = err {
-                            return Err(self
-                                .fail_process_with_message(
-                                    process_id,
-                                    process,
-                                    format!("{message}; input delivery may be uncertain; do not resend automatically"),
-                                    FailureOutputContext::for_stdin(&prepared_handles),
-                                    prepared_handles.terminal_tasks.as_ref(),
-                                    bound,
-                                )
-                                .await);
                         } else {
                             return Err(err);
                         }
@@ -2634,7 +2522,7 @@ impl UnifiedExecProcessManager {
                 None
             },
             error: input_error,
-            sandbox_denied: process.sandbox_denied(),
+            sandbox_denied: false,
             environment_receipt: process.environment_receipt(),
             validation: process.validation(),
             event_call_id,
@@ -2727,7 +2615,6 @@ impl UnifiedExecProcessManager {
         let mut buffer = output_buffer.lock().await;
         let mut store = self.process_store.lock().await;
         response.stream_chunks = stream_chunks;
-        response.sandbox_denied |= response.process_exited && process.sandbox_denied();
         let Some(id) = response.process_id else {
             return;
         };
@@ -2800,9 +2687,7 @@ impl UnifiedExecProcessManager {
             return None;
         }
         buffer.collect_pending_output();
-        let lag_marker = buffer.pending_output().filter(|output| output.lagged_chunks() > 0)
-            .map(|output| lagged_output_marker(output.lagged_chunks())).unwrap_or_default();
-        let (raw_output, output_ranges) = buffer.projected_pending_output(true, &lag_marker);
+        let (raw_output, output_ranges) = buffer.projected_pending_output(true);
         let stream_ranges = buffer.pending_stream_ranges();
         let exit_code = process.exit_code();
         // This recovery response carries process lifetime, not handler
@@ -2811,7 +2696,7 @@ impl UnifiedExecProcessManager {
         let mut response = ExecCommandToolOutput {
             stream_chunks: snapshot.stream_chunks(stream_ranges.as_ref()),
             process_output: Some(snapshot), error: process.failure_message(),
-            sandbox_denied: process.sandbox_denied(),
+            sandbox_denied: false,
             environment_receipt: process.environment_receipt(),
             validation: process.validation(), event_call_id: entry.call_id,
             chunk_id: generate_chunk_id(), wall_time,
@@ -2933,7 +2818,7 @@ impl UnifiedExecProcessManager {
             process_output: None,
             environment_receipt: handles.process.environment_receipt(),
             error,
-            sandbox_denied: handles.process.sandbox_denied(),
+            sandbox_denied: false,
             validation: handles.process.validation(),
             event_call_id: handles.call_id.clone(),
             chunk_id: generate_chunk_id(),
@@ -3127,17 +3012,11 @@ impl UnifiedExecProcessManager {
         process_id: u32,
         command: SandboxCommand,
         options: ExecOptions,
-        additional_permissions_uri: Option<
-            &codex_protocol::request_permissions::UriAdditionalPermissionProfile,
-        >,
         attempt: &SandboxAttempt<'_>,
-        exec_server_env_config: Option<ExecServerEnvConfig>,
         tty: bool,
         pipe_stdin: bool,
         spawn_lifecycle: SpawnLifecycleHandle,
         raw_output_artifact: Option<crate::tools::command_output_artifact::RawOutputArtifact>,
-        environment: &codex_exec_server::Environment,
-        exec_backend: Option<Arc<dyn codex_exec_server::ExecBackend>>,
         pending_spawns: &PendingSpawnRegistration,
         reconciliation_turn: Option<&crate::session::turn_context::TurnContext>,
     ) -> Result<Arc<UnifiedExecProcess>, ToolError> {
@@ -3145,21 +3024,9 @@ impl UnifiedExecProcessManager {
         let setup_timing = active_tool_dispatch_timing()
             .and_then(|timing| timing.turn_timing_state())
             .map(|timing| timing.begin_local_phase(TurnLocalPhase::ExecutorReadinessWait));
-        let mut request = if environment.is_remote() {
-            attempt.env_for_exec_server(
-                command,
-                options,
-                additional_permissions_uri,
-            )
-        } else {
-            attempt
-                .env_for(command, options)
-                .await
-        }
-        .map_err(ToolError::Codex)?;
-        request.exec_server_env_config = exec_server_env_config;
+        let request = attempt.env_for(command, options).await.map_err(ToolError::Codex)?;
         let cargo_probe = if let Some(turn) = reconciliation_turn
-            && !environment.is_remote() && !tty && !pipe_stdin && request.arg0.is_none()
+            && !tty && !pipe_stdin && request.arg0.is_none()
             && let Ok(cwd) = request.cwd.to_abs_path()
         {
             crate::tools::handlers::source_path_repair::completion::begin_cargo_probe(
@@ -3177,25 +3044,15 @@ impl UnifiedExecProcessManager {
             pipe_stdin,
             spawn_lifecycle,
             raw_output_artifact,
-            environment,
-            exec_backend,
             pending_spawns,
         )
         .await
         .inspect(|process| process.attach_cargo_reconciliation_probe(cargo_probe))
-        .map_err(|err| match err {
-            UnifiedExecError::SandboxDenied { output, .. } => {
-                ToolError::Codex(CodexErr::Sandbox(SandboxErr::Denied {
-                    output,
-                    network_policy_decision: None,
-                }))
-            }
-            other => ToolError::Codex(CodexErr::Io(std::io::Error::other(other))),
-        })
+        .map_err(|err| ToolError::Codex(CodexErr::Io(std::io::Error::other(err))))
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn open_session_with_prepared_exec_env(
+    async fn open_session_with_prepared_exec_env(
         &self,
         process_id: u32,
         request: &ExecRequest,
@@ -3203,8 +3060,6 @@ impl UnifiedExecProcessManager {
         pipe_stdin: bool,
         mut spawn_lifecycle: SpawnLifecycleHandle,
         raw_output_artifact: Option<crate::tools::command_output_artifact::RawOutputArtifact>,
-        environment: &codex_exec_server::Environment,
-        exec_backend: Option<Arc<dyn codex_exec_server::ExecBackend>>,
         pending_spawns: &PendingSpawnRegistration,
     ) -> Result<Arc<UnifiedExecProcess>, UnifiedExecError> {
         let spawn_phase = crate::tools::tool_dispatch_trace::begin_tool_phase("process_spawn");
@@ -3218,63 +3073,18 @@ impl UnifiedExecProcessManager {
                 "arg0":request.arg0, "tty":tty, "pipe_stdin":pipe_stdin}));
             let configuration = codex_conversation::operation_history::digest(serde_json::json!({
                 "permissions":request.permission_profile,
-                "private_desktop":request.windows_sandbox_private_desktop,
                 "workspace_roots":request.windows_sandbox_workspace_roots}));
             // This sample precedes spawn but is not a durability gate.
             timing.observe_runtime_queued("command_prepared", &dispatch.execution_id().0,
                 serde_json::json!({"command_sha256":command, "configuration_sha256":configuration,
                     "process_handle":process_id,
                     "identity_scope":"prepared_host_command_arguments_cwd_environment_and_policy",
-                    "input_state_complete":false,
-                    "remote_final_environment_complete":!environment.is_remote()}));
+                    "input_state_complete":false}));
         }
         let spawn_timing = active_tool_dispatch_timing()
             .and_then(|timing| timing.turn_timing_state())
             .map(|timing| timing.begin_local_phase(TurnLocalPhase::ExecutorReadinessWait));
         let inherited_fds = spawn_lifecycle.inherited_fds();
-
-        if environment.is_remote() {
-            if !inherited_fds.is_empty() {
-                return Err(UnifiedExecError::create_process(
-                    "remote exec-server does not support inherited file descriptors".to_string(),
-                ));
-            }
-
-            let params = exec_server_params_for_request(process_id, request, tty, pipe_stdin).await?;
-            pending_spawns.mark_launch_attempted();
-            let started = exec_backend
-                .unwrap_or_else(|| environment.get_exec_backend())
-                .start(params)
-                .await
-                .map_err(|error| {
-                    if matches!(
-                        &error,
-                        codex_exec_server::ExecServerError::ProcessStart { .. }
-                    ) {
-                        UnifiedExecError::RemoteStart {
-                            error: Box::new(error),
-                        }
-                    } else {
-                        UnifiedExecError::create_process(error.to_string())
-                    }
-                })?;
-            codex_utils_pty::process_observation::observe_process_start(
-                "remote_exec",
-                codex_utils_pty::process_observation::ProcessRole::RequestedRoot,
-                None,
-                Some(format!("{:?}", started.process.process_id())),
-            );
-            spawn_lifecycle.after_spawn();
-            mark_exec_process_spawned();
-            drop(spawn_timing);
-            drop(spawn_phase);
-            return UnifiedExecProcess::from_exec_server_started(
-                started,
-                raw_output_artifact,
-                pending_spawns,
-            )
-            .await;
-        }
 
         // TODO(anp): Keep PathUri through the local PTY/process launch boundary.
         let native_cwd = request
@@ -3288,32 +3098,9 @@ impl UnifiedExecProcessManager {
             .command
             .split_first()
             .ok_or(UnifiedExecError::MissingCommandLine)?;
-        // Speculative shell prototype: only a local, noninteractive launch with
-        // null stdin and no inherited handles can use a matching prepared host.
-        let speculative = if !tty && !pipe_stdin && inherited_fds.is_empty() {
-            crate::unified_exec::speculative_shell::SpeculativeShellKey::for_launch(
-                &request.command,
-                native_cwd.as_path(),
-                &request.env,
-                &request.arg0,
-            )
-        } else {
-            None
-        };
-        // Only the hand-off and the native spawn below can launch the command.
+        // Only the native spawn below can launch the command.
         pending_spawns.mark_launch_attempted();
-        let handed_off = match speculative.as_ref() {
-            Some(launch) => self
-                .speculative_shell
-                .take_and_hand_off(launch)
-                .await
-                // An unconfirmed commit is not a retryable process-creation error.
-                .map_err(|error| UnifiedExecError::process_failed(error.to_string()))?,
-            None => None,
-        };
-        let spawn_result = if let Some(spawned) = handed_off {
-            Ok(spawned)
-        } else if tty {
+        let spawn_result = if tty {
             codex_utils_pty::pty::spawn_process_with_inherited_fds(
                 program,
                 args,
@@ -3371,16 +3158,12 @@ impl UnifiedExecProcessManager {
             }
             UnifiedExecError::create_process(error.to_string())
         })?;
-        if let Some(launch) = speculative {
-            self.speculative_shell.replenish(launch.key);
-        }
         spawn_lifecycle.after_spawn();
         mark_exec_process_spawned();
         drop(spawn_timing);
         drop(spawn_phase);
         UnifiedExecProcess::from_spawned(
             spawned,
-            codex_sandboxing::SandboxType::None,
             spawn_lifecycle,
             raw_output_artifact,
             pending_spawns,
@@ -3395,20 +3178,12 @@ impl UnifiedExecProcessManager {
         context: &UnifiedExecContext,
         pending_spawns: PendingSpawnRegistration,
     ) -> Result<Arc<UnifiedExecProcess>, UnifiedExecError> {
-        let (env, local_policy_env) = build_unified_exec_environment(context);
-        let exec_server_env_config = ExecServerEnvConfig {
-            policy: exec_env_policy_from_shell_policy(
-                &context.turn.config.permissions.shell_environment_policy,
-            ),
-            local_policy_env,
-        };
+        let env = build_unified_exec_environment(context);
         let mut orchestrator = ToolOrchestrator::new();
         let mut runtime = UnifiedExecRuntime::new_with_pending_spawns(self, pending_spawns);
 
         let direct_argv_analysis = async {
-            if request.shell_wrapper_is_owned
-                && request.shell_type == Some(crate::shell::ShellType::PowerShell)
-            {
+            if request.shell_wrapper_is_owned {
                 match request.normalization_cwd.as_ref() {
                     Some(cwd) => {
                         prove_noprofile_powershell_direct_argv_async(
@@ -3440,7 +3215,7 @@ impl UnifiedExecProcessManager {
                                 execution_context: request.normalization_cwd.as_deref().map(|cwd| (cwd, &env)),
                                 approval_policy: context.turn.approval_policy.value(),
                                 permission_profile: crate::tools::sandboxing::command_permission_profile(&context.turn),
-                                windows_sandbox_level: crate::tools::sandboxing::command_windows_sandbox_level(&context.turn),
+                                windows_sandbox_level: WindowsSandboxLevel::Disabled,
                                 sandbox_permissions: if request.additional_permissions_preapproved {
                                     crate::sandboxing::SandboxPermissions::UseDefault
                                 } else {
@@ -3461,7 +3236,7 @@ impl UnifiedExecProcessManager {
             execution_context: request.normalization_cwd.as_deref().map(|cwd| (cwd, &env)),
             approval_policy: context.turn.approval_policy.value(),
             permission_profile: crate::tools::sandboxing::command_permission_profile(&context.turn),
-            windows_sandbox_level: crate::tools::sandboxing::command_windows_sandbox_level(&context.turn),
+            windows_sandbox_level: WindowsSandboxLevel::Disabled,
             sandbox_permissions: if request.additional_permissions_preapproved {
                 crate::sandboxing::SandboxPermissions::UseDefault
             } else {
@@ -3529,13 +3304,11 @@ impl UnifiedExecProcessManager {
 
             approved_powershell_direct_argv,
             raw_output_artifact: request.raw_output_artifact.clone(),
-            shell_type: request.shell_type,
             hook_command: request.hook_command.clone(),
             process_id: request.process_id,
             cwd,
             turn_environment: request.turn_environment.clone(),
             env,
-            exec_server_env_config: Some(exec_server_env_config),
             explicit_env_overrides: context.explicit_env_overrides(),
             has_command_env_overrides: !context.env_overrides.is_empty(),
             tty: request.tty,
@@ -3570,7 +3343,7 @@ impl UnifiedExecProcessManager {
                 {
                     match error.into_inner().and_then(|source| source.downcast::<UnifiedExecError>().ok()) {
                         Some(error) => *error,
-                        None => UnifiedExecError::process_failed("remote start evidence became unavailable".into()),
+                        None => UnifiedExecError::process_failed("native launch evidence became unavailable".into()),
                     }
                 }
                 ToolError::Codex(CodexErr::Sandbox(SandboxErr::Denied { output, .. })) => {
@@ -3876,18 +3649,8 @@ impl UnifiedExecProcessManager {
         // A handoff can win the select before the ordinary output drain. Include
         // its diagnostic and any bytes already committed by the producer.
         guard.collect_pending_output();
-        let lag_marker = guard
-            .pending_output()
-            .map(|collected| {
-                if collected.lagged_chunks() > 0 {
-                    lagged_output_marker(collected.lagged_chunks())
-                } else {
-                    Vec::new()
-                }
-            })
-            .unwrap_or_default();
         let (output, ranges) =
-            guard.projected_pending_output(output_closed.load(Ordering::Acquire), &lag_marker);
+            guard.projected_pending_output(output_closed.load(Ordering::Acquire));
         CollectedOutput {
             bytes: output,
             stream_ranges: guard.pending_stream_ranges(),
@@ -3898,7 +3661,7 @@ impl UnifiedExecProcessManager {
         }
     }
 
-    /// Windows cold-start protection for the first command in an environment:
+    /// Windows cold-start protection for the first command in the session:
     /// how much of the unspent allowance to wait now that the requested
     /// `deadline` has passed with the process alive. A shell that has shown no
     /// output may still be starting, so it keeps the whole allowance. Output

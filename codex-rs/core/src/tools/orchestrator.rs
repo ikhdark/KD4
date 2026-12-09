@@ -66,7 +66,7 @@ impl ToolOrchestrator {
         let otel_ci = &tool_ctx.call_id;
 
         // Root and worker commands share the inherited turn permissions and the
-        // same approval/managed-policy path, including remote execution.
+        // same approval and managed-policy path.
         let permissions = command_permission_profile(turn_ctx);
 
         // 1) Approval. Existing prohibitions and approval policy remain in force.
@@ -112,9 +112,10 @@ impl ToolOrchestrator {
             }
         }
 
-        // Approvals remain independent of KD4's full-access execution policy.
+        // Approval and effective policy admission are independent gates.
         let initial_attempt = SandboxAttempt {
             codex_home: &turn_ctx.config.codex_home,
+            permission_profile: turn_ctx.permission_profile(),
         };
 
         let initial_attempt_start = Instant::now();

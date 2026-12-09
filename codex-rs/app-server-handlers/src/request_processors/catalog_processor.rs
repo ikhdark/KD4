@@ -5,8 +5,6 @@ use super::ApiExperimentalFeatureStage;
 use super::Arc;
 use super::AuthManager;
 use super::ClientResponsePayload;
-use super::CollaborationModeListParams;
-use super::CollaborationModeListResponse;
 use super::Config;
 use super::ConfigEdit;
 use super::ConfigEditsBuilder;
@@ -15,7 +13,6 @@ use super::ConfigManager;
 use super::ConfigOverrides;
 use super::ExperimentalFeatureListParams;
 use super::ExperimentalFeatureListResponse;
-use super::Feature;
 use super::HashSet;
 use std::collections::HashMap;
 use super::HookMetadata;
@@ -73,10 +70,8 @@ pub(crate) struct CatalogRequestProcessor {
 }
 
 struct CurrentCatalog {
-    provider_id: String,
-    provider: codex_model_provider_info::ModelProviderInfo,
+    codex_home: AbsolutePathBuf,
     http_clients: codex_http_client::HttpClientFactory,
-    model_catalog: Option<codex_protocol::openai_models::ModelsResponse>,
     manager: SharedModelsManager,
     _worker: crate::models_refresh_worker::ModelsRefreshWorker,
 }
@@ -326,9 +321,7 @@ impl CatalogRequestProcessor {
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let config = self.load_latest_config(None).await?;
         let http_clients = config.http_client_factory();
-        let manager = if config.model_provider_id == self.config.model_provider_id
-            && config.model_provider == self.config.model_provider
-        {
+        let manager = if config.codex_home == self.config.codex_home {
             self.models_manager.clone()
         } else {
             let mut catalogs = self
@@ -336,24 +329,19 @@ impl CatalogRequestProcessor {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = catalogs.iter().find(|entry| {
-                entry.provider_id == config.model_provider_id
-                    && entry.provider == config.model_provider
+                entry.codex_home == config.codex_home
                     && entry.http_clients == http_clients
-                    && entry.model_catalog == config.model_catalog
             }) {
                 entry.manager.clone()
             } else {
-                // Like new threads, only the shared startup manager keeps its startup catalog.
                 let manager = build_models_manager(&config, Arc::clone(&self.auth_manager));
                 let worker = crate::models_refresh_worker::spawn(&manager, http_clients.clone());
                 if catalogs.len() == 8 {
                     catalogs.remove(0);
                 }
                 catalogs.push(CurrentCatalog {
-                    provider_id: config.model_provider_id,
-                    provider: config.model_provider,
+                    codex_home: config.codex_home,
                     http_clients: http_clients.clone(),
-                    model_catalog: config.model_catalog,
                     manager: manager.clone(),
                     _worker: worker,
                 });
@@ -379,15 +367,6 @@ impl CatalogRequestProcessor {
         params: PermissionProfileListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         self.permission_profile_list_response(params)
-            .await
-            .map(|response| Some(response.into()))
-    }
-
-    pub(crate) async fn collaboration_mode_list(
-        &self,
-        params: CollaborationModeListParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        Self::list_collaboration_modes(self.models_manager.clone(), params)
             .await
             .map(|response| Some(response.into()))
     }
@@ -430,10 +409,7 @@ impl CatalogRequestProcessor {
         } = params;
         let identity = models_manager.catalog_identity();
         let snapshot = models_manager
-            .list_models_shared(
-                codex_models_manager::manager::RefreshStrategy::OnlineIfUncached,
-                http_client_factory,
-            )
+            .list_models_shared(http_client_factory)
             .await
             .map_err(|err| internal_error(format!("failed to list models: {err}")))?;
         if models_manager.catalog_identity() != identity {
@@ -468,20 +444,6 @@ impl CatalogRequestProcessor {
             data: items,
             next_cursor,
         })
-    }
-
-    async fn list_collaboration_modes(
-        models_manager: SharedModelsManager,
-        params: CollaborationModeListParams,
-    ) -> Result<CollaborationModeListResponse, JSONRPCErrorError> {
-        let CollaborationModeListParams {} = params;
-        let items = models_manager
-            .list_collaboration_modes()
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        let response = CollaborationModeListResponse { data: items };
-        Ok(response)
     }
 
     async fn experimental_feature_list_response(
@@ -527,14 +489,6 @@ impl CatalogRequestProcessor {
             }
             None => self.load_latest_config(/*fallback_cwd*/ None).await?,
         };
-        let auth = self.auth_manager.auth().await;
-        let workspace_codex_plugins_enabled = workspace_codex_plugins_enabled(
-            &config,
-            auth.as_ref(),
-            Some(&self.workspace_settings_cache),
-        )
-        .await;
-
         let data = codex_features::user_settable_features()
             .skip(start)
             .take(end - start)
@@ -569,9 +523,7 @@ impl CatalogRequestProcessor {
                     display_name,
                     description,
                     announcement,
-                    enabled: config.features.enabled(spec.id)
-                        && (workspace_codex_plugins_enabled
-                            || !matches!(spec.id, Feature::Apps | Feature::Plugins)),
+                    enabled: config.features.enabled(spec.id),
                     default_enabled: spec.default_enabled,
                     consumer: Some(match spec.consumer {
                         codex_features::FeatureConsumer::Runtime => {
@@ -600,21 +552,17 @@ impl CatalogRequestProcessor {
     ) -> Result<PermissionProfileListResponse, JSONRPCErrorError> {
         let PermissionProfileListParams { cursor, limit, cwd } = params;
         let cwd_identity = cwd.clone();
-        let config_layer_stack = match cwd {
-            Some(cwd) => {
-                let cwd = PathBuf::from(cwd);
-                let (_, config_layer_stack) = self
-                    .resolve_cwd_config(&cwd)
-                    .await?;
-                config_layer_stack
-            }
-            None => self
-                .config_manager
-                .load_config_layers(/*cwd*/ None)
-                .await
-                .map_config_load_error()?,
+        let (policy_cwd, config_layer_stack) = match cwd {
+            Some(cwd) => self.resolve_cwd_config(&PathBuf::from(cwd)).await?,
+            None => (
+                self.config.cwd.clone(),
+                self.config_manager
+                    .load_config_layers(/*cwd*/ None)
+                    .await
+                    .map_config_load_error()?,
+            ),
         };
-        let profiles = permission_profile_catalog(&config_layer_stack)
+        let profiles = permission_profile_catalog(&config_layer_stack, policy_cwd.as_path())
             .map_err(|err| internal_error(format!("failed to resolve permission profiles: {err}")))?
             .into_iter()
             .map(|profile| PermissionProfileSummary {
@@ -680,8 +628,8 @@ impl CatalogRequestProcessor {
         let fs = self
             .thread_manager
             .environment_manager()
-            .default_environment()
-            .map(|environment| environment.get_filesystem());
+            .environment()
+            .get_filesystem();
         // Use the same lexical cwd resolution as discovery. Filesystem aliases
         // such as symlinks can still have different project config.
         let mut groups: Vec<(_, Vec<_>)> = Vec::new();
@@ -716,33 +664,9 @@ impl CatalogRequestProcessor {
                             .map_config_load_error()
                             .map_err(|error| error.message)?;
                         let (effective_skill_roots, plugin_skill_snapshots) = if workspace_codex_plugins_enabled {
-                            // The discovery stack belongs to this cwd; its feature
-                            // gates must not come from the server process's project.
-                            let cwd_features = (|| -> Result<_, String> {
-                                let effective = config_layer_stack.effective_config();
-                                let feature_config = codex_config::config_toml::ConfigToml {
-                                    features: effective.get("features").cloned()
-                                        .map(toml::Value::try_into).transpose()
-                                        .map_err(|err| format!("invalid configuration features: {err}"))?,
-                                    ..Default::default()
-                                };
-                                let mut features = codex_core::config::resolve_configured_features(
-                                    &feature_config,
-                                    config_layer_stack.requirements().feature_requirements.as_ref(),
-                                ).map_err(|err| err.to_string())?;
-                                self.config_manager.apply_runtime_feature_enablement_to_features(
-                                    &mut features, &config_layer_stack,
-                                );
-                                Ok(features)
-                            })();
-                            let features = cwd_features?;
-                            let mut plugins_input = config.plugins_config_input();
-                            plugins_input.plugins_enabled = features.enabled(Feature::Plugins);
-                            plugins_input.remote_plugin_enabled = features.enabled(Feature::RemotePlugin);
                             plugins_manager
                                 .effective_skill_roots_with_snapshots_for_layer_stack(
                                     &config_layer_stack,
-                                    &plugins_input,
                                     plugin_discovery_generation,
                                 )
                                 .await
@@ -760,7 +684,7 @@ impl CatalogRequestProcessor {
                             .snapshot_for_cwd_with_plugin_skill_preload(
                                 &skills_input,
                                 false,
-                                fs,
+                                Some(fs),
                                 plugin_skill_snapshots.as_ref().map(|snapshots| {
                                     (skill_snapshot_generation, snapshots)
                                 }),
@@ -879,23 +803,18 @@ impl CatalogRequestProcessor {
                         };
                     }
                 };
-                let plugins_enabled =
-                    hooks_list_plugins_allowed(config.features.enabled(Feature::Plugins), async {
-                        let workspace_span = phase("hooks_list_workspace_policy");
-                        let allowed = workspace_codex_plugins_enabled(
-                            &config,
-                            auth.as_ref(),
-                            Some(&self.workspace_settings_cache),
-                        )
-                        .await;
-                        finish_hooks_list_phase(
-                            workspace_span,
-                            if allowed { "allowed" } else { "denied" },
-                        );
-                        allowed
-                    })
-                    .await;
-                let plugin_hooks = if plugins_enabled {
+                let workspace_span = phase("hooks_list_workspace_policy");
+                let workspace_allows_plugins = workspace_codex_plugins_enabled(
+                    &config,
+                    auth.as_ref(),
+                    Some(&self.workspace_settings_cache),
+                )
+                .await;
+                finish_hooks_list_phase(
+                    workspace_span,
+                    if workspace_allows_plugins { "allowed" } else { "denied" },
+                );
+                let plugin_hooks = if workspace_allows_plugins {
                     let plugins_span = phase("hooks_list_plugins");
                     let plugins_input = config.plugins_config_input();
                     let plugin_outcome = plugins_manager.plugins_for_config(&plugins_input).await;
@@ -909,7 +828,6 @@ impl CatalogRequestProcessor {
                     codex_core_plugins::PluginHookLoadOutcome::default()
                 };
                 let hooks_config = codex_hooks::HooksConfig {
-                    feature_enabled: config.features.enabled(Feature::CodexHooks),
                     bypass_hook_trust: config.bypass_hook_trust,
                     config_layer_stack: Some(config.config_layer_stack.as_ref().clone()),
                     plugin_hook_sources: plugin_hooks.hook_sources,
@@ -1082,6 +1000,7 @@ fn skill_project_cwd(path: &AbsolutePathBuf) -> Option<AbsolutePathBuf> {
     })
 }
 
+#[cfg(test)]
 async fn hooks_list_plugins_allowed(
     plugins_enabled: bool,
     workspace_policy: impl std::future::Future<Output = bool>,

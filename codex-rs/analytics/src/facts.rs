@@ -6,7 +6,6 @@ use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerResponse;
 use codex_plugin::PluginTelemetryMetadata;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::ServiceTier;
@@ -67,7 +66,6 @@ pub struct TurnResolvedConfigFact {
     pub thread_id: String,
     pub num_input_images: usize,
     pub submission_type: Option<TurnSubmissionType>,
-    pub ephemeral: bool,
     pub session_source: SessionSource,
     pub model: String,
     pub model_provider: String,
@@ -78,7 +76,6 @@ pub struct TurnResolvedConfigFact {
     pub service_tier: Option<ServiceTier>,
     pub approval_policy: AskForApproval,
     pub sandbox_network_access: bool,
-    pub collaboration_mode: ModeKind,
     pub personality: Option<Personality>,
     pub workspace_kind: Option<String>,
     pub is_first_turn: bool,
@@ -164,7 +161,6 @@ pub enum CodexErrKind {
     ProviderFailure,
     PreDispatchRetryExhausted,
     RequestBuild,
-    McpAuthScopeChanged,
     ContextWindowExceeded,
     ThreadNotFound,
     AgentLimitReached,
@@ -218,11 +214,11 @@ impl From<&CodexErr> for CodexErrKind {
             CodexErr::TurnAborted => CodexErrKind::TurnAborted,
             CodexErr::Stream(..) | CodexErr::WebsocketRejected { .. } => CodexErrKind::Stream,
             CodexErr::IncompleteResponse(_) => CodexErrKind::IncompleteResponse,
-            CodexErr::TerminalResponse { source, .. } => Self::from(source.as_ref()),
+            CodexErr::TerminalResponse { source, .. }
+            | CodexErr::ResponseDispatchOutcomeUnknown { source } => Self::from(source.as_ref()),
             CodexErr::ProviderFailure { .. } => CodexErrKind::ProviderFailure,
             CodexErr::PreDispatchRetryExhausted(_) => CodexErrKind::PreDispatchRetryExhausted,
             CodexErr::RequestBuild(_) => CodexErrKind::RequestBuild,
-            CodexErr::McpAuthScopeChanged => CodexErrKind::McpAuthScopeChanged,
             CodexErr::ContextWindowExceeded => CodexErrKind::ContextWindowExceeded,
             CodexErr::ThreadNotFound(_) => CodexErrKind::ThreadNotFound,
             CodexErr::AgentLimitReached { .. } => CodexErrKind::AgentLimitReached,
@@ -371,7 +367,6 @@ pub struct SubAgentThreadStartedInput {
     pub client_name: String,
     pub client_version: String,
     pub model: String,
-    pub ephemeral: bool,
     pub subagent_source: SubAgentSource,
     pub created_at: u64,
 }
@@ -394,24 +389,10 @@ pub enum CompactionReason {
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CompactionImplementation {
-    Responses,
-    ResponsesCompactionV2,
-    ResponsesCompact,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
 pub enum CompactionPhase {
     StandaloneTurn,
     PreTurn,
     MidTurn,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompactionStrategy {
-    Memento,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -428,9 +409,7 @@ pub struct CodexCompactionEvent {
     pub turn_id: String,
     pub trigger: CompactionTrigger,
     pub reason: CompactionReason,
-    pub implementation: CompactionImplementation,
     pub phase: CompactionPhase,
-    pub strategy: CompactionStrategy,
     pub status: CompactionStatus,
     pub codex_error_kind: Option<CodexErrKind>,
     pub codex_error_http_status_code: Option<u16>,

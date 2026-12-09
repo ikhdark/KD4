@@ -1,24 +1,44 @@
+use codex_protocol::protocol::APPS_INSTRUCTIONS_CLOSE_TAG;
+use codex_protocol::protocol::APPS_INSTRUCTIONS_OPEN_TAG;
+
 use super::PreviousSectionState;
 use super::WorldStateSection;
-use crate::context::AppsInstructions;
-use crate::context::AppsInstructionsUnavailable;
 use crate::context::ContextualUserFragment;
 
-/// Whether generic Apps usage guidance should be visible to the model.
+/// Retraction for retained history only. No current Apps guidance can be published.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct AppsInstructionsState {
-    available: bool,
-}
+pub struct AppsInstructionsState;
 
-impl AppsInstructionsState {
-    pub fn new(available: bool) -> Self {
-        Self { available }
+#[derive(Debug, Clone, PartialEq)]
+struct AppsInstructionsUnavailable;
+
+impl ContextualUserFragment for AppsInstructionsUnavailable {
+    fn role(&self) -> &'static str {
+        "developer"
+    }
+
+    fn markers(&self) -> (&'static str, &'static str) {
+        Self::type_markers()
+    }
+
+    fn type_markers() -> (&'static str, &'static str) {
+        (APPS_INSTRUCTIONS_OPEN_TAG, APPS_INSTRUCTIONS_CLOSE_TAG)
+    }
+
+    fn body(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(
+            "\n## Apps (Connectors)\nApps usage guidance is not active. Previously provided Apps guidance no longer applies. Use only capabilities available in the current tool surface.\n",
+        )
     }
 }
 
 fn latest_delivery(items: &[codex_protocol::models::ResponseItem]) -> Option<&str> {
     super::retained_texts(items, "developer")
-        .rfind(|text| AppsInstructions::matches_text(text))
+        .rfind(|text| AppsInstructionsUnavailable::matches_text(text))
+}
+
+fn is_retraction(text: &str) -> bool {
+    text.contains(&AppsInstructionsUnavailable.render())
 }
 
 impl WorldStateSection for AppsInstructionsState {
@@ -26,16 +46,15 @@ impl WorldStateSection for AppsInstructionsState {
     type Snapshot = bool;
 
     fn snapshot(&self) -> Self::Snapshot {
-        self.available
+        false
     }
 
     fn matches_legacy_fragment(role: &str, text: &str) -> bool {
-        role == "developer" && AppsInstructions::matches_text(text)
+        role == "developer" && AppsInstructionsUnavailable::matches_text(text)
     }
 
     fn needs_full_history_retraction(&self, items: &[codex_protocol::models::ResponseItem]) -> bool {
-        !self.available
-            && latest_delivery(items).is_some_and(|text| !text.contains(&AppsInstructionsUnavailable.render()))
+        latest_delivery(items).is_some_and(|text| !is_retraction(text))
     }
 
     fn required() -> bool {
@@ -46,37 +65,18 @@ impl WorldStateSection for AppsInstructionsState {
         previous: &Self::Snapshot,
         items: &[codex_protocol::models::ResponseItem],
     ) -> bool {
-        let expected = if *previous {
-            AppsInstructions.render()
-        } else {
-            AppsInstructionsUnavailable.render()
-        };
-        latest_delivery(items).map_or(!*previous, |text| text.contains(&expected))
+        latest_delivery(items).map_or(!*previous, |text| is_retraction(text) != *previous)
     }
 
     fn render_diff(
         &self,
         previous: PreviousSectionState<'_, Self::Snapshot>,
     ) -> Option<Box<dyn ContextualUserFragment>> {
-        if self.available {
-            match previous {
-                PreviousSectionState::Absent | PreviousSectionState::Unknown => {
-                    Some(Box::new(AppsInstructions))
-                }
-                PreviousSectionState::Known(previous) if !*previous => {
-                    Some(Box::new(AppsInstructions))
-                }
-                PreviousSectionState::Known(_) => None,
+        match previous {
+            PreviousSectionState::Known(true) | PreviousSectionState::Unknown => {
+                Some(Box::new(AppsInstructionsUnavailable))
             }
-        } else {
-            match previous {
-                PreviousSectionState::Known(previous) if *previous => {
-                    Some(Box::new(AppsInstructionsUnavailable))
-                }
-                PreviousSectionState::Unknown => Some(Box::new(AppsInstructionsUnavailable)),
-                PreviousSectionState::Absent | PreviousSectionState::Known(_) => None,
-            }
+            PreviousSectionState::Absent | PreviousSectionState::Known(false) => None,
         }
     }
 }
-

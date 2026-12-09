@@ -17,6 +17,7 @@ use codex_apply_patch::AppliedPatchChange;
 use codex_apply_patch::AppliedPatchDelta;
 use codex_apply_patch::AppliedPatchFileChange;
 use codex_conversation::context::WorkflowCheckpointActivity;
+use codex_utils_absolute_path::AbsolutePathBuf;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 const DEV_NULL: &str = "/dev/null";
@@ -38,8 +39,7 @@ struct TrackedPath {
 
 impl TrackedPath {
     fn new(environment_id: &str, path: &Path) -> Self {
-        // Endpoint spelling comes from the executor. Host Windows case and
-        // separator rules cannot define identity for remote POSIX filenames.
+        // Preserve exact endpoint spelling for continuity and retarget detection.
         let path = path.to_path_buf();
         Self {
             environment_id: environment_id.to_string(),
@@ -103,7 +103,6 @@ pub struct TurnDiffTracker {
     owned_operation_bytes: usize,
     owned_operations_complete: bool,
     display_roots_by_environment: HashMap<String, PathBuf>,
-    remote_environments: HashSet<String>,
     baseline_by_path: HashMap<TrackedPath, TrackedContent>,
     current_by_path: HashMap<TrackedPath, TrackedContent>,
     origin_by_current_path: HashMap<TrackedPath, TrackedPath>,
@@ -126,8 +125,8 @@ pub struct TurnDiffTracker {
     unattributed_paths: BTreeSet<TrackedPath>,
     display_keys: HashMap<TrackedPath, String>,
     endpoint_by_spelling: HashMap<TrackedPath, TrackedPath>,
-    executor_paths: HashMap<TrackedPath, codex_utils_path_uri::PathUri>,
-    executor_roots: HashMap<String, codex_utils_path_uri::PathUri>,
+    native_patch_paths: HashMap<TrackedPath, Option<AbsolutePathBuf>>,
+    native_patch_cwds: HashMap<String, AbsolutePathBuf>,
     destination_by_origin: HashMap<TrackedPath, TrackedPath>,
     aggregate_dirty: bool,
     patch_modes: HashMap<TrackedPath, String>,
@@ -148,7 +147,6 @@ impl Default for TurnDiffTracker {
             owned_operation_bytes: 0,
             owned_operations_complete: true,
             display_roots_by_environment: HashMap::new(),
-            remote_environments: HashSet::new(),
             baseline_by_path: HashMap::new(),
             current_by_path: HashMap::new(),
             origin_by_current_path: HashMap::new(),
@@ -163,8 +161,8 @@ impl Default for TurnDiffTracker {
             unattributed_paths: BTreeSet::new(),
             display_keys: HashMap::new(),
             endpoint_by_spelling: HashMap::new(),
-            executor_paths: HashMap::new(),
-            executor_roots: HashMap::new(),
+            native_patch_paths: HashMap::new(),
+            native_patch_cwds: HashMap::new(),
             destination_by_origin: HashMap::new(),
             aggregate_dirty: false,
             patch_modes: HashMap::new(),
@@ -225,22 +223,19 @@ impl TurnDiffTracker {
 
     pub(crate) fn observe_environment_scope(
         &mut self,
-        environments: &crate::environment_selection::TurnEnvironmentSnapshot,
         selected: &crate::session::turn_context::TurnEnvironment,
     ) {
+        let previous = self.native_patch_cwds.insert(
+            selected.environment_id.clone(),
+            selected.native_cwd().clone(),
+        );
+        let cwd_changed = previous.as_ref() != Some(selected.native_cwd());
         let mut roots = self.display_roots_by_environment.clone();
-        for selection in environments.to_selections() {
-            self.executor_roots.insert(selection.environment_id.clone(), selection.cwd.clone());
-            roots
-                .entry(selection.environment_id)
-                .or_insert_with(|| PathBuf::from(selection.cwd.inferred_native_path_string()));
-        }
-        let remote_changed = selected.environment.is_remote()
-            && self
-                .remote_environments
-                .insert(selected.environment_id.clone());
+        roots
+            .entry(selected.environment_id.clone())
+            .or_insert_with(|| selected.native_cwd().to_path_buf());
         let roots_changed = self.update_environment_display_roots(roots);
-        if roots_changed || remote_changed {
+        if roots_changed || cwd_changed {
             self.rerender_display_scope();
         }
     }
@@ -294,9 +289,17 @@ impl TurnDiffTracker {
             // Check against previously observed endpoints before registering
             // this operation, including known absence after add/delete cycles.
             let continuous = self.patch_preimages_match(environment_id, &change);
-            self.executor_paths.insert(endpoint.clone(), change.path_uri().clone());
-            if let Some(destination) = change.move_path_uri() {
-                self.executor_paths.insert(TrackedPath::new(environment_id, &destination.to_path_buf()), destination.clone());
+            self.native_patch_paths
+                .insert(endpoint.clone(), change.path_uri().to_abs_path().ok());
+            if let AppliedPatchFileChange::Update {
+                move_path: Some(path),
+                ..
+            } = &change.change
+            {
+                self.native_patch_paths.insert(
+                    TrackedPath::new(environment_id, path),
+                    change.move_path_uri().and_then(|uri| uri.to_abs_path().ok()),
+                );
             }
             if let Some(previous) = self.endpoint_by_spelling.insert(spelling.clone(), endpoint.clone())
                 && previous != endpoint
@@ -666,7 +669,7 @@ impl TurnDiffTracker {
         if !unavailable.is_empty() {
             return Err(unavailable);
         }
-        // Creation/deletion needs a mode to be an exact patch. Unknown remote
+        // Creation/deletion needs a mode to be an exact patch. Unknown
         // metadata is an export limitation, never permission to query a host namesake.
         let unknown_modes = self
             .baseline_by_path
@@ -704,8 +707,8 @@ impl TurnDiffTracker {
         let mut diff = String::new();
         for (_, left) in self.rendered_diffs.keys().filter(|(_, path)| path.environment_id == environment) {
             let right = self.rename_destination(left).unwrap_or(left);
-            let left_name = self.relative_executor_path(left).ok_or_else(|| vec![self.display_path(left)])?;
-            let right_name = self.relative_executor_path(right).ok_or_else(|| vec![self.display_path(right)])?;
+            let left_name = self.relative_workspace_path(left).ok_or_else(|| vec![self.display_path(left)])?;
+            let right_name = self.relative_workspace_path(right).ok_or_else(|| vec![self.display_path(right)])?;
             if let Some(fragment) = self.render_diff_named(left, self.baseline_by_path.get(left),
                 right, self.current_by_path.get(right), &left_name, &right_name) {
                 diff.push_str(&fragment);
@@ -923,7 +926,7 @@ impl TurnDiffTracker {
         let matches = |path: &Path, incoming: Option<&str>| {
             let path = TrackedPath::new(environment_id, path);
             // Endpoint metadata outlives a net-zero owned add/delete cycle.
-            let known = self.executor_paths.contains_key(&path)
+            let known = self.native_patch_paths.contains_key(&path)
                 || self.baseline_by_path.contains_key(&path)
                 || self.current_by_path.contains_key(&path);
             !known
@@ -1202,8 +1205,14 @@ impl TurnDiffTracker {
 
 
     fn display_path(&self, path: &TrackedPath) -> String {
-        let display = self.relative_executor_path(path)
-            .unwrap_or_else(|| path.path.to_string_lossy().into_owned());
+        let display = self.relative_workspace_path(path).unwrap_or_else(|| {
+            self.native_patch_paths
+                .get(path)
+                .and_then(Option::as_ref)
+                .map_or(path.path.as_path(), |native| native.as_path())
+                .to_string_lossy()
+                .into_owned()
+        });
         if self.display_roots_by_environment.len() > 1 && !path.environment_id.is_empty() {
             format!("{}/{display}", path.environment_id)
         } else {
@@ -1211,35 +1220,23 @@ impl TurnDiffTracker {
         }
     }
 
-    fn relative_executor_path(&self, path: &TrackedPath) -> Option<String> {
-        let relative = if let Some(uri) = self.executor_paths.get(path)
-            && let Some(root) = self.executor_roots.get(&path.environment_id)
+    fn relative_workspace_path(&self, path: &TrackedPath) -> Option<String> {
+        let relative = if let Some(native) = self.native_patch_paths.get(path)
+            && let Some(cwd) = self.native_patch_cwds.get(&path.environment_id)
         {
-            let windows = uri.infer_path_convention() == Some(codex_utils_path_uri::PathConvention::Windows);
-            let native = uri.inferred_native_path_string();
-            let root = root.inferred_native_path_string();
-            let separator = if windows { '\\' } else { '/' };
-            let root = root.trim_end_matches(separator);
-            let relative = if windows && root.as_bytes().get(1) == Some(&b':') {
-                let native_drive = native.get(..2)?;
-                let root_drive = root.get(..2)?;
-                if !native_drive.eq_ignore_ascii_case(root_drive) {
-                    return None;
-                }
-                native.get(2..)?.strip_prefix(root.get(2..)?)?
-            } else {
-                native.strip_prefix(root)?
-            }.strip_prefix(separator)?;
-            if windows { relative.replace('\\', "/") } else { relative.to_string() }
+            native.as_ref()?.as_path().strip_prefix(cwd.as_path()).ok()?
         } else {
-            if self.remote_environments.contains(&path.environment_id) { return None; }
-            let relative = match self.display_roots_by_environment.get(&path.environment_id) {
+            match self.display_roots_by_environment.get(&path.environment_id) {
                 Some(root) => path.path.strip_prefix(root).ok()?,
                 None if path.path.is_relative() => &path.path,
                 None => return None,
-            };
-            let text = relative.to_str()?;
-            if cfg!(windows) { text.replace('\\', "/") } else { text.to_string() }
+            }
+        };
+        let text = relative.to_str()?;
+        let relative = if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text.to_string()
         };
         // Never save an absolute or parent-traversing machine replay target.
         if relative.split('/').any(|part| part.is_empty() || part == "." || part == "..") {

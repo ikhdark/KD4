@@ -75,7 +75,7 @@ relevantStateFingerprint?: string,
 samplingRequestId?: string,
 /**
  * Physical provider attempts observed for this logical request, including
- * retries and transport fallbacks.
+ * same-transport retries.
  */
 physicalAttemptIds?: Array<string>, progressKinds?: Array<TurnTimingProgressKind>,
 /**

@@ -13,7 +13,6 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::io::Read;
@@ -685,116 +684,6 @@ impl PluginStore {
             .join(plugin_id.plugin_name())
     }
 
-    fn legacy_plugin_data_root(&self, plugin_id: &PluginId) -> AbsolutePathBuf {
-        self.data_root.join(format!(
-            "{}-{}",
-            plugin_id.plugin_name(),
-            plugin_id.marketplace_name()
-        ))
-    }
-
-    pub(crate) fn migrate_legacy_plugin_data_roots(&self, plugin_ids: &[PluginId]) {
-        let modern_marketplaces: Vec<_> = plugin_ids.iter()
-            .map(PluginId::marketplace_name)
-            .collect();
-        let mut plugin_ids_by_legacy_root = BTreeMap::<PathBuf, Vec<&PluginId>>::new();
-        for plugin_id in plugin_ids {
-            plugin_ids_by_legacy_root
-                .entry(
-                    self.legacy_plugin_data_root(plugin_id)
-                        .as_path()
-                        .to_path_buf(),
-                )
-                .or_default()
-                .push(plugin_id);
-        }
-
-        for (legacy_root, plugin_ids) in plugin_ids_by_legacy_root {
-            match fs::symlink_metadata(&legacy_root) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => {
-                    warn!(legacy_path = %legacy_root.display(), "leaving non-directory legacy data path unmigrated");
-                    continue;
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    warn!(legacy_path = %legacy_root.display(), "failed to inspect legacy data path: {err}");
-                    continue;
-                }
-            }
-            let modern_marketplace = legacy_root.file_name().and_then(|name| name.to_str());
-            if modern_marketplace.is_some_and(|name| {
-                modern_marketplaces.iter().any(|marketplace| marketplace.eq_ignore_ascii_case(name))
-                    || self.root.join(name).as_path().is_dir()
-            }) {
-                warn!(
-                    legacy_path = %legacy_root.display(),
-                    "legacy plugin data path overlaps a modern marketplace; leaving it unmigrated"
-                );
-                continue;
-            }
-            if plugin_ids.len() != 1 {
-                let plugin_keys = plugin_ids
-                    .iter()
-                    .map(|plugin_id| plugin_id.as_key())
-                    .collect::<Vec<_>>();
-                warn!(
-                    legacy_path = %legacy_root.display(),
-                    plugins = ?plugin_keys,
-                    "legacy plugin data directory is ambiguous; leaving it unmigrated"
-                );
-                continue;
-            }
-
-            // An unconfigured marketplace can still have data after removal.
-            // Preserve any root shaped like a modern marketplace; only migrate
-            // roots containing entries that cannot represent nested plugin data.
-            if !is_unambiguous_legacy_data_root(&legacy_root).unwrap_or_else(|err| {
-                warn!(legacy_path = %legacy_root.display(), "failed to inspect legacy plugin data: {err}");
-                false
-            }) {
-                warn!(legacy_path = %legacy_root.display(), "legacy plugin data ownership is ambiguous; leaving it unmigrated");
-                continue;
-            }
-
-            let plugin_id = plugin_ids[0];
-            let destination = self.plugin_data_root(plugin_id);
-            if destination.as_path().exists() {
-                warn!(
-                    plugin = plugin_id.as_key(),
-                    legacy_path = %legacy_root.display(),
-                    destination = %destination.as_path().display(),
-                    "legacy and nested plugin data directories both exist; leaving the legacy directory unmigrated"
-                );
-                continue;
-            }
-            let Some(destination_parent) = destination.as_path().parent() else {
-                warn!(
-                    plugin = plugin_id.as_key(),
-                    destination = %destination.as_path().display(),
-                    "nested plugin data directory has no parent; leaving the legacy directory unmigrated"
-                );
-                continue;
-            };
-            if let Err(err) = fs::create_dir_all(destination_parent) {
-                warn!(
-                    plugin = plugin_id.as_key(),
-                    destination = %destination.as_path().display(),
-                    "failed to create nested plugin data parent; leaving the legacy directory unmigrated: {err}"
-                );
-                continue;
-            }
-            if let Err(err) = fs::rename(&legacy_root, destination.as_path()) {
-                warn!(
-                    plugin = plugin_id.as_key(),
-                    legacy_path = %legacy_root.display(),
-                    destination = %destination.as_path().display(),
-                    "failed to migrate legacy plugin data directory: {err}"
-                );
-            }
-        }
-    }
-
     pub fn active_plugin_version(&self, plugin_id: &PluginId) -> Option<String> {
         let _lease = self.lock_committed_plugin(&self.plugin_base_root(plugin_id)).ok()?;
         self.active_version_under_entry_lock(plugin_id)
@@ -1178,27 +1067,6 @@ impl PluginStore {
         plugin_id: &PluginId,
     ) -> Result<PendingPluginUninstall, PluginStoreError> {
         stage_plugin_uninstall(self, self.plugin_base_root(plugin_id).as_path())
-    }
-
-    /// Retire only the legacy cache names that cannot identify a modern entry.
-    pub(crate) fn uninstall_legacy_remote_cache(
-        &self,
-        plugin_id: &PluginId,
-        legacy_plugin_id: &str,
-    ) -> Result<(), PluginStoreError> {
-        // Legacy keys can contain '~', unlike any modern plugin name. Windows
-        // 8.3 aliases may also contain '~'; preserve all ambiguous paths.
-        if cfg!(windows)
-            || !legacy_plugin_id.contains('~')
-            || !legacy_plugin_id.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'~')
-            })
-        {
-            return Ok(());
-        }
-
-        let path = self.root.join(plugin_id.marketplace_name()).join(legacy_plugin_id);
-        stage_plugin_uninstall(self, path.as_path()).and_then(PendingPluginUninstall::commit)
     }
 
     fn remote_plugin_install_metadata_path(&self, plugin_id: &PluginId) -> AbsolutePathBuf {
@@ -1672,24 +1540,6 @@ fn cache_entry_containing_source(
     AbsolutePathBuf::try_from(canonical_cache.join(marketplace).join(plugin))
         .map(Some)
         .map_err(|err| PluginStoreError::Invalid(format!("invalid cached plugin source: {err}")))
-}
-
-fn is_unambiguous_legacy_data_root(path: &Path) -> io::Result<bool> {
-    let mut has_legacy_entry = false;
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink()
-            || (file_type.is_dir()
-                && entry.file_name().to_str().is_none_or(|name| {
-                    validate_plugin_segment(name, "plugin name").is_ok()
-                }))
-        {
-            return Ok(false);
-        }
-        has_legacy_entry = true;
-    }
-    Ok(has_legacy_entry)
 }
 
 fn stage_plugin_uninstall(store: &PluginStore, path: &Path) -> Result<PendingPluginUninstall, PluginStoreError> {

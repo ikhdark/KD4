@@ -73,16 +73,19 @@ pub fn augment_tool_definition(mut definition: ToolDefinition) -> ToolDefinition
     definition
 }
 
-/// Stable historical dispatch alias. Keep it callable even when a catalog
-/// presents a shorter collision-checked name to the model.
-pub fn legacy_code_mode_identifier(tool_name: &ToolName) -> String {
+/// Canonical nested JavaScript identifier. The catalog can also present a
+/// shorter, collision-checked spelling without changing this exact name.
+pub fn canonical_code_mode_identifier(tool_name: &ToolName) -> String {
+    if tool_name.namespace.as_deref() == Some("web") && tool_name.name == "run" {
+        return "web.run".to_string();
+    }
     use sha2::Digest;
     let raw = tool_name.namespace.as_deref().map_or_else(
         || tool_name.name.clone(), |namespace| format!("{namespace}__{}", tool_name.name),
     );
     let normalized = normalize_code_mode_identifier(&raw);
     if tool_name.namespace.is_none() && normalized == raw { return raw; }
-    #[expect(clippy::expect_used, reason = "ToolName serializes only String and Option<String>; retain historical exact identity bytes")]
+    #[expect(clippy::expect_used, reason = "ToolName serializes only String and Option<String>; retain canonical identity bytes")]
     let identity = serde_json::to_vec(tool_name).expect("tool identity serializes");
     format!("{normalized}__{}", hex::encode(sha2::Sha256::digest(identity)))
 }
@@ -237,7 +240,11 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
         .saturating_add(declaration.len())
         .saturating_add(64)
         .saturating_add(schemas.iter().map(|(label, schema)| label.len() + schema.len() + 80).sum::<usize>());
-    if !exceeds_whole_contract(core_bytes) {
+    // These groups advertise focused operation/lifecycle sections even when
+    // a session's trimmed schema would otherwise fit in the whole contract.
+    let focused_group = definition.tool_name.namespace.is_none()
+        && matches!(definition.tool_name.name.as_str(), "inspect_files" | "manage_process");
+    if !focused_group && !exceeds_whole_contract(core_bytes) {
         use std::fmt::Write as _;
         let mut whole = String::with_capacity(core_bytes);
         if let Some(guidance) = guidance {
@@ -278,7 +285,7 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
     if definition.tool_name.namespace.is_none() {
         let fields: &[(&str, &str)] = match definition.tool_name.name.as_str() {
             "exec_command" => &[("piped_input", "pipe_stdin")],
-            "write_stdin" => &[
+            "manage_process" => &[
                 ("pipe_eof", "close_stdin"),
                 ("stdin_acknowledgement", "acknowledge_only"),
                 ("shutdown", "terminate"),
@@ -287,32 +294,39 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
             ],
             _ => &[],
         };
+        let input = definition.input_schema.as_ref();
+        let arguments = if definition.tool_name.name == "manage_process" {
+            input.and_then(|schema| group_operation(schema, "interact"))
+                .and_then(|branch| branch.pointer("/properties/arguments"))
+        } else {
+            input
+        };
         for &(section, field) in fields {
-            if let Some(property) = definition.input_schema.as_ref()
-                .and_then(|schema| schema.get("properties"))
+            if let Some(property) = arguments.and_then(|schema| schema.get("properties"))
                 .and_then(|properties| properties.get(field))
             {
+                let prefix = if definition.tool_name.name == "manage_process" {
+                    "In the `arguments` of `manage_process` operation `interact`: "
+                } else {
+                    ""
+                };
                 let suffix = focused_root_notice(property, "input_schema", &mut needs_input_root);
-                schemas.push((section, format!("{field}: {property}{suffix}")));
+                schemas.push((section, format!("{prefix}{field}: {property}{suffix}")));
             }
         }
     }
-    if definition.tool_name.namespace.is_none() && definition.tool_name.name == "write_stdin"
-        && let Some(branches) = definition.output_schema.as_ref()
-            .and_then(|schema| schema.get("anyOf"))
-            .and_then(serde_json::Value::as_array)
+    if definition.tool_name.namespace.is_none() && definition.tool_name.name == "manage_process"
+        && let Some(schema) = definition.output_schema.as_ref()
     {
-        // Identify observation results by discriminator, not union order.
+        // Identify observation results by discriminator, not by the grouped
+        // output union or the interact owner's nested result order.
         for (section, discriminator) in [
             ("status_result", "/properties/status_only/const"),
             ("event_result", "/properties/subscription_closed/const"),
         ] {
-            let mut matches = branches.iter().filter(|branch| {
-                branch.pointer(discriminator).and_then(serde_json::Value::as_bool) == Some(true)
-            });
-            if let Some(branch) = matches.next()
-                && matches.next().is_none()
-            {
+            if let Some(branch) = unique_output_variant(schema, |branch| {
+                branch.pointer(discriminator).and_then(JsonValue::as_bool) == Some(true)
+            }) {
                 let suffix = focused_root_notice(branch, "output_schema", &mut needs_output_root);
                 schemas.push((section, format!("{branch}{suffix}")));
             }
@@ -366,6 +380,32 @@ fn focused_root_notice(
     format!("\nReference context: resolve references using the original schema in section(\"{label}\") (and numbered continuation sections) at their original locations, not this excerpt.")
 }
 
+fn group_operation<'a>(schema: &'a JsonValue, operation: &str) -> Option<&'a JsonValue> {
+    let mut matches = schema.get("oneOf")?.as_array()?.iter().filter(|branch| {
+        branch.pointer("/properties/operation/enum/0").and_then(JsonValue::as_str)
+            == Some(operation)
+    });
+    matches.next().filter(|_| matches.next().is_none())
+}
+
+fn unique_output_variant(
+    schema: &JsonValue,
+    matches: impl Fn(&JsonValue) -> bool,
+) -> Option<&JsonValue> {
+    let mut remaining = vec![schema];
+    let mut selected = None;
+    while let Some(branch) = remaining.pop() {
+        if matches(branch) {
+            if selected.replace(branch).is_some() {
+                return None;
+            }
+        } else if let Some(children) = branch.get("anyOf").and_then(JsonValue::as_array) {
+            remaining.extend(children);
+        }
+    }
+    selected
+}
+
 fn add_focused_contracts(
     definition: &ToolDefinition,
     sections: &mut Vec<(&'static str, String)>,
@@ -404,18 +444,24 @@ fn add_focused_contracts(
                 )));
             }
         }
-        "exec_command" | "write_stdin" => {
+        "inspect_files" => {
+            if let Some(schema) = &definition.input_schema {
+                for operation in ["list", "search", "read_history"] {
+                    if let Some(branch) = group_operation(schema, operation) {
+                        let suffix = focused_root_notice(branch, "input_schema", needs_input_root);
+                        sections.push((operation, format!("{branch}{suffix}")));
+                    }
+                }
+            }
+        }
+        "exec_command" | "manage_process" => {
             let Some(schema) = definition.output_schema.as_ref() else {
                 return;
             };
-            let ordinary = if definition.tool_name.name == "write_stdin" {
-                // Only normal command collection declares exact separate pipes.
-                // Event and status observations must not be treated as drains.
-                let Some(branch) = schema["anyOf"].as_array().and_then(|branches| {
-                    let mut matches = branches.iter().filter(|branch| {
-                        branch.pointer("/properties/streams_complete").is_some()
-                    });
-                    matches.next().filter(|_| matches.next().is_none())
+            let ordinary = if definition.tool_name.name == "manage_process" {
+                // Observation-only and group wait results are not stream drains.
+                let Some(branch) = unique_output_variant(schema, |branch| {
+                    branch.pointer("/properties/streams_complete").is_some()
                 }) else {
                     return;
                 };
@@ -573,15 +619,26 @@ pub(super) fn render_code_mode_tool_declaration(
     output_type: String,
     shared_options: bool,
 ) -> String {
-    let tool_name = normalize_code_mode_identifier(tool_name);
+    let qualified = tool_name.split_once('.').filter(|(namespace, member)| {
+        !namespace.is_empty()
+            && !member.is_empty()
+            && normalize_code_mode_identifier(namespace) == *namespace
+            && normalize_code_mode_identifier(member) == *member
+    });
+    let tool_name = qualified
+        .map_or_else(|| normalize_code_mode_identifier(tool_name), |(_, member)| member.to_string());
     let options_type = if shared_options {
         "ToolCallOptions"
     } else {
         "{ timeout_ms?: number }"
     };
-    format!(
+    let method = format!(
         "{tool_name}({input_name}: {input_type}, options?: {options_type}): Promise<{output_type}>;"
-    )
+    );
+    match qualified {
+        Some((namespace, _)) => format!("{namespace}: {{ {method} }};"),
+        None => method,
+    }
 }
 
 pub(super) fn mcp_structured_content_schema(output_schema: Option<&JsonValue>) -> Option<&JsonValue> {

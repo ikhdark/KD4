@@ -4,39 +4,30 @@ use crate::agent::registry::AgentRegistry;
 use crate::agent::role::DEFAULT_ROLE_NAME;
 use crate::agent::role::resolve_role_config;
 use crate::agent::status::cold_agent_status_from_task;
-use crate::agent::status::is_final;
 use crate::agent::task_coordinator::ActiveTypedFollowup;
 use crate::agent::task_coordinator::AgentTaskCoordinator;
 use crate::agent::task_coordinator::TypedFollowupAttempt;
 use crate::agent_communication::AgentCommunicationContext;
-use crate::agent_communication::AgentCommunicationKind;
 use crate::codex_thread::ThreadConfigSnapshot;
 use crate::config::Config;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::session::emit_subagent_session_started;
 use crate::session_prefix::format_subagent_context_line;
-use crate::session_prefix::format_subagent_notification_message;
 use crate::thread_manager::ResumeThreadWithHistoryOptions;
 use crate::thread_manager::ThreadManagerState;
-use crate::thread_rollout_truncation::truncate_rollout_to_last_n_fork_turns;
 use codex_protocol::AgentPath;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::models::ContentItem;
-use codex_protocol::models::MessagePhase;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::InitialHistory;
 use codex_protocol::protocol::InterAgentCommunication;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ResumedHistory;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSource;
-use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::ReadThreadParams;
 use serde::Serialize;
@@ -76,157 +67,16 @@ mod legacy;
 mod residency;
 mod spawn;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SpawnAgentForkMode {
-    TaskCapsule,
-    FullHistory,
-    LastNTurns(usize),
-}
-
-#[derive(Clone)]
-pub(crate) struct AgentJobBinding {
-    pub(crate) state_db: Arc<codex_state::StateRuntime>,
-    pub(crate) job_id: String,
-    pub(crate) item_id: String,
-    pub(crate) pending_attempt: i64,
-    pub(crate) spawned_thread: Arc<std::sync::OnceLock<ThreadId>>,
-    pub(crate) runtime_timeout: Option<tokio::time::Duration>,
-}
-
-impl std::fmt::Debug for AgentJobBinding {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AgentJobBinding")
-            .field("job_id", &self.job_id)
-            .field("item_id", &self.item_id)
-            .finish_non_exhaustive()
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SpawnAgentOptions {
-    pub(crate) fork_parent_spawn_call_id: Option<String>,
-    pub(crate) fork_mode: Option<SpawnAgentForkMode>,
-    pub(crate) parent_thread_id: Option<ThreadId>,
     pub(crate) parent_turn_id: Option<String>,
-    pub(crate) environments: Option<Vec<TurnEnvironmentSelection>>,
     pub(crate) captured_environments: Option<TurnEnvironmentSnapshot>,
-    pub(crate) typed_task_binding: Option<codex_agent_task_store::AgentTaskBindingDraft>,
-    pub(crate) agent_job_binding: Option<AgentJobBinding>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct LiveAgent {
     pub(crate) thread_id: ThreadId,
     pub(crate) metadata: AgentMetadata,
-    pub(crate) execution_started_at: tokio::time::Instant,
-}
-
-/// Model usage for one thread, separated by token class.
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
-pub(crate) struct ThreadUsageTotals {
-    pub(crate) coverage: Option<codex_protocol::protocol::TokenUsageCoverage>,
-    pub(crate) input_tokens: u64,
-    pub(crate) cached_input_tokens: u64,
-    pub(crate) output_tokens: u64,
-    pub(crate) reasoning_output_tokens: u64,
-    pub(crate) total_tokens: u64,
-}
-
-impl Default for ThreadUsageTotals {
-    fn default() -> Self {
-        Self {
-            coverage: codex_protocol::protocol::TokenUsage::empty_ledger().coverage,
-            input_tokens: 0,
-            cached_input_tokens: 0,
-            output_tokens: 0,
-            reasoning_output_tokens: 0,
-            total_tokens: 0,
-        }
-    }
-}
-
-impl ThreadUsageTotals {
-    fn accumulate(&mut self, usage: &codex_protocol::protocol::TokenUsage) {
-        let receipt = super::task_metrics::TokenClassTotals::from_usage(usage);
-        *self = self.checked_sum(Self {
-            coverage: receipt.coverage,
-            input_tokens: receipt.input,
-            cached_input_tokens: receipt.cached_input,
-            output_tokens: receipt.output,
-            reasoning_output_tokens: receipt.reasoning_output,
-            total_tokens: receipt.total,
-        });
-    }
-
-    fn checked_sum(self, other: Self) -> Self {
-        let coverage = self.coverage.zip(other.coverage).map(|(mut left, right)| {
-            left.add_assign(&right);
-            left.saturated |= [
-                (self.input_tokens, other.input_tokens),
-                (self.cached_input_tokens, other.cached_input_tokens),
-                (self.output_tokens, other.output_tokens),
-                (self.reasoning_output_tokens, other.reasoning_output_tokens),
-                (self.total_tokens, other.total_tokens),
-            ]
-            .into_iter()
-            .any(|(left, right)| left.checked_add(right).is_none());
-            left
-        });
-        Self {
-            coverage,
-            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
-            cached_input_tokens: self
-                .cached_input_tokens
-                .saturating_add(other.cached_input_tokens),
-            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
-            reasoning_output_tokens: self
-                .reasoning_output_tokens
-                .saturating_add(other.reasoning_output_tokens),
-            total_tokens: self.total_tokens.saturating_add(other.total_tokens),
-        }
-    }
-
-    pub(crate) fn known_classes(self) -> [(&'static str, Option<u64>); 7] {
-        super::task_metrics::TokenClassTotals {
-            coverage: self.coverage,
-            input: self.input_tokens,
-            cached_input: self.cached_input_tokens,
-            output: self.output_tokens,
-            reasoning_output: self.reasoning_output_tokens,
-            total: self.total_tokens,
-        }
-        .known_classes()
-    }
-}
-
-/// Aggregate readable usage for an agent and the subtree it spawned.
-///
-/// Root and descendant totals stay separate so delegation overhead is attributable:
-/// a parent whose own usage is small but whose subtree is large has pushed cost into
-/// children rather than removed it.
-#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
-pub(crate) struct SubtreeUsage {
-    pub(crate) root: ThreadUsageTotals,
-    pub(crate) descendants: ThreadUsageTotals,
-    pub(crate) descendant_threads: u32,
-    /// Subtree members whose usage could not be read. Nonzero means `combined()` is a
-    /// lower bound rather than a complete total.
-    pub(crate) threads_missing_usage: u32,
-    /// False unless membership includes every spawn mode, not just durable edges.
-    /// Ephemeral descendants can disappear from both retained and live graphs.
-    pub(crate) membership_complete: bool,
-}
-
-impl SubtreeUsage {
-    /// Total parent-plus-child usage.
-    pub(crate) fn combined(&self) -> ThreadUsageTotals {
-        self.root.checked_sum(self.descendants)
-    }
-
-    /// Whether every subtree member reported usage.
-    pub(crate) fn is_complete(&self) -> bool {
-        self.membership_complete && self.threads_missing_usage == 0
-    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -292,7 +142,7 @@ pub(crate) enum AgentReferenceError {
 /// An `AgentControl` instance is intended to be created at most once per root thread/session
 /// tree. That same `AgentControl` is then shared with every sub-agent spawned from that root,
 /// which keeps the registry scoped to that root thread rather than the entire `ThreadManager`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct AgentControl {
     /// ID shared by the whole agent control session. This means every sub-agents from a common
     /// root share the same session ID.
@@ -463,7 +313,7 @@ impl MailboxTaskMessage {
 
 impl AgentControl {
     /// Construct a new `AgentControl` that can spawn/message agents via the given manager state.
-    pub(crate) fn new(manager: Weak<ThreadManagerState>) -> Self {
+    pub(crate) fn new(manager: Weak<ThreadManagerState>, child_capacity: usize) -> Self {
         let revision = manager.upgrade().map(|state| Arc::clone(&state.spawn_graph_revision));
         Self {
             manager,
@@ -474,7 +324,7 @@ impl AgentControl {
             v2_load_flights: Default::default(),
             shutdowns: Default::default(),
             cold_recovery_targets: Default::default(),
-            agent_execution_limiter: Default::default(),
+            agent_execution_limiter: Arc::new(AgentExecutionLimiter::new(child_capacity)),
             task_coordinator: Default::default(),
             inherited_validation_context: None,
         }
@@ -484,20 +334,13 @@ impl AgentControl {
         &self.state
     }
 
-    pub(crate) fn model_http_clients(&self) -> Option<Arc<crate::client::SharedModelHttpClients>> {
-        self.manager
-            .upgrade()
-            .map(|manager| Arc::clone(&manager.model_http_clients))
-    }
-
-    pub(crate) fn with_session_id(mut self, session_id: SessionId, max_threads: usize) -> Self {
+    pub(crate) fn with_session_id(mut self, session_id: SessionId) -> Self {
         self.session_id = session_id;
         if let Some(manager) = self.manager.upgrade() {
             self.root_service_tier = manager.root_service_tier_for_session(session_id);
         }
-        self.agent_execution_limiter.initialize(max_threads);
         self.task_coordinator
-            .initialize_metric_capacity(max_threads);
+            .initialize_metric_capacity(self.agent_execution_limiter.max_threads());
         self
     }
 
@@ -746,45 +589,6 @@ impl AgentControl {
         Ok(())
     }
 
-    async fn send_input_after_capacity_check(
-        &self,
-        agent_id: ThreadId,
-        state: &Arc<ThreadManagerState>,
-        input: Vec<UserInput>,
-        execution_guard: Option<AgentExecutionGuard>,
-    ) -> CodexResult<String> {
-        let last_task_message = non_empty_task_message(render_input_preview(&input));
-        self.send_input_with_preview(agent_id, state, input, execution_guard, last_task_message).await
-    }
-
-    async fn send_input_with_preview(
-        &self,
-        agent_id: ThreadId,
-        state: &Arc<ThreadManagerState>,
-        input: Vec<UserInput>,
-        execution_guard: Option<AgentExecutionGuard>,
-        last_task_message: Option<String>,
-    ) -> CodexResult<String> {
-        let result = self
-            .handle_thread_request_result(
-                agent_id,
-                state,
-                state
-                    .send_op_with_execution_guard(agent_id, input.into(), execution_guard)
-                    .await,
-            )
-            .await;
-        if result.is_ok() {
-            match last_task_message {
-                Some(last_task_message) => self
-                    .state
-                    .update_last_task_message(agent_id, last_task_message),
-                None => self.state.clear_last_task_message(agent_id),
-            }
-        }
-        result
-    }
-
     pub(crate) async fn send_inter_agent_communication(
         &self,
         agent_id: ThreadId,
@@ -804,6 +608,13 @@ impl AgentControl {
         typed_followup: Option<TypedFollowupAttempt>,
     ) -> CodexResult<String> {
         self.validate_inter_agent_communication(&communication, &agent_communication_context)?;
+        if agent_communication_context.needs_attempt() != typed_followup.is_some()
+            || (typed_followup.is_some() && !communication.trigger_turn)
+        {
+            return Err(CodexErr::InvalidRequest(
+                "follow-up requires an exact typed attempt and triggering delivery".into(),
+            ));
+        }
         let state = self.upgrade()?;
         let followup_wake = if let Some((parent, turn_id)) = agent_communication_context
             .followup_turn_owner()
@@ -899,40 +710,6 @@ impl AgentControl {
             .tracks_last_task_message()
             .then(|| last_task_message_from_communication(&communication))
             .flatten();
-        self.submit_inter_agent_communication_with_effects(
-            agent_id, state, None, communication, context, execution_guard, last_task_message, followup_wake, typed_followup,
-        ).await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn submit_inter_agent_communication_with_preview(
-        &self,
-        agent_id: ThreadId,
-        state: &Arc<ThreadManagerState>,
-        receiver: &Arc<crate::CodexThread>,
-        communication: InterAgentCommunication,
-        context: AgentCommunicationContext,
-        execution_guard: Option<AgentExecutionGuard>,
-        last_task_message: Option<String>,
-    ) -> CodexResult<String> {
-        self.submit_inter_agent_communication_with_effects(
-            agent_id, state, Some(receiver), communication, context, execution_guard, last_task_message, None, None,
-        ).await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn submit_inter_agent_communication_with_effects(
-        &self,
-        agent_id: ThreadId,
-        state: &Arc<ThreadManagerState>,
-        receiver: Option<&Arc<crate::CodexThread>>,
-        communication: InterAgentCommunication,
-        context: AgentCommunicationContext,
-        execution_guard: Option<AgentExecutionGuard>,
-        last_task_message: Option<String>,
-        followup_wake: Option<Arc<FollowupWake>>,
-        typed_followup: Option<TypedFollowupAttempt>,
-    ) -> CodexResult<String> {
         let task_message = context.tracks_last_task_message().then(|| MailboxTaskMessage {
             registry: Arc::downgrade(&self.state),
             thread_id: agent_id,
@@ -942,7 +719,7 @@ impl AgentControl {
         });
         let communication_log_metadata = crate::agent_communication::logging_enabled()
             .then(|| crate::agent_communication::agent_communication_log_metadata(&communication));
-        let queue = (receiver.is_none() && !communication.trigger_turn)
+        let queue = (!communication.trigger_turn)
             .then(|| self.state.input_queue_for_delivery(agent_id))
             .flatten();
         let result = if let Some(queue) = queue {
@@ -950,11 +727,7 @@ impl AgentControl {
                 .enqueue_queue_only_communication(agent_id, &queue, communication, task_message)
                 .await
         } else {
-            let exact_spawn_receiver = receiver.is_some();
-            let receiver = match receiver {
-                Some(receiver) => Arc::clone(receiver),
-                None => state.get_thread(agent_id).await?,
-            };
+            let receiver = state.get_thread(agent_id).await?;
             let validation_origin = (communication.trigger_turn && communication.id.is_some())
                 .then(|| context.followup_validation_scope().cloned())
                 .flatten();
@@ -966,14 +739,8 @@ impl AgentControl {
                     task_message,
                 )
                 .await;
-            if exact_spawn_receiver {
-                // Pending spawn cleanup, not generic send failure handling,
-                // owns detachment and graph closure for this exact instance.
-                submitted
-            } else {
-                self.handle_thread_request_result(agent_id, state, Ok((receiver, submitted)))
-                    .await
-            }
+            self.handle_thread_request_result(agent_id, state, Ok((receiver, submitted)))
+                .await
         };
         if let (Some(metadata), Ok(communication_id)) =
             (communication_log_metadata, result.as_ref())
@@ -1072,14 +839,8 @@ impl AgentControl {
                 warn!(%agent_id, "failed agent runtime is still retiring; preserving registration and residency");
                 return result;
             }
-            let retain_cold_identity =
-                expected_thread.multi_agent_version() == Some(MultiAgentVersion::V2);
             state
-                .remove_thread_if_same_with_cleanup(&agent_id, &expected_thread, || {
-                    if !retain_cold_identity {
-                        self.state.release_spawned_thread(agent_id);
-                    }
-                })
+                .remove_thread_if_same_with_cleanup(&agent_id, &expected_thread, || {})
                 .await;
         }
         result
@@ -1216,6 +977,7 @@ impl AgentControl {
         turn_id: &str,
     ) -> CodexResult<HashMap<ThreadId, ThreadId>> {
         let state = self.upgrade()?;
+        let graph = Self::require_agent_graph(&state)?;
         // Registry snapshots take a synchronous mutex. Keep them off the Stop
         // caller's async poll so this read cannot pin its deadline or exact delivery.
         static SNAPSHOT_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
@@ -1227,39 +989,31 @@ impl AgentControl {
         // but keeps its slot until then and cannot enqueue any interrupt.
         let snapshot = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let (owners, reused_roots) = registry.turn_spawn_owners();
-            let edges = registry.known_spawn_edges();
-            (owners, reused_roots, edges)
+            (registry.followup_started_children(), registry.known_spawn_edges())
         }));
-        let (ephemeral_owners, reused_roots, known_edges) = snapshot.await.map_err(|error| {
+        let (reused_roots, known_edges) = snapshot.await.map_err(|error| {
             CodexErr::Fatal(format!("failed to read turn-owned agent discovery snapshot: {error}"))
         })?;
-        let mut roots = ephemeral_owners.iter().filter_map(|(child, (owner, turn))| {
-                (*owner == parent && turn == turn_id).then_some(*child)
-            }).collect::<HashSet<_>>();
         let mut parents = known_edges.into_iter()
             .map(|(parent, child)| (child, parent)).collect::<HashMap<_, _>>();
         parents.extend(state.list_live_thread_spawn_edges().await.into_iter()
             .map(|(parent, child)| (child, parent)));
-        let mut edges = parents.into_iter().map(|(child, parent)| (parent, child)).collect();
-        let mut durable_allowed = None;
-        if let Some(graph) = state.agent_graph_store() {
-            let allowed = graph.list_turn_owned_thread_spawn_descendants(parent, turn_id, ephemeral_owners.clone()).await
-                .map_err(|error| CodexErr::Fatal(format!("failed to read turn-owned children: {error}")))?
-                .into_iter().collect::<HashSet<_>>();
-            roots.extend(allowed.iter().copied());
-            durable_allowed = Some(allowed);
-            edges = graph.list_reconciled_thread_spawn_edges(parent, edges).await
-                .map_err(|error| CodexErr::Fatal(format!("failed to reconcile turn-owned children: {error}")))?;
-        }
+        let live_edges = parents.into_iter().map(|(child, parent)| (parent, child)).collect();
+        // Live edges can refine routing, but creation-turn authority comes only
+        // from the durable open branch. A later follow-up can revoke that authority.
+        let allowed = graph
+            .list_turn_owned_thread_spawn_descendants(parent, turn_id, Default::default())
+            .await
+            .map_err(|error| CodexErr::Fatal(format!("failed to read turn-owned children: {error}")))?
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let edges = graph
+            .list_reconciled_thread_spawn_edges(parent, live_edges)
+            .await
+            .map_err(|error| CodexErr::Fatal(format!("failed to reconcile turn-owned children: {error}")))?;
         let mut children = HashMap::<ThreadId, Vec<ThreadId>>::new();
         for (owner, child) in edges {
-            if durable_allowed.as_ref().is_some_and(|allowed| {
-                !allowed.contains(&child) && !ephemeral_owners.contains_key(&child)
-            }) {
-                continue;
-            }
-            if owner != parent || (roots.contains(&child) && !reused_roots.contains(&child)) {
+            if allowed.contains(&child) && (owner != parent || !reused_roots.contains(&child)) {
                 children.entry(owner).or_default().push(child);
             }
         }
@@ -1276,55 +1030,6 @@ impl AgentControl {
             }
         }
         Ok(result)
-    }
-
-    /// Sums readable model usage across `agent_id` and its known descendants.
-    ///
-    /// Per-thread accounting alone makes delegated work look free: a parent that spawns
-    /// five children reports only its own tokens. This aggregates the subtree so parent
-    /// and child cost can be compared against doing the same work locally.
-    ///
-    /// Retained spawn edges keep unloaded children in the membership count. Their
-    /// unavailable session usage makes the totals a lower bound. Even with a
-    /// retained graph, ephemeral children are not persisted, so complete membership
-    /// cannot currently be certified.
-    async fn aggregate_live_subtree_usage_from_snapshot(
-        &self,
-        agent_id: ThreadId,
-        captured_threads: &HashMap<ThreadId, Arc<crate::CodexThread>>,
-    ) -> CodexResult<SubtreeUsage> {
-        let state = self.upgrade()?;
-        let mut usage = SubtreeUsage::default();
-        let thread_ids = state
-            .reconciled_agent_subtree(agent_id, Some(&self.state))
-            .await?;
-        for thread_id in thread_ids {
-            // Membership is structural; a member without readable usage is still
-            // a descendant and is reported separately as missing usage.
-            if thread_id != agent_id {
-                usage.descendant_threads = usage.descendant_threads.saturating_add(1);
-            }
-            let thread = match captured_threads.get(&thread_id) {
-                Some(thread) => Some(Arc::clone(thread)),
-                None => state.get_thread(thread_id).await.ok(),
-            };
-            let Some(thread) = thread else {
-                usage.threads_missing_usage = usage.threads_missing_usage.saturating_add(1);
-                continue;
-            };
-            let Some(info) = thread.token_usage_info().await else {
-                usage.threads_missing_usage = usage.threads_missing_usage.saturating_add(1);
-                continue;
-            };
-            let total = &info.total_token_usage;
-            let target = if thread_id == agent_id {
-                &mut usage.root
-            } else {
-                &mut usage.descendants
-            };
-            target.accumulate(total);
-        }
-        Ok(usage)
     }
 
     pub(crate) async fn get_agent_config_snapshot(
@@ -1396,9 +1101,7 @@ impl AgentControl {
         prefix: Option<&AgentPath>,
     ) -> CodexResult<()> {
         let state = self.upgrade()?;
-        let Some(graph) = state.agent_graph_store() else {
-            return Ok(());
-        };
+        let graph = Self::require_agent_graph(&state)?;
         // Coverage is needed to prove absence, not to restore known children.
         // Historical gaps must not prevent recovery of an otherwise readable tree.
         // Check without waiting: resume must not stall on a certification that may never return.
@@ -1836,9 +1539,7 @@ impl AgentControl {
         if path.as_str() != binding.agent_path || stored.source.parent_thread_id() != Some(parent) {
             return Err(CodexErr::ThreadNotFound(thread_id));
         }
-        // Like cold-tree restore, a cold agent's membership comes only from a durable
-        // open spawn edge. Without the graph no closure is recorded durably, so only a
-        // runtime that is still loaded shows the agent was not closed: close unloads it.
+        // Like cold-tree restore, binding recovery requires a durable open edge.
         let closing_is_absence = |error| match error {
             CodexErr::UnsupportedOperation(_) => CodexErr::ThreadNotFound(thread_id),
             other => other,
@@ -1847,17 +1548,14 @@ impl AgentControl {
             .state
             .begin_cold_agent_recovery(parent, thread_id)
             .map_err(closing_is_absence)?;
-        let open = match state.agent_graph_store() {
-            Some(graph) => graph
-                .has_thread_spawn_child(
-                    parent,
-                    thread_id,
-                    codex_agent_graph_store::ThreadSpawnEdgeStatus::Open,
-                )
-                .await
-                .map_err(|error| CodexErr::Fatal(error.to_string()))?,
-            None => state.get_thread(thread_id).await.is_ok(),
-        };
+        let open = Self::require_agent_graph(&state)?
+            .has_thread_spawn_child(
+                parent,
+                thread_id,
+                codex_agent_graph_store::ThreadSpawnEdgeStatus::Open,
+            )
+            .await
+            .map_err(|error| CodexErr::Fatal(error.to_string()))?;
         if !open {
             return Err(CodexErr::ThreadNotFound(thread_id));
         }
@@ -1883,11 +1581,6 @@ impl AgentControl {
         // unavailable record for this child no longer holds.
         self.resolve_cold_descendant(thread_id);
         Ok(())
-    }
-
-    /// Subscribe to status updates for `agent_id`, yielding the latest value and changes.
-    pub(crate) fn subscribe_capacity_changes(&self) -> watch::Receiver<u64> {
-        self.state.subscribe_capacity_changes()
     }
 
     pub(crate) async fn subscribe_status(
@@ -1982,11 +1675,10 @@ impl AgentControl {
         }
         // Closed task bindings remain addressable through task lookup. A
         // retained edge outside the Open traversal is not a listing candidate.
-        // Gaps and live-only ancestors can hide edges from both traversals;
-        // those bindings still get their exact membership check.
-        let closed_ids = if !candidates.is_empty()
-            && let Some(graph) = state.agent_graph_store()
-        {
+        // Historical gaps can hide edges from both traversals; those bindings
+        // still get their exact membership check.
+        let closed_ids = if !candidates.is_empty() {
+            let graph = Self::require_agent_graph(&state)?;
             let branch_root = resolved_prefix
                 .as_ref()
                 .and_then(|prefix| self.state.agent_id_for_path(prefix))
@@ -2099,260 +1791,6 @@ impl AgentControl {
         }
 
         Ok((agents, task_snapshots))
-    }
-
-    /// Starts a detached watcher for sub-agents spawned from another thread.
-    ///
-    /// This is only enabled for `SubAgentSource::ThreadSpawn`, where a parent thread exists and
-    /// can receive completion notifications.
-    fn maybe_start_completion_watcher(
-        &self,
-        child_thread_id: ThreadId,
-        session_source: Option<SessionSource>,
-        child_reference: String,
-        child_agent_path: Option<AgentPath>,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        let Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-            parent_thread_id, ..
-        })) = session_source
-        else {
-            return None;
-        };
-        let control = self.clone();
-        let watched_binding = child_agent_path
-            .as_ref()
-            .and_then(|path| self.task_coordinator().binding_for_agent_path(path));
-        Some(tokio::spawn(async move {
-            let mut status = match control.subscribe_status(child_thread_id).await {
-                Ok(mut status_rx) => {
-                    let mut status = status_rx.borrow().clone();
-                    while !is_final(&status) {
-                        if status_rx.changed().await.is_err() {
-                            status = control.get_status(child_thread_id).await;
-                            break;
-                        }
-                        status = status_rx.borrow().clone();
-                    }
-                    status
-                }
-                Err(_) => control.get_status(child_thread_id).await,
-            };
-            if !is_final(&status) {
-                return;
-            }
-
-            let state = control.upgrade().ok();
-            let child_thread = match state.as_ref() {
-                Some(state) => state.get_thread(child_thread_id).await.ok(),
-                None => None,
-            };
-            // Publication can trigger teardown. Only the local owner capture
-            // must happen before delivery; durable graph and usage reads can
-            // proceed independently. Start preparing the report in parallel
-            // even when the local thread-map snapshot is waiting for its lock.
-            let (owners_captured, wait_for_owners) = tokio::sync::oneshot::channel();
-            let (metrics_task, metrics_snapshot) = tokio::sync::oneshot::channel();
-            let _terminal_owner = child_thread
-                .as_ref()
-                .map(|thread| thread.codex.session.terminal_tasks.token());
-            let accounting_state = state.clone();
-            let accounting = async {
-                let usage_threads = match accounting_state.as_ref() {
-                    Some(state) => state
-                        .loaded_agent_subtree_snapshot(
-                            child_thread_id,
-                            Some(&control.state),
-                        )
-                        .await
-                        .unwrap_or_else(|error| {
-                            warn!(%child_thread_id, %error, "failed to retain delegation usage owners");
-                            HashMap::new()
-                        }),
-                    None => HashMap::new(),
-                };
-                let _ = owners_captured.send(());
-                // Record aggregate cost for this delegation while its subtree is still
-                // readable. Per-thread accounting alone would report the child's tokens
-                // without the descendants it spawned, making deep delegation look cheap.
-                if let Some(child_thread) = child_thread.as_ref() {
-                    match control
-                        .aggregate_live_subtree_usage_from_snapshot(child_thread_id, &usage_threads)
-                        .await
-                    {
-                        Ok(usage) => {
-                            crate::agent::task_metrics::emit_subtree_usage(
-                                &child_thread.session_telemetry(),
-                                &usage,
-                            );
-                        }
-                        Err(error) => warn!(
-                            child_thread_id = %child_thread_id,
-                            %error,
-                            "failed to aggregate delegation subtree usage"
-                        ),
-                    }
-                }
-            };
-            let notification = async {
-                let mut protected_host_summary = None;
-                let mut handoff = None;
-                if let (Some(child_agent_path), Some(binding)) =
-                    (child_agent_path.as_ref(), watched_binding.as_ref())
-                {
-                    let task_coordinator = control.task_coordinator();
-                    let assignment_id = binding.assignment_id;
-                    let sealed = match task_coordinator
-                        .seal_missing_receipt_for_attempt(
-                            child_agent_path,
-                            child_thread_id,
-                            &status,
-                            binding.attempt_id,
-                        )
-                        .await
-                    {
-                        Ok(Some(_)) => true,
-                        Ok(None) => false,
-                        Err(error) => {
-                            warn!(
-                                agent_path = %child_agent_path,
-                                %error,
-                                "failed to seal missing typed-agent receipt"
-                            );
-                            false
-                        }
-                    };
-                    match task_coordinator.get_agent_task(assignment_id, Some(0)).await {
-                        Ok(task) => {
-                            if binding.attempt_id != task.current_attempt.attempt_id {
-                                return;
-                            }
-                            protected_host_summary =
-                                crate::agent::status::completion_diagnostics_from_task(&task);
-                            if let Some((durable_status, durable_handoff)) =
-                                crate::agent::status::agent_status_and_handoff_from_task(
-                                    &task,
-                                    Some((binding.attempt_id, &status)),
-                                )
-                            {
-                                status = durable_status;
-                                handoff = durable_handoff;
-                            }
-                            if sealed {
-                                let _ = metrics_task.send((assignment_id, Some(task)));
-                            }
-                        }
-                        Err(error) => {
-                            warn!(
-                                %assignment_id,
-                                %error,
-                                "failed to load durable typed-agent outcome for completion watcher"
-                            );
-                            if sealed {
-                                let _ = metrics_task.send((assignment_id, None));
-                            }
-                        }
-                    }
-                }
-                // Do not let this notification drop the graph's last loaded
-                // usage owners before the accounting branch has cloned them.
-                let _ = wait_for_owners.await;
-
-                let Some(state) = state else {
-                    return;
-                };
-                let child_uses_multi_agent_v2 = match child_thread.as_ref() {
-                    Some(child_thread) => {
-                        child_thread.multi_agent_version() == Some(MultiAgentVersion::V2)
-                    }
-                    None => true,
-                };
-                if child_agent_path.is_some() && child_uses_multi_agent_v2 {
-                    let Some(child_agent_path) = child_agent_path.clone() else {
-                        return;
-                    };
-                    let Some(parent_agent_path) = child_agent_path
-                        .as_str()
-                        .rsplit_once('/')
-                        .and_then(|(parent, _)| AgentPath::try_from(parent).ok())
-                    else {
-                        return;
-                    };
-                    let artifact_owner = match child_thread.as_ref() {
-                        Some(child) => Some(Arc::clone(child)),
-                        None => state.get_thread(parent_thread_id).await.ok(),
-                    };
-                    let Some(artifact_owner) = artifact_owner else {
-                        warn!(%parent_thread_id, "completion watcher has no parent artifact owner; retained task outcome requires recovery");
-                        return;
-                    };
-                    let parent_config = artifact_owner.config().await;
-                    let communication =
-                    crate::session_prefix::inter_agent_completion_communication_with_diagnostics(
-                        &control,
-                        &parent_config.codex_home,
-                        parent_thread_id,
-                        parent_agent_path,
-                        child_agent_path,
-                        child_thread_id,
-                        &status,
-                        handoff,
-                        watched_binding.as_ref(),
-                        protected_host_summary.as_deref(),
-                    ).await;
-                    let communication = match communication {
-                        Ok(Some(communication)) => communication,
-                        Ok(None) => return,
-                        Err(error) => {
-                            warn!(%error, "completion watcher could not retain complete child report");
-                            return;
-                        }
-                    };
-                    let context = AgentCommunicationContext::new(
-                        AgentCommunicationKind::Result,
-                        child_thread_id,
-                    );
-                    if let Err(error) = control
-                        .send_inter_agent_communication(parent_thread_id, communication, context)
-                        .await
-                    {
-                        warn!(
-                            %error,
-                            %parent_thread_id,
-                            %child_thread_id,
-                            "completion watcher could not deliver retained child report"
-                        );
-                    }
-                    return;
-                }
-                let message =
-                    format_subagent_notification_message(child_reference.as_str(), &status);
-                let Ok(parent_thread) = state.get_thread(parent_thread_id).await else {
-                    return;
-                };
-                parent_thread
-                    .inject_user_message_without_turn(message)
-                    .await;
-            };
-            let task_metrics = async {
-                let Ok((assignment_id, task)) = metrics_snapshot.await else {
-                    return;
-                };
-                let Some(child_thread) = child_thread.as_ref() else {
-                    warn!(%assignment_id, "could not emit missing-receipt typed-task metrics because the child thread was unavailable");
-                    return;
-                };
-                let coordinator = control.task_coordinator();
-                let telemetry = child_thread.session_telemetry();
-                if let Some(task) = task {
-                    coordinator.emit_terminal_metrics_from_snapshot(&task, &telemetry);
-                } else {
-                    // Delivery had no usable snapshot. Preserve metrics retry
-                    // without adding another store read to report publication.
-                    coordinator.maybe_emit_terminal_metrics(assignment_id, &telemetry).await;
-                }
-            };
-            tokio::join!(notification, accounting, task_metrics);
-        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2511,31 +1949,12 @@ impl AgentControl {
         Ok(children_by_parent)
     }
 
-    async fn persist_thread_spawn_edge_for_source(
-        &self,
-        child_thread: &crate::CodexThread,
-        child_thread_id: ThreadId,
-        session_source: Option<&SessionSource>,
-    ) -> CodexResult<()> {
-        let Some(parent_thread_id) = session_source.and_then(SessionSource::parent_thread_id)
-        else {
-            return Ok(());
-        };
-        if child_thread.config_snapshot().await.ephemeral {
-            return Ok(());
-        }
-        let state = self.upgrade()?;
-        let Some(agent_graph_store) = state.agent_graph_store() else {
-            return Ok(());
-        };
-        agent_graph_store
-            .upsert_thread_spawn_edge(
-                parent_thread_id,
-                child_thread_id,
-                codex_agent_graph_store::ThreadSpawnEdgeStatus::Open,
-            )
-            .await
-            .map_err(|err| CodexErr::Fatal(format!("failed to persist thread-spawn edge: {err}")))
+    fn require_agent_graph(
+        state: &ThreadManagerState,
+    ) -> CodexResult<Arc<dyn codex_agent_graph_store::AgentGraphStore>> {
+        state
+            .agent_graph_store()
+            .ok_or_else(|| CodexErr::Fatal("durable agent graph backend unavailable".into()))
     }
 
     async fn live_thread_spawn_descendants(
@@ -2592,28 +2011,6 @@ fn agent_matches_prefix(agent_path: Option<&AgentPath>, prefix: &AgentPath) -> b
                 .strip_prefix(prefix.as_str())
                 .is_some_and(|suffix| suffix.starts_with('/'))
     })
-}
-
-pub(crate) fn render_input_preview(input: &[UserInput]) -> String {
-    use std::fmt::Write as _;
-    let mut preview = super::registry::TaskMessagePreview::default();
-    for (index, item) in input.iter().enumerate() {
-        if index != 0 && preview.write_str("\n").is_err() {
-            break;
-        }
-        let result = match item {
-            UserInput::Text { text, .. } => preview.write_str(text),
-            UserInput::Image { .. } => preview.write_str("[image]"),
-            UserInput::LocalImage { path, .. } => write!(preview, "[local_image:{}]", path.display()),
-            UserInput::Skill { name, path, .. } => write!(preview, "[skill:${name}]({})", path.display()),
-            UserInput::Mention { name, path, .. } => write!(preview, "[mention:${name}]({path})"),
-            _ => preview.write_str("[input]"),
-        };
-        if result.is_err() {
-            break;
-        }
-    }
-    preview.finish()
 }
 
 fn last_task_message_from_communication(communication: &InterAgentCommunication) -> Option<String> {

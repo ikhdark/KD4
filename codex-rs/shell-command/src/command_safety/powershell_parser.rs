@@ -2,7 +2,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::Deserialize;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fs;
 #[cfg(windows)]
@@ -38,6 +37,10 @@ use std::time::Duration;
 use std::time::Instant;
 #[cfg(windows)]
 use windows_process::Child;
+
+use crate::shell_detect::installed_pwsh_path;
+use crate::shell_detect::is_pwsh_executable;
+use crate::shell_detect::resolve_pwsh;
 
 const POWERSHELL_PARSER_SCRIPT: &str = include_str!("powershell_parser.ps1");
 #[cfg(windows)]
@@ -175,26 +178,15 @@ impl PowershellAnalysisScope {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum PowershellFlavor {
-    WindowsPowerShell,
-    Pwsh,
-}
-
 struct TrustedPowershellHost {
-    flavor: PowershellFlavor,
     path: PathBuf,
 }
 
-type CachedParser = Arc<Mutex<Option<PowershellParserProcess>>>;
-
-type SpareParsers = HashMap<PowershellFlavor, Option<PowershellParserProcess>>;
+type CachedParser = Mutex<Option<PowershellParserProcess>>;
 const MAX_SPARE_PARSERS: usize = 4;
-static SPARE_PARSERS: LazyLock<[Mutex<SpareParsers>; MAX_SPARE_PARSERS]> =
-    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(HashMap::new())));
-
-static PARSER_PROCESSES: LazyLock<Mutex<HashMap<PowershellFlavor, CachedParser>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SPARE_PARSERS: LazyLock<[CachedParser; MAX_SPARE_PARSERS]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(None)));
+static PARSER_PROCESS: CachedParser = Mutex::new(None);
 static PARSER_AVAILABILITY: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 fn notify_parser_available() {
@@ -207,7 +199,7 @@ fn notify_parser_available() {
 
 fn wait_for_cached_parser<'a>(
     parser: &'a CachedParser,
-    spare_parsers: &'a [Mutex<SpareParsers>],
+    spare_parsers: &'a [CachedParser],
     deadline: Instant,
 ) -> Option<CachedParserAccess<'a>> {
     let mut available = PARSER_AVAILABILITY
@@ -242,16 +234,9 @@ struct BlockingParserWork {
     available: Condvar,
 }
 
-impl BlockingParserWork {
-    fn for_flavor(flavor: PowershellFlavor) -> &'static Self {
-        static WINDOWS_POWERSHELL: LazyLock<BlockingParserWork> = LazyLock::new(Default::default);
-        static PWSH: LazyLock<BlockingParserWork> = LazyLock::new(Default::default);
-        match flavor {
-            PowershellFlavor::WindowsPowerShell => &WINDOWS_POWERSHELL,
-            PowershellFlavor::Pwsh => &PWSH,
-        }
-    }
+static BLOCKING_PARSER_WORK: LazyLock<BlockingParserWork> = LazyLock::new(Default::default);
 
+impl BlockingParserWork {
     fn run<T: Send + 'static>(
         &'static self,
         deadline: Instant,
@@ -321,17 +306,19 @@ fn discover_host_before(
     deadline: Instant,
     verify_final_host: impl FnOnce(&Path) -> bool + Send + 'static,
 ) -> Option<TrustedPowershellHost> {
-    if executable.len() > MAX_SOURCE_BYTES || windows_path_is_remote_or_device(Path::new(executable)) {
+    if executable.len() > MAX_SOURCE_BYTES
+        || !is_pwsh_executable(executable)
+        || windows_path_is_remote_or_device(Path::new(executable))
+    {
         return None;
     }
-    let flavor = PowershellFlavor::from_requested_executable(executable)?;
     let requested = executable.to_owned();
-    BlockingParserWork::for_flavor(flavor).run(deadline, move || {
-        let path = trusted_parser_executable(flavor)?;
+    BLOCKING_PARSER_WORK.run(deadline, move || {
+        let path = installed_pwsh_path().ok()?;
         // A syntax certificate from a different PowerShell installation
         // cannot prove the requested host. Keep both checks operation-local.
         (requested_executable_matches_trusted(&requested, &path) && verify_final_host(&path))
-            .then_some(TrustedPowershellHost { flavor, path })
+            .then_some(TrustedPowershellHost { path })
     })?
 }
 
@@ -339,11 +326,7 @@ fn discover_host_before(
 /// waits for an occupied parser or consumes the spare foreground parser.
 pub fn prewarm_powershell_parser(executable: &str) {
     let deadline = Instant::now() + POWERSHELL_PARSER_TIMEOUT;
-    let Some(flavor) = PowershellFlavor::from_requested_executable(executable) else {
-        return;
-    };
-    let parser = cached_parser_for(flavor);
-    if let Ok(mut parser) = parser.try_lock()
+    if let Ok(mut parser) = PARSER_PROCESS.try_lock()
         && parser.is_none()
         && let Some(host) = discover_host_before(executable, deadline, |_| true)
     {
@@ -435,8 +418,7 @@ pub(crate) fn parse_powershell_invocation(args: &[String]) -> PowershellInvocati
     PowershellInvocation::Empty
 }
 
-/// Cache one long-lived parser process per trusted PowerShell flavor. The map lock only protects
-/// cache lookup; each parser has its own lock so a stalled host cannot block the other flavor.
+/// Use the bounded parser pool for the single supported PowerShell installation.
 pub(super) fn parse_with_powershell_ast(executable: &str, script: &str) -> PowershellParseOutcome {
     let deadline = Instant::now() + POWERSHELL_PARSER_TIMEOUT;
     if script.len() > MAX_SOURCE_BYTES {
@@ -585,15 +567,6 @@ fn parse_syntax_before(
     }).unwrap_or(PowershellParseOutcome::Failed)
 }
 
-fn cached_parser_for(flavor: PowershellFlavor) -> CachedParser {
-    PARSER_PROCESSES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(flavor)
-        .or_insert_with(|| Arc::new(Mutex::new(None)))
-        .clone()
-}
-
 fn with_parser_before<T>(
     host: &TrustedPowershellHost,
     deadline: Instant,
@@ -602,10 +575,9 @@ fn with_parser_before<T>(
     if Instant::now() >= deadline {
         return None;
     }
-    let parser = cached_parser_for(host.flavor);
-    let access = match acquire_cached_parser(&parser, SPARE_PARSERS.as_slice()) {
+    let access = match acquire_cached_parser(&PARSER_PROCESS, SPARE_PARSERS.as_slice()) {
         CachedParserAccess::Saturated => {
-            wait_for_cached_parser(&parser, SPARE_PARSERS.as_slice(), deadline)
+            wait_for_cached_parser(&PARSER_PROCESS, SPARE_PARSERS.as_slice(), deadline)
                 .unwrap_or(CachedParserAccess::Saturated)
         }
         access => access,
@@ -614,10 +586,9 @@ fn with_parser_before<T>(
         CachedParserAccess::Shared(mut parser) => {
             with_cached_process(&mut parser, host, deadline, operation)
         }
-        CachedParserAccess::Spare(mut parsers) => {
+        CachedParserAccess::Spare(mut parser) => {
             // Retain the overflow host and its syntax cache across bursts.
-            let parser = parsers.entry(host.flavor).or_default();
-            with_cached_process(parser, host, deadline, operation)
+            with_cached_process(&mut parser, host, deadline, operation)
         }
         CachedParserAccess::Saturated => None,
     };
@@ -627,13 +598,13 @@ fn with_parser_before<T>(
 
 enum CachedParserAccess<'a> {
     Shared(MutexGuard<'a, Option<PowershellParserProcess>>),
-    Spare(MutexGuard<'a, SpareParsers>),
+    Spare(MutexGuard<'a, Option<PowershellParserProcess>>),
     Saturated,
 }
 
 fn acquire_cached_parser<'a>(
     parser: &'a CachedParser,
-    spare_parsers: &'a [Mutex<SpareParsers>],
+    spare_parsers: &'a [CachedParser],
 ) -> CachedParserAccess<'a> {
     match parser.try_lock() {
         Ok(parser) => return CachedParserAccess::Shared(parser),
@@ -746,11 +717,10 @@ pub(crate) fn is_trusted_powershell_host(executable: &str) -> bool {
 }
 
 pub(crate) fn trusted_powershell_host_path(executable: &str) -> Option<PathBuf> {
-    if windows_path_is_remote_or_device(Path::new(executable)) {
+    if !is_pwsh_executable(executable) || windows_path_is_remote_or_device(Path::new(executable)) {
         return None;
     }
-    let flavor = PowershellFlavor::from_requested_executable(executable)?;
-    let trusted_executable = trusted_parser_executable(flavor)?;
+    let trusted_executable = installed_pwsh_path().ok()?;
     requested_executable_matches_trusted(executable, &trusted_executable)
         .then_some(trusted_executable)
 }
@@ -815,7 +785,7 @@ fn with_cached_process<T>(
 
             let path = host.path.clone();
             let context = ProcessObservationContext::current();
-            let process = BlockingParserWork::for_flavor(host.flavor)
+            let process = BLOCKING_PARSER_WORK
                 .run(deadline, move || {
                     ProcessObservationContext::scope_sync(context, || {
                         PowershellParserProcess::spawn(path)
@@ -860,6 +830,7 @@ fn encode_powershell_base64(script: &str) -> String {
 
 const PARSER_SOURCE_ENV: &str = "CODEX_INTERNAL_POWERSHELL_PARSER_SOURCE";
 const PARSER_BOOTSTRAP: &str = concat!(
+    "if ($PSVersionTable.PSVersion.Major -ne 7) { exit 1 }; ",
     "Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:",
     "CODEX_INTERNAL_POWERSHELL_PARSER_SOURCE",
     ")))"
@@ -891,6 +862,12 @@ struct PowershellParserProcess {
 
 impl PowershellParserProcess {
     fn spawn(trusted_executable: PathBuf) -> std::io::Result<Self> {
+        if resolve_pwsh()? != trusted_executable {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "PowerShell 7 installation changed before parser startup",
+            ));
+        }
         let trusted_working_directory = trusted_executable.parent().ok_or_else(|| {
             std::io::Error::new(
                 ErrorKind::InvalidData,
@@ -1129,20 +1106,6 @@ fn spawn_parser_io_worker(
     Ok(request_tx)
 }
 
-impl PowershellFlavor {
-    fn from_requested_executable(executable: &str) -> Option<Self> {
-        let name = Path::new(executable)
-            .file_name()
-            .and_then(|name| name.to_str())?
-            .to_ascii_lowercase();
-        match name.as_str() {
-            "powershell" | "powershell.exe" => Some(Self::WindowsPowerShell),
-            "pwsh" | "pwsh.exe" => Some(Self::Pwsh),
-            _ => None,
-        }
-    }
-}
-
 fn requested_executable_matches_trusted(executable: &str, trusted: &Path) -> bool {
     let requested = Path::new(executable);
     if requested.is_absolute() || requested.components().count() > 1 {
@@ -1227,35 +1190,6 @@ fn existing_path_matches_trusted(path: &Path, trusted: &Path) -> Option<bool> {
             .iter()
             .all(|candidate| candidate == trusted)
     })
-}
-
-fn trusted_parser_executable(flavor: PowershellFlavor) -> Option<PathBuf> {
-    match flavor {
-        PowershellFlavor::WindowsPowerShell => trusted_executable_under(
-            PathBuf::from(std::env::var_os("SystemRoot")?),
-            &["System32", "WindowsPowerShell", "v1.0", "powershell.exe"],
-        ),
-        PowershellFlavor::Pwsh => ["ProgramW6432", "ProgramFiles"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .find_map(|root| {
-                trusted_executable_under(PathBuf::from(root), &["PowerShell", "7", "pwsh.exe"])
-            }),
-    }
-}
-
-fn trusted_executable_under(root: PathBuf, relative_components: &[&str]) -> Option<PathBuf> {
-    if !root.is_absolute() || windows_path_is_remote_or_device(&root) {
-        return None;
-    }
-    let canonical_root = fs::canonicalize(root).ok()?;
-    if windows_path_is_remote_or_device(&canonical_root) {
-        return None;
-    }
-    let mut candidate = canonical_root.clone();
-    candidate.extend(relative_components);
-    let candidate = fs::canonicalize(candidate).ok()?;
-    (candidate.is_file() && candidate.starts_with(canonical_root)).then_some(candidate)
 }
 
 impl Drop for PowershellParserProcess {

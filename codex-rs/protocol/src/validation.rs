@@ -10,8 +10,7 @@ use ts_rs::TS;
 #[ts(export_to = "v2/")]
 pub enum ValidationMode {
     #[default]
-    // Decode old config and rollout records without restoring removed modes.
-    #[serde(rename = "full.5", alias = "benchmark", alias = "off", alias = "compile", alias = "full")]
+    #[serde(rename = "full.5")]
     #[ts(rename = "full.5")]
     FullHalf,
 }

@@ -1,5 +1,6 @@
 use crate::config_toml::ConfigToml;
 use crate::types::RawMcpServerConfig;
+use codex_features::MULTI_AGENT_V2_CONFIG_KEY;
 use codex_features::user_settable_features;
 use schemars::r#gen::SchemaGenerator;
 use schemars::r#gen::SchemaSettings;
@@ -21,11 +22,7 @@ pub fn features_schema(schema_gen: &mut SchemaGenerator) -> Schema {
 
     let mut validation = ObjectValidation::default();
     validation.properties.insert(
-        "code_mode".to_string(),
-        schema_gen.subschema_for::<codex_features::CodeModeConfigToml>(),
-    );
-    validation.properties.insert(
-        "multi_agent_v2".to_string(),
+        MULTI_AGENT_V2_CONFIG_KEY.to_string(),
         schema_gen.subschema_for::<codex_features::MultiAgentV2ConfigToml>(),
     );
     for feature in user_settable_features() {

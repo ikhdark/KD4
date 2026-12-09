@@ -206,12 +206,6 @@ async fn build_refresh_config(
     Ok(McpServerRefreshConfig {
         refresh_id: None,
         mcp_servers: serde_json::to_value(mcp_servers).map_err(io::Error::other)?,
-        mcp_oauth_credentials_store_mode: serde_json::to_value(
-            config.mcp_oauth_credentials_store_mode,
-        )
-        .map_err(io::Error::other)?,
-        auth_keyring_backend_kind: serde_json::to_value(config.auth_keyring_backend_kind())
-            .map_err(io::Error::other)?,
     })
 }
 

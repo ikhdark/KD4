@@ -17,3 +17,6 @@
 - Keep, replace, or combine fixes according to correctness and task-relevant benefits. When results are equivalent, prefer the smallest complete change. Do not rewrite correct logic without a concrete benefit.
 - Apply the chosen solution and verify the affected behavior within the same turn. If a regression appears, revise the solution and continue until resolved.
 - Resolve implementation conflicts internally. Do not ask the user to select a fix, pause for routine confirmation, or return a plan instead of completing the work.
+
+
+"C:\Users\kuh\Desktop\Codex-Fork" is KD4's frontend.

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use codex_protocol::ThreadId;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
-use codex_protocol::protocol::TurnEnvironmentSelection;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use serde_json::Value;
 
 use crate::ExtensionData;
@@ -13,14 +13,15 @@ pub struct WorldStateContributionInput<'a> {
     pub contribution_deadline: std::time::Instant,
     pub thread_id: ThreadId,
     pub turn_id: &'a str,
-    pub environments: &'a [TurnEnvironmentSelection],
+    /// Working directory captured for this turn.
+    pub cwd: &'a AbsolutePathBuf,
+    /// Ready local executor and its filesystem authorization for this step, if available.
+    pub local_environment: Option<&'a crate::TurnInputEnvironment>,
     /// Selected roots whose stable environments are ready in this sampling step.
     pub ready_selected_capability_roots: &'a [SelectedCapabilityRoot],
     pub bound_selected_capability_roots: &'a [codex_exec_server::ResolvedSelectedCapabilityRoot],
     /// False when at least one selected root was not ready in this observation.
     pub selected_capability_roots_complete: bool,
-    /// Current filesystem permissions for each turn environment.
-    pub file_system_sandboxes: &'a [crate::EnvironmentFileSystemSandbox],
     pub session_store: &'a ExtensionData,
     pub thread_store: &'a ExtensionData,
     pub turn_store: &'a ExtensionData,

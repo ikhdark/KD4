@@ -22,7 +22,10 @@ use super::NpmRootCheck;
 use super::doctor_install_context;
 use super::doctor_managed_by_npm;
 use super::npm_global_root_check;
-use super::run_command;
+use codex_http_client::ClientRouteClass;
+use codex_http_client::HttpClientFactory;
+use codex_login::default_client::create_client_pool_without_request_logging;
+use std::time::Duration;
 
 const VERSION_FILE_NAME: &str = "version.json";
 const GITHUB_LATEST_RELEASE_URL: &str = codex_install_context::LATEST_RELEASE_API_URL;
@@ -32,13 +35,22 @@ const GITHUB_LATEST_RELEASE_URL: &str = codex_install_context::LATEST_RELEASE_AP
 /// Network failures while fetching latest-version metadata degrade the row to a
 /// warning instead of failing doctor outright; update freshness is useful
 /// support context but should not mask more direct install/config failures.
-pub(super) fn updates_check(config: &Config) -> DoctorCheck {
+pub(super) async fn updates_check(config: &Config) -> DoctorCheck {
     let current_exe = std::env::current_exe().ok();
     let install_context = doctor_install_context(current_exe.as_deref());
-    let npm_result = doctor_managed_by_npm(current_exe.as_deref()).then(npm_global_root_check);
+    let npm_result = if doctor_managed_by_npm(current_exe.as_deref()) {
+        Some(tokio::task::spawn_blocking(npm_global_root_check)
+            .await
+            .unwrap_or_else(|error| NpmRootCheck::NpmUnavailable(error.to_string())))
+    } else {
+        None
+    };
     let current_version = codex_utils_build_info::CODEX_VERSION;
-    let latest =
-        (!is_source_build_version(current_version)).then(fetch_latest_github_release_version);
+    let latest = if is_source_build_version(current_version) {
+        None
+    } else {
+        Some(fetch_latest_github_release_version(config.http_client_factory()).await)
+    };
     updates_check_from_inputs(
         config,
         &install_context,
@@ -168,24 +180,33 @@ fn push_cached_version_details(details: &mut Vec<String>, version_file: &Path) {
     }
 }
 
-fn fetch_latest_github_release_version() -> Result<String, String> {
+async fn fetch_latest_github_release_version(factory: HttpClientFactory) -> Result<String, String> {
     #[derive(Deserialize)]
     struct ReleaseInfo {
         tag_name: String,
     }
 
-    let info = http_get_json::<ReleaseInfo>(GITHUB_LATEST_RELEASE_URL)?;
+    let info = http_get_json::<ReleaseInfo>(factory, GITHUB_LATEST_RELEASE_URL).await?;
     version_from_release_tag(&info.tag_name)
         .map(str::to_owned)
         .ok_or_else(|| format!("failed to parse latest tag {}", info.tag_name))
 }
 
-fn http_get_json<T>(url: &str) -> Result<T, String>
+async fn http_get_json<T>(factory: HttpClientFactory, url: &str) -> Result<T, String>
 where
     T: for<'de> Deserialize<'de>,
 {
-    let body = run_command("curl", ["-fsSL", "--max-time", "5", url])?;
-    serde_json::from_str::<T>(&body).map_err(|err| err.to_string())
+    create_client_pool_without_request_logging(factory, ClientRouteClass::Other)
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|error| error.without_url().to_string())?
+        .error_for_status()
+        .map_err(|error| error.without_url().to_string())?
+        .json()
+        .await
+        .map_err(|error| error.without_url().to_string())
 }
 
 #[derive(Deserialize)]

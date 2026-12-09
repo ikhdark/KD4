@@ -1,9 +1,9 @@
 use crate::config::MultiAgentV2Config;
-use crate::context::EffectiveMultiAgentMode;
+use crate::context::MultiAgentModeInstructions;
 use crate::session::turn_context::TurnContext;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
+use std::borrow::Cow;
 
 /// Host-owned `read_file` locator for the configured delegation guidance.
 pub(crate) use codex_conversation::MULTI_AGENT_USAGE_HINT_LOCATOR as USAGE_HINT_LOCATOR;
@@ -15,32 +15,32 @@ const DEFERRED_ROOT_USAGE_HINT_TEXT: &str = "You are `/root`, the primary agent 
 pub(super) fn usage_hint_text<'a>(
     turn_context: &'a TurnContext,
     session_source: &SessionSource,
-) -> Option<&'a str> {
-    let text = full_usage_hint_text(turn_context, session_source)?;
+) -> Option<Cow<'a, str>> {
+    let config = &turn_context.config.multi_agent_v2;
+    let text = configured_usage_hint_text_for_source(config, session_source)?;
     let root = !matches!(
         session_source,
         SessionSource::SubAgent(_) | SessionSource::Internal(_)
     );
-    if root
-        && effective_multi_agent_mode(turn_context)
-            == Some(EffectiveMultiAgentMode::ScopeBasedRoot)
-    {
-        return Some(DEFERRED_ROOT_USAGE_HINT_TEXT);
+    if root {
+        return Some(Cow::Borrowed(DEFERRED_ROOT_USAGE_HINT_TEXT));
     }
-    Some(text)
+    Some(Cow::Owned(render_usage_hint(text, config)))
 }
 
 /// The configured guidance, deferred or not, that the locator serves.
-pub(crate) fn full_usage_hint_text<'a>(
-    turn_context: &'a TurnContext,
+pub(crate) fn full_usage_hint_text(
+    turn_context: &TurnContext,
     session_source: &SessionSource,
-) -> Option<&'a str> {
-    if turn_context.multi_agent_version != MultiAgentVersion::V2 {
-        return None;
-    }
+) -> Option<String> {
+    let config = &turn_context.config.multi_agent_v2;
+    let text = configured_usage_hint_text_for_source(config, session_source)?;
+    Some(render_usage_hint(text, config))
+}
 
-    let multi_agent_v2 = &turn_context.config.multi_agent_v2;
-    configured_usage_hint_text_for_source(multi_agent_v2, session_source)
+fn render_usage_hint(text: &str, config: &MultiAgentV2Config) -> String {
+    let slots = config.max_concurrent_threads_per_session;
+    format!("{text}\nThis session has {slots} total concurrency slots, including one occupied by the root.")
 }
 
 fn configured_usage_hint_text_for_source<'a>(
@@ -62,35 +62,17 @@ fn configured_usage_hint_text_for_source<'a>(
 }
 
 
-pub(crate) fn effective_multi_agent_mode(
-    turn_context: &TurnContext,
-) -> Option<EffectiveMultiAgentMode> {
-    if turn_context.multi_agent_version != MultiAgentVersion::V2 {
-        return None;
-    }
-
-    // A configured hint, including an empty string, defines a custom policy. Reasoning effort
-    // never changes whether additional model processes may be started.
-    let multi_agent_mode = match &turn_context
-        .config
-        .multi_agent_v2
-        .multi_agent_mode_hint_text
-    {
-        Some(hint_text) => EffectiveMultiAgentMode::Custom(hint_text.clone()),
-        None if matches!(turn_context.session_source, SessionSource::SubAgent(_)) => {
-            EffectiveMultiAgentMode::ExplicitRequestOnly
-        }
-        None => EffectiveMultiAgentMode::ScopeBasedRoot,
-    };
-
-    match &turn_context.session_source {
+pub(super) fn policy_instructions(
+    session_source: &SessionSource,
+) -> Option<MultiAgentModeInstructions> {
+    match session_source {
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
         | SessionSource::Cli
         | SessionSource::VSCode
         | SessionSource::Exec
         | SessionSource::Mcp
         | SessionSource::Custom(_)
-        | SessionSource::Unknown => Some(multi_agent_mode),
+        | SessionSource::Unknown => Some(MultiAgentModeInstructions),
         SessionSource::Internal(_) | SessionSource::SubAgent(_) => None,
     }
 }

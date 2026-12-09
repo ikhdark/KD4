@@ -25,11 +25,7 @@
       "type": "boolean"
     },
     "hookSpecificOutput": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/SessionStartHookSpecificOutputWire"
-        }
-      ]
+      "$ref": "#/definitions/SessionStartHookSpecificOutputWire"
     },
     "stopReason": {
       "type": "string"

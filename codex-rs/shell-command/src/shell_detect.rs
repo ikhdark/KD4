@@ -1,177 +1,110 @@
+use std::io;
+use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
+use std::time::Instant;
 
-use serde::Deserialize;
-use serde::Serialize;
+pub const PWSH_NAME: &str = "pwsh";
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
-pub enum ShellType {
-    #[serde(rename = "Zsh")]
-    Zsh,
-    #[serde(rename = "Bash")]
-    Bash,
-    #[serde(rename = "PowerShell")]
-    PowerShell,
-    #[serde(rename = "Sh")]
-    Sh,
-    #[serde(rename = "Cmd")]
-    Cmd,
+/// Classify the executable name, not a shell selection or a trust decision.
+pub fn is_pwsh_executable(path: impl AsRef<Path>) -> bool {
+    path.as_ref()
+        .as_os_str()
+        .to_str()
+        .and_then(|path| path.rsplit(['/', '\\']).next())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case(PWSH_NAME) || name.eq_ignore_ascii_case("pwsh.exe")
+        })
 }
 
-impl ShellType {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "zsh" => Some(Self::Zsh),
-            "bash" => Some(Self::Bash),
-            "sh" => Some(Self::Sh),
-            "cmd" => Some(Self::Cmd),
-            "pwsh" | "powershell" => Some(Self::PowerShell),
-            _ => None,
+/// Locate the same trusted installation used by the executable and syntax parser.
+pub fn installed_pwsh_path() -> io::Result<PathBuf> {
+    let root = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .filter(|root| is_local_drive_path(root))
+        .ok_or_else(|| io::Error::other("PowerShell 7 requires a local ProgramFiles directory"))?
+        .canonicalize()?;
+    let candidate = root.join("PowerShell").join("7").join("pwsh.exe");
+    let executable = candidate.canonicalize().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("PowerShell 7 required at {}: {error}", candidate.display()),
+        )
+    })?;
+    if !is_local_drive_path(&root)
+        || !executable.starts_with(&root)
+        || !is_pwsh_executable(&executable)
+        || !executable.is_file()
+    {
+        return Err(io::Error::other(format!(
+            "PowerShell 7 must be a local pwsh.exe under ProgramFiles: {}",
+            candidate.display()
+        )));
+    }
+    Ok(executable)
+}
+
+fn is_local_drive_path(path: &Path) -> bool {
+    let Some(path) = path.to_str() else {
+        return false;
+    };
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// Check the installed executable before returning its absolute path. No other
+/// interpreter is tried if this installation cannot be started or is not v7.
+pub fn resolve_pwsh() -> io::Result<PathBuf> {
+    let executable = installed_pwsh_path()?;
+    let mut command = Command::new(&executable);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not start PowerShell 7 at {}: {error}", executable.display()),
+        )
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            status => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let error = status.err().unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "version probe timed out")
+                });
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("could not verify PowerShell 7 at {}: {error}", executable.display()),
+                ));
+            }
         }
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Zsh => "zsh",
-            Self::Bash => "bash",
-            Self::PowerShell => "powershell",
-            Self::Sh => "sh",
-            Self::Cmd => "cmd",
-        }
+    let output = child.wait_with_output()?;
+    if !output.status.success()
+        || !String::from_utf8_lossy(&output.stdout).trim().starts_with("PowerShell 7.")
+    {
+        return Err(io::Error::other(format!(
+            "expected PowerShell major version 7 at {} (version probe status {}, output {:?})",
+            executable.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout).trim()
+        )));
     }
+    Ok(executable)
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DetectedShell {
-    pub shell_type: ShellType,
-    pub shell_path: PathBuf,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PowerShellHostKind {
-    #[serde(rename = "Pwsh")]
-    Pwsh,
-    #[serde(rename = "WindowsPowerShell")]
-    WindowsPowerShell,
-}
-
-impl DetectedShell {
-    pub fn name(&self) -> &'static str {
-        self.shell_type.name()
-    }
-
-    pub fn powershell_host_kind(&self) -> Option<PowerShellHostKind> {
-        (self.shell_type == ShellType::PowerShell)
-            .then(|| powershell_host_kind(&self.shell_path))
-            .flatten()
-    }
-}
-
-pub fn powershell_host_kind(path: impl AsRef<std::path::Path>) -> Option<PowerShellHostKind> {
-    match shell_basename(path.as_ref())?.as_str() {
-        "pwsh" => Some(PowerShellHostKind::Pwsh),
-        "powershell" => Some(PowerShellHostKind::WindowsPowerShell),
-        _ => None,
-    }
-}
-
-fn shell_basename(path: &std::path::Path) -> Option<String> {
-    let name = path
-        .to_str()?
-        .rsplit(['/', '\\'])
-        .next()?
-        .to_ascii_lowercase();
-    Some(name.strip_suffix(".exe").unwrap_or(&name).to_string())
-}
-
-pub fn detect_shell_type(shell_path: impl AsRef<std::path::Path>) -> Option<ShellType> {
-    ShellType::from_name(&shell_basename(shell_path.as_ref())?)
-}
-
-fn file_exists(path: &std::path::Path) -> Option<PathBuf> {
-    if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
-        Some(PathBuf::from(path))
-    } else {
-        None
-    }
-}
-
-fn get_shell_path(
-    provided_path: Option<&PathBuf>,
-    binary_name: &str,
-    fallback_paths: &[&str],
-) -> Option<PathBuf> {
-    if let Some(path) = provided_path {
-        return file_exists(path).or_else(|| which::which(path).ok());
-    }
-
-    if let Ok(path) = which::which(binary_name) {
-        return Some(path);
-    }
-
-    for path in fallback_paths {
-        if let Some(path) = file_exists(std::path::Path::new(path)) {
-            return Some(path);
-        }
-    }
-
-    None
-}
-
-// Note the `pwsh` and `powershell` fallback paths are where the respective
-// shells are commonly installed on GitHub Actions Windows runners, but may not
-// be present on all Windows machines:
-// https://docs.github.com/en/actions/tutorials/build-and-test-code/powershell
-
-const PWSH_FALLBACK_PATHS: &[&str] = &[r#"C:\Program Files\PowerShell\7\pwsh.exe"#];
-
-const POWERSHELL_FALLBACK_PATHS: &[&str] =
-    &[r#"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"#];
-
-fn get_powershell_shell(path: Option<&PathBuf>) -> Option<DetectedShell> {
-    if let Some(path) = path {
-        return get_shell_path(Some(path), "", &[]).map(|shell_path| DetectedShell {
-            shell_type: ShellType::PowerShell,
-            shell_path,
-        });
-    }
-    let shell_path = get_shell_path(None, "pwsh", PWSH_FALLBACK_PATHS)
-        .or_else(|| get_shell_path(None, "powershell", POWERSHELL_FALLBACK_PATHS));
-
-    shell_path.map(|shell_path| DetectedShell {
-        shell_type: ShellType::PowerShell,
-        shell_path,
-    })
-}
-
-fn get_cmd_shell(path: Option<&PathBuf>) -> Option<DetectedShell> {
-    let shell_path = get_shell_path(path, "cmd", &[]);
-
-    shell_path.map(|shell_path| DetectedShell {
-        shell_type: ShellType::Cmd,
-        shell_path,
-    })
-}
-
-pub fn ultimate_fallback_shell() -> DetectedShell {
-    DetectedShell {
-        shell_type: ShellType::Cmd,
-        shell_path: PathBuf::from("cmd.exe"),
-    }
-}
-
-pub fn get_shell_by_model_provided_path(shell_path: &PathBuf) -> Option<DetectedShell> {
-    detect_shell_type(shell_path).and_then(|shell_type| get_shell(shell_type, Some(shell_path)))
-}
-
-pub fn get_shell(shell_type: ShellType, path: Option<&PathBuf>) -> Option<DetectedShell> {
-    match shell_type {
-        ShellType::PowerShell => get_powershell_shell(path),
-        ShellType::Cmd => get_cmd_shell(path),
-        ShellType::Zsh | ShellType::Bash | ShellType::Sh => None,
-    }
-}
-
-pub fn default_user_shell() -> DetectedShell {
-    get_shell(ShellType::PowerShell, /*path*/ None).unwrap_or_else(ultimate_fallback_shell)
-}
-

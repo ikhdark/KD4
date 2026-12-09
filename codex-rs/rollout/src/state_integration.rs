@@ -1,7 +1,7 @@
 //! Integration between JSONL rollouts and the SQLite state runtime.
 //!
 //! `codex-state` owns the SQLite schema and runtime. This module owns the
-//! rollout-specific initialization, backfill, reconciliation, and fallback
+//! rollout-specific initialization, backfill, and reconciliation
 //! behavior that cannot live in `codex-state` without introducing a crate
 //! dependency cycle.
 
@@ -13,21 +13,16 @@ use crate::list::ThreadSortKey;
 use crate::metadata;
 use crate::sqlite_metrics;
 use anyhow::Context;
-use chrono::DateTime;
 use chrono::Utc;
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionSource;
 pub use codex_state::LogEntry;
-use codex_state::ThreadMetadataBuilder;
 use codex_utils_absolute_path::normalize_for_path_comparison;
-use futures::StreamExt;
 use serde_json::Value;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 use tracing::warn;
 
 /// Core-facing handle to the SQLite-backed state runtime.
@@ -41,11 +36,6 @@ const BACKFILL_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const BACKFILL_RESUME_DELAY: Duration = Duration::from_secs(1);
 /// One pass, after which it hands the claim back and resumes from its checkpoint.
 const BACKFILL_PASS_BOUND: Duration = Duration::from_secs(20);
-const MAX_CONCURRENT_ROLLOUT_PATH_VALIDATIONS: usize = 8;
-/// Bound extra SQLite queries and relocation inventories when stale rows dominate.
-const MAX_DB_LIST_REFILL_QUERIES: usize = 3;
-/// Thread identities named in a page's stale-path record.
-const STALE_PATH_SAMPLE_IDS: usize = 3;
 const _: () = assert!(
     metadata::BACKFILL_LEASE_SECONDS as u64 > BACKFILL_PASS_BOUND.as_secs(),
     "a backfill lease must outlive the bound that limits each pass"
@@ -57,13 +47,7 @@ const _: () = assert!(
 /// runtime, starts the rollout metadata owner, and returns the initialized handle.
 pub async fn init(config: &impl RolloutConfigView) -> Option<StateDbHandle> {
     let config = RolloutConfig::from_view(config);
-    match try_init_with_roots(
-        config.codex_home,
-        config.sqlite_home,
-        config.model_provider_id,
-    )
-    .await
-    {
+    match try_init_with_roots(config.codex_home, config.sqlite_home).await {
         Ok(runtime) => Some(runtime),
         Err(err) => {
             emit_startup_warning(&format!("failed to initialize state runtime: {err:#}"));
@@ -78,32 +62,45 @@ pub async fn init(config: &impl RolloutConfigView) -> Option<StateDbHandle> {
 /// tracing or UI setup has completed.
 pub async fn try_init(config: &impl RolloutConfigView) -> anyhow::Result<StateDbHandle> {
     let config = RolloutConfig::from_view(config);
-    try_init_with_roots(
-        config.codex_home,
-        config.sqlite_home,
-        config.model_provider_id,
-    )
-    .await
+    try_init_with_roots(config.codex_home, config.sqlite_home).await
 }
 
-/// Startup opens the schema and never waits for historical rollouts: serving is separate
-/// from certification. Default listings and thread lookups are filesystem-backed, and readers
-/// for which a missing row means absence wait for coverage themselves
-/// ([`codex_state::StateRuntime::await_thread_index`]). The background owner builds the index.
+/// Startup opens the schema and starts the existing background coverage owner.
+/// Catalog readers wait for certification before relying on the index.
 async fn try_init_with_roots(
     codex_home: PathBuf,
     sqlite_home: PathBuf,
-    default_model_provider_id: String,
 ) -> anyhow::Result<StateDbHandle> {
-    let runtime =
-        codex_state::StateRuntime::init(sqlite_home.clone(), default_model_provider_id.clone())
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to initialize state runtime at {}",
-                    sqlite_home.display()
-                )
-            })?;
+    let runtime = codex_state::StateRuntime::init(sqlite_home.clone())
+        .await
+        .with_context(|| {
+            format!(
+                "failed to initialize state runtime at {}",
+                sqlite_home.display()
+            )
+        })?;
+    let binding = async {
+        tokio::fs::create_dir_all(&codex_home).await?;
+        let root = tokio::fs::canonicalize(&codex_home).await?;
+        let supported_roots = [
+            codex_home.join(crate::SESSIONS_SUBDIR),
+            codex_home.join(crate::ARCHIVED_SESSIONS_SUBDIR),
+            root.join(crate::SESSIONS_SUBDIR),
+            root.join(crate::ARCHIVED_SESSIONS_SUBDIR),
+        ];
+        runtime.bind_thread_index_rollout_root(&root, &supported_roots).await
+    }.await;
+    if let Err(error) = binding {
+        runtime.close().await;
+        return Err(error).context("failed to bind the SQLite thread index to its rollout home");
+    }
+    // A crashed owner's witness must withdraw coverage before the first reader.
+    // An inspection that failed established nothing, so it cannot leave the
+    // previous certificate in force for this runtime's readers.
+    if let Err(error) = flag_abandoned_rollout_publications(&runtime, &codex_home).await {
+        runtime.close().await;
+        return Err(error).context("failed to inspect unsettled rollout publications");
+    }
     let backfill_state = match runtime.get_backfill_state().await {
         Ok(state) => state,
         Err(err) => {
@@ -122,7 +119,6 @@ async fn try_init_with_roots(
     spawn_backfill_refresh(
         &runtime,
         codex_home,
-        default_model_provider_id,
         metadata::BackfillMemo::default(),
         initial_delay,
     );
@@ -132,26 +128,37 @@ async fn try_init_with_roots(
 fn spawn_backfill_refresh(
     runtime: &StateDbHandle,
     codex_home: PathBuf,
-    default_model_provider_id: String,
     mut backfill_memo: metadata::BackfillMemo,
     initial_delay: Duration,
 ) {
     let weak = std::sync::Arc::downgrade(runtime);
+    let mut coverage_changes = runtime.thread_index_coverage_changes();
     tokio::spawn(async move {
         let mut delay = initial_delay;
         let mut uncertified_retry = BACKFILL_RESUME_DELAY;
         loop {
-            tokio::time::sleep(delay).await;
+            let next_pass = tokio::time::Instant::now() + delay;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(next_pass) => break,
+                    update = coverage_changes.changed() => {
+                        if update.is_err() {
+                            return;
+                        }
+                        let Some(runtime) = weak.upgrade() else {
+                            return;
+                        };
+                        if !runtime.thread_index_certified().await {
+                            break;
+                        }
+                    }
+                }
+            }
             let Some(runtime) = weak.upgrade() else {
                 break;
             };
-            let refresh = refresh_backfill_once(
-                &runtime,
-                &codex_home,
-                &default_model_provider_id,
-                &mut backfill_memo,
-            )
-            .await;
+            let refresh = refresh_backfill_once(&runtime, &codex_home, &mut backfill_memo).await;
+            coverage_changes.borrow_and_update();
             let Ok(remainder) = refresh else {
                 // A failed refresh never entered the traversal. Keep its memo and
                 // checkpoint, but don't schedule from the previous pass's result.
@@ -166,8 +173,10 @@ fn spawn_backfill_refresh(
             // unresolved. Retry an uncertified index soon, backing off to the refresh
             // interval so a persistent gap keeps the normal cadence. A pass with an
             // unresolved failure still never certifies coverage.
-            let retry_uncertified = remainder == Some(metadata::PassRemainder::Unresolved)
-                && !runtime.thread_index_certified().await;
+            let retry_uncertified = !matches!(
+                remainder,
+                Some(metadata::PassRemainder::DiscoveryPending | metadata::PassRemainder::Stopped)
+            ) && !runtime.thread_index_certified().await;
             if retry_uncertified {
                 delay = uncertified_retry;
                 uncertified_retry = uncertified_retry
@@ -197,6 +206,173 @@ fn spawn_backfill_refresh(
     });
 }
 
+/// Only this maintenance owner resolves abandoned moves. The stable logical
+/// lease excludes a live mover, and checking both exact endpoints avoids a
+/// request-time inventory walk or a guessed winner after an ambiguous failure.
+async fn recover_pending_indexed_rollout_moves(
+    runtime: &codex_state::StateRuntime,
+    codex_home: &Path,
+) -> anyhow::Result<()> {
+    for id in runtime.pending_indexed_rollout_move_ids().await? {
+        if runtime.backfill_stop_requested() {
+            break;
+        }
+        let result = async {
+            let _lease = match crate::acquire_thread_writer(codex_home, id).await {
+                Ok(lease) => lease,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            let Some((source, destination, archive)) = runtime.pending_indexed_rollout_move(id).await?
+            else {
+                return Ok(());
+            };
+            let source = crate::try_existing_rollout_path(&source).await?;
+            let destination = crate::try_existing_rollout_path(&destination).await?;
+            let (path, archived) = match (source, destination) {
+                (Some(path), None) => (path, !archive),
+                (None, Some(path)) => (path, archive),
+                _ => anyhow::bail!("cannot establish one physical rollout after a pending move"),
+            };
+            anyhow::ensure!(crate::verified_rollout_thread_id(&path).await? == id,
+                "pending rollout move path belongs to a different thread");
+            let existing = runtime.get_thread(id).await?;
+            let indexed = existing.as_ref().is_some_and(|row| {
+                crate::plain_rollout_path(&row.rollout_path) == crate::plain_rollout_path(&path)
+                    && row.archived_at.is_some() == archived
+            });
+            if !indexed {
+                anyhow::ensure!(reconcile_rollout(runtime, &path, Some(archived)).await,
+                    "failed to reconcile the committed rollout move");
+            }
+            runtime.finish_indexed_rollout_move(id).await
+        }.await;
+        if let Err(error) = result {
+            warn!(%id, %error, "pending rollout move still blocks thread index coverage");
+        }
+    }
+    Ok(())
+}
+
+/// A live writer commits a publication witness before it publishes rollout
+/// bytes its row does not cover, and removes it once its metadata settled. A
+/// free writer lease proves that no owner is left to settle a witness, so the
+/// certificate is withdrawn until [`recover_pending_rollout_publications`]
+/// reconciles that rollout. A held lease is a live owner, whose bounded lag is
+/// the ordinary settlement delay, not a crash. Marking only an exact epoch keeps
+/// a witness that a newer owner opened after the probe. A lease that could not
+/// be probed proves no live owner either, so it withholds coverage the same way
+/// until recovery under that lease, or a still-live owner, settles the epoch.
+pub async fn flag_abandoned_rollout_publications(
+    runtime: &codex_state::StateRuntime,
+    codex_home: &Path,
+) -> anyhow::Result<()> {
+    for (id, generation, abandoned) in runtime.rollout_publication_witnesses().await? {
+        if abandoned {
+            continue;
+        }
+        match crate::acquire_thread_writer(codex_home, id).await {
+            // Release at once: this probe must not delay a real owner's acquisition.
+            Ok(_free) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(error) => {
+                warn!(%id, %error, "could not probe the writer lease of an unsettled rollout publication; withholding thread index coverage");
+            }
+        }
+        runtime.mark_rollout_publication_abandoned(id, generation).await?;
+    }
+    Ok(())
+}
+
+/// Reconcile the canonical rollout of an ownerless publication witness, then
+/// remove exactly the epoch that was reconciled. The caller must own the stable
+/// writer lease for `id`: the maintenance owner after it acquired a free lease,
+/// or an opener that must not wait on the certificate this witness withholds.
+pub async fn settle_abandoned_rollout_publication(
+    runtime: &codex_state::StateRuntime,
+    codex_home: &Path,
+    id: ThreadId,
+) -> anyhow::Result<()> {
+    // Only the epochs read here are settled; the caller's lease means nobody can
+    // open a newer one meanwhile, and a later one would keep its own witness.
+    let witnesses = runtime.rollout_publications(id).await?;
+    let Some((recorded, _)) = witnesses.last() else {
+        return Ok(());
+    };
+    // Archival may have moved the file after the witness named its active path.
+    let plain = crate::plain_rollout_path(recorded);
+    let active = crate::try_existing_rollout_path(&plain).await?;
+    let archived = match plain.file_name() {
+        Some(name) => {
+            crate::try_existing_rollout_path(
+                &codex_home.join(crate::ARCHIVED_SESSIONS_SUBDIR).join(name),
+            )
+            .await?
+        }
+        None => None,
+    };
+    let (path, archived) = match (active, archived) {
+        (Some(path), None) => (Some(path), false),
+        (None, Some(path)) => (Some(path), true),
+        // The witness preceded every byte, so a crash can leave no rollout at all.
+        (None, None) => (None, false),
+        // A writer resumed in the archive recorded the archived path itself, so
+        // both probes can name one file. Only two distinct files are ambiguous.
+        (Some(active), Some(archived)) => {
+            anyhow::ensure!(
+                tokio::fs::canonicalize(&active).await? == tokio::fs::canonicalize(&archived).await?,
+                "cannot establish one physical rollout for an unsettled publication"
+            );
+            (Some(archived), true)
+        }
+    };
+    if let Some(path) = path {
+        anyhow::ensure!(
+            crate::verified_rollout_thread_id(&path).await? == id,
+            "unsettled rollout publication path belongs to a different thread"
+        );
+        anyhow::ensure!(
+            reconcile_rollout(runtime, &path, Some(archived)).await,
+            "failed to reconcile the published rollout"
+        );
+    }
+    for (_, generation) in witnesses {
+        runtime.finish_rollout_publication(id, generation).await?;
+    }
+    Ok(())
+}
+
+/// Only this maintenance owner settles witnesses of writers that are gone; the
+/// stable lease excludes a live owner exactly as it does for abandoned moves.
+async fn recover_pending_rollout_publications(
+    runtime: &codex_state::StateRuntime,
+    codex_home: &Path,
+) -> anyhow::Result<()> {
+    let mut settled = std::collections::HashSet::new();
+    for (id, _, _) in runtime.rollout_publication_witnesses().await? {
+        if runtime.backfill_stop_requested() {
+            break;
+        }
+        // One lease and reconciliation covers every epoch of the thread.
+        if !settled.insert(id) {
+            continue;
+        }
+        let result = async {
+            let _lease = match crate::acquire_thread_writer(codex_home, id).await {
+                Ok(lease) => lease,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            settle_abandoned_rollout_publication(runtime, codex_home, id).await
+        }
+        .await;
+        if let Err(error) = result {
+            warn!(%id, %error, "unsettled rollout publication still blocks thread index coverage");
+        }
+    }
+    Ok(())
+}
+
 /// One periodic reconciliation pass: reopen coverage completed at least one
 /// interval ago, then reconcile within a bound. `memo` holds this runtime's
 /// earlier outcomes, so only rollouts whose inputs changed are read again.
@@ -204,9 +380,10 @@ fn spawn_backfill_refresh(
 async fn refresh_backfill_once(
     runtime: &codex_state::StateRuntime,
     codex_home: &Path,
-    default_model_provider_id: &str,
     memo: &mut metadata::BackfillMemo,
 ) -> anyhow::Result<Option<metadata::PassRemainder>> {
+    recover_pending_indexed_rollout_moves(runtime, codex_home).await?;
+    recover_pending_rollout_publications(runtime, codex_home).await?;
     if let Err(error) = runtime.request_backfill_refresh(60).await {
         warn!(%error, "rollout metadata reconciliation remains pending");
         return Err(error);
@@ -215,7 +392,6 @@ async fn refresh_backfill_once(
     metadata::backfill_sessions_until(
         runtime,
         codex_home,
-        default_model_provider_id,
         metadata::BACKFILL_LEASE_SECONDS,
         memo,
         stop_at,
@@ -248,11 +424,7 @@ pub async fn get_state_db(config: &impl RolloutConfigView) -> Option<StateDbHand
         );
         return None;
     }
-    let runtime = match codex_state::StateRuntime::init_for_read(
-        config.sqlite_home().to_path_buf(),
-        config.model_provider_id().to_string(),
-    )
-    .await
+    let runtime = match codex_state::StateRuntime::init_for_read(config.sqlite_home().to_path_buf()).await
     {
         Ok(runtime) => runtime,
         Err(_) => {
@@ -264,7 +436,18 @@ pub async fn get_state_db(config: &impl RolloutConfigView) -> Option<StateDbHand
             return None;
         }
     };
-    require_backfill_complete(runtime, config.sqlite_home()).await
+    let root = match tokio::fs::canonicalize(config.codex_home()).await {
+        Ok(root) => root,
+        Err(error) => {
+            warn!(%error, "failed to resolve rollout home for the SQLite thread index");
+            return None;
+        }
+    };
+    if let Err(error) = runtime.verify_thread_index_rollout_root(&root).await {
+        warn!(%error, "SQLite thread index belongs to a different or unbound rollout home");
+        return None;
+    }
+    require_backfill_complete(runtime, config.codex_home()).await
 }
 
 /// Build a SQLite telemetry recorder backed by an OTEL metrics client.
@@ -277,7 +460,6 @@ pub fn sqlite_telemetry_recorder(
 
 /// Periodic refresh keeps a valid certificate while reconciling newer rows, but
 /// a known session-metadata gap revokes it: missing lineage is not absence.
-/// Readers still fall back to rollout headers for fields not yet indexed.
 async fn require_backfill_complete(
     runtime: StateDbHandle,
     codex_home: &Path,
@@ -327,79 +509,31 @@ pub fn normalize_cwd_for_state_db(cwd: &Path) -> PathBuf {
     normalize_for_path_comparison(cwd).unwrap_or_else(|_| cwd.to_path_buf())
 }
 
-/// List thread ids from SQLite for parity checks without rollout scanning.
-#[allow(clippy::too_many_arguments)]
-pub async fn list_thread_ids_db(
-    context: Option<&codex_state::StateRuntime>,
-    _codex_home: &Path,
-    page_size: usize,
-    cursor: Option<&Cursor>,
-    sort_key: ThreadSortKey,
-    allowed_sources: &[SessionSource],
-    model_providers: Option<&[String]>,
-    archived_only: bool,
-    stage: &str,
-) -> Option<Vec<ThreadId>> {
-    let ctx = context?;
-    // StateRuntime's home is the SQLite root, which may differ from the rollout root.
-
-    let anchor = cursor_to_anchor(cursor);
-    let allowed_sources: Vec<String> = allowed_sources
-        .iter()
-        .map(|value| match serde_json::to_value(value) {
-            Ok(Value::String(s)) => s,
-            Ok(other) => other.to_string(),
-            Err(_) => String::new(),
-        })
-        .collect();
-    let model_providers = model_providers.map(<[String]>::to_vec);
-    match ctx
-        .list_thread_ids(
-            page_size,
-            anchor.as_ref(),
-            sort_key,
-            allowed_sources.as_slice(),
-            model_providers.as_deref(),
-            archived_only,
-        )
-        .await
-    {
-        Ok(ids) => Some(ids),
-        Err(err) => {
-            warn!("state db list_thread_ids failed during {stage}: {err}");
-            None
-        }
-    }
-}
-
 /// List thread metadata from SQLite without rollout directory traversal.
 #[allow(clippy::too_many_arguments)]
 pub async fn list_threads_db(
-    context: Option<&codex_state::StateRuntime>,
-    codex_home: &Path,
+    context: &codex_state::StateRuntime,
     page_size: usize,
     cursor: Option<&Cursor>,
     sort_key: ThreadSortKey,
     sort_direction: SortDirection,
     allowed_sources: &[SessionSource],
-    model_providers: Option<&[String]>,
     cwd_filters: Option<&[PathBuf]>,
     relation_filter: Option<codex_state::ThreadRelationFilter>,
     archived: bool,
     project_id: Option<Option<&str>>,
     search_term: Option<&str>,
-) -> Option<codex_state::ThreadsPage> {
+) -> anyhow::Result<codex_state::ThreadsPage> {
     list_threads_db_matching(
-        context, codex_home, page_size, cursor, sort_key, sort_direction, allowed_sources,
-        model_providers, cwd_filters, relation_filter, archived, project_id, search_term, None,
+        context, page_size, cursor, sort_key, sort_direction, allowed_sources,
+        cwd_filters, relation_filter, archived, project_id, search_term, None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn list_search_threads_db(
-    context: Option<&codex_state::StateRuntime>,
-    codex_home: &Path,
+    context: &codex_state::StateRuntime,
     page_size: usize,
     cursor: Option<&Cursor>,
     sort_key: ThreadSortKey,
@@ -407,34 +541,29 @@ pub async fn list_search_threads_db(
     allowed_sources: &[SessionSource],
     archived: bool,
     candidate_ids: &[ThreadId],
-) -> Option<codex_state::ThreadsPage> {
+) -> anyhow::Result<codex_state::ThreadsPage> {
     list_threads_db_matching(
-        context, codex_home, page_size, cursor, sort_key, sort_direction, allowed_sources,
-        None, None, None, archived, None, None, Some(candidate_ids),
+        context, page_size, cursor, sort_key, sort_direction, allowed_sources,
+        None, None, archived, None, None, Some(candidate_ids),
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn list_threads_db_matching(
-    context: Option<&codex_state::StateRuntime>,
-    codex_home: &Path,
+    context: &codex_state::StateRuntime,
     page_size: usize,
     cursor: Option<&Cursor>,
     sort_key: ThreadSortKey,
     sort_direction: SortDirection,
     allowed_sources: &[SessionSource],
-    model_providers: Option<&[String]>,
     cwd_filters: Option<&[PathBuf]>,
     relation_filter: Option<codex_state::ThreadRelationFilter>,
     archived: bool,
     project_id: Option<Option<&str>>,
     search_term: Option<&str>,
     candidate_ids: Option<&[ThreadId]>,
-) -> Option<codex_state::ThreadsPage> {
-    let ctx = context?;
-    // StateRuntime's home is the SQLite root, not the rollout root used for path repair.
-
+) -> anyhow::Result<codex_state::ThreadsPage> {
     let anchor = cursor_to_anchor(cursor);
     let allowed_sources: Vec<String> = allowed_sources
         .iter()
@@ -444,7 +573,6 @@ async fn list_threads_db_matching(
             Err(_) => String::new(),
         })
         .collect();
-    let model_providers = model_providers.map(<[String]>::to_vec);
     let normalized_cwd_filters = cwd_filters.map(|filters| {
         filters
             .iter()
@@ -455,118 +583,15 @@ async fn list_threads_db_matching(
         project_id,
         archived_only: archived,
         allowed_sources: allowed_sources.as_slice(),
-        model_providers: model_providers.as_deref(),
         cwd_filters: normalized_cwd_filters.as_deref(),
         anchor: anchor.as_ref(),
         sort_key,
         sort_direction,
         search_term,
     };
-    // Relationship-filtered listings intentionally treat persisted state as authoritative.
-    if let Some(relation_filter) = relation_filter {
-        return ctx.list_threads_by_relation(page_size, relation_filter, filters)
-            .await
-            .map_err(|err| warn!("state db list_threads failed: {err}"))
-            .ok();
-    }
-
-    let mut result = codex_state::ThreadsPage {
-        items: Vec::new(),
-        parent_thread_ids: Default::default(),
-        next_anchor: anchor.clone(),
-        num_scanned_rows: 0,
-    };
-    let mut dropped_stale_paths = 0usize;
-    let mut stale_sample = Vec::new();
-    for _ in 0..=MAX_DB_LIST_REFILL_QUERIES {
-        let filters = codex_state::ThreadFilterOptions {
-            anchor: result.next_anchor.as_ref(),
-            ..filters
-        };
-        let remaining = page_size - result.items.len();
-        let page = match match candidate_ids {
-            Some(ids) => ctx.list_threads_for_search(remaining, filters, ids).await,
-            None => ctx.list_threads(remaining, filters).await,
-        } {
-            Ok(page) => page,
-            Err(err) => {
-                warn!("state db list_threads failed: {err}");
-                return None;
-            }
-        };
-        result.num_scanned_rows = result.num_scanned_rows.saturating_add(page.num_scanned_rows);
-        result.next_anchor = page.next_anchor;
-        let mut parent_thread_ids = page.parent_thread_ids;
-        let mut validated = futures::stream::iter(page.items.into_iter().enumerate())
-            .map(|(position, item)| async move {
-                let existing_path =
-                    crate::compression::existing_rollout_path(item.rollout_path.as_path()).await;
-                let existing_path = match existing_path {
-                    Some(path)
-                        if crate::list::verified_rollout_thread_id(&path)
-                            .await
-                            .is_ok_and(|canonical_id| canonical_id != item.id) =>
-                    {
-                        None
-                    }
-                    // An unreadable file does not prove a different ID.
-                    other => other,
-                };
-                (position, item, existing_path)
-            })
-            .buffer_unordered(MAX_CONCURRENT_ROLLOUT_PATH_VALIDATIONS)
-            .collect::<Vec<_>>()
-            .await;
-        validated.sort_unstable_by_key(|(position, _, _)| *position);
-
-        // One inventory of both roots serves all stale rows in this batch.
-        let stale_ids = validated
-            .iter()
-            .filter(|(_, _, existing_path)| existing_path.is_none())
-            .map(|(_, item, _)| item.id)
-            .collect::<Vec<_>>();
-        let relocations = crate::list::find_listed_rollout_relocations(codex_home, &stale_ids).await;
-        for (_, mut item, existing_path) in validated {
-            item.rollout_path = if let Some(existing_path) = existing_path {
-                existing_path
-            } else if let Some((path, is_archived)) = relocations.get(&item.id) {
-                // Repair only a verified relocation, never delete on apparent absence.
-                codex_state::record_fallback(
-                    "find_thread_path",
-                    "db_unavailable",
-                    /*telemetry_override*/ None,
-                );
-                read_repair_rollout_path(Some(ctx), Some(item.id), Some(*is_archived), path).await;
-                if *is_archived != archived {
-                    continue;
-                }
-                path.clone()
-            } else {
-                if dropped_stale_paths < STALE_PATH_SAMPLE_IDS {
-                    stale_sample.push(item.id.to_string());
-                }
-                dropped_stale_paths += 1;
-                continue;
-            };
-            if let Some(parent_id) = parent_thread_ids.remove(&item.id) {
-                result.parent_thread_ids.insert(item.id, parent_id);
-            }
-            result.items.push(item);
-        }
-        // Resume from the database's last inspected row, not the last surviving
-        // row. This makes even an empty bounded page advance past stale rows.
-        if result.items.len() == page_size || result.next_anchor.is_none() {
-            break;
-        }
-    }
-    if dropped_stale_paths > 0 {
-        warn!(
-            dropped_stale_paths,
-            sample_thread_ids = %stale_sample.join(","),
-            "state db discrepancy during list_threads_db: stale_db_path_dropped"
-        );
-    }
-    Some(result)
+    context
+        .list_threads(page_size, filters, relation_filter, candidate_ids)
+        .await
 }
 
 /// Look up the rollout path for a thread id using SQLite.
@@ -585,168 +610,17 @@ pub async fn find_rollout_path_by_id(
         })
 }
 
-/// Reconcile rollout items into SQLite, falling back to scanning the rollout file.
 /// Extract a complete canonical metadata baseline without installing a SQLite row.
-pub async fn extract_rollout_metadata(
-    path: &Path,
-    default_provider: &str,
-) -> anyhow::Result<codex_state::ThreadMetadata> {
-    let (outcome, _) = metadata::extract_metadata_from_rollout_with_cache_status(
-        path, default_provider, false,
-    ).await?;
+pub async fn extract_rollout_metadata(path: &Path) -> anyhow::Result<codex_state::ThreadMetadata> {
+    let outcome = metadata::extract_metadata_from_rollout(path).await?;
     Ok(outcome.metadata)
 }
 
+/// Rebuild an index row from the committed rollout under the existing source fence.
 pub async fn reconcile_rollout(
-    context: Option<&codex_state::StateRuntime>,
+    ctx: &codex_state::StateRuntime,
     rollout_path: &Path,
-    default_provider: &str,
-    builder: Option<&ThreadMetadataBuilder>,
-    items: &[RolloutItem],
     archived_only: Option<bool>,
-) -> bool {
-    let Some(ctx) = context else {
-        return false;
-    };
-    if builder.is_some() || !items.is_empty() {
-        return apply_rollout_items(
-            Some(ctx),
-            rollout_path,
-            default_provider,
-            builder,
-            items,
-            "reconcile_rollout",
-            /*updated_at_override*/ None,
-        )
-        .await;
-    }
-    reconcile_rollout_from_file(
-        ctx,
-        rollout_path,
-        default_provider,
-        archived_only,
-        /*populate_cache*/ false,
-        None,
-        &mut None,
-    )
-    .await
-}
-
-/// Numeric, opt-in detail for one search reconciliation. The caller supplies
-/// the authoritative thread ID from its existing rollout identity check.
-pub struct SearchReconciliationObservation {
-    started: Instant,
-    phase_started: Instant,
-    phases_us: [u64; 6],
-    step: usize,
-    cache_hit: bool,
-    already_current: bool,
-    metadata_id: Option<ThreadId>,
-    elapsed_us: u64,
-}
-
-impl SearchReconciliationObservation {
-    fn new() -> Self {
-        let started = Instant::now();
-        Self {
-            started,
-            phase_started: started,
-            phases_us: [0; 6],
-            step: 1,
-            cache_hit: false,
-            already_current: false,
-            metadata_id: None,
-            elapsed_us: 0,
-        }
-    }
-
-    fn end_phase(&mut self) {
-        let now = Instant::now();
-        if let Some(phase) = self.phases_us.get_mut(self.step - 1) {
-            *phase = now.duration_since(self.phase_started).as_micros() as u64;
-        }
-        self.phase_started = now;
-        self.elapsed_us = now.duration_since(self.started).as_micros() as u64;
-    }
-
-    fn advance(observation: &mut Option<Self>) {
-        if let Some(observation) = observation {
-            observation.end_phase();
-            observation.step += 1;
-        }
-    }
-
-    pub fn emit(self, success: bool, thread_id: Option<ThreadId>) {
-        let [authority_us, extraction_us, projection_us, state_reconcile_us,
-            location_repair_us, parent_edge_us] = self.phases_us;
-        let thread_id = thread_id
-            .filter(|id| self.metadata_id == Some(*id))
-            .map(tracing::field::display);
-        tracing::trace!(target: "codex_storage_search_phases",
-            stage = "rollout_reconcile", success, thread_id,
-            reconcile_step = self.step as u64, cache_hit = self.cache_hit,
-            already_current = self.already_current,
-            authority_us, extraction_us, projection_us, state_reconcile_us,
-            location_repair_us, parent_edge_us, elapsed_us = self.elapsed_us);
-    }
-}
-
-pub async fn reconcile_search_rollout(
-    ctx: &codex_state::StateRuntime,
-    rollout_path: &Path,
-    default_provider: &str,
-    archived: bool,
-    observe: bool,
-) -> (bool, Option<SearchReconciliationObservation>) {
-    reconcile_search_rollout_matching(ctx, rollout_path, default_provider, archived, None, observe)
-        .await
-}
-
-pub async fn reconcile_search_rollout_for_id(
-    ctx: &codex_state::StateRuntime,
-    rollout_path: &Path,
-    default_provider: &str,
-    archived: bool,
-    id: ThreadId,
-    observe: bool,
-) -> (bool, Option<SearchReconciliationObservation>) {
-    reconcile_search_rollout_matching(ctx, rollout_path, default_provider, archived, Some(id), observe)
-        .await
-}
-
-async fn reconcile_search_rollout_matching(
-    ctx: &codex_state::StateRuntime,
-    rollout_path: &Path,
-    default_provider: &str,
-    archived: bool,
-    expected_id: Option<ThreadId>,
-    observe: bool,
-) -> (bool, Option<SearchReconciliationObservation>) {
-    let mut observation = observe.then(SearchReconciliationObservation::new);
-    let succeeded = reconcile_rollout_from_file(
-        ctx,
-        rollout_path,
-        default_provider,
-        Some(archived),
-        /*populate_cache*/ true,
-        expected_id,
-        &mut observation,
-    )
-    .await;
-    if let Some(observation) = observation.as_mut() {
-        observation.end_phase();
-    }
-    (succeeded, observation)
-}
-
-async fn reconcile_rollout_from_file(
-    ctx: &codex_state::StateRuntime,
-    rollout_path: &Path,
-    default_provider: &str,
-    archived_only: Option<bool>,
-    populate_cache: bool,
-    expected_id: Option<ThreadId>,
-    observation: &mut Option<SearchReconciliationObservation>,
 ) -> bool {
     let (Ok(expected), Ok(source_version)) = (
         metadata::expected_thread_metadata_for_rollout(ctx, rollout_path).await,
@@ -754,111 +628,63 @@ async fn reconcile_rollout_from_file(
     ) else {
         return false;
     };
-    SearchReconciliationObservation::advance(observation);
-    let (outcome, cache_hit) =
-        match metadata::extract_metadata_from_rollout_with_cache_status(
-            rollout_path,
-            default_provider,
-            populate_cache,
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                warn!(
-                    "state db reconcile_rollout extraction failed {}: {err}",
-                    rollout_path.display()
-                );
-                return false;
-            }
-        };
-    if let Some(observation) = observation.as_mut() {
-        observation.cache_hit = cache_hit;
-        observation.metadata_id = Some(outcome.metadata.id);
-    }
-    SearchReconciliationObservation::advance(observation);
-    if expected_id.is_some_and(|id| id != outcome.metadata.id) {
-        // Path identity changed after search admission. Never reconcile this
-        // row into a lane belonging to a different canonical thread.
-        return false;
-    }
-    let parent_thread_id = outcome.parent_thread_id;
-    let mut metadata = outcome.metadata;
-    metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
-    let mut already_current = false;
-    if let (Some(_), Some(archived), Some(expected)) = (expected_id, archived_only, expected.as_ref())
-        && ctx.can_observe_current_search_candidate(
-            &metadata,
-            expected,
-            &source_version.0,
-            archived,
-        )
-    {
-        // Re-resolve the physical path (including compression transitions) and
-        // check the catalog again after extraction. Any uncertainty uses the
-        // normal writer-fenced reconciliation, not a cached page result.
-        already_current = source_version.2.is_some()
-            && ctx.get_thread(metadata.id).await.is_ok_and(|current| current.as_ref() == Some(expected))
-            && metadata::rollout_source_version(rollout_path)
-                .await
-                .is_ok_and(|latest| latest == source_version);
-    }
-    if let Some(observation) = observation.as_mut() {
-        observation.already_current = already_current;
-    }
-    if already_current {
-        SearchReconciliationObservation::advance(observation);
-        SearchReconciliationObservation::advance(observation);
-        SearchReconciliationObservation::advance(observation);
-    } else {
-        if let Ok(Some(existing_metadata)) = ctx.get_thread(metadata.id).await {
-            metadata.prefer_existing_git_info(&existing_metadata);
-            metadata.prefer_existing_explicit_title(&existing_metadata);
-        }
-        match archived_only {
-            Some(true) if metadata.archived_at.is_none() => {
-                metadata.archived_at = Some(metadata.updated_at);
-            }
-            Some(false) => {
-                metadata.archived_at = None;
-            }
-            Some(true) | None => {}
-        }
-        SearchReconciliationObservation::advance(observation);
-        let reconciled = match metadata::prepare_request_source_fence(source_version).await {
-            Ok(source_fence) => ctx
-                .reconcile_thread_metadata(&metadata, expected.as_ref(), source_fence)
-                .await,
-            Err(error) => Err(error),
-        };
-        if let Err(err) = reconciled {
+    let outcome = match metadata::extract_metadata_from_rollout(rollout_path).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
             warn!(
-                "state db reconcile_rollout upsert failed {}: {err}",
+                "state db reconcile_rollout extraction failed {}: {err}",
                 rollout_path.display()
             );
             return false;
         }
-        SearchReconciliationObservation::advance(observation);
-        if let Err(error) = ctx
-            .patch_existing_thread_metadata(metadata.id, |current| {
-                let Some(physical_path) = crate::compression::existing_rollout_path_blocking(rollout_path) else {
-                    return;
-                };
-                current.rollout_path = physical_path;
-                match archived_only {
-                    Some(true) if current.archived_at.is_none() => {
-                        current.archived_at = Some(metadata.updated_at)
-                    }
-                    Some(false) => current.archived_at = None,
-                    _ => {}
-                }
-            })
-            .await
-        {
-            warn!(%error, "rollout location reconciliation remains pending");
-            return false;
+    };
+    let parent_thread_id = outcome.parent_thread_id;
+    let mut metadata = outcome.metadata;
+    metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
+    if let Ok(Some(existing_metadata)) = ctx.get_thread(metadata.id).await {
+        metadata.prefer_existing_git_info(&existing_metadata);
+        metadata.prefer_existing_explicit_title(&existing_metadata);
+    }
+    match archived_only {
+        Some(true) if metadata.archived_at.is_none() => {
+            metadata.archived_at = Some(metadata.updated_at);
         }
-        SearchReconciliationObservation::advance(observation);
+        Some(false) => {
+            metadata.archived_at = None;
+        }
+        Some(true) | None => {}
+    }
+    let reconciled = match metadata::prepare_request_source_fence(source_version).await {
+        Ok(source_fence) => ctx
+            .reconcile_thread_metadata(&metadata, expected.as_ref(), source_fence)
+            .await,
+        Err(error) => Err(error),
+    };
+    if let Err(err) = reconciled {
+        warn!(
+            "state db reconcile_rollout upsert failed {}: {err}",
+            rollout_path.display()
+        );
+        return false;
+    }
+    if let Err(error) = ctx
+        .patch_existing_thread_metadata(metadata.id, |current| {
+            let Some(physical_path) = crate::compression::existing_rollout_path_blocking(rollout_path) else {
+                return;
+            };
+            current.rollout_path = physical_path;
+            match archived_only {
+                Some(true) if current.archived_at.is_none() => {
+                    current.archived_at = Some(metadata.updated_at)
+                }
+                Some(false) => current.archived_at = None,
+                _ => {}
+            }
+        })
+        .await
+    {
+        warn!(%error, "rollout location reconciliation remains pending");
+        return false;
     }
     if let Some(parent_thread_id) = parent_thread_id
         && let Err(err) = ctx
@@ -871,7 +697,6 @@ async fn reconcile_rollout_from_file(
         );
         return false;
     }
-    SearchReconciliationObservation::advance(observation);
     true
 }
 
@@ -942,82 +767,5 @@ pub async fn read_repair_rollout_path(
     if !saw_existing_metadata {
         warn!("state db discrepancy during read_repair_rollout_path: upsert_needed (slow path)");
     }
-    // Full extraction below reads SessionMeta and owns provider resolution; a
-    // separate metadata-line read would traverse the rollout twice.
-    reconcile_rollout(
-        Some(ctx),
-        rollout_path,
-        /*default_provider*/ "",
-        /*builder*/ None,
-        &[],
-        archived_only,
-    )
-    .await;
+    reconcile_rollout(ctx, rollout_path, archived_only).await;
 }
-
-/// Apply rollout items incrementally to SQLite.
-#[allow(clippy::too_many_arguments)]
-pub async fn apply_rollout_items(
-    context: Option<&codex_state::StateRuntime>,
-    rollout_path: &Path,
-    default_provider: &str,
-    builder: Option<&ThreadMetadataBuilder>,
-    items: &[RolloutItem],
-    stage: &str,
-    updated_at_override: Option<DateTime<Utc>>,
-) -> bool {
-    let Some(ctx) = context else {
-        return false;
-    };
-    let mut builder = match builder {
-        Some(builder) => builder.clone(),
-        None => match metadata::builder_from_items(items, rollout_path) {
-            Some(builder) => builder,
-            None => {
-                warn!(
-                    "state db apply_rollout_items missing builder during {stage}: {}",
-                    rollout_path.display()
-                );
-                warn!("state db discrepancy during apply_rollout_items: {stage}, missing_builder");
-                return false;
-            }
-        },
-    };
-    if builder.model_provider.is_none() {
-        builder.model_provider = Some(default_provider.to_string());
-    }
-    builder.rollout_path = rollout_path.to_path_buf();
-    builder.cwd = normalize_cwd_for_state_db(&builder.cwd);
-    if let Err(err) = ctx
-        .apply_rollout_items(&builder, items, updated_at_override)
-        .await
-    {
-        warn!(
-            "state db apply_rollout_items failed during {stage} for {}: {err}",
-            rollout_path.display()
-        );
-        return false;
-    }
-    true
-}
-
-pub async fn touch_thread_updated_at(
-    context: Option<&codex_state::StateRuntime>,
-    thread_id: Option<ThreadId>,
-    updated_at: DateTime<Utc>,
-    stage: &str,
-) -> bool {
-    let Some(ctx) = context else {
-        return false;
-    };
-    let Some(thread_id) = thread_id else {
-        return false;
-    };
-    ctx.touch_thread_updated_at(thread_id, updated_at)
-        .await
-        .unwrap_or_else(|err| {
-            warn!("state db touch_thread_updated_at failed during {stage} for {thread_id}: {err}");
-            false
-        })
-}
-

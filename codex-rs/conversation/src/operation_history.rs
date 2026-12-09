@@ -283,7 +283,8 @@ impl OperationAttempts {
             let [handle] = owner.live_operations.as_slice() else {
                 continue;
             };
-            if handle.tool == "write_stdin" && digest(handle.arguments.clone()) == receipt.handle_digest {
+            if handle.process_interaction_arguments().is_some()
+                && digest(handle.arguments.clone()) == receipt.handle_digest {
                 matching.push(position);
             }
         }
@@ -632,7 +633,7 @@ impl OperationAttempt {
                 && failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::NotStarted
                 && failure.effects == codex_protocol::tool_failure::ToolEffectsState::None
                 && !failure.live_operations.is_empty()
-                && failure.live_operations.iter().all(|handle| handle.tool == "write_stdin");
+                && failure.live_operations.iter().all(|handle| handle.process_interaction_arguments().is_some());
             // These admission refusals do not duplicate a launch. This is not
             // permission to skip current gates.
             !admission_refused && !managed_build_refused
@@ -708,10 +709,14 @@ impl OperationAttempt {
         // Repeating an owner-issued continuation is recovery, not a replacement
         // launch. Compare the verified handle's arguments, not diagnostic text.
         if owner.live_operations.iter().any(|handle| {
-            self.strategy.to_string() == handle.tool
-                && self.parameters.as_ref().is_some_and(|parameters| {
-                    parameters["kind"] == "function" && parameters["arguments"] == handle.arguments
-                })
+            let arguments = if self.strategy.namespace.is_none() && self.strategy.name == "write_stdin" {
+                handle.process_interaction_arguments()
+            } else {
+                (self.strategy.to_string() == handle.tool).then_some(&handle.arguments)
+            };
+            arguments.is_some_and(|arguments| self.parameters.as_ref().is_some_and(|parameters| {
+                parameters["kind"] == "function" && &parameters["arguments"] == arguments
+            }))
         }) {
             return None;
         }

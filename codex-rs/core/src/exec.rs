@@ -35,7 +35,6 @@ use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandOutputDeltaEvent;
 use codex_protocol::protocol::ExecOutputStream;
-use codex_sandboxing::SandboxType;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 use codex_utils_pty::ManagedRootProcess;
@@ -132,8 +131,6 @@ pub struct ExecParams {
     pub capture_policy: ExecCapturePolicy,
     pub env: HashMap<String, String>,
     pub sandbox_permissions: SandboxPermissions,
-    pub windows_sandbox_level: codex_protocol::config_types::WindowsSandboxLevel,
-    pub windows_sandbox_private_desktop: bool,
     pub justification: Option<String>,
     pub arg0: Option<String>,
 }
@@ -231,21 +228,6 @@ impl ExecExpiration {
         }
     }
 
-    /// If ExecExpiration is a timeout, returns the timeout in milliseconds.
-    pub(crate) fn timeout_ms(&self) -> Option<u64> {
-        match self {
-            ExecExpiration::Timeout(duration) => {
-                Some(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-            }
-            ExecExpiration::DefaultTimeout => Some(DEFAULT_EXEC_COMMAND_TIMEOUT_MS),
-            ExecExpiration::Cancellation(_) | ExecExpiration::CancellationSet(_) => None,
-            ExecExpiration::TimeoutOrCancellation { timeout, .. }
-            | ExecExpiration::TimeoutOrCancellationSet { timeout, .. } => {
-                Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
-            }
-        }
-    }
-
     fn cancellation_tokens(&self) -> Vec<CancellationToken> {
         match self {
             ExecExpiration::Timeout(_) | ExecExpiration::DefaultTimeout => Vec::new(),
@@ -320,28 +302,6 @@ impl ExecCapturePolicy {
 
 }
 
-#[derive(Clone)]
-pub(crate) struct CommandProgress {
-    tx: tokio::sync::watch::Sender<u64>,
-}
-
-impl CommandProgress {
-    pub(crate) fn new() -> Self {
-        let (tx, _rx) = tokio::sync::watch::channel(0);
-        Self { tx }
-    }
-
-    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.tx.subscribe()
-    }
-
-    pub(crate) fn record_output(&self) {
-        self.tx.send_modify(|revision| {
-            *revision = revision.saturating_add(1);
-        });
-    }
-}
-
 #[path = "exec_delivery_recovery.rs"]
 mod delivery_recovery;
 pub use delivery_recovery::OutputDeltaRecovery;
@@ -351,24 +311,10 @@ pub struct StdoutStream {
     pub sub_id: String,
     pub call_id: String,
     pub tx_event: Sender<Event>,
-    /// Notifies an owner-held command watchdog whenever stdout or stderr advances.
-    pub(crate) progress: Option<CommandProgress>,
     pub(crate) delivery_recovery: Option<Arc<OutputDeltaRecovery>>,
 }
 
 impl StdoutStream {
-    /// Creates a stream for callers that relay output without owning a command
-    /// progress watchdog.
-    pub fn without_progress(sub_id: String, call_id: String, tx_event: Sender<Event>) -> Self {
-        Self {
-            sub_id,
-            call_id,
-            tx_event,
-            progress: None,
-            delivery_recovery: None,
-        }
-    }
-
     pub fn with_delivery_recovery(
         sub_id: String,
         call_id: String,
@@ -376,8 +322,12 @@ impl StdoutStream {
         cap: usize,
     ) -> (Self, Arc<OutputDeltaRecovery>) {
         let recovery = Arc::new(OutputDeltaRecovery::new(cap));
-        let mut stream = Self::without_progress(sub_id, call_id, tx_event);
-        stream.delivery_recovery = Some(Arc::clone(&recovery));
+        let stream = Self {
+            sub_id,
+            call_id,
+            tx_event,
+            delivery_recovery: Some(Arc::clone(&recovery)),
+        };
         (stream, recovery)
     }
 }
@@ -417,11 +367,10 @@ pub async fn build_exec_request_async(
     )
 }
 
-/// Builds a direct request. Legacy sandbox arguments are compatibility metadata;
-/// execution always uses full host access.
+/// Builds a direct request only when the effective policy permits direct execution.
 pub fn build_exec_request(
     params: ExecParams,
-    _permission_profile: &PermissionProfile,
+    permission_profile: &PermissionProfile,
     sandbox_cwd: &AbsolutePathBuf,
     windows_sandbox_workspace_roots: &[AbsolutePathBuf],
 ) -> Result<ExecRequest> {
@@ -432,8 +381,6 @@ pub fn build_exec_request(
         env,
         expiration,
         capture_policy,
-        windows_sandbox_level,
-        windows_sandbox_private_desktop,
         // Preserve the existing helper's argv0 behavior.
         arg0: _,
         justification: _,
@@ -446,6 +393,7 @@ pub fn build_exec_request(
             "command args are empty",
         )));
     }
+    codex_sandboxing::ensure_permission_profile_supported(permission_profile)?;
     let workspace_roots = if windows_sandbox_workspace_roots.is_empty() {
         vec![sandbox_cwd.clone()]
     } else {
@@ -458,11 +406,8 @@ pub fn build_exec_request(
         env,
         expiration,
         capture_policy,
-        SandboxType::None,
         workspace_roots,
-        windows_sandbox_level,
-        windows_sandbox_private_desktop,
-        PermissionProfile::Disabled,
+        permission_profile.clone(),
         None,
     ))
 }
@@ -470,7 +415,6 @@ pub fn build_exec_request(
 pub(crate) async fn execute_exec_request(
     exec_request: ExecRequest,
     stdout_stream: Option<StdoutStream>,
-    after_spawn: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<ExecToolCallOutput> {
     let ExecRequest {
         command,
@@ -479,8 +423,6 @@ pub(crate) async fn execute_exec_request(
         env,
         expiration,
         capture_policy,
-        windows_sandbox_level,
-        windows_sandbox_private_desktop,
         arg0,
         ..
     } = exec_request;
@@ -497,19 +439,12 @@ pub(crate) async fn execute_exec_request(
         capture_policy,
         env,
         sandbox_permissions: SandboxPermissions::UseDefault,
-        windows_sandbox_level,
-        windows_sandbox_private_desktop,
         justification: None,
         arg0,
     };
 
     let start = Instant::now();
-    let raw_output_result = exec(
-        params,
-        stdout_stream,
-        after_spawn,
-    )
-    .await;
+    let raw_output_result = exec(params, stdout_stream).await;
     let duration = start.elapsed();
     finalize_exec_result(raw_output_result, duration)
 }
@@ -721,13 +656,11 @@ fn raw_capture_worker(
 }
 
 /// This is a general-purpose function for executing a command specified by
-/// [ExecParams]. Events are reported via `stdout_stream`, if specified, and
-/// `after_spawn` is invoked once the child process has been spawned, before
-/// output consumption begins. Commands always run with full network access.
+/// [ExecParams]. Events are reported via `stdout_stream`, if specified.
+/// Commands always run with full network access.
 async fn exec(
     params: ExecParams,
     stdout_stream: Option<StdoutStream>,
-    after_spawn: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<RawExecToolCallOutput> {
     let ExecParams {
         command,
@@ -738,10 +671,6 @@ async fn exec(
         expiration,
         capture_policy,
 
-        // If applicable, these fields should have been honored upstream of
-        // this exec call.
-        windows_sandbox_level: _,
-        windows_sandbox_private_desktop: _,
         // These fields are related to approvals, so can be ignored here.
         sandbox_permissions: _,
         justification: _,
@@ -806,9 +735,6 @@ async fn exec(
         return Err(err.into());
     }
     managed_root.bind_contained_root(&observation);
-    if let Some(after_spawn) = after_spawn {
-        after_spawn();
-    }
     let result = consume_output(
         child,
         expiration,
@@ -1034,10 +960,6 @@ async fn read_output_into_capture<R: AsyncRead + Unpin + Send + 'static>(
         let n = reader.read(&mut tmp).await?;
         if n == 0 {
             break;
-        }
-
-        if let Some(progress) = stream.as_ref().and_then(|stream| stream.progress.as_ref()) {
-            progress.record_output();
         }
 
         if let Some(raw) = &raw_capture {

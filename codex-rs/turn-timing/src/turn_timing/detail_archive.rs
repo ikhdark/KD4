@@ -852,7 +852,6 @@ impl TurnTimingState {
     pub async fn retain_overflow_details(
         &self,
         timing: &mut codex_protocol::protocol::TurnTiming,
-        ephemeral: bool,
     ) {
         let skipped = self.missed_process_wait_attributions.load(Ordering::Acquire)
             & !PROCESS_WAIT_ATTRIBUTION_SEALED;
@@ -877,7 +876,7 @@ impl TurnTimingState {
                 ),
             )
         };
-        let (tools, model) = tokio::join!(tools.receipt(ephemeral), model.receipt(ephemeral));
+        let (tools, model) = tokio::join!(tools.receipt(), model.receipt());
         for (key, receipt) in [("toolTimingOverflow", tools), ("modelTimingOverflow", model)] {
             if let Some(receipt) = receipt {
                 timing.measurement_evidence.get_or_insert_with(|| json!({"schemaVersion":1}))[key] =
@@ -908,13 +907,12 @@ impl SealedArchive {
         }
     }
 
-    async fn receipt(self, ephemeral: bool) -> Option<Value> {
+    async fn receipt(self) -> Option<Value> {
         let Self { observation, expected, owner_thread_id, family, unrecorded_calls } = self;
         if expected == 0 {
             return (unrecorded_calls > 0).then(|| json!({
                 "schema_version": 1, "format": family.format(),
                 "complete": false, "capture_bound": owner_thread_id.is_some(),
-                "ephemeral": ephemeral,
                 "reason": "overflow calls have no recorded journal events",
                 "unrecorded_calls": unrecorded_calls,
             }));
@@ -947,7 +945,7 @@ impl SealedArchive {
         };
         let mut receipt = json!({
             "schema_version": 1, "format": family.format(),
-            "complete": false, "capture_bound": owner_thread_id.is_some(), "ephemeral": ephemeral,
+            "complete": false, "capture_bound": owner_thread_id.is_some(),
             "expected_records": expected,
             "reason": reason.unwrap_or("archive finalization worker failed"),
         });

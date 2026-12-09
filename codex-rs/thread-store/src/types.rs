@@ -13,11 +13,9 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::DiagnosticOrigins;
 use codex_protocol::protocol::GitInfo;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionSource;
 pub use codex_protocol::protocol::SortDirection;
-use codex_protocol::protocol::ThreadHistoryMode;
 pub use codex_protocol::protocol::ThreadRelationFilter;
 pub use codex_protocol::protocol::ThreadSortKey;
 use codex_protocol::protocol::ThreadSource;
@@ -57,8 +55,6 @@ pub struct ThreadPersistenceMetadata {
     ///
     /// `None` means the thread has no filesystem/environment context.
     pub cwd: Option<PathBuf>,
-    /// Model provider associated with the thread.
-    pub model_provider: String,
 }
 
 /// Extra configuration fields for a thread.
@@ -91,10 +87,6 @@ pub struct CreateThreadParams {
     /// Environment-qualified capability roots selected for this thread.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_capability_roots: Vec<SelectedCapabilityRoot>,
-    /// Multi-agent runtime selected when the thread was created.
-    pub multi_agent_version: Option<MultiAgentVersion>,
-    /// Persisted thread history contract selected when the thread was created.
-    pub history_mode: ThreadHistoryMode,
     /// Initial context-window identity captured when the thread was created.
     pub initial_window_id: String,
     /// Metadata captured for the newly created thread.
@@ -114,20 +106,6 @@ pub struct ResumeThreadParams {
     pub include_archived: bool,
     /// Metadata for future writes appended to the resumed live thread.
     pub metadata: ThreadPersistenceMetadata,
-}
-
-pub(crate) fn canonical_history_mode_from_rollout_items(
-    items: &[RolloutItem],
-) -> ThreadHistoryMode {
-    // Forked rollouts keep copied source SessionMeta items after the new thread's
-    // canonical SessionMeta, so the thread contract comes from the first one.
-    items
-        .iter()
-        .find_map(|item| match item {
-            RolloutItem::SessionMeta(meta_line) => Some(meta_line.meta.history_mode),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 /// Parameters for appending rollout items to a live thread.
@@ -185,31 +163,9 @@ pub struct ReadThreadByRolloutPathParams {
     pub include_history: bool,
 }
 
-/// Storage selection policy for local thread listings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ThreadListStorageMode {
-    /// Prefer SQLite only with proven current source coverage. Without a durable
-    /// coverage watermark, use canonical JSONL scan-and-repair for new listings.
-    /// Existing bound cursors and DB-owned relationship/project filters retain
-    /// their selected backend.
-    #[default]
-    PreferStateDb,
-    /// Read the current SQLite catalog, including during backfill, and surface
-    /// storage failures.
-    StateDbOnly,
-    /// Use the legacy JSONL scan-and-repair listing path.
-    ScanAndRepair,
-}
-
-/// Storage path that owns a local thread-list pagination cursor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum ThreadListStoragePath {
-    StateDb,
-    ScanAndRepair,
-}
-
 /// Parameters for listing threads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListThreadsParams {
     /// Maximum number of threads to return.
     pub page_size: usize,
@@ -221,9 +177,6 @@ pub struct ListThreadsParams {
     pub sort_direction: SortDirection,
     /// Allowed session sources. Empty means implementation default.
     pub allowed_sources: Vec<SessionSource>,
-    /// Optional model provider filter. `None` means implementation default, while an empty vector
-    /// means all providers.
-    pub model_providers: Option<Vec<String>>,
     /// Optional cwd filters. `None` means all working directories, while an empty vector matches no
     /// threads.
     pub cwd_filters: Option<Vec<PathBuf>>,
@@ -241,8 +194,6 @@ pub struct ListThreadsParams {
     pub search_term: Option<String>,
     /// Optional spawn-graph relationship filter.
     pub relation_filter: Option<ThreadRelationFilter>,
-    /// Storage selection policy for this listing request.
-    pub storage_mode: ThreadListStorageMode,
 }
 
 /// Parameters for searching thread content.
@@ -319,8 +270,6 @@ pub enum StoredTurnItemsView {
 /// Store-owned status for a persisted turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StoredTurnStatus {
-    /// Imported history with unknown source completion; not a running turn.
-    Imported,
     /// The turn completed normally.
     Completed,
     /// The turn was interrupted before normal completion.
@@ -459,7 +408,7 @@ pub struct StoredThread {
     pub preview: String,
     /// Optional user-facing thread name/title.
     pub name: Option<String>,
-    /// Model provider id associated with the thread.
+    /// Provider id recorded in thread history; empty if unknown. Never used for routing.
     pub model_provider: String,
     /// Latest observed model, if known.
     pub model: Option<String>,
@@ -482,8 +431,6 @@ pub struct StoredThread {
     pub cli_version: String,
     /// Runtime source for the thread.
     pub source: SessionSource,
-    /// Persisted thread history contract selected when this thread was created.
-    pub history_mode: ThreadHistoryMode,
     /// Optional analytics source classification for this thread.
     pub thread_source: Option<ThreadSource>,
     /// Optional random nickname for thread-spawn sub-agents.
@@ -613,7 +560,7 @@ pub struct ThreadMetadataPatch {
     pub preview: Option<String>,
     /// Best-effort title derived from history.
     pub title: Option<String>,
-    /// Model provider associated with the thread.
+    /// Recorded provider provenance, not a provider setting.
     pub model_provider: Option<String>,
     /// Latest observed model.
     pub model: Option<String>,

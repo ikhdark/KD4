@@ -1,14 +1,10 @@
 use crate::RetryAfter;
-use crate::client::HttpClient;
 use crate::error::ConnectionError;
 use crate::error::TransportError;
 use crate::request::Request;
-use crate::request::RequestBody;
 use crate::request::Response;
 use bytes::Bytes;
 use futures::StreamExt;
-use futures::stream::BoxStream;
-use http::HeaderMap;
 use http::StatusCode;
 use http::header::IF_NONE_MATCH;
 use std::sync::Arc;
@@ -16,11 +12,6 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 use tokio::time::Instant as TokioInstant;
-use tracing::Level;
-use tracing::enabled;
-use tracing::trace;
-
-pub type ByteStream = BoxStream<'static, Result<Bytes, TransportError>>;
 
 const ERROR_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -405,12 +396,6 @@ pub async fn collect_error_body(
     ))
 }
 
-pub struct StreamResponse {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    pub bytes: ByteStream,
-}
-
 async fn collect_success_body(
     stream: impl futures::Stream<Item = Result<Bytes, reqwest::Error>>,
     limit: usize,
@@ -454,116 +439,26 @@ pub trait HttpTransport: Send + Sync {
         }
     }
 
-    fn stream(
-        &self,
-        req: Request,
-    ) -> impl std::future::Future<Output = Result<StreamResponse, TransportError>> + Send;
-
-    /// The outer result reports expiry before headers; implementations that
-    /// collect error diagnostics must stop that deadline at header receipt.
-    fn stream_with_header_timeout(
-        &self,
-        req: Request,
-        timeout: std::time::Duration,
-    ) -> impl std::future::Future<Output = Result<Result<StreamResponse, TransportError>, tokio::time::error::Elapsed>> + Send {
-        tokio::time::timeout(timeout, self.stream(req))
-    }
-
-    /// Observe whether a timeout could have happened after dispatch began.
-    /// Transports without a narrower boundary must conservatively mark entry.
-    fn stream_with_header_timeout_and_dispatch_observation(
-        &self,
-        req: Request,
-        timeout: Duration,
-        observed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> impl std::future::Future<Output = Result<Result<StreamResponse, TransportError>, tokio::time::error::Elapsed>> + Send {
-        async move {
-            observed.store(true, std::sync::atomic::Ordering::Relaxed);
-            self.stream_with_header_timeout(req, timeout).await
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
 pub struct ReqwestTransport {
-    client: TransportClient,
-}
-
-#[derive(Clone, Debug)]
-enum TransportClient {
-    Fixed(HttpClient),
-    Routed(Box<crate::RouteAwareClientPool>),
+    client: crate::RouteAwareClientPool,
 }
 
 impl ReqwestTransport {
-    async fn finish_stream_response(
-        url: String,
-        resp: crate::HttpResponse,
-    ) -> Result<StreamResponse, TransportError> {
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        if !status.is_success() {
-            let retry_after = RetryAfter::from_headers(&headers);
-            let body = collect_error_body(resp.bytes_stream()).await;
-            return Err(TransportError::Http {
-                status,
-                url: Some(url),
-                headers: Some(headers),
-                body,
-                retry_after,
-            });
-        }
-        let stream = resp
-            .bytes_stream()
-            .map({
-                // Only this body retains its initiating observer. Pooled sockets
-                // and driver tasks hold weak references and cannot retain turns.
-                let observer = TRANSPORT_TIMING.try_with(|context| context.connector_observer.clone()).ok().flatten();
-                move |result| {
-                    let _keep_until_body_drop = &observer;
-                    result.map_err(Self::map_error)
-                }
-            });
-        Ok(StreamResponse {
-            status,
-            headers,
-            bytes: Box::pin(stream),
-        })
-    }
-
-    pub fn new(client: reqwest::Client) -> Self {
-        Self {
-            client: TransportClient::Fixed(HttpClient::new(client)),
-        }
-    }
-
-    pub fn from_http_client(client: HttpClient) -> Self {
-        Self {
-            client: TransportClient::Fixed(client),
-        }
-    }
-
     /// Keeps route selection at dispatch, including each redirect hop.
     pub fn from_client_pool(pool: crate::RouteAwareClientPool) -> Self {
-        Self {
-            client: TransportClient::Routed(Box::new(pool)),
-        }
+        Self { client: pool }
     }
 
     async fn send(
         &self,
         req: Request,
-        header_deadline: Option<TokioInstant>,
     ) -> Result<crate::HttpResponse, TransportError> {
-        let timeout = req.timeout.or_else(|| match &self.client {
-            TransportClient::Fixed(_) => None,
-            TransportClient::Routed(pool) => pool.configured_timeout(),
-        });
+        let timeout = req.timeout.or_else(|| self.client.configured_timeout());
         let deadline = timeout.and_then(|timeout| TokioInstant::now().checked_add(timeout));
-        let request_preparation_deadline =
-            deadline.filter(|request| header_deadline.is_none_or(|header| *request < header));
-        let preparation_deadline = request_preparation_deadline.or(header_deadline);
-        let expired = || preparation_deadline.is_some_and(|cutoff| TokioInstant::now() >= cutoff);
+        let expired = || deadline.is_some_and(|cutoff| TokioInstant::now() >= cutoff);
         let prepare = async {
             // Tokio's timer polls this future first, including on expiry.
             if expired() {
@@ -575,7 +470,7 @@ impl ReqwestTransport {
                 .map_err(TransportError::Build);
             (!expired()).then_some(prepared)
         };
-        let prepared = match request_preparation_deadline {
+        let prepared = match deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, prepare)
                 .await
                 .ok()
@@ -584,78 +479,44 @@ impl ReqwestTransport {
         };
         let (method, url, prepared) = match prepared {
             Some(prepared) => prepared?,
-            // The header-only timer is outside send; preserve its distinct
-            // Elapsed error instead of returning a whole-request timeout.
-            None if request_preparation_deadline.is_none() => return std::future::pending().await,
             None => return Err(TransportError::Timeout),
         };
 
         let start = Instant::now();
-        let response = match &self.client {
-            TransportClient::Fixed(client) => {
-                let mut builder = client.request(method, &url).headers(prepared.headers);
-                if let Some(timeout) = timeout {
-                    builder = builder.timeout(timeout);
+        let mut builder = self.client.request(method, url).headers(prepared.headers);
+        if let Some(timeout) = timeout {
+            builder = builder.timeout(timeout);
+        }
+        if let Some(deadline) = deadline {
+            builder = builder.deadline(deadline);
+        }
+        if let Some(body) = prepared.body {
+            builder = builder.body(body);
+        }
+        let mut initial_request_not_sent = false;
+        let response = builder
+            .send_tracking_initial_connect(None, &mut initial_request_not_sent)
+            .await;
+        let response = response.map_err(|error| match error {
+                crate::RouteAwareRequestError::Request(error) => {
+                    Self::map_error_with_initial_connect(error, initial_request_not_sent)
                 }
-                if let Some(body) = prepared.body {
-                    builder = builder.body(body);
+                crate::RouteAwareRequestError::Timeout => TransportError::Timeout,
+                crate::RouteAwareRequestError::Route(crate::RouteAwareClientPoolError::Resolve(error)) => {
+                    TransportError::Build(error.to_string())
                 }
-                builder
-                    .send_admitted(deadline)
-                    .await
-                    .map_err(|error| match error {
-                        crate::RouteAwareRequestError::Request(error) => Self::map_error(error),
-                        crate::RouteAwareRequestError::Timeout => TransportError::Timeout,
-                        crate::RouteAwareRequestError::Build(error) => TransportError::Build(error),
-                        error => TransportError::Build(format!(
-                            "HTTP routing failed: {}",
-                            error.safe_category()
-                        )),
-                    })?
-            }
-            TransportClient::Routed(pool) => {
-                let mut builder = pool.request(method, url).headers(prepared.headers);
-                if let Some(timeout) = timeout {
-                    builder = builder.timeout(timeout);
-                }
-                if let Some(deadline) = deadline {
-                    builder = builder.deadline(deadline);
-                }
-                if let Some(body) = prepared.body {
-                    builder = builder.body(body);
-                }
-                let mut initial_request_not_sent = false;
-                let response = builder
-                    .send_tracking_initial_connect(header_deadline, &mut initial_request_not_sent)
-                    .await;
-                // Route preparation observes this cutoff too. Keep expiry of
-                // the header budget distinct from a shorter request timeout.
-                if matches!(&response, Err(crate::RouteAwareRequestError::Timeout))
-                    && request_preparation_deadline.is_none()
-                    && expired()
-                {
-                    return std::future::pending().await;
-                }
-                response.map_err(|error| match error {
-                        crate::RouteAwareRequestError::Request(error) => {
-                            Self::map_error_with_initial_connect(error, initial_request_not_sent)
-                        }
-                        crate::RouteAwareRequestError::Timeout => TransportError::Timeout,
-                        error => TransportError::Build(format!(
-                            "HTTP routing failed: {}",
-                            error.safe_category()
-                        )),
-                    })?
-            }
-        };
+                error => TransportError::Build(format!(
+                    "HTTP routing failed: {}",
+                    error.safe_category()
+                )),
+            })?;
         // Both observations refer to the final response, not an intermediate hop.
         record_response_header_time(start);
         Ok(response)
     }
 
     fn map_error(err: reqwest::Error) -> TransportError {
-        // Fixed clients may follow redirects internally, and body errors are
-        // after dispatch. Neither proves the original request was unsent.
+        // Body errors are after dispatch and cannot prove the request was unsent.
         Self::map_error_with_initial_connect(err, false)
     }
 
@@ -680,19 +541,6 @@ impl ReqwestTransport {
         }
     }
 
-    fn trace_request(&self, req: &Request) {
-        if let TransportClient::Fixed(client) = &self.client
-            && client.request_logging_enabled()
-            && enabled!(Level::TRACE)
-        {
-            trace!(
-                "{} to {}: {}",
-                req.method,
-                req.url,
-                request_body_for_trace(req)
-            );
-        }
-    }
 }
 
 /// Recognize configuration and certificate failures without treating transient
@@ -729,18 +577,6 @@ pub fn is_permanent_connection_error(mut error: &(dyn std::error::Error + 'stati
     }
 }
 
-fn request_body_for_trace(req: &Request) -> String {
-    match req.body.as_ref() {
-        Some(RequestBody::Json(_)) => "<JSON body: not yet encoded>".to_string(),
-        Some(RequestBody::EncodedJson(body)) => {
-            format!("<encoded JSON body: {} bytes>", body.as_bytes().len())
-        }
-        Some(RequestBody::Raw(body)) => format!("<raw body: {} bytes>", body.len()),
-        Some(RequestBody::InvalidJson(_)) => "<invalid JSON body>".to_string(),
-        None => String::new(),
-    }
-}
-
 impl HttpTransport for ReqwestTransport {
     async fn execute_with_dispatch_observation(
         &self,
@@ -751,12 +587,10 @@ impl HttpTransport for ReqwestTransport {
     }
 
     async fn execute(&self, req: Request) -> Result<Response, TransportError> {
-        self.trace_request(&req);
-
         let accepts_not_modified = req.headers.contains_key(IF_NONE_MATCH);
         let max_response_bytes = req.max_response_bytes;
         let url = req.url.clone();
-        let resp = self.send(req, None).await?;
+        let resp = self.send(req).await?;
         let status = resp.status();
         let headers = resp.headers().clone();
         if !(status.is_success() || status == StatusCode::NOT_MODIFIED && accepts_not_modified) {
@@ -788,43 +622,5 @@ impl HttpTransport for ReqwestTransport {
         })
     }
 
-    async fn stream_with_header_timeout_and_dispatch_observation(
-        &self,
-        req: Request,
-        timeout: Duration,
-        observed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<Result<StreamResponse, TransportError>, tokio::time::error::Elapsed> {
-        crate::dispatch::DISPATCH_ATTEMPT
-            .scope(observed, self.stream_with_header_timeout(req, timeout))
-            .await
-    }
-
-    async fn stream(&self, req: Request) -> Result<StreamResponse, TransportError> {
-        self.trace_request(&req);
-
-        let url = req.url.clone();
-        let resp = self.send(req, None).await?;
-        Self::finish_stream_response(url, resp).await
-    }
-
-    async fn stream_with_header_timeout(
-        &self,
-        req: Request,
-        timeout: std::time::Duration,
-    ) -> Result<Result<StreamResponse, TransportError>, tokio::time::error::Elapsed> {
-        self.trace_request(&req);
-        let url = req.url.clone();
-        // Route selection, redirects and dispatch are bounded until headers.
-        // Once received, status/advice survive the independent diagnostic wait.
-        let response = match TokioInstant::now().checked_add(timeout) {
-            Some(deadline) => tokio::time::timeout_at(deadline, self.send(req, Some(deadline)))
-                .await?,
-            None => self.send(req, None).await,
-        };
-        Ok(match response {
-            Ok(response) => Self::finish_stream_response(url, response).await,
-            Err(error) => Err(error),
-        })
-    }
 }
 

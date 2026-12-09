@@ -6,14 +6,14 @@
   Object.defineProperty(globalThis, "command_scope", {
     value: function command_scope(defaults) {
       if (!record(defaults) || !requiredString(defaults.workdir) ||
-          Object.keys(defaults).some((key) => !["workdir", "environment_id", "env"].includes(key)) ||
-          (defaults.environment_id !== undefined && !requiredString(defaults.environment_id)) ||
+          Reflect.ownKeys(defaults).some((key) => !["workdir", "env"].includes(key)) ||
           (defaults.env !== undefined && !record(defaults.env)))
-        throw new TypeError("command_scope requires workdir, optional environment_id and optional env");
+        throw new TypeError("command_scope requires workdir and optional env");
       const scoped = { ...defaults };
       if (scoped.env !== undefined) scoped.env = { ...scoped.env };
       return (request, options) => {
-        if (!record(request)) throw new TypeError("expected exec_command arguments");
+        if (!record(request) || "environment_id" in request)
+          throw new TypeError("expected local exec_command arguments");
         return resolve_tool("exec_command")({ ...scoped, ...request }, options);
       };
     },
@@ -24,8 +24,8 @@
       if (!record(command) || !requiredString(command.program) ||
           (command.args !== undefined && (!Array.isArray(command.args) ||
             command.args.some((argument) => typeof argument !== "string"))) ||
-          ["workdir", "cmd", "script_body", "shell", "kind"].some((key) => key in command))
-        throw new TypeError("exec_glob requires program/args in the selected environment cwd");
+          ["workdir", "cmd", "script_body", "shell", "kind", "environment_id"].some((key) => key in command))
+        throw new TypeError("exec_glob requires program/args in the local session cwd");
       const request = { ...command, args: [...(command.args ?? [])] };
       if (!record(files) || !requiredString(files.path) ||
           !Array.isArray(files.include_paths) || files.include_paths.length === 0 ||
@@ -36,14 +36,15 @@
           (files.max_entries !== undefined &&
             (!Number.isInteger(files.max_entries) || files.max_entries < 1 || files.max_entries > 128)))
         throw new TypeError("exec_glob requires path, include_paths and at most 128 matching files");
-      const listing = await resolve_tool("list_files")({
-        max_entries: 128, ...files, environment_id: request.environment_id,
+      const listing = await resolve_tool("inspect_files")({
+        operation: "list", arguments: {
+          max_entries: 128, ...files,
+        },
       });
       const fail = (message) => { throw Object.assign(new Error(message), { evidence: listing }); };
       if (listing.complete !== true || listing.truncated !== false ||
           !Array.isArray(listing.errors) || listing.errors.length !== 0 ||
-          !Array.isArray(listing.entries) || typeof listing.environment_id !== "string" ||
-          (request.environment_id !== undefined && listing.environment_id !== request.environment_id))
+          !Array.isArray(listing.entries) || !requiredString(listing.environment_id))
         fail("glob expansion was incomplete; no command launched");
       if (listing.entries.length === 0)
         fail("glob matched no files; no command launched");
@@ -54,9 +55,9 @@
       // A leading @ can select a response file even in a shell-free argv.
       const paths = listing.entries.map((entry) =>
         /^[-@]/.test(entry.path) ? "./" + entry.path : entry.path).sort();
-      return resolve_tool("exec_command")({
-        ...request, environment_id: listing.environment_id, args: [...request.args, ...paths],
-      });
+      // The listing's default spellings and the command's default workdir
+      // share the local session cwd. Neither request can override it here.
+      return resolve_tool("exec_command")({ ...request, args: [...request.args, ...paths] });
     },
   });
 })();

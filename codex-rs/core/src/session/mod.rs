@@ -27,9 +27,7 @@ use crate::config::resolve_tool_suggest_config_from_layer_stack;
 use crate::context::ApprovalPromptContext;
 use crate::context::ApprovedCommandPrefixSaved;
 use crate::context::AvailableSkillsInstructions;
-use crate::context::CollaborationModeInstructions;
 use crate::context::ContextualUserFragment;
-use crate::context::MultiAgentModeInstructions;
 use crate::context::PermissionsInstructions;
 use crate::context::PersonalitySpecInstructions;
 use crate::context::SkillsUsageInstructions;
@@ -54,8 +52,6 @@ use chrono::Utc;
 use codex_analytics::AnalyticsEventsClient;
 use codex_analytics::SubAgentThreadStartedInput;
 use codex_analytics::TurnCodexErrorFact;
-use codex_config::types::AuthKeyringBackendKind;
-use codex_config::types::OAuthCredentialsStoreMode;
 use codex_context_fragments::ModelContextBudget;
 use codex_exec_server::Environment;
 use codex_exec_server::EnvironmentManager;
@@ -73,10 +69,7 @@ use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::auth_env_telemetry::collect_auth_env_telemetry;
 use codex_mcp::McpConnectionManager;
-use codex_mcp::McpResourceClient;
 use codex_mcp::McpRuntimeContext;
-use codex_mcp::codex_apps_tools_cache_key;
-use codex_models_manager::manager::RefreshStrategy;
 use codex_models_manager::manager::SharedModelsManager;
 use codex_otel::current_span_trace_id;
 use codex_otel::current_span_w3c_trace_context;
@@ -89,11 +82,9 @@ use codex_protocol::approvals::ExecPolicyAmendment;
 use codex_protocol::approvals::NetworkPolicyAmendment;
 use codex_protocol::approvals::NetworkPolicyRuleAction;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::ServiceTier;
-use codex_protocol::config_types::Settings;
-use codex_protocol::dynamic_tools::DynamicToolResponse;
+use codex_protocol::dynamic_tools::DynamicToolOutcome;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::items::EnteredReviewModeItem;
 use codex_protocol::items::TurnItem;
@@ -111,16 +102,13 @@ use codex_protocol::protocol::AcceptedAttemptProvenance;
 use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::ContextFragmentDigest;
 use codex_protocol::protocol::FileChange;
-use codex_protocol::protocol::HasLegacyEvent;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::ItemStartedEvent;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::RawResponseItemEvent;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsAppliedEvent;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_protocol::protocol::ThreadSource;
@@ -129,8 +117,6 @@ use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::TurnContextNetworkItem;
 use codex_protocol::protocol::TurnContextProvenance;
-use codex_protocol::protocol::TurnEnvironmentSelection;
-use codex_protocol::protocol::TurnEnvironmentSelections;
 use codex_protocol::protocol::W3cTraceContext;
 use codex_protocol::protocol::WorldStateItem;
 use codex_protocol::request_permissions::PermissionGrantScope;
@@ -151,10 +137,8 @@ use codex_thread_store::CreateThreadParams;
 use codex_thread_store::LiveThread;
 use codex_thread_store::LiveThreadInitGuard;
 use codex_thread_store::LocalThreadStore;
-use codex_thread_store::ReadThreadParams;
 use codex_thread_store::ResumeThreadParams;
 use codex_thread_store::ThreadPersistenceMetadata;
-use codex_thread_store::ThreadStore;
 use codex_utils_path_uri::PathUri;
 use futures::future::BoxFuture;
 use futures::future::Shared;
@@ -218,12 +202,13 @@ use codex_config::CONFIG_TOML_FILE;
 use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStackOrdering;
 use codex_config::types::McpServerConfig;
-use codex_model_provider_info::ModelProviderInfo;
+use codex_model_provider::create_model_provider;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
+use codex_model_provider_info::OPENAI_PROVIDER_NAME;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 
 mod approved_plan;
-mod code_mode_warning;
 mod config_lock;
 pub(crate) mod context_window;
 mod handlers;
@@ -248,7 +233,6 @@ pub(crate) mod turn_execution;
 mod user_decision;
 mod input_receipts;
 mod world_state;
-use self::code_mode_warning::unsupported_code_mode_warning;
 use self::config_lock::export_config_lock_if_configured;
 use self::config_lock::validate_config_lock_if_configured;
 use self::handlers::submission_loop;
@@ -470,19 +454,6 @@ pub(crate) struct PreviousTurnSettings {
     pub(crate) comp_hash: Option<String>,
 }
 
-fn retarget_previous_turn_settings_for_provider(
-    previous_turn_settings: &mut Option<PreviousTurnSettings>,
-    reconstructed_provider_id: Option<&str>,
-    current_provider_id: &str,
-    current_model: &str,
-) {
-    if reconstructed_provider_id != Some(current_provider_id)
-        && let Some(settings) = previous_turn_settings.as_mut()
-    {
-        settings.model = current_model.to_string();
-    }
-}
-
 use crate::SkillsService;
 use crate::exec_policy::ExecPolicyUpdateError;
 use crate::mcp::McpManager;
@@ -506,15 +477,11 @@ use crate::turn_timing::TurnLocalPhase;
 use crate::turn_timing::TurnTimingState;
 use crate::turn_timing::record_turn_ttfm_metric;
 use crate::unified_exec::UnifiedExecProcessManager;
-use crate::windows_sandbox::WindowsSandboxLevelExt;
 use codex_core_plugins::PluginsManager;
 use codex_mcp::McpConfig;
-use codex_mcp::effective_mcp_servers;
 use codex_otel::SessionTelemetry;
 use codex_otel::THREAD_STARTED_METRIC;
-use codex_otel::TelemetryAuthMode;
 use codex_protocol::ResponseItemId;
-use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use codex_protocol::config_types::WindowsSandboxLevel;
@@ -523,8 +490,6 @@ use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
-use codex_protocol::persisted_thread_settings::PersistedThreadSettings;
-use codex_protocol::persisted_thread_settings::PersistedThreadSettingsReducer;
 use codex_protocol::protocol::ApplyPatchApprovalRequestEvent;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CodexErrorInfo;
@@ -682,7 +647,6 @@ pub struct CodexSpawnOk {
 
 pub(crate) struct CodexSpawnArgs {
     pub(crate) config: Config,
-    pub(crate) allow_provider_model_fallback: bool,
     pub(crate) user_instructions: LoadedUserInstructions,
     pub(crate) installation_id: String,
     pub(crate) auth_manager: Arc<AuthManager>,
@@ -694,7 +658,6 @@ pub(crate) struct CodexSpawnArgs {
     pub(crate) code_mode_session_provider: Arc<dyn codex_code_mode::CodeModeSessionProvider>,
     pub(crate) extensions: Arc<codex_extension_api::ExtensionRegistry<crate::config::Config>>,
     pub(crate) conversation_history: InitialHistory,
-    pub(crate) requested_history_mode: Option<ThreadHistoryMode>,
     pub(crate) session_source: SessionSource,
     pub(crate) forked_from_thread_id: Option<ThreadId>,
     pub(crate) parent_thread_id: Option<ThreadId>,
@@ -705,34 +668,12 @@ pub(crate) struct CodexSpawnArgs {
     pub(crate) metrics_service_name: Option<String>,
     pub(crate) inherited_exec_policy: Option<Arc<ExecPolicyManager>>,
     pub(crate) inherited_environments: Option<TurnEnvironmentSnapshot>,
-    pub(crate) user_shell_override: Option<shell::Shell>,
     pub(crate) parent_trace: Option<W3cTraceContext>,
-    pub(crate) environment_selections: Vec<TurnEnvironmentSelection>,
     pub(crate) thread_extension_init: ExtensionDataInit,
     pub(crate) supports_openai_form_elicitation: bool,
     pub(crate) analytics_events_client: Option<AnalyticsEventsClient>,
-    pub(crate) thread_store: Arc<dyn ThreadStore>,
+    pub(crate) thread_store: Arc<LocalThreadStore>,
     pub(crate) attestation_provider: Option<Arc<dyn AttestationProvider>>,
-    pub(crate) inherited_multi_agent_version: Option<MultiAgentVersion>,
-}
-
-pub(crate) fn resolve_multi_agent_version(
-    conversation_history: &InitialHistory,
-    inherited_multi_agent_version: Option<MultiAgentVersion>,
-) -> Option<MultiAgentVersion> {
-    if inherited_multi_agent_version == Some(MultiAgentVersion::Disabled) {
-        return Some(MultiAgentVersion::Disabled);
-    }
-
-    conversation_history
-        .get_multi_agent_version()
-        .or(inherited_multi_agent_version)
-        .or(match conversation_history {
-            InitialHistory::New | InitialHistory::Cleared => None,
-            // Threads created before runtime metadata existed join the current V2 tool surface.
-            InitialHistory::Resumed(_) | InitialHistory::Forked(_) => Some(MultiAgentVersion::V2),
-        })
-        .map(MultiAgentVersion::runtime_version)
 }
 
 pub(crate) const INITIAL_SUBMIT_ID: &str = "";
@@ -784,7 +725,6 @@ impl Codex {
     ) -> CodexResult<CodexSpawnOk> {
         let CodexSpawnArgs {
             mut config,
-            allow_provider_model_fallback,
             user_instructions,
             installation_id,
             auth_manager,
@@ -796,7 +736,6 @@ impl Codex {
             code_mode_session_provider,
             extensions,
             conversation_history,
-            requested_history_mode,
             session_source,
             forked_from_thread_id,
             parent_thread_id,
@@ -805,17 +744,14 @@ impl Codex {
             agent_control,
             dynamic_tools,
             metrics_service_name,
-            user_shell_override,
             inherited_exec_policy,
             inherited_environments,
             parent_trace: _,
-            environment_selections,
             thread_extension_init,
             supports_openai_form_elicitation,
             analytics_events_client,
             thread_store,
             attestation_provider,
-            inherited_multi_agent_version,
         } = args;
         let (tx_sub, rx_sub) = async_channel::bounded(SUBMISSION_CHANNEL_CAPACITY);
         let (tx_event, rx_event) = event_channel();
@@ -859,71 +795,25 @@ impl Codex {
             dynamic_tools
         };
         let config = Arc::new(config);
-        let refresh_strategy = if session_source.is_non_root_agent() {
-            codex_models_manager::manager::RefreshStrategy::Offline
-        } else {
-            codex_models_manager::manager::RefreshStrategy::OnlineIfUncached
-        };
-        if should_prefetch_models_before_default(config.model.is_some(), refresh_strategy)
-            && let Err(error) = models_manager
-                .list_models(refresh_strategy, config.http_client_factory())
-                .await
-        {
-            warn!(%error, "failed to prefetch model metadata before resolving the session model");
-        }
         let model = models_manager
-            .get_default_model(
-                &config.model,
-                allow_provider_model_fallback,
-                refresh_strategy,
-                config.http_client_factory(),
-            )
+            .get_default_model(&config.model, config.http_client_factory())
             .await?;
-        if allow_provider_model_fallback
-            && let Some(requested_model) = config.model.as_ref()
-            && model != *requested_model
-        {
-            info!(
-                model_provider = %config.model_provider_id,
-                requested_model,
-                fallback_model = %model,
-                "replaced unavailable requested model with provider default"
-            );
-        }
 
         // Resolve the neutral base instructions from the active model. Config overrides have
         // already been applied by the models manager. Persisted instructions describe the old
         // request and must not pin resumed threads to a stale model prompt.
         let model_info = models_manager
-            .get_model_info(model.as_str(), &config.to_models_manager_config())
-            .await;
-        let multi_agent_version =
-            resolve_multi_agent_version(&conversation_history, inherited_multi_agent_version);
-        let history_mode = conversation_history.get_history_mode(
-            requested_history_mode.unwrap_or_else(|| thread_store.default_history_mode()),
-        );
-        config
-            .validate_multi_agent_v2_config(
-                multi_agent_version
-                    .or(model_info.multi_agent_version)
-                    .unwrap_or_else(|| config.multi_agent_version_from_features()),
+            .get_model_info(
+                model.as_str(),
+                &config.to_models_manager_config(),
+                config.http_client_factory(),
             )
-            .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
+            .await?;
         let base_instructions = model_info.base_instructions.clone();
 
-        // TODO (aibrahim): Consolidate config.model and config.model_reasoning_effort into config.collaboration_mode
-        // to avoid extracting these fields separately and constructing CollaborationMode here.
-        let collaboration_mode = CollaborationMode {
-            mode: ModeKind::Default,
-            settings: Settings {
-                model: model.clone(),
-                reasoning_effort: config.model_reasoning_effort.clone(),
-                developer_instructions: None,
-            },
-        };
         let session_reasoning_effort = crate::client::request_effort_for_model(
             &model_info,
-            collaboration_mode.reasoning_effort(),
+            config.model_reasoning_effort.clone(),
         );
         let fast_mode_enabled = config.features.enabled(Feature::FastMode);
         let initial_service_tier_warning = unsupported_service_tier_warning(
@@ -946,8 +836,9 @@ impl Codex {
             });
         let inherited_validation = agent_control.inherited_validation_context.as_ref();
         let session_configuration = SessionConfiguration {
-            provider: config.model_provider.clone(),
-            collaboration_mode,
+            provider: create_model_provider(Some(Arc::clone(&auth_manager))),
+            model: model.clone(),
+            model_reasoning_effort: config.model_reasoning_effort.clone(),
             model_reasoning_summary: config.model_reasoning_summary,
             service_tier,
             validation_mode: inherited_validation
@@ -966,14 +857,10 @@ impl Codex {
             developer_instructions: config.developer_instructions.clone(),
             personality: config.personality,
             base_instructions,
-            compact_prompt: config.compact_prompt.clone(),
             approval_policy: config.permissions.approval_policy.clone(),
             permission_profile_state: session_permission_profile_state_from_config(&config)?,
-            windows_sandbox_level: WindowsSandboxLevel::from_config(&config),
-            environments: TurnEnvironmentSelections::new(
-                config.cwd.clone(),
-                environment_selections,
-            ),
+            windows_sandbox_level: WindowsSandboxLevel::Disabled,
+            cwd: config.cwd.clone(),
             workspace_roots: config.workspace_roots.clone(),
             codex_home: config.codex_home.clone(),
             thread_name: None,
@@ -982,13 +869,11 @@ impl Codex {
             app_server_client_name: None,
             app_server_client_version: None,
             session_source,
-            history_mode,
             forked_from_thread_id,
             parent_thread_id,
             thread_source,
             originator,
             dynamic_tools,
-            user_shell_override,
         };
 
         // Generate a unique ID for the lifetime of this Codex session.
@@ -998,6 +883,7 @@ impl Codex {
         let session = Box::pin(Session::new(
             session_configuration,
             session_reasoning_effort,
+            model_info,
             config.clone(),
             user_instructions,
             installation_id,
@@ -1022,7 +908,6 @@ impl Codex {
             analytics_events_client,
             thread_store,
             attestation_provider,
-            multi_agent_version,
         ))
         .await
         .map_err(|e| {
@@ -1447,14 +1332,6 @@ impl Codex {
             .map_or_else(Vec::new, |instructions| instructions.sources().collect())
     }
 
-    pub(crate) async fn thread_environment_selections(&self) -> Vec<TurnEnvironmentSelection> {
-        let state = self.session.state.lock().await;
-        state
-            .session_configuration
-            .environment_selections()
-            .to_vec()
-    }
-
     pub(crate) async fn thread_primary_environment_has_shell(&self) -> Option<bool> {
         self.session
             .services
@@ -1462,7 +1339,7 @@ impl Codex {
             .snapshot()
             .await
             .primary()
-            .map(|environment| environment.shell.is_some())
+            .map(|_| true)
     }
 
     pub(crate) fn state_db(&self) -> Option<state_integration::StateDbHandle> {
@@ -1472,17 +1349,6 @@ impl Codex {
     pub(crate) fn enabled(&self, feature: Feature) -> bool {
         self.session.enabled(feature)
     }
-}
-
-fn should_prefetch_models_before_default(
-    model_provided: bool,
-    refresh_strategy: codex_models_manager::manager::RefreshStrategy,
-) -> bool {
-    model_provided
-        && !matches!(
-            refresh_strategy,
-            codex_models_manager::manager::RefreshStrategy::Offline
-        )
 }
 
 /// Generate a core submission ID. App-server exposes submission IDs that
@@ -1580,12 +1446,10 @@ struct DelegationDispatch {
 /// Only a completed, accepted receipt can reconcile a launched delegation.
 /// Abandonment releases the attempt, not the parent's original work.
 fn delegation_settlement(task: &codex_agent_task_store::AgentTask) -> Option<String> {
-    use codex_agent_task_store::AssignmentAdmissionOrigin;
     use codex_agent_task_store::GateStatus;
 
     let receipt = task.receipt.as_ref()?;
-    let complete = task.assignment.admission_origin == AssignmentAdmissionOrigin::Typed
-        && task.current_contract_is_completed()
+    let complete = task.current_contract_is_completed()
         && task.gates.iter().all(|gate| matches!(gate.status, GateStatus::Passed | GateStatus::Waived));
     if !complete {
         return None;
@@ -1601,30 +1465,11 @@ fn delegation_settlement(task: &codex_agent_task_store::AgentTask) -> Option<Str
     ))
 }
 
-async fn thread_title_from_thread_store(
-    live_thread: Option<&LiveThread>,
-    thread_store: &Arc<dyn ThreadStore>,
-    conversation_id: ThreadId,
-) -> Option<String> {
-    let thread = match live_thread {
-        Some(live_thread) => {
-            live_thread
-                .read_thread(
-                    /*include_archived*/ true, /*include_history*/ false,
-                )
-                .await
-        }
-        None => {
-            thread_store
-                .read_thread(ReadThreadParams {
-                    thread_id: conversation_id,
-                    include_archived: true,
-                    include_history: false,
-                })
-                .await
-        }
-    }
-    .ok()?;
+async fn thread_title_from_thread_store(live_thread: &LiveThread) -> Option<String> {
+    let thread = live_thread
+        .read_thread(/*include_archived*/ true, /*include_history*/ false)
+        .await
+        .ok()?;
 
     let title = thread.name.as_deref()?.trim();
     (!title.is_empty() && thread.preview.trim() != title).then(|| title.to_string())
@@ -1757,17 +1602,15 @@ pub(crate) enum BackgroundCommandAppendReceipt {
 
 struct PreparedEventDispatch {
     terminal_source: Option<EventMsg>,
-    legacy_events: Vec<EventMsg>,
 }
 
 impl PreparedEventDispatch {
-    fn new(source: &EventMsg, show_raw_agent_reasoning: bool) -> Self {
+    fn new(source: &EventMsg) -> Self {
         let terminal_source =
             matches!(source, EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_))
                 .then(|| source.clone());
         Self {
             terminal_source,
-            legacy_events: source.as_legacy_events(show_raw_agent_reasoning),
         }
     }
 }
@@ -1788,7 +1631,6 @@ struct StartupRolloutFacts {
     mailbox_progress: Vec<InterAgentCommunication>,
     has_prior_user_turns: bool,
     last_token_info: Option<TokenUsageInfo>,
-    reconstructed_provider_id: Option<String>,
 }
 
 impl StartupRolloutFacts {
@@ -1800,11 +1642,8 @@ impl StartupRolloutFacts {
         let mut mailbox_progress = Vec::new();
         let mut prior_user_turns = PriorUserTurnTracker::default();
         let mut last_token_info = None;
-        let mut persisted_settings =
-            PersistedThreadSettingsReducer::new(PersistedThreadSettings::default());
 
         for (idx, item) in items.iter().enumerate() {
-            persisted_settings.apply_item(item);
             prior_user_turns.observe(items, idx, item);
             match item {
                 RolloutItem::EventMsg(event) => {
@@ -1815,14 +1654,6 @@ impl StartupRolloutFacts {
                         && let Some(info) = event.info.as_ref()
                     {
                         last_token_info = Some(info);
-                    }
-                }
-                RolloutItem::InterAgentCommunication(communication) => {
-                    if communication.progress.is_some() {
-                        mailbox_progress.push(communication.clone());
-                    }
-                    if let Some(id) = communication.id.as_ref() {
-                        mailbox_communication_ids.push(id.clone());
                     }
                 }
                 RolloutItem::ResponseItem(ResponseItem::AgentMessage { id: Some(id), .. }) => {
@@ -1849,7 +1680,6 @@ impl StartupRolloutFacts {
             mailbox_progress,
             has_prior_user_turns: prior_user_turns.has_prior_user_turns(),
             last_token_info: last_token_info.cloned(),
-            reconstructed_provider_id: persisted_settings.into_settings().model_provider_id,
         }
     }
 }
@@ -1875,10 +1705,6 @@ fn unfinished_turn_boundary_items(
             ) => {
                 calls.insert(call_id.as_str());
             }
-            RolloutItem::ResponseItem(ResponseItem::LocalShellCall { id, call_id, .. }) => {
-                // Match the persisted legacy output key without admitting a new call.
-                calls.extend(call_id.as_deref().or(id.as_ref().map(|id| id.as_str())));
-            }
             RolloutItem::ResponseItem(ResponseItem::ToolSearchCall {
                 call_id: Some(call_id),
                 ..
@@ -1902,10 +1728,7 @@ fn unfinished_turn_boundary_items(
     timing.counters.tool_call_count = calls.len() as u32;
     let mut items = Vec::new();
     if let Some(mut marker) = crate::tasks::unfinished_turn_history_marker(
-        crate::tasks::InterruptedTurnHistoryMarker::from_config_and_version(
-            turn_context.config.as_ref(),
-            turn_context.multi_agent_version,
-        ),
+        crate::tasks::InterruptedTurnHistoryMarker::from_config(turn_context.config.as_ref()),
         calls.len(),
         results.len(),
     ) {
@@ -2018,16 +1841,8 @@ impl Session {
         self.services.state_db.clone()
     }
 
-    pub(crate) fn live_thread_for_persistence(
-        &self,
-        operation: &str,
-    ) -> anyhow::Result<&LiveThread> {
-        self.live_thread()
-            .ok_or_else(|| anyhow::anyhow!("Session persistence is disabled; cannot {operation}."))
-    }
-
-    pub(crate) fn live_thread(&self) -> Option<&LiveThread> {
-        self.services.live_thread.as_ref()
+    pub(crate) fn live_thread(&self) -> &LiveThread {
+        &self.services.live_thread
     }
 
     /// Flush rollout writes and return the final durability-barrier result.
@@ -2083,9 +1898,7 @@ impl Session {
             &self.thread_id.to_string(),
         )
         .await?;
-        let Some(live_thread) = self.live_thread() else {
-            return Ok(());
-        };
+        let live_thread = self.live_thread();
         if durable {
             live_thread.flush_durable().await
         } else {
@@ -2150,27 +1963,22 @@ impl Session {
     }
 
     fn thread_settings_event_from_snapshot(snapshot: ThreadConfigSnapshot) -> EventMsg {
-        let cwd = snapshot.cwd().clone();
-        let sandbox_policy = snapshot.sandbox_policy();
         EventMsg::ThreadSettingsApplied(ThreadSettingsAppliedEvent {
             thread_settings: ThreadSettingsSnapshot {
                 model: snapshot.model,
-                model_provider_id: snapshot.model_provider_id,
+                model_provider_id: OPENAI_PROVIDER_ID.to_owned(),
                 service_tier: Some(snapshot.service_tier),
                 developer_instructions: Some(snapshot.developer_instructions),
                 approval_policy: snapshot.approval_policy,
                 permission_profile: snapshot.permission_profile,
                 active_permission_profile: Some(snapshot.active_permission_profile),
-                environments: Some(snapshot.environments),
                 workspace_roots: Some(snapshot.workspace_roots),
                 profile_workspace_roots: Some(snapshot.profile_workspace_roots),
-                sandbox_policy: Some(sandbox_policy),
                 windows_sandbox_level: Some(snapshot.windows_sandbox_level),
-                cwd,
+                cwd: snapshot.cwd,
                 reasoning_effort: Some(snapshot.reasoning_effort),
                 reasoning_summary: Some(snapshot.reasoning_summary),
                 personality: Some(snapshot.personality),
-                collaboration_mode: snapshot.collaboration_mode,
             },
         })
     }
@@ -2184,13 +1992,7 @@ impl Session {
     pub(crate) async fn persist_thread_settings_snapshot_if_unmaterialized(
         &self,
     ) -> std::io::Result<bool> {
-        let Some(path) = self
-            .current_rollout_path()
-            .await
-            .map_err(std::io::Error::other)?
-        else {
-            return Ok(false);
-        };
+        let path = self.current_rollout_path().await.map_err(std::io::Error::other)?;
         if codex_rollout::existing_rollout_path(&path).await.is_some() {
             return Ok(false);
         }
@@ -2199,9 +2001,7 @@ impl Session {
     }
 
     pub(crate) async fn try_ensure_rollout_materialized(&self) -> std::io::Result<()> {
-        if let Some(live_thread) = self.live_thread() {
-            live_thread.persist().await.map_err(std::io::Error::other)?;
-        }
+        self.live_thread().persist().await.map_err(std::io::Error::other)?;
         Ok(())
     }
 
@@ -2282,33 +2082,6 @@ impl Session {
         }
     }
 
-    // Merges connector IDs into the session-level explicit connector selection.
-    #[tracing::instrument(
-        level = "trace",
-        skip_all,
-        fields(connector_count = connector_ids.len())
-    )]
-    pub(crate) async fn merge_connector_selection(
-        &self,
-        connector_ids: HashSet<String>,
-    ) -> HashSet<String> {
-        let mut state = self.state.lock().await;
-        state.merge_connector_selection(connector_ids)
-    }
-
-    // Returns the connector IDs currently selected for this session.
-    pub(crate) async fn get_connector_selection(&self) -> HashSet<String> {
-        let state = self.state.lock().await;
-        state.get_connector_selection()
-    }
-
-    // Clears connector IDs that were accumulated for explicit selection.
-    pub(crate) async fn clear_connector_selection(&self) {
-        let mut state = self.state.lock().await;
-        state.clear_connector_selection();
-    }
-
-
     async fn record_initial_history_with_facts(
         &self,
         conversation_history: InitialHistory,
@@ -2324,7 +2097,6 @@ impl Session {
         };
         let has_prior_user_turns = startup_rollout_facts.has_prior_user_turns;
         let last_token_info = startup_rollout_facts.last_token_info;
-        let reconstructed_provider_id = startup_rollout_facts.reconstructed_provider_id;
         {
             let mut state = self.state.lock().await;
             state.set_next_turn_is_first(!has_prior_user_turns);
@@ -2337,7 +2109,7 @@ impl Session {
                     .await;
             }
             InitialHistory::Resumed(resumed_history) => {
-                let turn_context = self.new_default_turn().await;
+                let turn_context = self.new_default_turn().await.map_err(std::io::Error::other)?;
                 let mut rollout_items = Arc::unwrap_or_clone(resumed_history.history);
                 // The process can stop inside a turn before any completion or
                 // interruption is recorded. Append the same boundary the live
@@ -2358,11 +2130,10 @@ impl Session {
                     _ => None,
                 };
                 let previous_turn_settings = self
-                    .apply_rollout_reconstruction_with_provider(
+                    .apply_rollout_reconstruction_with_marker(
                         &turn_context,
                         &rollout_items,
                         /*invalidate_unified_exec_sessions*/ true,
-                        reconstructed_provider_id.as_deref(),
                         recovery_marker,
                     )
                     .await;
@@ -2427,7 +2198,7 @@ impl Session {
                 }
             }
             InitialHistory::Forked(mut rollout_items) => {
-                let turn_context = self.new_default_turn().await;
+                let turn_context = self.new_default_turn().await.map_err(std::io::Error::other)?;
                 for rollout_item in &mut rollout_items {
                     if let RolloutItem::ResponseItem(response_item) = rollout_item {
                         Self::assign_missing_response_item_id(response_item);
@@ -2441,13 +2212,12 @@ impl Session {
                         *info = info.for_fork();
                     }
                 }
-                self.apply_rollout_reconstruction_with_provider(
+                self.apply_rollout_reconstruction_with_marker(
                     &turn_context,
                     &rollout_items,
                     // A fork has a new process manager, not the parent's
                     // process/control ownership. Reuse cold-resume invalidation.
                     /*invalidate_unified_exec_sessions*/ true,
-                    reconstructed_provider_id.as_deref(),
                     /*recovery_marker*/ None,
                 )
                 .await;
@@ -2459,10 +2229,8 @@ impl Session {
 
                 // Persist the fork history with any missing item IDs assigned above
                 // (the store filters which rollout items are retained).
-                if !rollout_items.is_empty()
-                    && let Some(live_thread) = self.live_thread()
-                {
-                    live_thread.append_copied_items_ordered(&rollout_items, fork_origins)
+                if !rollout_items.is_empty() {
+                    self.live_thread().append_copied_items_ordered(&rollout_items, fork_origins)
                         .await
                         .map_err(std::io::Error::other)?;
                 }
@@ -2502,28 +2270,20 @@ impl Session {
         rollout_items: &[RolloutItem],
         invalidate_unified_exec_sessions: bool,
     ) -> Option<PreviousTurnSettings> {
-        let reconstructed_provider_id =
-            codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings(
-                rollout_items,
-                PersistedThreadSettings::default(),
-            )
-            .model_provider_id;
-        self.apply_rollout_reconstruction_with_provider(
+        self.apply_rollout_reconstruction_with_marker(
             turn_context,
             rollout_items,
             invalidate_unified_exec_sessions,
-            reconstructed_provider_id.as_deref(),
             /*recovery_marker*/ None,
         )
         .await
     }
 
-    async fn apply_rollout_reconstruction_with_provider(
+    async fn apply_rollout_reconstruction_with_marker(
         &self,
         turn_context: &TurnContext,
         rollout_items: &[RolloutItem],
         invalidate_unified_exec_sessions: bool,
-        reconstructed_provider_id: Option<&str>,
         recovery_marker: Option<(usize, &mut ResponseItem)>,
     ) -> Option<PreviousTurnSettings> {
         let rollout_reconstruction::RolloutReconstruction {
@@ -2531,7 +2291,7 @@ impl Session {
             reasoning_generations,
             plan,
             plan_lineage,
-            mut previous_turn_settings,
+            previous_turn_settings,
             reference_context_item,
             world_state_baseline,
             additional_context,
@@ -2543,15 +2303,6 @@ impl Session {
         } = self
             .reconstruct_history_from_rollout(turn_context, rollout_items, recovery_marker)
             .await;
-        // A prior model slug is meaningful only with the provider catalog that selected it.
-        // Preserve the old compaction hash so an incompatibility still compacts, but make that
-        // compaction use the current provider's current model.
-        retarget_previous_turn_settings_for_provider(
-            &mut previous_turn_settings,
-            reconstructed_provider_id,
-            &turn_context.config.model_provider_id,
-            &turn_context.model_info.slug,
-        );
         if invalidate_unified_exec_sessions {
             self.services
                 .unified_exec_manager
@@ -2730,8 +2481,7 @@ impl Session {
         let notify_config_contributors = !self.services.extensions.config_contributors().is_empty();
         let _refresh_guard = if notify_config_contributors || serialize_turn
             || updates.permission_profile.is_some()
-            || updates.sandbox_policy.is_some()
-            || updates.environments.is_some()
+            || updates.cwd.is_some()
             || updates.workspace_roots.is_some()
         {
             let Ok(refresh_guard) = self.configuration_update_lock.acquire().await else {
@@ -2785,13 +2535,9 @@ impl Session {
             mcp_runtime
                 .manager()
                 .set_permission_profile(updated.permission_profile());
-            // A turn that restates the selected environments (exec always sends its
-            // cwd) must not invalidate the tool router built for them at startup.
-            if updates.environments.is_some()
-                && self
-                    .services
-                    .turn_environments
-                    .update_selections(updated.environment_selections())
+            // Restating the same cwd must not invalidate the tool router.
+            if updates.cwd.is_some()
+                && self.services.turn_environments.update_cwd(updated.cwd())
             {
                 self.services.advance_planning_generation(&mut state);
             }
@@ -2963,7 +2709,7 @@ impl Session {
         let hooks = match build_hooks_for_config(
             config.as_ref(),
             self.services.plugins_manager.as_ref(),
-            environments.single_local_environment(),
+            environments.primary(),
             &session_source,
         )
         .await
@@ -2993,8 +2739,6 @@ impl Session {
             let runtime = self.services.latest_mcp_runtime();
             if invalidate_discovery {
                 runtime.manager().invalidate_caches();
-            } else {
-                runtime.manager().invalidate_resource_caches();
             }
             let previous_hooks = self.services.hooks.load();
             let hook_warnings = hooks
@@ -3226,9 +2970,8 @@ impl Session {
         ));
         // An append can have succeeded before a panic prevented live delivery. Reuse that
         // accepted outcome and do not append a contradictory recovery terminal after it.
-        let (mut msg, persist, mut persistence_error) = if recovering_publication
-            && let Some(live_thread) = self.live_thread()
-        {
+        let (mut msg, persist, mut persistence_error) = if recovering_publication {
+            let live_thread = self.live_thread();
             match tokio::time::timeout(
                 Duration::from_secs(5),
                 live_thread.terminal_event(&turn_context.sub_id, false),
@@ -3262,12 +3005,7 @@ impl Session {
         // process clock. Close/export that inventory before the same ordered
         // terminal append; never synthesize unsupported AS capabilities.
         if persist {
-            let tracker = if turn_context.collaboration_mode.mode
-                == codex_protocol::config_types::ModeKind::Default {
-                self.services.plan_store.approved_plan_tracker().await
-            } else {
-                None
-            };
+            let tracker = self.services.plan_store.approved_plan_tracker().await;
             if crate::tools::handlers::source_path_repair::benchmark_session_results().is_some()
                 && tracker.as_ref().is_some_and(|state| state["state"] == "incomplete")
                 && let EventMsg::TurnComplete(event) = &mut msg
@@ -3278,15 +3016,9 @@ impl Session {
                     codex_error_info: None,
                 });
             }
-            let diagnostic_work = if turn_context.collaboration_mode.mode
-                == codex_protocol::config_types::ModeKind::Default
-            {
-                crate::tools::handlers::source_path_repair::pending_kdr_diagnostics(
-                    turn_context.cwd().as_path(), &self.thread_id.to_string(),
-                )
-            } else {
-                None
-            };
+            let diagnostic_work = crate::tools::handlers::source_path_repair::pending_kdr_diagnostics(
+                turn_context.cwd().as_path(), &self.thread_id.to_string(),
+            );
             if let Some(work) = diagnostic_work.as_ref()
                 && let EventMsg::TurnComplete(event) = &mut msg
                 && event.error.is_none()
@@ -3363,9 +3095,8 @@ impl Session {
         // Stage the canonical terminal before the stable-storage barrier. Live
         // consumers may stop as soon as they see this event, so its persistence
         // outcome must already be known (or explicitly uncertain) at delivery.
-        if let Some(live_thread) = self.live_thread()
-            && live_thread.should_persist_event(&msg)
-        {
+        let live_thread = self.live_thread();
+        if live_thread.should_persist_event(&msg) {
             // A blocked recorder must not strand interruption or successor
             // admission. Timeout means unknown, not a successful durable write;
             // a queued recorder operation may still finish after this waiter.
@@ -3457,7 +3188,7 @@ impl Session {
     ) -> bool {
         self.finish_prepared_event_dispatch(
             turn_context,
-            PreparedEventDispatch::new(event, self.show_raw_agent_reasoning()),
+            PreparedEventDispatch::new(event),
         )
         .await
     }
@@ -3473,7 +3204,6 @@ impl Session {
             EventMsg::AgentMessageContentDelta(event) => !event.delta.is_empty(),
             EventMsg::ReasoningContentDelta(event) => !event.delta.is_empty(),
             EventMsg::ReasoningRawContentDelta(event) => self.show_raw_agent_reasoning() && !event.delta.is_empty(),
-            EventMsg::AgentMessage(event) => !event.message.is_empty(),
             EventMsg::ItemStarted(event) => match &event.item {
                 codex_protocol::items::TurnItem::AgentMessage(message) => message.content.iter().any(|part| match part {
                     codex_protocol::items::AgentMessageContent::Text { text } => !text.is_empty(),
@@ -3490,7 +3220,7 @@ impl Session {
             },
             _ => false,
         };
-        let post_dispatch = PreparedEventDispatch::new(&msg, self.show_raw_agent_reasoning());
+        let post_dispatch = PreparedEventDispatch::new(&msg);
         self.stage_terminal_dispatch_status(turn_context, &msg, post_dispatch.terminal_source.is_some())
             .await;
         let event = Event {
@@ -3517,8 +3247,7 @@ impl Session {
         msg: &EventMsg,
         is_terminal: bool,
     ) {
-        if turn_context.multi_agent_version == MultiAgentVersion::V2
-            && (is_terminal
+        if (is_terminal
                 || matches!(msg, EventMsg::Error(error) if error.affects_turn_status()))
             && let Some(binding) = turn_context.agent_task_binding.get().and_then(Option::as_ref)
         {
@@ -3543,21 +3272,12 @@ impl Session {
         turn_context: &TurnContext,
         post_dispatch: PreparedEventDispatch,
     ) -> bool {
-        let parent_notification_completed = match post_dispatch.terminal_source.as_ref() {
+        match post_dispatch.terminal_source.as_ref() {
             Some(terminal_source) => {
-                self.maybe_notify_parent_of_terminal_turn(turn_context, terminal_source)
-                    .await
+                self.maybe_notify_parent_of_terminal_turn(turn_context, terminal_source).await
             }
             None => true,
-        };
-        for legacy in post_dispatch.legacy_events {
-            let legacy_event = Event {
-                id: turn_context.sub_id.clone(),
-                msg: legacy,
-            };
-            self.send_event_raw(legacy_event).await;
         }
-        parent_notification_completed
     }
 
     async fn terminal_dispatch_status(
@@ -3614,10 +3334,6 @@ impl Session {
         turn_context: &TurnContext,
         msg: &EventMsg,
     ) -> bool {
-        if turn_context.multi_agent_version != MultiAgentVersion::V2 {
-            return true;
-        }
-
         if !matches!(msg, EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_)) {
             return true;
         }
@@ -3827,7 +3543,7 @@ impl Session {
                 .and_then(Option::as_ref)
             {
                 let summary = format!(
-                    "Automatic completion delivery to parent {parent_thread_id} failed. Read get_agent_task({{\"assignment_id\":\"{}\"}}) to recover the retained outcome; do not re-execute the child.",
+                    "Automatic completion delivery to parent {parent_thread_id} failed. Read agent_task({{\"operation\":\"get\",\"arguments\":{{\"assignment_id\":\"{}\"}}}}) to recover the retained outcome; do not re-execute the child.",
                     binding.assignment_id,
                 );
                 if let Err(error) = self
@@ -3859,8 +3575,7 @@ impl Session {
     /// Delivers an event without creating a local rollout for a thread that has not materialized.
     pub(crate) async fn send_event_raw_without_materializing_rollout(&self, event: Event) {
         let persist = match self.current_rollout_path().await {
-            Ok(Some(path)) => codex_rollout::existing_rollout_path(&path).await.is_some(),
-            Ok(None) => true,
+            Ok(path) => codex_rollout::existing_rollout_path(&path).await.is_some(),
             Err(err) => {
                 warn!("failed to check whether thread persistence is materialized: {err}");
                 true
@@ -3880,15 +3595,13 @@ impl Session {
         publication_receipt: Option<&mut Option<EventMsg>>,
     ) {
         // Rollout evidence is admitted before publication and independent of
-        // optional live-view replay and model context.
+        // model context.
         if persist && event.msg.is_rollout_diagnostic() {
             if let Err(error) = self.append_dispatch_diagnostic(&event.id, &event.msg, None).await {
                 error!("failed to queue rollout diagnostic: {error:#}");
             }
         } else if persist
-            && self
-                .live_thread()
-                .is_some_and(|live_thread| live_thread.should_persist_event(&event.msg))
+            && self.live_thread().should_persist_event(&event.msg)
         {
             let rollout_items = vec![RolloutItem::EventMsg(event.msg.clone())];
             if matches!(&event.msg, EventMsg::TurnStarted(_)) {
@@ -3901,22 +3614,13 @@ impl Session {
             } else {
                 self.persist_rollout_items(&rollout_items).await;
             }
-        } else if persist
-            && self.features.enabled(Feature::RolloutActivity)
-            && codex_rollout::is_rollout_activity_event(&event.msg)
-            && let Some(live_thread) = self.live_thread()
-            && let Err(error) = live_thread.append_activity_event_ordered(&event.msg).await
-        {
-            error!("failed to queue rollout activity event: {error:#}");
         }
         self.deliver_event_raw_with_receipt(event, publication_receipt)
             .await;
     }
 
     async fn persist_startup_diagnostics(&self) -> std::io::Result<()> {
-        let Some(live_thread) = self.live_thread() else {
-            return Ok(());
-        };
+        let live_thread = self.live_thread();
         let mut progress = self.persisted_startup_diagnostics.lock().await;
         let observations = self.startup_timing.diagnostics_since(progress.0);
         let runtime_journal = (!progress.1)
@@ -3956,22 +3660,20 @@ impl Session {
     fn mcp_diagnostics(&self)
         -> impl Fn(Event, Option<String>, std::time::SystemTime) -> codex_mcp::McpDiagnosticFuture + Send + Sync + 'static
     {
-        let live_thread = self.live_thread().cloned();
+        let live_thread = self.live_thread().clone();
         let thread_id = self.thread_id;
         move |event, parent_mcp_startup_attempt_id, observed_at| {
             let live_thread = live_thread.clone();
             Box::pin(async move {
-                if let Some(live_thread) = live_thread {
-                    // The MCP owner projects only redacted diagnostic fields before
-                    // invoking this callback. Its live event has independent custody.
-                    let mut origin = codex_protocol::protocol::DiagnosticOrigin::new(
-                        thread_id, observed_at.into(),
-                    );
-                    origin.event_id = (!event.id.is_empty()).then_some(event.id);
-                    origin.parent_mcp_startup_attempt_id = parent_mcp_startup_attempt_id;
-                    if let Err(error) = live_thread.append_diagnostic_event_ordered(&event.msg, origin).await {
-                        error!("failed to queue MCP diagnostic: {error:#}");
-                    }
+                // The MCP owner projects only redacted diagnostic fields before
+                // invoking this callback. Its live event has independent custody.
+                let mut origin = codex_protocol::protocol::DiagnosticOrigin::new(
+                    thread_id, observed_at.into(),
+                );
+                origin.event_id = (!event.id.is_empty()).then_some(event.id);
+                origin.parent_mcp_startup_attempt_id = parent_mcp_startup_attempt_id;
+                if let Err(error) = live_thread.append_diagnostic_event_ordered(&event.msg, origin).await {
+                    error!("failed to queue MCP diagnostic: {error:#}");
                 }
             })
         }
@@ -3983,9 +3685,7 @@ impl Session {
         msg: &EventMsg,
         physical_attempt_id: Option<&str>,
     ) -> std::io::Result<()> {
-        let Some(live_thread) = self.live_thread() else {
-            return Ok(());
-        };
+        let live_thread = self.live_thread();
         let mut origin = codex_protocol::protocol::DiagnosticOrigin::new(
             self.thread_id,
             chrono::Utc::now(),
@@ -4034,7 +3734,8 @@ impl Session {
         event: Event,
         publication_receipt: Option<&mut Option<EventMsg>>,
     ) {
-        if matches!(&event.msg, EventMsg::UserMessage(_) | EventMsg::TurnStarted(_)
+        if matches!(&event.msg, EventMsg::ItemCompleted(ItemCompletedEvent { item: TurnItem::UserMessage(_), .. })
+            | EventMsg::TurnStarted(_)
             | EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_))
         {
             self.fallback_activity_at.fetch_max(
@@ -4050,7 +3751,12 @@ impl Session {
             EventMsg::AgentMessageContentDelta(delta) => !delta.delta.is_empty(),
             EventMsg::ReasoningContentDelta(delta) => !delta.delta.is_empty(),
             EventMsg::ReasoningRawContentDelta(delta) => !delta.delta.is_empty(),
-            EventMsg::AgentMessage(message) => !message.message.is_empty(),
+            EventMsg::ItemStarted(ItemStartedEvent { item: TurnItem::AgentMessage(message), .. })
+            | EventMsg::ItemCompleted(ItemCompletedEvent { item: TurnItem::AgentMessage(message), .. }) => {
+                message.content.iter().any(|part| match part {
+                    codex_protocol::items::AgentMessageContent::Text { text } => !text.is_empty(),
+                })
+            }
             _ => false,
         };
         let publication_turn_id = publishes_visible_content.then(|| event.id.clone());
@@ -4107,10 +3813,7 @@ impl Session {
     /// Report whether ordered append was confirmed or not required, not durability.
     async fn send_terminal_diagnostic(&self, turn_id: &str, msg: EventMsg) -> bool {
         let mut append_confirmed = true;
-        if self
-            .live_thread()
-            .is_some_and(|thread| thread.should_persist_event(&msg))
-        {
+        if self.live_thread().should_persist_event(&msg) {
             match tokio::time::timeout(
                 Duration::from_secs(5),
                 self.append_dispatch_diagnostic(turn_id, &msg, None),
@@ -4171,15 +3874,12 @@ impl Session {
         })
     }
 
-    /// The canonical dynamic item is ordered rollout history; its compatibility
-    /// request/response is live-only. Return ordered acceptance, not durability.
+    /// Record item history before live publication. Ordered acceptance is not durability.
     pub(crate) async fn record_dynamic_tool_event(&self, event: EventMsg) -> bool {
-        let Some(thread) = self
-            .live_thread()
-            .filter(|thread| thread.should_persist_event(&event))
-        else {
+        let thread = self.live_thread();
+        if !thread.should_persist_event(&event) {
             return false;
-        };
+        }
         match thread.append_items_ordered(&[RolloutItem::EventMsg(event)]).await {
             Ok(()) => true,
             Err(error) => {
@@ -4189,39 +3889,22 @@ impl Session {
         }
     }
 
-        /// Offer the prepared start to the canonical consumer first. Once this
-    /// returns, the caller can observe a response while the separate legacy
-    /// publication remains owned.
-    pub(crate) async fn dispatch_dynamic_tool_canonical_start(
+    /// The sole live start also triggers the app-server's client request.
+    pub(crate) async fn dispatch_dynamic_tool_start(
         &self,
         turn_context: &TurnContext,
         event: EventMsg,
-    ) -> (bool, Vec<EventMsg>) {
-        let mut accepted = None;
-        let dispatch = self
-            .send_event_before_post_dispatch(turn_context, event, false, Some(&mut accepted))
-            .await;
-        debug_assert!(dispatch.terminal_source.is_none());
-        (accepted.is_some(), dispatch.legacy_events)
-    }
-
-    pub(crate) async fn dispatch_dynamic_tool_legacy_start(
-        &self,
-        turn_context: &TurnContext,
-        legacy_events: Vec<EventMsg>,
     ) -> bool {
         let mut accepted = None;
-        for msg in legacy_events {
-            let event = Event {
-                id: turn_context.sub_id.clone(),
-                msg,
-            };
-            self.deliver_event_raw_with_receipt(event, Some(&mut accepted)).await;
-        }
+        self.deliver_event_raw_with_receipt(
+            Event { id: turn_context.sub_id.clone(), msg: event },
+            Some(&mut accepted),
+        )
+        .await;
         accepted.is_some()
     }
 
-    /// Close a recorded-only Begin in history without publishing an unmatched live End.
+    /// Close a persisted start without emitting an unmatched live completion.
     pub(crate) async fn record_dynamic_tool_completion(
         &self,
         turn_context: &TurnContext,
@@ -4229,26 +3912,6 @@ impl Session {
     ) {
         let event = self.turn_item_completed_event(turn_context, item);
         self.record_dynamic_tool_event(event).await;
-    }
-
-    /// Record the terminal item before any unfinished compatibility send can
-    /// delay it. Resume the existing start before its live terminal events.
-    pub(crate) async fn emit_dynamic_completion_after_legacy_start(
-        &self,
-        turn_context: &TurnContext,
-        item: TurnItem,
-        legacy_start: impl std::future::Future<Output = bool>,
-    ) {
-        let event = self.turn_item_completed_event(turn_context, item);
-        self.record_dynamic_tool_event(event.clone()).await;
-        let legacy_accepted = legacy_start.await;
-        let mut dispatch = self
-            .send_event_before_post_dispatch(turn_context, event, false, None)
-            .await;
-        if !legacy_accepted {
-            dispatch.legacy_events.clear();
-        }
-        self.finish_prepared_event_dispatch(turn_context, dispatch).await;
     }
 
     /// Start the ordered append independently of the command caller. The caller
@@ -4265,10 +3928,7 @@ impl Session {
             item,
             started_at_ms: now_unix_timestamp_ms(),
         });
-        let append = self
-            .live_thread()
-            .filter(|thread| thread.should_persist_event(&event))
-            .map(|_| {
+        let append = self.live_thread().should_persist_event(&event).then(|| {
                 let session = Arc::clone(self);
                 let item = RolloutItem::EventMsg(event.clone());
                 self.terminal_tasks.spawn(async move {
@@ -4288,7 +3948,7 @@ impl Session {
             .send_event_before_post_dispatch(turn_context, event, false, None)
             .await;
         // Live-only sessions acquire their End obligation here, not before an
-        // attempt to deliver the canonical Begin. Legacy delivery follows.
+        // attempt to deliver the canonical start.
         on_canonical_delivery();
         self.finish_prepared_event_dispatch(turn_context, dispatch)
             .await;
@@ -4299,19 +3959,7 @@ impl Session {
         turn_context: &TurnContext,
         item: TurnItem,
     ) {
-        self.emit_turn_item_completed_with_legacy_events(turn_context, item, true)
-            .await;
-    }
-
-    /// Closing a failed compaction attempt is not a legacy ContextCompacted success.
-    pub(crate) async fn emit_turn_item_completed_with_legacy_events(
-        &self,
-        turn_context: &TurnContext,
-        item: TurnItem,
-        emit_legacy: bool,
-    ) {
-        self.emit_turn_item_completed_inner(turn_context, item, emit_legacy, None)
-            .await;
+        self.emit_turn_item_completed_inner(turn_context, item, None).await;
     }
 
     /// Reports the canonical command append before attempting live delivery.
@@ -4323,7 +3971,7 @@ impl Session {
         record_append: &(dyn Fn(BackgroundCommandAppendReceipt) + Sync),
     ) {
         debug_assert!(matches!(&item, TurnItem::CommandExecution(_)));
-        self.emit_turn_item_completed_inner(turn_context, item, true, Some(record_append))
+        self.emit_turn_item_completed_inner(turn_context, item, Some(record_append))
             .await;
     }
 
@@ -4341,15 +3989,11 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         item: TurnItem,
-        emit_legacy: bool,
         record_append: Option<&(dyn Fn(BackgroundCommandAppendReceipt) + Sync)>,
     ) {
         let event = self.turn_item_completed_event(turn_context, item);
         let persist = if let Some(record_append) = record_append {
-            let receipt = if self
-                .live_thread()
-                .is_some_and(|thread| thread.should_persist_event(&event))
-            {
+            let receipt = if self.live_thread().should_persist_event(&event) {
                 match self
                     .persist_rollout_items_ordered(&[RolloutItem::EventMsg(event.clone())])
                     .await
@@ -4364,18 +4008,14 @@ impl Session {
                 BackgroundCommandAppendReceipt::NotRequired
             };
             record_append(receipt);
-            // Dispatch the same canonical item without appending it again. The
-            // ExecCommandEnd compatibility event is live-only under rollout policy.
+            // Dispatch the same item without appending it again.
             false
         } else {
             true
         };
-        let mut dispatch = self
+        let dispatch = self
             .send_event_before_post_dispatch(turn_context, event, persist, None)
             .await;
-        if !emit_legacy {
-            dispatch.legacy_events.clear();
-        }
         self.finish_prepared_event_dispatch(turn_context, dispatch)
             .await;
     }
@@ -4621,12 +4261,12 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
     )]
-    pub(crate) async fn request_permissions_for_environment(
+    pub(crate) async fn request_permissions_for_cwd(
         self: &Arc<Self>,
         turn_context: &Arc<TurnContext>,
         call_id: String,
         args: RequestPermissionsArgs,
-        environment: TurnEnvironmentSelection,
+        cwd: AbsolutePathBuf,
         cancellation_token: CancellationToken,
     ) -> Option<RequestPermissionsResponse> {
         // A dropped requester must make any late response inert, including while the
@@ -4653,46 +4293,16 @@ impl Session {
             | AskForApproval::Granular(_) => {}
         }
 
-        let requested_permissions = args.permissions;
-        let native_environment_cwd = environment.cwd.to_abs_path().ok();
-        let approval_scope_id = turn_context
-            .environments
-            .turn_environments
-            .iter()
-            .find(|turn_environment| turn_environment.environment_id == environment.environment_id)
-            .map(|turn_environment| turn_environment.environment.approval_scope_id().to_string());
-        let approval_scope_id = if approval_scope_id.is_none()
-            && turn_context
-                .config
-                .features
-                .enabled(Feature::DeferredExecutor)
-        {
-            self.services
-                .turn_environments
-                .snapshot()
-                .await
-                .turn_environments
-                .iter()
-                .find(|turn_environment| {
-                    turn_environment.environment_id == environment.environment_id
-                })
-                .map(|turn_environment| {
-                    turn_environment.environment.approval_scope_id().to_string()
-                })
-        } else {
-            approval_scope_id
-        };
-        let Some(approval_scope_id) = approval_scope_id else {
-            warn!(
-                environment_id = %environment.environment_id,
-                "request_permissions targeted an environment outside the active turn"
-            );
+        // Bind the request to the workspace captured for this turn, not a
+        // later thread cwd or a workspace still waiting for startup.
+        let Some(environment) = turn_context.environments.primary() else {
             return Some(RequestPermissionsResponse {
                 permissions: RequestPermissionProfile::default(),
                 scope: PermissionGrantScope::Turn,
             });
         };
-
+        let approval_scope_id = environment.environment.approval_scope_id().to_string();
+        let requested_permissions = args.permissions;
         let _elicitation = self.services.elicitations.register();
         let (tx_response, rx_response) = oneshot::channel();
         let (owner, originating_turn_state, prev_entry) = {
@@ -4709,7 +4319,7 @@ impl Session {
                     tx_response,
                     cancellation_token: cancellation_token.clone(),
                     requested_permissions: requested_permissions.clone(),
-                    environment: environment.clone(),
+                    cwd: cwd.clone(),
                     approval_scope_id: approval_scope_id.clone(),
                 },
             );
@@ -4736,12 +4346,11 @@ impl Session {
         let event = EventMsg::RequestPermissions(RequestPermissionsEvent {
             call_id: call_id.clone(),
             turn_id: turn_context.sub_id.clone(),
-            environment_id: Some(environment.environment_id.clone()),
             started_at_ms: now_unix_timestamp_ms(),
             reason: args.reason,
             permissions: requested_permissions,
-            cwd: native_environment_cwd,
-            cwd_uri: Some(environment.cwd.clone()),
+            cwd: Some(cwd.clone()),
+            cwd_uri: Some(PathUri::from_abs_path(&cwd)),
         });
         tokio::select! {
             biased;
@@ -4758,40 +4367,6 @@ impl Session {
             _ = cancellation_token.cancelled() => None,
             response = rx_response => response.ok(),
         }
-    }
-
-    pub(crate) async fn request_permissions_for_cwd(
-        self: &Arc<Self>,
-        turn_context: &Arc<TurnContext>,
-        call_id: String,
-        args: RequestPermissionsArgs,
-        cwd: AbsolutePathBuf,
-        cancellation_token: CancellationToken,
-    ) -> Option<RequestPermissionsResponse> {
-        let turn_environment = match args.environment_id.as_deref() {
-            Some(environment_id) => turn_context
-                .environments
-                .turn_environments
-                .iter()
-                .find(|environment| environment.environment_id == environment_id),
-            None => turn_context.environments.primary(),
-        };
-        let Some(turn_environment) = turn_environment else {
-            return Some(RequestPermissionsResponse {
-                permissions: RequestPermissionProfile::default(),
-                scope: PermissionGrantScope::Turn,
-            });
-        };
-        let mut environment = turn_environment.selection();
-        environment.cwd = PathUri::from_abs_path(&cwd);
-        self.request_permissions_for_environment(
-            turn_context,
-            call_id,
-            args,
-            environment,
-            cancellation_token,
-        )
-        .await
     }
 
     pub async fn request_user_input(
@@ -5121,7 +4696,7 @@ impl Session {
                 let response = Self::normalize_request_permissions_response(
                     entry.requested_permissions,
                     response,
-                    &entry.environment.cwd,
+                    &PathUri::from_abs_path(&entry.cwd),
                 );
                 if !self
                     .record_granted_request_permissions_for_turn(
@@ -5290,7 +4865,7 @@ impl Session {
         &self,
         turn_id: &str,
         call_id: &str,
-        response: DynamicToolResponse,
+        response: DynamicToolOutcome,
     ) {
         let entry = {
             let mut active = self.active_turn.lock().await;
@@ -5740,9 +5315,7 @@ impl Session {
         pending_continuation_ack: Option<crate::tools::code_mode::PendingContinuationAcknowledgment>,
         anchor_steering: bool,
     ) -> std::io::Result<()> {
-        if self.live_thread().is_some() {
-            codex_rollout::RolloutRecorder::validate_response_items(items)?;
-        }
+        codex_rollout::RolloutRecorder::validate_response_items(items)?;
         let executions = items
             .iter()
             .filter_map(|item| match item {
@@ -5758,17 +5331,6 @@ impl Session {
             })
             .collect::<Vec<_>>();
         let persistence_timing = Arc::clone(&turn_context.turn_timing_state);
-        let publish_search_context = items.iter().any(|item| {
-            matches!(
-                item,
-                ResponseItem::ToolSearchOutput { call_id: Some(call_id), status, .. }
-                    if Some(call_id) == post_tool_context_call_id.as_ref()
-                        && matches!(status.as_str(), "completed" | "incomplete")
-            )
-        });
-        let track_approved_plan = turn_context.collaboration_mode.mode
-            == codex_protocol::config_types::ModeKind::Default
-            && approved_plan::is_candidate(items);
         let mut raw_items = items.to_vec();
         let session = Arc::clone(self);
         let turn_context = Arc::clone(turn_context);
@@ -5784,7 +5346,7 @@ impl Session {
             let result = async {
                 // Match update_plan's lock order: plan publication, history,
                 // then plan state. Accepted input and its checklist changes publish together.
-                let plan_publication = if anchor_steering || track_approved_plan {
+                let plan_publication = if anchor_steering {
                     Some(session.services.plan_store.publication_guard().await)
                 } else {
                     None
@@ -5823,7 +5385,7 @@ impl Session {
                         session.services.code_mode_service
                             .acknowledge_owner_drained_continuations(&ack.owner_key, &ack.receipts);
                     }
-                    if wait_for_durability || track_approved_plan {
+                    if wait_for_durability {
                         let queued = turn_context
                             .turn_timing_state
                             .queued_tool_result_executions();
@@ -5843,18 +5405,12 @@ impl Session {
                             .lock()
                             .await
                             .get(call_id)
-                            .map(|context| {
-                                let mut items = context.items.clone();
-                                if publish_search_context {
-                                    items.extend(context.search_items.iter().cloned());
-                                }
-                                items
-                            })
+                            .map(|context| context.items.clone())
                             .unwrap_or_default(),
                     );
                 }
                 let turn_id = turn_context.sub_id.clone();
-                if session.live_thread().is_some() && post_tool_context_call_id.is_some() {
+                if post_tool_context_call_id.is_some() {
                     codex_rollout::RolloutRecorder::validate_response_items(&raw_items)?;
                 }
                 let mut items = if prepared {
@@ -5873,18 +5429,7 @@ impl Session {
                 let persistence_timing_guard = turn_context
                     .turn_timing_state
                     .begin_local_phase(TurnLocalPhase::Persistence);
-                let approval = if track_approved_plan {
-                    let state = session.state.lock().await;
-                    approved_plan::match_approval(&items, state.history.raw_items())
-                } else {
-                    None
-                };
-                let recognized_approval = approval.is_some();
-                let staged = if let Some(approval) = approval {
-                    session.services.plan_store.stage_approved_plan(
-                        approval.input_id, approval.exact_input, approval.rows,
-                    ).await.map_err(std::io::Error::other)?
-                } else if anchor_steering {
+                let staged = if anchor_steering {
                     let inputs = {
                         let state = session.state.lock().await;
                         crate::plan_store::PlanScopeInputs::for_turn(
@@ -5897,11 +5442,6 @@ impl Session {
                 } else {
                     None
                 };
-                let approved_checklist = staged.as_ref().filter(|_| recognized_approval)
-                    .map(|staged| {
-                        items.push(approved_plan::checklist_context(staged));
-                        staged.update.current.clone()
-                    });
                 if let Some(context) = approved_plan::benchmark_evidence_context(&items) {
                     items.push(context);
                 }
@@ -5939,27 +5479,18 @@ impl Session {
                         .acknowledge_owner_drained_continuations(&ack.owner_key, &ack.receipts);
                 }
                 if let Some(call_id) = post_tool_context_call_id.as_ref() {
-                    let context = turn_context
+                    turn_context
                         .pending_post_tool_contexts
                         .lock()
                         .await
                         .remove(call_id);
-                    if let Some(context) = context
-                        && publish_search_context
-                    {
-                        turn_context.commit_tool_search_activations(context);
-                    }
                 }
-                let wait_for_durability = wait_for_durability || approved_checklist.is_some();
                 let durability_result = if wait_for_durability {
                     session.flush_rollout().await
                 } else {
                     Ok(())
                 };
                 drop(commit_permit);
-                if let Some(checklist) = approved_checklist.filter(|_| durability_result.is_ok()) {
-                    session.send_event(&turn_context, EventMsg::PlanUpdate(checklist)).await;
-                }
                 drop(plan_publication);
                 turn_context
                     .turn_timing_state
@@ -6070,43 +5601,12 @@ impl Session {
 
     pub(crate) async fn record_step_world_state_if_changed(
         self: &Arc<Self>,
-        previous_world_state: &Arc<WorldState>,
         step_context: &step_context::StepContext,
     ) -> std::io::Result<Arc<WorldState>> {
         let _timer = StepContextTimer::start("record_step_world_state_if_changed");
         let turn_context = step_context.turn.as_ref();
-        let recovered_agents =
-            if step_context.agents_md_freshness != crate::agents_md::AgentsMdFreshness::Refreshed {
-                self.services.agents_md_manager.recovered_snapshot().await
-            } else {
-                None
-            };
         // Render model-visible state from the same step used to build and run tools.
-        let world_state = Arc::new(
-            if turn_context
-                .config
-                .features
-                .enabled(Feature::DeferredExecutor)
-            {
-                self.build_world_state_for_step(step_context).await
-            } else {
-                previous_world_state
-                    .replacing_section(
-                        world_state::agents_md_state(
-                            step_context.loaded_agents_md.as_deref(),
-                            step_context.agents_md_stable_context.as_ref(),
-                            step_context.agents_md_freshness,
-                        )
-                        .with_unavailable_fallback(|| {
-                            previous_world_state
-                                .snapshot()
-                                .section("agents_md")
-                                .cloned()
-                                .or(recovered_agents)
-                        }),
-                    )
-            },
-        );
+        let world_state = Arc::new(self.build_world_state_for_step(step_context).await);
         // Desired-state equality is not delivery equality: a previous optional update may
         // have been omitted, or only its compact invalidation may have been admitted.
         // Reconcile captured state against history without rediscovering any sources.
@@ -6208,15 +5708,9 @@ impl Session {
     ) -> CodexResult<Arc<StepContext>> {
         let _timer = StepContextTimer::start("capture_step_context");
         let user_intent_epoch = self.input_queue.incorporated_user_intent_epoch();
-        let deferred_executor_enabled = turn_context
-            .config
-            .features
-            .enabled(Feature::DeferredExecutor);
         let turn = &turn_context;
         let prepare_tools = |environments: TurnEnvironmentSnapshot| async move {
-            let selected_capability_roots = self
-                .resolve_selected_capability_roots_for_step(&environments)
-                .await;
+            let selected_capability_roots = self.resolve_selected_capability_roots_for_step(&environments);
             let mcp = self
                 .mcp_runtime_for_step(turn.as_ref(), &environments, &selected_capability_roots)
                 .await?;
@@ -6225,7 +5719,7 @@ impl Session {
         // Refresh project instructions before each sampling step, including
         // same-scope file changes. Capture deferred environments inside instruction
         // serialization so instruction discovery and tools use the same scope.
-        let (environments, agents_md_observation, prepared_tools) = if deferred_executor_enabled {
+        let (environments, agents_md_observation, prepared_tools) =
             self.services
                 .agents_md_manager
                 .refresh_for_step(
@@ -6233,18 +5727,7 @@ impl Session {
                     self.services.turn_environments.as_ref(),
                     prepare_tools,
                 )
-                .await
-        } else {
-            let refresh = self
-                .services
-                .agents_md_manager
-                .refresh_and_observe_shared(&turn_context.config, &turn_context.environments);
-            let (observation, prepared) = tokio::join!(
-                Box::pin(refresh),
-                Box::pin(prepare_tools(turn_context.environments.clone())),
-            );
-            (turn_context.environments.clone(), observation, prepared)
-        };
+                .await;
         let (selected_capability_roots, mcp) = prepared_tools?;
         let mut step_context = StepContext::new_with_agents_md_freshness(
             turn_context,
@@ -6284,27 +5767,23 @@ impl Session {
         if mail.is_recorded() {
             return Ok(false);
         }
-        let typed_turn = turn.extension_data
-            .get::<crate::agent::task_coordinator::TypedFollowupAttempt>();
-        if let Some(attempt) = mail.typed_followup {
-            let active = self.services.agent_control.task_coordinator()
-                .lock_active_typed_followup(attempt, &mail.recipient, self.thread_id)
-                .await
-                .map_err(std::io::Error::other)?;
-            if active.is_some() {
-                if typed_turn.as_deref() == Some(&attempt) {
-                    return Ok(true);
-                }
-                // This is a legitimate new correction, not stale mail. End
-                // the superseded turn and let the existing finalizer recover
-                // its still-unrecorded input and schedule the exact new wake.
-                return Err(CodexErr::TurnAborted);
+        let Some(attempt) = mail.typed_followup else {
+            return Ok(true); // Passive context carries no turn authority.
+        };
+        let active = self.services.agent_control.task_coordinator()
+            .lock_active_typed_followup(attempt, &mail.recipient, self.thread_id)
+            .await
+            .map_err(std::io::Error::other)?;
+        if active.is_some() {
+            let typed_turn = turn.extension_data
+                .get::<crate::agent::task_coordinator::TypedFollowupAttempt>();
+            if typed_turn.as_deref() == Some(&attempt) {
+                return Ok(true);
             }
-        } else if typed_turn.is_none() || !mail.is_tool_followup() {
-            return Ok(true);
+            // A legitimate correction belongs to another attempt. Let the
+            // finalizer recover its unread input and schedule that exact wake.
+            return Err(CodexErr::TurnAborted);
         }
-        // Pre-upgrade tool follow-ups did not record an attempt. Never infer
-        // authority for them from the typed attempt that happens to be live.
         self.discard_stale_followup(mail).await?;
         Ok(false)
     }
@@ -6375,31 +5854,27 @@ impl Session {
             // The canonical receiver item, not queue admission, witnesses
             // delivery. Confirm it after the real rollout durability barrier
             // while the exact typed attempt is still fenced.
-            let reclaim = if let Some(rollout) = session.live_thread() {
-                match rollout.flush_durable().await {
-                    Ok(()) => {
-                        if let Some(attempt) = mail.typed_followup {
-                            let id = communication.id.as_ref().ok_or_else(|| {
-                                std::io::Error::other("recorded typed follow-up has no message ID")
-                            })?;
-                            let store = session.services.agent_control.task_coordinator().store()
-                                .ok_or_else(|| std::io::Error::other("task store unavailable for recorded typed follow-up"))?;
-                            // If this update fails, leave the envelope for
-                            // startup reconciliation and do not redeliver it.
-                            store.confirm_followup_consumption(
-                                &session.thread_id.to_string(), attempt.assignment_id,
-                                attempt.attempt_id, id.as_str(), &turn_context.sub_id,
-                            ).await.map_err(std::io::Error::other)?;
-                        }
-                        true
+            let reclaim = match session.live_thread().flush_durable().await {
+                Ok(()) => {
+                    if let Some(attempt) = mail.typed_followup {
+                        let id = communication.id.as_ref().ok_or_else(|| {
+                            std::io::Error::other("recorded typed follow-up has no message ID")
+                        })?;
+                        let store = session.services.agent_control.task_coordinator().store()
+                            .ok_or_else(|| std::io::Error::other("task store unavailable for recorded typed follow-up"))?;
+                        // If this update fails, leave the envelope for
+                        // startup reconciliation and do not redeliver it.
+                        store.confirm_followup_consumption(
+                            &session.thread_id.to_string(), attempt.assignment_id,
+                            attempt.attempt_id, id.as_str(), &turn_context.sub_id,
+                        ).await.map_err(std::io::Error::other)?;
                     }
-                    Err(error) => {
-                        warn!(%error, "mailbox history durability barrier failed; envelope retained");
-                        false
-                    }
+                    true
                 }
-            } else {
-                true
+                Err(error) => {
+                    warn!(%error, "mailbox history durability barrier failed; envelope retained");
+                    false
+                }
             };
             drop(typed_followup);
             if reclaim {
@@ -6510,9 +5985,7 @@ impl Session {
                 .map_err(|_| std::io::Error::other("durable history commit gate is closed"))?;
             let persistence = async {
                 session.persist_rollout_items_ordered(&[RolloutItem::EventMsg(rollback_msg)]).await?;
-                if let Some(live_thread) = session.live_thread() {
-                    live_thread.flush_durable().await.map_err(std::io::Error::other)?;
-                }
+                session.live_thread().flush_durable().await.map_err(std::io::Error::other)?;
                 Ok::<_, std::io::Error>(())
             }.await;
             if let Err(error) = persistence {
@@ -6542,12 +6015,13 @@ impl Session {
     pub(crate) async fn replace_compacted_history(
         self: &Arc<Self>,
         turn_context: &Arc<TurnContext>,
+        expected_source_history: ContextManager,
         items: Vec<ResponseItem>,
         reference_context_item: Option<TurnContextItem>,
         world_state_baseline: Option<WorldStateSnapshot>,
         fragment_digests: Vec<ContextFragmentDigest>,
-        compacted_item: CompactedItem,
         operation: codex_protocol::protocol::CompactionOperation,
+        cancellation_token: CancellationToken,
     ) -> CodexResult<()> {
         let session = Arc::clone(self);
         let turn_context = Arc::clone(turn_context);
@@ -6580,6 +6054,16 @@ impl Session {
                 let (number, ids) = state.next_auto_compact_window();
                 (number, ids, state.history.clone())
             };
+            if cancellation_token.is_cancelled() {
+                return Err(CodexErr::TurnAborted);
+            }
+            if source_history.history_version() != expected_source_history.history_version()
+                || source_history.raw_items() != expected_source_history.raw_items()
+            {
+                return Err(CodexErr::InvalidRequest(
+                    "Conversation history changed during remote compaction; original history was retained.".to_string(),
+                ));
+            }
             let mut items = items;
             let application_context = session
                 .state
@@ -6602,13 +6086,12 @@ impl Session {
                 turn_context.sub_id.clone(),
             )?;
             let compacted_item = CompactedItem {
-                replacement_history: Some(items.clone()),
+                replacement_history: items.clone(),
                 provenance: Some(provenance),
                 window_number: Some(window_number),
                 first_window_id: Some(window_ids.first_window_id.to_string()),
                 previous_window_id: window_ids.previous_window_id.map(|id| id.to_string()),
                 window_id: Some(window_ids.window_id.to_string()),
-                ..compacted_item
             };
             let snapshot = if turn_context.config.completed_tool_history_projection {
                 let mut snapshot = session.state.lock().await.tool_history_state();
@@ -6620,7 +6103,7 @@ impl Session {
             // acquire_tool_history_io_permit drained the queue while excluding
             // producers, so writer admission cannot block behind this I/O lease.
             let snapshot = if let Some(snapshot) = snapshot {
-                let rollout_barrier = session.live_thread().cloned();
+                let rollout_barrier = session.live_thread().clone();
                 Some(tokio::task::spawn_blocking(move || {
                     let command = session::ToolHistoryPersistenceCommand::ReplaceSnapshot {
                         snapshot: Box::new(snapshot), rollout_barrier,
@@ -6659,6 +6142,10 @@ impl Session {
                 .as_ref()
                 .and_then(|snapshot| snapshot.section("agents_md"))
                 .cloned();
+            // Cancellation can stop preparation, but cannot race a durable commit.
+            if cancellation_token.is_cancelled() {
+                return Err(CodexErr::TurnAborted);
+            }
             session
                 .persist_rollout_items_ordered(&[
                     RolloutItem::Compacted(compacted_item),
@@ -6671,8 +6158,13 @@ impl Session {
                 ])
                 .await
                 .map_err(|error| {
-                    CodexErr::Fatal(format!("failed to commit compacted history: {error}"))
+                    CodexErr::Fatal(format!("failed to append compacted history: {error}"))
                 })?;
+            session.live_thread().flush_durable().await.map_err(|error| {
+                CodexErr::Fatal(format!(
+                    "compaction durability could not be confirmed; live history was not replaced, and the checkpoint may be present on disk: {error}"
+                ))
+            })?;
             {
                 let mut state = session.state.lock().await;
                 state.replace_history(items, None);
@@ -6709,42 +6201,6 @@ impl Session {
 
     pub fn enabled(&self, feature: Feature) -> bool {
         self.features.enabled(feature)
-    }
-
-    pub(crate) fn features(&self) -> ManagedFeatures {
-        self.features.clone()
-    }
-
-    pub(crate) async fn collaboration_mode(&self) -> CollaborationMode {
-        let state = self.state.lock().await;
-        state.session_configuration.collaboration_mode.clone()
-    }
-
-    pub(crate) fn multi_agent_version(&self) -> Option<MultiAgentVersion> {
-        self.multi_agent_version.get().copied()
-    }
-
-    pub(crate) fn resolve_multi_agent_version_for_model(
-        &self,
-        model_info: &ModelInfo,
-        config: &Config,
-    ) -> MultiAgentVersion {
-        if let Some(multi_agent_version) = self.multi_agent_version() {
-            return multi_agent_version;
-        }
-
-        let selected = model_info
-            .multi_agent_version
-            .unwrap_or_else(|| config.multi_agent_version_from_features());
-
-        *self.multi_agent_version.get_or_init(|| {
-            let version = selected.runtime_version();
-            // First-turn model selection can enable V2 after startup validation.
-            if version == MultiAgentVersion::V2 && config.has_conflicting_multi_agent_v2_limits() {
-                warn!("ignoring agents.max_threads because the selected model uses a nondefault V2 thread limit");
-            }
-            version
-        })
     }
 
     /// Records that a consumer asked for `RawResponseItem` events on this thread.
@@ -7022,23 +6478,6 @@ impl Session {
         }
         stable_developer_sections.extend(configured_developer_instructions.iter().cloned());
 
-        // Use the captured turn, not settings published for a future turn. A full
-        // refresh appends to existing history, so it must also retract cleared slots.
-        if turn_context.config.include_collaboration_mode_instructions
-            && let Some(collab_instructions) =
-                CollaborationModeInstructions::from_collaboration_mode(
-                    &turn_context.collaboration_mode,
-                )
-                .map(|instructions| instructions.render())
-                .or_else(|| {
-                    crate::context_manager::updates::build_collaboration_mode_update_item(
-                        represented_context,
-                        turn_context,
-                    )
-                })
-        {
-            developer_sections.push(collab_instructions);
-        }
         // No root-orchestration developer block: every clause it carried is
         // already stated once by the base instructions (batching and dependency
         // sequencing, shared-state serialization, resuming yielded commands,
@@ -7153,7 +6592,6 @@ impl Session {
         let disabled_builtin_items = crate::stable_context::disabled_builtin_retractions(
             retained_history.raw_items(),
             turn_context.config.include_permissions_instructions,
-            turn_context.config.include_collaboration_mode_instructions,
             turn_context.config.include_environment_context,
             self.features.enabled(Feature::Personality),
         );
@@ -7326,14 +6764,14 @@ impl Session {
             != crate::tools::exposure::AgentSurfaceStage::Prohibited)
             .then(|| multi_agents::usage_hint_text(turn_context, &session_source))
             .flatten();
-        let multi_agent_v2_usage_hint_sections =
-            (turn_context.multi_agent_version == MultiAgentVersion::V2).then(|| {
-                crate::stable_context::multi_agent_usage_hint_sections(
-                    multi_agent_v2_usage_hint_text,
-                )
-            });
+        let multi_agent_v2_usage_hint_sections = multi_agent_v2_usage_hint_text.as_deref().map(|text|
+            crate::stable_context::multi_agent_usage_hint_sections(Some(text))
+        );
 
+        let delegation_policy = multi_agents::policy_instructions(&turn_context.session_source)
+            .map(ContextualUserFragment::into);
         let mut stable_items = Vec::new();
+        stable_items.extend(delegation_policy.iter().cloned());
         stable_items.extend(
             Self::build_context_contribution_items_from_rendered_fragments(
                 unavailable_items.clone(),
@@ -7375,14 +6813,6 @@ impl Session {
                         ),
                         self.services.exec_policy.current().as_ref(),
                         turn_context.cwd(),
-                        turn_context
-                            .config
-                            .features
-                            .enabled(Feature::ExecPermissionApprovals),
-                        turn_context
-                            .config
-                            .features
-                            .enabled(Feature::RequestPermissionsTool),
                     )
                     .render()
                 });
@@ -7391,7 +6821,6 @@ impl Session {
             key: "builtin-inclusion".into(),
             digest: hex::encode(Sha256::digest([
                 u8::from(turn_context.config.include_permissions_instructions),
-                u8::from(turn_context.config.include_collaboration_mode_instructions),
                 u8::from(turn_context.config.include_environment_context),
             ])),
         });
@@ -7440,6 +6869,9 @@ impl Session {
         }
         let full_context_required = !disabled_builtin_items.is_empty()
             || represented_context.is_none()
+            // A context snapshot without provenance cannot attest to the
+            // canonical policy. The stable-item writer still deduplicates it.
+            || (delegation_policy.is_some() && represented_digests.is_none())
             || represented_digests.is_some_and(|represented| {
                 !represented
                     .iter()
@@ -7532,11 +6964,7 @@ impl Session {
         {
             items.push(usage_hint_message);
         }
-        if let Some(multi_agent_mode) = multi_agents::effective_multi_agent_mode(turn_context) {
-            items.push(ContextualUserFragment::into(
-                MultiAgentModeInstructions::new(multi_agent_mode),
-            ));
-        }
+        items.extend(delegation_policy);
         if let Some(contextual_user_message) =
             crate::context_manager::updates::build_contextual_user_message(contextual_user_sections)
         {
@@ -7585,20 +7013,18 @@ impl Session {
 
     #[tracing::instrument(level = "trace", skip_all, fields(item_count = items.len()))]
     pub(crate) async fn persist_rollout_items(&self, items: &[RolloutItem]) {
-        if let Some(live_thread) = self.live_thread() {
-            // Batch ordinary turn records behind the terminal durability barrier. This preserves
-            // stream order while preventing each event from forcing disk work onto the next
-            // request-preparation path.
-            let result = live_thread.append_items_ordered(items).await;
-            if let Err(e) = result {
-                error!("failed to record rollout items: {e:#}");
-            }
+        let live_thread = self.live_thread();
+        // Batch ordinary turn records behind the terminal durability barrier. This preserves
+        // stream order while preventing each event from forcing disk work onto the next
+        // request-preparation path.
+        let result = live_thread.append_items_ordered(items).await;
+        if let Err(e) = result {
+            error!("failed to record rollout items: {e:#}");
         }
     }
 
     /// Append rollout items and wait for the configured persistence barrier. Unlike the
-    /// best-effort event path, an enabled writer must fail closed. Ephemeral sessions
-    /// deliberately have no writer: accepting their in-memory history never creates a rollout.
+    /// best-effort event path, a failed writer must fail closed.
     pub(crate) async fn persist_rollout_items_durable(
         &self,
         items: &[RolloutItem],
@@ -7611,9 +7037,7 @@ impl Session {
         &self,
         items: &[RolloutItem],
     ) -> std::io::Result<std::io::Result<()>> {
-        let Some(live_thread) = self.live_thread() else {
-            return Ok(Ok(()));
-        };
+        let live_thread = self.live_thread();
         live_thread
             .append_items_ordered(items)
             .await
@@ -7629,21 +7053,19 @@ impl Session {
 
     /// Append items before acknowledging stable-storage publication to the caller.
     /// Unlike the settings path this waits for the writer's durable barrier.
-    /// Ephemeral sessions still publish only to memory.
     pub(crate) async fn persist_rollout_items_then_sync(
         &self,
         items: &[RolloutItem],
     ) -> std::io::Result<()> {
-        if let Some(live_thread) = self.live_thread() {
-            live_thread
-                .append_items_ordered(items)
-                .await
-                .map_err(std::io::Error::other)?;
-            live_thread
-                .flush_durable()
-                .await
-                .map_err(std::io::Error::other)?;
-        }
+        let live_thread = self.live_thread();
+        live_thread
+            .append_items_ordered(items)
+            .await
+            .map_err(std::io::Error::other)?;
+        live_thread
+            .flush_durable()
+            .await
+            .map_err(std::io::Error::other)?;
         Ok(())
     }
 
@@ -7674,12 +7096,11 @@ impl Session {
         &self,
         items: &[RolloutItem],
     ) -> std::io::Result<()> {
-        if let Some(live_thread) = self.live_thread() {
-            live_thread
-                .append_items_ordered(items)
-                .await
-                .map_err(std::io::Error::other)?;
-        }
+        let live_thread = self.live_thread();
+        live_thread
+            .append_items_ordered(items)
+            .await
+            .map_err(std::io::Error::other)?;
         Ok(())
     }
 
@@ -7687,15 +7108,11 @@ impl Session {
         &self,
         evidence: codex_model_client::client::RetainedRequestEvidence,
     ) -> CodexResult<()> {
-        // Respect deliberately non-persistent sessions. Persistent sessions
-        // cannot consume a response past a failed capture/flush. A capture of
+        // A session cannot consume a response past a failed capture/flush. A capture of
         // an immutable prepared snapshot overlaps dispatch; the model client
         // joins it before the attempt's first response event and turns its
         // failure into this non-retryable error. A live-history capture still
         // completes before dispatch so its snapshot basis cannot move.
-        if self.live_thread().is_none() {
-            return Ok(());
-        }
         use codex_model_client::client::RetainedRequestEvidence;
         let mut capture = match evidence {
             RetainedRequestEvidence::PreSendMarker { identity, model } => {
@@ -7708,7 +7125,7 @@ impl Session {
                     capture: serde_json::json!({
                         "schema_version":1,
                         "thread_id":self.thread_id.to_string(),
-                        "transport":identity.transport,
+                        "transport":"responses_websocket",
                         "selected_representation":identity.selected_representation,
                         "has_sampling_boundary":identity.has_sampling_boundary,
                         "marker":"pre_send_marker_v1",
@@ -7736,18 +7153,17 @@ impl Session {
         let item = tokio::task::spawn_blocking(move || -> Result<RolloutItem, serde_json::Error> {
             let logical = serde_json::to_string(&capture.logical_request)?;
             drop(capture.logical_request);
-            let transport = capture.transport_request
-                .map(|request| serde_json::to_string(&request)).transpose()?;
+            let transport = serde_json::to_string(&capture.transport_request)?;
             let digest = |text: &str| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()));
             let decisions = snapshot.tool_history_state.capture_pressure_retirement_alternatives(
                 &snapshot.canonical_history, [3, 1],
             );
             let logical_sha = digest(&logical);
-            let wire_sha = transport.as_deref().map_or_else(|| logical_sha.clone(), digest);
+            let wire_sha = digest(&transport);
             let mut retained = serde_json::json!({
                     "schema_version":1,
                     "thread_id":thread_id,
-                    "transport":capture.identity.transport,
+                    "transport":"responses_websocket",
                     "selected_representation":capture.identity.selected_representation,
                     "has_sampling_boundary":capture.identity.has_sampling_boundary,
                     "snapshot_basis":if prepared { "immutable_prompt_preparation" } else { "live_session_at_auxiliary_dispatch" },
@@ -7760,9 +7176,7 @@ impl Session {
             retained["native_snapshot"] = serde_json::to_value(snapshot)?;
             retained["retirement_decisions"] = serde_json::Value::Object(decisions);
             retained["logical_request_json"] = serde_json::Value::String(logical);
-            retained["transport_request_json"] = transport.map_or(
-                serde_json::Value::Null, serde_json::Value::String,
-            );
+            retained["transport_request_json"] = serde_json::Value::String(transport);
             Ok(RolloutItem::ContextReplay {
                 version: 1,
                 turn_id: capture.identity.turn_id,
@@ -7884,10 +7298,8 @@ impl Session {
         self: &Arc<Self>,
         turn: &TurnContext,
         call_id: &str,
-        standalone_batch: bool,
-        completed_batch: Option<String>,
     ) -> std::io::Result<Option<String>> {
-        self.retain_delegation_coverage_inner(turn, call_id, standalone_batch, completed_batch, false).await
+        self.retain_delegation_coverage_inner(turn, call_id, false).await
     }
 
     pub(crate) async fn retain_typed_followup_coverage(
@@ -7895,7 +7307,7 @@ impl Session {
         turn: &TurnContext,
         call_id: &str,
     ) -> std::io::Result<Option<String>> {
-        self.retain_delegation_coverage_inner(turn, call_id, false, None, true).await
+        self.retain_delegation_coverage_inner(turn, call_id, true).await
     }
 
     #[expect(
@@ -7906,15 +7318,8 @@ impl Session {
         self: &Arc<Self>,
         turn: &TurnContext,
         call_id: &str,
-        standalone_batch: bool,
-        completed_batch: Option<String>,
         native_followup: bool,
     ) -> std::io::Result<Option<String>> {
-        if !turn.config.features.enabled(codex_features::Feature::Kd4Runtime)
-            || turn.collaboration_mode.mode == codex_protocol::config_types::ModeKind::Plan
-        {
-            return Ok(None);
-        }
         let session = Arc::clone(self);
         let turn_id = turn.sub_id.clone();
         let call_id = call_id.to_string();
@@ -7923,14 +7328,12 @@ impl Session {
             let store = &session.services.plan_store;
             let _publication = store.publication_guard().await;
             let (_history, inputs) = session.plan_scope_inputs_for_turn(Some(&turn_id)).await?;
-            // Forked root messages are not the worker's scope. The explicit
-            // standalone CSV delivery contract covers only that batch; any
-            // previously recorded parent scope remains open.
-            let inputs = if worker || standalone_batch { Default::default() } else { inputs };
+            // Forked root messages are not the worker's scope.
+            let inputs = if worker { Default::default() } else { inputs };
             let (id, staged) = if native_followup {
                 store.stage_typed_followup_coverage(&turn_id, &call_id, inputs).await?
             } else {
-                store.stage_delegation_coverage(&turn_id, &call_id, inputs, completed_batch.as_deref()).await?
+                store.stage_delegation_coverage(&turn_id, &call_id, inputs, /*verified_evidence*/ None).await?
             };
             if let Some(staged) = staged {
                 session.persist_rollout_items_then_sync(&[
@@ -9535,9 +8938,7 @@ impl Session {
         // those spans, and `record_response_item_and_emit_turn_item` would drop them.
         // Recovered steering can arrive in the next turn's startup batch.
         // Its durable input receipt retains the original admission kind.
-        let anchor_steering = (steering || identity.is_receipted_steering())
-            && turn_context.config.features.enabled(codex_features::Feature::Kd4Runtime)
-            && turn_context.collaboration_mode.mode != codex_protocol::config_types::ModeKind::Plan;
+        let anchor_steering = steering || identity.is_receipted_steering();
         self.record_conversation_items_committed(
             turn_context, std::slice::from_ref(&response_item), false, None, None, anchor_steering,
         ).await?;
@@ -9826,28 +9227,14 @@ impl Session {
         &self.services.session_extension_data
     }
 
-    pub(crate) async fn shell_for_environment(
-        &self,
-        environment: &TurnEnvironment,
-    ) -> anyhow::Result<Arc<shell::Shell>> {
-        match &environment.shell {
-            Some(shell) => Ok(Arc::new(shell.clone())),
-            None => self.services.user_shell.resolve().await,
-        }
-    }
-
-
-    pub(crate) async fn current_rollout_path(&self) -> anyhow::Result<Option<PathBuf>> {
-        let Some(live_thread) = self.live_thread() else {
-            return Ok(None);
-        };
-        live_thread.local_rollout_path().await.map_err(Into::into)
+    pub(crate) async fn current_rollout_path(&self) -> anyhow::Result<PathBuf> {
+        self.live_thread().local_rollout_path().await.map_err(Into::into)
     }
 
     pub(crate) async fn hook_transcript_path(&self) -> Option<PathBuf> {
         self.ensure_rollout_materialized().await;
         match self.current_rollout_path().await {
-            Ok(path) => path,
+            Ok(path) => Some(path),
             Err(err) => {
                 warn!("{err}");
                 None
@@ -9952,7 +9339,6 @@ pub(crate) fn emit_subagent_session_started(
         client_name,
         client_version,
         model: thread_config.model,
-        ephemeral: thread_config.ephemeral,
         subagent_source,
         created_at,
     });
@@ -9978,32 +9364,17 @@ async fn build_hooks_for_config(
         tracing::debug!("subagent hooks are root-owned; no opaque worker hooks admitted");
         return Ok(Hooks::new(HooksConfig::default()));
     }
-    let (hook_shell_program, hook_shell_argv) = environment
-        .and_then(|environment| environment.shell.as_ref())
-        .and_then(|shell| {
-            let mut argv = shell.derive_exec_args("", /*use_login_shell*/ false).ok()?;
-            let program = argv.remove(0);
-            let _ = argv.pop();
-            Some((Some(program), argv))
-        })
-        .unwrap_or_default();
+    let pwsh_path = environment.map(|environment| environment.shell.shell_path.clone());
     let plugins_input = config.plugins_config_input();
     let plugin_outcome = plugins_manager.plugins_for_config(&plugins_input).await;
     let plugin_hook_sources = plugin_outcome.effective_plugin_hook_sources();
     let plugin_hook_load_warnings = plugin_outcome.effective_plugin_hook_warnings();
     let hooks_config = HooksConfig {
-        legacy_notify_argv: config.notify.clone(),
-        mutating_finalizer: matches!(
-            config.after_agent_policy,
-            codex_config::config_toml::AfterAgentPolicy::MutatingFinalizer
-        ),
-        feature_enabled: config.features.enabled(Feature::CodexHooks),
         bypass_hook_trust: config.bypass_hook_trust,
         config_layer_stack: Some(config.config_layer_stack.as_ref().clone()),
         plugin_hook_sources,
         plugin_hook_load_warnings,
-        shell_program: hook_shell_program,
-        shell_args: hook_shell_argv,
+        pwsh_path,
     };
     tokio::task::spawn_blocking(move || Hooks::new(hooks_config).with_host_managed_output()).await
 }

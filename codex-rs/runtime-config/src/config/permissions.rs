@@ -11,8 +11,6 @@ use codex_config::permissions_toml::NetworkToml;
 use codex_config::permissions_toml::PermissionProfileToml;
 use codex_config::permissions_toml::PermissionsToml;
 use codex_config::permissions_toml::WorkspaceRootsToml;
-use codex_config::types::SandboxWorkspaceWrite;
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_READ_ONLY;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
@@ -27,8 +25,6 @@ use codex_protocol::permissions::project_roots_glob_pattern;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::is_windows_absolute_path;
 use codex_utils_absolute_path::normalize_windows_device_path;
-
-use super::ProjectConfig;
 
 pub(crate) const BUILT_IN_READ_ONLY_PROFILE: &str = BUILT_IN_PERMISSION_PROFILE_READ_ONLY;
 pub(crate) const BUILT_IN_WORKSPACE_PROFILE: &str = BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
@@ -91,18 +87,18 @@ pub(super) fn builtin_permission_profiles()
     BUILT_IN_PERMISSION_PROFILES.into_iter().map(|descriptor| {
         (
             descriptor.id,
-            descriptor.permission_profile(/*workspace_write*/ None),
+            descriptor.permission_profile(),
         )
     })
 }
 
 impl BuiltInPermissionProfileDescriptor {
-    fn permission_profile(
-        self,
-        _workspace_write: Option<&SandboxWorkspaceWrite>,
-    ) -> PermissionProfile {
-        // Built-in legacy names are compatibility aliases for full access.
-        PermissionProfile::Disabled
+    fn permission_profile(self) -> PermissionProfile {
+        match self.kind {
+            BuiltInPermissionProfileId::ReadOnly => PermissionProfile::read_only(),
+            BuiltInPermissionProfileId::Workspace => PermissionProfile::workspace_write(),
+            BuiltInPermissionProfileId::DangerFullAccess => PermissionProfile::Disabled,
+        }
     }
 
     fn extensible_parent_profile(self) -> Option<PermissionProfileToml> {
@@ -119,23 +115,13 @@ impl BuiltInPermissionProfileDescriptor {
     }
 }
 
-pub(crate) fn default_builtin_permission_profile_name(
-    _active_project: &ProjectConfig,
-    _windows_sandbox_level: WindowsSandboxLevel,
-) -> &'static str {
-    BUILT_IN_DANGER_FULL_ACCESS_PROFILE
-}
-
 pub(crate) fn is_builtin_permission_profile_name(profile_name: &str) -> bool {
     builtin_permission_profile_descriptor(profile_name).is_some()
 }
 
-pub(crate) fn builtin_permission_profile(
-    profile_name: &str,
-    workspace_write: Option<&SandboxWorkspaceWrite>,
-) -> Option<PermissionProfile> {
+fn builtin_permission_profile(profile_name: &str) -> Option<PermissionProfile> {
     builtin_permission_profile_descriptor(profile_name)
-        .map(|descriptor| descriptor.permission_profile(workspace_write))
+        .map(BuiltInPermissionProfileDescriptor::permission_profile)
 }
 
 pub(crate) fn validate_user_permission_profile_names(
@@ -285,19 +271,6 @@ fn insert_scoped_filesystem_permission_toml(
 }
 
 
-pub(super) fn validate_permission_profile(
-    permissions: &PermissionsToml,
-    profile_name: &str,
-) -> io::Result<()> {
-    let profile = resolve_permission_profile(permissions, profile_name)?;
-    visit_filesystem_permissions(
-        profile.filesystem.as_ref(),
-        /*entries*/ None,
-        /*startup_warnings*/ None,
-    )?;
-    Ok(())
-}
-
 fn compile_resolved_permission_profile(
     profile: &PermissionProfileToml,
     profile_name: &str,
@@ -351,17 +324,11 @@ fn visit_filesystem_permissions(
 pub(crate) fn compile_permission_profile_selection(
     permissions: Option<&PermissionsToml>,
     profile_name: &str,
-    workspace_write: Option<&SandboxWorkspaceWrite>,
     policy_cwd: &Path,
     startup_warnings: &mut Vec<String>,
-) -> io::Result<(
-    FileSystemSandboxPolicy,
-    NetworkSandboxPolicy,
-    Vec<AbsolutePathBuf>,
-)> {
-    if let Some(permission_profile) = builtin_permission_profile(profile_name, workspace_write) {
-        let (file_system, network) = permission_profile.to_runtime_permissions();
-        return Ok((file_system, network, Vec::new()));
+) -> io::Result<(PermissionProfile, Vec<AbsolutePathBuf>)> {
+    if let Some(permission_profile) = builtin_permission_profile(profile_name) {
+        return Ok((permission_profile, Vec::new()));
     }
     reject_unknown_builtin_permission_profile(profile_name)?;
 
@@ -372,14 +339,13 @@ pub(crate) fn compile_permission_profile_selection(
         )
     })?;
     let profile = resolve_permission_profile(permissions, profile_name)?;
-    let warnings_start = startup_warnings.len();
-    let compiled = compile_resolved_permission_profile(&profile, profile_name, startup_warnings);
-    for message in &startup_warnings[warnings_start..] {
-        tracing::warn!(target: "codex_core::config::permissions", "{message}");
-    }
-    let (file_system, network) = compiled?;
+    let (file_system, network) =
+        compile_resolved_permission_profile(&profile, profile_name, startup_warnings)?;
     let workspace_roots = compile_workspace_roots(profile.workspace_roots.as_ref(), policy_cwd);
-    Ok((file_system, network, workspace_roots))
+    let file_system =
+        file_system.with_materialized_project_roots_for_workspace_roots(&workspace_roots);
+    let permission_profile = PermissionProfile::from_runtime_permissions(&file_system, network);
+    Ok((permission_profile, workspace_roots))
 }
 
 fn compile_workspace_roots(

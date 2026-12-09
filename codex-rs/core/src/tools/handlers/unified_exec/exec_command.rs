@@ -7,11 +7,7 @@ use crate::FunctionCallError;
 use crate::maybe_emit_implicit_skill_invocation;
 use crate::sandboxing::SandboxPermissions;
 use crate::session::turn_context::TurnContext;
-use crate::shell::Shell;
-use crate::shell::ShellType;
 use crate::tools::command_execution::CommandAttemptKey;
-use crate::tools::command_execution::CompletionApplyResult;
-use crate::tools::command_output_artifact::create_raw_output_artifact;
 use crate::tools::command_output_artifact::replace_raw_output_artifact;
 use crate::tools::context::ExecCommandToolOutput;
 use crate::tools::context::ToolCallSource;
@@ -20,11 +16,10 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::allows_inline_sandbox_approval;
 use crate::tools::handlers::apply_granted_turn_permissions_uri;
-use crate::tools::handlers::apply_patch::intercept_apply_patch;
 use crate::tools::handlers::before_launch;
 use crate::tools::handlers::command_argument_refusal;
 use crate::tools::handlers::command_not_started;
-use crate::tools::handlers::command_preflight::preflight_invocation_for_kd4_runtime;
+use crate::tools::handlers::command_preflight::preflight_invocation;
 use crate::tools::handlers::command_search::missing_rg_path_advisory_with_cancellation;
 use crate::tools::handlers::command_search::rg_search_no_match_eligible;
 use crate::tools::handlers::command_shape::CommandInvocation;
@@ -47,19 +42,17 @@ use crate::unified_exec::UnifiedExecProcessManager;
 use crate::unified_exec::generate_chunk_id;
 use crate::validation::ValidationClassification;
 use crate::validation::classify_validation_invocations;
-use codex_features::Feature;
 use codex_otel::SessionTelemetry;
 use codex_otel::TOOL_CALL_UNIFIED_EXEC_METRIC;
-use codex_sandboxing::SandboxType;
-use codex_sandboxing::SandboxablePreference;
-use codex_sandboxing::select_initial;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_path_uri::PathConvention;
 use serde::Deserialize;
+use sha2::Digest;
+use sha2::Sha256;
+use std::collections::HashMap;
 
-use super::super::shell::validation_environment_hash;
 use super::super::shell_spec::CommandToolOptions;
 use super::super::shell_spec::create_exec_command_tool_for_policy;
 use super::ExecCommandArgs;
@@ -67,59 +60,46 @@ use super::ExecCommandEnvironmentArgs;
 use super::get_command;
 use super::post_unified_exec_tool_use_payload;
 
-async fn get_command_async(
-    args: ExecCommandArgs,
-    session: &crate::session::Session,
-    environment: &crate::session::turn_context::TurnEnvironment,
-    allow_login_shell: bool,
-    environment_is_remote: bool,
-) -> Result<(ExecCommandArgs, super::ResolvedCommand), FunctionCallError> {
-    if args.command_invocation().is_argv() {
-        let resolved = get_command(&args, None, allow_login_shell, environment_is_remote)
-            .map_err(command_argument_refusal)?;
-        return Ok((args, resolved));
+impl crate::tools::handlers::command_shape::CommandShell for crate::shell::Shell {
+    fn shell_path(&self) -> &std::path::Path {
+        &self.shell_path
     }
-    let shell = session
-        .shell_for_environment(environment)
-        .await
-        .map_err(|error| command_not_started(error.to_string()))?;
-    crate::tools::run_blocking_command_analysis(move || {
-        get_command(&args, Some(shell.as_ref()), allow_login_shell, environment_is_remote)
-            .map(|resolved| (args, resolved))
-    })
-    .await
-    .map_err(|error| {
-        command_not_started(format!("shell discovery worker failed: {error}"))
-    })?
-    .map_err(command_argument_refusal)
+
+    fn derive_exec_args(
+        &self,
+        command: &str,
+        use_login_shell: bool,
+    ) -> anyhow::Result<Vec<String>> {
+        crate::shell::Shell::derive_exec_args(self, command, use_login_shell)
+    }
 }
+
+fn validation_environment_hash(env: &HashMap<String, String>) -> String {
+    let mut entries = env.iter().collect::<Vec<_>>();
+    entries.sort_by_key(|(name, _)| *name);
+    let mut digest = Sha256::new();
+    for (name, value) in entries {
+        digest.update(name.as_bytes());
+        digest.update([0]);
+        digest.update(value.as_bytes());
+        digest.update([0xff]);
+    }
+    hex::encode(digest.finalize())
+}
+
 
 // Match an authenticated repository runner, never an executable/display
 // substring. Opaque shell sequences are not the same managed invocation.
 fn is_managed_build(
     invocation: &CommandInvocation,
-    shell: Option<ShellType>,
     cwd: &Path,
 ) -> bool {
-    use codex_shell_command::validation::standalone_argv;
     use codex_shell_command::validation::standalone_powershell_argv;
 
     let argv;
     let (program, args) = match invocation {
         CommandInvocation::Argv { program, args } => (program, args.as_slice()),
-        CommandInvocation::Script(script) if shell == Some(ShellType::Cmd) => return false,
-        CommandInvocation::Script(script) => {
-            argv = if shell == Some(ShellType::PowerShell) {
-                standalone_powershell_argv(script)
-            } else {
-                standalone_argv(script)
-            };
-            let Some((program, args)) = argv.as_ref().and_then(|argv| argv.split_first()) else {
-                return false;
-            };
-            (program, args)
-        }
-        CommandInvocation::PowerShellScript(script) => {
+        CommandInvocation::Script(script) | CommandInvocation::PowerShellScript(script) => {
             argv = standalone_powershell_argv(script);
             let Some((program, args)) = argv.as_ref().and_then(|argv| argv.split_first()) else {
                 return false;
@@ -176,9 +156,6 @@ pub(super) fn exec_command_hook_input(arguments: &str) -> Option<serde_json::Val
 pub(crate) struct ExecCommandHandlerOptions {
     pub(crate) allow_login_shell: bool,
     pub(crate) allow_escalated_sandbox_permissions: bool,
-    pub(crate) exec_permission_approvals_enabled: bool,
-    pub(crate) include_environment_id: bool,
-    pub(crate) include_shell_parameter: bool,
 }
 
 pub struct ExecCommandHandler {
@@ -191,9 +168,6 @@ impl Default for ExecCommandHandler {
             options: ExecCommandHandlerOptions {
                 allow_login_shell: false,
                 allow_escalated_sandbox_permissions: false,
-                exec_permission_approvals_enabled: false,
-                include_environment_id: false,
-                include_shell_parameter: true,
             },
         }
     }
@@ -205,31 +179,9 @@ impl ExecCommandHandler {
     }
 }
 
-pub(super) fn validate_and_consume_remote_shell(
-    args: &mut ExecCommandArgs,
-    remote_shell: Option<&Shell>,
-    environment_id: &str,
-) -> Result<(), String> {
-    let Some(requested_shell) = args.shell.take() else {
-        return Ok(());
-    };
-    let Some(remote_shell) = remote_shell else {
-        return Err(format!(
-            "environment `{environment_id}` does not report a shell"
-        ));
-    };
-    if requested_shell != remote_shell.shell_path.to_string_lossy() {
-        return Err(format!(
-            "environment `{environment_id}` only supports its reported shell executable `{}`; alternate remote executables are not supported",
-            remote_shell.shell_path.display()
-        ));
-    }
-    Ok(())
-}
-
 pub(super) fn attach_powershell_failure_advisory(
     response: &mut ExecCommandToolOutput,
-    shell_type: Option<ShellType>,
+    shell_wrapper_is_owned: bool,
     is_powershell_script: bool,
 ) {
     if response.process_id.is_some() {
@@ -239,7 +191,7 @@ pub(super) fn attach_powershell_failure_advisory(
     let advisory = {
         let output = String::from_utf8_lossy(&response.raw_output);
         powershell_script_failure_advisory(
-            shell_type,
+            shell_wrapper_is_owned,
             response.exit_code,
             is_powershell_script,
             output.as_ref(),
@@ -378,10 +330,7 @@ impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
         create_exec_command_tool_for_policy(
             CommandToolOptions {
                 allow_login_shell: self.options.allow_login_shell,
-                exec_permission_approvals_enabled: self.options.exec_permission_approvals_enabled,
             },
-            self.options.include_environment_id,
-            self.options.include_shell_parameter,
             self.options.allow_escalated_sandbox_permissions,
         )
     }
@@ -451,145 +400,71 @@ impl ExecCommandHandler {
         }
         let turn_environment = crate::tools::handlers::wait_for_observed_tool_environment(
             &step_context.environments,
-            environment_args.environment_id.as_deref(),
             &cancellation_token,
         )
         .await
         .map_err(before_launch(command_not_started))?;
         let Some(turn_environment) = turn_environment.as_ref() else {
             return Err(command_not_started(
-                "exec_command requires a selected execution environment".to_string(),
+                "exec_command requires a ready local execution environment".to_string(),
             ));
         };
-        let native_environment_cwd = turn_environment.cwd().clone();
+        let environment_cwd = turn_environment.cwd();
         let cwd = environment_args
             .workdir
             .as_deref()
             .filter(|workdir| !workdir.is_empty())
             .map_or_else(
-                || Ok(native_environment_cwd.clone()),
-                |workdir| native_environment_cwd.join(workdir),
+                || Ok(environment_cwd.clone()),
+                |workdir| environment_cwd.join(workdir),
             )
             .map_err(|err| command_argument_refusal(err.to_string()))?;
-        let environment = Arc::clone(&turn_environment.environment);
-        let fs = environment.get_filesystem();
+        let fs = turn_environment.environment.get_filesystem();
 
-        // A foreign cwd cannot seed the AbsolutePathBufGuard used to resolve relative paths in the
-        // permissions config below. Consult the configured platform-sandbox requirement before
-        // deciding whether parsing may continue without that base path.
+        // Only native workdirs can seed the permission parser and native launch.
+        let native_cwd = cwd.to_abs_path()
+            .map_err(|error| command_argument_refusal(error.to_string()))?;
+        if cwd.infer_path_convention() != Some(PathConvention::native()) {
+            return Err(command_argument_refusal(format!(
+                "path URI `{cwd}` does not use the host's native {} path convention",
+                PathConvention::native()
+            )));
+        }
+        let args: ExecCommandArgs = parse_arguments_with_base_path(&arguments, &native_cwd)?;
         let command_permissions = crate::tools::sandboxing::command_permission_profile(&turn);
-        let sandbox = select_initial(
-            &command_permissions.file_system_sandbox_policy(),
-            command_permissions.network_sandbox_policy(),
-            SandboxablePreference::Auto,
-            crate::tools::sandboxing::command_windows_sandbox_level(&turn),
-            false,
-        );
-        // `to_abs_path()` alone cannot identify foreign drive paths: `file:///C:/repo` is
-        // representable as `/C:/repo` on POSIX. Require the inferred convention to match too.
-        let cwd_uses_native_convention =
-            cwd.infer_path_convention() == Some(PathConvention::native());
-        // TODO(anp): Remove this parsing split once sandboxing supports foreign paths.
-        let native_cwd = match cwd.to_abs_path() {
-            Ok(cwd) if cwd_uses_native_convention => Some(cwd),
-            _ if sandbox == SandboxType::None => None,
-            Err(err) => return Err(command_argument_refusal(err.to_string())),
-            Ok(_) => {
-                return Err(command_argument_refusal(format!(
-                    "path URI `{cwd}` does not use the host's native {} path convention",
-                    PathConvention::native()
-                )));
-            }
-        };
-        let mut args: ExecCommandArgs = match native_cwd.as_ref() {
-            Some(native_cwd) => {
-                // The base path only resolves paths nested in the permissions config types.
-                parse_arguments_with_base_path(&arguments, native_cwd)?
-            }
-            None => {
-                // Parsing without a base only skips relative-path resolution inside the
-                // permissions config. That is safe only for a truly unsandboxed attempt;
-                // sandboxed attempts fall through and return the conversion error below.
-                parse_arguments(&arguments)?
-            }
-        };
-        let environment_is_remote = environment.is_remote();
-        // Only names that differ by case need a target-specific decision.
-        let mut names = std::collections::BTreeSet::new();
-        if args.env.keys().any(|name| !names.insert(name.to_ascii_uppercase())) {
-            let target_windows = if environment_is_remote {
-                environment.info().await
-                    .map_err(|error| command_not_started(format!("could not determine target environment: {error}")))?
-                    .operating_system
-                    .map(|os| os.eq_ignore_ascii_case("windows"))
-                    .or_else(|| native_environment_cwd.infer_path_convention()
-                        .map(|convention| convention == PathConvention::Windows))
-                    .ok_or_else(|| command_not_started("cannot resolve target case sensitivity for colliding command environment names".to_string()))?
-            } else {
-                cfg!(windows)
-            };
-            if target_windows {
+        if cfg!(windows) {
+            let mut names = std::collections::BTreeSet::new();
+            if args.env.keys().any(|name| !names.insert(name.to_ascii_uppercase())) {
                 return Err(command_argument_refusal("Command environment contains case-insensitive duplicate names.".into()));
             }
         }
         context.env_overrides.clone_from(&args.env);
-        // PostToolUse reports where a local command ran; remote paths keep the host cwd.
-        let hook_tool_cwd = (!environment_is_remote).then(|| cwd.clone());
+        let hook_tool_cwd = Some(cwd.clone());
         let quiet_on_success = args.quiet_on_success;
-        if environment_is_remote && !args.command_invocation().is_argv() {
-            if turn_environment.shell.is_none() {
-                return Err(command_argument_refusal(format!(
-                    "environment `{}` does not report a shell",
-                    turn_environment.environment_id
-                )));
-            }
-            // TODO(anp): Resolve requested shells in remote environments instead of restricting
-            // commands to the reported default shell.
-            validate_and_consume_remote_shell(
-                &mut args,
-                turn_environment.shell.as_ref(),
-                &turn_environment.environment_id,
-            )
-            .map_err(command_argument_refusal)?;
-        }
         let allow_login_shell = turn.config.permissions.allow_login_shell;
-        let (mut args, original_resolved_command) = get_command_async(
-            args,
-            session.as_ref(),
-            turn_environment,
-            allow_login_shell,
-            environment_is_remote,
-        )
-        .await?;
+        let mut args = args;
+        let original_resolved_command =
+            get_command(&args, Some(&turn_environment.shell), allow_login_shell)
+                .map_err(command_argument_refusal)?;
         let original_invocation = args.command_invocation();
-        if original_resolved_command.preflight_shell_type == Some(ShellType::PowerShell)
-            && !environment_is_remote
-        {
+        if !original_invocation.is_argv() {
             codex_shell_command::PowershellAnalysisScope::select_executable(
                 original_resolved_command.command[0].clone(),
             );
         }
-        let policy_cwd = if !allow_native_analysis {
-            None
-        } else {
-            native_cwd
-                .as_ref()
-                .map(codex_utils_absolute_path::AbsolutePathBuf::as_path)
-        };
+        let policy_cwd = allow_native_analysis.then_some(native_cwd.as_path());
         let (mut policy_classification, mut policy_selection) =
-            crate::validation::analyze_validation_policy_with_shell(
-                original_invocation, original_resolved_command.preflight_shell_type, policy_cwd,
+            crate::validation::analyze_validation_policy(
+                original_invocation, policy_cwd,
             )
             .await
             .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
         if let Some(reason) = policy_classification.full_dot_five_refusal() {
             return Ok(Box::new(crate::validation_task::policy_refusal(&turn, reason)));
         }
-        let preflight = preflight_invocation_for_kd4_runtime(
-            turn.config.features.enabled(Feature::Kd4Runtime),
+        let preflight = preflight_invocation(
             original_invocation,
             &original_resolved_command.safety_command,
-            original_resolved_command.preflight_shell_type,
             policy_cwd,
         )
         .await
@@ -598,7 +473,6 @@ impl ExecCommandHandler {
             let message = format!("{issue}\nRegenerate the command and call `exec_command` again.");
             issue.into_pre_launch_error(message)
         })?;
-        let repaired = preflight.repaired();
         let mut repair_notice = {
             let mut notices: Vec<_> = args.argument_notices(nested).collect();
             notices.extend(preflight.model_notice());
@@ -609,41 +483,29 @@ impl ExecCommandHandler {
         let invocation_changed = &command_invocation != original_invocation;
         if invocation_changed {
             (policy_classification, policy_selection) =
-                crate::validation::analyze_validation_policy_with_shell(
-                    &command_invocation, original_resolved_command.preflight_shell_type, policy_cwd,
+                crate::validation::analyze_validation_policy(
+                    &command_invocation, policy_cwd,
                 )
                 .await
                 .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
             args.replace_command_invocation(&command_invocation);
         }
         let resolved_command = if invocation_changed {
-            let (updated_args, resolved) = get_command_async(
-                args,
-                session.as_ref(),
-                turn_environment,
-                allow_login_shell,
-                environment_is_remote,
-            )
-            .await?;
-            args = updated_args;
-            resolved
+            get_command(&args, Some(&turn_environment.shell), allow_login_shell)
+                .map_err(command_argument_refusal)?
         } else {
             original_resolved_command
         };
-        let validation_analysis = crate::validation::resolve_command_launch_analysis_with_shell(
+        let validation_analysis = crate::validation::resolve_command_launch_analysis(
             &command_invocation,
-            resolved_command.preflight_shell_type,
             policy_cwd,
             args.validation.clone(),
         );
+        let shell_wrapper_is_owned = !command_invocation.is_argv();
         let search_analysis = async {
-            if environment_is_remote || native_cwd.is_none() {
-                return Ok(false);
-            }
             let command = resolved_command.safety_command.clone();
-            let shell_type = resolved_command.preflight_shell_type;
             crate::tools::run_blocking_command_analysis(move || {
-                rg_search_no_match_eligible(&command, shell_type)
+                rg_search_no_match_eligible(&command, shell_wrapper_is_owned)
             })
             .await
             .map_err(|error| {
@@ -653,16 +515,15 @@ impl ExecCommandHandler {
         let managed_build_analysis = async {
             use crate::validation::ValidationPolicyClassification::{TargetedCompilation, Tooling};
             let Some(cwd) = policy_cwd.filter(|_| {
-                nested && !args.tty && !args.pipe_stdin && !environment_is_remote
+                nested && !args.tty && !args.pipe_stdin
                     && matches!(policy_classification, TargetedCompilation | Tooling)
             }) else {
                 return false;
             };
             let cwd = cwd.to_path_buf();
             let invocation = command_invocation.clone();
-            let shell = resolved_command.preflight_shell_type;
             crate::tools::run_blocking_command_analysis(move || {
-                is_managed_build(&invocation, shell, &cwd)
+                is_managed_build(&invocation, &cwd)
             })
             .await
             .unwrap_or(false)
@@ -689,22 +550,17 @@ impl ExecCommandHandler {
             search_no_match_eligible?
         };
         let hook_command = command_invocation.display_command();
-        // A representable remote cwd is not a host-local skill source.
-        if !environment_is_remote && let Some(native_cwd) = native_cwd.as_ref() {
-            maybe_emit_implicit_skill_invocation(
-                session.as_ref(),
-                context.turn.as_ref(),
-                &hook_command,
-                native_cwd,
-            )
-            .await;
-        }
+        maybe_emit_implicit_skill_invocation(
+            session.as_ref(),
+            context.turn.as_ref(),
+            &hook_command,
+            &native_cwd,
+        )
+        .await;
         let command = resolved_command.command;
         let safety_command = resolved_command.safety_command;
-        let shell_type = resolved_command.shell_type;
         let use_login_shell = resolved_command.use_login_shell;
         let is_powershell_script = command_invocation.is_powershell_script();
-        let shell_wrapper_is_owned = !command_invocation.is_argv();
         let command_for_display = hook_command.clone();
 
         let nested_search_window = args.uses_nested_search_window(nested, search_no_match_eligible);
@@ -718,7 +574,6 @@ impl ExecCommandHandler {
             additional_permissions,
             justification,
             prefix_rule,
-            force_fresh,
             ..
         } = args;
 
@@ -729,8 +584,6 @@ impl ExecCommandHandler {
             crate::tools::shell_output_summary::source_read_output_budget(&hook_command)
         });
 
-        let exec_permission_approvals_enabled =
-            session.features().enabled(Feature::ExecPermissionApprovals);
         let requested_additional_permissions = additional_permissions.clone();
         let effective_additional_permissions = apply_granted_turn_permissions_uri(
             context.session.as_ref(),
@@ -740,9 +593,6 @@ impl ExecCommandHandler {
             additional_permissions,
         )
         .await;
-        let additional_permissions_allowed = exec_permission_approvals_enabled
-            || (session.features().enabled(Feature::RequestPermissionsTool)
-                && effective_additional_permissions.permissions_preapproved);
 
         // Sticky turn permissions have already been approved, so they should
         // continue through the normal exec approval flow for the command.
@@ -771,7 +621,6 @@ impl ExecCommandHandler {
                 .clone())
         } else {
             normalize_and_validate_additional_permissions_uri(
-                additional_permissions_allowed,
                 context.turn.approval_policy.value(),
                 effective_additional_permissions.sandbox_permissions,
                 effective_additional_permissions
@@ -785,23 +634,21 @@ impl ExecCommandHandler {
                 return Err(err);
             }
         };
-        // A foreign grant cannot be represented by the host path type. Keep
-        // its URI profile for the selected execution environment regardless.
         let normalized_additional_permissions = normalized_additional_permissions_uri
             .clone()
-            .and_then(|permissions| {
-                codex_protocol::models::AdditionalPermissionProfile::try_from(permissions).ok()
-            });
+            .map(codex_protocol::models::AdditionalPermissionProfile::try_from)
+            .transpose()
+            .map_err(|error| command_argument_refusal(error.to_string()))?;
         let sandbox_context = (
             sandbox_permissions,
             effective_additional_permissions.sandbox_permissions,
             &normalized_additional_permissions_uri,
             effective_additional_permissions.permissions_preapproved,
             context.turn.approval_policy.value(),
-            crate::tools::sandboxing::command_windows_sandbox_level(&context.turn),
+            codex_protocol::config_types::WindowsSandboxLevel::Disabled,
         );
         let runtime_context = format!(
-            "shell={shell_type:?};login={use_login_shell};tty={tty};pipe_stdin={pipe_stdin};stall_timeout_ms={stall_timeout_ms:?};network={:?}",
+            "owned_pwsh={shell_wrapper_is_owned};login={use_login_shell};tty={tty};pipe_stdin={pipe_stdin};stall_timeout_ms={stall_timeout_ms:?};network={:?}",
             command_permissions.network_sandbox_policy(),
         );
         let input_context = format!("prefix={prefix_rule:?}");
@@ -810,11 +657,7 @@ impl ExecCommandHandler {
         if let Some(validation) = validation.as_mut() {
             validation.execution_context = Some(crate::validation::ValidationExecutionContext {
                 environment_id: turn_environment.environment_id.clone(),
-                cwd: if !allow_native_analysis {
-                    None
-                } else {
-                    native_cwd.as_ref().map(|cwd| cwd.as_path().to_path_buf())
-                },
+                cwd: policy_cwd.map(Path::to_path_buf),
                 command: command.clone(),
                 environment_fingerprint: environment_hash.clone(),
             });
@@ -838,18 +681,14 @@ impl ExecCommandHandler {
         drop(revision_phase);
         let identity_phase =
             crate::tools::tool_dispatch_trace::begin_tool_phase("exec_workspace_identity");
-        let workspace_identity = match cwd.to_abs_path() {
-            Ok(cwd) if allow_native_analysis => {
-                session
-                    .services
-                    .command_execution
-                    .current_workspace_identity_hash(
-                        &turn_environment.environment_id,
-                        cwd.as_path(),
-                    )
-                    .await
-            }
-            _ => None,
+        let workspace_identity = if allow_native_analysis {
+            session
+                .services
+                .command_execution
+                .current_workspace_identity_hash(native_cwd.as_path())
+                .await
+        } else {
+            None
         };
         drop(identity_phase);
         let key_phase = crate::tools::tool_dispatch_trace::begin_tool_phase("exec_attempt_key");
@@ -882,7 +721,6 @@ impl ExecCommandHandler {
         {
             return Err(FunctionCallError::structured(refusal));
         }
-        let validation_attempt = validation_launch;
         let _suite_permit = match crate::validation_task::reserve_policy(
             &session, &turn, &call_id, policy_classification,
             validation_launch,
@@ -893,115 +731,13 @@ impl ExecCommandHandler {
             &turn_environment.environment_id,
             &cwd,
             &command,
-            !tty && !pipe_stdin && !environment_is_remote,
+            !tty && !pipe_stdin,
             &effective_environment,
             fs.as_ref(),
         ).await {
             Ok(permit) => permit,
             Err(refusal) => return Ok(refusal),
         };
-        let attempt_phase =
-            crate::tools::tool_dispatch_trace::begin_tool_phase("exec_attempt_freshness");
-        if let Err(blocked) = session
-            .services
-            .command_execution
-            .begin_attempt_with_freshness(&attempt_key, repaired, force_fresh)
-            .await
-        {
-            return Err(command_not_started(
-                blocked.render_for_model(),
-            ));
-        }
-        drop(attempt_phase);
-
-        let interception_phase =
-            crate::tools::tool_dispatch_trace::begin_tool_phase("exec_patch_interception");
-        let interception_started_at = std::time::Instant::now();
-        let intercepted = intercept_apply_patch(
-            validation_attempt,
-            &command,
-            &cwd,
-            fs.as_ref(),
-            turn_environment.clone(),
-            context.session.clone(),
-            context.turn.clone(),
-            Some(&tracker),
-            &context.call_id,
-            "exec_command",
-            cancellation_token.clone(),
-        )
-        .await;
-        let interception_wall_time = interception_started_at.elapsed();
-        drop(interception_phase);
-        let observed_mutation_revision = tracker.lock().await.current_mutation_revision();
-        session
-            .services
-            .command_execution
-            .observe_repository_revision(&turn.sub_id, observed_mutation_revision)
-            .await;
-        match intercepted {
-            Ok(Some(output)) => {
-                let raw_output = output.into_text().into_bytes();
-                let raw_output_artifact = if raw_output.len() > crate::tools::command_output_artifact::LAZY_RAW_OUTPUT_ARTIFACT_THRESHOLD_BYTES { Some(create_raw_output_artifact(
-                    turn.config.codex_home.as_path(),
-                    &session.thread_id.to_string(),
-                    &raw_output,
-                )
-                .await) } else { None };
-                session
-                    .services
-                    .command_execution
-                    .record_exit(&attempt_key, 0)
-                    .await;
-                let mut response = ExecCommandToolOutput {
-                    stream_chunks: None,
-                    stream_ranges: None,
-                    output_ranges: Some(crate::unified_exec::head_tail_buffer::OutputChunkRanges {
-                        range: 0..raw_output.len() as u64,
-                        gap: None,
-                    }),
-                    process_output: None,
-                    environment_receipt: None,
-                    sandbox_denied: false,
-                    error: None,
-                    validation: validation.clone(),
-                    event_call_id: String::new(),
-                    chunk_id: String::new(),
-                    wall_time: interception_wall_time,
-                    raw_output,
-                    truncation_policy: turn.model_info.truncation_policy.into(),
-                    max_output_tokens,
-                    process_id: None,
-                    quiet_on_success: false,
-                    session_capabilities: None,
-                    exit_code: Some(0),
-                    process_exited: true,
-                    search_no_match: false,
-                    original_token_count: None,
-                    hook_command: Some(hook_command),
-                    tool_cwd: hook_tool_cwd.clone(),
-                    raw_output_artifact,
-                    repair_notice,
-                    validation_receipt_id: None,
-                    criterion_evidence: None,
-                    pending_deferred_completions: Vec::new(),
-                };
-                response
-                    .prepare_recovery_artifact(
-                        turn.config.codex_home.as_path(),
-                        &session.thread_id.to_string(),
-                    )
-                    .await;
-                return Ok(boxed_tool_output(response));
-            }
-            Ok(None) => {}
-            Err(err) => {
-                err.record_attempt_failure(&session.services.command_execution, &attempt_key)
-                    .await;
-                return Err(err.into_error());
-            }
-        }
-
         // Carry only an in-memory target through launch. The output task
         // materializes durable storage only after output exceeds the inline
         // projection threshold, so process startup never waits on artifact
@@ -1025,7 +761,7 @@ impl ExecCommandHandler {
             .await
             .map_err(|error| command_not_started(error.to_string()))?;
         let process_id = process_id_reservation.process_id();
-        let validation_targets = if !shell_wrapper_is_owned && !tty && !pipe_stdin && !environment_is_remote
+        let validation_targets = if !shell_wrapper_is_owned && !tty && !pipe_stdin
             && turn.full_suite_budget.compilation_evidence_inputs(
                 &crate::validation_task::reservation_owner(&session, &turn, &call_id),
             ).is_some()
@@ -1034,11 +770,9 @@ impl ExecCommandHandler {
         } else { None };
         let mut validation_owner =
             crate::validation_task::ExecValidationOwner::Direct(validation_targets);
-        let layout_probe = if !shell_wrapper_is_owned && !tty && !pipe_stdin
-            && !environment_is_remote && let Some(cwd) = native_cwd.as_ref()
-        {
+        let layout_probe = if !shell_wrapper_is_owned && !tty && !pipe_stdin {
             crate::tools::handlers::source_path_repair::completion::begin_probe(
-                &turn, cwd.as_path(), &command,
+                &turn, native_cwd.as_path(), &command,
             ).await
         } else {
             None
@@ -1052,7 +786,6 @@ impl ExecCommandHandler {
                     attempt_key: attempt_key.clone(),
                     managed_build_wait_key,
                     raw_output_artifact: raw_output_artifact.clone(),
-                    shell_type,
                     shell_wrapper_is_owned,
                     hook_command: hook_command.clone(),
                     process_id,
@@ -1061,11 +794,7 @@ impl ExecCommandHandler {
                     max_output_tokens,
                     cwd: cwd.clone(),
 
-                    normalization_cwd: if turn_environment.environment.is_remote() {
-                        None
-                    } else {
-                        native_cwd.as_ref().map(|cwd| cwd.as_path().to_path_buf())
-                    },
+                    normalization_cwd: Some(native_cwd.as_path().to_path_buf()),
                     turn_environment: turn_environment.clone(),
                     tty,
                     pipe_stdin,
@@ -1100,14 +829,12 @@ impl ExecCommandHandler {
                         None => notice,
                     });
                 }
-                attach_powershell_failure_advisory(&mut output, shell_type, is_powershell_script);
-                if !environment_is_remote && let Some(native_cwd) = native_cwd.as_ref() {
-                    let _ = super::bounded_failure_read(
-                        Some(bound),
-                        attach_missing_rg_path_advisory(&mut output, native_cwd.as_path(), &turn),
-                    )
-                    .await;
-                }
+                attach_powershell_failure_advisory(&mut output, shell_wrapper_is_owned, is_powershell_script);
+                let _ = super::bounded_failure_read(
+                    Some(bound),
+                    attach_missing_rg_path_advisory(&mut output, native_cwd.as_path(), &turn),
+                )
+                .await;
                 super::retain_nested_failure_output(&mut output, &session, &turn, &call_id, false);
                 record_nested_failure_cleanup_state(&session, process_id, output.process_id.is_some(), bound).await;
                 return Ok(boxed_tool_output(*output));
@@ -1163,7 +890,7 @@ impl ExecCommandHandler {
                 // complete answer or for a no-match result.
                 if nested_search_window && let Some(process_id) = response.process_id {
                     let notice = format!(
-                        "Search still running after {} s: this output is partial and is not a no-match result. Poll with write_stdin using session_id {process_id} and incarnation from this result's session_capabilities. To stop the search and narrow the scope, use the same two fields with terminate: true.",
+                        "Search still running after {} s: this output is partial and is not a no-match result. Poll with manage_process/interact using session_id {process_id} and incarnation from this result's session_capabilities. To stop the search and narrow the scope, use the same two fields with terminate: true.",
                         super::NESTED_SEARCH_EXEC_YIELD_TIME_MS / 1000,
                     );
                     response.repair_notice = Some(match response.repair_notice.take() {
@@ -1180,7 +907,7 @@ impl ExecCommandHandler {
                             .await;
                     }
                 } else if let Some(exit_code) = response.exit_code {
-                    let tracked = if let Some((execution_id, parent_tool_execution_id)) =
+                    if let Some((execution_id, parent_tool_execution_id)) =
                         tracked_execution.as_ref()
                     {
                         session
@@ -1192,33 +919,19 @@ impl ExecCommandHandler {
                                 parent_tool_execution_id,
                                 Some(exit_code),
                             )
-                            .await
-                    } else {
-                        CompletionApplyResult::Missing
-                    };
-                    if !matches!(
-                        tracked,
-                        CompletionApplyResult::Applied | CompletionApplyResult::AlreadyApplied
-                    ) {
-                        session
-                            .services
-                            .command_execution
-                            .record_exit(&attempt_key, exit_code)
                             .await;
                     }
                 }
-                attach_powershell_failure_advisory(&mut response, shell_type, is_powershell_script);
-                if !environment_is_remote && let Some(native_cwd) = native_cwd.as_ref() {
-                    attach_missing_rg_path_advisory(&mut response, native_cwd.as_path(), &turn)
-                        .await;
-                    attach_hidden_rg_directory_advisory(
-                        &mut response,
-                        native_cwd.as_path(),
-                        &turn,
-                        &session.services.git_workspace,
-                    )
+                attach_powershell_failure_advisory(&mut response, shell_wrapper_is_owned, is_powershell_script);
+                attach_missing_rg_path_advisory(&mut response, native_cwd.as_path(), &turn)
                     .await;
-                }
+                attach_hidden_rg_directory_advisory(
+                    &mut response,
+                    native_cwd.as_path(),
+                    &turn,
+                    &session.services.git_workspace,
+                )
+                .await;
                 response
                     .prepare_recovery_artifact(
                         turn.config.codex_home.as_path(),
@@ -1229,7 +942,7 @@ impl ExecCommandHandler {
                     && let crate::validation_task::ExecValidationOwner::Direct(targets) = validation_owner
                 {
                     crate::validation_task::retain_exec_compilation(
-                        &session, &turn, &call_id, &mut response, &turn_environment, &cwd, targets,
+                        &session, &turn, &call_id, &mut response, &turn_environment, targets,
                     ).await;
                 }
                 if let Some(probe) = layout_probe {
@@ -1249,7 +962,7 @@ impl ExecCommandHandler {
                     output_text.as_bytes(),
                 )
                 .await;
-                let tracked = if let Some((execution_id, parent_tool_execution_id)) =
+                if let Some((execution_id, parent_tool_execution_id)) =
                     tracked_execution.as_ref()
                 {
                     session
@@ -1261,18 +974,6 @@ impl ExecCommandHandler {
                             parent_tool_execution_id,
                             Some(output.exit_code),
                         )
-                        .await
-                } else {
-                    CompletionApplyResult::Missing
-                };
-                if !matches!(
-                    tracked,
-                    CompletionApplyResult::Applied | CompletionApplyResult::AlreadyApplied
-                ) {
-                    session
-                        .services
-                        .command_execution
-                        .record_exit(&attempt_key, output.exit_code)
                         .await;
                 }
                 let original_token_count = approx_token_count(&output_text);
@@ -1312,7 +1013,7 @@ impl ExecCommandHandler {
                     criterion_evidence: None,
                     pending_deferred_completions: Vec::new(),
                 };
-                attach_powershell_failure_advisory(&mut response, shell_type, is_powershell_script);
+                attach_powershell_failure_advisory(&mut response, shell_wrapper_is_owned, is_powershell_script);
                 response
                     .prepare_recovery_artifact(
                         turn.config.codex_home.as_path(),
@@ -1329,7 +1030,7 @@ impl ExecCommandHandler {
             }) => {
                 // The process completed; retain its actual outcome in command
                 // accounting while ending this model turn on failed durability.
-                let tracked = if let Some((execution_id, parent_tool_execution_id)) =
+                if let Some((execution_id, parent_tool_execution_id)) =
                     tracked_execution.as_ref()
                 {
                     session
@@ -1341,18 +1042,6 @@ impl ExecCommandHandler {
                             parent_tool_execution_id,
                             Some(exit_code),
                         )
-                        .await
-                } else {
-                    CompletionApplyResult::Missing
-                };
-                if !matches!(
-                    tracked,
-                    CompletionApplyResult::Applied | CompletionApplyResult::AlreadyApplied
-                ) {
-                    session
-                        .services
-                        .command_execution
-                        .record_exit(&attempt_key, exit_code)
                         .await;
                 }
                 Err(FunctionCallError::Fatal(
@@ -1367,21 +1056,6 @@ impl ExecCommandHandler {
                 ))
             }
             Err(err) => {
-                let proven_launch_refusal = matches!(
-                    &err,
-                    UnifiedExecError::CreateProcess { refusal: Some(_), .. }
-                );
-                // A generic error is not native exit evidence. Once registered,
-                // only the owner/watcher's authoritative outcome may finish it.
-                // A watcher may already have retired a registered identity, so
-                // absence from the live ledger is not proof of a pre-spawn failure.
-                if proven_launch_refusal && tracked_execution.is_none() {
-                    session
-                        .services
-                        .command_execution
-                        .record_exit(&attempt_key, -1)
-                        .await;
-                }
                 let repair = repair_notice
                     .as_deref()
                     .map_or(String::new(), |notice| format!("\n{notice}"));
@@ -1412,8 +1086,8 @@ impl CoreToolRuntime for ExecCommandHandler {
         true
     }
 
-    fn command_argument_format(&self) -> Option<crate::tools::registry::CommandArgumentFormat> {
-        Some(crate::tools::registry::CommandArgumentFormat::Exec)
+    fn is_native_command(&self) -> bool {
+        true
     }
 
     fn tool_execution_timing(&self) -> ToolExecutionTiming {
@@ -1452,9 +1126,8 @@ impl CoreToolRuntime for ExecCommandHandler {
         })
     }
 
-    /// Resolves `workdir` against the selected environment exactly as
-    /// `handle_call` does. Remote commands and unresolvable selections keep the
-    /// host cwd; the handler still rejects invalid selections before launch.
+    /// Resolves `workdir` against the ready local environment, as in `handle_call`.
+    /// If readiness or resolution is unavailable the hook keeps the host cwd.
     fn pre_tool_use_cwd(&self, invocation: &ToolInvocation) -> Option<codex_utils_path_uri::PathUri> {
         let ToolPayload::Function { arguments } = &invocation.payload else {
             return None;
@@ -1462,12 +1135,8 @@ impl CoreToolRuntime for ExecCommandHandler {
         let args: ExecCommandEnvironmentArgs = parse_arguments(arguments).ok()?;
         let environment = crate::tools::handlers::resolve_tool_environment(
             &invocation.step_context.environments,
-            args.environment_id.as_deref(),
         )
         .ok()??;
-        if environment.environment.is_remote() {
-            return None;
-        }
         let environment_cwd = environment.cwd();
         args.workdir
             .as_deref()
@@ -1567,20 +1236,6 @@ fn exec_command_error_output(
     use codex_protocol::tool_failure::ToolFailureCode;
     let failure = match error {
         UnifiedExecError::ApprovalRefused(failure) => failure.as_ref().clone(),
-        UnifiedExecError::RemoteStart { error } => {
-            if let Some(scope) = error.process_start_permission_scope() {
-                return Err(FunctionCallError::permission_denied_before_execution(
-                    message,
-                    "operating_system",
-                    scope,
-                ));
-            }
-            if error.process_start_was_cancelled_before_launch() {
-                ToolFailure::no_effects(ToolFailureCode::Cancelled, message)
-            } else {
-                ToolFailure::new(ToolFailureCode::UncertainEffects, message)
-            }
-        }
         UnifiedExecError::LaunchInputRefused { kind, .. } if no_process_registered => {
             ToolFailure::handler_refusal(ToolFailureCode::InvalidInput, message, kind)
         }

@@ -6,17 +6,18 @@ use chrono::NaiveDateTime;
 use chrono::Utc;
 use codex_git_utils::RepositoryContext;
 use codex_git_utils::discover_repository_context;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::ThreadId;
 use codex_protocol::items::TurnItem;
+use codex_protocol::items::UserMessageItem;
+use codex_protocol::items::user_message_preview;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettings;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettingsReducer;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::TurnEnvironmentSelections;
-use codex_protocol::protocol::UserMessageEvent;
 use codex_protocol::protocol::strip_user_message_prefix;
-use codex_protocol::protocol::user_message_preview;
+use codex_state::RolloutProviderAttribution;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 use crate::CreateThreadParams;
@@ -38,11 +39,15 @@ pub(crate) struct ThreadMetadataSync {
     // An ambiguous append needs one ordering fence, independently of the
     // metadata projection remaining stale until its recovery barrier.
     pub(crate) append_ordering_uncertain: bool,
+    // Epoch of the durable witness committed before this owner published rollout
+    // bytes that its indexed row does not cover yet. Settled only for that epoch.
+    pub(crate) publication: Option<i64>,
     thread_id: ThreadId,
     preview_seen: bool,
     first_user_message_seen: bool,
     title_seen: bool,
     settings_reducer: PersistedThreadSettingsReducer,
+    provider_attribution: RolloutProviderAttribution,
     explicit_settings: ThreadMetadataPatch,
     uncertain_live_git: Vec<(usize, serde_json::Value)>,
     pending_update: Option<ThreadMetadataPatch>,
@@ -81,7 +86,7 @@ impl ThreadMetadataSync {
         let created_at = Utc::now();
         let cwd = params.metadata.cwd.clone().unwrap_or_default();
         let mut update = ThreadMetadataPatch {
-            model_provider: Some(params.metadata.model_provider.clone()),
+            model_provider: Some(OPENAI_PROVIDER_ID.to_string()),
             created_at: Some(created_at),
             updated_at: Some(created_at),
             source: Some(params.source.clone()),
@@ -100,10 +105,12 @@ impl ThreadMetadataSync {
             thread_id: params.thread_id,
             history_observation_uncertain: false,
             append_ordering_uncertain: false,
+            publication: None,
             preview_seen: false,
             first_user_message_seen: false,
             title_seen: false,
             settings_reducer: settings_reducer_from_persistence_metadata(&params.metadata),
+            provider_attribution: RolloutProviderAttribution::default(),
             explicit_settings: ThreadMetadataPatch::default(),
             uncertain_live_git: Vec::new(),
             pending_update: Some(update),
@@ -119,10 +126,12 @@ impl ThreadMetadataSync {
             thread_id: params.thread_id,
             history_observation_uncertain: false,
             append_ordering_uncertain: false,
+            publication: None,
             preview_seen: false,
             first_user_message_seen: false,
             title_seen: false,
             settings_reducer: settings_reducer_from_persistence_metadata(&params.metadata),
+            provider_attribution: RolloutProviderAttribution::default(),
             explicit_settings: ThreadMetadataPatch::default(),
             uncertain_live_git: Vec::new(),
             pending_update: None,
@@ -137,10 +146,6 @@ impl ThreadMetadataSync {
         let update = self.observe_resume_history(history);
         self.merge_pending_update(update);
         self.defer_resume_update_until_append = self.pending_update.is_some();
-    }
-
-    pub(crate) fn has_pending_update(&self) -> bool {
-        self.pending_update.is_some()
     }
 
     pub(crate) fn take_pending_update(&self) -> Option<PendingThreadMetadataPatch> {
@@ -190,6 +195,34 @@ impl ThreadMetadataSync {
         !self.defer_create_update_until_history_exists && !self.defer_resume_update_until_append
     }
 
+    /// A created thread has no indexed row yet, so even its header is a rollout
+    /// prefix that the index does not cover until the first metadata barrier.
+    pub(crate) fn may_publish_header(&self) -> bool {
+        self.defer_create_update_until_history_exists
+    }
+
+    /// Whether the index already reflects everything this owner accepted. A bare
+    /// `updated_at` touch is coalesced by design and never makes it stale.
+    pub(crate) fn index_settled(&self) -> bool {
+        !self.history_observation_uncertain
+            && !self.append_ordering_uncertain
+            && self
+                .pending_update
+                .as_ref()
+                .is_none_or(|update| !update_has_metadata_facts(update))
+    }
+
+    /// Whether publishing `items` can run the rollout ahead of the indexed row
+    /// while no witness of this owner covers the gap yet.
+    pub(crate) fn needs_publication_witness(&self, items: &[RolloutItem]) -> bool {
+        self.publication.is_none()
+            && (self.may_publish_header()
+                || !self.index_settled()
+                || items
+                    .iter()
+                    .any(codex_state::rollout_item_affects_thread_metadata))
+    }
+
     pub(crate) fn mark_pending_update_applied(&mut self, receipt: PendingThreadMetadataReceipt) {
         if self.pending_update_generation == receipt.generation {
             self.pending_update = None;
@@ -211,7 +244,7 @@ impl ThreadMetadataSync {
                     pending.$field = previous.$field;
                 })* };
             }
-            preserve_explicit_fields!(model, model_provider, reasoning_effort, cwd, approval_mode, permission_profile);
+            preserve_explicit_fields!(model, reasoning_effort, cwd, approval_mode, permission_profile);
         }
         self.explicit_settings = explicit;
         let candidates = std::mem::take(&mut self.uncertain_live_git);
@@ -320,6 +353,9 @@ impl ThreadMetadataSync {
             if !codex_state::rollout_item_affects_thread_metadata(item) {
                 continue;
             }
+            if let Some(provider) = self.provider_attribution.observe(self.thread_id, item) {
+                update.model_provider = Some(provider.to_string());
+            }
             if matches!(item, RolloutItem::TurnContext(_)
                 | RolloutItem::EventMsg(
                     EventMsg::ThreadSettingsApplied(_) | EventMsg::TurnStarted(_)
@@ -328,30 +364,26 @@ impl ThreadMetadataSync {
             {
                 let mut previous_settings = self.settings_reducer.settings().clone();
                 let explicit = &mut self.explicit_settings;
-                let (model, provider, effort, cwd, policy) = match item {
+                let (model, effort, cwd, policy) = match item {
                     RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) => (
-                        true, true, event.thread_settings.reasoning_effort.is_some(),
-                        event.thread_settings.environments.is_some(), true,
+                        true, event.thread_settings.reasoning_effort.is_some(), true, true,
                     ),
                     RolloutItem::TurnContext(turn) if self.settings_reducer.accepts_turn_context(turn) => (
-                        true, false, turn.effort.is_some(),
-                        self.settings_reducer.accepts_turn_context_environments(), true,
+                        true, turn.effort.is_some(),
+                        self.settings_reducer.accepts_turn_context_cwd(), true,
                     ),
-                    _ => (false, false, false, false, false),
+                    _ => (false, false, false, false),
                 };
                 // Force just the fields explicitly changed and then actually
                 // supplied by a new canonical observation to be emitted again.
                 if model && explicit.model.take().is_some() {
                     previous_settings.model = None;
                 }
-                if provider && explicit.model_provider.take().is_some() {
-                    previous_settings.model_provider_id = None;
-                }
                 if effort && explicit.reasoning_effort.take().is_some() {
                     previous_settings.reasoning_effort = None;
                 }
                 if cwd && explicit.cwd.take().is_some() {
-                    previous_settings.environments = None;
+                    previous_settings.cwd = None;
                 }
                 if policy && explicit.approval_mode.take().is_some() {
                     previous_settings.approval_policy = None;
@@ -399,17 +431,11 @@ impl ThreadMetadataSync {
                     }
                 }
                 RolloutItem::TurnContext(_) => {}
-                RolloutItem::EventMsg(EventMsg::UserMessage(user)) => {
-                    self.observe_user_message(user, &mut update);
-                }
                 RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => {
                     if let TurnItem::UserMessage(user) = &event.item
                         && !(self.preview_seen && self.first_user_message_seen && self.title_seen)
                     {
-                        self.observe_user_message(
-                            &user.as_legacy_user_message_event(),
-                            &mut update,
-                        );
+                        self.observe_user_message(user, &mut update);
                     }
                 }
                 RolloutItem::EventMsg(EventMsg::TokenCount(token_count)) => {
@@ -434,7 +460,6 @@ impl ThreadMetadataSync {
                 | RolloutItem::SessionDiagnostics(_)
                 | RolloutItem::EventMsg(_)
                 | RolloutItem::ResponseItem(_)
-                | RolloutItem::InterAgentCommunication(_)
                 | RolloutItem::InterAgentCommunicationMetadata { .. }
                 | RolloutItem::Compacted(_)
                 | RolloutItem::WorldState(_)
@@ -444,7 +469,7 @@ impl ThreadMetadataSync {
         Some(update)
     }
 
-    fn observe_user_message(&mut self, user: &UserMessageEvent, update: &mut ThreadMetadataPatch) {
+    fn observe_user_message(&mut self, user: &UserMessageItem, update: &mut ThreadMetadataPatch) {
         if !(self.preview_seen && self.first_user_message_seen)
             && let Some(preview) = user_message_preview(user)
         {
@@ -458,7 +483,8 @@ impl ThreadMetadataSync {
             }
         }
         if !self.title_seen {
-            let title = strip_user_message_prefix(user.message.as_str());
+            let message = user.message();
+            let title = strip_user_message_prefix(&message);
             if !title.is_empty() {
                 self.title_seen = true;
                 update.title = Some(title.to_string());
@@ -469,7 +495,6 @@ impl ThreadMetadataSync {
     pub(crate) fn record_explicit_update(&mut self, patch: ThreadMetadataPatch) {
         self.explicit_settings.merge(ThreadMetadataPatch {
             model: patch.model.clone(),
-            model_provider: patch.model_provider.clone(),
             reasoning_effort: patch.reasoning_effort.clone(),
             cwd: patch.cwd.clone(),
             approval_mode: patch.approval_mode,
@@ -550,15 +575,12 @@ impl ThreadMetadataSync {
 fn settings_reducer_from_persistence_metadata(
     metadata: &crate::ThreadPersistenceMetadata,
 ) -> PersistedThreadSettingsReducer {
-    let environments = metadata
+    let cwd = metadata
         .cwd
         .as_ref()
-        .and_then(|cwd| AbsolutePathBuf::from_absolute_path(cwd).ok())
-        .map(|cwd| TurnEnvironmentSelections::new(cwd, Vec::new()));
+        .and_then(|cwd| AbsolutePathBuf::from_absolute_path(cwd).ok());
     PersistedThreadSettingsReducer::new(PersistedThreadSettings {
-        model_provider_id: (!metadata.model_provider.is_empty())
-            .then(|| metadata.model_provider.clone()),
-        environments,
+        cwd,
         ..Default::default()
     })
 }
@@ -568,11 +590,6 @@ fn apply_persisted_settings_delta(
     current: &PersistedThreadSettings,
     update: &mut ThreadMetadataPatch,
 ) {
-    if previous.model_provider_id != current.model_provider_id
-        && let Some(model_provider_id) = current.model_provider_id.clone()
-    {
-        update.model_provider = Some(model_provider_id);
-    }
     if previous.model != current.model
         && let Some(model) = current.model.clone()
     {
@@ -583,10 +600,10 @@ fn apply_persisted_settings_delta(
     {
         update.reasoning_effort = Some(reasoning_effort);
     }
-    if previous.environments != current.environments
-        && let Some(environments) = current.environments.as_ref()
+    if previous.cwd != current.cwd
+        && let Some(cwd) = current.cwd.as_ref()
     {
-        update.cwd = Some(environments.legacy_fallback_cwd.to_path_buf());
+        update.cwd = Some(cwd.to_path_buf());
     }
     if previous.approval_policy != current.approval_policy
         && let Some(approval_policy) = current.approval_policy

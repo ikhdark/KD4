@@ -12,12 +12,3 @@ path = "src/lib.rs"
 [lints]
 workspace = true
 
-[dependencies]
-codex-api = { workspace = true }
-codex-protocol = { workspace = true }
-http = { workspace = true }
-schemars = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
-url = { workspace = true }
-

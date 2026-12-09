@@ -17,6 +17,8 @@ use opentelemetry::metrics::Gauge;
 use opentelemetry::metrics::Histogram;
 use opentelemetry::metrics::Meter;
 use opentelemetry::metrics::MeterProvider as _;
+use opentelemetry_otlp::OTEL_EXPORTER_OTLP_METRICS_ENDPOINT;
+use opentelemetry_otlp::OTEL_EXPORTER_OTLP_METRICS_INSECURE;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_METRICS_TIMEOUT;
 use opentelemetry_otlp::Protocol;
 use opentelemetry_otlp::WithExportConfig;
@@ -73,7 +75,6 @@ const SECOND_DURATION_BOUNDARIES: &[f64] = &[
 fn millisecond_duration_boundaries(name: &str) -> &'static [f64] {
     match name {
         names::SSE_PHASE_DURATION_METRIC
-        | names::TRANSPORT_PHASE_DURATION_METRIC
         | names::STARTUP_PHASE_DURATION_METRIC
         | names::TOOL_LIFECYCLE_PHASE_DURATION_METRIC => PHASE_DURATION_BOUNDARIES_MS,
         names::API_CALL_DURATION_METRIC
@@ -519,13 +520,6 @@ impl MetricsClient {
         Ok(self.0.attributes(tags.into())?.into())
     }
 
-    pub(crate) fn attributes_for_tags<'a>(
-        &'a self,
-        tags: MetricTags<'a>,
-    ) -> Result<Cow<'a, [KeyValue]>> {
-        self.0.attributes(tags)
-    }
-
     /// Send a single counter increment.
     pub fn counter(&self, name: &str, inc: i64, tags: &[(&str, &str)]) -> Result<()> {
         self.counter_with_tags(name, inc, tags.into())
@@ -783,19 +777,23 @@ fn build_otlp_metric_exporter(
                 }
             })?;
 
-            let tls_config =
-                crate::otlp::grpc_tls_config(&endpoint, tls.as_ref()).map_err(|err| {
-                    MetricsError::InvalidConfig {
-                        message: err.to_string(),
-                    }
-                })?;
+            let (channel, timeout) = crate::otlp::build_grpc_channel(
+                &endpoint,
+                tls.as_ref(),
+                OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+                OTEL_EXPORTER_OTLP_METRICS_INSECURE,
+                OTEL_EXPORTER_OTLP_METRICS_TIMEOUT,
+            )
+            .map_err(|err| MetricsError::InvalidConfig {
+                message: err.to_string(),
+            })?;
 
             opentelemetry_otlp::MetricExporter::builder()
                 .with_tonic()
-                .with_endpoint(endpoint)
+                .with_channel(channel)
+                .with_timeout(timeout)
                 .with_temporality(temporality)
                 .with_metadata(MetadataMap::from_headers(header_map))
-                .with_tls_config(tls_config)
                 .build()
                 .map_err(|source| MetricsError::ExporterBuild { source })
         }

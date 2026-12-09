@@ -500,43 +500,31 @@ fn classify_with_runners(
         CommandInvocation::Argv { program, args } => {
             commands::classify_argv_with_runners(program, args, runners)
         }
-        CommandInvocation::Script(script) => {
-            commands::classify_script_with_runners(script, runners)
-        }
-        CommandInvocation::PowerShellScript(script) => {
+        CommandInvocation::Script(script) | CommandInvocation::PowerShellScript(script) => {
             commands::classify_powershell_script_with_runners(script, runners)
         }
     }
 }
 
 
-pub async fn resolve_command_validation_with_shell(
+pub async fn resolve_command_validation(
     invocation: &CommandInvocation,
-    shell_type: Option<codex_shell_command::shell_detect::ShellType>,
     cwd: Option<&std::path::Path>,
     declared: Option<codex_protocol::validation::ValidationCommandContext>,
 ) -> Result<Option<CommandValidation>, tokio::task::JoinError> {
-    resolve_command_launch_analysis_with_shell(invocation, shell_type, cwd, declared)
+    resolve_command_launch_analysis(invocation, cwd, declared)
         .await
         .map(|(validation, _)| validation)
 }
 
 /// Keep native syntax work on the analysis worker, including observation policy.
 /// Argument decoding and Code Mode preflight must remain structural only.
-pub async fn resolve_command_launch_analysis_with_shell(
+pub async fn resolve_command_launch_analysis(
     invocation: &CommandInvocation,
-    shell_type: Option<codex_shell_command::shell_detect::ShellType>,
     cwd: Option<&std::path::Path>,
     declared: Option<codex_protocol::validation::ValidationCommandContext>,
 ) -> Result<(Option<CommandValidation>, bool), tokio::task::JoinError> {
-    let invocation = match invocation {
-        CommandInvocation::Script(script)
-            if shell_type == Some(codex_shell_command::shell_detect::ShellType::PowerShell) =>
-        {
-            CommandInvocation::PowerShellScript(script.clone())
-        }
-        _ => invocation.clone(),
-    };
+    let invocation = invocation.clone();
     let cwd = cwd.map(std::path::Path::to_path_buf);
     crate::run_blocking_command_analysis(move || {
         let runners = cwd.as_deref().map(repository_runners).unwrap_or_default();
@@ -546,10 +534,7 @@ pub async fn resolve_command_launch_analysis_with_shell(
                     .chain(args.iter().cloned())
                     .collect::<Vec<_>>(),
             ),
-            CommandInvocation::Script(script) => {
-                codex_shell_command::validation::standalone_argv(script)
-            }
-            CommandInvocation::PowerShellScript(script) => {
+            CommandInvocation::Script(script) | CommandInvocation::PowerShellScript(script) => {
                 codex_shell_command::validation::standalone_powershell_argv(script).or_else(|| {
                     // Canonical numeric --set values are not direct-execution
                     // proof. Admit them for receipts only through an exact,
@@ -570,7 +555,7 @@ pub async fn resolve_command_launch_analysis_with_shell(
         };
         // Classification and receipt matching must describe the same literal
         // PowerShell argv; POSIX shlex removes unquoted Windows backslashes.
-        let classification = if matches!(invocation, CommandInvocation::PowerShellScript(_))
+        let classification = if !invocation.is_argv()
             && let Some((program, args)) = argv.as_ref().and_then(|argv| argv.split_first())
         {
             codex_shell_command::validation::classify_argv_with_runners(program, args, &runners)
@@ -652,33 +637,14 @@ fn compilation_completion_args(args: &[String], managed_lane: bool) -> Option<(V
 }
 
 /// A successful opaque classification is not an analysis worker failure.
-pub async fn analyze_validation_policy_with_shell(
+pub async fn analyze_validation_policy(
     invocation: &CommandInvocation,
-    shell_type: Option<codex_shell_command::shell_detect::ShellType>,
     cwd: Option<&std::path::Path>,
 ) -> Result<(ValidationPolicyClassification, String), tokio::task::JoinError> {
-    let invocation = match invocation {
-        CommandInvocation::Script(script)
-            if shell_type == Some(codex_shell_command::shell_detect::ShellType::PowerShell) =>
-        {
-            CommandInvocation::PowerShellScript(script.clone())
-        }
-        _ => invocation.clone(),
-    };
+    let invocation = invocation.clone();
     let cwd = cwd.map(std::path::Path::to_path_buf);
     crate::run_blocking_command_analysis(move || {
         let load_runners = || cwd.as_deref().map(repository_runners).unwrap_or_default();
-        if let CommandInvocation::Script(script) = &invocation
-            && shell_type == Some(codex_shell_command::shell_detect::ShellType::Cmd)
-        {
-            // CMD quoting and separators are not POSIX shell syntax. Route
-            // selected-shell scripts through the same policy as literal cmd argv.
-            return codex_shell_command::validation::analyze_validation_policy_argv_with_runner_lookup(
-                "cmd",
-                &["/c".to_owned(), script.clone()],
-                load_runners,
-            );
-        }
         analyze_policy_with_runner_lookup(&invocation, load_runners)
     })
     .await
@@ -692,7 +658,7 @@ pub async fn full_dot_five_argv_refusal(
 ) -> Result<Option<&'static str>, tokio::task::JoinError> {
     let Some((program, args)) = command.split_first() else { return Ok(None); };
     let invocation = CommandInvocation::Argv { program: program.clone(), args: args.to_vec() };
-    analyze_validation_policy_with_shell(&invocation, None, cwd)
+    analyze_validation_policy(&invocation, cwd)
         .await
         .map(|(class, _)| class.full_dot_five_refusal())
 }
@@ -726,10 +692,7 @@ fn analyze_policy_with_runner_lookup<R: AsRef<[codex_shell_command::validation::
         CommandInvocation::Argv { program, args } => {
             commands::analyze_validation_policy_argv_with_runner_lookup(program, args, load_runners)
         }
-        CommandInvocation::Script(script) => {
-            commands::analyze_validation_policy_script_with_runner_lookup(script, false, load_runners)
-        }
-        CommandInvocation::PowerShellScript(script) => {
+        CommandInvocation::Script(script) | CommandInvocation::PowerShellScript(script) => {
             commands::analyze_validation_policy_script_with_runner_lookup(script, true, load_runners)
         }
     }
@@ -738,10 +701,9 @@ fn analyze_policy_with_runner_lookup<R: AsRef<[codex_shell_command::validation::
 pub fn classify_validation(invocation: &CommandInvocation) -> ValidationClassification {
     match invocation {
         CommandInvocation::Argv { program, args } => classify_argv(program, args),
-        CommandInvocation::Script(script) => {
-            codex_shell_command::validation::classify_script(script)
+        CommandInvocation::Script(script) | CommandInvocation::PowerShellScript(script) => {
+            classify_powershell_script(script)
         }
-        CommandInvocation::PowerShellScript(script) => classify_powershell_script(script),
     }
 }
 

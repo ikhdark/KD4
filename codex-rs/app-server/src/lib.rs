@@ -144,8 +144,7 @@ async fn install_config_loaders_from_config(
     let discovered_thread_config_loader =
         thread_config_loader_for_endpoint(config.experimental_thread_config_endpoint.as_deref());
     config_manager.replace_thread_config_loader(Arc::clone(&discovered_thread_config_loader));
-    let auth_manager =
-        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await;
+    let auth_manager = AuthManager::shared_from_config(config).await;
     config_manager.replace_cloud_config_bundle_loader(
         Arc::clone(&auth_manager),
         config.chatgpt_base_url.clone(),
@@ -791,13 +790,7 @@ async fn run_main_owned(
 
     let local_runtime_paths =
         ExecServerRuntimePaths::from_optional_path(arg0_paths.codex_self_exe.clone())?;
-    let environment_manager = if ignore_user_config {
-        EnvironmentManager::from_env_with_http_client_factory(Some(local_runtime_paths), config.http_client_factory()).await
-    } else {
-        EnvironmentManager::from_codex_home_with_http_client_factory(codex_home.clone(), Some(local_runtime_paths), config.http_client_factory()).await
-    }
-    .map(Arc::new)
-    .map_err(std::io::Error::other)?;
+    let environment_manager = Arc::new(EnvironmentManager::local(local_runtime_paths));
 
     *otel = codex_core::otel_init::build_provider_async(
         &config,
@@ -2036,9 +2029,7 @@ async fn init_sqlite_state_db_with_fresh_start_on_corruption(
             "Codex local database at {} appears damaged. Moving it into a backup folder so the app server can rebuild it from saved data.",
             database_path.display()
         ));
-        let backups = codex_state::StateRuntime::recover_for_fresh_start(
-            database_path.clone(), config.model_provider_id.clone(),
-        )
+        let backups = codex_state::StateRuntime::recover_for_fresh_start(database_path.clone())
             .await
             .map_err(|backup_err| {
                 anyhow::anyhow!(

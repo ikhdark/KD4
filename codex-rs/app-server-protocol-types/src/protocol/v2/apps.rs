@@ -1,41 +1,17 @@
-use super::shared::default_enabled;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-use std::collections::HashMap;
 use ts_rs::TS;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-/// List available apps/connectors with catalog presentation metadata.
-/// For installed runtime availability without catalog metadata, use `app/installed`.
-pub struct AppsListParams {
-    /// Opaque pagination cursor returned by a previous call.
-    #[ts(optional = nullable)]
-    pub cursor: Option<String>,
-    /// Optional page size; defaults to all remaining apps. Zero is treated as 1.
-    #[ts(optional = nullable)]
-    pub limit: Option<u32>,
-    /// Optional thread id used to evaluate app feature gating from that thread's config.
-    #[ts(optional = nullable)]
-    pub thread_id: Option<String>,
-    /// On the first page, bypass app caches and fetch the latest data from
-    /// sources. Ignored on cursor continuations; omit the cursor to refresh again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub force_refetch: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-/// Read the committed installed connector runtime snapshot.
+/// Read the authoritative installed connector runtime snapshot.
 pub struct AppsInstalledParams {
     /// Optional loaded thread id used to evaluate effective app configuration.
     #[ts(optional = nullable)]
     pub thread_id: Option<String>,
-    /// When true and Apps are permitted, refresh and publish the hosted connector runtime tool
-    /// snapshot first.
+    /// Request a live refresh before reading. A missing runtime is an error, not an empty set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_refresh: bool,
 }
@@ -46,160 +22,37 @@ pub struct AppsInstalledParams {
 /// Installed connector runtime state.
 pub struct InstalledApp {
     pub id: String,
-    /// Best-effort name carried by the runtime tool catalog. Canonical app metadata remains owned
-    /// by `app/read`.
+    /// Name carried by the runtime tool catalog, if available. See `app/read` for directory metadata.
     pub runtime_name: Option<String>,
-    /// Effective enabled state after applying global, workspace, local, and managed configuration
-    /// at read time.
+    /// Effective enabled state after applying global, workspace, local, and managed policy.
     pub enabled: bool,
-    /// Whether the connector is enabled and has a non-synthetic, model-visible tool allowed by
-    /// effective MCP and app/tool policy in the committed runtime snapshot.
+    /// Whether the app is enabled and has a model-visible, allowed tool in the live snapshot.
     pub callable: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-/// The installed connectors in one committed runtime snapshot.
+/// Installed connectors from one committed snapshot. Missing runtime evidence is an RPC error.
 pub struct AppsInstalledResponse {
     pub apps: Vec<InstalledApp>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
-/// App metadata returned by app-list APIs.
-pub struct AppBranding {
-    pub category: Option<String>,
-    pub developer: Option<String>,
-    pub website: Option<String>,
-    pub privacy_policy: Option<String>,
-    pub terms_of_service: Option<String>,
-    pub is_discoverable_app: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct AppReview {
-    pub status: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct AppScreenshot {
-    pub url: Option<String>,
-    #[serde(alias = "file_id")]
-    pub file_id: Option<String>,
-    #[serde(alias = "user_prompt")]
-    pub user_prompt: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct AppMetadata {
-    pub review: Option<AppReview>,
-    pub categories: Option<Vec<String>>,
-    pub sub_categories: Option<Vec<String>>,
-    pub seo_description: Option<String>,
-    pub screenshots: Option<Vec<AppScreenshot>>,
-    pub developer: Option<String>,
-    pub version: Option<String>,
-    pub version_id: Option<String>,
-    pub version_notes: Option<String>,
-    pub first_party_type: Option<String>,
-    pub first_party_requires_install: Option<bool>,
-    pub show_in_composer_when_unlinked: Option<bool>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-/// App metadata returned by app-list APIs.
-pub struct AppInfo {
-    pub id: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub logo_url: Option<String>,
-    pub logo_url_dark: Option<String>,
-    pub icon_assets: Option<HashMap<String, String>>,
-    pub icon_dark_assets: Option<HashMap<String, String>>,
-    pub distribution_channel: Option<String>,
-    pub branding: Option<AppBranding>,
-    pub app_metadata: Option<AppMetadata>,
-    pub labels: Option<HashMap<String, String>>,
-    pub install_url: Option<String>,
-    #[serde(default)]
-    pub is_accessible: bool,
-    /// Whether this app is enabled in config.toml.
-    /// Example:
-    /// ```toml
-    /// [apps.bad_app]
-    /// enabled = false
-    /// ```
-    #[serde(default = "default_enabled")]
-    pub is_enabled: bool,
-    #[serde(default)]
-    pub plugin_display_names: Vec<String>,
-}
-
-impl AppInfo {
-    pub fn category(&self) -> Option<String> {
-        self.branding
-            .as_ref()
-            .and_then(|branding| non_empty_category(branding.category.as_deref()))
-            .or_else(|| {
-                self.app_metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.categories.as_ref())
-                    .and_then(|categories| {
-                        categories
-                            .iter()
-                            .find_map(|category| non_empty_category(Some(category.as_str())))
-                    })
-            })
-    }
-}
-
-fn non_empty_category(category: Option<&str>) -> Option<String> {
-    let category = category?.trim();
-    if category.is_empty() {
-        None
-    } else {
-        Some(category.to_string())
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-/// Read metadata for specific apps/connectors.
+/// Read directory metadata for specific apps/connectors.
 pub struct AppsReadParams {
     /// App ids to read. The server accepts at most 100 ids and deduplicates repeated ids while
     /// preserving their first-request order.
     #[schemars(length(max = 100))]
     pub app_ids: Vec<String>,
-    /// When true, include display-only public tool summaries in the returned metadata.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub include_tools: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-/// Metadata returned by app/read.
-pub struct AppToolSummary {
-    pub name: String,
-    pub title: Option<String>,
-    pub description: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-/// Metadata returned by app/read.
+/// Directory metadata returned by app/read; it does not indicate installation.
 pub struct ConnectorMetadata {
     pub id: String,
     pub name: String,
@@ -210,7 +63,6 @@ pub struct ConnectorMetadata {
     pub install_url: Option<String>,
     #[serde(default)]
     pub plugin_display_names: Vec<String>,
-    pub tool_summaries: Option<Vec<AppToolSummary>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -232,39 +84,4 @@ pub struct AppSummary {
     pub description: Option<String>,
     pub install_url: Option<String>,
     pub category: Option<String>,
-}
-
-impl From<AppInfo> for AppSummary {
-    fn from(value: AppInfo) -> Self {
-        let category = value.category();
-        Self {
-            id: value.id,
-            name: value.name,
-            description: value.description,
-            install_url: value.install_url,
-            category,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-/// App list response.
-pub struct AppsListResponse {
-    pub data: Vec<AppInfo>,
-    /// Opaque cursor to pass to the next call to continue after the last item.
-    /// If None, there are no more items to return.
-    pub next_cursor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-/// Advisory snapshot of the global app catalog, not a page or delta.
-/// Thread-scoped lists do not emit this notification. Loading may emit
-/// intermediate snapshots, so omission alone does not establish removal.
-/// Use a completed `app/list` result to reconcile removals.
-pub struct AppListUpdatedNotification {
-    pub data: Vec<AppInfo>,
 }

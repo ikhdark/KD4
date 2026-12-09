@@ -47,7 +47,7 @@ const DETACHED_TERMINATION_OBSERVATION_LIMIT: Duration = Duration::from_secs(60)
 // Most cells preempted by already-queued mail finish well inside a second,
 // which is far less than the model request needed to wait for them again.
 const MAILBOX_PREEMPTION_GRACE: Duration = Duration::from_secs(1);
-/// Compatibility default for bounded polls. Passive wait_for_output owns
+/// Default for bounded polls. Passive wait_for_output owns
 /// continuation internally; cell waits wake on decisions, input, or the actor's idle bound.
 pub(crate) const NESTED_DEFAULT_POLL: Duration = Duration::from_secs(285);
 
@@ -56,8 +56,6 @@ pub struct CodeModeWaitHandler;
 #[derive(Debug, Deserialize)]
 struct ExecWaitArgs {
     cell_id: String,
-    #[serde(default, rename = "yield_time_ms")]
-    _compatibility_yield_time_ms: Option<u64>,
     #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]

@@ -167,8 +167,11 @@ impl AgentControl {
                         "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id,
                         "state": attempt.state, "receipt_status": receipt.as_ref().map(|receipt| receipt.status),
                         "receipt_available": receipt.is_some(),
-                        "result_recovery": {"tool": "get_agent_task", "arguments": {
-                            "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id
+                        "result_recovery": {"tool": "agent_task", "arguments": {
+                            "operation": "get",
+                            "arguments": {
+                                "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id
+                            }
                         }}
                     }));
                     // No await separates publication from resolving this

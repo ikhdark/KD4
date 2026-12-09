@@ -1,4 +1,3 @@
-use super::shared::v2_enum_from_core;
 use codex_protocol::approvals::ElicitationRequest as CoreElicitationRequest;
 use codex_protocol::approvals::validate_mcp_elicitation_form_schema;
 use codex_protocol::items::McpToolCallError as CoreMcpToolCallError;
@@ -15,26 +14,8 @@ use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use ts_rs::TS;
 
-v2_enum_from_core!(
-    pub enum McpAuthStatus from codex_protocol::protocol::McpAuthStatus {
-        Unsupported,
-        NotLoggedIn,
-        BearerToken,
-        OAuth
-    }
-);
-
-v2_enum_from_core!(
-    pub enum McpServerStartupFailureReason from codex_protocol::protocol::McpStartupFailureReason {
-        ReauthenticationRequired
-    }
-);
-
 /// Limit the number of MCP servers contacted by a single inventory request.
 pub const MCP_STATUS_MAX_PAGE_SIZE: u32 = 100;
-
-/// Bound explicit OAuth login to a finite, portable callback lifetime.
-pub const MCP_OAUTH_MAX_TIMEOUT_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -49,7 +30,7 @@ pub struct ListMcpServerStatusParams {
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
     /// Controls how much MCP inventory data to fetch for each server.
-    /// Defaults to `Full` for compatibility. Use `toolsAndAuthOnly` if resources
+    /// Defaults to `Full` for compatibility. Use `toolsOnly` if resources
     /// and resource templates are not needed.
     #[ts(optional = nullable)]
     pub detail: Option<McpServerStatusDetail>,
@@ -62,7 +43,7 @@ pub struct ListMcpServerStatusParams {
 #[ts(rename_all = "camelCase", export_to = "v2/")]
 pub enum McpServerStatusDetail {
     Full,
-    ToolsAndAuthOnly,
+    ToolsOnly,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -81,12 +62,6 @@ pub struct McpServerStatus {
     /// Resource discovery or conversion errors. Nonempty means this server's resource inventory is incomplete.
     #[serde(default)]
     pub resource_errors: Vec<String>,
-    /// When `authError` is present, this value is a compatibility fallback, not a confirmed status.
-    pub auth_status: McpAuthStatus,
-    /// Nonfatal auth check failure; the status could not be determined.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub auth_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -267,34 +242,6 @@ pub struct McpServerRefreshResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-pub struct McpServerOauthLoginParams {
-    pub name: String,
-    #[ts(optional = nullable)]
-    pub thread_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub scopes: Option<Vec<String>>,
-    /// OAuth flow lifetime in seconds (0 to 86400). Omission or null means
-    /// 300 seconds. Zero means one second; it does not disable the timeout.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 0, max = "MCP_OAUTH_MAX_TIMEOUT_SECS"))]
-    #[ts(optional = nullable)]
-    pub timeout_secs: Option<i64>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct McpServerOauthLoginResponse {
-    pub authorization_url: String,
-    /// Correlates this request with its asynchronous completion; absent on older peers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub login_id: Option<String>,
-}
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
 pub struct McpToolCallProgressNotification {
     pub thread_id: String,
     pub turn_id: String,
@@ -306,23 +253,6 @@ pub struct McpToolCallProgressNotification {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub total: Option<f64>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct McpServerOauthLoginCompletedNotification {
-    pub name: String,
-    /// Matches the explicit login response; automatic plugin login has no request ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub login_id: Option<String>,
-    pub thread_id: Option<String>,
-    pub success: bool,
-    /// Diagnostic for this attempt's failure; omitted on success.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
@@ -353,8 +283,6 @@ pub struct McpServerStatusUpdatedNotification {
     pub status: McpServerStartupState,
     /// Diagnostic for this attempt's failed state, not a previous failure.
     pub error: Option<String>,
-    /// Typed reason for the failed state, when known.
-    pub failure_reason: Option<McpServerStartupFailureReason>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
@@ -363,10 +291,6 @@ pub struct McpServerStatusUpdatedNotification {
 pub struct McpServerStartupFailure {
     pub server: String,
     pub error: String,
-    /// Typed reason from this attempt's failed status, when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub failure_reason: Option<McpServerStartupFailureReason>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]

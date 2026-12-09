@@ -19,8 +19,6 @@ use crate::request_processors::AppsRequestProcessor;
 use crate::request_processors::CatalogRequestProcessor;
 use crate::request_processors::CommandExecRequestProcessor;
 use crate::request_processors::ConfigRequestProcessor;
-use crate::request_processors::EnvironmentRequestProcessor;
-use crate::request_processors::ExternalAgentConfigRequestProcessor;
 use crate::request_processors::FeedbackRequestProcessor;
 use crate::request_processors::FsRequestProcessor;
 use crate::request_processors::InitializeRequestProcessor;
@@ -36,7 +34,6 @@ use crate::request_processors::SearchRequestProcessor;
 use crate::request_processors::ThreadQueueRequestProcessor;
 use crate::request_processors::ThreadRequestProcessor;
 use crate::request_processors::TurnRequestProcessor;
-use crate::request_processors::WindowsSandboxRequestProcessor;
 use crate::request_processors::git_diff_to_remote_response;
 use crate::request_serialization::QueuedInitializedRequest;
 use crate::request_serialization::RequestAdmission;
@@ -191,7 +188,7 @@ fn deserialize_client_request(request: JSONRPCRequest) -> Result<ClientRequest, 
         codex_app_server_protocol_types::ClientRequestDecodeError::InvalidParams { .. } => {
             if invalid_file_target {
                 let mut error = crate::error_code::invalid_params(
-                    "path must be absolute in the selected host environment; use the host-provided path, not its display label",
+                    "path must be absolute on this host; use the host-provided path, not its display label",
                 );
                 error.data = Some(serde_json::json!({
                     "reason": "fsPathRequiresHostAbsolutePath",
@@ -247,8 +244,6 @@ pub struct MessageProcessor {
     command_exec_processor: CommandExecRequestProcessor,
     process_exec_processor: ProcessExecRequestProcessor,
     config_processor: ConfigRequestProcessor,
-    environment_processor: EnvironmentRequestProcessor,
-    external_agent_config_processor: ExternalAgentConfigRequestProcessor,
     feedback_processor: FeedbackRequestProcessor,
     fs_processor: FsRequestProcessor,
     pub(crate) initialize_processor: InitializeRequestProcessor,
@@ -263,7 +258,6 @@ pub struct MessageProcessor {
     turn_processor: TurnRequestProcessor,
     thread_queue_processor: ThreadQueueRequestProcessor,
     bug_worker_shutdown: CancellationToken,
-    windows_sandbox_processor: WindowsSandboxRequestProcessor,
     request_serialization_queues: RequestSerializationQueues,
     _managed_root_admission_reclaimer: codex_utils_pty::ManagedRootAdmissionReclaimerGuard,
 }
@@ -464,7 +458,7 @@ impl MessageProcessor {
         // The thread store is intentionally process-scoped. Config reloads can
         // affect per-thread behavior, but they must not move newly started,
         // resumed, or forked threads to a different persistence backend/root.
-        let thread_store = codex_core::thread_store_from_config(config.as_ref(), state_db.clone());
+        let thread_store = codex_core::local_thread_store(config.as_ref(), state_db.clone());
         let environment_manager_for_requests = Arc::clone(&environment_manager);
         let environment_manager_for_extensions = Arc::clone(&environment_manager);
         let thread_manager = Arc::new({
@@ -525,7 +519,6 @@ impl MessageProcessor {
         let thread_list_state_permit = Arc::new(crate::request_processors::ThreadListState::default());
         let workspace_settings_cache =
             Arc::new(workspace_settings::WorkspaceSettingsCache::default());
-        let app_list_shutdown_token = CancellationToken::new();
         let account_processor = AccountRequestProcessor::new(
             auth_manager.clone(),
             Arc::clone(&thread_manager),
@@ -536,10 +529,8 @@ impl MessageProcessor {
         let apps_processor = AppsRequestProcessor::new(
             auth_manager.clone(),
             Arc::clone(&thread_manager),
-            outgoing.clone(),
             config_manager.clone(),
             Arc::clone(&workspace_settings_cache),
-            app_list_shutdown_token,
         );
         let catalog_processor = CatalogRequestProcessor::new(
             outgoing.clone(),
@@ -554,12 +545,8 @@ impl MessageProcessor {
             Arc::clone(&config),
             outgoing.clone(),
             config_manager.clone(),
-            Arc::clone(&environment_manager_for_requests),
         );
-        let process_exec_processor = ProcessExecRequestProcessor::new(
-            outgoing.clone(),
-            Arc::clone(&environment_manager_for_requests),
-        );
+        let process_exec_processor = ProcessExecRequestProcessor::new(outgoing.clone());
         let feedback_processor = FeedbackRequestProcessor::new(
             auth_manager.clone(),
             Arc::clone(&thread_manager),
@@ -584,13 +571,11 @@ impl MessageProcessor {
         let mcp_processor = McpRequestProcessor::new(
             auth_manager.clone(),
             Arc::clone(&thread_manager),
-            outgoing.clone(),
             config_manager.clone(),
         );
         let plugin_processor = PluginRequestProcessor::new(
             auth_manager.clone(),
             Arc::clone(&thread_manager),
-            outgoing.clone(),
             analytics_events_client.clone(),
             config_manager.clone(),
             workspace_settings_cache,
@@ -615,7 +600,6 @@ impl MessageProcessor {
         );
         let project_processor = ProjectRequestProcessor::new(
             Arc::clone(&thread_store),
-            thread_state_manager.clone(),
             outgoing.clone(),
             Arc::clone(&thread_list_state_permit),
             thread_processor.background_tasks.clone(),
@@ -657,27 +641,9 @@ impl MessageProcessor {
             thread_manager.clone(),
             analytics_events_client,
         );
-        let environment_processor =
-            EnvironmentRequestProcessor::new(thread_manager.environment_manager());
-        let external_agent_config_processor = ExternalAgentConfigRequestProcessor::new(
-            outgoing.clone(),
-            config_processor.clone(),
-            state_db,
-            config.codex_home.to_path_buf(),
-            thread_processor.background_tasks.clone(),
-            bug_worker_shutdown.clone(),
-            config_manager.clone(),
-            Arc::clone(&thread_manager),
-            Arc::clone(&thread_store),
-        );
         let fs_processor = FsRequestProcessor::new(
             Arc::clone(&environment_manager_for_requests),
             FsWatchManager::new(outgoing.clone()),
-        );
-        let windows_sandbox_processor = WindowsSandboxRequestProcessor::new(
-            outgoing.clone(),
-            Arc::clone(&config),
-            config_manager,
         );
 
         Self {
@@ -691,8 +657,6 @@ impl MessageProcessor {
             command_exec_processor,
             process_exec_processor,
             config_processor,
-            environment_processor,
-            external_agent_config_processor,
             feedback_processor,
             fs_processor,
             initialize_processor,
@@ -707,15 +671,12 @@ impl MessageProcessor {
             turn_processor,
             thread_queue_processor,
             bug_worker_shutdown,
-            windows_sandbox_processor,
             request_serialization_queues: RequestSerializationQueues::default(),
             _managed_root_admission_reclaimer: managed_root_admission_reclaimer,
         }
     }
 
     pub async fn clear_runtime_references(&self) {
-        self.account_processor.clear_external_auth().await;
-        self.apps_processor.shutdown();
         self.models_refresh_worker.shutdown();
         self.skills_watcher.shutdown();
     }
@@ -1658,36 +1619,6 @@ impl MessageProcessor {
                         .read(params)
                         .await
                         .map(|response| Some(response.into())),
-                    ClientRequest::ExternalAgentConfigDetect { params, .. } => self
-                        .external_agent_config_processor
-                        .detect(params)
-                        .await
-                        .map(|response| Some(response.into())),
-                    ClientRequest::ExternalAgentConfigImport { params, .. } => self
-                        .external_agent_config_processor
-                        .import(request_id.clone(), params)
-                        .await
-                        .map(|()| None),
-                    ClientRequest::ExternalAgentConfigImportHistoriesRead { .. } => self
-                        .external_agent_config_processor
-                        .read_import_histories()
-                        .await
-                        .map(|response| Some(response.into())),
-                    ClientRequest::ExternalAgentConfigImportHistoriesList { params, .. } => self
-                        .external_agent_config_processor
-                        .list_import_histories(params)
-                        .await
-                        .map(|response| Some(response.into())),
-                    ClientRequest::ExternalAgentConfigImportHistoryRead { params, .. } => self
-                        .external_agent_config_processor
-                        .read_import_history(params)
-                        .await
-                        .map(|response| Some(response.into())),
-                    ClientRequest::WindowsSandboxReadiness { .. } => self
-                        .windows_sandbox_processor
-                        .windows_sandbox_readiness()
-                        .await
-                        .map(|response| Some(response.into())),
                     ClientRequest::ConfigValueWrite { params, .. } => {
                         self.config_processor.value_write(params).await.map(Some)
                     }
@@ -1745,9 +1676,6 @@ impl MessageProcessor {
                         .config_requirements_read()
                         .await
                         .map(|response| Some(response.into())),
-                    ClientRequest::EnvironmentInfo { params, .. } => {
-                        self.environment_processor.environment_info(params).await
-                    }
                     ClientRequest::FsReadFile { params, .. } => self
                         .fs_processor
                         .read_file(params, mobile_observation_id.as_deref())
@@ -1796,16 +1724,6 @@ impl MessageProcessor {
                     ClientRequest::FsUnwatch { params, .. } => self
                         .fs_processor
                         .unwatch(connection_id, params)
-                        .await
-                        .map(|response| Some(response.into())),
-                    ClientRequest::ModelProviderCapabilitiesRead { .. } => self
-                        .config_processor
-                        .model_provider_capabilities_read()
-                        .await
-                        .map(|response| Some(response.into())),
-                    ClientRequest::GatewayOAuthRead { .. } => self
-                        .config_processor
-                        .gateway_oauth_read()
                         .await
                         .map(|response| Some(response.into())),
                     // Keep lifecycle-handler state out of the shared RPC poll frame.
@@ -2089,9 +2007,6 @@ impl MessageProcessor {
                     ClientRequest::PluginShareDelete { params, .. } => {
                         self.plugin_processor.plugin_share_delete(params).await
                     }
-                    ClientRequest::AppsList { params, .. } => {
-                        self.apps_processor.apps_list(&request_id, params).await
-                    }
                     ClientRequest::AppsRead { params, .. } => {
                         self.apps_processor.apps_read(params).await
                     }
@@ -2119,9 +2034,6 @@ impl MessageProcessor {
                     }
                     ClientRequest::PermissionProfileList { params, .. } => {
                         self.catalog_processor.permission_profile_list(params).await
-                    }
-                    ClientRequest::CollaborationModeList { params, .. } => {
-                        self.catalog_processor.collaboration_mode_list(params).await
                     }
                     ClientRequest::TurnStart { params, .. } => {
                         self.turn_processor
@@ -2166,9 +2078,6 @@ impl MessageProcessor {
                     ClientRequest::BugCreate { params, .. } => {
                         self.turn_processor.bug_create(params).await
                     }
-                    ClientRequest::McpServerOauthLogin { params, .. } => {
-                        self.mcp_processor.mcp_server_oauth_login(params).await
-                    }
                     ClientRequest::McpServerRefresh { .. } => {
                         self.mcp_processor.mcp_server_refresh().await
                     }
@@ -2183,16 +2092,6 @@ impl MessageProcessor {
                     ClientRequest::McpServerToolCall { params, .. } => {
                         self.mcp_processor.mcp_server_tool_call(params).await
                     }
-                    ClientRequest::WindowsSandboxSetupStart { params, .. } => {
-                        self.windows_sandbox_processor
-                            .windows_sandbox_setup_start(&request_id, params)
-                            .await
-                    }
-                    ClientRequest::WindowsSandboxGrantReadRoot { params, .. } => self
-                        .windows_sandbox_processor
-                        .windows_sandbox_grant_read_root(params)
-                        .await
-                        .map(|response| Some(response.into())),
                     ClientRequest::LoginAccount { params, .. } => {
                         self.account_processor
                             .login_account(request_id.clone(), params)

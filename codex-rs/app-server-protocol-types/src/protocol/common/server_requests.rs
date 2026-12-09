@@ -1,7 +1,6 @@
 use super::decode_jsonrpc_params;
 use crate::JSONRPCRequest;
 use crate::RequestId;
-use crate::protocol::v1;
 use crate::protocol::v2;
 use crate::schema_support::RawSchemaEntry;
 use schemars::JsonSchema;
@@ -246,29 +245,10 @@ server_request_definitions! {
         response: v2::DynamicToolCallResponse,
     },
 
-    ChatgptAuthTokensRefresh => "account/chatgptAuthTokens/refresh" {
-        params: v2::ChatgptAuthTokensRefreshParams,
-        response: v2::ChatgptAuthTokensRefreshResponse,
-    },
 
     /// Generate a fresh upstream attestation result on demand.
     AttestationGenerate => "attestation/generate" {
         params: v2::AttestationGenerateParams,
         response: v2::AttestationGenerateResponse,
-    },
-
-    /// DEPRECATED APIs below
-    /// Request to approve a patch.
-    /// This request is used for Turns started via the legacy APIs (i.e. SendUserTurn, SendUserMessage).
-    ApplyPatchApproval => "applyPatchApproval" {
-        params: v1::ApplyPatchApprovalParams,
-        response: v1::ApplyPatchApprovalResponse,
-    },
-    /// Legacy compatibility request to approve a command.
-    /// The app-server retains this wire shape for decoding but does not emit it; live command
-    /// approvals use `item/commandExecution/requestApproval`.
-    ExecCommandApproval => "execCommandApproval" {
-        params: v1::ExecCommandApprovalParams,
-        response: v1::ExecCommandApprovalResponse,
     },
 }

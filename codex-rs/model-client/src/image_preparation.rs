@@ -29,7 +29,6 @@ struct ProjectionEntry {
     formatted: Arc<PromptItemOverrides>,
     overrides: Arc<PromptItemOverrides>,
     supports_original: bool,
-    strip_lite: bool,
     bytes: usize,
 }
 static PROJECTIONS: OnceLock<Mutex<VecDeque<ProjectionEntry>>> = OnceLock::new();
@@ -113,13 +112,11 @@ type PromptItemOverrides = crate::client_common::PromptItemOverrides;
 pub fn for_model_image_detail(
     items: Arc<[ResponseItem]>,
     supports_original: bool,
-    strip_lite: bool,
 ) -> std::io::Result<codex_api::ResponsesInput> {
     project_model_image_detail(
         items,
         EMPTY_OVERRIDES.clone(),
         supports_original,
-        strip_lite,
         None,
     )
 }
@@ -131,10 +128,9 @@ fn cached_image_projection(
     items: &Arc<[ResponseItem]>,
     formatted: &Arc<PromptItemOverrides>,
     supports_original: bool,
-    strip_lite: bool,
 ) -> Option<Arc<PromptItemOverrides>> {
     PROJECTIONS.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter().find(|entry| entry.matches(items, formatted, supports_original, strip_lite))
+        .iter().find(|entry| entry.matches(items, formatted, supports_original))
         .map(|entry| Arc::clone(&entry.overrides))
 }
 
@@ -144,16 +140,15 @@ pub(crate) async fn for_model_image_detail_async(
     items: Arc<[ResponseItem]>,
     formatted: Arc<PromptItemOverrides>,
     supports_original: bool,
-    strip_lite: bool,
 ) -> std::io::Result<codex_api::ResponsesInput> {
-    if let Some(overrides) = cached_image_projection(&items, &formatted, supports_original, strip_lite) {
+    if let Some(overrides) = cached_image_projection(&items, &formatted, supports_original) {
         return Ok(codex_api::ResponsesInput::from(items).with_history_overrides(overrides));
     }
     if supports_original || !items.iter().enumerate().any(|(index, item)| {
         image_needs_replacement(formatted.get(&index).map_or(item, Arc::as_ref),
             |detail| detail == Some(ImageDetail::Original))
     }) {
-        return project_model_image_detail(items, formatted, supports_original, strip_lite, None);
+        return project_model_image_detail(items, formatted, supports_original, None);
     }
 
     static IMAGE_PROJECTION_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -164,7 +159,7 @@ pub(crate) async fn for_model_image_detail_async(
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _span = span.enter();
-        project_model_image_detail(items, formatted, supports_original, strip_lite, Some(&cancellation))
+        project_model_image_detail(items, formatted, supports_original, Some(&cancellation))
     });
     tokio_util::task::AbortOnDropHandle::new(task).await.map_err(std::io::Error::other)?
 }
@@ -175,14 +170,16 @@ impl ProjectionEntry {
         items: &Arc<[ResponseItem]>,
         formatted: &Arc<PromptItemOverrides>,
         supports_original: bool,
-        strip_lite: bool,
     ) -> bool {
         self.supports_original == supports_original
-            && self.strip_lite == strip_lite
             && Arc::ptr_eq(&self.source, items)
             && (Arc::ptr_eq(&self.formatted, formatted)
                 || (self.formatted.is_empty() && formatted.is_empty()))
     }
+}
+
+pub(crate) fn has_image_details(item: &ResponseItem) -> bool {
+    image_needs_replacement(item, |detail| detail.is_some())
 }
 
 fn image_needs_replacement(
@@ -207,28 +204,20 @@ fn project_model_image_detail(
     items: Arc<[ResponseItem]>,
     formatted: Arc<PromptItemOverrides>,
     supports_original: bool,
-    strip_lite: bool,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> std::io::Result<codex_api::ResponsesInput> {
-    if supports_original && !strip_lite {
-        return Ok(codex_api::ResponsesInput::from(items).with_history_overrides(formatted));
-    }
-    if let Some(overrides) = cached_image_projection(&items, &formatted, supports_original, strip_lite) {
+    if let Some(overrides) = cached_image_projection(&items, &formatted, supports_original) {
         return Ok(codex_api::ResponsesInput::from(items).with_history_overrides(overrides));
     }
 
     let mut overrides = Arc::clone(&formatted);
     let mut replacement_bytes = 0usize;
-    let needs_replacement = |detail: Option<ImageDetail>| {
-        (!supports_original && detail == Some(ImageDetail::Original))
-            || (strip_lite && detail.is_some())
-    };
     for (index, original) in items.iter().enumerate() {
         if cancellation.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
         let item = formatted.get(&index).map_or(original, Arc::as_ref);
-        if !image_needs_replacement(item, needs_replacement) {
+        if !has_image_details(item) {
             continue;
         }
         let mut projected = item.clone();
@@ -236,9 +225,7 @@ fn project_model_image_detail(
         if !supports_original {
             prepare_response_items_with_detail_policy(slot, MessageImagePolicy::DowngradeOriginal)?;
         }
-        if strip_lite {
-            crate::client_common::strip_image_details(slot);
-        }
+        crate::client_common::strip_image_details(slot);
         replacement_bytes = replacement_bytes.saturating_add(
             codex_api::response_event_channel::response_item_payload_bytes(&projected),
         );
@@ -256,7 +243,7 @@ fn project_model_image_detail(
         let mut evicted = Vec::new();
         let mut entries = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = entries.iter().find(|entry| {
-            entry.matches(&items, &formatted, supports_original, strip_lite)
+            entry.matches(&items, &formatted, supports_original)
         }) {
             let duplicate = std::mem::replace(&mut overrides, Arc::clone(&existing.overrides));
             drop(entries);
@@ -274,7 +261,6 @@ fn project_model_image_detail(
                 formatted,
                 overrides: Arc::clone(&overrides),
                 supports_original,
-                strip_lite,
                 bytes,
             });
             drop(entries);
@@ -310,17 +296,14 @@ fn prepare_response_items_with_detail_policy(
             ResponseItem::AdditionalTools { .. }
             | ResponseItem::Reasoning { .. }
             | ResponseItem::AgentMessage { .. }
-            | ResponseItem::LocalShellCall { .. }
             | ResponseItem::FunctionCall { .. }
             | ResponseItem::ToolSearchCall { .. }
             | ResponseItem::CustomToolCall { .. }
             | ResponseItem::ToolSearchOutput { .. }
-            | ResponseItem::WebSearchCall { .. }
             | ResponseItem::ImageGenerationCall { .. }
             | ResponseItem::Compaction { .. }
             | ResponseItem::CompactionTrigger { .. }
             | ResponseItem::ConfigurationUpdate { .. }
-            | ResponseItem::ContextCompaction { .. }
             | ResponseItem::Other => {}
         }
     }
@@ -343,17 +326,14 @@ pub fn response_items_need_preparation(items: &[ResponseItem]) -> bool {
         ResponseItem::AdditionalTools { .. }
         | ResponseItem::Reasoning { .. }
         | ResponseItem::AgentMessage { .. }
-        | ResponseItem::LocalShellCall { .. }
         | ResponseItem::FunctionCall { .. }
         | ResponseItem::ToolSearchCall { .. }
         | ResponseItem::CustomToolCall { .. }
         | ResponseItem::ToolSearchOutput { .. }
-        | ResponseItem::WebSearchCall { .. }
         | ResponseItem::ImageGenerationCall { .. }
         | ResponseItem::Compaction { .. }
         | ResponseItem::CompactionTrigger { .. }
         | ResponseItem::ConfigurationUpdate { .. }
-        | ResponseItem::ContextCompaction { .. }
         | ResponseItem::Other => false,
     })
 }

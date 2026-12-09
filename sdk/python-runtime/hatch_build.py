@@ -60,6 +60,9 @@ class RuntimeBuildHook(BuildHookInterface):
         metadata = json.loads((root / "codex-package.json").read_text(encoding="utf-8"))
         if not isinstance(metadata, dict):
             raise RuntimeError("Expected an object in codex-package.json.")
+        layout_version = metadata.get("layoutVersion")
+        if type(layout_version) is not int or layout_version != 4:
+            raise RuntimeError("Unsupported runtime package layout; run stage-runtime again.")
         archive_target = metadata.get("target")
         if archive_target != target:
             raise RuntimeError(

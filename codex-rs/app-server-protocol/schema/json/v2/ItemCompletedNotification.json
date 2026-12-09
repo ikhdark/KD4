@@ -30,17 +30,6 @@
     },
     "CollabAgentState": {
       "properties": {
-        "completion": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/HistoricalTaskCompletionGate"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Recorded v1 gate result, independent of the execution lifecycle status."
-        },
         "lastAgentMessage": {
           "type": [
             "string",
@@ -311,6 +300,16 @@
       ],
       "type": "string"
     },
+    "ContextCompactionStatus": {
+      "enum": [
+        "inProgress",
+        "completed",
+        "failed",
+        "cancelled",
+        "unknown"
+      ],
+      "type": "string"
+    },
     "DynamicToolCallOutputContentItem": {
       "oneOf": [
         {
@@ -359,25 +358,11 @@
       "enum": [
         "inProgress",
         "completed",
-        "failed"
+        "failed",
+        "cancelled",
+        "unknown"
       ],
       "type": "string"
-    },
-    "EnvironmentProvenance": {
-      "properties": {
-        "environmentId": {
-          "type": "string"
-        },
-        "ownerId": {
-          "description": "Opaque registration/logical-session identity captured before dispatch.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "environmentId",
-        "ownerId"
-      ],
-      "type": "object"
     },
     "FileChangeEffect": {
       "properties": {
@@ -451,39 +436,6 @@
         "path"
       ],
       "type": "object"
-    },
-    "HistoricalTaskCompletionGate": {
-      "description": "Historical diagnostics, not a live acceptance decision.",
-      "properties": {
-        "evidencePath": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "reasons": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "status": {
-          "$ref": "#/definitions/HistoricalTaskCompletionStatus"
-        }
-      },
-      "required": [
-        "status"
-      ],
-      "type": "object"
-    },
-    "HistoricalTaskCompletionStatus": {
-      "description": "Disposition of the retired v1 task completion gate.",
-      "enum": [
-        "passed",
-        "partial",
-        "blocked"
-      ],
-      "type": "string"
     },
     "HookPromptFragment": {
       "properties": {
@@ -956,28 +908,24 @@
           "type": "object"
         },
         {
-          "description": "Proposed plan item content. The completed plan item is authoritative and may not match the concatenation of `PlanDelta` text.",
+          "description": "A historical tool item whose payload was intentionally omitted.",
           "properties": {
             "id": {
               "type": "string"
             },
-            "text": {
-              "type": "string"
-            },
             "type": {
               "enum": [
-                "plan"
+                "omittedTool"
               ],
-              "title": "PlanThreadItemType",
+              "title": "OmittedToolThreadItemType",
               "type": "string"
             }
           },
           "required": [
             "id",
-            "text",
             "type"
           ],
-          "title": "PlanThreadItem",
+          "title": "OmittedToolThreadItem",
           "type": "object"
         },
         {
@@ -1050,16 +998,6 @@
               "type": [
                 "integer",
                 "null"
-              ]
-            },
-            "environment": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/EnvironmentProvenance"
-                },
-                {
-                  "type": "null"
-                }
               ]
             },
             "executionId": {
@@ -1174,16 +1112,6 @@
               "anyOf": [
                 {
                   "$ref": "#/definitions/FileChangeEffects"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "environment": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/EnvironmentProvenance"
                 },
                 {
                   "type": "null"
@@ -1509,7 +1437,7 @@
               "type": "string"
             },
             "status": {
-              "description": "Absent on historical/hosted items whose terminal outcome was not recorded.",
+              "description": "Lifecycle status of the standalone search.",
               "type": [
                 "string",
                 "null"
@@ -1533,16 +1461,6 @@
         },
         {
           "properties": {
-            "environment": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/EnvironmentProvenance"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
             "id": {
               "type": "string"
             },
@@ -1745,6 +1663,9 @@
                 "null"
               ]
             },
+            "status": {
+              "$ref": "#/definitions/ContextCompactionStatus"
+            },
             "tokensAfter": {
               "description": "Active context tokens after the replacement.",
               "format": "int64",
@@ -1775,6 +1696,7 @@
           },
           "required": [
             "id",
+            "status",
             "type"
           ],
           "title": "ContextCompactionThreadItem",

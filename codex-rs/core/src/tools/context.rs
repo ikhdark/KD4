@@ -1273,10 +1273,6 @@ impl std::fmt::Write for PatchDiffDisplay {
 }
 
 impl ApplyPatchToolOutput {
-    pub fn from_text(text: String, operation_id: String) -> Self {
-        Self::from_delta(text, true, &Default::default(), operation_id, None)
-    }
-
     pub(crate) fn from_delta(
         text: String,
         success: bool,
@@ -1981,7 +1977,7 @@ pub struct ExecCommandToolOutput {
     pub original_token_count: Option<usize>,
     pub hook_command: Option<String>,
     /// Local execution cwd retained for `PostToolUse`, independent of the
-    /// collecting turn. Remote commands leave this unset to keep the host cwd.
+    /// collecting turn. An unset cwd keeps the collecting turn's working directory.
     pub tool_cwd: Option<codex_utils_path_uri::PathUri>,
     pub raw_output_artifact: Option<RawOutputArtifact>,
     pub repair_notice: Option<String>,
@@ -2000,11 +1996,11 @@ pub(crate) fn executor_sandbox_denial_failure() -> ToolFailure {
     // already performed work, so neither rollback nor retry is established.
     let mut failure = ToolFailure::new(
         ToolFailureCode::PermissionDenied,
-        "The remote executor reported a sandbox denial.",
+        "The local executor reported a sandbox denial.",
     )
     .with_completed_execution();
     failure.details = Some(serde_json::json!({
-        "permission_denial": {"source": "executor_sandbox", "scope": "remote_process"},
+        "permission_denial": {"source": "executor_sandbox", "scope": "local_process"},
     }));
     failure
 }

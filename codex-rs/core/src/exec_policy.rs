@@ -37,8 +37,6 @@ use tracing::instrument;
 use crate::config::Config;
 use crate::sandboxing::SandboxPermissions;
 use crate::tools::sandboxing::ExecApprovalRequirement;
-use codex_shell_command::bash::parse_shell_lc_plain_commands;
-use codex_shell_command::bash::parse_shell_lc_single_command_prefix;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use shlex::try_join as shlex_try_join;
 
@@ -142,8 +140,8 @@ static BANNED_PREFIX_SUGGESTIONS: &[&[&str]] = &[
 /// Describes which unmatched-command heuristics should classify the command
 /// words being evaluated by exec-policy.
 ///
-/// The command tokens may be the original argv or a shell-specific lowering of
-/// a wrapper such as `bash -lc ...` or `powershell.exe -Command ...`. Direct
+/// The command tokens may be the original argv or the words lowered from
+/// a harness-owned PowerShell 7 wrapper. Direct
 /// argv must remain distinct because shell-looking executable names do not
 /// establish that Codex owns the wrapper or that its inner script is what the
 /// selected executable will run.
@@ -168,7 +166,6 @@ pub(crate) struct UnmatchedCommandContext<'a> {
     pub(crate) permission_profile: &'a PermissionProfile,
     pub(crate) windows_sandbox_level: WindowsSandboxLevel,
     pub(crate) sandbox_permissions: SandboxPermissions,
-    pub(crate) used_complex_parsing: bool,
     pub(crate) command_origin: ExecPolicyCommandOrigin,
     pub(crate) execution_context: Option<(&'a Path, &'a HashMap<String, String>)>,
 }
@@ -176,7 +173,6 @@ pub(crate) struct UnmatchedCommandContext<'a> {
 #[derive(Debug, Eq, PartialEq)]
 struct ExecPolicyCommands {
     commands: Vec<Vec<String>>,
-    used_complex_parsing: bool,
     command_origin: ExecPolicyCommandOrigin,
 }
 
@@ -399,38 +395,25 @@ impl ExecPolicyManager {
         };
         let ExecPolicyCommands {
             commands,
-            used_complex_parsing,
             command_origin,
         } = if shell_wrapper_is_owned {
             commands_for_exec_policy(policy_command)
         } else {
             ExecPolicyCommands {
                 commands: vec![policy_command.to_vec()],
-                used_complex_parsing: false,
                 command_origin: ExecPolicyCommandOrigin::DirectArgv,
             }
         };
-        // Keep heredoc prefix parsing for rule evaluation so existing
-        // allow/prompt/forbidden rules still apply, but avoid auto-derived
-        // amendments when only the heredoc fallback parser matched.
-        let auto_amendment_allowed = !used_complex_parsing;
         let readonly_heuristics_needed = approval_policy == AskForApproval::UnlessTrusted
             || (windows_sandbox_level == WindowsSandboxLevel::Disabled
                 && profile_has_managed_filesystem_restrictions(&permission_profile));
         let execution_context = execution_context.filter(|(cwd, env)| {
-            if !readonly_heuristics_needed || used_complex_parsing {
+            if !readonly_heuristics_needed {
                 return true;
             }
             if command_origin == ExecPolicyCommandOrigin::PowerShell {
                 return policy_command.first().is_some_and(|shell| {
                     codex_shell_command::powershell::is_trusted_powershell_executable_in_state(
-                        shell, cwd, env,
-                    )
-                });
-            }
-            if shell_wrapper_is_owned && parse_shell_lc_plain_commands(policy_command).is_some() {
-                return policy_command.first().is_some_and(|shell| {
-                    codex_shell_command::powershell::is_trusted_native_executable_in_state(
                         shell, cwd, env,
                     )
                 });
@@ -445,7 +428,6 @@ impl ExecPolicyManager {
                     permission_profile: &permission_profile,
                     windows_sandbox_level,
                     sandbox_permissions,
-                    used_complex_parsing,
                     command_origin,
                     execution_context,
                 },
@@ -460,18 +442,14 @@ impl ExecPolicyManager {
             &match_options,
         );
 
-        let requested_amendment = if auto_amendment_allowed {
-            derive_requested_execpolicy_amendment_from_prefix_rule(
-                prefix_rule.as_ref(),
-                &evaluation.matched_rules,
-                exec_policy.as_ref(),
-                &commands,
-                &exec_policy_fallback,
-                &match_options,
-            )
-        } else {
-            None
-        };
+        let requested_amendment = derive_requested_execpolicy_amendment_from_prefix_rule(
+            prefix_rule.as_ref(),
+            &evaluation.matched_rules,
+            exec_policy.as_ref(),
+            &commands,
+            &exec_policy_fallback,
+            &match_options,
+        );
 
         // A dangerous command may be approved for this invocation, but it must
         // not seed a reusable allow rule. Check every segment, not just the one
@@ -501,13 +479,9 @@ impl ExecPolicyManager {
                         reason: derive_prompt_reason(policy_command, &evaluation),
                         proposed_execpolicy_amendment: requested_amendment
                             .or_else(|| {
-                                if auto_amendment_allowed {
-                                    try_derive_execpolicy_amendment_for_prompt_rules(
-                                        &evaluation.matched_rules,
-                                    )
-                                } else {
-                                    None
-                                }
+                                try_derive_execpolicy_amendment_for_prompt_rules(
+                                    &evaluation.matched_rules,
+                                )
                             })
                             .filter(can_reuse_approval),
                     },
@@ -528,12 +502,10 @@ impl ExecPolicyManager {
                             is_policy_match(rule_match) && rule_match.decision() == Decision::Allow
                         })
                 }),
-                proposed_execpolicy_amendment: if auto_amendment_allowed {
-                    try_derive_execpolicy_amendment_for_allow_rules(&evaluation.matched_rules)
-                        .filter(can_reuse_approval)
-                } else {
-                    None
-                },
+                proposed_execpolicy_amendment: try_derive_execpolicy_amendment_for_allow_rules(
+                    &evaluation.matched_rules,
+                )
+                .filter(can_reuse_approval),
             },
         }
     }
@@ -757,7 +729,6 @@ pub(crate) fn render_decision_for_unmatched_command(
         permission_profile,
         windows_sandbox_level,
         sandbox_permissions,
-        used_complex_parsing,
         command_origin,
         execution_context,
     } = context;
@@ -770,9 +741,8 @@ pub(crate) fn render_decision_for_unmatched_command(
         == WindowsSandboxLevel::Disabled
         && profile_has_managed_filesystem_restrictions(permission_profile);
 
-    if !used_complex_parsing
-        && (approval_policy == AskForApproval::UnlessTrusted
-            || windows_managed_fs_restrictions_without_sandbox_backend)
+    if (approval_policy == AskForApproval::UnlessTrusted
+        || windows_managed_fs_restrictions_without_sandbox_backend)
         && execution_context.is_some_and(|(cwd, env)| match command_origin {
             ExecPolicyCommandOrigin::Generic => is_known_safe_command_in_state(command, cwd, env),
             ExecPolicyCommandOrigin::DirectArgv => is_known_safe_direct_argv_in_state(command, cwd, env),
@@ -875,42 +845,20 @@ fn default_policy_path(codex_home: &Path) -> PathBuf {
 }
 
 fn commands_for_exec_policy(command: &[String]) -> ExecPolicyCommands {
-    if let Some(commands) = parse_shell_lc_plain_commands(command)
+    if let Some(commands) =
+        codex_shell_command::powershell::parse_noprofile_powershell_command_into_plain_commands(
+            command,
+        )
         && !commands.is_empty()
     {
         return ExecPolicyCommands {
             commands,
-            used_complex_parsing: false,
-            command_origin: ExecPolicyCommandOrigin::Generic,
-        };
-    }
-
-    {
-        if let Some(commands) =
-            codex_shell_command::powershell::parse_noprofile_powershell_command_into_plain_commands(
-                command,
-            )
-            && !commands.is_empty()
-        {
-            return ExecPolicyCommands {
-                commands,
-                used_complex_parsing: false,
-                command_origin: ExecPolicyCommandOrigin::PowerShell,
-            };
-        }
-    }
-
-    if let Some(single_command) = parse_shell_lc_single_command_prefix(command) {
-        return ExecPolicyCommands {
-            commands: vec![single_command],
-            used_complex_parsing: true,
-            command_origin: ExecPolicyCommandOrigin::Generic,
+            command_origin: ExecPolicyCommandOrigin::PowerShell,
         };
     }
 
     ExecPolicyCommands {
         commands: vec![command.to_vec()],
-        used_complex_parsing: false,
         command_origin: ExecPolicyCommandOrigin::Generic,
     }
 }
@@ -920,9 +868,6 @@ fn commands_for_exec_policy(command: &[String]) -> ExecPolicyCommands {
 /// - Otherwise return the first heuristics Prompt.
 /// - Examples:
 /// - execpolicy: empty. Command: `["python"]`. Heuristics prompt -> `Some(vec!["python"])`.
-/// - execpolicy: empty. Command: `["bash", "-c", "cd /some/folder && prog1 --option1 arg1 && prog2 --option2 arg2"]`.
-///   Parsed commands include `cd /some/folder`, `prog1 --option1 arg1`, and `prog2 --option2 arg2`. If heuristics allow `cd` but prompt
-///   on `prog1`, we return `Some(vec!["prog1", "--option1", "arg1"])`.
 /// - execpolicy: contains a `prompt for prefix ["prog2"]` rule. For the same command as above,
 ///   we return `None` because an execpolicy prompt still applies even if we amend execpolicy to allow ["prog1", "--option1", "arg1"].
 fn try_derive_execpolicy_amendment_for_prompt_rules(

@@ -13,7 +13,6 @@ prompt.md
 /codex-rs/codex-backend-openapi-models/**
 /codex-rs/codex-experimental-api-macros/**
 /codex-rs/codex-home/**
-/codex-rs/keyring-store/**
 /codex-rs/login/**
 /codex-rs/model-provider-info/**
 /codex-rs/process-hardening/**

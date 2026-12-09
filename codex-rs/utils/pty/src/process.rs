@@ -235,9 +235,6 @@ pub struct ProcessHandle {
     // Optional resize hook for driver-backed sessions that proxy PTY control to
     // another backend instead of owning local PTY handles.
     resizer: StdMutex<Option<ResizeFn>>,
-    // Windows priority class assigned at creation, recorded when the root was
-    // started below normal until it is handed real work.
-    deferred_priority_class: Option<u32>,
 }
 
 impl fmt::Debug for ProcessHandle {
@@ -283,19 +280,7 @@ impl ProcessHandle {
             pty_handles: pty_handles.unwrap_or_default(),
             has_pty,
             resizer: StdMutex::new(resizer),
-            deferred_priority_class: None,
         }
-    }
-
-    pub(crate) fn with_deferred_priority_class(mut self, class: Option<u32>) -> Self {
-        self.deferred_priority_class = class;
-        self
-    }
-
-    /// The priority class Windows assigned at creation when the root was lowered
-    /// to below normal before it first ran; `None` for ordinary launches.
-    pub fn deferred_priority_class(&self) -> Option<u32> {
-        self.deferred_priority_class
     }
 
     pub(crate) fn with_output_capture(mut self, capture: OutputCapture) -> Self {

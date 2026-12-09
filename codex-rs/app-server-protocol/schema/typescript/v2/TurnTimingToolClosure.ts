@@ -6,10 +6,10 @@ import type { TurnTimingToolCallIdentity } from "./TurnTimingToolCallIdentity";
 /**
  * Reconciliation summary for all accepted tool executions in a turn.
  *
- * `complete` is true for a turn with no accepted calls. Otherwise it requires
- * every accepted execution to have a timing record, terminal outcome, and
- * exactly-once persisted projection, with no orphan or duplicate lifecycle
- * records and no ledger overflow.
+ * `complete` requires every accepted execution to have a timing record,
+ * terminal outcome, and exactly-once persisted projection. Even with no
+ * accepted calls, orphan or duplicate lifecycle records and ledger overflow
+ * prevent completeness.
  */
 export type TurnTimingToolClosure = {
 /**

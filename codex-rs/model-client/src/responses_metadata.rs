@@ -1,10 +1,8 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-use codex_analytics::CompactionImplementation;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
-use codex_analytics::CompactionStrategy;
 use codex_analytics::CompactionTrigger;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::InternalSessionSource;
@@ -68,47 +66,29 @@ const RESERVED_METADATA_KEYS: &[&str] = &[
     WORKSPACES_KEY,
 ];
 
-/// Metadata attached to model requests whose purpose is conversation compaction.
-///
-/// This covers both local and remote (v2) compaction requests; both stream through the normal
-/// `/responses` path. These fields describe the operation at dispatch time. Post-response
-/// outcomes such as status, error, duration, and token deltas remain in compaction analytics
-/// events.
+/// Dispatch metadata for the provider-native checkpoint request.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct CompactionTurnMetadata {
     trigger: CompactionTrigger,
     reason: CompactionReason,
-    implementation: CompactionImplementation,
+    implementation: &'static str,
     phase: CompactionPhase,
-    strategy: CompactionStrategy,
-    #[serde(skip)]
-    retain_effort_updates: bool,
+    strategy: &'static str,
 }
 
 impl CompactionTurnMetadata {
     pub fn new(
         trigger: CompactionTrigger,
         reason: CompactionReason,
-        implementation: CompactionImplementation,
         phase: CompactionPhase,
     ) -> Self {
         Self {
             trigger,
             reason,
-            implementation,
+            implementation: codex_analytics::COMPACTION_IMPLEMENTATION,
             phase,
-            strategy: CompactionStrategy::Memento,
-            retain_effort_updates: matches!(implementation, CompactionImplementation::ResponsesCompactionV2),
+            strategy: codex_analytics::COMPACTION_STRATEGY,
         }
-    }
-
-    pub fn with_retained_effort_updates(mut self) -> Self {
-        self.retain_effort_updates = true;
-        self
-    }
-
-    pub(crate) fn retains_effort_updates(self) -> bool {
-        self.retain_effort_updates
     }
 
     pub fn trigger(self) -> CompactionTrigger {
@@ -117,10 +97,6 @@ impl CompactionTurnMetadata {
 
     pub fn reason(self) -> CompactionReason {
         self.reason
-    }
-
-    pub fn implementation(self) -> CompactionImplementation {
-        self.implementation
     }
 
     pub fn phase(self) -> CompactionPhase {

@@ -4,25 +4,19 @@
 // definitions that do not contain business logic.
 
 pub use crate::mcp_types::AppToolApproval;
-pub use crate::mcp_types::McpServerAuth;
 pub use crate::mcp_types::McpServerConfig;
 pub use crate::mcp_types::McpServerDisabledReason;
 pub use crate::mcp_types::McpServerEnvVar;
-pub use crate::mcp_types::McpServerOAuthConfig;
 pub use crate::mcp_types::McpServerToolConfig;
-pub use crate::mcp_types::McpServerTransportConfig;
 pub use crate::mcp_types::RawMcpServerConfig;
 pub use codex_protocol::config_types::AltScreenMode;
 use codex_protocol::config_types::EnvironmentVariablePattern;
-pub use codex_protocol::config_types::ModeKind;
 pub use codex_protocol::config_types::OtelHttpProtocol;
 pub use codex_protocol::config_types::OtelTlsConfig;
 pub use codex_protocol::config_types::Personality;
 pub use codex_protocol::config_types::ServiceTier;
 use codex_protocol::config_types::ShellEnvironmentPolicy;
 use codex_protocol::config_types::ShellEnvironmentPolicyInherit;
-pub use codex_protocol::config_types::WebSearchMode;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt;
@@ -75,47 +69,6 @@ impl fmt::Display for SessionPickerViewMode {
     }
 }
 
-/// Determine where Codex should store CLI auth credentials.
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum AuthCredentialsStoreMode {
-    #[default]
-    /// Persist credentials in CODEX_HOME/auth.json.
-    File,
-    /// Persist credentials in the keyring. Fail if unavailable.
-    Keyring,
-    /// Prefer keyring storage. Read CODEX_HOME/auth.json only when the keyring
-    /// has no credentials; keyring read errors do not select fallback credentials.
-    Auto,
-    /// Store credentials in memory only for the current process.
-    Ephemeral,
-}
-
-/// Determine where Codex should store and read MCP credentials.
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum OAuthCredentialsStoreMode {
-    /// `Keyring` when available; otherwise, `File`.
-    /// Credentials stored in the keyring will only be readable by Codex unless the user explicitly grants access via OS-level keyring access.
-    #[default]
-    Auto,
-    /// CODEX_HOME/.credentials.json
-    /// This file will be readable to Codex and other applications running as the same user.
-    File,
-    /// Keyring when available, otherwise fail.
-    Keyring,
-}
-
-/// Determine how auth credentials should use keyring-backed storage.
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum AuthKeyringBackendKind {
-    /// Store the serialized auth payload directly in the OS keyring.
-    Direct,
-    /// Store auth payloads in the local encrypted secrets file, with the file key in the OS keyring.
-    #[default]
-    Secrets,
-}
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -124,14 +77,12 @@ pub enum WindowsSandboxModeToml {
     Unelevated,
 }
 
+/// The `[windows]` table. `ConfigToml` rejects unknown top-level tables, so this
+/// stays declared to keep existing user files with a `[windows]` table loading;
+/// it carries no runtime setting.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct WindowsToml {
-    pub sandbox: Option<WindowsSandboxModeToml>,
-    /// Defaults to `true`. Set to `false` to launch the final sandboxed child
-    /// process on `Winsta0\\Default` instead of a private desktop.
-    pub sandbox_private_desktop: Option<bool>,
-}
+pub struct WindowsToml {}
 
 #[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, JsonSchema)]
 pub enum UriBasedFileOpener {
@@ -689,7 +640,6 @@ pub struct Notice {
     pub model_migrations: BTreeMap<String, String>,
 }
 
-pub use crate::skills_config::BundledSkillsConfig;
 pub use crate::skills_config::SkillConfig;
 pub use crate::skills_config::SkillsConfig;
 
@@ -774,19 +724,6 @@ pub enum MarketplaceSourceType {
     Local,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct SandboxWorkspaceWrite {
-    #[serde(default)]
-    pub writable_roots: Vec<AbsolutePathBuf>,
-    #[serde(default)]
-    pub network_access: bool,
-    #[serde(default)]
-    pub exclude_tmpdir_env_var: bool,
-    #[serde(default)]
-    pub exclude_slash_tmp: bool,
-}
-
 /// Policy for building the `env` when spawning a process via shell-like tools.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -802,11 +739,6 @@ pub struct ShellEnvironmentPolicyToml {
 
     /// Case-insensitive wildcard patterns for environment variable names, using `*` and `?`.
     pub include_only: Option<Vec<String>>,
-
-    // Accept saved settings without exposing a switch that cannot affect login shells.
-    #[serde(rename = "experimental_use_profile", skip_serializing)]
-    #[schemars(skip)]
-    _retired_experimental_use_profile: Option<bool>,
 }
 
 impl From<ShellEnvironmentPolicyToml> for ShellEnvironmentPolicy {

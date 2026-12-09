@@ -10,7 +10,7 @@ use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use codex_app_server_protocol_types::RemoteControlPairingStartResponse;
 use codex_app_server_protocol_types::RemoteControlPairingStatusResponse;
-use codex_http_client::HttpClient;
+use codex_http_client::RouteAwareClientPool;
 use codex_state::RemoteControlEnrollmentRecord;
 use codex_state::StateRuntime;
 use std::fmt;
@@ -164,7 +164,7 @@ impl RemoteControlEnrollment {
 
     pub(super) async fn start_pairing_with_client(
         &self,
-        client: &HttpClient,
+        client: &RouteAwareClientPool,
         request_state: &super::RemoteControlEnrollmentState,
         request: StartRemoteControlPairingRequest,
     ) -> io::Result<RemoteControlPairingStartResponse> {
@@ -267,7 +267,7 @@ impl RemoteControlEnrollment {
 
     pub(super) async fn pairing_status_with_client(
         &self,
-        client: &HttpClient,
+        client: &RouteAwareClientPool,
         request_state: &super::RemoteControlEnrollmentState,
         request: RemoteControlPairingStatusRequest,
     ) -> io::Result<RemoteControlPairingStatusResponse> {

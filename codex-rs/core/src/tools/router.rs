@@ -13,8 +13,6 @@ use crate::tools::context::ToolPayload;
 use crate::tools::exposure::ToolExposureIdentity;
 use crate::tools::handlers::ToolSearchHandlerCache;
 use crate::tools::registry::AnyToolResult;
-use crate::tools::registry::RegisteredTool;
-use crate::tools::registry::ToolArgumentDiffConsumer;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::spec_plan::build_tool_router;
 use crate::tools::tool_dispatch_trace::record_authorization_state_coordination;
@@ -25,7 +23,7 @@ use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::models::SearchToolCallParams;
 use codex_protocol::protocol::ToolManifestItem;
-use codex_tools::DiscoverableTool;
+use codex_tools::DiscoverablePluginInfo;
 use codex_tools::ToolCall as ExtensionToolCall;
 use codex_tools::ToolExecutor;
 use codex_tools::ToolName;
@@ -48,6 +46,22 @@ pub struct ToolCall {
     pub tool_name: ToolName,
     pub call_id: String,
     pub payload: ToolPayload,
+}
+
+/// A public registration already resolved to its trusted execution owner.
+pub(crate) struct ResolvedToolCall {
+    call: ToolCall,
+    deferred_name: Option<ToolName>,
+}
+
+impl ResolvedToolCall {
+    pub(crate) fn call(&self) -> &ToolCall {
+        &self.call
+    }
+
+    pub(crate) fn into_parts(self) -> (ToolCall, Option<ToolName>) {
+        (self.call, self.deferred_name)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -74,7 +88,6 @@ pub struct ToolRouter {
     pub(crate) tool_suggest_candidates: Option<ToolSuggestCandidates>,
     pub(crate) tool_search_sources: String,
     tool_search_handler: Option<Arc<super::handlers::ToolSearchHandler>>,
-    schema_cache: Mutex<Option<(HashSet<ToolName>, Arc<ToolSchemaArtifact>)>>,
     manifest_cache: Mutex<ToolManifestCache>,
     deferred_tool_capability_revisions: OnceLock<Arc<HashMap<ToolName, String>>>,
 }
@@ -85,10 +98,6 @@ struct ResolvedToolPlanningIdentity {
     config: Arc<crate::config::Config>,
     model_info: codex_protocol::openai_models::ModelInfo,
     available_models: Arc<Vec<codex_protocol::openai_models::ModelPreset>>,
-    code_mode_available: bool,
-    multi_agent_version: codex_protocol::protocol::MultiAgentVersion,
-    hosted_web_search_available: bool,
-    hosted_web_search_requires_cached_access: bool,
 }
 
 #[derive(Default)]
@@ -149,7 +158,7 @@ pub(crate) enum ToolSuggestPresentation {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ToolSuggestCandidates {
-    pub(crate) tools: Vec<DiscoverableTool>,
+    pub(crate) tools: Vec<DiscoverablePluginInfo>,
     pub(crate) presentation: ToolSuggestPresentation,
 }
 
@@ -168,14 +177,6 @@ impl ToolRouter {
             config: Arc::clone(&turn.config),
             model_info: turn.model_info.clone(),
             available_models: Arc::clone(&turn.available_models),
-            code_mode_available: turn.code_mode_available,
-            multi_agent_version: turn.multi_agent_version,
-            hosted_web_search_available: turn
-                .provider
-                .supports_hosted_web_search(&turn.model_info.slug),
-            hosted_web_search_requires_cached_access: turn
-                .provider
-                .hosted_web_search_requires_cached_access(),
         });
         self
     }
@@ -189,14 +190,6 @@ impl ToolRouter {
                     && identity.model_info == turn.model_info
                     && (Arc::ptr_eq(&identity.available_models, &turn.available_models)
                         || identity.available_models.as_ref() == turn.available_models.as_ref())
-                    && identity.code_mode_available == turn.code_mode_available
-                    && identity.multi_agent_version == turn.multi_agent_version
-                    && identity.hosted_web_search_available
-                        == turn
-                            .provider
-                            .supports_hosted_web_search(&turn.model_info.slug)
-                    && identity.hosted_web_search_requires_cached_access
-                        == turn.provider.hosted_web_search_requires_cached_access()
             })
     }
 
@@ -259,14 +252,19 @@ impl ToolRouter {
             tool_suggest_candidates: None,
             tool_search_sources,
             tool_search_handler,
-            schema_cache: Mutex::new(None),
             manifest_cache: Mutex::new(ToolManifestCache::default()),
             deferred_tool_capability_revisions: OnceLock::new(),
         }
     }
 
-    pub(crate) fn has_registered_tool(&self, name: &ToolName) -> bool {
-        self.registry.tool_exposure(name).is_some()
+    /// Exposure of the exact registered name, or `None` when nothing is
+    /// registered under it. Model-origin admission accepts only
+    /// `DirectModelOnly`; every other tool runs only inside Code Mode.
+    pub(crate) fn tool_exposure(
+        &self,
+        name: &ToolName,
+    ) -> Option<crate::tools::registry::ToolExposure> {
+        self.registry.tool_exposure(name)
     }
 
     pub(crate) fn tool_search_sources(&self) -> &str {
@@ -309,10 +307,6 @@ impl ToolRouter {
             .unwrap_or(TypedToolClass::Unknown)
     }
 
-    pub fn model_visible_specs(&self) -> Vec<ToolSpec> {
-        self.registry.model_visible_specs()
-    }
-
     pub(crate) fn model_visible_schemas(&self) -> Arc<ToolSchemaArtifact> {
         self.registry.model_visible_schemas()
     }
@@ -321,26 +315,8 @@ impl ToolRouter {
         &self,
         turn: &crate::session::turn_context::TurnContext,
     ) -> Arc<ToolSchemaArtifact> {
-        if crate::tools::effective_tool_mode(turn)
-            != codex_protocol::openai_models::ToolMode::CodeModeOnly
-        {
-            // Direct calls need activated schemas in the API tools array.
-            return self.tool_schema_snapshot(&turn.activated_deferred_tools());
-        }
-        // Apply the planner's direct/nested boundary to each activation. An
-        // excluded namespace must not expose unrelated nested capabilities.
-        let mut direct_activations = turn.activated_deferred_tools();
-        direct_activations.retain(|name| {
-            !super::spec_plan::is_hidden_by_code_mode_only(
-                turn,
-                name,
-                crate::tools::registry::ToolExposure::Deferred,
-            )
-        });
-        if !direct_activations.is_empty() {
-            return self.tool_schema_snapshot(&direct_activations);
-        }
-        // Activated schemas travel in appended history, never ahead of it.
+        // Deferred activations widen only Code Mode's nested catalog; they
+        // never add top-level tools. Activated schemas travel in appended history, never ahead of it.
         // A rebuilt router can have new eager capabilities within this same
         // turn (for example, an environment becoming ready). Reuse only an
         // identical authoritative base schema, not an arbitrary older router.
@@ -354,9 +330,8 @@ impl ToolRouter {
         {
             return Arc::clone(schemas);
         }
-        let schemas = self.tool_schema_snapshot(&HashSet::new());
-        state.model_visible_schemas = Some(Arc::clone(&schemas));
-        schemas
+        state.model_visible_schemas = Some(Arc::clone(&base_schemas));
+        base_schemas
     }
 
     pub(crate) fn deferred_tool_capability_revisions(&self) -> Arc<HashMap<ToolName, String>> {
@@ -410,53 +385,6 @@ impl ToolRouter {
         }
     }
 
-    fn tool_schema_snapshot(&self, activated: &HashSet<ToolName>) -> Arc<ToolSchemaArtifact> {
-        let mut cache = self
-            .schema_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, schemas)) = cache
-            .as_ref()
-            .filter(|(cached_activated, _)| cached_activated == activated)
-        {
-            return Arc::clone(schemas);
-        }
-
-        let schemas = if activated.is_empty() {
-            self.registry.model_visible_schemas()
-        } else {
-            let mut visible = self.model_visible_specs();
-            let mut membership = VisibleToolMembership::new(&visible);
-            for tool in self.registry.manifest_entries() {
-                if tool.exposure() != crate::tools::registry::ToolExposure::Deferred
-                    || !activated.contains(tool.tool_name())
-                {
-                    continue;
-                }
-                let Some(spec) = filter_activated_deferred_spec(tool.spec(), activated) else {
-                    continue;
-                };
-                membership.merge(&mut visible, spec);
-            }
-            // Registration keeps full namespace guidance for lazy resolution; an
-            // activated namespace joins the final projection and shares its budget.
-            apply_visible_namespace_description_budget(&mut visible);
-            Arc::new(ToolSchemaArtifact::new(visible))
-        };
-        let warning = if activated.is_empty() {
-            None
-        } else {
-            tool_schema_size_warning(&schemas)
-        };
-        *cache = Some((activated.clone(), Arc::clone(&schemas)));
-        // Emit the advisory after releasing the cache guard.
-        drop(cache);
-        if let Some(warning) = warning {
-            tracing::warn!("{warning}");
-        }
-        schemas
-    }
-
     fn tool_manifest_snapshot(
         &self,
         activated: &HashSet<ToolName>,
@@ -471,11 +399,16 @@ impl ToolRouter {
         }
 
         let model_visible = self.model_visible_schemas_for_turn(turn);
-        let schemas = self.tool_schema_snapshot(activated);
-        let registered = self
-            .registry
-            .manifest_entries()
-            .into_iter()
+        let entries = self.registry.manifest_entries();
+        let activated_additional_schemas = entries
+            .iter()
+            .filter(|tool| {
+                tool.exposure() == crate::tools::registry::ToolExposure::Deferred
+                    && activated.contains(tool.tool_name())
+            })
+            .map(|tool| tool.spec())
+            .collect::<Vec<_>>();
+        let registered = entries.iter()
             .map(|tool| {
                 let name = tool.tool_name();
                 let exposure = tool.exposure();
@@ -483,7 +416,6 @@ impl ToolRouter {
                     crate::tools::registry::ToolExposure::Direct => "direct",
                     crate::tools::registry::ToolExposure::Deferred => "deferred",
                     crate::tools::registry::ToolExposure::DirectModelOnly => "direct_model_only",
-                    crate::tools::registry::ToolExposure::Compatibility => "compatibility",
                     crate::tools::registry::ToolExposure::Hidden => "hidden",
                 };
                 serde_json::json!({
@@ -502,18 +434,6 @@ impl ToolRouter {
             })
             .collect::<Vec<_>>();
         let model_visible = serde_json::to_value(model_visible.specs()).unwrap_or_default();
-        // The activated surface is `model_visible` plus activated deferred tools.
-        // Persist only those additions; storing the full activated snapshot
-        // repeated every model-visible schema in each manifest definition.
-        let base_specs: HashSet<&serde_json::Value> =
-            model_visible.as_array().into_iter().flatten().collect();
-        let activated_additional_schemas = match serde_json::to_value(schemas.specs()) {
-            Ok(serde_json::Value::Array(specs)) => specs
-                .into_iter()
-                .filter(|spec| !base_specs.contains(spec))
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        };
         let manifest = canonicalize_json(&serde_json::json!({
             "model_visible": model_visible,
             "activated_additional_schemas": activated_additional_schemas,
@@ -540,30 +460,28 @@ impl ToolRouter {
 
 
 
-    pub(crate) fn create_diff_consumer(
-        &self,
-        tool_name: &ToolName,
-    ) -> Option<Box<dyn ToolArgumentDiffConsumer>> {
-        self.registry.create_diff_consumer(tool_name)
-    }
 
     /// Resolve native operation groups before selecting authority, hooks,
     /// workspace evidence, scheduling or cancellation/process ownership.
-    pub(crate) fn resolve_tool_call(&self, mut call: ToolCall) -> Result<ToolCall, FunctionCallError> {
-        let Some(group) = self.registry.registered_tool(&call.tool_name) else {
-            return Ok(call);
-        };
-        if let Some((name, payload)) = group.runtime().resolve_call(&call.payload)? {
-            let target = self.registry.registered_tool(&name).ok_or_else(|| {
-                FunctionCallError::RespondToModel("native operation is unavailable in this session".into())
-            })?;
-            if target.authorization_class() != group.authorization_class() {
-                return Err(FunctionCallError::RespondToModel("native operation authority does not match its group".into()));
-            }
-            call.tool_name = name;
-            call.payload = payload;
+    pub(crate) fn resolve_tool_call(&self, mut call: ToolCall) -> Result<ResolvedToolCall, FunctionCallError> {
+        use crate::tools::registry::ToolExposure;
+        let registered = self.registry.registered_tool(&call.tool_name)
+            .filter(|tool| tool.exposure() != ToolExposure::Hidden)
+            .ok_or_else(|| self.registry.unsupported_call(&call.tool_name, &call.payload))?;
+        let deferred_name = (registered.exposure() == ToolExposure::Deferred)
+            .then(|| call.tool_name.clone());
+        if let Some(route) = registered.runtime().resolve_call(&call.payload)? {
+            let target = self.registry.registered_tool(&route.name)
+                .filter(|tool| tool.exposure() == ToolExposure::Hidden
+                    && tool.authorization_class() == registered.authorization_class()
+                    && Arc::ptr_eq(tool.runtime(), &route.runtime))
+                .ok_or_else(|| FunctionCallError::RespondToModel(
+                    "native operation is unavailable in this session".into(),
+                ))?;
+            call.tool_name = target.tool_name().clone();
+            call.payload = route.payload;
         }
-        Ok(call)
+        Ok(ResolvedToolCall { call, deferred_name })
     }
 
     pub fn tool_supports_parallel(&self, call: &ToolCall) -> bool {
@@ -631,10 +549,6 @@ impl ToolRouter {
         name: &ToolName,
     ) -> crate::tools::registry::TerminalFailureReuse {
         self.registry.terminal_failure_reuse(name)
-    }
-
-    pub(crate) fn terminal_result_adapter(&self, name: &ToolName) -> Option<&'static str> {
-        self.registry.terminal_result_adapter(name)
     }
 
     pub(crate) fn permits_shared_workspace_observation(&self, call: &ToolCall) -> bool {
@@ -748,31 +662,19 @@ impl ToolRouter {
         cancellation_token: CancellationToken,
         tracker: SharedTurnDiffTracker,
         call: ToolCall,
+        deferred_name: Option<ToolName>,
         source: ToolCallSource,
         dispatch_state: Arc<ToolDispatchState>,
     ) -> Result<AnyToolResult, FunctionCallError> {
         let _completion_guard = ToolDispatchCompletionGuard(Arc::clone(&dispatch_state));
-        let registered = self.registry.registered_tool(&call.tool_name);
-        if registered.map(RegisteredTool::exposure)
-            == Some(crate::tools::registry::ToolExposure::Deferred)
-            && !step_context
-                .turn
-                .deferred_tool_is_activated(&call.tool_name)
+        if let Some(name) = deferred_name
+            && !step_context.turn.deferred_tool_is_activated(&name)
         {
-            // An exact router match is already unambiguous. Activate it in the
-            // same dispatch transaction so callers avoid a separate discovery
-            // round trip. TurnContext only records the activation
-            // when the current capability revision is still registered.
-            step_context
-                .turn
-                .activate_deferred_tools(std::iter::once(call.tool_name.clone()));
-            if !step_context
-                .turn
-                .deferred_tool_is_activated(&call.tool_name)
-            {
+            // Activate the public capability, not its private operation owner.
+            step_context.turn.activate_deferred_tools(std::iter::once(name.clone()));
+            if !step_context.turn.deferred_tool_is_activated(&name) {
                 return Err(FunctionCallError::RespondToModel(format!(
-                    "tool `{}` is deferred but its current capability revision is unavailable; refresh tool discovery",
-                    call.tool_name
+                    "tool `{name}` is deferred but its current capability revision is unavailable; refresh tool discovery"
                 )));
             }
         }
@@ -830,109 +732,6 @@ impl ToolRouter {
     }
 }
 
-fn filter_activated_deferred_spec(
-    spec: &ToolSpec,
-    activated: &HashSet<ToolName>,
-) -> Option<ToolSpec> {
-    match spec {
-        ToolSpec::Namespace(namespace) => {
-            let mut namespace = namespace.clone();
-            let namespace_name = namespace.name.clone();
-            namespace.tools.retain(|tool| match tool {
-                codex_tools::ResponsesApiNamespaceTool::Function(tool) => activated.contains(
-                    &ToolName::namespaced(namespace_name.clone(), tool.name.clone()),
-                ),
-            });
-            (!namespace.tools.is_empty()).then_some(ToolSpec::Namespace(namespace))
-        }
-        ToolSpec::Function(tool) => activated
-            .contains(&ToolName::plain(tool.name.clone()))
-            .then(|| spec.clone()),
-        ToolSpec::Freeform(tool) => activated
-            .contains(&ToolName::plain(tool.name.clone()))
-            .then(|| spec.clone()),
-        ToolSpec::ToolSearch { .. } | ToolSpec::WebSearch { .. } => activated
-            .contains(&ToolName::plain(spec.name()))
-            .then(|| spec.clone()),
-    }
-}
-
-struct VisibleToolMembership {
-    callables: HashSet<String>,
-    namespaces: HashMap<String, (usize, HashSet<String>)>,
-}
-
-fn namespace_function_name(tool: &codex_tools::ResponsesApiNamespaceTool) -> &str {
-    let codex_tools::ResponsesApiNamespaceTool::Function(function) = tool;
-    &function.name
-}
-
-impl VisibleToolMembership {
-    fn new(visible: &[ToolSpec]) -> Self {
-        let mut membership = Self {
-            callables: HashSet::new(),
-            namespaces: HashMap::new(),
-        };
-        for (index, spec) in visible.iter().enumerate() {
-            if let ToolSpec::Namespace(namespace) = spec {
-                membership.namespaces.entry(namespace.name.clone()).or_insert_with(|| (
-                    index, namespace.tools.iter().map(namespace_function_name).map(str::to_owned).collect(),
-                ));
-            } else {
-                membership.callables.insert(spec.name().to_owned());
-            }
-        }
-        membership
-    }
-
-    fn merge(&mut self, visible: &mut Vec<ToolSpec>, spec: ToolSpec) {
-        let ToolSpec::Namespace(mut namespace) = spec else {
-            // A bare callable and a namespace can share a container name.
-            if self.callables.insert(spec.name().to_owned()) {
-                visible.push(spec);
-            }
-            return;
-        };
-        match self.namespaces.entry(namespace.name.clone()) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let (index, names) = entry.get_mut();
-                let ToolSpec::Namespace(existing) = &mut visible[*index] else {
-                    unreachable!("namespace membership points at its original container");
-                };
-                existing.tools.extend(namespace.tools.drain(..).filter(|tool| {
-                    names.insert(namespace_function_name(tool).to_owned())
-                }));
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert((visible.len(), namespace.tools.iter()
-                    .map(namespace_function_name).map(str::to_owned).collect()));
-                visible.push(ToolSpec::Namespace(namespace));
-            }
-        }
-    }
-}
-
-/// Apply the shared namespace-description budget to an activated projection,
-/// as `spec_plan::merge_into_namespaces` does for the base projection.
-fn apply_visible_namespace_description_budget(visible: &mut [ToolSpec]) {
-    let mut descriptions = visible
-        .iter()
-        .filter_map(|spec| match spec {
-            ToolSpec::Namespace(namespace) => Some(namespace.description.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    super::spec_plan::apply_fair_description_budget(&mut descriptions);
-    let namespaces = visible.iter_mut().filter_map(|spec| match spec {
-        ToolSpec::Namespace(namespace) => Some(namespace),
-        _ => None,
-    });
-    for (namespace, description) in namespaces.zip(descriptions) {
-        namespace.description = description;
-    }
-}
-
-
 pub(super) async fn authorize_bound_typed_tool_call(
     session: &Session,
     step_context: &StepContext,
@@ -962,7 +761,7 @@ pub(super) async fn authorize_bound_typed_tool_call(
                 tool_name.name
             )));
         }
-        if matches!(&step_context.turn.session_source, codex_protocol::protocol::SessionSource::SubAgent(_)) {
+        if step_context.turn.session_source.is_non_root_agent() {
             crate::agent::task_capabilities::authorize_assignment_tool(None, class, semantic_name, payload)
                 .inspect_err(record_refusal)?;
         }

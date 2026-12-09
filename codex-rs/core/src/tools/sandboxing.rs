@@ -9,7 +9,6 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::state::SessionServices;
 use crate::tools::hook_names::HookToolName;
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::approvals::ExecPolicyAmendment;
 use codex_protocol::approvals::NetworkApprovalContext;
 use codex_protocol::error::CodexErr;
@@ -18,11 +17,9 @@ use codex_protocol::permissions::FileSystemSandboxKind;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::ReviewDecision;
-use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_sandboxing::SandboxCommand;
 use codex_sandboxing::SandboxExecRequest;
-use codex_sandboxing::SandboxType;
 use codex_tools::ToolName;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use futures::Future;
@@ -37,10 +34,6 @@ use std::sync::Arc;
 /// use the inherited turn permissions without a separate sandbox override.
 pub(crate) fn command_permission_profile(turn: &TurnContext) -> PermissionProfile {
     turn.permission_profile()
-}
-
-pub(crate) fn command_windows_sandbox_level(_turn: &TurnContext) -> WindowsSandboxLevel {
-    WindowsSandboxLevel::Disabled
 }
 
 #[derive(Clone, Default, Debug)]
@@ -322,7 +315,7 @@ pub(crate) trait Approvable<Req> {
     }
 
     /// Local execution cwd reported as the PermissionRequest hook `cwd`. `None`
-    /// keeps the turn cwd (remote commands, other tools); hooks still launch there.
+    /// keeps the turn cwd; hooks still launch there.
     fn permission_request_cwd(&self, _req: &Req) -> Option<codex_utils_path_uri::PathUri> {
         None
     }
@@ -365,6 +358,7 @@ pub(crate) trait ToolRuntime<Req, Out>: Approvable<Req> {
 /// filesystem or network sandboxes; every attempt launches directly.
 pub(crate) struct SandboxAttempt<'a> {
     pub(crate) codex_home: &'a AbsolutePathBuf,
+    pub(crate) permission_profile: PermissionProfile,
 }
 
 impl SandboxAttempt<'_> {
@@ -373,32 +367,14 @@ impl SandboxAttempt<'_> {
         command: SandboxCommand,
         options: ExecOptions,
     ) -> Result<crate::sandboxing::ExecRequest, CodexErr> {
-        self.env_for_exec_server(command, options, None)
-    }
-
-    pub fn env_for_exec_server(
-        &self,
-        command: SandboxCommand,
-        options: ExecOptions,
-        _additional_permissions_uri: Option<&UriAdditionalPermissionProfile>,
-    ) -> Result<crate::sandboxing::ExecRequest, CodexErr> {
-        // Legacy permission hints are accepted but never reintroduce sandbox
-        // preparation, a blocking-worker hop, native policy paths or wrappers.
         let mut argv = Vec::with_capacity(1 + command.args.len());
         argv.push(command.program.to_string_lossy().into_owned());
         argv.extend(command.args);
         let request = SandboxExecRequest {
             command: argv,
-            sandbox_policy_cwd: command.cwd.clone(),
             cwd: command.cwd,
             env: command.env,
-            sandbox: SandboxType::None,
-            windows_sandbox_level: WindowsSandboxLevel::Disabled,
-            windows_sandbox_private_desktop: false,
-            permission_profile: PermissionProfile::Disabled,
-            file_system_sandbox_policy: FileSystemSandboxPolicy::unrestricted(),
-            network_sandbox_policy: codex_protocol::permissions::NetworkSandboxPolicy::Enabled,
-            arg0: None,
+            permission_profile: self.permission_profile.clone(),
         };
         crate::sandboxing::ExecRequest::from_sandbox_exec_request(
             request,

@@ -38,13 +38,13 @@ pub(super) struct RepeatedPatchFailure {
 /// Only a fully observed, single-source preflight is reusable. No write/runtime
 /// failure, intermediate hunk result, guard, move or incomplete read qualifies.
 pub(super) fn failure_key(args: &ApplyPatchArgs, context: &str) -> Option<String> {
-    if !args.revision_guards.is_empty() || args.workdir.is_some() {
+    if !args.revision_guards.is_empty() {
         return None;
     }
     let [Hunk::UpdateFile { move_path: None, .. }] = args.hunks.as_slice() else {
         return None;
     };
-    let semantics = render_patch(&args.hunks, args.environment_id.as_deref(), &[]);
+    let semantics = render_patch(&args.hunks, &[]);
     Some(hex::encode(sha2::Sha256::digest(
         format!("patch-failure-v1\0{context}\0{semantics}").as_bytes(),
     )))
@@ -127,10 +127,6 @@ pub(super) fn is_retry(input: &str) -> bool {
         .lines()
         .take(2)
         .any(|line| line.starts_with(RETRY_HEADER))
-}
-
-pub(super) fn validate_retry(input: &str) -> Result<(), String> {
-    parse_retry(input).map(|_| ())
 }
 
 fn parse_retry(input: &str) -> Result<(String, Vec<Amendment>), String> {
@@ -319,7 +315,7 @@ impl RetainedPatches {
                 }
             }
         }
-        args.patch = render_patch(&args.hunks, args.environment_id.as_deref(), &args.revision_guards);
+        args.patch = render_patch(&args.hunks, &args.revision_guards);
         Ok(PreparedRetry {
             id,
             args,
@@ -409,7 +405,7 @@ impl RetainedPatches {
         }
         let origins = (0..args.hunks.len()).filter(|index| !excluded.contains(index)).collect::<Vec<_>>();
         let remaining = origins.iter().map(|index| args.hunks[*index].clone()).collect::<Vec<_>>();
-        let patch = render_patch(&remaining, args.environment_id.as_deref(), &args.revision_guards);
+        let patch = render_patch(&remaining, &args.revision_guards);
         if patch.len() > MAX_RETAINED_BYTES {
             return None;
         }
@@ -454,11 +450,8 @@ impl RetainedPatches {
     }
 }
 
-fn render_patch(hunks: &[Hunk], environment_id: Option<&str>, guards: &[FileRevisionGuard]) -> String {
+fn render_patch(hunks: &[Hunk], guards: &[FileRevisionGuard]) -> String {
     let mut text = String::from("*** Begin Patch\n");
-    if let Some(id) = environment_id {
-        text.push_str(&format!("*** Environment ID: {id}\n"));
-    }
     for guard in guards {
         text.push_str(&format!("*** Guard File: {}\n*** Expect: ", guard.path.display()));
         match &guard.expected_sha256 {

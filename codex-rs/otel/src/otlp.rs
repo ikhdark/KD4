@@ -1,24 +1,27 @@
 use crate::config::OtelTlsConfig;
 use codex_http_client::BlockingHttpClient;
 use codex_http_client::BlockingHttpClientBuilder;
-use codex_http_client::HttpClient;
+use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientBuilder;
+use codex_http_client::HttpClientFactory;
+use codex_http_client::RouteAwareClientPool;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_rustls_provider::ensure_rustls_crypto_provider;
+use codex_websocket_client::connect_http_transport;
 use http::HeaderMap;
 use http::Uri;
 use http::header::HeaderName;
 use http::header::HeaderValue;
+use hyper_util::rt::TokioIo;
 use opentelemetry_http::Bytes;
 use opentelemetry_http::HttpClient as OtelHttpClient;
 use opentelemetry_http::HttpError as OtelHttpError;
 use opentelemetry_http::Request;
 use opentelemetry_http::Response;
+use opentelemetry_otlp::OTEL_EXPORTER_OTLP_ENDPOINT;
+use opentelemetry_otlp::OTEL_EXPORTER_OTLP_INSECURE;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TIMEOUT;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT;
-use opentelemetry_otlp::tonic_types::transport::Certificate as TonicCertificate;
-use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
-use opentelemetry_otlp::tonic_types::transport::Identity as TonicIdentity;
 use std::env;
 use std::error::Error;
 use std::fmt;
@@ -29,6 +32,13 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
+use tokio::time::Instant;
+use tonic::transport::Certificate as TonicCertificate;
+use tonic::transport::Channel;
+use tonic::transport::ClientTlsConfig;
+use tonic::transport::Endpoint;
+use tonic::transport::Identity as TonicIdentity;
+use tower::service_fn;
 
 pub(crate) fn build_header_map(
     headers: &std::collections::HashMap<String, String>,
@@ -37,8 +47,9 @@ pub(crate) fn build_header_map(
     for (key, value) in headers {
         let name = HeaderName::from_bytes(key.as_bytes())
             .map_err(|_| config_error(format!("invalid OTLP header name {key:?}")))?;
-        let value = HeaderValue::from_str(value)
+        let mut value = HeaderValue::from_str(value)
             .map_err(|_| config_error(format!("invalid OTLP header value for {key:?}")))?;
+        value.set_sensitive(true);
         if header_map.insert(name, value).is_some() {
             return Err(config_error(format!("duplicate OTLP header name {key:?}")));
         }
@@ -46,15 +57,15 @@ pub(crate) fn build_header_map(
     Ok(header_map)
 }
 
-/// TLS configuration shared by the OTLP gRPC exporters.
-///
-/// tonic uses the process-wide rustls provider rather than selecting a second
-/// provider through exporter features. Install the shared provider first; it
-/// supports ECDSA P-521 and respects an embedding host's existing provider.
-pub(crate) fn grpc_tls_config(
+/// A lazy Tonic channel with no implicit connector. The resolver runs on each
+/// transport connection; Tonic still owns destination TLS and HTTP/2 framing.
+pub(crate) fn build_grpc_channel(
     endpoint: &str,
     tls: Option<&OtelTlsConfig>,
-) -> Result<ClientTlsConfig, Box<dyn Error>> {
+    endpoint_var: &str,
+    insecure_var: &str,
+    timeout_var: &str,
+) -> Result<(Channel, Duration), Box<dyn Error>> {
     if tls.is_some_and(|tls| tls.client_certificate.is_some() || tls.client_private_key.is_some())
         && endpoint.parse::<Uri>()?.scheme_str() != Some("https")
     {
@@ -62,28 +73,92 @@ pub(crate) fn grpc_tls_config(
     }
     tokio::runtime::Handle::try_current()
         .map_err(|_| config_error("OTLP gRPC exporter requires an active Tokio runtime"))?;
+
+    let uri = resolve_grpc_endpoint(endpoint, endpoint_var, insecure_var)?;
+    // Match the OTLP Tonic exporter's unsigned millisecond timeout parsing.
+    let read_timeout = |name: &str| {
+        env::var(name)
+            .ok()?
+            .parse::<u64>()
+            .ok()
+            .map(Duration::from_millis)
+    };
+    let timeout = read_timeout(timeout_var)
+        .or_else(|| read_timeout(OTEL_EXPORTER_OTLP_TIMEOUT))
+        .unwrap_or(OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT);
+    let tls_config = grpc_tls_config(&uri, tls)?;
+    let factory = HttpClientFactory::new();
+    let channel = Endpoint::from(uri)
+        .tls_config(tls_config)?
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .connect_with_connector_lazy(service_fn(move |uri| {
+            let factory = factory.clone();
+            async move {
+                let deadline = Instant::now().checked_add(timeout);
+                connect_http_transport(factory, uri, deadline)
+                    .await
+                    .map(TokioIo::new)
+            }
+        }));
+    // The exporter and its supplied channel share the same configured timeout.
+    Ok((channel, timeout))
+}
+
+fn resolve_grpc_endpoint(
+    endpoint: &str,
+    endpoint_var: &str,
+    insecure_var: &str,
+) -> Result<Uri, Box<dyn Error>> {
+    // With a custom channel the upstream exporter no longer resolves endpoints.
+    // Keep its configured/signal/global/default precedence and scheme rules.
+    let endpoint = if endpoint.is_empty() {
+        match read_endpoint_env(endpoint_var)? {
+            Some(endpoint) => endpoint,
+            None => read_endpoint_env(OTEL_EXPORTER_OTLP_ENDPOINT)?
+                .unwrap_or_else(|| "http://localhost:4317".to_owned()),
+        }
+    } else {
+        endpoint.to_owned()
+    };
+    let has_scheme = endpoint
+        .split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.contains(['/', '?', '#']));
+    let uri: Uri = if has_scheme {
+        endpoint.parse()?
+    } else {
+        let insecure = env::var(insecure_var)
+            .or_else(|_| env::var(OTEL_EXPORTER_OTLP_INSECURE))
+            .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+        let scheme = if insecure { "http" } else { "https" };
+        format!("{scheme}://{endpoint}").parse()?
+    };
+    if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none() {
+        return Err(config_error("OTLP gRPC endpoint requires an HTTP(S) authority"));
+    }
+    Ok(uri)
+}
+
+fn read_endpoint_env(name: &str) -> Result<Option<String>, Box<dyn Error>> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value).filter(|value| !value.is_empty())),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(config_error(format!("{name} is not valid Unicode"))),
+    }
+}
+
+fn grpc_tls_config(uri: &Uri, tls: Option<&OtelTlsConfig>) -> Result<ClientTlsConfig, Box<dyn Error>> {
+    // Respect an embedding host's provider and retain P-521 support.
     ensure_rustls_crypto_provider();
     let tls_config = ClientTlsConfig::new()
         .with_enabled_roots()
         .assume_http2(true);
-    match tls {
-        Some(tls) => build_grpc_tls_config(endpoint, tls_config, tls),
-        None => Ok(tls_config),
-    }
-}
-
-fn build_grpc_tls_config(
-    endpoint: &str,
-    tls_config: ClientTlsConfig,
-    tls: &OtelTlsConfig,
-) -> Result<ClientTlsConfig, Box<dyn Error>> {
-    let uri: Uri = endpoint.parse()?;
-    let host = uri.host().ok_or_else(|| {
-        config_error(format!(
-            "OTLP gRPC endpoint {endpoint} does not include a host"
-        ))
-    })?;
-
+    let Some(tls) = tls else {
+        return Ok(tls_config);
+    };
+    let host = uri
+        .host()
+        .ok_or_else(|| config_error("OTLP gRPC endpoint does not include a host"))?;
     // URI syntax brackets IPv6 literals, but rustls expects the bare address.
     let tls_host = host
         .strip_prefix('[')
@@ -180,7 +255,7 @@ fn build_http_client_inner(
     }
 
     builder
-        .build_with_transport_default_proxy()
+        .build(HttpClientFactory::new(), ClientRouteClass::Other)
         .map(|client| OtlpBlockingHttpClient(client, timeout))
         .map_err(|error| Box::new(error) as Box<dyn Error>)
 }
@@ -221,18 +296,31 @@ pub(crate) fn build_async_http_client(
         }
     }
 
-    builder
-        .build_with_transport_default_proxy()
-        .map(OtlpAsyncHttpClient)
-        .map_err(|error| Box::new(error) as Box<dyn Error>)
+    builder.clone().validate_transport_configuration()?;
+    Ok(OtlpAsyncHttpClient(RouteAwareClientPool::with_builder(
+        HttpClientFactory::new(),
+        ClientRouteClass::Other,
+        builder,
+    )))
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct OtlpAsyncHttpClient(HttpClient);
+pub(crate) struct OtlpAsyncHttpClient(RouteAwareClientPool);
 
 pub(crate) struct OtlpBlockingHttpClient(BlockingHttpClient, Duration);
 
 const MAX_OTLP_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+fn scope_http_export_headers(mut headers: HeaderMap) -> HeaderMap {
+    // The OTLP HTTP exporter reconstructs the header values (including env
+    // headers), so scope the actual request before the shared redirect step.
+    // The router retains values on the same origin and strips sensitive values
+    // on origin changes, regardless of header name.
+    for value in headers.values_mut() {
+        value.set_sensitive(true);
+    }
+    headers
+}
 
 impl fmt::Debug for OtlpBlockingHttpClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -254,10 +342,11 @@ impl OtelHttpClient for OtlpAsyncHttpClient {
             let mut response = self
                 .0
                 .request(parts.method, parts.uri.to_string())
-                .headers(parts.headers)
+                .headers(scope_http_export_headers(parts.headers))
                 .body(body)
                 .send()
-                .await?;
+                .await
+                .map_err(codex_http_client::RouteAwareRequestError::without_url)?;
             let status = response.status();
             let headers = response.headers().clone();
             let mut body = Vec::new();
@@ -292,7 +381,7 @@ impl OtelHttpClient for OtlpBlockingHttpClient {
                 .request(parts.method, parts.uri.to_string())
                 // Preserve one async-body deadline across repeated blocking reads.
                 .timeout(self.1)
-                .headers(parts.headers)
+                .headers(scope_http_export_headers(parts.headers))
                 .body_bytes(body)
                 .send()?;
             let status = response.status();

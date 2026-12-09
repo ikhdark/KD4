@@ -261,7 +261,6 @@ async fn run_cell<H: CellHost>(
                     None => std::future::pending().await,
                 }
             } => {
-                finalization = None;
                 match next_finalization {
                     FinalizationStep::CallbacksDrained(completion) => {
                         if termination || cancellation_token.is_cancelled() {
@@ -313,7 +312,6 @@ async fn run_cell<H: CellHost>(
                         }));
                     }
                     FinalizationStep::Committed(rejected) => {
-                        yield_timer = None;
                         match cell_state.deliver_completion(observer.take().map(|observer| observer.response_tx)) {
                             CompletionDelivery::Delivered | CompletionDelivery::Buffered => break,
                             CompletionDelivery::Rejected(response_tx) => {

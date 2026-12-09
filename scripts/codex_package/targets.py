@@ -10,8 +10,6 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = SCRIPT_DIR.parent
 CODE_MODE_HOST_STEM = "codex-code-mode-host"
-PATCH_ALIAS_BIN = "codex-windows-patch-alias"
-PATCH_ALIAS_EXE = f"{PATCH_ALIAS_BIN}.exe"
 
 
 MACHINE_ALIASES: dict[str, str] = {
@@ -81,7 +79,6 @@ class PackageVariant:
 class PackageInputs:
     entrypoint_bin: Path
     code_mode_host_bin: Path
-    patch_alias_bin: Path
     rg_bin: Path
 
 

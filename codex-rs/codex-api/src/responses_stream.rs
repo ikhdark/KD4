@@ -51,24 +51,9 @@ impl Default for ScopedTokenReceiptLimit {
     }
 }
 
-impl ScopedTokenReceiptLimit {
-    pub(crate) fn for_request(model: Option<&str>, requested_max: Option<u64>) -> Self {
-        let model_max = model
-            .and_then(tiktoken_rs::model::get_model_limits)
-            .map(|limits| limits.max_output_tokens as u64);
-        let effective_max = model_max
-            .into_iter()
-            .chain(requested_max)
-            .min()
-            .unwrap_or_else(|| Self::default().0);
-        Self(effective_max.min(MAX_SCOPED_RECEIPT_OUTPUT_TOKENS))
-    }
-}
-
-/// Transport-independent metadata returned when a Responses stream is established.
+/// Metadata returned by the Responses WebSocket upgrade.
 #[derive(Debug, Clone)]
 pub(crate) struct ResponsesStreamMetadata {
-    pub(crate) ollama_single_summary: bool,
     pub(crate) scoped_receipt_limit: ScopedTokenReceiptLimit,
     rate_limit_snapshots: Vec<RateLimitSnapshot>,
     models_etag: Option<String>,
@@ -88,7 +73,6 @@ impl Default for ResponsesStreamMetadata {
 impl ResponsesStreamMetadata {
     pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
         Self {
-            ollama_single_summary: false,
             scoped_receipt_limit: ScopedTokenReceiptLimit::default(),
             rate_limit_snapshots: parse_all_rate_limits(headers),
             models_etag: header_string(headers, X_MODELS_ETAG_HEADER),
@@ -126,9 +110,6 @@ impl ResponsesStreamMetadata {
                     .cloned()
                     .map(ResponseEvent::RateLimits),
             );
-            if let Some(etag) = self.models_etag.clone() {
-                events.push(ResponseEvent::ModelsEtag(etag));
-            }
         }
         if self.reasoning_included {
             events.push(ResponseEvent::ServerReasoningIncluded(true));
@@ -168,9 +149,8 @@ fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Stateful, transport-independent interpreter for Responses stream payloads.
+/// Stateful interpreter for Responses event payloads.
 pub(crate) struct ResponsesEventInterpreter {
-    ollama_single_summary: bool,
     last_server_model: Option<String>,
     safety_buffering_treatment: SafetyBufferingTreatment,
     turn_state: Option<Arc<OnceLock<String>>>,
@@ -315,11 +295,6 @@ impl TokenObservation {
 }
 
 impl ResponsesEventInterpreter {
-    pub(crate) fn with_connection_history(mut self, history: ConnectionResponseHistory) -> Self {
-        self.lifecycle = response_lifecycle::ResponseLifecycle::with_connection_history(history);
-        self
-    }
-
     pub(crate) fn into_connection_history(self) -> ConnectionResponseHistory {
         self.lifecycle.into_connection_history()
     }
@@ -327,14 +302,14 @@ impl ResponsesEventInterpreter {
     pub(crate) fn new(
         metadata: &ResponsesStreamMetadata,
         turn_state: Option<Arc<OnceLock<String>>>,
+        history: ConnectionResponseHistory,
     ) -> Self {
         Self {
             last_server_model: metadata.server_model.clone(),
-            ollama_single_summary: metadata.ollama_single_summary,
             safety_buffering_treatment: metadata.safety_buffering_treatment.clone(),
             turn_state,
             events: Vec::new(),
-            lifecycle: response_lifecycle::ResponseLifecycle::default(),
+            lifecycle: response_lifecycle::ResponseLifecycle::with_connection_history(history),
             model_progress: false,
             scoped_progress: ScopedTokenProgress::default(),
             scoped_receipt_limit: metadata.scoped_receipt_limit,
@@ -351,27 +326,13 @@ impl ResponsesEventInterpreter {
         std::mem::take(&mut self.model_progress)
     }
 
-    pub(crate) fn process_payload(
-        &mut self,
-        payload: &str,
-        observe: Option<impl FnOnce(crate::telemetry::ProviderObservation)>,
-    ) -> Result<std::vec::Drain<'_, ResponseEvent>, ResponsesEventError> {
-        self.process_payload_with_error_mapper(
-            payload,
-            Instant::now(),
-            |_, _| None,
-            observe.map(|observe| move |observation, _| observe(observation)),
-            |_| {},
-        )
-    }
-
     pub(crate) fn admits_error_response_id(&self, id: &str) -> bool {
         self.lifecycle.owns_terminal_observation(Some(id))
     }
 
     /// Interpret a transport error envelope before default classification. Detect
     /// error frames even if their fields differ from the ordinary Responses schema.
-    pub(crate) fn process_payload_with_error_mapper(
+    pub(crate) fn process_payload(
         &mut self,
         payload: &str,
         received_at: Instant,
@@ -380,7 +341,7 @@ impl ResponsesEventInterpreter {
         observe_frame_kind: impl FnOnce(Option<&str>),
     ) -> Result<std::vec::Drain<'_, ResponseEvent>, ResponsesEventError> {
         // Retain the allocation across frames, including when a previous frame
-        // failed after interpreting metadata. Both transports drain in order.
+        // failed after interpreting metadata. The caller drains events in order.
         self.events.clear();
         self.model_progress = false;
         // Ordinary frames take one JSON pass and never use flattened-field buffering.
@@ -432,22 +393,9 @@ impl ResponsesEventInterpreter {
         {
             return Ok(self.events.drain(..));
         }
-        // Ollama's admitted single-summary dialect omits this index. Keep this
-        // opt-in below trusted provider selection; generic Responses stays strict.
-        if self.ollama_single_summary
-            && event.summary_index.is_none()
-            && matches!(
-                event.kind.as_ref(),
-                "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done"
-            )
-        {
-            event.summary_index = Some(0);
-        }
-
         // Stage metadata until the entire frame is admitted. A rejected frame
         // must not poison caller-owned OnceLock state or model/treatment caches.
         let response_turn_state = event.turn_state();
-        let models_etag = event.models_etag();
         let updated_treatment = event.headers.as_ref().and_then(Value::as_object).and_then(|headers| {
             treatment_from_headers(&json_headers_to_http_headers(headers.iter().filter(|(name, _)| {
                 name.eq_ignore_ascii_case(X_CODEX_SAFETY_BUFFERING_ENABLED_HEADER)
@@ -623,9 +571,6 @@ impl ResponsesEventInterpreter {
         }
         let interpreted = interpreted?;
         self.model_progress = compaction_progress || scoped_progress;
-        if let Some(etag) = models_etag {
-            self.events.push(ResponseEvent::ModelsEtag(etag));
-        }
         if let Some(event) = interpreted {
             self.events.push(event);
         }
@@ -1241,17 +1186,6 @@ impl ResponsesStreamEvent<'_> {
             .flatten()
     }
 
-    fn models_etag(&self) -> Option<String> {
-        if !matches!(self.kind(), "response.metadata" | "codex.response.metadata") {
-            return None;
-        }
-        self.headers.as_ref()?.as_object()?.iter().find_map(|(name, value)| {
-            name.eq_ignore_ascii_case(X_MODELS_ETAG_HEADER)
-                .then(|| json_value_as_string(value).map(str::to_owned))
-                .flatten()
-        })
-    }
-
     pub(crate) fn model_verifications(&self) -> Option<Vec<ModelVerification>> {
         (self.kind() == "response.metadata")
             .then(|| {
@@ -1517,7 +1451,7 @@ fn parse_required_response_item(
     if event_kind == "response.output_item.done"
         && matches!(
             item.get("type").and_then(Value::as_str),
-            Some("function_call" | "custom_tool_call" | "tool_search_call" | "local_shell_call")
+            Some("function_call" | "custom_tool_call" | "tool_search_call")
         )
         && let Some(status) = item.get("status").filter(|status| !status.is_null())
         && status.as_str() != Some("completed")
@@ -1550,13 +1484,10 @@ fn parse_required_response_item(
         ResponseItem::Reasoning { .. }
         | ResponseItem::FunctionCall { .. }
         | ResponseItem::CustomToolCall { .. }
-        | ResponseItem::LocalShellCall { .. }
         | ResponseItem::ToolSearchCall { .. }
         | ResponseItem::ToolSearchOutput { .. }
-        | ResponseItem::WebSearchCall { .. }
         | ResponseItem::ImageGenerationCall { .. }
-        | ResponseItem::Compaction { .. }
-        | ResponseItem::ContextCompaction { .. } => true,
+        | ResponseItem::Compaction { .. } => true,
         ResponseItem::AdditionalTools { .. }
         | ResponseItem::AgentMessage { .. }
         | ResponseItem::FunctionCallOutput { .. }

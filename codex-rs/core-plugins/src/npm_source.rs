@@ -8,7 +8,6 @@ use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha512;
 use std::fs;
-use std::io;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;

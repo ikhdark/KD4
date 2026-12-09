@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use codex_extension_api::ExtensionData;
 use codex_protocol::ResponseItemId;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::items::ImageGenerationItem;
 use codex_protocol::items::TurnItem;
 use tokio_util::sync::CancellationToken;
@@ -26,7 +25,6 @@ use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ToolExecutionId;
 use codex_protocol::protocol::TurnTimingToolCallSource;
-use codex_utils_stream_parser::strip_proposed_plan_blocks;
 use futures::Future;
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -41,40 +39,7 @@ fn tool_call_arguments_length(call: &ToolCall) -> usize {
     call.payload.log_payload().len()
 }
 
-fn strip_hidden_assistant_markup(text: String, plan_mode: bool) -> String {
-    if plan_mode {
-        strip_proposed_plan_blocks(&text)
-    } else {
-        text
-    }
-}
-
 pub(crate) use codex_turn_timing::raw_assistant_output_text_from_item;
-
-pub(crate) async fn record_completed_response_item_with_finalized_facts(
-    sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
-    item: &ResponseItem,
-    finalized_facts: Option<&FinalizedTurnItemFacts>,
-) -> std::io::Result<()> {
-    sess.record_conversation_items_ordered(turn_context, std::slice::from_ref(item))
-        .await?;
-    let defers_mailbox_delivery = finalized_facts.map_or_else(
-        || {
-            completed_item_defers_mailbox_delivery_to_next_turn(
-                item,
-                turn_context.collaboration_mode.mode == ModeKind::Plan,
-            )
-        },
-        |facts| facts.defers_mailbox_delivery_to_next_turn,
-    );
-    if defers_mailbox_delivery {
-        sess.input_queue
-            .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &turn_context.sub_id)
-            .await;
-    }
-    Ok(())
-}
 
 /// Handle a completed output item from the model stream, recording it and
 /// queuing any tool execution futures. This records items immediately so
@@ -274,12 +239,7 @@ impl OrderedResponseItemRecorder {
         let preceding_required = state.required_tail.clone();
         let preceding_auxiliary = state.auxiliary_tail.clone();
         let defers_mailbox_delivery = finalized_facts.as_ref().map_or_else(
-            || {
-                completed_item_defers_mailbox_delivery_to_next_turn(
-                    &item,
-                    turn_context.collaboration_mode.mode == ModeKind::Plan,
-                )
-            },
+            || completed_item_defers_mailbox_delivery_to_next_turn(&item),
             |facts| facts.defers_mailbox_delivery_to_next_turn,
         );
         let required_sess = Arc::clone(&sess);
@@ -392,10 +352,8 @@ pub(crate) async fn finalize_non_tool_response_item(
     sess: &Session,
     contributor_policy: TurnItemContributorPolicy<'_>,
     item: &ResponseItem,
-    plan_mode: bool,
 ) -> Option<FinalizedTurnItem> {
-    let turn_item =
-        handle_non_tool_response_item(sess, contributor_policy, item, plan_mode).await?;
+    let turn_item = handle_non_tool_response_item(sess, contributor_policy, item).await?;
     let mut assistant_output = None;
     let (last_agent_message, defers_mailbox_delivery_to_next_turn) = match &turn_item {
         TurnItem::AgentMessage(agent_message) => {
@@ -442,7 +400,6 @@ pub(crate) async fn handle_output_item_done(
 ) -> Result<OutputItemResult> {
     let item_accepted_at = Instant::now();
     let mut output = OutputItemResult::default();
-    let plan_mode = ctx.turn_context.collaboration_mode.mode == ModeKind::Plan;
     ctx.response_item_recorder
         .normalize_call_id(&ctx.sess, &mut item)
         .await;
@@ -617,7 +574,6 @@ pub(crate) async fn handle_output_item_done(
                 ctx.sess.as_ref(),
                 TurnItemContributorPolicy::Run(ctx.turn_store.as_ref()),
                 &item,
-                plan_mode,
             )
             .await;
             let finalized_facts = finalized_turn_item
@@ -648,14 +604,6 @@ pub(crate) async fn handle_output_item_done(
                                     saved_path: None,
                                     provider_usage: None,
                                 });
-                                &synthetic_start
-                            }
-                            TurnItem::WebSearch(search) if search.status.is_some() => {
-                                // This start was synthesized from a done event, not
-                                // a provider observation of the search in progress.
-                                let mut search = search.clone();
-                                search.status = None;
-                                synthetic_start = TurnItem::WebSearch(search);
                                 &synthetic_start
                             }
                             item => item,
@@ -765,26 +713,22 @@ pub(crate) async fn handle_non_tool_response_item(
     sess: &Session,
     contributor_policy: TurnItemContributorPolicy<'_>,
     item: &ResponseItem,
-    plan_mode: bool,
 ) -> Option<TurnItem> {
     let item_type = match item {
         ResponseItem::AdditionalTools { .. } => "additional_tools",
         ResponseItem::Message { .. } => "message",
         ResponseItem::AgentMessage { .. } => "agent_message",
         ResponseItem::Reasoning { .. } => "reasoning",
-        ResponseItem::LocalShellCall { .. } => "local_shell_call",
         ResponseItem::FunctionCall { .. } => "function_call",
         ResponseItem::ToolSearchCall { .. } => "tool_search_call",
         ResponseItem::FunctionCallOutput { .. } => "function_call_output",
         ResponseItem::CustomToolCall { .. } => "custom_tool_call",
         ResponseItem::CustomToolCallOutput { .. } => "custom_tool_call_output",
         ResponseItem::ToolSearchOutput { .. } => "tool_search_output",
-        ResponseItem::WebSearchCall { .. } => "web_search_call",
         ResponseItem::ImageGenerationCall { .. } => "image_generation_call",
         ResponseItem::Compaction { .. } => "compaction",
         ResponseItem::ConfigurationUpdate { .. } => "configuration_update",
         ResponseItem::CompactionTrigger { .. } => "compaction_trigger",
-        ResponseItem::ContextCompaction { .. } => "context_compaction",
         ResponseItem::Other => "other",
     };
     debug!(
@@ -796,10 +740,9 @@ pub(crate) async fn handle_non_tool_response_item(
     match item {
         ResponseItem::Message { .. }
         | ResponseItem::Reasoning { .. }
-        | ResponseItem::WebSearchCall { .. }
         | ResponseItem::ImageGenerationCall { .. } => {
             let mut turn_item = parse_turn_item(item)?;
-            finalize_turn_item(sess, contributor_policy, &mut turn_item, plan_mode).await;
+            finalize_turn_item(sess, contributor_policy, &mut turn_item).await;
             Some(turn_item)
         }
         ResponseItem::FunctionCallOutput { .. }
@@ -853,7 +796,6 @@ pub(crate) async fn finalize_turn_item(
     sess: &Session,
     contributor_policy: TurnItemContributorPolicy<'_>,
     turn_item: &mut TurnItem,
-    plan_mode: bool,
 ) {
     if let TurnItemContributorPolicy::Run(turn_store) = contributor_policy {
         apply_turn_item_contributors(sess, turn_store, turn_item).await;
@@ -866,33 +808,16 @@ pub(crate) async fn finalize_turn_item(
                 codex_protocol::items::AgentMessageContent::Text { text } => text.as_str(),
             })
             .collect::<String>();
-        let stripped = strip_hidden_assistant_markup(combined, plan_mode);
         agent_message.content =
-            vec![codex_protocol::items::AgentMessageContent::Text { text: stripped }];
+            vec![codex_protocol::items::AgentMessageContent::Text { text: combined }];
     }
 }
 
-pub(crate) fn last_assistant_message_from_item(
-    item: &ResponseItem,
-    plan_mode: bool,
-) -> Option<String> {
-    if let Some(combined) = raw_assistant_output_text_from_item(item) {
-        if combined.is_empty() {
-            return None;
-        }
-        let stripped = strip_hidden_assistant_markup(combined, plan_mode);
-        if stripped.trim().is_empty() {
-            return None;
-        }
-        return Some(stripped);
-    }
-    None
+pub(crate) fn last_assistant_message_from_item(item: &ResponseItem) -> Option<String> {
+    raw_assistant_output_text_from_item(item).filter(|text| !text.trim().is_empty())
 }
 
-fn completed_item_defers_mailbox_delivery_to_next_turn(
-    item: &ResponseItem,
-    plan_mode: bool,
-) -> bool {
+fn completed_item_defers_mailbox_delivery_to_next_turn(item: &ResponseItem) -> bool {
     match item {
         ResponseItem::Message { role, phase, .. } => {
             if role != "assistant" {
@@ -901,8 +826,7 @@ fn completed_item_defers_mailbox_delivery_to_next_turn(
             // An explicit final closes mailbox delivery even without visible text.
             // Untagged providers retain the nonempty-text fallback.
             matches!(phase, Some(MessagePhase::FinalAnswer))
-                || (phase.is_none()
-                    && last_assistant_message_from_item(item, plan_mode).is_some())
+                || (phase.is_none() && last_assistant_message_from_item(item).is_some())
         }
         _ => false,
     }

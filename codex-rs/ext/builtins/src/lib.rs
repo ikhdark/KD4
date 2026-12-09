@@ -28,7 +28,6 @@ pub fn install_builtin_extensions(
         session_source,
     } = dependencies;
 
-    codex_mcp_extension::install(builder);
     codex_mcp_extension::install_executor_plugins(builder, Arc::clone(&environment_manager));
     codex_web_search_extension::install(builder, Arc::clone(&auth_manager));
 
@@ -40,15 +39,11 @@ pub fn install_builtin_extensions(
     );
     let skill_providers = codex_skills_extension::SkillProviders::new()
         .with_host_provider(Arc::new(codex_skills_extension::HostSkillProvider::new()))
-        .with_executor_provider(executor_skill_provider)
-        .with_orchestrator_provider(Arc::new(
-            codex_skills_extension::OrchestratorSkillProvider::new(),
-        ));
+        .with_executor_provider(executor_skill_provider);
     codex_skills_extension::install_with_providers(builder, skill_providers, |config: &Config| {
         codex_skills_extension::SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
             bundled_skills_enabled: config.bundled_skills_enabled(),
-            orchestrator_skills_enabled: config.orchestrator_skills_enabled,
         }
     });
 

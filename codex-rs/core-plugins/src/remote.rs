@@ -159,10 +159,6 @@ impl RemotePluginServiceConfig {
         }
     }
 
-    pub fn outbound_proxy_policy(&self) -> codex_http_client::OutboundProxyPolicy {
-        self.http_clients.outbound_proxy_policy()
-    }
-
     pub fn http_clients(&self) -> &RouteAwareClientPool {
         &self.http_clients
     }
@@ -372,11 +368,6 @@ pub enum RemotePluginCatalogError {
     #[error("chatgpt authentication required for remote plugin catalog")]
     AuthRequired,
 
-    #[error(
-        "chatgpt authentication required for remote plugin catalog; api key auth is not supported"
-    )]
-    UnsupportedAuthMode,
-
     #[error("failed to read auth token for remote plugin catalog: {0}")]
     AuthToken(#[source] std::io::Error),
 
@@ -484,7 +475,6 @@ impl RemotePluginCatalogError {
         match self {
             Self::HttpClient(_) => "remote_catalog_http_client",
             Self::AuthRequired => "remote_catalog_auth_required",
-            Self::UnsupportedAuthMode => "remote_catalog_unsupported_auth_mode",
             Self::AuthToken(_) => "remote_catalog_auth_token",
             Self::Request { .. } | Self::SignedUploadRequest { .. } => "remote_catalog_request",
             Self::Body { .. } => "remote_catalog_body",
@@ -514,7 +504,6 @@ impl RemotePluginCatalogError {
     pub fn error_data(&self) -> PluginRemoteErrorData {
         let reason = match self {
             Self::AuthRequired => PluginRemoteErrorReason::AuthenticationRequired,
-            Self::UnsupportedAuthMode => PluginRemoteErrorReason::UnsupportedAuthMode,
             Self::UnexpectedStatus { status, .. } if *status == http::StatusCode::UNAUTHORIZED => {
                 PluginRemoteErrorReason::AuthenticationRequired
             }
@@ -673,7 +662,7 @@ struct RemotePluginReleaseResponse {
     app_ids: Vec<String>,
     #[serde(default)]
     app_manifest: Option<JsonValue>,
-    #[serde(default, alias = "unavailable_app_templates")]
+    #[serde(default, rename = "unavailable_app_templates")]
     app_templates: Vec<RemoteAppTemplateResponse>,
     #[serde(default)]
     keywords: Vec<String>,
@@ -729,6 +718,26 @@ impl RemotePluginInstallPolicySource {
     }
 }
 
+/// Plugin-service `status` values: `ENABLED` or `DISABLED_BY_ADMIN`. Mapped once to the
+/// app-server `PluginAvailability`, which publishes `AVAILABLE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+enum RemotePluginStatus {
+    #[serde(rename = "ENABLED")]
+    #[default]
+    Enabled,
+    #[serde(rename = "DISABLED_BY_ADMIN")]
+    DisabledByAdmin,
+}
+
+impl RemotePluginStatus {
+    fn into_protocol(self) -> PluginAvailability {
+        match self {
+            Self::Enabled => PluginAvailability::Available,
+            Self::DisabledByAdmin => PluginAvailability::DisabledByAdmin,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct RemotePluginDirectoryItem {
     id: String,
@@ -748,7 +757,7 @@ struct RemotePluginDirectoryItem {
     installation_policy_source: Option<RemotePluginInstallPolicySource>,
     authentication_policy: PluginAuthPolicy,
     #[serde(rename = "status", default)]
-    availability: PluginAvailability,
+    availability: RemotePluginStatus,
     release: RemotePluginReleaseResponse,
 }
 
@@ -815,7 +824,7 @@ struct RecommendedPluginItem {
     id: String,
     name: String,
     #[serde(default)]
-    status: Option<PluginAvailability>,
+    status: Option<RemotePluginStatus>,
     #[serde(default)]
     installation_policy: Option<PluginInstallPolicy>,
     release: RecommendedPluginRelease,
@@ -1137,7 +1146,7 @@ fn recommended_plugins_mode(response: RecommendedPluginsResponse) -> Recommended
             || plugin.name.chars().count() > MAX_RECOMMENDED_PLUGIN_NAME_LEN
             || plugin
                 .status
-                .is_some_and(|status| status != PluginAvailability::Available)
+                .is_some_and(|status| status != RemotePluginStatus::Enabled)
             || plugin
                 .installation_policy
                 .is_some_and(|policy| policy != PluginInstallPolicy::Available)
@@ -1599,7 +1608,7 @@ async fn build_remote_plugin_detail(
     apply_app_mcp_routing_policy(
         &mut app_declarations,
         &mut mcp_servers,
-        Some(auth.api_auth_mode()),
+        Some(auth.auth_mode()),
         /*plugin_active*/ true,
     );
     let app_ids = app_connector_ids_from_declarations(&app_declarations)
@@ -1774,9 +1783,8 @@ pub async fn uninstall_remote_plugin(
         });
     }
 
-    let legacy_plugin_id = response.id;
     tokio::task::spawn_blocking(move || {
-        remove_remote_plugin_cache(codex_home, marketplace_name, plugin_name, legacy_plugin_id)
+        remove_remote_plugin_cache(codex_home, marketplace_name, plugin_name)
     })
     .await
     .map_err(|err| {
@@ -1793,7 +1801,6 @@ fn remove_remote_plugin_cache(
     codex_home: PathBuf,
     marketplace_name: String,
     plugin_name: String,
-    legacy_plugin_id: String,
 ) -> Result<(), String> {
     let store = PluginStore::try_new(codex_home)
         .map_err(|err| format!("failed to resolve remote plugin cache root: {err}"))?;
@@ -1809,10 +1816,6 @@ fn remove_remote_plugin_cache(
             "failed to remove remote plugin cache entry {}: {err}",
             plugin_cache_root.display()
         )
-    })?;
-
-    store.uninstall_legacy_remote_cache(&plugin_id, &legacy_plugin_id).map_err(|err| {
-        format!("failed to remove legacy remote plugin cache entry for `{legacy_plugin_id}`: {err}")
     })
 }
 
@@ -1848,7 +1851,7 @@ fn build_remote_plugin_summary(
             .installation_policy_source
             .and_then(RemotePluginInstallPolicySource::into_protocol),
         auth_policy: plugin.authentication_policy,
-        availability: plugin.availability,
+        availability: plugin.availability.into_protocol(),
         interface: remote_plugin_interface_to_info(plugin),
         keywords: plugin.release.keywords.clone(),
     })
@@ -1878,7 +1881,7 @@ fn remote_discoverable_plugin_from_directory_item(
         has_skills: !plugin.release.skills.is_empty(),
         app_ids: plugin.release.app_ids.clone(),
         install_policy: plugin.installation_policy,
-        availability: plugin.availability,
+        availability: plugin.availability.into_protocol(),
     })
 }
 
@@ -1930,7 +1933,7 @@ fn remote_installed_plugin_to_cache_entry(
             .installation_policy_source
             .and_then(RemotePluginInstallPolicySource::into_protocol),
         auth_policy: plugin.authentication_policy,
-        availability: plugin.availability,
+        availability: plugin.availability.into_protocol(),
         interface: remote_plugin_interface_to_info(plugin),
         keywords: plugin.release.keywords.clone(),
     })
@@ -2387,9 +2390,6 @@ fn ensure_chatgpt_auth(auth: Option<&CodexAuth>) -> Result<&CodexAuth, RemotePlu
     let Some(auth) = auth else {
         return Err(RemotePluginCatalogError::AuthRequired);
     };
-    if !auth.uses_codex_backend() {
-        return Err(RemotePluginCatalogError::UnsupportedAuthMode);
-    }
     Ok(auth)
 }
 

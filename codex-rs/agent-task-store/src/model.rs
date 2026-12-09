@@ -17,10 +17,6 @@ use crate::WakeEventId;
 use crate::normalize_repo_scopes;
 use crate::scope::repository_identity;
 
-mod compact_handoff;
-pub use compact_handoff::CompactHandoff;
-pub use compact_handoff::CompactHandoffContract;
-
 pub const DEFAULT_OBSERVATION_LIMIT: usize = 20;
 pub const MAX_OBSERVATION_LIMIT: usize = 100;
 pub const MAX_WAKE_EVENTS_PER_ROOT: usize = 256;
@@ -52,18 +48,6 @@ pub enum CapabilityProfile {
     IntegratorSourceWrite,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
-pub enum AssignmentAdmissionOrigin {
-    #[default]
-    Typed,
-    LegacyMessage {
-        parent_assignment_id: Option<AssignmentId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        compact_handoff: Option<CompactHandoffContract>,
-    },
-}
-
 impl AgentRole {
     pub fn capability_profile(self) -> CapabilityProfile {
         match self {
@@ -81,9 +65,7 @@ impl AgentRole {
 pub struct AcceptanceCriterion {
     pub id: String,
     pub text: String,
-    /// Omitted legacy policies are claims, never implicitly verified proof.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_policy: Option<CriterionEvidencePolicy>,
+    pub evidence_policy: CriterionEvidencePolicy,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -259,9 +241,7 @@ pub struct CriterionAssessment {
 
 impl AcceptanceCriterion {
     fn validate_evidence_policy(&self) -> StoreResult<()> {
-        let Some(policy) = &self.evidence_policy else {
-            return Ok(());
-        };
+        let policy = &self.evidence_policy;
         if policy.kind == CriterionEvidenceRequirement::ReportOnly {
             if policy.required_evidence.is_some() {
                 return Err(StoreError::InvalidAssignment(
@@ -312,8 +292,7 @@ impl AcceptanceCriterion {
 
     pub(crate) fn validate_evidence_binding(&self, required_evidence: &[String]) -> StoreResult<()> {
         self.validate_evidence_policy()?;
-        if let Some(requirement) = self.evidence_policy.as_ref()
-            .and_then(|policy| policy.required_evidence.as_ref())
+        if let Some(requirement) = &self.evidence_policy.required_evidence
             && !required_evidence.contains(requirement)
         {
             return Err(StoreError::InvalidAssignment(
@@ -379,13 +358,12 @@ pub struct ArchitectureContractRef {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssignmentDraft {
     pub root_session_id: String,
     /// Advisory task intent; does not grant permissions or imply acceptance.
     #[serde(default)]
     pub independent_verification: bool,
-    #[serde(default)]
-    pub admission_origin: AssignmentAdmissionOrigin,
     pub role: AgentRole,
     pub capability_profile: CapabilityProfile,
     pub objective: String,
@@ -568,7 +546,6 @@ impl AssignmentDraft {
             assignment_id: AssignmentId::new(),
             root_session_id: self.root_session_id,
             independent_verification: self.independent_verification,
-            admission_origin: self.admission_origin.clone(),
             repository_id: repository_identity(repo_root)?.id,
             role: self.role,
             capability_profile: self.capability_profile,
@@ -592,19 +569,19 @@ impl AssignmentDraft {
             task_capsule: None,
             created_at: Utc::now(),
         };
+        assignment.validate_role_contract()?;
         crate::require_write_contract(&assignment, None)?;
         Ok(assignment)
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Assignment {
     pub assignment_id: AssignmentId,
     pub root_session_id: String,
     #[serde(default)]
     pub independent_verification: bool,
-    #[serde(default)]
-    pub admission_origin: AssignmentAdmissionOrigin,
     /// Stable hash of the Git repository lineage (or canonical root outside Git). The private
     /// absolute worktree root is stored separately and never included in task-facing JSON.
     #[serde(default)]
@@ -645,7 +622,7 @@ pub struct Assignment {
 }
 
 impl Assignment {
-    pub(crate) fn validate_selective_role_contract(&self) -> StoreResult<()> {
+    fn validate_role_contract(&self) -> StoreResult<()> {
         let invalid = |detail: &str| Err(StoreError::InvalidAssignment(detail.to_string()));
         match self.role {
             AgentRole::Architect => {
@@ -769,14 +746,12 @@ impl Assignment {
         else {
             return Cow::Borrowed(&self.acceptance_criteria);
         };
-        if self.admission_origin != AssignmentAdmissionOrigin::Typed
-            || correction.starts_with(&self.acceptance_criteria)
-        {
+        if correction.starts_with(&self.acceptance_criteria) {
             return Cow::Borrowed(correction);
         }
 
-        // Old amendment rows used replacement semantics. Restore the original
-        // order and policy even when reading an unmodified historical row.
+        // Amendments may supply only additions. Keep the original order and
+        // evidence policy before appending any new criteria.
         let mut criteria = self.acceptance_criteria.clone();
         criteria.extend(correction.iter().filter(|candidate| {
             !self.acceptance_criteria.iter().any(|original| original.id == candidate.id)
@@ -784,10 +759,9 @@ impl Assignment {
         Cow::Owned(criteria)
     }
 
-    fn effective_task_text(&self, original: &str, correction: Option<&str>) -> String {
+    fn effective_task_text(original: &str, correction: Option<&str>) -> String {
         match correction {
             None => original.to_owned(),
-            Some(value) if self.admission_origin != AssignmentAdmissionOrigin::Typed => value.to_owned(),
             Some(value) if value == original => original.to_owned(),
             Some(value) => format!(
                 "{original}\n\nCorrection (additional; original requirements still apply):\n{value}"
@@ -800,11 +774,11 @@ impl Assignment {
         amendment: Option<&AttemptAmendment>,
     ) -> EffectiveTaskContract {
         EffectiveTaskContract {
-            objective: self.effective_task_text(
+            objective: Self::effective_task_text(
                 &self.objective, amendment.and_then(|value| value.objective.as_deref()),
             ),
             acceptance_criteria: self.effective_criteria(amendment).into_owned(),
-            stop_condition: self.effective_task_text(
+            stop_condition: Self::effective_task_text(
                 &self.stop_condition, amendment.and_then(|value| value.stop_condition.as_deref()),
             ),
         }
@@ -844,9 +818,7 @@ impl AttemptAmendment {
 
     pub(crate) fn preserve_assignment_contract(&mut self, assignment: &Assignment) -> StoreResult<()> {
         self.validate()?;
-        if assignment.admission_origin == AssignmentAdmissionOrigin::Typed
-            && let Some(criteria) = self.acceptance_criteria.as_ref()
-        {
+        if let Some(criteria) = self.acceptance_criteria.as_ref() {
             for candidate in criteria {
                 if let Some(original) = assignment.acceptance_criteria.iter()
                     .find(|original| original.id == candidate.id)
@@ -861,23 +833,12 @@ impl AttemptAmendment {
             self.acceptance_criteria = Some(assignment.effective_criteria(Some(self)).into_owned());
         }
         crate::require_write_contract(assignment, Some(self))?;
-        // Include inherited policies from assignments admitted by older runtimes.
         for criterion in assignment.effective_criteria(Some(self)).iter() {
             criterion.validate_evidence_binding(&assignment.required_evidence)?;
         }
         Ok(())
     }
 
-    fn previously_preserved_contract(&self, assignment: &Assignment) -> bool {
-        // A legacy implementation treated any of these fields as replacement.
-        // For a pre-fix seal, determine whether the original fields actually
-        // remained in force when the worker made its claim.
-        self.objective.as_ref().is_none_or(|value| value == &assignment.objective)
-            && self.stop_condition.as_ref().is_none_or(|value| value == &assignment.stop_condition)
-            && self.acceptance_criteria.as_ref().is_none_or(|criteria| {
-                assignment.acceptance_criteria.iter().all(|original| criteria.contains(original))
-            })
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -921,7 +882,6 @@ pub enum TaskActor {
 pub enum WorkspaceActorKind {
     Root,
     Typed,
-    Legacy,
     External,
 }
 
@@ -1244,7 +1204,6 @@ pub struct AgentReceipt {
     pub attempt_id: AttemptId,
     pub status: AgentStatusClaim,
     /// Host admission provenance for a seal made under additive typed semantics.
-    /// Old immutable receipts omit it; they are checked against their original contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserved_amendment_contract: Option<bool>,
     pub summary: String,
@@ -1279,11 +1238,7 @@ impl AgentReceipt {
             && current.sealed_at == Some(self.sealed_at)
             && !matches!(current.state, AttemptState::Abandoned | AttemptState::Violated)
             && !matches!(self.status, AgentStatusClaim::Abandoned | AgentStatusClaim::Violated)
-            && (assignment.admission_origin != AssignmentAdmissionOrigin::Typed
-                || self.preserved_amendment_contract == Some(true)
-                || current.amendment.as_ref().is_none_or(|amendment| {
-                    amendment.previously_preserved_contract(assignment)
-                }))
+            && (current.amendment.is_none() || self.preserved_amendment_contract == Some(true))
     }
 
     /// Check the immutable claim against the whole current typed contract.
@@ -1586,8 +1541,7 @@ impl AgentTask {
     }
 
     fn criterion_requires_owner_evidence(criterion: &AcceptanceCriterion) -> bool {
-        criterion.evidence_policy.as_ref()
-            .is_some_and(|policy| policy.kind != CriterionEvidenceRequirement::ReportOnly)
+        criterion.evidence_policy.kind != CriterionEvidenceRequirement::ReportOnly
     }
 
     fn criterion_has_applicable_evidence(&self, id: &str) -> bool {
@@ -1613,7 +1567,6 @@ pub struct AgentTaskAuthorization {
     pub assignment: Assignment,
     pub repo_root: String,
     pub root_session_id: String,
-    pub admission_origin: AssignmentAdmissionOrigin,
     pub current_attempt: Attempt,
 }
 

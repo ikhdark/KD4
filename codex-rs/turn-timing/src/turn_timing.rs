@@ -81,7 +81,8 @@ const NANOS_PER_MILLISECOND: u128 = 1_000_000;
 // Schema 34 counts identity-bound transport attempts, including same-row auth retries.
 // Schema 33 records unique tool admission (not polling) and locally observed
 // nonempty model content for TTFT. Schemas <=32 aliased TTFT to visible output.
-pub const TIMING_SCHEMA_VERSION: u16 = 37;
+// Schema 38 removes cross-transport fallback attempts and counters.
+pub const TIMING_SCHEMA_VERSION: u16 = 38;
 const MAX_DETERMINISTIC_CONTINUATION_RECEIPTS: usize = 64;
 const MAX_TOOL_CALL_TIMINGS: usize = 1_024;
 // These records are diagnostic histories, not the source of truth for the
@@ -137,7 +138,7 @@ fn tool_action_class(tool_name: &str) -> ToolActionClass {
         ToolActionClass::Infrastructure
     } else if matches!(
         tool_name,
-        "tool_search" | "list_mcp_resources" | "list_mcp_resource_templates"
+        "tool_search" | "list_mcp_resources"
     ) {
         ToolActionClass::Discovery
     } else {
@@ -831,7 +832,6 @@ impl TurnTimingSnapshot {
                 .physical_attempt_detail_eviction_count,
             model_request_count: profile.counters.model_request_count,
             model_retry_count: profile.counters.model_retry_count,
-            model_fallback_count: profile.counters.model_fallback_count,
             tool_call_count: profile.counters.tool_call_count,
             approval_wait_count: profile.counters.approval_wait_count,
             permission_wait_count: profile.counters.permission_wait_count,
@@ -1483,7 +1483,6 @@ pub struct TimingCounters {
     pub physical_attempt_detail_eviction_count: u32,
     pub model_request_count: u32,
     pub model_retry_count: u32,
-    pub model_fallback_count: u32,
     pub tool_call_count: u32,
     pub approval_wait_count: u32,
     pub permission_wait_count: u32,
@@ -3081,11 +3080,6 @@ impl TurnTimingState {
             TurnTimingGenerationDisposition::DecisionBearing,
             None,
         );
-    }
-
-    pub fn record_model_fallback(&self) {
-        let mut state = self.state();
-        state.next_attempt_kind = TurnTimingAttemptKind::Fallback;
     }
 
     pub fn current_model_attempt_metadata(&self) -> Option<ModelAttemptGenerationMetadata> {
@@ -4967,22 +4961,6 @@ impl TurnTimingState {
         self.begin_guard(GuardKind::RetryBackoff)
     }
 
-    /// Records a policy choice, not an attempt. Only the deduplicated transport
-    /// entry below can turn this plan into an executed retry.
-    pub fn adopt_startup_retry_decision(&self, mut decision: retries::RetryDecisionLedger) {
-        let mut state = self.state();
-        if state.completed_snapshot.is_some() || state.retry_decisions.has_pending() {
-            decision.finish(self.clock.sample().time.monotonic_ns, None);
-            return;
-        }
-        state.retry_decisions = decision;
-        if let Some(request) = state.model_requests.last_mut()
-            && request.dispatched_attempt_count == 0
-        {
-            request.attempt_kind = TurnTimingAttemptKind::Fallback;
-        }
-    }
-
     /// A policy choice is resolved only by a physical transport-entry callback.
     pub fn record_retry_decision(
         &self,
@@ -5454,7 +5432,6 @@ impl TurnTimingState {
                 }
                 (Some(message.id.as_str()), message.phase.clone())
             }
-            EventMsg::AgentMessage(message) if !message.message.is_empty() => (None, message.phase.clone()),
             _ => return,
         };
         let mut state = self.state();
@@ -5576,7 +5553,6 @@ impl TurnTimingState {
         sampling_request_id: &str,
         physical_attempt_id: &str,
         internal_retry: bool,
-        route: retries::RetryRoute,
     ) {
         self.set_live_sampling_phase(None);
         let mut archive = ArchiveProducer::default();
@@ -5619,7 +5595,6 @@ impl TurnTimingState {
             generation_index: Some(generation_index),
             sampling_request_id,
             physical_attempt_id,
-            route,
         }));
         state.advance(sample.time.monotonic_ns);
         state.active_provider_attempt = Some((
@@ -5736,12 +5711,6 @@ impl TurnTimingState {
                 state.counters.attempts_by_kind.retry =
                     state.counters.attempts_by_kind.retry.saturating_add(1);
             }
-            TurnTimingAttemptKind::Fallback => {
-                state.counters.model_retry_count = state.counters.model_retry_count.saturating_add(1);
-                state.counters.model_fallback_count = state.counters.model_fallback_count.saturating_add(1);
-                state.counters.attempts_by_kind.fallback =
-                    state.counters.attempts_by_kind.fallback.saturating_add(1);
-            }
         }
         state.counters.model_request_count = state.counters.model_request_count.saturating_add(1);
         drop(state);
@@ -5819,9 +5788,7 @@ fn credit_delta_text(delta: f64) -> String {
 
 impl TurnTimingStateInner {
     fn record_model_retry(&mut self) {
-        if self.next_attempt_kind != TurnTimingAttemptKind::Fallback {
-            self.next_attempt_kind = TurnTimingAttemptKind::Retry;
-        }
+        self.next_attempt_kind = TurnTimingAttemptKind::Retry;
     }
 
     fn start_generation(
@@ -5870,9 +5837,7 @@ impl TurnTimingStateInner {
             TurnTimingGenerationReason::Subagent => {
                 &mut self.counters.generations_by_reason.subagent
             }
-            TurnTimingGenerationReason::Other
-            | TurnTimingGenerationReason::CompletionReview
-            | TurnTimingGenerationReason::CompletionRepairRereview => {
+            TurnTimingGenerationReason::Other => {
                 &mut self.counters.generations_by_reason.other
             }
         };
@@ -5951,11 +5916,7 @@ impl TurnTimingStateInner {
         self.current_generation_disposition = disposition;
         self.current_relevant_state_fingerprint = relevant_state_fingerprint;
         self.current_failure_fingerprint = None;
-        self.next_attempt_kind = if self.retry_decisions.is_fallback_for(Some(generation_index)) {
-            TurnTimingAttemptKind::Fallback
-        } else {
-            TurnTimingAttemptKind::Primary
-        };
+        self.next_attempt_kind = TurnTimingAttemptKind::Primary;
         self.undispatched_generation = Some(undo);
     }
 
@@ -6806,10 +6767,6 @@ pub fn response_event_records_model_content(event: &ResponseEvent) -> bool {
                 || match item {
                     ResponseItem::FunctionCall { arguments, .. } => !arguments.is_empty(),
                     ResponseItem::CustomToolCall { input, .. } => !input.is_empty(),
-                    ResponseItem::LocalShellCall {
-                        action: codex_protocol::models::LocalShellAction::Exec(action),
-                        ..
-                    } => action.command.iter().any(|part| !part.is_empty()),
                     ResponseItem::ToolSearchCall { arguments, .. } => {
                         !arguments.is_null()
                             && arguments.as_str().is_none_or(|text| !text.is_empty())
@@ -6839,8 +6796,7 @@ pub fn response_event_records_model_output(event: &ResponseEvent) -> bool {
         | ResponseEvent::ServerReasoningIncluded(_)
         | ResponseEvent::Completed { .. }
         | ResponseEvent::ReasoningSummaryPartAdded { .. }
-        | ResponseEvent::RateLimits(_)
-        | ResponseEvent::ModelsEtag(_) => false,
+        | ResponseEvent::RateLimits(_) => false,
     }
 }
 
@@ -6864,8 +6820,7 @@ pub fn response_event_records_actionable_output(event: &ResponseEvent) -> bool {
         | ResponseEvent::ServerReasoningIncluded(_)
         | ResponseEvent::Completed { .. }
         | ResponseEvent::ReasoningSummaryPartAdded { .. }
-        | ResponseEvent::RateLimits(_)
-        | ResponseEvent::ModelsEtag(_) => false,
+        | ResponseEvent::RateLimits(_) => false,
     }
 }
 
@@ -6887,8 +6842,7 @@ pub fn response_event_records_visible_output(event: &ResponseEvent) -> bool {
         | ResponseEvent::Completed { .. }
         | ResponseEvent::ReasoningSummaryDone { .. }
         | ResponseEvent::ReasoningSummaryPartAdded { .. }
-        | ResponseEvent::RateLimits(_)
-        | ResponseEvent::ModelsEtag(_) => false,
+        | ResponseEvent::RateLimits(_) => false,
     }
 }
 
@@ -6896,21 +6850,17 @@ fn response_item_records_model_output(item: &ResponseItem) -> bool {
     response_item_records_visible_output(item)
         || matches!(
             item,
-            ResponseItem::LocalShellCall { .. }
-                | ResponseItem::FunctionCall { .. }
+            ResponseItem::FunctionCall { .. }
                 | ResponseItem::CustomToolCall { .. }
                 | ResponseItem::ToolSearchCall { .. }
-                | ResponseItem::WebSearchCall { .. }
                 | ResponseItem::ImageGenerationCall { .. }
                 | ResponseItem::Compaction { .. }
-                | ResponseItem::ContextCompaction { .. }
         )
 }
 
 fn response_item_records_actionable_output(item: &ResponseItem) -> bool {
     match item {
-        ResponseItem::LocalShellCall { .. }
-        | ResponseItem::FunctionCall { .. }
+        ResponseItem::FunctionCall { .. }
         | ResponseItem::CustomToolCall { .. }
         | ResponseItem::ImageGenerationCall { .. } => true,
         // Hosted web search and server-side tool search finish inside the provider and
@@ -6945,14 +6895,11 @@ fn response_item_records_visible_output(item: &ResponseItem) -> bool {
             })
         }
         ResponseItem::AgentMessage { .. }
-        | ResponseItem::LocalShellCall { .. }
         | ResponseItem::FunctionCall { .. }
         | ResponseItem::CustomToolCall { .. }
         | ResponseItem::ToolSearchCall { .. }
-        | ResponseItem::WebSearchCall { .. }
         | ResponseItem::ImageGenerationCall { .. }
         | ResponseItem::Compaction { .. }
-        | ResponseItem::ContextCompaction { .. }
         | ResponseItem::CompactionTrigger { .. }
         | ResponseItem::ConfigurationUpdate { .. }
         | ResponseItem::AdditionalTools { .. }

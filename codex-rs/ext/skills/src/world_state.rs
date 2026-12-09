@@ -14,11 +14,11 @@ use crate::render::available_skills_fragment;
 pub(crate) const SKILLS_WORLD_STATE_ID: &str = "skills";
 pub(crate) const SKILLS_DISCOVERY_WORLD_STATE_ID: &str = "skills_discovery";
 pub(crate) const SKILLS_PARTIAL_WORLD_STATE_ID: &str = "skills_partial";
-const INCOMPLETE_EXECUTOR_SKILLS_BODY: &str = "\n## Skills discovery update\nSelected-environment skill discovery is incomplete. Earlier accepted catalog entries are historical, not confirmed current; this observation does not establish that skills are absent. Any separately listed partial entries are not a complete inventory. Discover SKILL.md files under the selected capability roots with that environment's filesystem tools and read_file with environment_id if needed.\n";
+const INCOMPLETE_EXECUTOR_SKILLS_BODY: &str = "\n## Skills discovery update\nSelected-environment skill discovery is incomplete. Earlier accepted catalog entries are historical, not confirmed current; this observation does not establish that skills are absent. Any separately listed partial entries are not a complete inventory. Discover SKILL.md files under the selected capability roots with local filesystem tools and read_file if needed.\n";
 const NO_EXECUTOR_SKILLS_BODY: &str =
     "\n## Skills update\nNo selected-environment skills are currently available.\n";
 const HIDDEN_EXECUTOR_SKILLS_BODY: &str = "\n## Skills update\nSelected-environment skills are not listed automatically. Explicit skill mentions can still be resolved when available.\n";
-const DEFERRED_EXECUTOR_SKILLS_BODY: &str = "\n## Skills update\nThe previous selected-environment skills catalog is no longer current. Its replacement listing was omitted due to context pressure. Discover SKILL.md files under the current selected capability roots with that environment's filesystem tools and read_file with environment_id if needed.\n";
+const DEFERRED_EXECUTOR_SKILLS_BODY: &str = "\n## Skills update\nThe previous selected-environment skills catalog is no longer current. Its replacement listing was omitted due to context pressure. Discover SKILL.md files under the current selected capability roots with local filesystem tools and read_file if needed.\n";
 
 pub(crate) fn executor_skills_world_state_sections(
     catalog: &SharedSkillCatalog,

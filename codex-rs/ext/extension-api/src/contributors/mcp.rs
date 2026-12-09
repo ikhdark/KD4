@@ -17,9 +17,7 @@ pub struct McpServerContributionContext<'a, C> {
     thread_init: Option<&'a ExtensionDataInit>,
     /// Effective request originator for the active thread, when resolution is thread-scoped.
     originator: Option<&'a str>,
-    /// Environment IDs whose selected roots may contribute to this exact step.
-    available_environment_ids: Option<&'a [String]>,
-    bound_roots: &'a [codex_exec_server::ResolvedSelectedCapabilityRoot],
+    bound_roots: Option<&'a [codex_exec_server::ResolvedSelectedCapabilityRoot]>,
 }
 
 impl<C> Clone for McpServerContributionContext<'_, C> {
@@ -38,26 +36,23 @@ impl<'a, C> McpServerContributionContext<'a, C> {
             thread_store: None,
             thread_init: None,
             originator: None,
-            available_environment_ids: None,
-            bound_roots: &[],
+            bound_roots: None,
         }
     }
 
-    /// Creates context for one model step using only currently available environments.
+    /// Creates thread-scoped context; a step may pin exact root bindings through `with_bound_roots`.
     pub fn for_step(
         config: &'a C,
         thread_init: &'a ExtensionDataInit,
         thread_store: &'a ExtensionData,
         originator: &'a str,
-        available_environment_ids: &'a [String],
     ) -> Self {
         Self {
             config,
             thread_store: Some(thread_store),
             thread_init: Some(thread_init),
             originator: Some(originator),
-            available_environment_ids: Some(available_environment_ids),
-            bound_roots: &[],
+            bound_roots: None,
         }
     }
 
@@ -65,11 +60,12 @@ impl<'a, C> McpServerContributionContext<'a, C> {
         mut self,
         roots: &'a [codex_exec_server::ResolvedSelectedCapabilityRoot],
     ) -> Self {
-        self.bound_roots = roots;
+        self.bound_roots = Some(roots);
         self
     }
 
-    pub fn bound_roots(&self) -> &'a [codex_exec_server::ResolvedSelectedCapabilityRoot] {
+    /// `None` allows startup discovery; `Some` is the exact step snapshot, even when empty.
+    pub fn bound_roots(&self) -> Option<&'a [codex_exec_server::ResolvedSelectedCapabilityRoot]> {
         self.bound_roots
     }
 
@@ -91,14 +87,6 @@ impl<'a, C> McpServerContributionContext<'a, C> {
     /// Returns the effective request originator when resolving for a running thread.
     pub fn originator(&self) -> Option<&'a str> {
         self.originator
-    }
-
-    /// Returns the exact environment availability projection for a model step.
-    ///
-    /// `Some` means contributors must omit selected roots whose environment ID is absent from the
-    /// slice. Global resolution returns `None` because it has no thread environments.
-    pub fn available_environment_ids(&self) -> Option<&'a [String]> {
-        self.available_environment_ids
     }
 }
 

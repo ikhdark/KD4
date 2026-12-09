@@ -21,8 +21,7 @@ use crate::command_safety::try_parse_powershell_ast_analysis;
 
 use crate::command_safety::try_parse_powershell_ast_analysis_with_resolution;
 use crate::command_safety::try_parse_powershell_ast_commands;
-use crate::shell_detect::ShellType;
-use crate::shell_detect::detect_shell_type;
+use crate::shell_detect::is_pwsh_executable;
 
 /// Prefixed command for powershell shell calls to request UTF-8 console output.
 pub const UTF8_OUTPUT_PREFIX: &str =
@@ -219,10 +218,13 @@ fn extract_powershell_command_details(
     }
 
     let shell = &command[0];
-    if !matches!(
-        detect_shell_type(PathBuf::from(shell)),
-        Some(ShellType::PowerShell)
-    ) {
+    let basename = shell.rsplit(['/', '\\']).next()?;
+    // Explicit argv can name legacy PowerShell; its syntax remains opaque to
+    // the trusted parser, which only certifies the installed pwsh host.
+    if !is_pwsh_executable(shell)
+        && !basename.eq_ignore_ascii_case("powershell")
+        && !basename.eq_ignore_ascii_case("powershell.exe")
+    {
         return None;
     }
 

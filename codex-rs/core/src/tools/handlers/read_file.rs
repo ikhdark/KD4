@@ -83,7 +83,6 @@ impl ToolExecutor<ToolInvocation> for ReadStatusHandler {
             strict: false, defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("paths".into(), paths),
-                ("environment_id".into(), JsonSchema::string(Some("Environment id; omit to use the primary environment.".into()))),
                 ("query".into(), JsonSchema::object(BTreeMap::from([
                     ("source_sha256".into(), JsonSchema::string(Some("Select the requested source snapshot hash.".into()))),
                     ("snapshot_id".into(), JsonSchema::string(Some("Select an exact returned snapshot identity, including source attribution.".into()))),
@@ -108,7 +107,6 @@ impl ToolExecutor<ToolInvocation> for ReadStatusHandler {
             #[serde(deny_unknown_fields)]
             struct Args {
                 paths: Vec<String>,
-                environment_id: Option<String>,
                 #[serde(default)]
                 query: crate::tool_history::ReadStatusQuery,
             }
@@ -128,7 +126,6 @@ impl ToolExecutor<ToolInvocation> for ReadStatusHandler {
             }
             let environment = wait_for_tool_environment(
                 &invocation.step_context.environments,
-                args.environment_id.as_deref(),
                 &invocation.cancellation_token,
             )
             .await?
@@ -168,7 +165,6 @@ impl CoreToolRuntime for ReadStatusHandler {}
 #[serde(try_from = "RawReadFileArgs")]
 struct ReadFileArgs {
     path: String,
-    environment_id: Option<String>,
     revision: Option<String>,
     if_source_hash: Option<String>,
     if_file_revision: Option<String>,
@@ -181,9 +177,7 @@ struct ReadFileArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawReadFileArgs {
-    #[serde(alias = "file_path")]
     path: String,
-    environment_id: Option<String>,
     revision: Option<String>,
     if_source_hash: Option<String>,
     if_file_revision: Option<String>,
@@ -192,8 +186,6 @@ struct RawReadFileArgs {
     #[serde(default)]
     full_snapshot: bool,
     resume_filter: Option<crate::session::resume_inventory::ResumeInventoryFilter>,
-    offset: Option<usize>,
-    limit: Option<usize>,
     #[serde(default)]
     force_fresh: bool,
 }
@@ -225,28 +217,9 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
                 .map(|hash| hash.as_str().to_string())
                 .map_err(|_| "if_source_hash must be 12 to 64 hexadecimal characters of a SHA-256".to_string())
         }).transpose()?;
-        let legacy_range = raw.offset.is_some() || raw.limit.is_some();
-        if legacy_range && raw.selectors.is_some() {
-            return Err("use selectors or offset/limit, not both".into());
-        }
-        let selectors = if legacy_range {
-            let start = raw.offset.unwrap_or(1);
-            let limit = raw.limit.unwrap_or(2000);
-            if start == 0 || limit == 0 {
-                return Err("offset and limit must be positive".into());
-            }
-            let end = start
-                .checked_add(limit - 1)
-                .ok_or("line range is too large")?;
-            Some(vec![FileSelector::Exact(ToolOutputSelector::Lines {
-                start,
-                end,
-            })])
-        } else {
-            raw.selectors
-        };
+        let selectors = raw.selectors;
         if raw.full_snapshot && selectors.is_some() {
-            return Err("full_snapshot cannot be combined with selectors or offset/limit".into());
+            return Err("full_snapshot cannot be combined with selectors".into());
         }
         if raw.encoding.is_some()
             && (raw.revision.is_some() || if_source_hash.is_some()
@@ -270,7 +243,6 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
         }
         Ok(Self {
             path: raw.path,
-            environment_id: raw.environment_id,
             revision: raw.revision,
             if_source_hash,
             if_file_revision: raw.if_file_revision,
@@ -371,7 +343,6 @@ pub(crate) fn canonical_read_file_arguments(arguments: &str) -> Option<serde_jso
     }
     let mut identity = json!({
         "path": args.path,
-        "environment_id": args.environment_id,
         "selectors": args.selectors,
     });
     if let Some(hash) = args.if_source_hash {
@@ -426,10 +397,10 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
         output["properties"]["binary_recovery"] = json!({"type":"array", "minItems":2, "maxItems":2,
             "items":{"type":"object", "properties":{"tool":{"const":"read_file"},
                 "arguments":{"type":"object", "properties":{
-                    "path":{"type":"string"}, "environment_id":{"type":"string"}, "if_file_revision":{"type":"string"},
+                    "path":{"type":"string"}, "if_file_revision":{"type":"string"},
                     "encoding":{"enum":["hex","base64"]},
                     "selectors":{"type":"array", "minItems":1, "maxItems":1, "items":file_selector_schema()}},
-                    "required":["path","environment_id","encoding","selectors"], "additionalProperties":false}},
+                    "required":["path","encoding","selectors"], "additionalProperties":false}},
                 "required":["tool","arguments"], "additionalProperties":false},
             "description":"Bounded original-byte preview recipes (at most 256 raw bytes); reread the current file, not a retained snapshot. Per-result byte-page recipes carry the observed file_revision; snapshot refusal recipes have no live-range revision yet."});
         output["properties"]["encoding"] = json!({"type":"string", "enum":["hex","base64"]});
@@ -463,10 +434,10 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
         output["properties"]["file_revision"] = json!({"type":"string", "description":"Opaque opened-file identity/size/timestamps/change-time revision, not a content hash or retained snapshot. Pass as if_file_revision on later byte pages."});
         output["properties"]["range_recovery"] = json!({"type":"object", "properties":{
             "tool":{"const":"read_file"}, "arguments":{"type":"object", "properties":{
-                "path":{"type":"string"}, "environment_id":{"type":"string"}, "if_file_revision":{"type":"string"},
+                "path":{"type":"string"}, "if_file_revision":{"type":"string"},
                 "encoding":{"type":"string", "enum":["hex","base64"]},
                 "selectors":{"type":"array", "minItems":1, "maxItems":64, "items":file_selector_schema()}},
-                "required":["path","environment_id","if_file_revision","selectors"], "additionalProperties":false}},
+                "required":["path","if_file_revision","selectors"], "additionalProperties":false}},
             "required":["tool","arguments"], "additionalProperties":false,
             "description":"Read current, revision-guarded byte pages via read_file, NOT read_tool_output; a change refuses the page. No snapshot was retained."});
         output["properties"]["source_sha256"] = json!({"type": "string", "description": "SHA-256 of the complete original file bytes, including the UTF-16 BOM and bytes outside this page. For decoded UTF-16, canonical_sha256 hashes the distinct retained UTF-8 snapshot. Default attached UTF-8 HTML can still be rendered text: use explicit selectors for the original hash/bytes. A UTF-16 raw hash does not make decoded ranges suitable for codex-range patches."});
@@ -603,26 +574,17 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
         ToolSpec::Function(ResponsesApiTool {
             name: "read_file".to_string(),
             description: format!(
-                "Read a file without shell quoting. {READ_FILE_NOT_FOUND_HELP} Unsupported display text is withheld before selection: read_mode:unsupported_text returns file_bytes and classification (kind/confidence/reason, not proof of binary). A small likely-binary file may have a complete immutable artifact_id and canonical_bytes for read_tool_output byte recovery; otherwise use the bounded 256-byte hex/base64 binary_recovery recipes. Invalid UTF-8 alone is unknown encoding, not proven binary; BOM-marked UTF-16 is decoded before control-character classification. Original-byte pages encode unsupported text as data_base64 with per-result classification applying only to that range. UTF-8 and BOM-marked UTF-16LE/BE text snapshots are limited to {MAX_FILE_MIB} MiB for both original and decoded bytes. UTF-16 is strictly decoded to UTF-8 without the BOM; source_encoding names the original encoding, source_sha256 hashes original bytes including the BOM, and canonical_sha256/canonical_bytes identify the retained decoded UTF-8 snapshot. All snapshot selectors (including bytes, search offsets, lines and structure), canonical_range and read_tool_output recovery address that decoded UTF-8 snapshot, not UTF-16 bytes or code units. Use encoding:hex|base64 for original-byte offsets. UTF-16 decoded acquisition does not grant original-byte source_inspection evidence or authorize codex-range edits. Git revision reads remain UTF-8 only. Larger current filesystem files support bytes-only selectors via bounded seek reads (up to 64 KiB per script page), including binary or split UTF-8 via data_base64. These return read_mode:byte_ranges, file_bytes and file_revision, not a snapshot source_sha256, line count or retained snapshot; file_complete can be true only when delivered original-byte ranges cover the whole file; retained_artifact_complete stays false. Use range_recovery.arguments with read_file, or pass if_file_revision plus byte selectors for other pages. Changed identity/metadata refuses the page; this is not an immutable snapshot. Line/search/structural selectors, host locators and Git revision reads retain the snapshot limit. Symbol, enclosing and search with enclosing:true support Rust (.rs) and Python (.py). Section outline/item IDs also support Markdown (.md, .markdown): headings have source-bound IDs, levels, parent IDs and exact byte ranges; sections include descendants until the next equal/shallower heading. Duplicate titles are distinct; fenced code is ignored and Setext headings are recognized. For other languages, use fixed-string search without enclosing or explicit line ranges; unsupported structural requests are rejected. Use lines for known ranges and tail for the end of a text snapshot. Prefer explicit line ranges or supported symbols for known code; do not dump whole files to locate one function. Path alone returns a first page capped at about {DEFAULT_FILE_READ_TOKEN_CEILING} tokens plus continuation; small files fit inline. Host-owned skill/context guidance keeps its existing delivery budget. Default HTML outside the workspace may be rendered as text: hashes, ranges and recovery then describe that text; use explicit selectors for exact original markup. Use read_tool_output with the artifact_id and continuation only for needed remaining ranges of the immutable snapshot. complete describes the requested page or selectors; file_complete describes acquired source coverage, not final script display or semantic review. A complete inline read may have no retained artifact; that is not a read failure. Explicit lines, bytes and fixed-string search selectors remain exact. In code mode explicit selections return up to 1 MiB to the script independently of its display budget: consume it there and print only needed evidence, not the entire recovered result. Omit revision for current contents; revision reads resolve immutable Git objects and reuse the same selectors and snapshots. Pass a skill: locator to read its SKILL.md; omit environment_id for host-owned skills.\n\nFor raw binary inspection of any current file size, set top-level encoding:hex or encoding:base64 with explicit zero-based half-open bytes selectors (each selector has kind, start and end). This uses read_mode:byte_ranges, returning data_hex or data_base64 and exact canonical_range offsets, never decoded text. Use file_revision as if_file_revision for later raw pages; it is not a content digest or a way to bind a prefix to a text or structured snapshot. These receipts do not have source_sha256. A single encoded range covering the entire file also returns readback_sha256 over its original bytes; partial ranges do not. Automatically budgeted unencoded pages end before an incomplete UTF-8 character when a nonempty valid prefix fits. Explicitly split slices still return exact base64. At most 64 KiB of raw bytes per script call; direct pages may be smaller to fit delivery. Compatible byte ranges are merged before I/O within each revision-bound delivery group, then sliced and encoded at original selector boundaries. Live results retain selector_index (including duplicates); merging grants no extra coverage or revision guarantee. No execution, decompression, format detection or implicit decoding. range_recovery preserves encoding; use it with read_file, not read_tool_output. For normalized snapshot results, follow the results output schema rather than request position.",
+                "Read a file without shell quoting. {READ_FILE_NOT_FOUND_HELP} Unsupported display text is withheld before selection: read_mode:unsupported_text returns file_bytes and classification (kind/confidence/reason, not proof of binary). A small likely-binary file may have a complete immutable artifact_id and canonical_bytes for read_tool_output byte recovery; otherwise use the bounded 256-byte hex/base64 binary_recovery recipes. Invalid UTF-8 alone is unknown encoding, not proven binary; BOM-marked UTF-16 is decoded before control-character classification. Original-byte pages encode unsupported text as data_base64 with per-result classification applying only to that range. UTF-8 and BOM-marked UTF-16LE/BE text snapshots are limited to {MAX_FILE_MIB} MiB for both original and decoded bytes. UTF-16 is strictly decoded to UTF-8 without the BOM; source_encoding names the original encoding, source_sha256 hashes original bytes including the BOM, and canonical_sha256/canonical_bytes identify the retained decoded UTF-8 snapshot. All snapshot selectors (including bytes, search offsets, lines and structure), canonical_range and read_tool_output recovery address that decoded UTF-8 snapshot, not UTF-16 bytes or code units. Use encoding:hex|base64 for original-byte offsets. UTF-16 decoded acquisition does not grant original-byte source_inspection evidence or authorize codex-range edits. Git revision reads remain UTF-8 only. Larger current filesystem files support bytes-only selectors via bounded seek reads (up to 64 KiB per script page), including binary or split UTF-8 via data_base64. These return read_mode:byte_ranges, file_bytes and file_revision, not a snapshot source_sha256, line count or retained snapshot; file_complete can be true only when delivered original-byte ranges cover the whole file; retained_artifact_complete stays false. Use range_recovery.arguments with read_file, or pass if_file_revision plus byte selectors for other pages. Changed identity/metadata refuses the page; this is not an immutable snapshot. Line/search/structural selectors, host locators and Git revision reads retain the snapshot limit. Symbol, enclosing and search with enclosing:true support Rust (.rs) and Python (.py). Section outline/item IDs also support Markdown (.md, .markdown): headings have source-bound IDs, levels, parent IDs and exact byte ranges; sections include descendants until the next equal/shallower heading. Duplicate titles are distinct; fenced code is ignored and Setext headings are recognized. For other languages, use fixed-string search without enclosing or explicit line ranges; unsupported structural requests are rejected. Use lines for known ranges and tail for the end of a text snapshot. Prefer explicit line ranges or supported symbols for known code; do not dump whole files to locate one function. Path alone returns a first page capped at about {DEFAULT_FILE_READ_TOKEN_CEILING} tokens plus continuation; small files fit inline. Host-owned skill/context guidance keeps its existing delivery budget. Default HTML outside the workspace may be rendered as text: hashes, ranges and recovery then describe that text; use explicit selectors for exact original markup. Use read_tool_output with the artifact_id and continuation only for needed remaining ranges of the immutable snapshot. complete describes the requested page or selectors; file_complete describes acquired source coverage, not final script display or semantic review. A complete inline read may have no retained artifact; that is not a read failure. Explicit lines, bytes and fixed-string search selectors remain exact. In code mode explicit selections return up to 1 MiB to the script independently of its display budget: consume it there and print only needed evidence, not the entire recovered result. Omit revision for current contents; revision reads resolve immutable Git objects and reuse the same selectors and snapshots. Pass a skill: locator to read its SKILL.md; skills use their own provider.\n\nFor raw binary inspection of any current file size, set top-level encoding:hex or encoding:base64 with explicit zero-based half-open bytes selectors (each selector has kind, start and end). This uses read_mode:byte_ranges, returning data_hex or data_base64 and exact canonical_range offsets, never decoded text. Use file_revision as if_file_revision for later raw pages; it is not a content digest or a way to bind a prefix to a text or structured snapshot. These receipts do not have source_sha256. A single encoded range covering the entire file also returns readback_sha256 over its original bytes; partial ranges do not. Automatically budgeted unencoded pages end before an incomplete UTF-8 character when a nonempty valid prefix fits. Explicitly split slices still return exact base64. At most 64 KiB of raw bytes per script call; direct pages may be smaller to fit delivery. Compatible byte ranges are merged before I/O within each revision-bound delivery group, then sliced and encoded at original selector boundaries. Live results retain selector_index (including duplicates); merging grants no extra coverage or revision guarantee. No execution, decompression, format detection or implicit decoding. range_recovery preserves encoding; use it with read_file, not read_tool_output. For normalized snapshot results, follow the results output schema rather than request position.",
             ),
             strict: false,
             defer_loading: None,
-            parameters: JsonSchema {
-                one_of: Some(["path", "file_path"].into_iter().map(|field| JsonSchema {
-                    required: Some(vec![field.to_string()]),
-                    ..JsonSchema::object(BTreeMap::new(), None, None)
-                }).collect()),
-                ..JsonSchema::object(BTreeMap::from([
-                ("path".to_string(), JsonSchema::string(Some("File path, relative to the environment cwd or absolute, `skill:<name>` or a catalog `skill:` locator, `skill:catalog` for enabled skill metadata, `context:desktop` for Desktop guidance, `context:workflow-evidence` for diagnostic/evidence-role and metric-attribution guidance, `context:exec-reference` for the Code Mode helper and native-contract index, `context:resume-state` for a read-only durable-operation/process/artifact inventory, or the `context:unsettled-tools/<offset>` recovery_path from a resume notice. Omit environment_id for host-owned locators. Resume inventory supports conjunctive resume_filter selection by parent_cell_id, call_id, artifact_id, numeric session_id or unresolved_only; selected terminal metadata remains visible. It defaults to a bounded /outstanding summary; its full immutable inventory stays in this read's retained artifact. Recover exact JSON pointers or structured pages through read_tool_output, not another inventory call. Counts include omitted history; this grants no live control authority.".to_string()))),
-                ("file_path".to_string(), JsonSchema::string(Some("Legacy alias for path; use only one.".to_string()))),
-                ("offset".to_string(), JsonSchema { minimum: Some(1.into()), maximum: Some(usize::MAX.into()), ..JsonSchema::integer(Some("Legacy 1-based starting line; use instead of selectors, defaults to 1.".to_string())) }.allow_null()),
-                ("limit".to_string(), JsonSchema { minimum: Some(1.into()), maximum: Some(usize::MAX.into()), ..JsonSchema::integer(Some("Legacy positive line count; defaults to 2000 when offset is supplied.".to_string())) }.allow_null()),
-                ("environment_id".to_string(), JsonSchema::string(Some("Environment id; omit to use the primary environment.".to_string())).allow_null()),
+            parameters: JsonSchema::object(BTreeMap::from([
+                ("path".to_string(), JsonSchema::string(Some("File path, relative to the environment cwd or absolute, `skill:<name>` or a catalog `skill:` locator, `skill:catalog` for enabled skill metadata, `context:desktop` for Desktop guidance, `context:workflow-evidence` for diagnostic/evidence-role and metric-attribution guidance, `context:exec-reference` for the Code Mode helper and native-contract index, `context:resume-state` for a read-only durable-operation/process/artifact inventory, or the `context:unsettled-tools/<offset>` recovery_path from a resume notice. Resume inventory supports conjunctive resume_filter selection by parent_cell_id, call_id, artifact_id, numeric session_id or unresolved_only; selected terminal metadata remains visible. It defaults to a bounded /outstanding summary; its full immutable inventory stays in this read's retained artifact. Recover exact JSON pointers or structured pages through read_tool_output, not another inventory call. Counts include omitted history; this grants no live control authority.".to_string()))),
                 ("encoding".to_string(), JsonSchema { enum_values: Some(vec!["hex".into(), "base64".into()]), ..JsonSchema::string(Some("Explicit raw-byte output for filesystem bytes-only selectors at any file size. hex returns lowercase data_hex; base64 returns standard padded data_base64. No text decoding or execution. Uses bounded live ranges, not whole-file snapshots; cannot combine with revision or if_source_hash.".into())) }.allow_null()),
                 ("revision".to_string(), JsonSchema::string(Some("Read an exact Git blob at this commit revision instead of the workspace. Path is repository-root-relative (repository selected by environment cwd). Resolves once to immutable commit_oid/blob_oid in git_source; reuse returned commit_oid as revision to pin later selectors, or recover the retained snapshot. All source selectors and the 8 MiB UTF-8 limit apply. Local environments with full disk read access only; no fetching, filters, text conversion or replacement objects. Historical path/URI are distinct from workspace evidence. Omit for current contents.".into())).allow_null()),
                 ("if_file_revision".to_string(), JsonSchema::string(Some("Opaque file_revision from a live filesystem byte-range read at any file size. Requires filesystem bytes-only selectors and refuses changed file identity or metadata. Not a hash, snapshot, or if_source_hash freshness shortcut. Cannot combine with revision or if_source_hash.".into())).allow_null()),
                 ("if_source_hash".to_string(), JsonSchema { pattern: Some("^[0-9a-fA-F]{12,64}$".into()), ..JsonSchema::string(Some("Optional source_sha256 from a previous read, whole or a 12–64 character hexadecimal prefix: on a match returns unchanged:true without content or retention. Reacquire current contents through the same authorized owner and compare the whole selected representation, not just requested ranges. On a match and complete selector resolution, return unchanged:true without content or retention; invalid, missing or partial selections keep their normal results. Omit when you need content (including a new selection); a match is not evidence that you previously acquired these selectors. Default rendered HTML and explicit exact markup have different identities.".to_string())) }.allow_null()),
-                ("force_fresh".to_string(), JsonSchema::boolean(Some("Legacy compatibility option; every call reads current contents.".to_string()))),
+                ("force_fresh".to_string(), JsonSchema::boolean(Some("Bypass structured-action replay lookup and storage; every call reads current contents.".to_string()))),
                 ("full_snapshot".to_string(), JsonSchema::boolean(Some("Code Mode only, without selectors: use the bounded script payload for the first page of the default snapshot, with immutable continuation if needed. Prefer read_files(paths, {full:true}) to consume all pages.".into()))),
                 ("resume_filter".to_string(), JsonSchema::object(BTreeMap::from([
                     ("parent_cell_id".into(), JsonSchema::string(Some("Exact originating Code Mode cell identity.".into()))),
@@ -632,8 +594,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     ("unresolved_only".into(), JsonSchema::boolean(Some("Exclude durable terminal receipts and observed exits; defaults false.".into()))),
                 ]), None, Some(false.into())).allow_null()),
                 ("selectors".to_string(), selectors.allow_null()),
-                ]), None, Some(false.into()))
-            },
+            ]), Some(vec!["path".to_string()]), Some(false.into())),
             output_schema: Some(output.into()),
         })
     }
@@ -694,11 +655,11 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             let mut git_source = None;
             let mut decoded_source = None;
             if args.path == crate::session::resume_inventory::LOCATOR
-                && (args.environment_id.is_some() || args.revision.is_some()
+                && (args.revision.is_some()
                     || args.encoding.is_some() || args.if_file_revision.is_some())
             {
                 return Err(FunctionCallError::RespondToModel(
-                    "omit environment_id, revision, encoding and if_file_revision for host-owned resume inventory".into(),
+                    "omit revision, encoding and if_file_revision for host-owned resume inventory".into(),
                 ));
             }
             // The catalog advertises `skill:<id>` locators, so this tool has to
@@ -706,18 +667,18 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             // load none of them.
             let (contents, resolved_path, environment_id, canonical_uri) = if let Some(revision) = &args.revision {
                 let environment = wait_for_tool_environment(
-                    &invocation.step_context.environments, args.environment_id.as_deref(),
+                    &invocation.step_context.environments,
                     &invocation.cancellation_token,
                 ).await?.ok_or_else(|| FunctionCallError::RespondToModel(
                     "historical reads require a selected local environment".into(),
                 ))?;
-                if environment.environment.is_remote() || !turn.file_system_sandbox_policy().has_full_disk_read_access() {
+                if !turn.file_system_sandbox_policy().has_full_disk_read_access() {
                     return Err(FunctionCallError::RespondToModel(
-                        "historical reads require a local environment with full disk read access; remote/restricted Git reads are not supported".into(),
+                        "historical reads require a local environment with full disk read access".into(),
                     ));
                 }
                 crate::tools::parallel::wait_for_workspace_baseline().await;
-                let cwd = environment.cwd().to_abs_path().map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
+                let cwd = environment.native_cwd();
                 let source = tokio::select! {
                     _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("read_file cancelled".into())),
                     source = codex_git_utils::read_historical_file(cwd.to_path_buf(), args.path.clone(), revision.clone(), MAX_FILE_BYTES) => source.map_err(FunctionCallError::RespondToModel)?,
@@ -746,11 +707,6 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 ).await.map_err(FunctionCallError::RespondToModel)?;
                 (contents, args.path.clone(), "host-context".to_string(), args.path.clone())
             } else if let Some(offset) = args.path.strip_prefix("context:unsettled-tools/") {
-                if args.environment_id.is_some() {
-                    return Err(FunctionCallError::RespondToModel(
-                        "omit environment_id for host-owned recovery history".into(),
-                    ));
-                }
                 let offset = offset.parse::<usize>().map_err(|_| {
                     FunctionCallError::RespondToModel("invalid unsettled recovery offset".into())
                 })?;
@@ -766,11 +722,6 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     args.path.clone(),
                 )
             } else if args.path == crate::context::desktop_instructions::LOCATOR {
-                if args.environment_id.is_some() {
-                    return Err(FunctionCallError::RespondToModel(
-                        "omit environment_id for host-owned Desktop guidance".to_string(),
-                    ));
-                }
                 let contents = turn
                     .developer_instructions
                     .as_deref()
@@ -803,11 +754,6 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     args.path.clone(),
                 )
             } else if args.path == crate::session::multi_agents::USAGE_HINT_LOCATOR {
-                if args.environment_id.is_some() {
-                    return Err(FunctionCallError::RespondToModel(
-                        "omit environment_id for host-owned agent team guidance".to_string(),
-                    ));
-                }
                 let contents =
                     crate::session::multi_agents::full_usage_hint_text(turn, &turn.session_source)
                         .ok_or_else(|| {
@@ -816,17 +762,12 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                             )
                         })?;
                 (
-                    contents.to_string(),
+                    contents,
                     args.path.clone(),
                     "host-context".to_string(),
                     args.path.clone(),
                 )
             } else if args.path == codex_code_mode::EXEC_REFERENCE_LOCATOR {
-                if args.environment_id.is_some() {
-                    return Err(FunctionCallError::RespondToModel(
-                        "omit environment_id for the host-owned exec reference".to_string(),
-                    ));
-                }
                 (
                     codex_code_mode::exec_helper_index(),
                     args.path.clone(),
@@ -834,11 +775,6 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     args.path.clone(),
                 )
             } else if args.path == "context:workflow-evidence" {
-                if args.environment_id.is_some() {
-                    return Err(FunctionCallError::RespondToModel(
-                        "omit environment_id for host-owned workflow evidence guidance".to_string(),
-                    ));
-                }
                 // Preserve the existing host locator and its selector/hash contract.
                 // Analysis guidance is not execution authority or a verdict.
                 let contents = concat!(
@@ -1507,8 +1443,10 @@ pub(super) async fn completed_source_inspection_evidence(
     let Some(path) = source.start.canonical_path() else { return Ok(None); };
     // A retained snapshot is historical. Reuse the authorized filesystem owner
     // only once full acquisition is possible, never once per partial page.
-    let arguments = json!({"path":path, "environment_id":source.environment_id}).to_string();
-    if !current_file_fingerprint(&invocation.step_context, &arguments, Some(path)).await
+    let arguments = json!({"path":path}).to_string();
+    if invocation.step_context.environments.primary()
+        .is_none_or(|environment| environment.environment_id != source.environment_id)
+        || !current_file_fingerprint(&invocation.step_context, &arguments, Some(path)).await
         .is_some_and(|(hash, size)| hash == sha256 && size == bytes)
     {
         return Err("Source snapshot no longer matches the authorized current file; no source_inspection receipt was recorded.".into());
@@ -1591,7 +1529,6 @@ fn compact_file_diagnostics(value: &mut serde_json::Value, invocation: &ToolInvo
 /// A fresh observation of the exact URI in the current primary environment.
 pub(crate) async fn obligation_source_fingerprint(
     environment: Option<&crate::session::turn_context::TurnEnvironment>,
-    turn: &crate::session::turn_context::TurnContext,
     requested: &str,
     expected_environment: &str,
     expected_uri: &str,
@@ -1602,7 +1539,7 @@ pub(crate) async fn obligation_source_fingerprint(
     if path.to_string() != expected_uri {
         return Err(std::io::Error::other("source path changed"));
     }
-    let sandbox = turn.file_system_sandbox_context(None, environment.cwd());
+    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let bytes = environment.environment.get_filesystem()
         .read_file_bounded(&path, MAX_FILE_BYTES, Some(&sandbox)).await?;
     if let Some(bytes) = bytes {
@@ -1628,21 +1565,11 @@ pub(crate) async fn current_file_fingerprint(
     {
         return None;
     }
-    let environment = match args.environment_id.as_deref() {
-        Some(id) => step
-            .environments
-            .turn_environments
-            .iter()
-            .find(|environment| environment.environment_id == id),
-        None => step.environments.primary(),
-    };
-    let environment = environment.filter(|environment| !environment.environment.is_remote())?;
+    let environment = step.environments.primary()?;
     let Ok(path) = environment.cwd().join(&args.path) else {
         return None;
     };
-    let sandbox = step
-        .turn
-        .file_system_sandbox_context(None, environment.cwd());
+    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let fs = environment.environment.get_filesystem();
     let bytes = if let Some(expected) = expected_source {
         let (bytes, source) = fs.read_file_bounded_with_source(&path, MAX_FILE_BYTES, Some(&sandbox))
@@ -1657,8 +1584,7 @@ pub(crate) async fn current_file_fingerprint(
 }
 
 /// HTML documents outside the selected environment's working directory and the
-/// workspace roots, such as attached reports. Remote paths are not compared on
-/// the host.
+/// workspace roots, such as attached reports.
 fn html_outside_workspace(invocation: &ToolInvocation, environment_id: &str, path: &str) -> bool {
     let path = std::path::Path::new(path);
     let within = |root: &std::path::Path| {
@@ -1674,11 +1600,9 @@ fn html_outside_workspace(invocation: &ToolInvocation, environment_id: &str, pat
     let Some(cwd) = invocation
         .step_context
         .environments
-        .turn_environments
-        .iter()
-        .find(|environment| environment.environment_id == environment_id)
-        .filter(|environment| !environment.environment.is_remote())
-        .and_then(|environment| environment.cwd().to_abs_path().ok())
+        .primary()
+        .filter(|environment| environment.environment_id == environment_id)
+        .map(|environment| environment.native_cwd())
     else {
         return false;
     };
@@ -1719,7 +1643,7 @@ async fn unsupported_text_output(
     classification: encoding::Classification,
     snapshot: Option<Vec<u8>>,
 ) -> Result<EnvironmentFileRead, FunctionCallError> {
-    let options = ranges::binary_recovery(path, environment_id, 0, file_bytes, revision);
+    let options = ranges::binary_recovery(path, 0, file_bytes, revision);
     let mut output = json!({
         "path":path.inferred_native_path_string(), "canonical_uri":path.to_string(),
         "environment_id":environment_id, "read_mode":"unsupported_text",
@@ -1770,7 +1694,6 @@ async fn read_environment_file(
 ) -> Result<EnvironmentFileRead, FunctionCallError> {
     let environment = wait_for_tool_environment(
         &invocation.step_context.environments,
-        args.environment_id.as_deref(),
         &invocation.cancellation_token,
     )
     .await?
@@ -1784,7 +1707,7 @@ async fn read_environment_file(
         .join(&args.path)
         .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))?;
     let turn = &invocation.step_context.turn;
-    let sandbox = turn.file_system_sandbox_context(None, environment.cwd());
+    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let fs = environment.environment.get_filesystem();
     crate::tools::parallel::wait_for_workspace_baseline().await;
     if args.if_file_revision.is_some() || args.encoding.is_some() {
@@ -1792,8 +1715,7 @@ async fn read_environment_file(
             &environment.environment_id).await.map(EnvironmentFileRead::Ranges);
     }
     let coordinator = invocation.session.services.agent_control.task_coordinator();
-    if !environment.environment.is_remote()
-        && let Some(binding) = coordinator.binding_for_turn(turn)
+    if let Some(binding) = coordinator.binding_for_turn(turn)
         && binding.thread_id.as_deref() == Some(invocation.session.thread_id.to_string().as_str())
         && let Some(store) = coordinator.store()
         && let Some(start) = store.prepare_source_inspection(
@@ -1851,8 +1773,8 @@ async fn read_environment_file(
                 })
             };
             // Nearest-existing-path hints for a path that is simply not there.
-            // Host-side hints must never probe a remote filesystem or bypass
-            // read restrictions. Failures other than NotFound need no guesses.
+            // Host-side hints must not bypass read restrictions.
+            // Failures other than NotFound need no guesses.
             //
             // This is shared by the failed read below and the metadata failure:
             // a read that fails with NotFound previously returned no hint at
@@ -1861,7 +1783,6 @@ async fn read_environment_file(
             // rejection carried no way forward and the next turn guessed again.
             let existing_suggestions = async |kind: std::io::ErrorKind| -> Vec<std::path::PathBuf> {
                 if kind != std::io::ErrorKind::NotFound
-                    || environment.environment.is_remote()
                     || !turn
                         .file_system_sandbox_policy()
                         .has_full_disk_read_access()
@@ -2079,17 +2000,6 @@ async fn read_skill_locator(
     args: &ReadFileArgs,
 ) -> Result<(String, String), FunctionCallError> {
     let turn = &invocation.step_context.turn;
-    if let Some(environment_id) = args.environment_id.as_deref()
-        && invocation
-            .step_context
-            .environments
-            .primary()
-            .is_none_or(|primary| primary.environment_id != environment_id)
-    {
-        return Err(FunctionCallError::RespondToModel(format!(
-            "skill locators are read through the skill's own provider, not environment `{environment_id}`; omit environment_id"
-        )));
-    }
     let snapshot = &turn.turn_skills.snapshot;
     if args.path == "skill:catalog" {
         // Complete JSONL records use the same immutable snapshot and selector

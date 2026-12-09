@@ -4,10 +4,8 @@ use crate::ThreadId;
 use crate::dynamic_tools::DynamicToolCallOutputContentItem;
 use crate::mcp::CallToolResult;
 use crate::models::ContentItem;
-use crate::models::ImageDetail;
 use crate::models::MessagePhase;
 use crate::models::ResponseItem;
-use crate::models::WebSearchAction;
 use crate::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use crate::parse_command::ParsedCommand;
 use crate::protocol::AgentStatus;
@@ -15,14 +13,10 @@ use crate::protocol::CollabAgentRef;
 use crate::protocol::ExecCommandSource;
 use crate::protocol::ExecCommandStatus;
 use crate::protocol::FileChange;
-use crate::protocol::LegacyTaskCompletionGate;
 use crate::protocol::PatchApplyStatus;
 use crate::protocol::ReviewOutputEvent;
 use crate::protocol::ReviewTarget;
 use crate::protocol::SubAgentActivityKind;
-use crate::protocol::SurfacedToolResult;
-use crate::user_input::ByteRange;
-use crate::user_input::TextElement;
 use crate::user_input::UserInput;
 use codex_extension_items::ExtensionItem;
 pub use codex_extension_items::image_generation::ImageGenerationUsage;
@@ -50,8 +44,6 @@ pub enum TurnItem {
     HookPrompt(HookPromptItem),
     #[serde(rename = "AgentMessage")]
     AgentMessage(AgentMessageItem),
-    #[serde(rename = "Plan")]
-    Plan(PlanItem),
     #[serde(rename = "Reasoning")]
     Reasoning(ReasoningItem),
     #[serde(rename = "CommandExecution")]
@@ -62,12 +54,6 @@ pub enum TurnItem {
     CollabAgentToolCall(CollabAgentToolCallItem),
     #[serde(rename = "SubAgentActivity")]
     SubAgentActivity(SubAgentActivityItem),
-    /// Hosted Responses API web-search item handled directly by core.
-    ///
-    /// Standalone web search uses Self::Extension instead because its display
-    /// schema is owned by the web-search extension.
-    #[serde(rename = "WebSearch")]
-    WebSearch(WebSearchItem),
     #[serde(rename = "ImageView")]
     ImageView(ImageViewItem),
     #[serde(rename = "Sleep")]
@@ -81,7 +67,7 @@ pub enum TurnItem {
     /// Hosted Responses API image-generation item handled directly by core.
     ///
     /// This remains separate from [`Self::Extension`] because core still owns
-    /// hosted image persistence and legacy-event fanout.
+    /// hosted image persistence.
     #[serde(rename = "ImageGeneration")]
     ImageGeneration(ImageGenerationItem),
     #[serde(rename = "EnteredReviewMode")]
@@ -178,12 +164,6 @@ pub struct ExitedReviewModeItem {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
-pub struct PlanItem {
-    pub id: String,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
 pub struct ReasoningItem {
     pub id: String,
     pub summary_text: Vec<String>,
@@ -261,7 +241,7 @@ pub struct CommandExecutionItem {
     #[ts(optional)]
     pub parent_call_id: Option<String>,
     /// Stable runtime cell that issued this nested command.
-    #[serde(default, alias = "cell_id", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub parent_cell_id: Option<String>,
     /// Code-mode runtime's invocation id within the owning cell.
@@ -306,6 +286,8 @@ pub enum DynamicToolCallStatus {
     InProgress,
     Completed,
     Failed,
+    Cancelled,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
@@ -370,39 +352,6 @@ pub struct CollabAgentToolCallItem {
     pub reasoning_effort: Option<ReasoningEffortConfig>,
     #[serde(default)]
     pub agents_states: HashMap<ThreadId, AgentStatus>,
-    /// Original v1 terminal diagnostics, keyed by the same receiver IDs as
-    /// `agents_states`. Absent from live items.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub historical_agent_completions: Option<HashMap<ThreadId, HistoricalAgentCompletion>>,
-}
-
-/// A retired v1 terminal wrapper, retained only as historical item data.
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
-pub struct HistoricalAgentCompletion {
-    pub last_agent_message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub surfaced_result: Option<SurfacedToolResult>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub error: Option<String>,
-    pub completion: LegacyTaskCompletionGate,
-}
-
-impl HistoricalAgentCompletion {
-    pub(crate) fn execution_status(&self) -> AgentStatus {
-        if let Some(error) = &self.error {
-            AgentStatus::Errored(error.clone())
-        } else if let Some(surfaced_result) = &self.surfaced_result {
-            AgentStatus::CompletedWithSurface {
-                last_agent_message: self.last_agent_message.clone(),
-                surfaced_result: surfaced_result.clone(),
-            }
-        } else {
-            AgentStatus::Completed(self.last_agent_message.clone())
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
@@ -411,17 +360,6 @@ pub struct SubAgentActivityItem {
     pub kind: SubAgentActivityKind,
     pub agent_thread_id: ThreadId,
     pub agent_path: AgentPath,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
-pub struct WebSearchItem {
-    pub id: String,
-    pub query: String,
-    pub action: WebSearchAction,
-    /// Provider-reported status; absent when the outcome was not recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
@@ -564,6 +502,8 @@ pub struct McpToolCallError {
 #[ts(rename_all = "camelCase")]
 pub struct ContextCompactionItem {
     pub id: String,
+    #[serde(default)]
+    pub status: ContextCompactionStatus,
     /// Total active context tokens before this compaction replaced history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -586,6 +526,18 @@ pub struct ContextCompactionItem {
     pub omitted_text: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum ContextCompactionStatus {
+    InProgress,
+    Completed,
+    Failed,
+    Cancelled,
+    #[default]
+    Unknown,
+}
+
 fn new_item_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
@@ -594,6 +546,7 @@ impl ContextCompactionItem {
     pub fn new() -> Self {
         Self {
             id: new_item_id(),
+            status: ContextCompactionStatus::InProgress,
             tokens_before: None,
             tokens_after: None,
             omitted_image_count: None,
@@ -628,94 +581,21 @@ impl UserMessageItem {
         message
     }
 
-    pub fn text_elements(&self) -> Vec<TextElement> {
-        let mut out = Vec::new();
-        let mut offset = 0usize;
-        for input in &self.content {
-            if let UserInput::Text {
-                text,
-                text_elements,
-                ..
-            } = input
-            {
-                // Text element ranges are relative to each text chunk; offset them so they align
-                // with the concatenated message returned by `message()`.
-                for elem in text_elements {
-                    // Older or injected input can carry stale spans. Do not rebase a range
-                    // that cannot be sliced from its own chunk on UTF-8 boundaries.
-                    if text
-                        .get(elem.byte_range.start..elem.byte_range.end)
-                        .is_none()
-                    {
-                        continue;
-                    }
-                    let byte_range = ByteRange {
-                        start: offset + elem.byte_range.start,
-                        end: offset + elem.byte_range.end,
-                    };
-                    out.push(TextElement::new(
-                        byte_range,
-                        elem.placeholder(text).map(str::to_string),
-                    ));
-                }
-                offset += text.len();
-            }
-        }
-        out
-    }
-
-    pub fn image_urls(&self) -> Vec<String> {
-        self.content
-            .iter()
-            .filter_map(|c| match c {
-                UserInput::Image { image_url, .. } => Some(image_url.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn image_details(&self) -> Vec<Option<ImageDetail>> {
-        trim_trailing_default_image_details(
-            self.content
-                .iter()
-                .filter_map(|c| match c {
-                    UserInput::Image { detail, .. } => Some(*detail),
-                    _ => None,
-                })
-                .collect(),
-        )
-    }
-
-    pub fn local_image_paths(&self) -> Vec<std::path::PathBuf> {
-        self.content
-            .iter()
-            .filter_map(|c| match c {
-                UserInput::LocalImage { path, .. } => Some(path.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn local_image_details(&self) -> Vec<Option<ImageDetail>> {
-        trim_trailing_default_image_details(
-            self.content
-                .iter()
-                .filter_map(|c| match c {
-                    UserInput::LocalImage { detail, .. } => Some(*detail),
-                    _ => None,
-                })
-                .collect(),
-        )
-    }
 }
 
-fn trim_trailing_default_image_details(
-    mut details: Vec<Option<ImageDetail>>,
-) -> Vec<Option<ImageDetail>> {
-    while matches!(details.last(), Some(None)) {
-        details.pop();
+/// Returns the transcript preview for a canonical user message.
+pub fn user_message_preview(user: &UserMessageItem) -> Option<String> {
+    let message = user.message();
+    let message = crate::protocol::strip_user_message_prefix(&message);
+    if !message.is_empty() {
+        Some(message.to_string())
+    } else if user.content.iter().any(|input| {
+        matches!(input, UserInput::Image { .. } | UserInput::LocalImage { .. })
+    }) {
+        Some("[Image]".to_string())
+    } else {
+        None
     }
-    details
 }
 
 impl HookPromptItem {
@@ -875,13 +755,11 @@ impl TurnItem {
             TurnItem::UserMessage(item) => item.id.clone(),
             TurnItem::HookPrompt(item) => item.id.clone(),
             TurnItem::AgentMessage(item) => item.id.clone(),
-            TurnItem::Plan(item) => item.id.clone(),
             TurnItem::Reasoning(item) => item.id.clone(),
             TurnItem::CommandExecution(item) => item.id.clone(),
             TurnItem::DynamicToolCall(item) => item.id.clone(),
             TurnItem::CollabAgentToolCall(item) => item.id.clone(),
             TurnItem::SubAgentActivity(item) => item.id.clone(),
-            TurnItem::WebSearch(item) => item.id.clone(),
             TurnItem::ImageView(item) => item.id.clone(),
             TurnItem::Sleep(item) => item.id.clone(),
             TurnItem::Extension(item) => item.id().to_string(),

@@ -195,8 +195,7 @@ pub(super) fn run_sampling_request<'a>(
             )
         });
         drop(worker_preparation_guard);
-        client_session.refresh_transport_after_cooldown();
-        let max_retries = turn_context.provider.info().stream_max_retries();
+        let max_retries = codex_model_provider_info::STREAM_MAX_RETRIES;
         let mut recovery_wait = ResponsesRecoveryWait::default();
         let mut retry_state = ResponsesStreamRetryState::new(max_retries, &mut recovery_wait);
         let recovery_episode_id = format!("{}:{}", generation_id.turn_id, generation_id.ordinal);
@@ -284,10 +283,8 @@ pub(super) fn run_sampling_request<'a>(
             drop(request_owner);
             retry_state.set_failed_sampling_source(attempt_progress.retry_source.take());
             let dispatch_after = turn_context.turn_timing_state.latest_model_dispatch_identity();
-            let mcp_auth_scope_changed =
-                matches!(&attempt_result, Err(CodexErr::McpAuthScopeChanged));
             let proven_not_sent = matches!(&attempt_result,
-                Err(CodexErr::ConnectionFailed(_) | CodexErr::PreDispatchRetryExhausted(_) | CodexErr::McpAuthScopeChanged) |
+                Err(CodexErr::ConnectionFailed(_) | CodexErr::PreDispatchRetryExhausted(_)) |
                 Err(CodexErr::WebsocketRejected {
                     reason: codex_protocol::error::WebsocketRecoveryReason::ConnectionClosedBeforeDispatch,
                     ..
@@ -371,26 +368,23 @@ pub(super) fn run_sampling_request<'a>(
                 // request rather than continuing the turn.
                 client_session.note_logical_request_replay();
             }
-            if attempt_progress.requires_authoritative_retry_input() || mcp_auth_scope_changed {
-                // Accepted output or a pre-dispatch auth transition invalidates the
-                // request snapshot, not this recovery episode's retry budget.
+            if attempt_progress.requires_authoritative_retry_input() {
+                // Accepted output invalidates the request snapshot, not this
+                // recovery episode's retry budget.
                 let authoring_epoch = step_context.user_intent_epoch;
                 step_context = sess
                     .capture_step_context(Arc::clone(&turn_context))
                     .or_cancel(&cancellation_token)
                     .await??;
                 Arc::make_mut(&mut step_context).user_intent_epoch = authoring_epoch;
-                if mcp_auth_scope_changed
-                    || (!terminal_completion_only
-                        && !finalized_router_matches_current_exposure(
-                            sess.as_ref(),
-                            step_context.as_ref(),
-                            router.as_ref(),
-                        )
-                        .await)
+                if !terminal_completion_only
+                    && !finalized_router_matches_current_exposure(
+                        sess.as_ref(),
+                        step_context.as_ref(),
+                        router.as_ref(),
+                    )
+                    .await
                 {
-                    // Catalog revisions can coincide across auth scopes. Never
-                    // reuse the old advertised tools, even for a terminal answer.
                     router = built_tools(
                         sess.as_ref(),
                         &step_context,
@@ -415,7 +409,7 @@ pub(super) fn run_sampling_request<'a>(
                 // This rebuilt attempt already captured fresh world state. Stage its delta
                 // before taking history so the prompt and the retry's tools share it.
                 *world_state = sess
-                    .record_step_world_state_if_changed(world_state, step_context.as_ref())
+                    .record_step_world_state_if_changed(step_context.as_ref())
                     .await?;
                 let retry_input = prepare_sampling_prompt_for_client(
                     sess.clone_history().await,

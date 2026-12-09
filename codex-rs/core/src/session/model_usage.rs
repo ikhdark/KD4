@@ -49,7 +49,6 @@ impl Session {
         local: i64,
     ) -> i64 {
         self.state.lock().await.prompt_token_calibration.estimate(
-            &turn_context.config.model_provider_id,
             &turn_context.model_info.slug,
             local,
         )
@@ -199,7 +198,6 @@ impl Session {
                         .get::<crate::client_common::PromptCalibrationBasis>()
                     {
                         state.prompt_token_calibration.observe_prompt(
-                            &turn_context.config.model_provider_id,
                             &turn_context.model_info.slug,
                             basis.as_ref().clone(),
                             calibration.map(|(_, measured)| measured),
@@ -207,7 +205,6 @@ impl Session {
                         );
                     } else {
                         state.prompt_token_calibration.observe(
-                            &turn_context.config.model_provider_id,
                             &turn_context.model_info.slug,
                             calibration,
                         );
@@ -285,7 +282,6 @@ impl Session {
                 // Successful generation can lack usable provider accounting. Keep
                 // budget protection using the existing prepared-history estimate.
                 self.state.lock().await.prompt_token_calibration.observe(
-                    &turn_context.config.model_provider_id,
                     &turn_context.model_info.slug,
                     None,
                 );

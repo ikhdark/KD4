@@ -93,9 +93,6 @@ pub(crate) struct ColdReviewContext {
     pub target_receipt_scope: Option<ColdReviewReceiptScope>,
     pub applicable_instructions: Vec<String>,
     pub attempt_specific_diff: String,
-    /// Compatibility projection: automatic mutation snapshots are disabled.
-    /// An empty array is not evidence that the worker changed no paths.
-    pub observed_writes: [(); 0],
     pub relevant_contracts: Vec<String>,
     pub nearest_tests: Vec<String>,
 }
@@ -174,7 +171,6 @@ pub(crate) fn build_cold_review_context(
         target_receipt_scope: None,
         applicable_instructions: input.applicable_instructions,
         attempt_specific_diff: input.attempt_specific_diff,
-        observed_writes: [],
         relevant_contracts: input.relevant_contracts,
         nearest_tests: input.nearest_tests,
     })
@@ -267,7 +263,6 @@ pub(crate) struct CapabilityRefusals(std::sync::Mutex<CapabilityRefusalLog>);
 #[derive(Default)]
 struct CapabilityRefusalLog {
     entries: Vec<CapabilityRefusal>,
-    typed_obligations: bool,
     undisplayed_edit: bool,
     undisplayed_work_refusal: bool,
     unresolved_undisplayed_work: bool,
@@ -288,12 +283,6 @@ impl CapabilityRefusals {
 
     fn log(&self) -> std::sync::MutexGuard<'_, CapabilityRefusalLog> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Typed criteria and receipt validation, not a guessed purpose for each
-    /// tool call, determine whether a bound typed assignment remains blocked.
-    pub(crate) fn use_typed_obligations(&self) {
-        self.log().typed_obligations = true;
     }
 
     pub(crate) fn record(&self, tool: &str, class: TypedToolClass) {
@@ -341,13 +330,12 @@ impl CapabilityRefusals {
         log.unresolved_undisplayed_work = false;
     }
 
-    /// Typed edit refusals are advisories; the exact-attempt receipt still
-    /// requires its authored criterion evidence. Plain-message assignments
-    /// have no structured edit requirements: keep their conservative fallback
-    /// instead of mistaking a permitted read for an explicitly requested edit.
+    /// Bound assignments use exact-attempt criteria; unbound sessions have
+    /// no criterion receipt to qualify a refused edit.
     pub(crate) fn apply_to(
         &self,
         assessment: &mut codex_protocol::protocol::TurnCompletionAssessment,
+        has_task_binding: bool,
     ) {
         let log = self.log();
         for refusal in &log.entries {
@@ -357,7 +345,7 @@ impl CapabilityRefusals {
                 None => format!("`{tool}`"),
             };
             if refusal.is_edit {
-                if log.typed_obligations {
+                if has_task_binding {
                     assessment.advisories.push(format!(
                         "Refused {refused}; the assignment does not authorize that edit."
                     ));
@@ -382,7 +370,7 @@ impl CapabilityRefusals {
         }
         if log.undisplayed_edit {
             let detail = "Additional edit targets were refused; target details exceeded the reporting limit.";
-            if log.typed_obligations {
+            if has_task_binding {
                 assessment.advisories.push(detail.into());
             } else {
                 Self::record_gap(assessment, detail.into(), "native:capability_refusal:edit_target_overflow".into());
@@ -440,7 +428,7 @@ pub(crate) struct CapabilityDenied {
 
 impl CapabilityDenied {
     /// A refusal found by a runtime owner that re-checks the assignment after the
-    /// router (shell-intercepted patches reach `ApplyPatchRuntime` without the router gate).
+    /// router.
     pub(crate) fn new(semantic_name: &str, reason: impl Into<String>) -> Self {
         Self { semantic_name: semantic_name.to_string(), reason: reason.into() }
     }
@@ -508,7 +496,7 @@ pub(crate) fn authorize_assignment_tool(
             // Read-only attempts intentionally carry no source baseline; name the
             // actual authority gap before checking a baseline they never need.
             if authorization.assignment.write_scope.is_empty() {
-                return Err(refused("message-only/read-only assignments cannot write source"));
+                return Err(refused("read-only assignments cannot write source"));
             }
             codex_agent_task_store::dispatch_manifest(&authorization.assignment,
                 authorization.current_attempt.amendment.as_ref())

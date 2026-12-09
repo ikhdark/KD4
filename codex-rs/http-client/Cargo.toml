@@ -22,7 +22,6 @@ reqwest = { workspace = true, features = [
     "query",
     "rustls",
     "stream",
-    "system-proxy",
 ] }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }

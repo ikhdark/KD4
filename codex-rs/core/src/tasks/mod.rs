@@ -25,13 +25,12 @@ use tracing::trace;
 use tracing::trace_span;
 use tracing::warn;
 
+use crate::context::ContextualUserFragment;
 use crate::agent::AgentRegistry;
 use crate::agent::control::FollowupTurn;
 use crate::agent::control::FollowupWake;
-use crate::agent::task_coordinator::UnscopedFollowupWake;
 use crate::codex_thread::BackgroundTerminalInfo;
 use crate::config::Config;
-use crate::context::ContextualUserFragment;
 use crate::hook_runtime::run_turn_interrupt_hooks;
 use crate::session::TurnInput;
 use crate::session::session::Session;
@@ -54,7 +53,6 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TurnAbortReason;
@@ -180,22 +178,15 @@ pub(crate) type SessionTaskResult = CodexResult<TurnTaskResult>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InterruptedTurnHistoryMarker {
     Disabled,
-    ContextualUser,
     Developer,
 }
 
 impl InterruptedTurnHistoryMarker {
-    pub(crate) fn from_config_and_version(
-        config: &Config,
-        multi_agent_version: MultiAgentVersion,
-    ) -> Self {
-        if !config.agent_interrupt_message_enabled {
-            return Self::Disabled;
-        }
-        if multi_agent_version == MultiAgentVersion::V2 {
+    pub(crate) fn from_config(config: &Config) -> Self {
+        if config.agent_interrupt_message_enabled {
             Self::Developer
         } else {
-            Self::ContextualUser
+            Self::Disabled
         }
     }
 }
@@ -207,7 +198,6 @@ pub(crate) fn interrupted_turn_history_marker(
 ) -> Option<ResponseItem> {
     turn_boundary_history_marker(
         marker,
-        crate::context::TurnAborted::INTERRUPTED_GUIDANCE,
         crate::context::TurnAborted::INTERRUPTED_DEVELOPER_GUIDANCE,
     )
 }
@@ -221,19 +211,15 @@ pub(crate) fn unfinished_turn_history_marker(
     tool_results: usize,
 ) -> Option<ResponseItem> {
     let guidance = crate::context::TurnAborted::unfinished_guidance(tool_calls, tool_results);
-    turn_boundary_history_marker(marker, &guidance, &guidance)
+    turn_boundary_history_marker(marker, &guidance)
 }
 
 fn turn_boundary_history_marker(
     marker: InterruptedTurnHistoryMarker,
-    user_guidance: &str,
     developer_guidance: &str,
 ) -> Option<ResponseItem> {
     match marker {
         InterruptedTurnHistoryMarker::Disabled => None,
-        InterruptedTurnHistoryMarker::ContextualUser => Some(ContextualUserFragment::into(
-            crate::context::TurnAborted::new(user_guidance),
-        )),
         InterruptedTurnHistoryMarker::Developer => {
             let marker = crate::context::TurnAborted::new(developer_guidance);
             Some(ResponseItem::Message {
@@ -263,7 +249,6 @@ pub(crate) fn unsaved_turn_record_warning(turn_id: &str, unsaved: &str) -> Strin
 fn last_message_before_turn_error(
     history: &[ResponseItem],
     turn_id: &str,
-    plan_mode: bool,
     error: &str,
 ) -> Option<String> {
     let message = history
@@ -271,7 +256,7 @@ fn last_message_before_turn_error(
         .rev()
         .filter(|item| item.turn_id() == Some(turn_id))
         .find_map(|item| {
-            crate::stream_events_utils::last_assistant_message_from_item(item, plan_mode)
+            crate::stream_events_utils::last_assistant_message_from_item(item)
         })?;
     let error = error.trim().trim_end_matches('.');
     Some(format!(
@@ -282,13 +267,12 @@ fn last_message_before_turn_error(
 
 pub(crate) fn emit_compact_metric(
     session_telemetry: &SessionTelemetry,
-    compact_type: &'static str,
     manual: bool,
 ) {
     session_telemetry.counter(
         TASK_COMPACT_METRIC,
         /*inc*/ 1,
-        &[("type", compact_type), ("manual", bool_tag(manual))],
+        &[("type", "remote_v2"), ("manual", bool_tag(manual))],
     );
 }
 
@@ -625,7 +609,6 @@ impl Session {
             return Err(CodexErr::TurnAborted);
         }
         self.abort_all_tasks(TurnAbortReason::Replaced).await;
-        self.clear_connector_selection().await;
         self.start_task_locked(
             &task_start_permit,
             /*reservation*/ None,
@@ -746,7 +729,6 @@ impl Session {
         let agent_execution_guard = match self.services.agent_control.execution_guard_for_task(
             self.thread_id,
             &turn_context.sub_id,
-            turn_context.multi_agent_version,
             &turn_context.session_source,
         ) {
             Ok(guard) => guard,
@@ -817,32 +799,19 @@ impl Session {
         // replacement attempt may use neither. Keep the exact binding through
         // installation; turn preparation rechecks it before polling the model.
         let typed_followup = if let Some(mail) = selected.tool_followup_mail.as_ref() {
-            let coordinator = self.services.agent_control.task_coordinator();
-            let qualification = match mail.typed_followup {
-                Some(attempt) => coordinator
+            let checked = match mail.typed_followup {
+                Some(attempt) => self.services.agent_control.task_coordinator()
                     .lock_active_typed_followup(attempt, &mail.recipient, self.thread_id)
-                    .await
-                    .map(|active| {
-                        let stale = active.is_none();
-                        (active, stale)
-                    }),
-                None => coordinator
-                    .receiver_has_typed_binding(&mail.recipient, self.thread_id)
-                    .await
-                    .map(|typed| (None, typed)),
-            }.map_err(std::io::Error::other);
-            match qualification {
-                Ok((active, false)) => {
-                    if active.is_none() {
-                        turn_context.extension_data.get_or_init(|| UnscopedFollowupWake);
-                    }
-                    active
-                }
+                    .await.map_err(std::io::Error::other),
+                None => Ok(None),
+            };
+            match checked {
+                Ok(Some(active)) => Some(active),
                 checked => {
                     let result = match checked {
-                        Ok((_, true)) => self.discard_stale_followup(mail).await,
+                        Ok(None) => self.discard_stale_followup(mail).await,
                         Err(error) => Err(error),
-                        Ok((_, false)) => unreachable!(),
+                        Ok(Some(_)) => unreachable!(),
                     };
                     self.recover_cancelled_taskless_placeholder(&turn_state).await;
                     startup_guard.disarm();
@@ -1203,11 +1172,25 @@ impl Session {
         };
         let mut startup_guard = TasklessTurnStartupGuard::new(self, Arc::clone(&turn_state));
 
-        let turn_context = self.new_default_admitted_turn_with_sub_id(sub_id).await;
+        let turn_context = match self.new_default_admitted_turn_with_sub_id(sub_id.clone()).await {
+            Ok(turn_context) => turn_context,
+            Err(error) => {
+                // Release only this reservation and retain queued input. A later
+                // wake may succeed; do not retry an unavailable catalog in a loop.
+                self.clear_taskless_placeholder(&turn_state).await;
+                startup_guard.disarm();
+                drop(task_start_permit);
+                self.send_event_raw_without_materializing_rollout(codex_protocol::protocol::Event {
+                    id: sub_id,
+                    msg: EventMsg::Error(error.to_error_event(None)),
+                })
+                .await;
+                return false;
+            }
+        };
         self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
             .await;
         let retry_turn_id = turn_context.sub_id.clone();
-        let retry_version = turn_context.multi_agent_version;
         let retry_source = turn_context.session_source.clone();
         // Context construction can outlive an interrupt that clears this wakeup's
         // placeholder; installation stays bound to the original reservation.
@@ -1223,7 +1206,7 @@ impl Session {
             .await;
         startup_guard.disarm();
         if matches!(result, Err(CodexErr::AgentLimitReached { .. })) {
-            self.schedule_pending_work_capacity_retry(retry_turn_id, retry_version, retry_source);
+            self.schedule_pending_work_capacity_retry(retry_turn_id, retry_source);
         }
         matches!(result, Err(CodexErr::TurnAborted))
     }
@@ -1231,7 +1214,6 @@ impl Session {
     fn schedule_pending_work_capacity_retry(
         self: &Arc<Self>,
         turn_id: String,
-        multi_agent_version: MultiAgentVersion,
         session_source: SessionSource,
     ) {
         if self.pending_work_retry.swap(true, Ordering::AcqRel) {
@@ -1251,7 +1233,7 @@ impl Session {
             let guard = tokio::select! {
                 biased;
                 _ = cancelled.cancelled() => return,
-                guard = control.wait_for_execution_capacity(multi_agent_version, &session_source) => guard,
+                guard = control.wait_for_execution_capacity(&session_source) => guard,
             };
             let Some(session) = session.upgrade() else { return; };
             tracing::debug!(target: "codex_input_custody", phase = "capacity_wake", thread_id = %session.thread_id, turn_id = %turn_id, "input custody boundary");
@@ -1833,9 +1815,7 @@ impl Session {
                 }
             }
         };
-        let has_parent_dispatch = turn_context.multi_agent_version
-            == MultiAgentVersion::V2
-            && matches!(
+        let has_parent_dispatch = matches!(
                 &turn_context.session_source,
                 codex_protocol::protocol::SessionSource::SubAgent(
                     codex_protocol::protocol::SubAgentSource::ThreadSpawn { agent_path: Some(_), .. }
@@ -1995,10 +1975,7 @@ impl Session {
             abort_reason,
             Some(TurnAbortReason::Interrupted | TurnAbortReason::SessionShutdown)
         ) {
-            let mode = InterruptedTurnHistoryMarker::from_config_and_version(
-                turn_context.config.as_ref(),
-                turn_context.multi_agent_version,
-            );
+            let mode = InterruptedTurnHistoryMarker::from_config(turn_context.config.as_ref());
             if matches!(mode, InterruptedTurnHistoryMarker::Disabled) {
                 None
             } else if abort_reason == Some(TurnAbortReason::SessionShutdown) {
@@ -2008,7 +1985,7 @@ impl Session {
                     history.raw_items(),
                     plan.as_ref(),
                 );
-                turn_boundary_history_marker(mode, &guidance, &guidance)
+                turn_boundary_history_marker(mode, &guidance)
             } else {
                 let history = self.clone_history().await;
                 let plan = self.services.plan_store.snapshot().await;
@@ -2017,7 +1994,7 @@ impl Session {
                     plan.as_ref(),
                     matches!(mode, InterruptedTurnHistoryMarker::Developer),
                 );
-                turn_boundary_history_marker(mode, &guidance, &guidance)
+                turn_boundary_history_marker(mode, &guidance)
             }
         } else {
             None
@@ -2169,8 +2146,6 @@ impl Session {
                 last_message_before_turn_error(
                     history.raw_items(),
                     &turn_context.sub_id,
-                    turn_context.collaboration_mode.mode
-                        == codex_protocol::config_types::ModeKind::Plan,
                     &error.message,
                 )
             }
@@ -2193,7 +2168,7 @@ impl Session {
             );
         }
         let mut archived_timing = timing_snapshot.protocol_timing();
-        turn_context.turn_timing_state.retain_overflow_details(&mut archived_timing, turn_context.config.ephemeral).await;
+        turn_context.turn_timing_state.retain_overflow_details(&mut archived_timing).await;
         let mut timing = archived_timing;
         if let TurnTerminalOutcome::Completed { result } = &finalization.outcome {
             timing.stop_cause = result.stop_cause;
@@ -2242,7 +2217,10 @@ impl Session {
             .extension_data
             .get::<crate::agent::task_capabilities::CapabilityRefusals>()
         {
-            refusals.apply_to(timing.completion_assessment.get_or_insert_with(Default::default));
+            refusals.apply_to(
+                timing.completion_assessment.get_or_insert_with(Default::default),
+                turn_context.agent_task_binding.get().is_some_and(Option::is_some),
+            );
         }
         if finalization
             .permit
@@ -2300,10 +2278,6 @@ impl Session {
                 restart_for_terminal_outcome,
                 /*flush_and_observe_idle*/ false,
             )
-            .await;
-        self.services
-            .command_execution
-            .persist_cache_after_terminal()
             .await;
         self.emit_post_terminal_metrics(turn_tool_calls, &turn_token_usage)
             .await;
@@ -2393,7 +2367,7 @@ impl Session {
             "This turn ended on an error, so it will not read results from agents.".to_string();
         if !running.is_empty() {
             message.push_str(&format!(
-                " Agents it started or reused keep running until their current work is done: {}. The failure does not request new agent work. Each result is stored with its task assignment and delivered with your next message; after a restart it is not delivered again, so read it with get_agent_task or list_agents. A stop request for this thread stops them.",
+                " Agents it started or reused keep running until their current work is done: {}. The failure does not request new agent work. Each result is stored with its task assignment and delivered with your next message; after a restart it is not delivered again, so read it with agent_task/get or agent_team/list. A stop request for this thread stops them.",
                 crate::session::turn_execution::bounded_path_list(&running)
             ));
         }
@@ -2700,7 +2674,7 @@ impl Session {
             .turn_timing_state
             .complete_snapshot(&self.thread_id.to_string(), &turn_context.sub_id);
         let mut archived_timing = timing_snapshot.protocol_timing();
-        turn_context.turn_timing_state.retain_overflow_details(&mut archived_timing, turn_context.config.ephemeral).await;
+        turn_context.turn_timing_state.retain_overflow_details(&mut archived_timing).await;
         let mut timing = archived_timing;
         crate::turn_timing::attach_wall_clock_profile(&mut timing);
         let timing = crate::turn_timing::retain_turn_timing_details(
@@ -2751,8 +2725,6 @@ impl Session {
             /*flush_and_observe_idle*/ true,
         )
         .await;
-        // Preserve the tracked disk write without gating terminal publication.
-        self.services.command_execution.persist_cache_after_terminal().await;
     }
 
     pub(crate) async fn begin_shutdown(&self) {

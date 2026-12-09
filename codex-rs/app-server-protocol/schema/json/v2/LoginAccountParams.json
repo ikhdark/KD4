@@ -12,26 +12,6 @@
   "oneOf": [
     {
       "properties": {
-        "apiKey": {
-          "type": "string"
-        },
-        "type": {
-          "enum": [
-            "apiKey"
-          ],
-          "title": "ApiKeyv2::LoginAccountParamsType",
-          "type": "string"
-        }
-      },
-      "required": [
-        "apiKey",
-        "type"
-      ],
-      "title": "ApiKeyv2::LoginAccountParams",
-      "type": "object"
-    },
-    {
-      "properties": {
         "appBrand": {
           "anyOf": [
             {

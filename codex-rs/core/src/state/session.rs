@@ -44,7 +44,7 @@ use codex_utils_output_truncation::TruncationPolicy;
 /// four recent ratios avoids reacting optimistically to one cheap prompt.
 #[derive(Default)]
 pub(crate) struct PromptTokenCalibration {
-    basis: Option<(String, String)>,
+    basis: Option<String>,
     samples: VecDeque<(u64, u64)>,
     covered_prompt: Option<crate::client_common::PromptCalibrationBasis>,
     observed_input_tokens: Option<i64>,
@@ -53,7 +53,6 @@ pub(crate) struct PromptTokenCalibration {
 impl PromptTokenCalibration {
     pub(crate) fn observe_prompt(
         &mut self,
-        provider: &str,
         model: &str,
         prompt: crate::client_common::PromptCalibrationBasis,
         measured: Option<u64>,
@@ -67,7 +66,6 @@ impl PromptTokenCalibration {
             self.samples.clear();
         }
         self.observe(
-            provider,
             model,
             measured.map(|measured| (prompt.local_tokens.max(0) as u64, measured)),
         );
@@ -78,7 +76,6 @@ impl PromptTokenCalibration {
 
     pub(crate) fn estimate_prompt(
         &self,
-        provider: &str,
         model: &str,
         prompt: &crate::client_common::PromptCalibrationBasis,
     ) -> i64 {
@@ -87,7 +84,7 @@ impl PromptTokenCalibration {
                 "phase": "calibration_basis", "samples": self.samples.len(),
                 "covered": self.covered_prompt.is_some(),
                 "extends": self.covered_prompt.as_ref().is_some_and(|previous| prompt.extends(previous)),
-                "provider_model_match": self.basis.as_ref().is_some_and(|(p,m)| p == provider && m == model),
+                "provider_model_match": self.basis.as_deref() == Some(model),
                 "observed_input": self.observed_input_tokens,
                 "local_tokens": prompt.local_tokens,
             }));
@@ -103,11 +100,11 @@ impl PromptTokenCalibration {
         // independent cost, and changed schemas/projections cannot reuse it.
         let observed = self
             .basis
-            .as_ref()
-            .filter(|(p, m)| p == provider && m == model)
+            .as_deref()
+            .filter(|basis| *basis == model)
             .and(self.observed_input_tokens)
             .unwrap_or(0);
-        self.estimate_ratio(provider, model, previous.local_tokens)
+        self.estimate_ratio(model, previous.local_tokens)
             .max(observed)
             .saturating_add(
                 prompt
@@ -117,14 +114,10 @@ impl PromptTokenCalibration {
             )
     }
 
-    pub(crate) fn observe(&mut self, provider: &str, model: &str, sample: Option<(u64, u64)>) {
-        if self
-            .basis
-            .as_ref()
-            .is_none_or(|(p, m)| p != provider || m != model)
-        {
+    pub(crate) fn observe(&mut self, model: &str, sample: Option<(u64, u64)>) {
+        if self.basis.as_deref() != Some(model) {
             self.samples.clear();
-            self.basis = Some((provider.to_string(), model.to_string()));
+            self.basis = Some(model.to_owned());
         }
         let Some((local, measured)) = sample.filter(|(local, measured)| {
             *local > 0 && *local <= i64::MAX as u64 && *measured > 0 && *measured <= i64::MAX as u64
@@ -138,21 +131,17 @@ impl PromptTokenCalibration {
         }
     }
 
-    pub(crate) fn estimate(&self, provider: &str, model: &str, local: i64) -> i64 {
+    pub(crate) fn estimate(&self, model: &str, local: i64) -> i64 {
         // A bare scalar has no representation identity. Only prepared prompts
         // can reuse production calibration, including downward calibration.
         if self.covered_prompt.is_some() {
             return local;
         }
-        self.estimate_ratio(provider, model, local)
+        self.estimate_ratio(model, local)
     }
 
-    fn estimate_ratio(&self, provider: &str, model: &str, local: i64) -> i64 {
-        if self
-            .basis
-            .as_ref()
-            .is_none_or(|(p, m)| p != provider || m != model)
-        {
+    fn estimate_ratio(&self, model: &str, local: i64) -> i64 {
+        if self.basis.as_deref() != Some(model) {
             return local;
         }
         let Some(&(denominator, numerator)) = self.samples.iter().max_by(|(al, ap), (bl, bp)| {
@@ -211,7 +200,6 @@ pub(crate) struct SessionState {
     /// Transport-only preconnect scheduled before MCP/tool initialization.
     pub(crate) startup_transport: Option<SessionStartupTransportHandle>,
     pub(crate) workflow_checkpoint: WorkflowCheckpointState,
-    pub(crate) active_connector_selection: HashSet<String>,
     pending_initial_session_start_source: Option<codex_hooks::SessionStartSource>,
     pending_compact_session_starts: u64,
     granted_permissions_by_approval_scope_id: HashMap<String, UriAdditionalPermissionProfile>,
@@ -250,7 +238,6 @@ impl SessionState {
             startup_prewarm: None,
             startup_transport: None,
             workflow_checkpoint: WorkflowCheckpointState::default(),
-            active_connector_selection: HashSet::new(),
             pending_initial_session_start_source: None,
             pending_compact_session_starts: 0,
             granted_permissions_by_approval_scope_id: HashMap::new(),
@@ -607,24 +594,8 @@ impl SessionState {
     }
 
     // Adds connector IDs to the active set and returns the merged selection.
-    pub(crate) fn merge_connector_selection<I>(&mut self, connector_ids: I) -> HashSet<String>
-    where
-        I: IntoIterator<Item = String>,
-    {
-        self.active_connector_selection.extend(connector_ids);
-        self.active_connector_selection.clone()
-    }
-
     // Returns the current connector selection tracked on session state.
-    pub(crate) fn get_connector_selection(&self) -> HashSet<String> {
-        self.active_connector_selection.clone()
-    }
-
     // Removes all currently tracked connector selections.
-    pub(crate) fn clear_connector_selection(&mut self) {
-        self.active_connector_selection.clear();
-    }
-
     pub(crate) fn queue_pending_session_start_source(
         &mut self,
         value: codex_hooks::SessionStartSource,

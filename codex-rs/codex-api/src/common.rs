@@ -70,7 +70,6 @@ pub enum ResponseEvent {
         summary_index: i64,
     },
     RateLimits(RateLimitSnapshot),
-    ModelsEtag(String),
 }
 
 impl ResponseEvent {
@@ -469,11 +468,7 @@ pub struct PromptCacheOptions {
 #[derive(Debug, Serialize, Clone, PartialEq)]
 pub struct ResponsesApiRequest {
     pub model: String,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    pub instructions: Arc<str>,
     pub input: ResponsesInput,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Arc<[Value]>>,
     pub tool_choice: String,
     pub parallel_tool_calls: bool,
     pub reasoning: Option<Reasoning>,
@@ -513,10 +508,8 @@ impl From<&ResponsesApiRequest> for ResponseCreateWsRequest {
     fn from(request: &ResponsesApiRequest) -> Self {
         Self {
             model: request.model.clone(),
-            instructions: Arc::clone(&request.instructions),
             previous_response_id: None,
             input: request.input.clone(),
-            tools: request.tools.clone(),
             tool_choice: request.tool_choice.clone(),
             parallel_tool_calls: request.parallel_tool_calls,
             reasoning: request.reasoning.clone(),
@@ -536,13 +529,9 @@ impl From<&ResponsesApiRequest> for ResponseCreateWsRequest {
 #[derive(Debug, Serialize, Clone)]
 pub struct ResponseCreateWsRequest {
     pub model: String,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    pub instructions: Arc<str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_response_id: Option<String>,
     pub input: ResponsesInput,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Arc<[Value]>>,
     pub tool_choice: String,
     pub parallel_tool_calls: bool,
     pub reasoning: Option<Reasoning>,

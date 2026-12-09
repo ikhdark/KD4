@@ -63,9 +63,8 @@ pub enum ApiError {
 /// restarting, not rejecting this request: the same request on a new socket
 /// normally succeeds. Only the close *code* distinguishes that from a rejection
 /// such as `1008`, and the code is lost once the frame is formatted, so the
-/// marker is attached at the close site. Rebuilding the stream costs one
-/// connection; abandoning WebSockets degrades every later request of the
-/// session, so the retry layer reconnects once before falling back.
+/// marker is attached at the close site so the retry owner can rebuild the
+/// WebSocket connection when it has evidence that retry is safe.
 const RECONNECTABLE_CLOSE_MARKER: &str = " (reconnectable close)";
 
 impl ApiError {
@@ -102,26 +101,17 @@ impl ApiError {
 pub fn is_stream_idle_timeout_message(message: &str) -> bool {
     // Match the producer's complete envelope, never quoted provider text such
     // as a policy-close reason that happens to mention a timeout.
-    matches!(
-        message,
-        "model progress timeout waiting for SSE" | "model progress timeout waiting for websocket"
-    ) || [
-        "idle timeout waiting for SSE after ",
-        "idle timeout waiting for websocket after ",
-    ]
-    .iter()
-    .any(|prefix| {
-        message
-            .strip_prefix(prefix)
+    message == "model progress timeout waiting for websocket"
+        || message
+            .strip_prefix("idle timeout waiting for websocket after ")
             .and_then(|duration| duration.strip_suffix("ms"))
             .is_some_and(|duration| {
                 !duration.is_empty() && duration.bytes().all(|byte| byte.is_ascii_digit())
             })
-    })
 }
 
 /// True when a stream-error message reports a close that invites another
-/// connection, so the transport should be rebuilt before it is abandoned.
+/// WebSocket connection, subject to the retry owner's dispatch checks.
 pub fn is_reconnectable_close_message(message: &str) -> bool {
     message.ends_with(RECONNECTABLE_CLOSE_MARKER)
 }

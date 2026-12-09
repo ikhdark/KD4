@@ -613,7 +613,6 @@ impl ToolHistoryCandidate {
                     | "read_tool_output"
                     | "list_files"
                     | "exec_command"
-                    | "shell_command"
                     | "write_stdin"
             )
         ) {
@@ -770,7 +769,7 @@ impl ToolHistoryCandidate {
         }
         if matches!(
             self.tool_identity.rsplit('.').next(),
-            Some("exec_command" | "shell_command" | "shell" | "write_stdin" | "exec" | "wait")
+            Some("exec_command" | "write_stdin" | "exec" | "wait")
         ) {
             let output = value
                 .as_ref()
@@ -1415,7 +1414,7 @@ pub enum PressureRetirementTrigger {
     /// Below the automatic-compaction limit, once re-sending the results had
     /// cost more than the cache miss retiring them causes.
     Proactive,
-    /// At the automatic-compaction limit, instead of an LLM summary.
+    /// At the automatic-compaction limit, before attempting remote compaction.
     ContextLimit,
     /// At a large model switch, before replaying history to the new model.
     ModelSwitch,
@@ -1442,7 +1441,7 @@ pub fn pressure_retirement_checkpoint(
         .collect::<serde_json::Map<_, _>>();
     let budget_rule = match trigger {
         PressureRetirementTrigger::ModelSwitch => "Routine recoverable model-switch retirement is uncounted. The sampling budget notice reports the authoritative count.",
-        _ => "Routine recoverable retirement (proactive or context_limit) is uncounted. Only compaction/summarization or retirement beyond kept generations spends a spawned agent context event; the sampling budget notice reports its authoritative count.",
+        _ => "Routine recoverable retirement is uncounted. Only remote compaction spends a spawned agent context event; the sampling budget notice reports the authoritative count.",
     };
     let payload = serde_json::json!({
         "source": PRESSURE_RETIREMENT_SOURCE,
@@ -4787,11 +4786,7 @@ pub(crate) fn item_call_id(item: &ResponseItem) -> Option<&str> {
         | ResponseItem::CustomToolCall { call_id, .. }
         | ResponseItem::FunctionCallOutput { call_id, .. }
         | ResponseItem::CustomToolCallOutput { call_id, .. } => Some(call_id),
-        ResponseItem::LocalShellCall {
-            call_id: Some(call_id),
-            ..
-        }
-        | ResponseItem::ToolSearchCall {
+        ResponseItem::ToolSearchCall {
             call_id: Some(call_id),
             ..
         }
@@ -4819,7 +4814,6 @@ pub fn tool_observes_workspace(tool_identity: &str) -> bool {
     matches!(
         tool_identity,
         "exec_command"
-            | "shell_command"
             | "unified_exec"
             | "write_stdin"
             | "cargo_test"
@@ -4965,26 +4959,26 @@ pub async fn classify_workspace_tool_call_at_admission(
             &default_cwd,
             allow_native_filesystem_reads,
         );
-        let read_only = matches!(tool_identity.as_str(), "exec_command" | "shell_command")
+        let read_only = tool_identity == "exec_command"
             && arguments
                 .as_ref()
                 .and_then(|arguments| {
                     if command_has_environment_overrides(&arguments) {
                         return None;
                     }
-                    // String commands execute in a shell. Do not flatten away
-                    // expansion, redirection, or the selected shell dialect.
+                    // String commands execute in PowerShell 7. Do not flatten
+                    // away expansion or redirection when checking for mutation.
                     if arguments.get("program").is_some()
                         || ["command", "cmd", "script_body"]
                             .iter()
                             .any(|key| arguments.get(key).is_some_and(serde_json::Value::is_array))
                     {
-                        dependency_command(&arguments).map(|(command, _)| (command, None))
+                        dependency_command(arguments).map(|(command, _)| command)
                     } else {
-                        dependency_shell_command(&arguments)
+                        dependency_shell_command(arguments)
                     }
                 })
-                .is_some_and(|(command, _)| {
+                .is_some_and(|command| {
                     matches!(
                         codex_command_analysis::command_mutation::command_mutation(
                             &command,
@@ -5041,7 +5035,6 @@ fn workspace_call_observes_from_arguments(
     if tool_identity == "read_file" {
         return !arguments
             .get("path")
-            .or_else(|| arguments.get("file_path"))
             .and_then(serde_json::Value::as_str)
             .is_some_and(|path| {
                 path.starts_with(codex_core_skills::SKILL_CATALOG_LOCATOR_PREFIX)
@@ -5107,8 +5100,7 @@ fn source_dependencies_from_arguments(
         *source_scope_complete = false;
         return BTreeSet::new();
     }
-    if matches!(tool_identity, "exec_command" | "shell_command")
-        && command_has_environment_overrides(arguments)
+    if tool_identity == "exec_command" && command_has_environment_overrides(arguments)
     {
         *source_scope_complete = false;
         return BTreeSet::from([SourceDependencyV1::new(cwd, true)]);
@@ -5116,11 +5108,6 @@ fn source_dependencies_from_arguments(
     if matches!(tool_identity, "read_file" | "list_files") {
         let Some(path) = arguments
             .get("path")
-            .or_else(|| {
-                (tool_identity == "read_file")
-                    .then(|| arguments.get("file_path"))
-                    .flatten()
-            })
             .and_then(serde_json::Value::as_str)
         else {
             return BTreeSet::new();
@@ -5158,12 +5145,13 @@ fn source_dependencies_from_arguments(
         *source_scope_complete = false;
         return cargo_test_dependencies(arguments, cwd);
     }
-    if let Some((command, shell_type, shell_string)) = dependency_search_command(arguments) {
-        use codex_command_analysis::command_preflight::infer_direct_shell_type;
+    if let Some((command, shell_string)) = dependency_search_command(arguments) {
+        use codex_command_analysis::command_preflight::CommandSyntax;
+        use codex_command_analysis::command_preflight::direct_shell_syntax;
         use codex_command_analysis::command_preflight::rg_argv_commands;
-        let shell_type = shell_type.or_else(|| infer_direct_shell_type(&command));
-        let may_expand = shell_string || shell_type.is_some();
-        match rg_argv_commands(&command, shell_type) {
+        let syntax = direct_shell_syntax(&command);
+        let may_expand = shell_string || syntax.is_some();
+        match rg_argv_commands(&command) {
             Ok(commands) if !commands.is_empty() => {
                 // Reuse the already parsed argv for quoted paths and batches of
                 // reads. Every command must have a known scope: retaining only
@@ -5180,17 +5168,11 @@ fn source_dependencies_from_arguments(
                     // dollars or percent signs.
                     if may_expand && commands[index].iter().any(|arg| {
                         arg.contains('$')
-                            || match shell_type {
+                            || match syntax {
                                 None => arg.contains('%'),
-                                Some(codex_shell_command::shell_detect::ShellType::Cmd) => {
-                                    arg.contains(['%', '!'])
-                                }
-                                Some(
-                                    codex_shell_command::shell_detect::ShellType::Bash
-                                    | codex_shell_command::shell_detect::ShellType::Zsh
-                                    | codex_shell_command::shell_detect::ShellType::Sh,
-                                ) => arg.contains('\\'),
-                                _ => false,
+                                Some(CommandSyntax::Cmd) => arg.contains(['%', '!']),
+                                Some(CommandSyntax::Posix) => arg.contains('\\'),
+                                Some(CommandSyntax::PowerShell) => false,
                             }
                     }) {
                         return BTreeSet::new();
@@ -5198,7 +5180,7 @@ fn source_dependencies_from_arguments(
                     match plain_command_source_dependencies(
                         &commands,
                         index,
-                        shell_type,
+                        syntax == Some(CommandSyntax::PowerShell),
                         cwd,
                         source_scope_complete,
                     ) {
@@ -5814,12 +5796,13 @@ fn dependency_command(arguments: &serde_json::Value) -> Option<(Vec<String>, boo
                     .map(|command| (command, false));
             }
             Some(serde_json::Value::String(command))
-                if !command.chars().any(|ch| {
-                    matches!(
-                        ch,
-                        '|' | ';' | '&' | '>' | '<' | '"' | '\'' | '`' | '\n' | '\r'
-                    )
-                }) =>
+                if !arguments.get("shell").is_some_and(|shell| !shell.is_null())
+                    && !command.chars().any(|ch| {
+                        matches!(
+                            ch,
+                            '|' | ';' | '&' | '>' | '<' | '"' | '\'' | '`' | '\n' | '\r'
+                        )
+                    }) =>
             {
                 return Some((
                     command.split_whitespace().map(str::to_string).collect(),
@@ -5832,84 +5815,29 @@ fn dependency_command(arguments: &serde_json::Value) -> Option<(Vec<String>, boo
     None
 }
 
-fn dependency_search_command(
-    arguments: &serde_json::Value,
-) -> Option<(Vec<String>, Option<codex_shell_command::shell_detect::ShellType>, bool)> {
-    if let Some((command, shell_string)) = dependency_command(arguments) {
-        return Some((command, None, shell_string));
-    }
-    dependency_shell_command(arguments).map(|(command, shell_type)| (command, shell_type, true))
+fn dependency_search_command(arguments: &serde_json::Value) -> Option<(Vec<String>, bool)> {
+    dependency_command(arguments)
+        .or_else(|| dependency_shell_command(arguments).map(|command| (command, true)))
 }
 
-fn dependency_shell_command(
-    arguments: &serde_json::Value,
-) -> Option<(Vec<String>, Option<codex_shell_command::shell_detect::ShellType>)> {
+fn dependency_shell_command(arguments: &serde_json::Value) -> Option<Vec<String>> {
+    // Recorded calls may predate the removal of the shell selector. Do not
+    // certify their source or mutation scope under a different grammar.
+    if arguments.get("shell").is_some_and(|shell| !shell.is_null()) {
+        return None;
+    }
     let script = arguments
         .get("command")
         .or_else(|| arguments.get("cmd"))
         .or_else(|| arguments.get("script_body"))?
         .as_str()?;
-    let default_shell = default_user_shell_for_dependencies();
-    let shell_type =
-        if arguments.get("kind").and_then(serde_json::Value::as_str) == Some("powershell_script") {
-            codex_shell_command::shell_detect::ShellType::PowerShell
-        } else {
-            arguments
-                .get("shell")
-                .and_then(serde_json::Value::as_str)
-                .and_then(shell_type_from_name)
-                .unwrap_or(default_shell.shell_type)
-        };
-    let command = match shell_type {
-        codex_shell_command::shell_detect::ShellType::PowerShell => {
-            // Keep the host used by execution: `powershell` and `pwsh` have
-            // different syntax and separate long-lived AST parser processes.
-            let executable = match arguments.get("shell").and_then(serde_json::Value::as_str) {
-                Some(shell) => shell.to_string(),
-                // The default user shell is the PowerShell lookup itself, so a
-                // non-PowerShell default means no PowerShell host is installed.
-                None if default_shell.shell_type == codex_shell_command::shell_detect::ShellType::PowerShell => {
-                    default_shell.shell_path.to_string_lossy().into_owned()
-                }
-                None => return None,
-            };
-            vec![executable, "-Command".to_string(), script.to_string()]
-        }
-        codex_shell_command::shell_detect::ShellType::Cmd => {
-            vec!["cmd".to_string(), "/c".to_string(), script.to_string()]
-        }
-        codex_shell_command::shell_detect::ShellType::Bash => {
-            vec!["bash".to_string(), "-c".to_string(), script.to_string()]
-        }
-        codex_shell_command::shell_detect::ShellType::Zsh => {
-            vec!["zsh".to_string(), "-c".to_string(), script.to_string()]
-        }
-        codex_shell_command::shell_detect::ShellType::Sh => {
-            vec!["sh".to_string(), "-c".to_string(), script.to_string()]
-        }
-    };
-    Some((command, Some(shell_type)))
-}
-
-/// Dependency classification runs several times per tool call; resolve the
-/// host once instead of repeating the PATH x PATHEXT search each time, as the
-/// session does for its own user shell.
-fn default_user_shell_for_dependencies() -> &'static codex_shell_command::shell_detect::DetectedShell {
-    static DEFAULT_USER_SHELL: std::sync::OnceLock<codex_shell_command::shell_detect::DetectedShell> =
-        std::sync::OnceLock::new();
-    DEFAULT_USER_SHELL.get_or_init(codex_shell_command::shell_detect::default_user_shell)
-}
-
-fn shell_type_from_name(value: &str) -> Option<codex_shell_command::shell_detect::ShellType> {
-    let name = command_basename(value);
-    match name.as_str() {
-        "pwsh" | "powershell" => Some(codex_shell_command::shell_detect::ShellType::PowerShell),
-        "cmd" | "cmd.exe" => Some(codex_shell_command::shell_detect::ShellType::Cmd),
-        "bash" => Some(codex_shell_command::shell_detect::ShellType::Bash),
-        "zsh" => Some(codex_shell_command::shell_detect::ShellType::Zsh),
-        "sh" => Some(codex_shell_command::shell_detect::ShellType::Sh),
-        _ => None,
-    }
+    // Analysis-only wrapper: let the AST parser use the trusted PowerShell 7
+    // installation without running a separate shell version probe here.
+    Some(vec![
+        codex_shell_command::shell_detect::PWSH_NAME.to_string(),
+        "-Command".to_string(),
+        script.to_string(),
+    ])
 }
 
 fn dependencies_for_command(
@@ -6329,7 +6257,7 @@ enum PlainCommandDependencies {
 fn plain_command_source_dependencies(
     commands: &[Vec<String>],
     index: usize,
-    shell_type: Option<codex_shell_command::shell_detect::ShellType>,
+    powershell: bool,
     cwd: &Path,
     source_scope_complete: &mut bool,
 ) -> PlainCommandDependencies {
@@ -6338,7 +6266,6 @@ fn plain_command_source_dependencies(
         return PlainCommandDependencies::Unknown;
     };
     let arguments = &command[1..];
-    let powershell = matches!(shell_type, Some(codex_shell_command::shell_detect::ShellType::PowerShell));
     if matches!(program.as_str(), "rg" | "rga" | "ripgrep") {
         return match codex_command_analysis::command_search::rg_search_dependency_paths(
             command, cwd,

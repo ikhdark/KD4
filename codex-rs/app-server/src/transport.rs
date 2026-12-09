@@ -451,7 +451,6 @@ fn coalesce_stdio_text(left: &mut QueuedOutgoingMessage, right: &QueuedOutgoingM
         (ServerNotification::AgentMessageDelta(a), ServerNotification::AgentMessageDelta(b))
             if a.source_occurrence.is_none() && b.source_occurrence.is_none()
                 && a.replayed == b.replayed => append!(a, b),
-        (ServerNotification::PlanDelta(a), ServerNotification::PlanDelta(b)) => append!(a, b),
         (ServerNotification::ReasoningSummaryTextDelta(a), ServerNotification::ReasoningSummaryTextDelta(b)) => append!(a, b, summary_index),
         (ServerNotification::ReasoningTextDelta(a), ServerNotification::ReasoningTextDelta(b)) => append!(a, b, content_index),
         (ServerNotification::CommandExecutionOutputDelta(a), ServerNotification::CommandExecutionOutputDelta(b))

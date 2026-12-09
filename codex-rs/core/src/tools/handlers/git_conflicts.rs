@@ -26,7 +26,6 @@ struct Arguments {
     paths: Vec<String>,
     max_files: Option<usize>,
     max_markers: Option<usize>,
-    environment_id: Option<String>,
 }
 
 impl ToolExecutor<ToolInvocation> for GitConflictsHandler {
@@ -60,7 +59,6 @@ impl ToolExecutor<ToolInvocation> for GitConflictsHandler {
                 ("paths".into(), JsonSchema { max_items: Some(64), ..JsonSchema::array(JsonSchema::string(None), Some("Literal case-sensitive repository-root-relative files/directories; omitted means all conflicts.".into())) }),
                 ("max_files".into(), JsonSchema { minimum: Some(1.into()), maximum: Some(1000.into()), ..JsonSchema::integer(Some("Maximum returned conflicted paths; default 50. Total remains complete.".into())) }),
                 ("max_markers".into(), JsonSchema { minimum: Some(1.into()), maximum: Some(1000.into()), ..JsonSchema::integer(Some("Maximum marker locations per returned file; default 20. At most 1000 locations are returned across the response.".into())) }),
-                ("environment_id".into(), JsonSchema::string(Some("Selected local execution environment.".into()))),
             ]), Some(vec![]), Some(false.into())),
             output_schema: Some(crate::tools::context::exact_or_retained_output_schema(json!({"type":"object","additionalProperties":false,"properties":{
                 "environment_id":string,"repository_root":string,"paths":{"type":"array","items":string},
@@ -81,7 +79,6 @@ impl ToolExecutor<ToolInvocation> for GitConflictsHandler {
             let args: Arguments = parse_arguments(arguments)?;
             let environment = prepare_git_read(
                 &invocation,
-                args.environment_id.as_deref(),
                 "git_conflicts",
                 "remote/restricted reads are unsupported",
             )

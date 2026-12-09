@@ -9,7 +9,6 @@ use codex_extension_api::ExtensionFuture;
 use codex_extension_api::McpServerContribution;
 use codex_extension_api::McpServerContributionContext;
 use codex_extension_api::McpServerContributor;
-use codex_protocol::capabilities::CapabilityRootLocation;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_runtime_config::Config;
 use futures::StreamExt;
@@ -30,8 +29,7 @@ mod provider;
 
 /// Frozen MCP and connector declarations for one selected package.
 ///
-/// Each server config retains the stable logical environment ID. Reconnection may replace the
-/// concrete environment instance without changing that authority.
+/// Declarations are cached against the exact selected root and captured local owner.
 #[derive(Clone)]
 struct SelectedPluginMetadata {
     plugin_id: String,
@@ -143,15 +141,9 @@ impl SelectedExecutorPluginMcpContributor {
         let captured;
         let binding = match binding {
             Some(binding) => binding,
-            None => match self.plugin_provider.capture_binding(selected_root) {
-                Ok(binding) => {
-                    captured = binding;
-                    &captured
-                }
-                Err(error) => {
-                    tracing::debug!(selected_root = selected_root.id, %error, "selected plugin environment is unavailable");
-                    return None;
-                }
+            None => {
+                captured = self.plugin_provider.capture_binding(selected_root);
+                &captured
             }
         };
         let load = state.root_load(selected_root, binding);
@@ -175,8 +167,7 @@ impl SelectedExecutorPluginMcpContributor {
             }
             Err(err) => {
                 let delay = match &err {
-                    ExecutorPluginProviderError::UnavailableEnvironment { .. }
-                    | ExecutorPluginProviderError::InspectRoot { .. }
+                    ExecutorPluginProviderError::InspectRoot { .. }
                     | ExecutorPluginProviderError::InspectManifest { .. }
                     | ExecutorPluginProviderError::ReadManifest { .. } => IO_RETRY_DELAY,
                     ExecutorPluginProviderError::RootNotDirectory { .. }
@@ -307,7 +298,8 @@ impl McpServerContributor<Config> for SelectedExecutorPluginMcpContributor {
             };
             let state = thread_store.get_or_init(SelectedExecutorPluginMcpState::default);
             state.prune_retired_bindings();
-            let bound_roots = context.bound_roots();
+            let captured_roots = context.bound_roots();
+            let bound_roots = captured_roots.unwrap_or_default();
             let mut binding_indices = HashMap::with_capacity(bound_roots.len());
             for (index, root) in bound_roots.iter().enumerate() {
                 binding_indices.entry(root.selected_root()).or_insert(index);
@@ -315,16 +307,9 @@ impl McpServerContributor<Config> for SelectedExecutorPluginMcpContributor {
             // Keep stream items owned so the enclosing contributor future is Send.
             let eligible_roots = (0..selected_roots.len()).filter_map(|selection_order| {
                 let selected_root = &selected_roots[selection_order];
-                let CapabilityRootLocation::Environment { environment_id, .. } =
-                    &selected_root.location;
-                if context
-                    .available_environment_ids()
-                    .is_some_and(|available| !available.contains(environment_id))
-                {
-                    return None;
-                }
                 let binding_index = binding_indices.get(selected_root).copied();
-                if !bound_roots.is_empty() && binding_index.is_none() {
+                // At startup capture locally; at a step require its exact binding.
+                if captured_roots.is_some() && binding_index.is_none() {
                     return None;
                 }
                 Some((selection_order, binding_index))

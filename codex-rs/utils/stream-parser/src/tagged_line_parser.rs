@@ -1,7 +1,7 @@
-//! Line-based tag block parsing for streamed text.
+//! Line-based tag block parsing.
 //!
 //! A tag must appear alone on a line and outside a Markdown code fence. Only
-//! still-ambiguous tag lines are buffered; ordinary text is emitted as slices.
+//! still-ambiguous tag lines are buffered; text inside a block is emitted as slices.
 
 pub(crate) const MAX_TAG_LINE_BYTES: usize = 8 * 1024;
 const MAX_REUSABLE_TAG_BUFFER_CAPACITY: usize = 256;
@@ -14,14 +14,11 @@ pub(crate) struct TagSpec<T> {
 }
 
 pub(crate) enum TaggedLineSegment<'a, T> {
-    Normal(&'a str),
-    TagStart(T),
     TagDelta(T, &'a str),
     TagEnd(T),
-    TagUnterminated(T),
 }
 
-/// Stateful line parser that splits input into normal text vs tag blocks.
+/// Stateful line parser that emits tag contents and explicit closes.
 #[derive(Debug)]
 pub(crate) struct TaggedLineParser<T>
 where
@@ -99,9 +96,7 @@ where
         } else if !self.line_buffer.is_empty() {
             self.finish_tag_line("", &mut emit);
         }
-        if let Some(tag) = self.active_tag.take() {
-            emit(TaggedLineSegment::TagUnterminated(tag));
-        }
+        self.active_tag = None;
         self.detect_tag = true;
         self.fence = None;
         self.fence_line = FenceLine::Indent(0);
@@ -167,7 +162,6 @@ where
         if let Some(tag) = self.match_open(slug)
             && self.active_tag.is_none()
         {
-            emit(TaggedLineSegment::TagStart(tag));
             self.active_tag = Some(tag);
         } else if let Some(tag) = self.match_close(slug)
             && self.active_tag == Some(tag)
@@ -192,11 +186,10 @@ where
     }
 
     fn emit_text(&self, text: &str, emit: &mut impl FnMut(TaggedLineSegment<'_, T>)) {
-        if !text.is_empty() {
-            emit(match self.active_tag {
-                Some(tag) => TaggedLineSegment::TagDelta(tag, text),
-                None => TaggedLineSegment::Normal(text),
-            });
+        if let Some(tag) = self.active_tag
+            && !text.is_empty()
+        {
+            emit(TaggedLineSegment::TagDelta(tag, text));
         }
     }
 

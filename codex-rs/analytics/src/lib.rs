@@ -20,11 +20,12 @@ pub use facts::CodexCompactionEvent;
 pub use facts::CodexErrKind;
 
 pub use facts::CodexTurnSteerEvent;
-pub use facts::CompactionImplementation;
+/// Wire labels shared by analytics and Responses compaction dispatch metadata.
+pub const COMPACTION_IMPLEMENTATION: &str = "responses_compaction_v2";
+pub const COMPACTION_STRATEGY: &str = "memento";
 pub use facts::CompactionPhase;
 pub use facts::CompactionReason;
 pub use facts::CompactionStatus;
-pub use facts::CompactionStrategy;
 pub use facts::CompactionTrigger;
 
 pub use facts::HookRunFact;

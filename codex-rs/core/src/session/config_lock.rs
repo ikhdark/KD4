@@ -1,12 +1,7 @@
 use anyhow::Context;
 use codex_config::config_toml::ConfigLockfileToml;
 use codex_config::config_toml::ConfigToml;
-use codex_config::config_toml::OrchestratorFeatureToml;
-use codex_config::config_toml::OrchestratorToml;
-use codex_features::Feature;
-use codex_features::FeatureToml;
 use codex_features::FeaturesToml;
-use codex_features::MultiAgentV2ConfigToml;
 use codex_protocol::ThreadId;
 
 use crate::config::Config;
@@ -95,15 +90,10 @@ fn session_configuration_to_lock_config_toml(
 
     if config.config_lock_save_fields_resolved_from_model_catalog {
         save_session_resolved_fields(sc, &mut lock_config);
-    } else {
-        // These paths are removed from the replay lock below. Preserve their
+    } else if lock_config.model_instructions_file.is_some() {
+        // The path is removed from the replay lock below. Preserve its
         // effective input without freezing a model-catalog fallback.
-        if lock_config.model_instructions_file.is_some() {
-            lock_config.instructions = config.base_instructions.clone();
-        }
-        if lock_config.experimental_compact_prompt_file.is_some() {
-            lock_config.compact_prompt = config.compact_prompt.clone();
-        }
+        lock_config.instructions = config.base_instructions.clone();
     }
 
     save_config_resolved_fields(config, &mut lock_config)?;
@@ -113,19 +103,18 @@ fn session_configuration_to_lock_config_toml(
     Ok(lock_config)
 }
 
-/// Saves values chosen during session construction from the model catalog,
-/// collaboration mode, and resolved prompt setup.
+/// Saves values chosen during session construction from the model catalog
+/// and resolved prompt setup.
 ///
 /// These values are not always present in the raw layer stack, so copy them
 /// from the live session when the lockfile should be fully self-contained.
 fn save_session_resolved_fields(sc: &SessionConfiguration, lock_config: &mut ConfigToml) {
-    lock_config.model = Some(sc.collaboration_mode.model().to_string());
-    lock_config.model_reasoning_effort = sc.collaboration_mode.reasoning_effort();
+    lock_config.model = Some(sc.model.clone());
+    lock_config.model_reasoning_effort = sc.model_reasoning_effort.clone();
     lock_config.model_reasoning_summary = sc.model_reasoning_summary;
     lock_config.service_tier = sc.service_tier.clone();
     lock_config.instructions = Some(sc.base_instructions.clone());
     lock_config.developer_instructions = sc.developer_instructions.clone();
-    lock_config.compact_prompt = sc.compact_prompt.clone();
     lock_config.personality = sc.personality;
     lock_config.approval_policy = Some(sc.approval_policy.value());
 }
@@ -139,13 +128,8 @@ fn save_config_resolved_fields(
     config: &Config,
     lock_config: &mut ConfigToml,
 ) -> anyhow::Result<()> {
-    lock_config.web_search = Some(config.web_search_mode.value());
-    lock_config.model_provider = Some(config.model_provider_id.clone());
-    lock_config.plan_mode_reasoning_effort = config.plan_mode_reasoning_effort.clone();
     lock_config.model_verbosity = config.model_verbosity;
     lock_config.include_permissions_instructions = Some(config.include_permissions_instructions);
-    lock_config.include_collaboration_mode_instructions =
-        Some(config.include_collaboration_mode_instructions);
     lock_config.include_environment_context = Some(config.include_environment_context);
     lock_config.background_terminal_max_timeout = Some(config.background_terminal_max_timeout);
 
@@ -156,29 +140,13 @@ fn save_config_resolved_fields(
         .features
         .get_or_insert_with(FeaturesToml::default);
     features.materialize_resolved_enabled(config.features.get());
-    let mut multi_agent_v2: MultiAgentV2ConfigToml =
-        resolved_config_to_toml(&config.multi_agent_v2, "features.multi_agent_v2")?;
-    multi_agent_v2.enabled = (!config.features.enabled(Feature::MultiAgentV2)).then_some(false);
-    features.multi_agent_v2 = Some(FeatureToml::Config(multi_agent_v2));
+    features.multi_agent_v2 = Some(resolved_config_to_toml(
+        &config.multi_agent_v2,
+        "features.multi_agent_v2",
+    )?);
 
     let agents = lock_config.agents.get_or_insert_with(Default::default);
-    agents.max_threads = config.agent_max_threads;
-    agents.max_depth = Some(config.agent_max_depth);
-    agents.job_max_runtime_seconds = config.agent_job_max_runtime_seconds;
     agents.interrupt_message = Some(config.agent_interrupt_message_enabled);
-
-    lock_config
-        .orchestrator
-        .get_or_insert_with(OrchestratorToml::default)
-        .skills
-        .get_or_insert_with(OrchestratorFeatureToml::default)
-        .enabled = Some(config.orchestrator_skills_enabled);
-    lock_config
-        .orchestrator
-        .get_or_insert_with(OrchestratorToml::default)
-        .mcp
-        .get_or_insert_with(Default::default)
-        .enabled = Some(config.orchestrator_mcp_enabled);
 
     Ok(())
 }
@@ -189,10 +157,6 @@ fn drop_lockfile_inputs(lock_config: &mut ConfigToml) {
     // in the original session.
     clear_config_lock_debug_controls(lock_config);
     lock_config.model_instructions_file = None;
-    lock_config.experimental_compact_prompt_file = None;
-    lock_config.model_catalog_json = None;
-    lock_config.sandbox_mode = None;
-    lock_config.sandbox_workspace_write = None;
     lock_config.default_permissions = None;
     lock_config.permissions = None;
 }

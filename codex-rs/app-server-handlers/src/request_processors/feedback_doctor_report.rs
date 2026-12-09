@@ -203,13 +203,9 @@ fn doctor_report_tags(report: &Value) -> BTreeMap<String, String> {
     tags
 }
 
-/// Iterates checks from both the current keyed JSON shape and older array reports.
-fn check_values(checks: &Value) -> Box<dyn Iterator<Item = &Value> + '_> {
-    match checks {
-        Value::Array(values) => Box::new(values.iter()),
-        Value::Object(values) => Box::new(values.values()),
-        _ => Box::new(std::iter::empty()),
-    }
+/// Iterates checks from the keyed JSON report emitted by `codex doctor --json`.
+fn check_values(checks: &Value) -> impl Iterator<Item = &Value> + '_ {
+    checks.as_object().into_iter().flat_map(|values| values.values())
 }
 
 fn truncate_tag_value(value: &str) -> String {

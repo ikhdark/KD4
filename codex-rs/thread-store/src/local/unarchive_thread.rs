@@ -82,6 +82,17 @@ async fn unarchive_thread_owned(
             message: "archived rollout belongs to a different thread".to_string(),
         });
     }
+    if let Some(ctx) = state_db_ctx.as_ref() {
+        let logical_source = codex_rollout::plain_rollout_path(&canonical_archived_path);
+        let file_name = logical_source.file_name().ok_or_else(|| ThreadStoreError::Internal {
+            message: "rollout move source has no name".to_string(),
+        })?;
+        ctx.begin_indexed_rollout_move(thread_id, &logical_source, &dest_dir.join(file_name), false)
+            .await
+            .map_err(|error| ThreadStoreError::Internal {
+                message: format!("cannot record rollout move in the thread index: {error}"),
+            })?;
+    }
     let restored_path =
         codex_rollout::move_rollout_to_directory(&canonical_archived_path, &dest_dir)
             .await
@@ -91,20 +102,10 @@ async fn unarchive_thread_owned(
     thread.rollout_path = Some(codex_rollout::plain_rollout_path(restored_path.as_path()));
     thread.archived_at = None;
 
-    if let Some(ctx) = state_db_ctx
-        && let Err(err) = ctx
-            .mark_unarchived(thread_id, restored_path.as_path())
-            .await
-    {
-        tracing::warn!(
-            "failed to update unarchived thread metadata after moving the rollout; \
-             filesystem state remains authoritative until reconciliation: {err}"
-        );
-    }
-
+    let path_to_touch = restored_path.clone();
     let touch_result = tokio::task::spawn_blocking(move || {
-        touch_modified_time(restored_path.as_path())?;
-        std::fs::metadata(&restored_path)?.modified()
+        touch_modified_time(path_to_touch.as_path())?;
+        std::fs::metadata(&path_to_touch)?.modified()
     })
     .await
     .map_err(std::io::Error::other)
@@ -119,6 +120,20 @@ async fn unarchive_thread_owned(
         );
     }
 
+    if let Some(ctx) = state_db_ctx {
+        let settlement = async {
+            ctx.mark_unarchived(thread_id, restored_path.as_path()).await?;
+            ctx.finish_indexed_rollout_move(thread_id).await
+        }.await;
+        if let Err(err) = settlement {
+            return Err(ThreadStoreError::Internal {
+                message: format!(
+                    "thread {thread_id} moved on disk, but SQLite index settlement failed; \
+                     reconciliation is required: {err}"
+                ),
+            });
+        }
+    }
     Ok(thread)
 }
 

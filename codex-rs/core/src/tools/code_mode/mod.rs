@@ -64,7 +64,6 @@ use delivery::cancelled_passive_delivery_wait;
 use delivery::collected_delivery_streams;
 use delivery_recovery::DeliveryArtifactCoverage;
 use dispatch_input::build_nested_tool_payload;
-use dispatch_input::wrapped_patch_rejection;
 use nested_results::bounded_failed_nested_json;
 use nested_results::bounded_failed_nested_text;
 use nested_results::bounded_serialized_json;
@@ -840,9 +839,9 @@ async fn call_nested_tool(
         return Err(FunctionCallError::RespondToModel(message));
     }
     // The first poll runs under the user-intent fence (invoke_with_user_intent)
-    // so packet admission is ordered against steering. Payload construction,
-    // patch scanning and clones are proportional to the input (up to the 8 MiB
-    // runtime cap) and have no effects; run them after the fence is released.
+    // so packet admission is ordered against steering. Payload construction and
+    // cloning are proportional to the input and have no effects; run them after
+    // the fence is released.
     // Handler entry re-checks the fence before any effect.
     tokio::task::yield_now().await;
 
@@ -908,49 +907,6 @@ async fn call_nested_tool(
             return Err(FunctionCallError::RespondToModel(error));
         }
     };
-    if let Some(message) = wrapped_patch_rejection(
-        &tool_name,
-        &payload,
-        tool_runtime.has_registered_tool(&ToolName::plain("apply_patch")),
-        &exec.turn.cwd_uri(),
-    ) {
-        if let Some(previous) = operation_evidence::publish_rejection(
-            &exec, &cell_id, &nested_call_id, parent_tool_call_id.as_deref(), &runtime_tool_call_id,
-            &tool_name, tool_kind, Some(&payload), &message, request_started_at.elapsed(), None,
-        ) {
-            tokio::select! {
-                biased;
-                _ = previous => {}
-                _ = cancellation.token().cancelled() => {}
-            }
-        }
-        tool_runtime
-            .record_code_mode_failure(
-                cell_id.as_str(),
-                &nested_call_id,
-                &tool_name,
-                Some(&payload),
-                None,
-                &message,
-                None,
-            )
-            .await;
-        exec.session
-            .services
-            .code_mode_service
-            .complete_packet_call(
-                &cell_id,
-                packet_ordinal,
-                true,
-                Vec::new(),
-                None,
-                // No effect was dispatched. A caught routing error can be
-                // repaired by the native tool; uncaught errors still fail JS.
-                None,
-            );
-        return Err(FunctionCallError::RespondToModel(message));
-    }
-
     exec.turn.turn_timing_state.record_nested_dependencies(cell_id.as_str(),
         &runtime_tool_call_id, parent_tool_call_id.as_deref(), causal_predecessors);
     let call = ToolCall {
@@ -960,9 +916,9 @@ async fn call_nested_tool(
     };
     // Keep result/evidence adapters on the selected original owner too.
     // Malformed groups still enter the normal failure/packet-settlement path.
-    let call = tool_runtime.resolve_tool_call(call.clone()).unwrap_or(call);
-    let tool_name = call.tool_name.clone();
-    let payload = call.payload.clone();
+    let owner = tool_runtime.resolve_tool_call(call.clone()).unwrap_or_else(|_| call.clone());
+    let tool_name = owner.tool_name;
+    let payload = owner.payload;
     let native_read_without_hooks =
         native_read_without_hooks && tool_runtime.is_native_file_read(&tool_name);
     // Filled by dispatch only after workspace admission, including any edits
@@ -1148,9 +1104,6 @@ async fn call_nested_tool(
         / 5;
 
     let (mut result_value, operation_history) = result.code_mode_result_with_budget(budget);
-    if tool_name == ToolName::plain("tool_search") {
-        annotate_search_execution_routes(&mut result_value, exec.turn.config.code_mode.excluded_tool_namespaces.iter());
-    }
     tracing::info!(event.name = "codex.code_mode_nested_tool.semantic_result",
         turn_id = %exec.turn.sub_id, runtime_cell_id = %cell_id,
         runtime_tool_call_id = %runtime_tool_call_id,
@@ -1614,46 +1567,6 @@ async fn call_nested_tool(
     Ok(script_result)
 }
 
-fn annotate_search_execution_routes<'a>(
-    result: &mut JsonValue,
-    excluded: impl Iterator<Item = &'a String>,
-) {
-    let excluded = excluded
-        .map(String::as_str)
-        .collect::<std::collections::HashSet<_>>();
-    let mut direct = std::collections::BTreeSet::new();
-    if let Some(tools) = result["tools"].as_array() {
-        for tool in tools {
-            if let Some(namespace) =
-                tool["name"].as_str().filter(|name| excluded.contains(name))
-                && let Some(members) = tool["tools"].as_array()
-            {
-                for member in members {
-                    if let Some(name) = member["name"].as_str() {
-                        direct.insert(format!("{namespace}.{name}"));
-                    }
-                }
-            }
-        }
-    }
-    if let Some(names) = result["activated_omitted_tools"].as_array() {
-        for name in names.iter().filter_map(JsonValue::as_str) {
-            if name
-                .split_once('.')
-                .is_some_and(|(namespace, _)| excluded.contains(namespace))
-            {
-                direct.insert(name.to_string());
-            }
-        }
-    }
-    if !direct.is_empty() {
-        result["direct_only_tools"] = serde_json::json!(direct);
-        result["direct_only_guidance"] = serde_json::json!(
-            "These tools were activated for the next direct model interface. They are excluded from this cell's immutable catalog: do not use resolve_tool for these names. End the cell and invoke their advertised direct schemas."
-        );
-    }
-}
-
 /// Exact command controls shared by code-mode and history pressure receipts.
 pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
     // Command capability comes from the registered runtime, not a public-name
@@ -1705,7 +1618,9 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
             .and_then(JsonValue::as_str)
     {
         state["continuation"] = serde_json::json!({
-            "tool": "write_stdin", "arguments": {"session_id": session_id, "incarnation": incarnation, "chars": ""}
+            "tool": "manage_process", "arguments": {"operation": "interact",
+                "arguments": {"session_id": session_id, "incarnation": incarnation, "chars": ""}
+            }
         });
     }
     if let Some(recovery) = result.get("recovery").filter(|value| value.is_object()) {

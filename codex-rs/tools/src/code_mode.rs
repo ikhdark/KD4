@@ -4,7 +4,7 @@ use crate::ToolSpec;
 use codex_code_mode_protocol::CodeModeToolKind;
 use codex_code_mode_protocol::ToolDefinition as CodeModeToolDefinition;
 
-const CODE_MODE_TOOL_SEARCH_RESULT_GUIDANCE: &str = "In code mode, inspect `status` and `search_complete` before reusing a discovery result. `completed` is complete; `incomplete` remains retryable, including bounded matches or an unavailable catalog even with zero omitted contracts. `omitted_result_count` counts omitted contracts when known; `aborted` has a null count. Reuse complete results only for the same catalog version, query, limit, scope, and permissions. `direct_only_tools` overrides local resolution: these excluded names are activated for the next direct model interface, not this cell. Resolve returned or `activated_omitted_tools` names with `resolve_tool(name)`; repeat or refine discovery when enumeration is incomplete. A returned namespace tool outside `direct_only_tools` is callable as `resolve_tool(\"<namespace>.<name>\")`.";
+const CODE_MODE_TOOL_SEARCH_RESULT_GUIDANCE: &str = "In code mode, inspect `status` and `search_complete` before reusing a discovery result. `completed` is complete; `incomplete` remains retryable, including bounded matches or an unavailable catalog even with zero omitted contracts. `omitted_result_count` counts omitted contracts when known; `aborted` has a null count. Reuse complete results only for the same catalog version, query, limit, scope, and permissions. Resolve returned or `activated_omitted_tools` names with `resolve_tool(name)`; repeat or refine discovery when enumeration is incomplete. A returned namespace tool is callable as `resolve_tool(\"<namespace>.<name>\")`.";
 
 pub fn code_mode_tool_search_output_schema() -> serde_json::Value {
     serde_json::json!({
@@ -17,8 +17,6 @@ pub fn code_mode_tool_search_output_schema() -> serde_json::Value {
             "execution": { "const": "client" },
             "search_complete": { "type": "boolean" },
             "tools": { "type": "array", "items": { "type": "object" } },
-            "direct_only_tools": { "type": "array", "items": { "type": "string" } },
-            "direct_only_guidance": { "type": "string" },
             "activated_omitted_tools": {
                 "type": "array",
                 "items": { "type": "string" },
@@ -81,62 +79,11 @@ pub fn code_mode_tool_search_output_schema() -> serde_json::Value {
     })
 }
 
-/// Augment tool descriptions with code-mode-specific exec samples.
-pub fn augment_tool_spec_for_code_mode(spec: ToolSpec) -> ToolSpec {
-    let description = matches!(&spec, ToolSpec::Function(_) | ToolSpec::Freeform(_))
-        .then(|| augmented_description_for_spec(&spec))
-        .flatten();
-    match spec {
-        ToolSpec::Function(mut tool) => {
-            let Some(description) = description else {
-                return ToolSpec::Function(tool);
-            };
-            tool.description = description;
-            ToolSpec::Function(tool)
-        }
-        ToolSpec::Freeform(mut tool) => {
-            let Some(description) = description else {
-                return ToolSpec::Freeform(tool);
-            };
-            tool.description = description;
-            ToolSpec::Freeform(tool)
-        }
-        ToolSpec::Namespace(mut namespace) => {
-            for tool in &mut namespace.tools {
-                match tool {
-                    ResponsesApiNamespaceTool::Function(tool) => {
-                        let tool_name =
-                            ToolName::namespaced(namespace.name.clone(), tool.name.clone());
-                        let definition = CodeModeToolDefinition {
-                            name: code_mode_name_for_tool_name(&tool_name),
-                            tool_name,
-                            description: tool.description.clone().into(),
-                            kind: CodeModeToolKind::Function,
-                            input_schema: serde_json::to_value(&tool.parameters).ok(),
-                            namespace_description: None,
-                            default_timeout_ms: None,
-                            output_schema: tool
-                                .output_schema
-                                .as_ref()
-                                .map(crate::ToolOutputSchema::to_value),
-                        };
-                        tool.description = codex_code_mode_protocol::augment_tool_definition(definition)
-                            .description
-                            .to_string();
-                    }
-                }
-            }
-            ToolSpec::Namespace(namespace)
-        }
-        other => other,
-    }
-}
-
 /// Convert a supported nested tool spec into the code-mode runtime shape,
 /// including the code-mode-specific description sample. Namespaces must contain
 /// exactly one callable; use `collect_code_mode_tool_definitions` for catalogs.
 pub fn tool_spec_to_code_mode_tool_definition(spec: &ToolSpec) -> Option<CodeModeToolDefinition> {
-    single_code_mode_tool_definition(spec, true)
+    single_code_mode_tool_definition(spec)
         .map(codex_code_mode_protocol::augment_tool_definition)
 }
 
@@ -152,7 +99,7 @@ pub fn collect_code_mode_tool_definitions_with_input_schemas<'a>(
 ) -> Vec<CodeModeToolDefinition> {
     let mut tool_definitions = specs
         .into_iter()
-        .flat_map(|spec| code_mode_tool_definitions_for_spec(spec, Some(canonical_input_schemas), true))
+        .flat_map(|spec| code_mode_tool_definitions_for_spec(spec, Some(canonical_input_schemas)))
         .collect::<Vec<_>>();
     tool_definitions.sort_by(|left, right| {
         left.name
@@ -166,29 +113,22 @@ pub fn collect_code_mode_tool_definitions_with_input_schemas<'a>(
         .collect()
 }
 
-fn augmented_description_for_spec(spec: &ToolSpec) -> Option<String> {
-    single_code_mode_tool_definition(spec, false)
-        .map(codex_code_mode_protocol::augment_tool_definition)
-        .map(|definition| definition.description.to_string())
-}
-
 pub fn code_mode_tool_definition_for_spec(spec: &ToolSpec) -> Option<CodeModeToolDefinition> {
-    single_code_mode_tool_definition(spec, true)
+    single_code_mode_tool_definition(spec)
 }
 
-fn single_code_mode_tool_definition(spec: &ToolSpec, nested: bool) -> Option<CodeModeToolDefinition> {
+fn single_code_mode_tool_definition(spec: &ToolSpec) -> Option<CodeModeToolDefinition> {
     if matches!(spec, ToolSpec::Namespace(namespace) if namespace.tools.len() != 1) {
         return None;
     }
-    code_mode_tool_definitions_for_spec(spec, None, nested).into_iter().next()
+    code_mode_tool_definitions_for_spec(spec, None).into_iter().next()
 }
 
 fn code_mode_tool_definitions_for_spec(
     spec: &ToolSpec,
     canonical_input_schemas: Option<&std::collections::HashMap<ToolName, serde_json::Value>>,
-    nested: bool,
 ) -> Vec<CodeModeToolDefinition> {
-    let eligible = |name: &str| !nested || codex_code_mode_protocol::is_code_mode_nested_tool(name);
+    let eligible = codex_code_mode_protocol::is_code_mode_nested_tool;
     let input_schema = |tool_name: &ToolName, parameters: &crate::JsonSchema| {
         // The runtime still validates the authoritative schema.
         canonical_input_schemas
@@ -229,16 +169,12 @@ fn code_mode_tool_definitions_for_spec(
                     .map(|schema| crate::json_schema::canonical_schema(schema.clone())),
                 tool_name,
                 name,
-                // The ordinary freeform tool already carries this format on
-                // its wire spec. Only nested disclosure needs it in prose.
-                description: if nested {
-                    format!(
-                        "{}\n\nFreeform format: {} ({})\n{}",
-                        tool.description, tool.format.r#type, tool.format.syntax, tool.format.definition
-                    ).into()
-                } else {
-                    tool.description.clone().into()
-                },
+                // Nested disclosure carries the freeform format in prose.
+                description: format!(
+                    "{}\n\nFreeform format: {} ({})\n{}",
+                    tool.description, tool.format.r#type, tool.format.syntax, tool.format.definition
+                )
+                .into(),
                 kind: CodeModeToolKind::Freeform,
                 namespace_description: None,
                 default_timeout_ms: None,
@@ -289,10 +225,9 @@ fn code_mode_tool_definitions_for_spec(
             default_timeout_ms: None,
             output_schema: Some(code_mode_tool_search_output_schema()),
         }],
-        ToolSpec::WebSearch { .. } => Vec::new(),
     }
 }
 
 pub fn code_mode_name_for_tool_name(tool_name: &ToolName) -> String {
-    codex_code_mode_protocol::legacy_code_mode_identifier(tool_name)
+    codex_code_mode_protocol::canonical_code_mode_identifier(tool_name)
 }

@@ -5,8 +5,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
-use std::sync::OnceLock;
-use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
@@ -50,10 +48,6 @@ pub struct ProcessStart {
     /// Separate native containment evidence, not an inference from root exit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub descendant_cleanup_observation: Option<DescendantCleanupObservation>,
-    /// Present only for a pre-started root: when its launch was handed to this
-    /// scope. `observed_at_unix_ms` remains the actual creation time.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub handoff_at_unix_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -139,7 +133,7 @@ impl ProcessStartRecorder {
                 .collect(),
             shared_instance_references: references
                 .into_iter()
-                .map(|observation| observation.canonical_creation().as_ref().clone())
+                .map(|observation| observation.creation.as_ref().clone())
                 .collect(),
             descendant_starts: None,
             requested_root_coverage:
@@ -244,55 +238,9 @@ impl ProcessObservationContext {
 }
 
 #[derive(Debug)]
-struct AdoptedProcessStart {
-    recorder: Weak<ProcessStartRecorder>,
-    creation: Arc<ProcessStart>,
-}
-
-#[derive(Debug)]
 struct ObservedProcessState {
     creation: Arc<ProcessStart>,
-    original_recorder: Option<Weak<ProcessStartRecorder>>,
-    adopted: OnceLock<AdoptedProcessStart>,
-    unscoped_executable: Option<String>,
-    // This state exists before any recorder binds. Birth observations use
-    // this same cleanup slot, so adoption cannot race a separate transfer.
     cleanup: Mutex<RootCleanup>,
-}
-
-impl ObservedProcessState {
-    fn canonical_creation(&self) -> &Arc<ProcessStart> {
-        self.adopted
-            .get()
-            .map_or(&self.creation, |adopted| &adopted.creation)
-    }
-
-    fn adopt(
-        self: &Arc<Self>,
-        context: &ProcessObservationContext,
-        recorder: Weak<ProcessStartRecorder>,
-    ) -> AdoptedProcessStart {
-        let mut start = self.creation.as_ref().clone();
-        start.environment = context
-            .environment
-            .as_deref()
-            .filter(|_| start.role == ProcessRole::RequestedRoot)
-            .cloned();
-        start.resolved_executable = start
-            .environment
-            .as_ref()
-            .and(self.unscoped_executable.as_ref())
-            .cloned();
-        start.executable_identity = crate::environment_receipt::ExecutableIdentity::observed(
-            start.resolved_executable.as_deref(),
-            start.environment.as_ref(),
-        );
-        start.execution_id = Some(context.execution_id.clone());
-        start.handoff_at_unix_ms = Some(unix_ms());
-        let creation = Arc::new(start);
-        context.recorder.record_birth(Arc::clone(&creation), self);
-        AdoptedProcessStart { recorder, creation }
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -301,31 +249,6 @@ pub struct ObservedProcess {
 }
 
 impl ObservedProcess {
-    /// Attribute a pre-started root, created outside any scope, to the current
-    /// scope when its launch is handed to that scope's call: one start of its
-    /// role with this scope's environment, executable identity and execution
-    /// ID, the original creation time and the hand-off time. Cleanup stays
-    /// with the scope that recorded the birth. A later scope gets only a
-    /// reference, even if the original recorder no longer exists.
-    pub fn adopt_into_current_scope(&self) {
-        let (Some(state), Some(context)) =
-            (self.state.as_ref(), ProcessObservationContext::current())
-        else {
-            return;
-        };
-        let current = Arc::downgrade(&context.recorder);
-        let original = state.original_recorder.as_ref().unwrap_or_else(|| {
-            &state
-                .adopted
-                .get_or_init(|| state.adopt(&context, current.clone()))
-                .recorder
-        });
-        // A dead original recorder is still a historical binding.
-        if !original.ptr_eq(&current) {
-            context.recorder.record_reference(state);
-        }
-    }
-
     /// Shared service references are not process births.
     pub fn reference(&self) {
         if let (Some(state), Some(context)) =
@@ -383,18 +306,11 @@ pub fn observe_process_start(
     let image_requested = context
         .as_ref()
         .is_some_and(|context| context.environment.is_some());
-    let may_be_adopted = context.is_none() && role == ProcessRole::RequestedRoot;
-    // Snapshot the local image while the creation owner still pins this PID;
-    // adoption publishes saved evidence and never opens a historical PID.
-    let image = if backend_identity.is_none() && (image_requested || may_be_adopted) {
+    // Snapshot the local image while the creation owner still pins this PID.
+    let resolved_executable = if backend_identity.is_none() && image_requested {
         os_pid.and_then(crate::environment_receipt::executable_for_pid)
     } else {
         None
-    };
-    let (resolved_executable, unscoped_executable) = if may_be_adopted {
-        (None, image)
-    } else {
-        (image, None)
     };
     let start = ProcessStart {
         executable_identity: crate::environment_receipt::ExecutableIdentity::observed(
@@ -418,15 +334,11 @@ pub fn observe_process_start(
         observed_at_unix_ms,
         cleanup_observation: None,
         descendant_cleanup_observation: None,
-        handoff_at_unix_ms: None,
     };
     // Keep birth/cleanup observation memory-only: logging or filesystem I/O at
     // this boundary must not delay containment, cleanup, or process delivery.
     let state = Arc::new(ObservedProcessState {
         creation: Arc::new(start),
-        original_recorder: context.as_ref().map(|c| Arc::downgrade(&c.recorder)),
-        adopted: OnceLock::new(),
-        unscoped_executable,
         cleanup: Mutex::default(),
     });
     if let Some(context) = context {

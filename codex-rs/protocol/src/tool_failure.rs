@@ -56,6 +56,24 @@ pub struct ToolOperationHandle {
     pub arguments: Value,
 }
 
+impl ToolOperationHandle {
+    pub fn process_collection(session_id: u32, incarnation: uuid::Uuid) -> Self {
+        Self {
+            tool: "manage_process".into(),
+            arguments: serde_json::json!({
+                "operation": "interact",
+                "arguments": {"session_id": session_id, "incarnation": incarnation, "chars": ""}
+            }),
+        }
+    }
+
+    pub fn process_interaction_arguments(&self) -> Option<&Value> {
+        (self.tool == "manage_process" && self.arguments["operation"] == "interact")
+            .then(|| self.arguments.get("arguments"))
+            .flatten()
+    }
+}
+
 /// A rejected argument location, using an RFC 6901 pointer (empty for the root).
 /// Expected values come from the public contract, never from rejected input.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

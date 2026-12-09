@@ -6,7 +6,6 @@ use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use crate::tools::code_mode::execute_spec::create_code_mode_tool;
 use crate::tools::context::ToolInvocation;
-use crate::tools::effective_tool_mode;
 use crate::tools::exposure::AgentSurfaceStage;
 use crate::tools::exposure::ToolExposureIdentity;
 use crate::tools::handlers::ApplyPatchHandler;
@@ -26,7 +25,6 @@ use crate::tools::handlers::LineEndingDiagnosticsHandler;
 use crate::tools::handlers::LineMapHandler;
 use crate::tools::handlers::ListAvailablePluginsToInstallHandler;
 use crate::tools::handlers::ListFilesHandler;
-use crate::tools::handlers::ListMcpResourceTemplatesHandler;
 use crate::tools::handlers::ListMcpResourcesHandler;
 use crate::tools::handlers::LookupExecutableHandler;
 use crate::tools::handlers::McpHandler;
@@ -36,15 +34,11 @@ use crate::tools::handlers::ReadMcpResourceHandler;
 use crate::tools::handlers::ReadToolOutputHandler;
 use crate::tools::handlers::RequestPluginInstallHandler;
 use crate::tools::handlers::RequestUserInputHandler;
-use crate::tools::handlers::ShellCommandHandler;
-use crate::tools::handlers::ShellCommandHandlerOptions;
 use crate::tools::handlers::ToolSearchHandler;
 use crate::tools::handlers::ToolSearchHandlerCache;
 use crate::tools::handlers::ViewImageHandler;
 use crate::tools::handlers::WaitForEnvironmentHandler;
 use crate::tools::handlers::WriteStdinHandler;
-use crate::tools::handlers::agent_jobs::ReportAgentJobResultHandler;
-use crate::tools::handlers::agent_jobs::SpawnAgentsOnCsvHandler;
 use crate::tools::handlers::allows_inline_sandbox_approval;
 use crate::tools::handlers::extension_tools::ExtensionToolAdapter;
 
@@ -73,8 +67,6 @@ use crate::tools::handlers::multi_agents_v2::SubmitAgentReceiptHandler;
 use crate::tools::handlers::multi_agents_v2::WaitAgentHandler as WaitAgentHandlerV2;
 use crate::tools::handlers::multi_agents_v2::WaiveAgentGateHandler;
 use crate::tools::handlers::view_image_spec::ViewImageToolOptions;
-use crate::tools::hosted_spec::WebSearchToolOptions;
-use crate::tools::hosted_spec::create_web_search_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::RegisteredTool;
 use crate::tools::registry::ToolExposure;
@@ -82,26 +74,15 @@ use crate::tools::registry::ToolRegistry;
 use crate::tools::router::ToolRouter;
 use crate::tools::router::ToolRouterParams;
 use codex_context_fragments::ModelContextBudget;
-use codex_features::Feature;
 use codex_login::AuthManager;
 use codex_mcp::ToolInfo;
-use codex_protocol::config_types::WebSearchMode;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceTool;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
-use codex_protocol::openai_models::ConfigShellToolType;
 use codex_protocol::openai_models::InputModality;
-use codex_protocol::openai_models::ToolMode;
-use codex_protocol::protocol::AskForApproval;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::SubAgentSource;
-use codex_sandboxing::SandboxType;
-use codex_sandboxing::SandboxablePreference;
-use codex_sandboxing::select_initial;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolCall as ExtensionToolCall;
-use codex_tools::ToolEnvironmentMode;
 use codex_tools::ToolExecutor;
 use codex_tools::ToolName;
 use codex_tools::ToolSearchInfo;
@@ -109,9 +90,6 @@ use codex_tools::ToolSpec;
 use codex_tools::can_request_original_image_detail;
 use codex_tools::collect_request_plugin_install_entries;
 use codex_tools::default_namespace_description;
-use codex_tools::request_user_input_available_modes;
-use codex_tools::shell_type_for_model_and_features;
-use codex_utils_path_uri::PathConvention;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -126,7 +104,6 @@ pub(super) const REJECTED_TOOL_WARNING_PREFIX: &str = "Tool registration rejecte
 #[derive(Default)]
 struct PlannedTools {
     runtimes: Vec<RegisteredTool>,
-    hosted_specs: Vec<ToolSpec>,
     warnings: Vec<String>,
 }
 
@@ -196,10 +173,6 @@ impl PlannedTools {
         ));
     }
 
-    fn add_hosted_spec(&mut self, spec: ToolSpec) {
-        self.hosted_specs.push(spec);
-    }
-
     fn add_mcp_runtime(&mut self, handler: McpHandler, exposure: ToolExposure, authority: String) {
         self.runtimes.push(
             RegisteredTool::with_exposure(
@@ -235,11 +208,9 @@ pub(crate) fn build_tool_router(
     mut params: ToolRouterParams<'_>,
     tool_search_handler_cache: &ToolSearchHandlerCache,
 ) -> Result<ToolRouter, String> {
-    params.exposure_identity.windows_shell_guidance = requires_windows_shell_guidance(step_context);
+    params.exposure_identity.environment_ready = step_context.environments.primary().is_some();
     params.exposure_identity.shell_approval_surface =
         shell_approval_surface(step_context.turn.as_ref());
-    params.exposure_identity.native_environment_contract =
-        native_environment_contract(step_context);
     let exposure_identity = params.exposure_identity.clone();
     let tool_suggest_candidates = params.tool_suggest_candidates.clone();
     let (model_visible_specs, registry, warnings, search_sources) =
@@ -279,17 +250,6 @@ fn build_tool_specs_and_registry(
         dynamic_tools,
         exposure_identity,
     } = params;
-    if !namespace_tools_enabled(turn_context)
-        && effective_tool_mode(turn_context) == ToolMode::Direct
-        && dynamic_tools
-            .iter()
-            .any(|tool| matches!(tool, DynamicToolSpec::Namespace(_)))
-    {
-        return Err(format!(
-            "Provider `{}` does not support namespaced dynamic tools; use flat function tools or a provider with namespace support.",
-            turn_context.config.model_provider_id,
-        ));
-    }
     let context = CoreToolPlanContext {
         step_context,
         mcp_tools: mcp_tools.as_deref(),
@@ -303,7 +263,7 @@ fn build_tool_specs_and_registry(
     };
     let mut phases = crate::StartupPhaseLog::start("router_specs");
     let mut planned_tools = PlannedTools::default();
-    add_tool_sources(&context, &mut planned_tools);
+    add_tool_sources(&context, &mut planned_tools)?;
     restrict_worker_tool_exposure(
         turn_context,
         &mut planned_tools.runtimes,
@@ -311,15 +271,8 @@ fn build_tool_specs_and_registry(
     );
     phases.mark("tool_sources");
     promote_deferred_tools(turn_context, &mut planned_tools);
-    apply_direct_model_only_namespace_overrides(turn_context, &mut planned_tools);
     retain_unique_planned_tool_names(&mut planned_tools);
-    // Hosted fallbacks must see the accepted standalone inventory, not a
-    // namespace that will be quarantined before dispatch.
     quarantine_conflicting_namespaces(&mut planned_tools);
-
-    for spec in hosted_model_tool_specs(&context, &planned_tools) {
-        planned_tools.add_hosted_spec(spec);
-    }
 
     apply_namespace_description_budget(&mut planned_tools);
     reserve_generated_control_names(turn_context, &mut planned_tools);
@@ -331,10 +284,7 @@ fn build_tool_specs_and_registry(
     retain_unique_planned_tool_names(&mut planned_tools);
     prepend_code_mode_executors(&context, &mut planned_tools)?;
     phases.mark("code_mode");
-    let (specs, registry, warnings) = build_model_visible_specs_and_registry(
-        turn_context,
-        planned_tools,
-    );
+    let (specs, registry, warnings) = build_model_visible_specs_and_registry(planned_tools);
     phases.mark("registry");
     let search_sources = tool_search.map(|(handler, indexes)| {
         // Reuse the handler's immutable inventory, including on a warm cache
@@ -385,56 +335,15 @@ fn promote_deferred_tools(turn_context: &TurnContext, planned_tools: &mut Planne
     }
 }
 
-fn apply_direct_model_only_namespace_overrides(
-    turn_context: &TurnContext,
-    planned_tools: &mut PlannedTools,
-) {
-    for runtime in &mut planned_tools.runtimes {
-        let configured = runtime
-            .tool_name()
-            .namespace
-            .as_ref()
-            .is_some_and(|namespace| {
-                turn_context
-                    .config
-                    .code_mode
-                    .direct_only_tool_namespaces
-                    .contains(namespace)
-            });
-        match runtime.exposure() {
-            ToolExposure::Direct | ToolExposure::Deferred if configured => {
-                runtime.set_exposure(ToolExposure::DirectModelOnly);
-            }
-            ToolExposure::Direct
-            | ToolExposure::Deferred
-            | ToolExposure::DirectModelOnly
-            | ToolExposure::Compatibility
-            | ToolExposure::Hidden => {}
-        }
-    }
-}
-
 #[instrument(level = "trace", skip_all)]
 fn build_model_visible_specs_and_registry(
-    turn_context: &TurnContext,
     planned_tools: PlannedTools,
 ) -> (Vec<ToolSpec>, ToolRegistry, Vec<String>) {
     let PlannedTools {
         runtimes,
-        hosted_specs,
         mut warnings,
     } = planned_tools;
     let mut seen_tool_names = HashSet::new();
-    let hosted_specs = hosted_specs
-        .into_iter()
-        .filter(|spec| {
-            retain_unique_tool_name(
-                &mut seen_tool_names,
-                ToolName::plain(spec.name()),
-                &mut warnings,
-            )
-        })
-        .collect::<Vec<_>>();
     let runtimes = runtimes
         .into_iter()
         .filter(|runtime| {
@@ -445,24 +354,17 @@ fn build_model_visible_specs_and_registry(
             )
         })
         .collect::<Vec<_>>();
-    let mut specs = Vec::new();
-    for runtime in &runtimes {
-        let tool_name = runtime.tool_name().clone();
-        let exposure = runtime.exposure();
-        if exposure.is_direct() && !is_hidden_by_code_mode_only(turn_context, &tool_name, exposure)
-        {
-            specs.push(runtime.spec().clone());
-        }
-    }
-    specs.extend(hosted_specs);
+    // Code Mode is the only execution route: the model sees only core-owned
+    // top-level controls (`exec`, `wait`, user interaction and agent
+    // coordination). Every other tool is nested.
+    let specs = runtimes
+        .iter()
+        .filter(|runtime| runtime.exposure() == ToolExposure::DirectModelOnly)
+        .map(|runtime| runtime.spec().clone())
+        .collect::<Vec<_>>();
 
     let registry = ToolRegistry::from_unique_registered_tools(runtimes);
-    let model_visible_specs: Vec<_> = merge_into_namespaces(specs)
-        .into_iter()
-        .filter(|spec| {
-            namespace_tools_enabled(turn_context) || !matches!(spec, ToolSpec::Namespace(_))
-        })
-        .collect();
+    let model_visible_specs = merge_into_namespaces(specs);
 
     (model_visible_specs, registry, warnings)
 }
@@ -487,27 +389,19 @@ fn retain_unique_tool_name(
 fn retain_unique_planned_tool_names(planned_tools: &mut PlannedTools) {
     let PlannedTools {
         runtimes,
-        hosted_specs,
         warnings,
     } = planned_tools;
     let mut seen_tool_names = HashSet::new();
-    hosted_specs.retain(|spec| {
-        retain_unique_tool_name(&mut seen_tool_names, ToolName::plain(spec.name()), warnings)
-    });
     runtimes.retain(|runtime| {
         retain_unique_tool_name(&mut seen_tool_names, runtime.tool_name().clone(), warnings)
     });
 }
 
 fn reserve_generated_control_names(turn_context: &TurnContext, planned_tools: &mut PlannedTools) {
-    let mut reserved = HashSet::new();
-    if matches!(
-        effective_tool_mode(turn_context),
-        ToolMode::CodeMode | ToolMode::CodeModeOnly
-    ) {
-        reserved.insert(ToolName::plain(codex_code_mode::PUBLIC_TOOL_NAME));
-        reserved.insert(CodeModeWaitHandler.tool_name());
-    }
+    let mut reserved = HashSet::from([
+        ToolName::plain(codex_code_mode::PUBLIC_TOOL_NAME),
+        CodeModeWaitHandler.tool_name(),
+    ]);
     // Resolve code-mode collisions first: a displaced deferred tool must not
     // cause tool search to capture a contract absent from the final registry.
     let has_searchable_tools = planned_tools.runtimes.iter().any(|tool| {
@@ -533,7 +427,6 @@ fn apply_namespace_description_budget(planned_tools: &mut PlannedTools) {
         .runtimes
         .iter()
         .map(RegisteredTool::spec)
-        .chain(planned_tools.hosted_specs.iter())
     {
         let ToolSpec::Namespace(namespace) = spec else {
             continue;
@@ -570,14 +463,6 @@ fn apply_namespace_description_budget(planned_tools: &mut PlannedTools) {
             namespace.description.clone_from(description);
         }
     }
-    for spec in &mut planned_tools.hosted_specs {
-        let ToolSpec::Namespace(namespace) = spec else {
-            continue;
-        };
-        if let Some(description) = descriptions.get(&namespace.name) {
-            namespace.description.clone_from(description);
-        }
-    }
 }
 
 pub(crate) fn apply_fair_description_budget(descriptions: &mut [String]) {
@@ -608,153 +493,30 @@ pub(crate) fn apply_fair_description_budget(descriptions: &mut [String]) {
     }
 }
 
-#[instrument(level = "trace", skip_all)]
-fn hosted_model_tool_specs(
-    context: &CoreToolPlanContext<'_>,
-    planned_tools: &PlannedTools,
-) -> Vec<ToolSpec> {
-    let turn_context = context.step_context.turn.as_ref();
-    // Hosted tools run at the provider and do not pass worker dispatch authorization.
-    // Responses Lite also accepts only client-executed tool schemas.
-    if matches!(turn_context.session_source, SessionSource::SubAgent(_))
-        || turn_context.model_info.use_responses_lite
-    {
-        return Vec::new();
-    }
-
-    let mut specs = Vec::new();
-    let standalone_web_search_available = standalone_web_search_enabled(turn_context)
-        && planned_tools
-            .runtimes()
-            .iter()
-            .find(|runtime| runtime.tool_name() == &ToolName::namespaced("web", "run"))
-            .is_some_and(|runtime| {
-                matches!(
-                    runtime.exposure(),
-                    ToolExposure::Direct | ToolExposure::Deferred | ToolExposure::DirectModelOnly
-                )
-            });
-    // `Some(Cached/Live/Disabled)` are the options for mode when standalone search is unavailable
-    // and the provider supports hosted search. `None` prevents emitting a hosted search tool.
-    let web_search_mode = (!standalone_web_search_available
-        && turn_context
-            .provider
-            .supports_hosted_web_search(&turn_context.model_info.slug))
-        .then_some(turn_context.config.web_search_mode.value());
-    let web_search_config = web_search_mode
-        .as_ref()
-        .and(turn_context.config.web_search_config.as_ref());
-    if let Some(hosted_web_search_tool) = create_web_search_tool(WebSearchToolOptions {
-        web_search_mode,
-        web_search_config,
-        web_search_tool_type: turn_context.model_info.web_search_tool_type,
-        force_cached_access: turn_context
-            .provider
-            .hosted_web_search_requires_cached_access(),
-    }) {
-        specs.push(hosted_web_search_tool);
-    }
-    specs
-}
-
 pub(crate) fn search_tool_enabled(turn_context: &TurnContext) -> bool {
-    turn_context.model_info.supports_search_tool && namespace_tools_enabled(turn_context)
+    turn_context.model_info.supports_search_tool
 }
 
-pub(crate) fn tool_suggest_enabled(turn_context: &TurnContext) -> bool {
-    let features = turn_context.config.features.get();
-    features.enabled(Feature::ToolSuggest)
-        && features.enabled(Feature::Apps)
-        && features.enabled(Feature::Plugins)
-}
-
-fn namespace_tools_enabled(turn_context: &TurnContext) -> bool {
-    turn_context.provider.capabilities().namespace_tools
-}
-
-
-fn collab_tools_enabled(turn_context: &TurnContext) -> bool {
-    // Generic delegation requires durable task coordination, including history
-    // forks. Do not advertise it for a session that forbids persistence.
-    if turn_context.config.ephemeral {
-        return false;
-    }
-    // Bulk workers carry a report tag rather than structured ThreadSpawn
-    // ancestry. Do not let them reset nesting depth or the child namespace.
-    if matches!(&turn_context.session_source, SessionSource::SubAgent(SubAgentSource::Other(label)) if label.starts_with("agent_job:")) {
-        return false;
-    }
-    turn_context.multi_agent_version != MultiAgentVersion::Disabled
-}
 
 pub(crate) fn active_collaboration_namespace(
     turn_context: &TurnContext,
     agent_surface_stage: AgentSurfaceStage,
 ) -> Option<&str> {
-    if agent_surface_stage == AgentSurfaceStage::Prohibited || !collab_tools_enabled(turn_context) {
+    if agent_surface_stage == AgentSurfaceStage::Prohibited {
         return None;
     }
-
-    match turn_context.multi_agent_version {
-        MultiAgentVersion::Disabled => None,
-        MultiAgentVersion::V1 | MultiAgentVersion::V2 if namespace_tools_enabled(turn_context) => {
-            turn_context.config.multi_agent_v2.tool_namespace.as_deref()
-        }
-        MultiAgentVersion::V1 | MultiAgentVersion::V2 => None,
-    }
+    turn_context.config.multi_agent_v2.tool_namespace.as_deref()
 }
 
-fn agent_jobs_tools_enabled(context: &CoreToolPlanContext<'_>) -> bool {
-    let turn_context = context.step_context.turn.as_ref();
-    !turn_context.config.ephemeral
-        && turn_context.config.features.enabled(Feature::SpawnCsv)
-        && turn_context.multi_agent_version != MultiAgentVersion::Disabled
-        && (collab_tools_enabled(turn_context)
-            || matches!(&turn_context.session_source, SessionSource::SubAgent(SubAgentSource::Other(label)) if label.starts_with("agent_job:")))
-        && context
-            .step_context
-            .environments
-            .single_local_environment()
-            .is_some()
-}
-
-fn agent_jobs_worker_tools_enabled(context: &CoreToolPlanContext<'_>) -> bool {
-    let turn_context = context.step_context.turn.as_ref();
-    agent_jobs_tools_enabled(context)
-        && matches!(
-            &turn_context.session_source,
-            SessionSource::SubAgent(SubAgentSource::Other(label))
-                if label.starts_with("agent_job:")
-        )
-}
-
-fn image_generation_runtime_enabled(turn_context: &TurnContext) -> bool {
-    (turn_context
-        .provider
-        .info()
-        .uses_openai_actor_authorization()
-        || (turn_context.provider.info().requires_openai_auth
-            && turn_context
-                .auth_manager
-                .as_deref()
-                .is_some_and(AuthManager::current_auth_uses_codex_backend)))
-        && turn_context.provider.capabilities().image_generation
+fn standalone_image_generation_model_visible(turn_context: &TurnContext) -> bool {
+    turn_context
+        .auth_manager
+        .as_deref()
+        .is_some_and(AuthManager::has_auth)
         && turn_context
             .model_info
             .input_modalities
             .contains(&InputModality::Image)
-}
-
-fn standalone_image_generation_model_visible(turn_context: &TurnContext) -> bool {
-    if !image_generation_runtime_enabled(turn_context) || !namespace_tools_enabled(turn_context) {
-        return false;
-    }
-
-    turn_context
-        .config
-        .features
-        .get()
-        .enabled(Feature::ImageGeneration)
 }
 
 fn wait_agent_timeout_options(turn_context: &TurnContext) -> WaitAgentTimeoutOptions {
@@ -763,30 +525,6 @@ fn wait_agent_timeout_options(turn_context: &TurnContext) -> WaitAgentTimeoutOpt
         min_timeout_ms: turn_context.config.multi_agent_v2.min_wait_timeout_ms,
         max_timeout_ms: turn_context.config.multi_agent_v2.max_wait_timeout_ms,
     }
-}
-
-pub(crate) fn is_hidden_by_code_mode_only(
-    turn_context: &TurnContext,
-    tool_name: &ToolName,
-    exposure: ToolExposure,
-) -> bool {
-    let tool_mode = effective_tool_mode(turn_context);
-    tool_mode == ToolMode::CodeModeOnly
-        && exposure != ToolExposure::DirectModelOnly
-        && !is_excluded_from_code_mode(turn_context, tool_name)
-        && codex_code_mode::is_code_mode_nested_tool(&codex_tools::code_mode_name_for_tool_name(
-            tool_name,
-        ))
-}
-
-fn is_excluded_from_code_mode(turn_context: &TurnContext, tool_name: &ToolName) -> bool {
-    tool_name.namespace.as_ref().is_some_and(|namespace| {
-        turn_context
-            .config
-            .code_mode
-            .excluded_tool_namespaces
-            .contains(namespace)
-    })
 }
 
 /// The request manifest and the nested catalog need both hashes of every tool, and
@@ -807,28 +545,19 @@ fn warm_tool_contract_hashes(executors: &[RegisteredTool]) {
 
 fn build_code_mode_executors(
     turn_context: &TurnContext,
-    explicit_environment_addressing: bool,
     scoped_read_only_assignment: bool,
     executors: &[RegisteredTool],
 ) -> Result<Vec<Arc<dyn CoreToolRuntime>>, String> {
-    let tool_mode = effective_tool_mode(turn_context);
-    if !matches!(tool_mode, ToolMode::CodeMode | ToolMode::CodeModeOnly) {
-        return Ok(vec![]);
-    }
-
     let mut code_mode_nested_tool_specs = Vec::new();
     let mut deferred_code_mode_nested_tool_specs = Vec::new();
     let mut eager_nested_tool_definitions = Vec::new();
-    let read_task_eager_only = tool_mode == ToolMode::CodeModeOnly && scoped_read_only_assignment;
+    let read_task_eager_only = scoped_read_only_assignment;
     let mut direct_only_tool_names = Vec::new();
-    let mut has_deferred_tools = false;
     let mut has_nested_apply_patch = false;
     let mut has_nested_list_files = false;
-    let mut has_nested_file_inspection = false;
     let mut lazy_builtin_tool_names = Vec::new();
     let mut canonical_input_schemas = HashMap::new();
     let mut effective_contract_revisions = HashMap::new();
-    let deferred_tools_guidance_enabled = search_tool_enabled(turn_context);
     let mut phases = crate::StartupPhaseLog::start("router_code_mode");
     warm_tool_contract_hashes(executors);
     phases.mark("contract_hashes");
@@ -843,11 +572,6 @@ fn build_code_mode_executors(
             continue;
         }
 
-        if is_excluded_from_code_mode(turn_context, executor.tool_name()) {
-            direct_only_tool_names.push(executor.tool_name().to_string());
-            continue;
-        }
-
         let mut spec = executor.spec().clone();
         if let Some(schema) = executor.effective_input_schema() {
             canonical_input_schemas.insert(executor.tool_name().clone(), schema.clone());
@@ -857,10 +581,8 @@ fn build_code_mode_executors(
             executor.effective_contract_revision().to_owned(),
         );
         has_nested_apply_patch |= executor.tool_name() == &ToolName::plain("apply_patch");
-        has_nested_list_files |= executor.authorization_class() != TypedToolClass::DynamicExternal
-            && executor.tool_name() == &ToolName::plain("list_files");
-        has_nested_file_inspection |= executor.authorization_class() == TypedToolClass::ReadSearch
-            && executor.tool_name() == &ToolName::plain("inspect_files");
+        has_nested_list_files |= executor.tool_name() == &ToolName::plain("inspect_files")
+            && executor.runtime().operation_routes().contains_key("list");
         if executor.authorization_class() != TypedToolClass::DynamicExternal
             && executor.tool_name().name == "read_file"
             && let ToolSpec::Function(tool) = &mut spec
@@ -876,16 +598,11 @@ fn build_code_mode_executors(
             }
         }
 
-        if matches!(exposure, ToolExposure::Deferred | ToolExposure::Compatibility) {
-            if exposure == ToolExposure::Deferred && deferred_tools_guidance_enabled {
-                has_deferred_tools = true;
-            }
+        if exposure == ToolExposure::Deferred {
             deferred_code_mode_nested_tool_specs.push(spec);
         } else {
             // Keep frequently used built-in contracts eager to avoid discovery
-            // round trips for execution, recovery, editing, and planning.
-            // Keep descriptions and argument
-            // schemas once when the same tool is also exposed directly. MCP,
+            // round trips for execution, recovery, editing, and planning. MCP,
             // plugin, extension, and other dynamic-external tools remain discoverable at runtime but
             // keep their schemas lazy to avoid rebuilding the prompt around
             // an external inventory that can change between turns.
@@ -893,8 +610,6 @@ fn build_code_mode_executors(
                 && matches!(
                     executor.tool_name().name.as_str(),
                     "exec_command"
-                        | "shell_command"
-                        | "write_stdin"
                         | "apply_patch"
                         | "read_file"
                         | "read_tool_output"
@@ -903,22 +618,13 @@ fn build_code_mode_executors(
                 )
                 && let Some(mut definition) = codex_tools::code_mode_tool_definition_for_spec(&spec)
             {
-                if !is_hidden_by_code_mode_only(turn_context, executor.tool_name(), exposure)
-                    && matches!(&spec, ToolSpec::Function(_) | ToolSpec::Freeform(_))
-                {
-                    definition.description = "".into();
-                    // The direct schema already describes these arguments. This
-                    // is only the eager prompt projection: registration and
-                    // resolve_tool retain the complete callable contract.
-                    definition.input_schema = None;
-                }
                 // Detailed result contracts are available through resolve_tool.
                 // Eager descriptions retain lifecycle/recovery semantics; do not
                 // replay the large transport union on every model generation.
                 // Command results get one compact named shape instead: with an
                 // `unknown` result, cells reconstruct these fields every turn.
                 definition.output_schema =
-                    matches!(&*definition.name, "exec_command" | "write_stdin")
+                    (definition.name == "exec_command")
                         .then(crate::tools::handlers::shell_spec::unified_exec_eager_output_schema);
                 // Eager prompt projection only: registration and resolve_tool keep
                 // the full contract, and the handlers still decode these fields.
@@ -926,24 +632,13 @@ fn build_code_mode_executors(
                 // update_plan names `superseded` and `scope_change_refs` when they apply.
                 let withdrawn: &[&str] = match &*definition.name {
                     "read_file" => &[
-                        "file_path",
-                        "offset",
-                        "limit",
                         "encoding",
                         "if_file_revision",
                         "resume_filter",
                         "revision",
                     ],
-                    // Legacy line forms stay decodable; selectors are the advertised mode.
-                    "read_tool_output" => &[
-                        "audit_only",
-                        "cell_recovery",
-                        "source_thread_id",
-                        "start_line",
-                        "end_line",
-                        "ranges",
-                    ],
-                    "exec_command" => &["login", "tty", "stall_timeout_ms", "shell"],
+                    "read_tool_output" => &["audit_only", "cell_recovery", "source_thread_id"],
+                    "exec_command" => &["login", "tty", "stall_timeout_ms"],
                     "update_plan" => &[
                         "inventory",
                         "measurements",
@@ -985,10 +680,6 @@ fn build_code_mode_executors(
                         }
                         for field in withdrawn {
                             properties.remove(*field);
-                        }
-                        // Only explicit addressing gives this field a choice to make.
-                        if &*definition.name == "read_file" && !explicit_environment_addressing {
-                            properties.remove("environment_id");
                         }
                     }
                     // Argument alternatives (such as update_plan's action choices)
@@ -1045,33 +736,21 @@ fn build_code_mode_executors(
                         keep_first_description_sentences(schema);
                     }
                 }
-                let hidden_description = definition.description.is_empty();
                 if definition.name == "apply_patch" {
-                    let needs_environment =
-                        definition.description.contains("*** Environment ID: <id>");
-                    definition.description = if hidden_description {
-                        "Nested apply_patch is available: await tools.apply_patch(patchText). Result: {success, operation_id, outcome, text, changes, changes_exact, environment_id, diagnostics, tool_failure?, retry?}; outcome is committed/unchanged/failed/unknown, independently of success; multi_file_atomic is false. changes[].write_receipt hashes exact committed bytes, not current freshness; a rejected patch returns success:false instead of throwing.".to_string()
-                    } else if needs_environment {
-                        format!("{}\nFor ordinary hunks, put `*** Environment ID: <id>` after `*** Begin Patch` and the optional Operation ID header; it is required when multiple environments are available. Omit it for `*** Retry Patch:`; the retained receipt supplies the original scope.", codex_prompts::APPLY_PATCH_EAGER_INSTRUCTIONS.trim_end())
-                    } else {
-                        codex_prompts::APPLY_PATCH_EAGER_INSTRUCTIONS.trim_end().to_string()
-                    }
-                    .into();
-                } else if definition.name == "exec_command" && !hidden_description {
+                    definition.description = codex_prompts::APPLY_PATCH_EAGER_INSTRUCTIONS.trim_end().into();
+                } else if definition.name == "exec_command" {
                     definition.description = crate::tools::handlers::shell_spec::eager_exec_command_description(
                         definition.description.contains("Windows safety rules"),
                     )
                     .into();
-                } else if definition.name == "read_tool_output" && !hidden_description {
+                } else if definition.name == "read_tool_output" {
                     definition.description =
                         crate::tools::handlers::read_tool_output_spec::EAGER_READ_TOOL_OUTPUT_DESCRIPTION.into();
-                } else if definition.name == "read_file" && !hidden_description {
+                } else if definition.name == "read_file" {
                     definition.description =
                         crate::tools::handlers::read_file::eager_read_file_description().into();
-                } else if definition.name == "update_plan" && !hidden_description {
-                    definition.description = "Update a progress checklist or pin task requirements. Unavailable in Plan mode. Use exactly one non-null plan, set, or nonempty pin; at most one checklist step may be in_progress. To resolve against stored rows without a checklist action, pass nonempty resolve and exact current expected_revision only. Checklist statuses are not proof of task correctness. For inventory (including native or worker proof), report_blocked, measurements, or scope changes, use resolve_tool(\"update_plan\").description.".into();
-                } else if definition.name == "read_file" {
-                    definition.description = "Result fields: path, retained_bytes, complete, file_complete, retained_artifact_complete, results. Snapshot reads add total_lines, source_sha256, canonical_bytes and optional artifact_id, continuation, page_selectors, snapshot_error, canonical_sha256 (decoded UTF-16 snapshot identity; join recovery pages on it when present), unchanged; live byte pages instead add read_mode:byte_ranges, file_bytes, file_revision and, when incomplete, range_recovery. Each results[] item has selector, status, complete and text, value or data_hex/data_base64 (search hydrated_ranges), with recovery fields when incomplete.".into();
+                } else if definition.name == "update_plan" {
+                    definition.description = "Update a progress checklist or pin task requirements. Use exactly one non-null plan, set, or nonempty pin; at most one checklist step may be in_progress. To resolve against stored rows without a checklist action, pass nonempty resolve and exact current expected_revision only. Checklist statuses are not proof of task correctness. For inventory (including native or worker proof), report_blocked, measurements, or scope changes, use resolve_tool(\"update_plan\").description.".into();
                 }
                 if read_task_eager_only
                     && !matches!(&*definition.name, "read_file" | "read_tool_output")
@@ -1082,8 +761,7 @@ fn build_code_mode_executors(
                 } else {
                     eager_nested_tool_definitions.push(definition);
                 }
-            } else if tool_mode == ToolMode::CodeModeOnly
-                && executor.authorization_class() != TypedToolClass::DynamicExternal
+            } else if executor.authorization_class() != TypedToolClass::DynamicExternal
                 && executor.tool_name().namespace.is_none()
             {
                 // Callable, but otherwise named nowhere the model can see.
@@ -1104,19 +782,12 @@ fn build_code_mode_executors(
         )]
     };
     if !has_nested_apply_patch {
-        eager_nested_tool_descriptions.push("Nested apply_patch is unavailable in this session; use its direct interface only if advertised.".to_string());
+        eager_nested_tool_descriptions.push("Nested apply_patch is unavailable in this session.".to_string());
     }
-    // The standalone listing guide is also an eager contract.
     if has_nested_list_files && !read_task_eager_only {
-        let guide = "- `await tools.list_files({path, include?, exclude?, exclude_directories?, include_hidden?, include_ignored?, include_metadata?, summary_only?, max_depth?, max_entries?})`: include/exclude/exclude_directories are arrays of case-sensitive basename patterns, never booleans. Default depth 8 and 2000 entries; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind}], truncated, complete}`; check completeness and per-path errors. summary_only:true aggregates counts and bytes. For root-relative patterns or other options, resolve_tool(\"list_files\") gives only this operation's full contract; do not dump the whole inspect_files union.".to_string();
-        let guide = if has_nested_file_inspection {
-            guide
-                .replacen("await tools.list_files(", "await tools.inspect_files({operation:\"list\", arguments:", 1)
-                .replacen("max_entries?})`", "max_entries?}})`", 1)
-        } else {
-            guide
-        };
-        eager_nested_tool_descriptions.push(guide);
+        eager_nested_tool_descriptions.push(
+            r#"- `await tools.inspect_files({operation:"list", arguments:{path, include?, exclude?, exclude_directories?, include_hidden?, include_ignored?, include_metadata?, summary_only?, max_depth?, max_entries?}})`: include/exclude/exclude_directories are arrays of case-sensitive basename patterns, never booleans. Default depth 8 and 2000 entries; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind}], truncated, complete}`; check completeness and per-path errors. summary_only:true aggregates counts and bytes. For root-relative patterns and other options, resolve_tool("inspect_files") gives the full contract."#.to_string(),
+        );
     }
     if !lazy_builtin_tool_names.is_empty() {
         // Names only: built-ins keep this line stable when external inventories change.
@@ -1127,12 +798,7 @@ fn build_code_mode_executors(
             lazy_builtin_tool_names
                 .iter()
                 .map(|name| match name.as_str() {
-                    // Read as task or validation status, it was called without
-                    // paths after failed checks (audit 2026-10-22 #29).
-                    "read_status" => "read_status (read-history coverage for given paths)",
-                    // Listed alone it read as the process tool, and cells printed its union
-                    // contract to do what exec_command already describes for one process.
-                    "manage_process" => "manage_process (process groups; for one, tools.write_stdin)",
+                    "manage_process" => "manage_process (interact with one owned process or wait for a group)",
                     name => name,
                 })
                 .collect::<Vec<_>>()
@@ -1144,10 +810,7 @@ fn build_code_mode_executors(
         .chain(&deferred_code_mode_nested_tool_specs)
         .any(|spec| matches!(spec, ToolSpec::Function(tool) if tool.name == "exec_command"));
     let mut code_mode_tool = create_code_mode_tool(
-        tool_mode == ToolMode::CodeModeOnly,
-        turn_context.config.features.enabled(Feature::Kd4Runtime),
         has_nested_exec_command,
-        has_deferred_tools,
         &direct_only_tool_names,
         &eager_nested_tool_descriptions,
     );
@@ -1301,13 +964,8 @@ fn merge_into_namespaces(specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
 }
 
 fn quarantine_conflicting_namespaces(planned: &mut PlannedTools) {
-    let conflicts = conflicting_namespace_metadata(
-        planned
-            .runtimes
-            .iter()
-            .map(RegisteredTool::spec)
-            .chain(planned.hosted_specs.iter()),
-    );
+    let conflicts =
+        conflicting_namespace_metadata(planned.runtimes.iter().map(RegisteredTool::spec));
     for name in &conflicts {
         planned.warnings.push(format!(
             "Namespace `{name}` was not loaded: conflicting descriptions."
@@ -1316,7 +974,6 @@ fn quarantine_conflicting_namespaces(planned: &mut PlannedTools) {
     let allowed =
         |spec: &ToolSpec| !matches!(spec, ToolSpec::Namespace(ns) if conflicts.contains(&ns.name));
     planned.runtimes.retain(|runtime| allowed(runtime.spec()));
-    planned.hosted_specs.retain(allowed);
 }
 
 fn conflicting_namespace_metadata<'a>(
@@ -1361,15 +1018,15 @@ fn restrict_worker_tool_exposure(
         } else if !patch_exposed && tool.tool_name().name == "apply_patch" {
             // A worker that authorization always refuses for apply_patch does not
             // advertise it; the runtime stays registered for the typed refusal.
-            tool.set_exposure(ToolExposure::Compatibility);
+            tool.set_exposure(ToolExposure::Hidden);
         }
     }
 }
 
 #[instrument(level = "trace", skip_all)]
-fn add_tool_sources(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) {
-    add_shell_tools(context, planned_tools);
-    if !requires_windows_shell_guidance(context.step_context) {
+fn add_tool_sources(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) -> Result<(), String> {
+    add_unified_exec_tools(context, planned_tools);
+    if !cfg!(windows) {
         for runtime in &mut planned_tools.runtimes {
             crate::tools::handlers::shell_spec::omit_windows_shell_guidance(runtime.spec_mut());
         }
@@ -1377,8 +1034,7 @@ fn add_tool_sources(context: &CoreToolPlanContext<'_>, planned_tools: &mut Plann
     add_mcp_resource_tools(context, planned_tools);
     add_core_utility_tools(context, planned_tools);
     add_collaboration_tools(context, planned_tools);
-    // Group only eligible operations: hiding a compatibility target after its
-    // group was built would leave an invalid Code Mode routing reference.
+    // Only operations available under the worker's authority enter its groups.
     restrict_worker_tool_exposure(
         context.step_context.turn.as_ref(),
         &mut planned_tools.runtimes,
@@ -1387,187 +1043,51 @@ fn add_tool_sources(context: &CoreToolPlanContext<'_>, planned_tools: &mut Plann
     crate::tools::handlers::native_tools::consolidate_native_tools(
         &mut planned_tools.runtimes,
         search_tool_enabled(context.step_context.turn.as_ref()),
-    );
-    let flat_mcp_tools = !use_mcp_namespaces(context.step_context.turn.as_ref());
-    if !flat_mcp_tools {
-        add_mcp_runtime_tools(context, planned_tools);
-    }
+    )?;
+    add_mcp_runtime_tools(context, planned_tools);
     add_extension_tools(context, planned_tools);
     add_dynamic_tools(context, planned_tools);
-    if flat_mcp_tools {
-        // Existing registry deduplication must give native/extension/dynamic
-        // plain names priority over newly flattened MCP aliases.
-        add_mcp_runtime_tools(context, planned_tools);
-    }
+    Ok(())
 }
 
-/// The approval-derived inputs of the shell tool schemas: inline sandbox
-/// approval and exec permission approvals. The policy can change between turns
-/// without changing the turn `Config`, so the router identity carries it.
-pub(crate) fn shell_approval_surface(turn_context: &TurnContext) -> (bool, bool) {
-    let policy = turn_context.approval_policy.value();
-    (
-        allows_inline_sandbox_approval(policy),
-        turn_context
-            .config
-            .features
-            .get()
-            .enabled(Feature::ExecPermissionApprovals)
-            && !matches!(policy, AskForApproval::Never),
-    )
-}
-
-pub(crate) fn requires_windows_shell_guidance(step_context: &StepContext) -> bool {
-    let environments = &step_context.environments.turn_environments;
-    environments.is_empty()
-        || environments.iter().any(|environment| {
-            environment.cwd().infer_path_convention() != Some(PathConvention::Posix)
-        })
-}
-
-fn standalone_web_search_enabled(turn_context: &TurnContext) -> bool {
-    namespace_tools_enabled(turn_context) && turn_context.model_info.use_responses_lite
-}
-
-fn tool_environment_mode(step_context: &StepContext) -> ToolEnvironmentMode {
-    let environments = &step_context.environments;
-    if environments.turn_environments.is_empty() {
-        return ToolEnvironmentMode::None;
-    }
-    // Readiness controls tool availability, but selection controls addressing.
-    // A failed/starting primary still owns implicit dispatch; a ready secondary
-    // must retain the environment_id parameter rather than appear to be primary.
-    ToolEnvironmentMode::from_count(
-        environments.turn_environments.len() + environments.starting.len(),
-    )
-}
-
-pub(crate) fn native_environment_contract(
-    step_context: &StepContext,
-) -> crate::tools::exposure::NativeEnvironmentContract {
-    crate::tools::exposure::NativeEnvironmentContract {
-        explicit_addressing: matches!(
-            tool_environment_mode(step_context),
-            ToolEnvironmentMode::Multiple
-        ),
-        primary_foreign_cwd: primary_environment_uses_foreign_cwd(step_context),
-        single_local: step_context
-            .environments
-            .single_local_environment()
-            .is_some(),
-    }
-}
-
-fn primary_environment_uses_foreign_cwd(step_context: &StepContext) -> bool {
-    step_context
-        .environments
-        .primary()
-        .is_some_and(|environment| {
-            environment.cwd().to_abs_path().is_err()
-                || environment.cwd().infer_path_convention() != Some(PathConvention::native())
-        })
-}
-
-fn primary_environment_supports_exec_command(step_context: &StepContext) -> bool {
-    if !primary_environment_uses_foreign_cwd(step_context) {
-        return true;
-    }
-
-    let turn_context = step_context.turn.as_ref();
-    select_initial(
-        &turn_context.file_system_sandbox_policy(),
-        turn_context.network_sandbox_policy(),
-        SandboxablePreference::Auto,
-        turn_context.windows_sandbox_level,
-        false,
-    ) == SandboxType::None
+/// The current approval policy determines whether command approval hints are advertised.
+pub(crate) fn shell_approval_surface(turn_context: &TurnContext) -> bool {
+    allows_inline_sandbox_approval(turn_context.approval_policy.value())
 }
 
 #[instrument(level = "trace", skip_all)]
-fn add_shell_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) {
+fn add_unified_exec_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) {
     let turn_context = context.step_context.turn.as_ref();
-    let features = turn_context.config.features.get();
-    let environment_mode = tool_environment_mode(context.step_context);
-    if !environment_mode.has_environment() {
+    if context.step_context.environments.primary().is_none() {
         return;
     }
 
-    let allow_login_shell = turn_context.config.permissions.allow_login_shell;
-    let (allow_escalated_sandbox_permissions, exec_permission_approvals_enabled) =
-        shell_approval_surface(turn_context);
-    let include_environment_id = matches!(environment_mode, ToolEnvironmentMode::Multiple);
-    let forward_shell_to_unified_exec = primary_environment_uses_foreign_cwd(context.step_context)
-        || context.step_context.environments.primary()
-            .is_some_and(|environment| environment.environment.is_remote());
-    let shell_command_options = ShellCommandHandlerOptions {
-        forward_to_unified_exec: forward_shell_to_unified_exec,
-        allow_login_shell,
-        allow_escalated_sandbox_permissions,
-        exec_permission_approvals_enabled,
-    };
-    match shell_type_for_model_and_features(&turn_context.model_info, features) {
-        ConfigShellToolType::UnifiedExec => {
-            if primary_environment_supports_exec_command(context.step_context) {
-                planned_tools.add_with_authorization_class(
-                    ExecCommandHandler::new(ExecCommandHandlerOptions {
-                        allow_login_shell,
-                        allow_escalated_sandbox_permissions,
-                        exec_permission_approvals_enabled,
-                        include_environment_id,
-                        include_shell_parameter: true,
-                    }),
-                    TypedToolClass::Shell,
-                );
-                planned_tools.add_with_exposure_and_authorization_class(
-                    CargoWorkspaceHandler,
-                    if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
-                    TypedToolClass::Shell,
-                );
-            }
-            planned_tools.add_with_authorization_class(
-                WriteStdinHandler::new(turn_context.config.background_terminal_max_timeout),
-                TypedToolClass::Shell,
-            );
-            planned_tools.add_with_authorization_class(
-                crate::tools::handlers::WaitProcessesHandler::new(
-                    turn_context.config.background_terminal_max_timeout,
-                ),
-                TypedToolClass::Shell,
-            );
-
-            // Keep the legacy shell tool registered while unified exec is
-            // model-visible. Persisted and delegated calls may still target
-            // the legacy tool name even though new model turns must not see it.
-            planned_tools.add_with_exposure_and_authorization_class(
-                ShellCommandHandler::new(shell_command_options),
-                ToolExposure::Hidden,
-                TypedToolClass::Shell,
-            );
-        }
-        ConfigShellToolType::Disabled => {}
-        ConfigShellToolType::Default
-        | ConfigShellToolType::Local
-        | ConfigShellToolType::ShellCommand => {
-            planned_tools.add_with_authorization_class(
-                ShellCommandHandler::new(shell_command_options),
-                TypedToolClass::Shell,
-            );
-            // Remote/foreign-cwd legacy calls use the selected executor and can
-            // return a live session; retain its existing polling consumer.
-            if forward_shell_to_unified_exec {
-                planned_tools.add_with_authorization_class(
-                    WriteStdinHandler::new(turn_context.config.background_terminal_max_timeout),
-                    TypedToolClass::Shell,
-                );
-                planned_tools.add_with_authorization_class(
-                    crate::tools::handlers::WaitProcessesHandler::new(
-                        turn_context.config.background_terminal_max_timeout,
-                    ),
-                    TypedToolClass::Shell,
-                );
-            }
-        }
-    }
+    let allow_escalated_sandbox_permissions = shell_approval_surface(turn_context);
+    planned_tools.add_with_authorization_class(
+        ExecCommandHandler::new(ExecCommandHandlerOptions {
+            allow_login_shell: turn_context.config.permissions.allow_login_shell,
+            allow_escalated_sandbox_permissions,
+        }),
+        TypedToolClass::Shell,
+    );
+    planned_tools.add_with_exposure_and_authorization_class(
+        CargoWorkspaceHandler,
+        if search_tool_enabled(turn_context) {
+            ToolExposure::Deferred
+        } else {
+            ToolExposure::Direct
+        },
+        TypedToolClass::Shell,
+    );
+    let terminal_timeout = turn_context.config.background_terminal_max_timeout;
+    planned_tools.add_with_authorization_class(
+        WriteStdinHandler::new(terminal_timeout),
+        TypedToolClass::Shell,
+    );
+    planned_tools.add_with_authorization_class(
+        crate::tools::handlers::WaitProcessesHandler::new(terminal_timeout),
+        TypedToolClass::Shell,
+    );
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -1584,11 +1104,6 @@ fn add_mcp_resource_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
             TypedToolClass::DynamicExternal,
         );
         planned_tools.add_with_exposure_and_authorization_class(
-            ListMcpResourceTemplatesHandler,
-            ToolExposure::Compatibility,
-            TypedToolClass::DynamicExternal,
-        );
-        planned_tools.add_with_exposure_and_authorization_class(
             ReadMcpResourceHandler,
             exposure,
             TypedToolClass::DynamicExternal,
@@ -1599,8 +1114,8 @@ fn add_mcp_resource_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
 #[instrument(level = "trace", skip_all)]
 fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) {
     let turn_context = context.step_context.turn.as_ref();
-    let features = turn_context.config.features.get();
-    let environment_mode = tool_environment_mode(context.step_context);
+    let environments = &context.step_context.environments;
+    let local_ready = environments.primary().is_some();
     planned_tools.add_with_authorization_class(ReadToolOutputHandler, TypedToolClass::ReadSearch);
     planned_tools.add_with_exposure_and_authorization_class(
         CompareArtifactsHandler,
@@ -1615,13 +1130,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
     // Host skill locators remain readable even when no execution environment exists.
     // The handler still requires an environment for ordinary filesystem paths.
     planned_tools.add_with_authorization_class(ReadFileHandler, TypedToolClass::ReadSearch);
-    if !context
-        .step_context
-        .environments
-        .turn_environments
-        .is_empty()
-        || !context.step_context.environments.starting.is_empty()
-    {
+    if local_ready || environments.starting().is_some() {
         planned_tools.add_with_exposure_and_authorization_class(
             LookupExecutableHandler,
             if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
@@ -1656,42 +1165,18 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
             crate::tools::handlers::ReadStatusHandler,
             TypedToolClass::ReadSearch,
         );
-        // The handler refuses remote filesystems; do not advertise a tool
-        // that every call in this session would reject.
-        let environments = &context.step_context.environments;
-        if environments
-            .turn_environments
-            .iter()
-            .any(|environment| !environment.environment.is_remote())
-            || environments
-                .starting
-                .iter()
-                .any(|environment| !environment.is_remote())
-        {
-            planned_tools.add_with_exposure_and_authorization_class(
-                crate::tools::handlers::WaitForFileHandler,
-                if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
-                TypedToolClass::ReadSearch,
-            );
-        }
+        planned_tools.add_with_exposure_and_authorization_class(
+            crate::tools::handlers::WaitForFileHandler,
+            if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+            TypedToolClass::ReadSearch,
+        );
     }
-    if !context
-        .step_context
-        .environments
-        .turn_environments
-        .is_empty()
-    {
+    if local_ready {
         planned_tools.add_with_authorization_class(ListFilesHandler, TypedToolClass::ReadSearch);
-        // Native Git tools refuse remote and restricted-read environments.
+        // Native Git tools require full disk read access.
         if turn_context
             .file_system_sandbox_policy()
             .has_full_disk_read_access()
-            && context
-                .step_context
-                .environments
-                .turn_environments
-                .iter()
-                .any(|environment| !environment.environment.is_remote())
         {
             if codex_install_context::InstallContext::current().trusted_bundled_rg().is_some() {
                 planned_tools.add_with_authorization_class(
@@ -1699,21 +1184,11 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
                     TypedToolClass::ReadSearch,
                 );
             }
-            for range in [false, true] {
-                planned_tools.add_with_exposure_and_authorization_class(
-                    crate::tools::handlers::GitInspectionHandler { range },
-                    // One advertised capability; exact legacy calls retain
-                    // their complete native and Code Mode runtime contract.
-                    if range {
-                        ToolExposure::Compatibility
-                    } else if search_tool_enabled(turn_context) {
-                        ToolExposure::Deferred
-                    } else {
-                        ToolExposure::Direct
-                    },
-                    TypedToolClass::ReadSearch,
-                );
-            }
+            planned_tools.add_with_exposure_and_authorization_class(
+                crate::tools::handlers::GitInspectionHandler,
+                if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+                TypedToolClass::ReadSearch,
+            );
             planned_tools.add_with_exposure_and_authorization_class(
                 crate::tools::handlers::GitStatusHandler,
                 if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
@@ -1754,28 +1229,21 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
         planned_tools.add_with_authorization_class(DeclareTurnScopeHandler, TypedToolClass::OwnTask);
     }
 
-    // Mode restrictions belong in dispatch, not in the cached tool schema.
     planned_tools.add_with_authorization_class(
         PlanHandler,
         TypedToolClass::OwnTask,
     );
 
-    if features.enabled(Feature::DeferredExecutor)
-        && !context.step_context.environments.starting.is_empty()
-    {
+    if environments.starting().is_some() {
         planned_tools.add_with_authorization_class(
             WaitForEnvironmentHandler,
             TypedToolClass::CodeModeControl,
         );
     }
 
-    if turn_context.config.experimental_request_user_input_enabled
-        && context.exposure_identity.request_user_input_eligible
-    {
+    if context.exposure_identity.request_user_input_eligible {
         planned_tools.add_with_exposure_and_authorization_class(
-            RequestUserInputHandler {
-                available_modes: request_user_input_available_modes(features),
-            },
+            RequestUserInputHandler,
             ToolExposure::DirectModelOnly,
             TypedToolClass::OwnTask,
         );
@@ -1789,8 +1257,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
     } else {
         ToolExposure::Direct
     };
-    if tool_suggest_enabled(turn_context)
-        && let Some(candidates) = context
+    if let Some(candidates) = context
             .tool_suggest_candidates
             .filter(|candidates| !candidates.tools.is_empty())
     {
@@ -1808,7 +1275,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
             plugin_install_exposure,
             TypedToolClass::DynamicExternal,
         );
-    } else if tool_suggest_enabled(turn_context) && context.tool_suggest_candidates.is_none() {
+    } else if context.tool_suggest_candidates.is_none() {
         planned_tools.add_with_exposure_and_authorization_class(
             ListAvailablePluginsToInstallHandler::on_demand(),
             plugin_install_exposure,
@@ -1821,29 +1288,26 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
         );
     }
 
-    if environment_mode.has_environment() && turn_context.model_info.apply_patch_tool_type.is_some()
-    {
-        let include_environment_id = matches!(environment_mode, ToolEnvironmentMode::Multiple);
+    // The sole native patch entrypoint is runtime-owned, not catalog-selected.
+    if local_ready {
         planned_tools.add_with_authorization_class(
-            ApplyPatchHandler::new(include_environment_id),
+            ApplyPatchHandler,
             TypedToolClass::StructuredEdit,
         );
     }
 
 
-    if environment_mode.has_environment()
+    if local_ready
         && turn_context
             .model_info
             .input_modalities
             .contains(&InputModality::Image)
     {
-        let include_environment_id = matches!(environment_mode, ToolEnvironmentMode::Multiple);
         planned_tools.add_with_authorization_class(
             ViewImageHandler::new(ViewImageToolOptions {
                 can_request_original_image_detail: can_request_original_image_detail(
                     &turn_context.model_info,
                 ),
-                include_environment_id,
             }),
             TypedToolClass::ReadSearch,
         );
@@ -1853,43 +1317,20 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
 #[instrument(level = "trace", skip_all)]
 fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) {
     let turn_context = context.step_context.turn.as_ref();
-    let can_spawn = !primary_environment_uses_foreign_cwd(context.step_context);
-    if agent_jobs_tools_enabled(context) {
-        if !matches!(turn_context.session_source, SessionSource::SubAgent(_))
-            && crate::tools::handlers::agent_jobs::native_csv_execution_supported(context.step_context)
-        {
-            planned_tools.add_with_authorization_class(
-                SpawnAgentsOnCsvHandler,
-                TypedToolClass::RootTaskControl,
-            );
-        }
-        if agent_jobs_worker_tools_enabled(context) {
-            planned_tools
-                .add_with_authorization_class(ReportAgentJobResultHandler, TypedToolClass::OwnTask);
-        }
-    }
+    let can_spawn = !turn_context.session_source.is_non_root_agent()
+        && context.step_context.environments.primary().is_some();
     let agent_surface_stage = context.exposure_identity.agent_surface_stage;
-    if agent_surface_stage != AgentSurfaceStage::Prohibited && collab_tools_enabled(turn_context) {
-        let exposure = if turn_context.config.multi_agent_v2.non_code_mode_only {
-            ToolExposure::DirectModelOnly
-        } else if search_tool_enabled(turn_context) {
-            ToolExposure::Deferred
-        } else {
-            ToolExposure::Direct
-        };
+    if agent_surface_stage != AgentSurfaceStage::Prohibited {
+        // Agent coordination is a core-owned top-level control: the model
+        // spawns, messages and waits for agents directly, never from a cell.
+        let exposure = ToolExposure::DirectModelOnly;
         let tool_namespace = active_collaboration_namespace(turn_context, agent_surface_stage);
         planned_tools.add_arc_with_exposure_and_authorization_class(
             multi_agent_v2_handler(AgentLockHandler, tool_namespace),
             exposure,
             TypedToolClass::AgentCommunication,
         );
-        if can_spawn
-            && context
-                .step_context
-                .environments
-                .primary()
-                .is_some_and(|environment| !environment.environment.is_remote())
-        {
+        if can_spawn {
             planned_tools.add_arc_with_exposure_and_authorization_class(
                 multi_agent_v2_handler(
                     SpawnAgentHandlerV2::new(SpawnAgentToolOptions {
@@ -1909,12 +1350,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mu
                 TypedToolClass::RootTaskControl,
             );
         }
-        // A code-mode cell keeps its initial catalog after spawning. Keep
-        // lifecycle tools callable so it can collect the new children in
-        // the same cell instead of requiring another model request.
-        let nested_lifecycle =
-            nested_agent_lifecycle_enabled(turn_context, exposure, tool_namespace);
-        if agent_surface_stage == AgentSurfaceStage::SpawnOnly && !nested_lifecycle {
+        if agent_surface_stage == AgentSurfaceStage::SpawnOnly {
             return;
         }
         planned_tools.add_arc_with_exposure_and_authorization_class(
@@ -2003,26 +1439,6 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mu
     }
 }
 
-fn nested_agent_lifecycle_enabled(
-    turn: &TurnContext,
-    exposure: ToolExposure,
-    namespace: Option<&str>,
-) -> bool {
-    matches!(
-        effective_tool_mode(turn),
-        ToolMode::CodeMode | ToolMode::CodeModeOnly
-    ) && exposure != ToolExposure::DirectModelOnly
-        && namespace.is_none_or(|namespace| {
-            !turn
-                .config
-                .code_mode
-                .excluded_tool_namespaces
-                .iter()
-                .chain(&turn.config.code_mode.direct_only_tool_namespaces)
-                .any(|excluded| excluded == namespace)
-        })
-}
-
 #[instrument(
     level = "trace",
     skip_all,
@@ -2032,10 +1448,9 @@ fn nested_agent_lifecycle_enabled(
     )
 )]
 fn add_mcp_runtime_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) {
-    let use_namespace = use_mcp_namespaces(context.step_context.turn.as_ref());
     let authority = |tool: &codex_mcp::ToolInfo| {
         // Share the exact provider inputs used by remembered approvals. Do not
-        // expose their raw transport/auth values in the model-visible revision.
+        // expose its raw provider values in the model-visible revision.
         let inputs = context
             .step_context
             .mcp
@@ -2044,8 +1459,8 @@ fn add_mcp_runtime_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut 
         let canonical = codex_config::schema::canonicalize(&serde_json::json!({
             "provider": inputs,
             "server": tool.server_name,
-            "origin": tool.server_origin,
-            "connector": tool.connector_id,
+            "origin": "stdio",
+            "connector": null,
             "annotations": tool.tool.annotations,
         }));
         use sha2::Digest;
@@ -2053,7 +1468,7 @@ fn add_mcp_runtime_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut 
     };
     if let Some(mcp_tools) = context.mcp_tools {
         for tool in mcp_tools {
-            match McpHandler::new(tool.clone(), use_namespace) {
+            match McpHandler::new(tool.clone()) {
                 Ok(handler) => {
                     planned_tools.add_mcp_runtime(handler, ToolExposure::Direct, authority(tool))
                 }
@@ -2064,7 +1479,7 @@ fn add_mcp_runtime_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut 
 
     if let Some(deferred_mcp_tools) = context.deferred_mcp_tools {
         for tool in deferred_mcp_tools {
-            match McpHandler::new(tool.clone(), use_namespace) {
+            match McpHandler::new(tool.clone()) {
                 Ok(handler) => {
                     planned_tools.add_mcp_runtime(handler, ToolExposure::Deferred, authority(tool))
                 }
@@ -2072,10 +1487,6 @@ fn add_mcp_runtime_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut 
             }
         }
     }
-}
-
-fn use_mcp_namespaces(turn_context: &TurnContext) -> bool {
-    namespace_tools_enabled(turn_context) || effective_tool_mode(turn_context) != ToolMode::Direct
 }
 
 #[instrument(
@@ -2184,7 +1595,8 @@ pub(crate) fn tool_search_cache_context(
         "permissions": turn_context.permission_profile,
         "approval": turn_context.approval_policy.value(),
         "environment_generation": step_context.environments.generation,
-        "environments": step_context.environments.to_selections(),
+        "local_cwd": step_context.environments.cwd(),
+        "local_ready": step_context.environments.primary().is_some(),
         "roots": step_context.selected_capability_roots.iter()
             .map(codex_exec_server::ResolvedSelectedCapabilityRoot::selected_root)
             .collect::<Vec<_>>(),
@@ -2196,21 +1608,22 @@ fn prepend_code_mode_executors(
     planned_tools: &mut PlannedTools,
 ) -> Result<(), String> {
     let turn_context = context.step_context.turn.as_ref();
-    let explicit_environment_addressing = matches!(
-        tool_environment_mode(context.step_context),
-        ToolEnvironmentMode::Multiple
-    );
     let code_mode_executors = build_code_mode_executors(
         turn_context,
-        explicit_environment_addressing,
         context.exposure_identity.scoped_read_only_assignment,
         planned_tools.runtimes(),
     )?;
+    // `exec` and `wait` are the model's entry to every ordinary tool, so they
+    // are core-owned top-level controls rather than nested tools.
     planned_tools.runtimes.splice(
         0..0,
-        code_mode_executors
-            .into_iter()
-            .map(|runtime| RegisteredTool::new(runtime, TypedToolClass::CodeModeControl)),
+        code_mode_executors.into_iter().map(|runtime| {
+            RegisteredTool::with_exposure(
+                runtime,
+                ToolExposure::DirectModelOnly,
+                TypedToolClass::CodeModeControl,
+            )
+        }),
     );
     Ok(())
 }
@@ -2224,16 +1637,8 @@ fn append_extension_tool_executors(
         return;
     }
 
-    let standalone_web_search_enabled = standalone_web_search_enabled(turn_context);
-    let web_search_mode_on = turn_context.config.web_search_mode.value() != WebSearchMode::Disabled;
-
     for executor in executors.iter().cloned() {
         let tool_name = executor.tool_name();
-        if tool_name == ToolName::namespaced("web", "run")
-            && (!standalone_web_search_enabled || !web_search_mode_on)
-        {
-            continue;
-        }
         if tool_name == ToolName::namespaced(IMAGE_GEN_NAMESPACE, IMAGEGEN_TOOL_NAME)
             && !standalone_image_generation_model_visible(turn_context)
         {
@@ -2254,6 +1659,15 @@ fn append_extension_tool_executors(
             );
             warn!("{warning}");
             planned_tools.warnings.push(warning);
+            continue;
+        }
+        // Top-level model tools are a fixed core-owned set; an extension
+        // cannot add one. Its tools run only inside Code Mode.
+        if executor.exposure() == ToolExposure::DirectModelOnly {
+            planned_tools.reject_tool(
+                &tool_name,
+                &"extension tools run only inside Code Mode `exec` and cannot be top-level model tools",
+            );
             continue;
         }
         planned_tools.add_with_authorization_class(
@@ -2362,12 +1776,6 @@ impl CoreToolRuntime for MultiAgentV2NamespaceOverride {
 
     fn matches_kind(&self, payload: &crate::tools::context::ToolPayload) -> bool {
         self.handler.matches_kind(payload)
-    }
-
-    fn create_diff_consumer(
-        &self,
-    ) -> Option<Box<dyn crate::tools::registry::ToolArgumentDiffConsumer>> {
-        self.handler.create_diff_consumer()
     }
 }
 

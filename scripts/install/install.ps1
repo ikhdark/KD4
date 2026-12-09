@@ -3,9 +3,9 @@
 Install or remove the Windows standalone KD4 CLI.
 .DESCRIPTION
 Installation verifies release digests, stages the package under CODEX_HOME, and
-exposes the selected binary on PATH. Codex releases before 0.133.0 are not
-supported. Conflicts with npm, bun, or older standalone installs are handled
-separately.
+exposes the selected binary on PATH. Release archives must use the current
+package layout. Conflicts with npm, bun, or older standalone installs are
+handled separately.
 .PARAMETER Release
 Semantic version or latest. Defaults to CODEX_RELEASE, then latest.
 .PARAMETER ReleaseRepository
@@ -1232,14 +1232,7 @@ function Test-PackageContentsAreComplete {
     if ($null -eq $layoutProperty) { return $false }
     $layoutVersion = $layoutProperty.Value
     if (($layoutVersion -isnot [int] -and $layoutVersion -isnot [long]) -or
-        $layoutVersion -notin @(2, 3)) { return $false }
-    $aliasSuffix = if ($layoutVersion -eq 2) { "bat" } else { "exe" }
-    $aliasPaths = @("codex-path/apply_patch.$aliasSuffix", "codex-path/applypatch.$aliasSuffix")
-    foreach ($aliasPath in $aliasPaths) {
-        if (-not (Test-Path -LiteralPath (Join-Path $PackageDir $aliasPath) -PathType Leaf)) {
-            return $false
-        }
-    }
+        $layoutVersion -ne 4) { return $false }
     $expectedMetadata = @{
         version = $ExpectedVersion
         target = $ExpectedTarget
@@ -1268,8 +1261,6 @@ function Test-PackageContentsAreComplete {
 
     $declared = @{}
     $canonicalInventory = [Collections.Generic.List[string]]::new()
-    $aliasDigest = $null
-    $aliasCount = 0
     $expectedMachine = switch ($ExpectedTarget) {
         "x86_64-pc-windows-msvc" { 0x8664 }
         "aarch64-pc-windows-msvc" { 0xAA64 }
@@ -1293,6 +1284,7 @@ function Test-PackageContentsAreComplete {
         if ([string]::IsNullOrWhiteSpace($relative) -or $relative.StartsWith("/") -or
             $relative.StartsWith("\") -or $relative.Contains(":") -or
             $relative -match "(^|[\\/])\.\.?([\\/]|$)" -or
+            ($relative -match "^codex-path[\\/]" -and $relative -cne "codex-path/rg.exe") -or
             $declared.ContainsKey($relative)) {
             return $false
         }
@@ -1312,12 +1304,6 @@ function Test-PackageContentsAreComplete {
                 return $false
             }
         }
-        if ($layoutVersion -eq 3 -and $relative -cin $aliasPaths) {
-            if ($file.role -cne "apply-patch-alias" -or $size -le 0 -or $size -gt 4MB -or
-                ($null -ne $aliasDigest -and $aliasDigest -cne $digest)) { return $false }
-            $aliasDigest = $digest
-            $aliasCount += 1
-        }
         $declared[$relative] = $true
         $canonicalEntry = '{{"path":{0},"role":{1},"sha256":"{2}","size":{3}}}' -f
             (ConvertTo-BundleIdentityJsonString $relative), (ConvertTo-BundleIdentityJsonString $file.role),
@@ -1325,10 +1311,6 @@ function Test-PackageContentsAreComplete {
         $canonicalInventory.Add($canonicalEntry)
     }
 
-    if ($layoutVersion -eq 3 -and
-        ($aliasCount -ne $aliasPaths.Count -or
-         $declared.ContainsKey("codex-path/apply_patch.bat") -or
-         $declared.ContainsKey("codex-path/applypatch.bat"))) { return $false }
     $canonicalJson = '[' + ($canonicalInventory -join ',') + ']'
     $sha256 = [Security.Cryptography.SHA256]::Create()
     try {

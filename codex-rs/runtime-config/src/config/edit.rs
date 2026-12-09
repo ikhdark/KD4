@@ -1,17 +1,11 @@
 use anyhow::Context;
 use codex_config::CONFIG_TOML_FILE;
-use codex_config::config_toml::ConfigToml;
-use codex_config::is_multi_agent_v2_feature_path;
 use codex_config::types::McpServerConfig;
 use codex_config::types::SessionPickerViewMode;
 use codex_config::types::ToolSuggestDisabledTool;
 use codex_config::version_for_toml;
 use codex_file_system::acquire_resolved_atomic_write_lock;
 use codex_file_system::write_atomically;
-use codex_model_provider_info::LEGACY_OLLAMA_CHAT_PROVIDER_ID;
-use codex_model_provider_info::OLLAMA_CHAT_PROVIDER_REMOVED_ERROR;
-use codex_model_provider_info::built_in_model_providers;
-use codex_model_provider_info::merge_configured_model_providers;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::config_types::TrustLevel;
@@ -32,25 +26,6 @@ use toml_edit::value;
 const NOTICE_TABLE_KEY: &str = "notice";
 
 mod document_helpers;
-
-/// Provider selections in persisted edits must resolve against the same catalog
-/// as runtime startup, after merging the active layers and the whole edit batch.
-pub fn validate_effective_model_provider(config: ConfigToml) -> Result<(), String> {
-    let providers = merge_configured_model_providers(
-        built_in_model_providers(config.openai_base_url.filter(|url| !url.is_empty())),
-        config.model_providers,
-    )?;
-    if let Some(id) = config.model_provider
-        && !providers.contains_key(&id)
-    {
-        return Err(if id == LEGACY_OLLAMA_CHAT_PROVIDER_ID {
-            OLLAMA_CHAT_PROVIDER_REMOVED_ERROR.to_string()
-        } else {
-            format!("Model provider `{id}` not found")
-        });
-    }
-    Ok(())
-}
 
 /// Discrete config mutations supported by the persistence engine.
 #[derive(Clone, Debug)]
@@ -307,58 +282,10 @@ impl<'a> ConfigDocument<'a> {
                 self.set_skill_config(SkillConfigSelector::Name(name.clone()), *enabled)
             }
             ConfigEdit::SetFeatureEnabled { key, enabled } => {
-                let mut segments = vec!["features".to_string(), key.clone()];
-                if self
-                    .doc
-                    .get("features")
-                    .and_then(TomlItem::as_table_like)
-                    .and_then(|features| features.get(key))
-                    .is_some_and(|feature| feature.as_table_like().is_some())
-                {
-                    segments.push("enabled".to_string());
-                }
+                let segments = ["features".to_string(), key.clone()];
                 Ok(self.insert(&segments, value(*enabled)))
             }
-            ConfigEdit::SetPath { segments, value } => {
-                let mut value = value.clone();
-                if let Some((field, parents)) = segments.split_last()
-                    && field == "enabled"
-                    && is_configurable_feature_path(parents)
-                    && value.as_bool().is_some()
-                    && self
-                        .doc
-                        .get("features")
-                        .and_then(TomlItem::as_table_like)
-                        .and_then(|features| features.get(&parents[1]))
-                        .is_some_and(|feature| feature.as_bool().is_some())
-                {
-                    return Ok(self.insert(parents, value));
-                }
-                if is_configurable_feature_path(segments) {
-                    let existing = self
-                        .doc
-                        .get("features")
-                        .and_then(TomlItem::as_table_like)
-                        .and_then(|features| features.get(&segments[1]));
-                    if value.as_bool().is_some()
-                        && existing.is_some_and(|feature| feature.as_table_like().is_some())
-                    {
-                        let mut enabled_segments = segments.clone();
-                        enabled_segments.push("enabled".to_string());
-                        return Ok(self.insert(&enabled_segments, value));
-                    }
-                    if let Some(existing) = existing.filter(|feature| feature.as_bool().is_some())
-                        && let Some(feature) = value.as_table_like_mut()
-                    {
-                        if let Some(enabled) = feature.get_mut("enabled") {
-                            Self::preserve_decor(existing, enabled);
-                        } else {
-                            feature.insert("enabled", existing.clone());
-                        }
-                    }
-                }
-                Ok(self.insert(segments, value))
-            }
+            ConfigEdit::SetPath { segments, value } => Ok(self.insert(segments, value.clone())),
             ConfigEdit::ClearPath { segments } => Ok(self.remove(segments)),
             ConfigEdit::SetProjectTrustLevel { path, level } => {
                 // Delegate to the existing, tested logic in config.rs to
@@ -600,18 +527,6 @@ impl<'a> ConfigDocument<'a> {
             return false;
         };
 
-        if last == "enabled"
-            && is_configurable_feature_path(parents)
-            && self
-                .doc
-                .get("features")
-                .and_then(TomlItem::as_table_like)
-                .and_then(|features| features.get(&parents[1]))
-                .is_some_and(|feature| feature.as_bool().is_some())
-        {
-            return self.remove(parents);
-        }
-
         let Some(parent) = self.descend(parents, TraversalMode::Existing) else {
             return false;
         };
@@ -622,7 +537,7 @@ impl<'a> ConfigDocument<'a> {
     fn descend(&mut self, segments: &[String], mode: TraversalMode) -> Option<&mut TomlTable> {
         let mut current = self.doc.as_table_mut();
 
-        for (index, segment) in segments.iter().enumerate() {
+        for segment in segments {
             match mode {
                 TraversalMode::Create => {
                     if !current.contains_key(segment.as_str()) {
@@ -633,13 +548,6 @@ impl<'a> ConfigDocument<'a> {
                     }
 
                     let item = current.get_mut(segment.as_str())?;
-                    if is_configurable_feature_path(&segments[..=index])
-                        && item.as_bool().is_some()
-                    {
-                        let mut feature = document_helpers::new_implicit_table();
-                        feature.insert("enabled", item.clone());
-                        *item = TomlItem::Table(feature);
-                    }
                     current = document_helpers::ensure_table_for_write(item)?;
                 }
                 TraversalMode::Existing => {
@@ -734,11 +642,6 @@ fn read_skill_config_selector(
         (None, Some(name)) => Ok(Some(SkillConfigSelector::Name(name.to_owned()))),
         _ => Ok(None),
     }
-}
-
-fn is_configurable_feature_path(segments: &[String]) -> bool {
-    is_multi_agent_v2_feature_path(segments)
-        || matches!(segments, [features, code_mode] if features == "features" && code_mode == "code_mode")
 }
 
 fn write_skill_config_selector(table: &mut TomlTable, selector: &SkillConfigSelector) -> anyhow::Result<()> {
@@ -862,24 +765,17 @@ fn prepare_blocking_to_resolved_file_with_snapshot<T>(
         return Ok(prepare(Some(snapshot(&serialized, versioned_value)?), None));
     }
 
-    let mut doc = if serialized.is_empty() {
+    let doc = if serialized.is_empty() {
         DocumentMut::new()
     } else {
         serialized.parse::<DocumentMut>()?
     };
 
-    // The semantic paths above refer to migrated configuration. Canonicalize
-    // under this same writer lock so clearing one cannot resurrect a raw alias.
     let original = match versioned_value {
         Some(value) => value,
         None => toml::from_str(&serialized)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?,
     };
-    let migrated = codex_config::loader::migrate_config_document_from_value(
-        &mut doc,
-        &original,
-        resolved_config_file,
-    )?;
     let mut document = ConfigDocument::new(doc, resolved_config_file);
     let mut mutated = false;
 
@@ -887,17 +783,8 @@ fn prepare_blocking_to_resolved_file_with_snapshot<T>(
         mutated |= document.apply(edit)?;
     }
 
-    // An already-persisted preference is a byte-level no-op even if the
-    // loaded document needed an unrelated in-memory migration.
-    if !mutated
-        && (!migrated
-            || edits.iter().all(|edit| match edit {
-                ConfigEdit::AddToolSuggestDisabledTool(disabled_tool) => disabled_tool
-                    .normalized()
-                    .is_some_and(|entry| document.has_tool_suggest_disabled_tool(&entry)),
-                _ => false,
-            }))
-    {
+    // An already-persisted preference is a byte-level no-op.
+    if !mutated {
         return Ok(prepare(Some(snapshot(&serialized, Some(original))?), None));
     }
 
@@ -1027,26 +914,6 @@ impl ConfigEditsBuilder {
         self
     }
 
-    pub fn set_windows_sandbox_mode(mut self, mode: &str) -> Self {
-        self.edits.push(ConfigEdit::SetPath {
-            segments: vec!["windows".to_string(), "sandbox".to_string()],
-            value: value(mode),
-        });
-        self
-    }
-
-    pub fn clear_legacy_windows_sandbox_keys(mut self) -> Self {
-        for key in [
-            "experimental_windows_sandbox",
-            "elevated_windows_sandbox",
-            "enable_experimental_windows_sandbox",
-        ] {
-            let segments = vec!["features".to_string(), key.to_string()];
-            self.edits.push(ConfigEdit::ClearPath { segments });
-        }
-        self
-    }
-
     pub fn set_session_picker_view(mut self, mode: SessionPickerViewMode) -> Self {
         self.edits.push(ConfigEdit::SetPath {
             segments: vec!["tui".to_string(), "session_picker_view".to_string()],
@@ -1083,8 +950,7 @@ impl ConfigEditsBuilder {
 
     /// Return the loader-canonical semantic document of this commit (or None
     /// on version conflict), including a no-op's locked current document.
-    /// Read-time migration does not rewrite a no-op, and all fallible receipt
-    /// construction completes before persistence.
+    /// All fallible receipt construction completes before persistence.
     pub fn apply_blocking_with_config(self) -> anyhow::Result<Option<toml::Value>> {
         self.prepare_blocking_with_config()?()
     }
@@ -1103,12 +969,9 @@ impl ConfigEditsBuilder {
                     Some(value) => value,
                     None => toml::from_str(serialized)?,
                 };
-                // A generic edit can reintroduce an old field or change
-                // config_version; the receipt should still match loader semantics.
-                let config = codex_config::loader::migrate_config_toml(value, &self.config_path)?;
                 let base_dir = config_base_dir(&self.config_path)?;
                 Ok(codex_config::loader::resolve_relative_paths_in_config_toml(
-                    config, base_dir.as_path(),
+                    value, base_dir.as_path(),
                 )?)
             },
         )?;

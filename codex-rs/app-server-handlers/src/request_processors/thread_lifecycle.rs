@@ -13,7 +13,6 @@ use super::Instant;
 use super::JSONRPCErrorError;
 use super::Mutex;
 use super::OutgoingMessageSender;
-use super::PathBuf;
 use super::RequestId;
 use super::Result;
 use super::RolloutItem;
@@ -48,12 +47,12 @@ use super::oneshot;
 use super::resolve_thread_status;
 use super::send_thread_token_usage_update_to_connection;
 use super::thread_response_active_permission_profile;
-use super::thread_response_sandbox_policy;
 use super::thread_settings_from_config_snapshot;
 use super::warn;
 use super::watch;
 use crate::thread_state::ResumeSubscriptionFence;
 use crate::thread_status::ThreadStatusSubscription;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::error::CodexErr;
 use futures::FutureExt;
 use futures::future::Either;
@@ -385,8 +384,6 @@ pub(super) struct ListenerTaskContext {
     pub(super) pending_thread_unloads: Arc<PendingThreadUnloads>,
     pub(super) thread_watch_manager: ThreadWatchManager,
     pub(super) thread_list_state_permit: Arc<ThreadListState>,
-    pub(super) fallback_model_provider: String,
-    pub(super) codex_home: PathBuf,
     pub(super) skills_watcher: Arc<SkillsWatcher>,
 }
 
@@ -773,13 +770,11 @@ pub(super) async fn ensure_listener_task_running(
         }
     }
     let config = conversation.config().await;
-    let environments = conversation.environment_selections().await;
     let watch_registration = listener_task_context
         .skills_watcher
         .register_thread_config(
             config.as_ref(),
             listener_task_context.thread_manager.as_ref(),
-            &environments,
         )
         .await
         .map_err(|err| internal_error(format!("failed to register skills watcher: {err}")))?;
@@ -1005,10 +1000,13 @@ async fn process_thread_listener_event(
         )
     };
     let queue_completed = is_current_turn && matches!(&event.msg, EventMsg::TurnComplete(_));
-    // Core emits the legacy user-message event after recording the input in
-    // either history format. Reconcile custody off the listener's critical path.
-    if matches!(&event.msg, EventMsg::UserMessage(_))
-        && let Some(queue) = &context.thread_queue_processor
+    // Canonical user completion follows committed recording in either
+    // history mode. Reconcile custody off the listener's critical path.
+    if matches!(
+        &event.msg,
+        EventMsg::ItemCompleted(completed)
+            if matches!(&completed.item, codex_protocol::items::TurnItem::UserMessage(_))
+    ) && let Some(queue) = &context.thread_queue_processor
     {
         queue.input_recorded(conversation_id);
     }
@@ -1085,7 +1083,6 @@ async fn process_thread_listener_event(
         Arc::clone(thread_state),
         context.thread_watch_manager.clone(),
         Arc::clone(&context.thread_list_state_permit),
-        context.fallback_model_provider.clone(),
         queue_pause_error,
         command_output,
     )
@@ -1572,12 +1569,9 @@ pub(super) async fn handle_pending_thread_resume_request(
         None
     };
     let config_snapshot = pending.config_snapshot;
-    let selected_environment =
-        super::thread_processor::selected_thread_environment(&config_snapshot);
     let cwd = config_snapshot.cwd().clone();
     let ThreadConfigSnapshot {
         model,
-        model_provider_id,
         service_tier,
         approval_policy,
         permission_profile,
@@ -1588,7 +1582,6 @@ pub(super) async fn handle_pending_thread_resume_request(
         ..
     } = config_snapshot;
     let instruction_sources = pending.instruction_sources;
-    let sandbox = thread_response_sandbox_policy(&permission_profile, cwd.as_path());
     let active_permission_profile =
         thread_response_active_permission_profile(active_permission_profile);
     let session_id = conversation.session_configured().session_id.to_string();
@@ -1597,16 +1590,14 @@ pub(super) async fn handle_pending_thread_resume_request(
     let response = ThreadResumeResponse {
         thread,
         model,
-        model_provider: model_provider_id,
+        model_provider: OPENAI_PROVIDER_ID.to_string(),
         service_tier,
         cwd,
-        selected_environment,
         runtime_workspace_roots: workspace_roots,
         instruction_sources,
         approval_policy: approval_policy.into(),
         approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
-        sandbox,
-        permission_profile: Some(permission_profile),
+        permission_profile,
         active_permission_profile,
         reasoning_effort,
         initial_turns_page: initial_turns_page.map(super::thread_processor::omit_initial_turn_timing),

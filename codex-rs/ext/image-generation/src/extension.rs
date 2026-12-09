@@ -19,8 +19,8 @@ use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthManager;
+use codex_model_provider::SharedModelProvider;
 use codex_model_provider::create_model_provider;
-use codex_model_provider_info::ModelProviderInfo;
 use codex_runtime_config::Config;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
@@ -29,7 +29,7 @@ use crate::tool::ImageGenerationTool;
 
 #[derive(Clone)]
 struct ImageGenerationExtension {
-    auth_manager: Arc<AuthManager>,
+    provider: SharedModelProvider,
     resolve_save_root: Arc<SaveRootResolver>,
 }
 
@@ -38,7 +38,6 @@ type SaveRootResolver = dyn Fn(&Config) -> Option<AbsolutePathBuf> + Send + Sync
 #[derive(Clone, PartialEq)]
 struct ImageGenerationSettings {
     workflow_assets: Option<AbsolutePathBuf>,
-    provider: ModelProviderInfo,
     save_root: Option<AbsolutePathBuf>,
     http_client_factory: HttpClientFactory,
 }
@@ -47,15 +46,13 @@ impl ImageGenerationSettings {
     fn from_config(config: &Config, resolve_save_root: &SaveRootResolver) -> Self {
         Self {
             workflow_assets: Self::workflow_assets(config),
-            provider: config.model_provider.clone(),
             save_root: resolve_save_root(config),
             http_client_factory: config.http_client_factory(),
         }
     }
 
     fn matches(&self, config: &Config, resolve_save_root: &SaveRootResolver) -> bool {
-        self.provider == config.model_provider
-            && self.http_client_factory == config.http_client_factory()
+        self.http_client_factory == config.http_client_factory()
             && self.workflow_assets == Self::workflow_assets(config)
             && self.save_root == resolve_save_root(config)
     }
@@ -65,11 +62,6 @@ impl ImageGenerationSettings {
             .then(|| config.codex_home.join("skills").join(".system").join("imagegen"))
     }
 
-    fn available(&self) -> bool {
-        self.provider.is_openai()
-            || self.provider.requires_openai_auth
-            || self.provider.uses_openai_actor_authorization()
-    }
 }
 
 struct ImageGenerationExtensionConfig {
@@ -119,12 +111,7 @@ impl ImageGenerationThreadState {
             } else {
                 settings
             };
-            let available = settings.available();
-            let surface_changed = previous.settings.available() != available
-                || (available
-                    && (previous.settings.provider != settings.provider
-                        || previous.settings.save_root != settings.save_root
-                        || !reuse_pool));
+            let surface_changed = previous.settings.save_root != settings.save_root || !reuse_pool;
             ImageGenerationExtensionConfig {
                 revision: previous.revision.wrapping_add(u64::from(surface_changed)),
                 http_clients: if reuse_pool {
@@ -137,7 +124,7 @@ impl ImageGenerationThreadState {
             }
         } else {
             ImageGenerationExtensionConfig {
-                revision: u64::from(settings.available()),
+                revision: 1,
                 http_clients: image_generation_http_clients(settings.http_client_factory.clone()),
                 settings,
                 mutable_tls_roots,
@@ -171,16 +158,9 @@ impl ImageGenerationExtension {
         config: &ImageGenerationExtensionConfig,
         thread_id: &str,
     ) -> Vec<Arc<dyn ToolExecutor<ToolCall>>> {
-        if !config.settings.available() {
-            return Vec::new();
-        }
-
         vec![Arc::new(ImageGenerationTool::new(
             CodexImagesBackend::new(
-                create_model_provider(
-                    config.settings.provider.clone(),
-                    Some(self.auth_manager.clone()),
-                ),
+                Arc::clone(&self.provider),
                 config.http_clients.clone(),
             ),
             config.settings.save_root.clone(),
@@ -296,7 +276,7 @@ pub fn install(
     resolve_save_root: impl Fn(&Config) -> Option<AbsolutePathBuf> + Send + Sync + 'static,
 ) {
     let extension = Arc::new(ImageGenerationExtension {
-        auth_manager,
+        provider: create_model_provider(Some(auth_manager)),
         resolve_save_root: Arc::new(resolve_save_root),
     });
     registry.thread_lifecycle_contributor(extension.clone());

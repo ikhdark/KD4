@@ -1,4 +1,3 @@
-use crate::FeatureConfig;
 use schemars::JsonSchema;
 use schemars::r#gen::SchemaGenerator;
 use schemars::schema::InstanceType;
@@ -10,49 +9,9 @@ use serde::Serialize;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RemovedAppsMcpPathOverrideConfigToml {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CodeModeConfigToml {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(skip)]
-    pub enabled: Option<bool>,
-    /// Exact tool namespaces to omit from the code-mode nested tool surface.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub excluded_tool_namespaces: Option<Vec<String>>,
-    // Parse saved configurations without giving the retired override any effect.
-    #[serde(rename = "read_task_eager_only", skip_serializing)]
-    #[schemars(skip)]
-    _retired_read_task_eager_only: Option<bool>,
-    /// Exact tool namespaces to expose only as direct model tools.
-    /// These tools bypass deferral, remain top-level in code-mode-only sessions, and are omitted
-    /// from the nested code-mode tool surface.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub direct_only_tool_namespaces: Option<Vec<String>>,
-}
-
-impl FeatureConfig for CodeModeConfigToml {
-    fn enabled(&self) -> Option<bool> {
-        self.enabled
-    }
-
-    fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = Some(enabled);
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct MultiAgentV2ConfigToml {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(skip)]
-    pub enabled: Option<bool>,
+    /// Maximum concurrent agent threads in a session, including the root.
+    /// A value of 1 leaves no capacity for child threads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "multi_agent_v2_concurrency_schema")]
     pub max_concurrent_threads_per_session: Option<usize>,
@@ -72,17 +31,10 @@ pub struct MultiAgentV2ConfigToml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_usage_hint_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub multi_agent_mode_hint_text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 64), regex(pattern = r"^[a-zA-Z0-9_-]+$"))]
     pub tool_namespace: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hide_spawn_agent_metadata: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub non_code_mode_only: Option<bool>,
-    /// Allows the high-token-cost `fork_turns = "all"` mode. Disabled by default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allow_full_history_forks: Option<bool>,
 }
 
 fn multi_agent_v2_concurrency_schema(_generator: &mut SchemaGenerator) -> Schema {
@@ -109,16 +61,6 @@ fn integer_schema(minimum: i64, maximum: Option<i64>) -> Schema {
         })),
         ..Default::default()
     })
-}
-
-impl FeatureConfig for MultiAgentV2ConfigToml {
-    fn enabled(&self) -> Option<bool> {
-        self.enabled
-    }
-
-    fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = Some(enabled);
-    }
 }
 
 

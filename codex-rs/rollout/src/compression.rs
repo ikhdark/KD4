@@ -12,9 +12,6 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use codex_protocol::protocol::CURRENT_ROLLOUT_FORMAT_VERSION;
-use codex_protocol::protocol::RolloutLine;
-use codex_protocol::protocol::TYPED_ROLLOUT_FORMAT_VERSION;
-use codex_protocol::protocol::normalize_rollout_v2;
 use tokio::io::AsyncBufReadExt;
 
 use crate::payload_artifact::HydratedRecord;
@@ -853,11 +850,6 @@ impl RolloutFile {
         })
     }
 
-    /// Returns the physical path that should be opened for reads.
-    pub(crate) fn path(&self) -> &Path {
-        self.path.as_path()
-    }
-
     /// Returns the canonical `.jsonl` filename for timestamp and id parsing.
     pub(crate) fn plain_file_name(&self) -> &str {
         self.plain_file_name.as_str()
@@ -874,19 +866,29 @@ impl RolloutFile {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RolloutWireRow {
-    Legacy,
-    Typed,
-    DetachedMarker,
+/// Validates the version before callers skip a record or hydrate an artifact.
+/// Inline decoding also uses this guard for already-materialized record values.
+pub(crate) fn validate_rollout_version(
+    version: Option<&serde_json::Value>,
+    record: usize,
+) -> io::Result<()> {
+    if version.and_then(serde_json::Value::as_u64) == Some(u64::from(CURRENT_ROLLOUT_FORMAT_VERSION)) {
+        return Ok(());
+    }
+    let detail = match version {
+        Some(version) => format!("unsupported rollout format version {version}"),
+        None => "missing rollout format version".to_string(),
+    };
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("{detail} at record {record}"),
+    ))
 }
 
 #[derive(serde::Deserialize)]
 #[serde(field_identifier, rename_all = "snake_case")]
 enum RolloutWireField {
     FormatVersion,
-    #[serde(rename = "type")]
-    Kind,
     #[serde(other)]
     Ignore,
 }
@@ -894,9 +896,8 @@ enum RolloutWireField {
 #[derive(Default)]
 struct RolloutWireHeader {
     version: Option<serde_json::Value>,
-    kind: Option<serde_json::Value>,
-    saw_non_legacy_version: bool,
-    duplicate: bool,
+    saw_unsupported_version: bool,
+    duplicate_version: bool,
 }
 
 impl<'de> serde::de::Visitor<'de> for &mut RolloutWireHeader {
@@ -911,13 +912,9 @@ impl<'de> serde::de::Visitor<'de> for &mut RolloutWireHeader {
             match field {
                 RolloutWireField::FormatVersion => {
                     let value: serde_json::Value = map.next_value()?;
-                    self.saw_non_legacy_version |= value.as_u64().is_none_or(|version| {
-                        version != 0 && version != u64::from(CURRENT_ROLLOUT_FORMAT_VERSION)
-                    });
-                    self.duplicate |= self.version.replace(value).is_some();
-                }
-                RolloutWireField::Kind => {
-                    self.duplicate |= self.kind.replace(map.next_value()?).is_some();
+                    self.saw_unsupported_version |=
+                        value.as_u64() != Some(u64::from(CURRENT_ROLLOUT_FORMAT_VERSION));
+                    self.duplicate_version |= self.version.replace(value).is_some();
                 }
                 RolloutWireField::Ignore => {
                     map.next_value::<serde::de::IgnoredAny>()?;
@@ -928,11 +925,9 @@ impl<'de> serde::de::Visitor<'de> for &mut RolloutWireHeader {
     }
 }
 
-/// Tracks the wire format before a caller can skip or hydrate a physical row.
 #[derive(Default)]
 pub(crate) struct RolloutWireFormat {
     records: usize,
-    typed: bool,
 }
 
 impl RolloutWireFormat {
@@ -940,86 +935,34 @@ impl RolloutWireFormat {
         self.records = self.records.saturating_add(1);
     }
 
-    /// A full-history decoder consumes every typed row, so the bounded
-    /// writer prefix only dispatches to that decoder; it cannot certify a row.
-    pub(crate) fn observe_history_line(&mut self, line: &str) -> io::Result<RolloutWireRow> {
-        if self.typed && RolloutLine::is_typed_json_prefix(line) {
-            self.advance_record();
-            Ok(RolloutWireRow::Typed)
-        } else {
-            self.observe_line(line)
-        }
-    }
-
-    /// Identifies the row before a detached body is read. Canonical legacy
-    /// envelopes stay on the prefix-only path, including detached references.
-    pub(crate) fn observe_line(&mut self, line: &str) -> io::Result<RolloutWireRow> {
+    pub(crate) fn observe_line(&mut self, line: &str) -> io::Result<()> {
         self.advance_record();
-        if crate::metadata::rollout_record_tag(line.as_bytes()).is_some() {
-            return Ok(RolloutWireRow::Legacy);
+        // The writer prefix is sufficient to check the version of an ordinary
+        // inline record here. Payload decoding still handles syntax and damage.
+        if crate::metadata::rollout_record_tag(line.as_bytes()).is_some() || line.trim().is_empty() {
+            return Ok(());
         }
 
-        if line.trim().is_empty() {
-            return Ok(RolloutWireRow::Legacy);
-        }
         let mut header = RolloutWireHeader::default();
         let mut parser = serde_json::Deserializer::from_str(line);
         let parsed = serde::Deserializer::deserialize_map(&mut parser, &mut header)
             .and_then(|()| parser.end());
         if let Err(error) = parsed {
-            // A torn legacy row remains a recoverable gap. If the parser
-            // already encountered a new version, never discard its frame.
-            if self.typed || header.saw_non_legacy_version {
-                return Err(self.invalid_record(error));
-            }
-            return Ok(RolloutWireRow::Legacy);
+            // Malformed JSON, including a torn tail, remains a recoverable gap
+            // unless its prefix already identifies an unsupported record.
+            return if header.saw_unsupported_version {
+                Err(self.invalid_record(error))
+            } else {
+                Ok(())
+            };
         }
-        if header.saw_non_legacy_version && header.duplicate {
-            return Err(self.invalid_record("ambiguous format_version or record type"));
+        if header.saw_unsupported_version && header.duplicate_version {
+            return Err(self.invalid_record("ambiguous rollout format version"));
         }
-        let Some(version) = header.version else {
-            return Ok(RolloutWireRow::Legacy);
-        };
-        let kind = header.kind.as_ref().and_then(serde_json::Value::as_str);
-        match version.as_u64() {
-            Some(0) => Ok(RolloutWireRow::Legacy),
-            Some(version) if version == u64::from(CURRENT_ROLLOUT_FORMAT_VERSION) => {
-                Ok(RolloutWireRow::Legacy)
-            }
-            Some(version) if version == u64::from(TYPED_ROLLOUT_FORMAT_VERSION) => {
-                let row = if kind == Some(crate::payload_artifact::KIND) {
-                    let reference: serde_json::Value = serde_json::from_str(line)
-                        .map_err(|error| self.invalid_record(error))?;
-                    if !crate::payload_artifact::may_be_reference(line)
-                        || !crate::payload_artifact::is_detached_session_meta_marker(&reference)
-                    {
-                        return Err(self.invalid_record(
-                            "version 2 permits only a session_meta reference as a detached marker",
-                        ));
-                    }
-                    RolloutWireRow::DetachedMarker
-                } else {
-                    RolloutWireRow::Typed
-                };
-                let is_marker = row == RolloutWireRow::DetachedMarker
-                    || kind == Some("session_meta");
-                if self.records == 1 && is_marker {
-                    self.typed = true;
-                } else if !self.typed || is_marker {
-                    return Err(self.invalid_record(
-                        "version 2 requires exactly one version-2 session_meta marker as the first row",
-                    ));
-                }
-                Ok(row)
-            }
-            _ => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("unsupported rollout format version {version} at record {}", self.records),
-            )),
-        }
+        validate_rollout_version(header.version.as_ref(), self.records)
     }
 
-    pub(crate) fn invalid_record(&self, cause: impl std::fmt::Display) -> io::Error {
+    fn invalid_record(&self, cause: impl std::fmt::Display) -> io::Error {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid rollout record {}: {cause}", self.records),
@@ -1032,7 +975,6 @@ pub struct RolloutLineReader {
     inner: RolloutLineReaderInner,
     path: PathBuf,
     last_line_terminated: bool,
-    last_line_typed: bool,
     wire_format: RolloutWireFormat,
     source_revision: Option<crate::diagnostic_revision::Revision>,
     source_only: bool,
@@ -1228,15 +1170,8 @@ impl RolloutLineReader {
 
     /// Reads the next JSONL record from the rollout.
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
-        match self.next_record_inner(false, None, /*full_history*/ false).await? {
-            Some(HydratedRecord::Text(line)) => {
-                if self.last_line_typed {
-                    RolloutLine::try_decode_typed_json(&line)
-                        .unwrap_or_else(|| serde_json::from_str(&line))
-                        .map_err(|error| self.wire_format.invalid_record(error))?;
-                }
-                Ok(Some(line))
-            }
+        match self.next_record_inner(false, None).await? {
+            Some(HydratedRecord::Text(line)) => Ok(Some(line)),
             None => Ok(None),
             Some(HydratedRecord::Parsed(_)) => unreachable!("text-only rollout reader"),
         }
@@ -1247,15 +1182,13 @@ impl RolloutLineReader {
         decode_value: bool,
         timing: Option<&mut crate::payload_artifact::AppendPayloadTiming>,
     ) -> io::Result<Option<HydratedRecord>> {
-        self.next_record_inner(decode_value, timing, /*full_history*/ true)
-            .await
+        self.next_record_inner(decode_value, timing).await
     }
 
     async fn next_record_inner(
         &mut self,
         decode_value: bool,
         timing: Option<&mut crate::payload_artifact::AppendPayloadTiming>,
-        full_history: bool,
     ) -> io::Result<Option<HydratedRecord>> {
         let line = match &mut self.inner {
             RolloutLineReaderInner::Plain { reader, partial } => next_plain_raw_record(reader, partial)
@@ -1269,18 +1202,10 @@ impl RolloutLineReader {
         self.last_line_terminated = terminated;
         if let Some(revision) = self.source_revision.as_mut() { revision.push(&line, terminated); }
         if self.source_only {
-            self.last_line_typed = false;
             return Ok(Some(HydratedRecord::Text(line)));
         }
-        let row = if full_history {
-            self.wire_format.observe_history_line(&line)?
-        } else {
-            self.wire_format.observe_line(&line)?
-        };
-        self.last_line_typed = row != RolloutWireRow::Legacy;
-        if row == RolloutWireRow::Typed
-            || (row == RolloutWireRow::Legacy && !crate::payload_artifact::may_be_reference(&line))
-        {
+        self.wire_format.observe_line(&line)?;
+        if !crate::payload_artifact::may_be_reference(&line) {
             return Ok(Some(HydratedRecord::Text(line)));
         }
         if self.exclude_context_replay
@@ -1366,9 +1291,6 @@ impl RolloutLineReader {
         }
         match result {
             Ok(line) => Ok(Some(line)),
-            Err(error) if row == RolloutWireRow::DetachedMarker => {
-                Err(self.wire_format.invalid_record(error))
-            }
             Err(error) => {
                 self.unresolved_payloads = self.unresolved_payloads.saturating_add(1);
                 tracing::warn!(path = %self.path.display(), %error, "skipping unreadable rollout payload");
@@ -1432,8 +1354,7 @@ fn open_rollout_file_with(
 /// Hydrates a selected rollout for feedback on a blocking thread. Both raw
 /// records and referenced bodies are bounded before allocation. On any gap the
 /// caller omits this attachment with the record-specific error, never silently
-/// uploads a smaller stub-only history. Version-2 rows are projected to v1;
-/// the source and sidecars are read-only.
+/// uploads a smaller stub-only history. The source and sidecars are read-only.
 pub fn read_rollout_for_feedback(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     use std::io::BufRead;
     use std::io::Read;
@@ -1468,22 +1389,9 @@ pub fn read_rollout_for_feedback(path: &Path, max_bytes: usize) -> io::Result<Ve
         }
         let line = String::from_utf8(line)
             .map_err(|_| io::Error::other(format!("rollout record {record} has invalid UTF-8")))?;
-        let row = wire_format.observe_line(&line)?;
-        let line = if row == RolloutWireRow::Typed {
-            line
-        } else {
-            crate::payload_artifact::hydrate_line_bounded(&physical, line, remaining as u64)
-                .map_err(|error| io::Error::other(format!("rollout record {record}: {error}")))?
-        };
-        let line = if row == RolloutWireRow::Legacy {
-            line
-        } else {
-            let value = serde_json::from_str(&line)
-                .map_err(|error| wire_format.invalid_record(error))?;
-            let value = normalize_rollout_v2(value)
-                .map_err(|error| wire_format.invalid_record(error))?;
-            serde_json::to_string(&value).map_err(io::Error::other)?
-        };
+        wire_format.observe_line(&line)?;
+        let line = crate::payload_artifact::hydrate_line_bounded(&physical, line, remaining as u64)
+            .map_err(|error| io::Error::other(format!("rollout record {record}: {error}")))?;
         let needs_newline = !line.ends_with('\n');
         if line.len().saturating_add(usize::from(needs_newline)) > remaining {
             return Err(io::Error::other(format!(
@@ -2496,7 +2404,6 @@ mod reader {
             return Ok(RolloutLineReader {
                 path: source_path,
                 last_line_terminated: true,
-                last_line_typed: false,
                 wire_format: Default::default(),
                 source_revision: None,
                 source_only: false,
@@ -2520,7 +2427,6 @@ mod reader {
         Ok(RolloutLineReader {
             path: source_path,
             last_line_terminated: true,
-            last_line_typed: false,
             wire_format: Default::default(),
             source_revision: None,
             source_only: false,

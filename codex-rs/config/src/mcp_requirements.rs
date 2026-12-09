@@ -1,16 +1,15 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
 use crate::mcp_types::McpServerConfig;
-use crate::mcp_types::McpServerTransportConfig;
 use regex_lite::Regex;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpServerIdentity {
     Command { command: String },
-    Url { url: String },
 }
 
 impl<'de> Deserialize<'de> for McpServerIdentity {
@@ -18,20 +17,23 @@ impl<'de> Deserialize<'de> for McpServerIdentity {
     where
         D: serde::Deserializer<'de>,
     {
-        // Keep legacy extra-field tolerance, but never discard another identity.
+        // Keep legacy extra-field tolerance, but never reinterpret a retired
+        // URL identity as a command requirement.
         #[derive(Deserialize)]
         struct RawIdentity {
-            command: Option<String>,
-            url: Option<String>,
+            command: String,
+            #[serde(flatten)]
+            extra: BTreeMap<String, serde::de::IgnoredAny>,
         }
         let raw = RawIdentity::deserialize(deserializer)?;
-        match (raw.command, raw.url) {
-            (Some(command), None) => Ok(Self::Command { command }),
-            (None, Some(url)) => Ok(Self::Url { url }),
-            _ => Err(serde::de::Error::custom(
-                "MCP identity must specify exactly one of command or url",
-            )),
+        if raw.extra.contains_key("url") {
+            return Err(serde::de::Error::custom(
+                "MCP identity must specify only a command",
+            ));
         }
+        Ok(Self::Command {
+            command: raw.command,
+        })
     }
 }
 
@@ -139,22 +141,14 @@ struct RawMcpServerCommandIdentity {
     command: McpServerCommandMatcher,
 }
 
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct RawMcpServerUrlIdentity {
-    url: McpServerValueMatcher,
-}
-
 /// A requirement for one named MCP server.
 ///
 /// The `Identity` variant preserves the released exact-match contract. The
-/// command and URL variants are the normalized matcher-based forms accepted
-/// under the `identity` key.
+/// `Command` variant is the matcher-based form accepted under the `identity` key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpServerRequirement {
     Identity { identity: McpServerIdentity },
     Command(McpServerCommandMatcher),
-    Url(McpServerValueMatcher),
 }
 
 #[derive(Deserialize)]
@@ -167,7 +161,6 @@ struct RawMcpServerRequirement {
 enum RawMcpServerIdentity {
     Exact(McpServerIdentity),
     Command(RawMcpServerCommandIdentity),
-    Url(RawMcpServerUrlIdentity),
 }
 
 impl<'de> Deserialize<'de> for McpServerRequirement {
@@ -180,7 +173,6 @@ impl<'de> Deserialize<'de> for McpServerRequirement {
         match identity {
             RawMcpServerIdentity::Exact(identity) => Ok(Self::Identity { identity }),
             RawMcpServerIdentity::Command(matcher) => Ok(Self::Command(matcher.command)),
-            RawMcpServerIdentity::Url(matcher) => Ok(Self::Url(matcher.url)),
         }
     }
 }
@@ -197,43 +189,23 @@ impl McpServerRequirement {
                 }
                 Ok(())
             }
-            Self::Url(matcher) => matcher.validate(),
         }
     }
 
     pub fn matches(&self, server: &McpServerConfig) -> bool {
-        match (self, &server.transport) {
-            (
-                Self::Identity {
-                    identity:
-                        McpServerIdentity::Command {
-                            command: want_command,
-                        },
-                },
-                McpServerTransportConfig::Stdio {
-                    command: got_command,
-                    ..
-                },
-            ) => got_command == want_command,
-            (
-                Self::Identity {
-                    identity: McpServerIdentity::Url { url: want_url },
-                },
-                McpServerTransportConfig::StreamableHttp { url: got_url, .. },
-            ) => got_url == want_url,
-            (Self::Command(matcher), McpServerTransportConfig::Stdio { command, args, .. }) => {
-                matcher.executable == *command
-                    && matcher.args.len() == args.len()
+        match self {
+            Self::Identity {
+                identity: McpServerIdentity::Command { command },
+            } => server.command == *command,
+            Self::Command(matcher) => {
+                matcher.executable == server.command
+                    && matcher.args.len() == server.args.len()
                     && matcher
                         .args
                         .iter()
-                        .zip(args)
+                        .zip(&server.args)
                         .all(|(matcher, arg)| matcher.matches(arg))
             }
-            (Self::Url(matcher), McpServerTransportConfig::StreamableHttp { url, .. }) => {
-                matcher.matches(url)
-            }
-            _ => false,
         }
     }
 }

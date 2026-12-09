@@ -1,30 +1,19 @@
 use super::*;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::git_workspace::GitWorkspaceMetadataSource;
-use crate::shell_snapshot::ShellSnapshotFile;
 use codex_code_mode::CancellationCause;
 use codex_core_skills::HostSkillsSnapshot;
 use codex_file_system::FileSystemSandboxContext;
 use codex_model_provider::SharedModelProvider;
-use codex_model_provider::create_model_provider;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
-use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::openai_models::ModelInfo;
-use codex_protocol::openai_models::ToolMode;
 use codex_protocol::protocol::ErrorEvent;
-use codex_protocol::protocol::MultiAgentVersion;
-use codex_protocol::protocol::ThreadHistoryMode;
-use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::schema_validation::DenyExternalSchemaRetrieval;
 use codex_protocol::schema_validation::check_input_schema;
 use codex_utils_path_uri::PathUri;
-use futures::FutureExt;
-use futures::future::BoxFuture;
-use futures::future::Shared;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
@@ -43,7 +32,6 @@ impl TurnSkillsContext {
     }
 }
 
-pub(crate) type ShellSnapshotTask = Shared<BoxFuture<'static, Option<Arc<ShellSnapshotFile>>>>;
 
 pub(crate) struct TurnEnvironmentLifecycle {
     cancellation: CancellationToken,
@@ -89,84 +77,22 @@ pub(crate) struct DeferredToolActivationState {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PendingToolContext {
     pub(crate) items: Vec<ResponseItem>,
-    pub(crate) search_items: Vec<ResponseItem>,
-    activations: Vec<(codex_tools::ToolName, String)>,
 }
 
 #[derive(Clone)]
 pub(crate) struct TurnEnvironment {
+    /// Local owner label in operation and output receipts, not a routing selector.
     pub(crate) environment_id: String,
     pub(crate) environment: Arc<Environment>,
-    cwd: PathUri,
-    pub(crate) shell: Option<shell::Shell>,
-    pub(crate) operating_system: Option<String>,
-    pub(crate) shell_snapshot: ShellSnapshotTask,
-    pub(crate) shell_snapshot_origin: Option<crate::shell_snapshot::ShellSnapshotOrigin>,
-    pub(crate) shell_snapshot_tasks: Option<tokio_util::task::TaskTracker>,
-    pub(crate) runtime: Option<codex_exec_server::EnvironmentRuntime>,
-    lifecycle: Option<Arc<TurnEnvironmentLifecycle>>,
+    cwd: AbsolutePathBuf,
+    cwd_uri: PathUri,
+    pub(crate) shell: shell::Shell,
+    _lifecycle: Arc<TurnEnvironmentLifecycle>,
 }
 
 impl TurnEnvironment {
-    fn apply_runtime(
-        &mut self,
-        runtime: codex_exec_server::EnvironmentRuntime,
-    ) -> Result<(), codex_exec_server::ExecServerError> {
-        let changed = self
-            .runtime
-            .as_ref()
-            .is_none_or(|old| old.incarnation != runtime.incarnation);
-        self.shell = Some(
-            shell::Shell::from_environment_shell_info(runtime.info.shell.clone())
-                .map_err(|error| codex_exec_server::ExecServerError::Protocol(error.to_string()))?,
-        );
-        self.operating_system = runtime.info.operating_system.clone();
-        if changed {
-            // An old Cmd snapshot is not valid for a new initialized session.
-            self.shell_snapshot = futures::future::ready(None).boxed().shared();
-        }
-        self.runtime = Some(runtime);
-        if changed && let Some(runtime) = &self.runtime {
-            self.environment = Arc::new(self.environment.bound_to_runtime(runtime));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn refresh_cached_runtime(&mut self) -> bool {
-        if !self.environment.is_remote() {
-            return true;
-        }
-        self.environment.is_ready()
-            && self
-                .environment
-                .cached_runtime()
-                .is_some_and(|runtime| self.apply_runtime(runtime).is_ok())
-    }
-
-    pub(crate) async fn refresh_runtime(
-        &mut self,
-    ) -> Result<(), codex_exec_server::ExecServerError> {
-        if let Some(runtime) = self.environment.current_runtime().await? {
-            self.apply_runtime(runtime)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn exec_backend(&self) -> Arc<dyn codex_exec_server::ExecBackend> {
-        self.runtime.as_ref().map_or_else(
-            || self.environment.get_exec_backend(),
-            |runtime| Arc::clone(&runtime.exec_backend),
-        )
-    }
-
     pub(crate) fn owner_id(&self) -> String {
-        format!(
-            "{}:{}",
-            self.environment.approval_scope_id(),
-            self.runtime
-                .as_ref()
-                .map_or("local", |runtime| runtime.incarnation.as_str())
-        )
+        format!("{}:local", self.environment.approval_scope_id())
     }
 
     pub(crate) fn provenance(&self) -> codex_protocol::items::EnvironmentProvenance {
@@ -177,81 +103,34 @@ impl TurnEnvironment {
     }
 
     pub(crate) fn new(
-        environment_id: String,
         environment: Arc<Environment>,
-        cwd: PathUri,
-        shell: Option<shell::Shell>,
+        cwd: AbsolutePathBuf,
+        shell: shell::Shell,
+        lifecycle: Arc<TurnEnvironmentLifecycle>,
     ) -> Self {
-        let runtime = environment.cached_runtime();
-        let environment = match &runtime {
-            Some(runtime) => Arc::new(environment.bound_to_runtime(runtime)),
-            None => environment,
-        };
+        let cwd_uri = PathUri::from_abs_path(&cwd);
         Self {
-            environment_id,
-            runtime,
-            operating_system: (!environment.is_remote()).then(|| std::env::consts::OS.to_string()),
+            environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_owned(),
             environment,
             cwd,
+            cwd_uri,
             shell,
-            shell_snapshot: futures::future::ready(None).boxed().shared(),
-            shell_snapshot_origin: None,
-            shell_snapshot_tasks: None,
-            lifecycle: None,
+            _lifecycle: lifecycle,
         }
     }
 
-    pub(crate) fn attach_lifecycle(&mut self, lifecycle: Arc<TurnEnvironmentLifecycle>) {
-        self.lifecycle = Some(lifecycle);
-    }
-
-    pub(crate) fn lifecycle(&self) -> Option<Arc<TurnEnvironmentLifecycle>> {
-        self.lifecycle.clone()
-    }
-
-    pub(crate) fn detach_lifecycle(&mut self) {
-        self.lifecycle = None;
-    }
-
-    pub(crate) async fn shell_snapshot_for_config(
-        &self,
-        cwd: &PathUri,
-        config: &Config,
-    ) -> Option<Arc<ShellSnapshotFile>> {
-        let origin = self.shell_snapshot_origin.as_ref()?;
-        if !config.features.enabled(Feature::ShellSnapshot)
-            || origin.policy != config.permissions.shell_environment_policy
-            || self.shell.as_ref() != Some(&origin.shell)
-        {
-            return None;
-        }
-        self.ready_shell_snapshot(cwd)
-    }
-
-    fn ready_shell_snapshot(&self, cwd: &PathUri) -> Option<Arc<ShellSnapshotFile>> {
-        if self.cwd != *cwd {
-            return None;
-        }
-        self.shell_snapshot.clone().now_or_never().flatten()
-    }
-
-
-    pub(crate) fn cwd(&self) -> &PathUri {
+    pub(crate) fn native_cwd(&self) -> &AbsolutePathBuf {
         &self.cwd
     }
 
-    pub(crate) fn selection(&self) -> TurnEnvironmentSelection {
-        TurnEnvironmentSelection {
-            environment_id: self.environment_id.clone(),
-            cwd: self.cwd.clone(),
-        }
+    pub(crate) fn cwd(&self) -> &PathUri {
+        &self.cwd_uri
     }
 }
 
 impl std::fmt::Debug for TurnEnvironment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TurnEnvironment")
-            .field("environment_id", &self.environment_id)
             .field("environment", &self.environment)
             .field("cwd", &self.cwd)
             .field("shell", &self.shell)
@@ -312,10 +191,6 @@ impl PreparedOutputSchema {
             request,
             validator,
         }))
-    }
-
-    pub(crate) fn original(&self) -> &Value {
-        &self.original
     }
 
     pub(crate) fn request_schema(&self) -> &Arc<crate::client_common::RequestOutputSchema> {
@@ -431,6 +306,11 @@ impl Default for CurrentTurnTokenUsage {
 }
 
 impl TurnContext {
+    pub(crate) fn supports_interactive_user_input(&self) -> bool {
+        !matches!(self.session_source, SessionSource::Exec | SessionSource::Mcp)
+            && self.app_server_client_name.as_deref() != Some("codex_exec")
+    }
+
     pub(crate) fn paired_lifecycle(&self) -> Arc<paired_lifecycle::PairedLifecycle> {
         // Model-specific views share the same turn extension data.
         self.extension_data
@@ -537,8 +417,6 @@ pub struct TurnContext {
     pub(crate) base_instructions: Arc<BaseInstructions>,
     pub(crate) auth_manager: Option<Arc<AuthManager>>,
     pub(crate) model_info: ModelInfo,
-    /// Whether this session's Code Mode cells can run; see `effective_tool_mode`.
-    pub(crate) code_mode_available: bool,
     pub(crate) session_telemetry: SessionTelemetry,
     pub(crate) provider: SharedModelProvider,
     /// The raw per-turn setting before model capability normalization. Policy
@@ -550,7 +428,6 @@ pub struct TurnContext {
     pub(crate) late_reasoning_effort: LateReasoningEffort,
     pub(crate) reasoning_summary: ReasoningSummaryConfig,
     pub(crate) session_source: SessionSource,
-    pub(crate) history_mode: ThreadHistoryMode,
     pub(crate) parent_thread_id: Option<ThreadId>,
     pub(crate) originator: String,
     pub(crate) environments: TurnEnvironmentSnapshot,
@@ -558,8 +435,6 @@ pub struct TurnContext {
     pub(crate) timezone: Option<String>,
     pub(crate) app_server_client_name: Option<String>,
     pub(crate) developer_instructions: Option<String>,
-    pub(crate) collaboration_mode: CollaborationMode,
-    pub(crate) multi_agent_version: MultiAgentVersion,
     pub(crate) validation_mode: codex_protocol::validation::ValidationMode,
     pub(crate) validation_root_turn: (String, String),
     pub(crate) personality: Option<Personality>,
@@ -620,11 +495,6 @@ type RuntimeIdentity = (
     Option<codex_protocol::protocol::SessionBuildInfo>,
 );
 
-enum TurnMultiAgentRuntime {
-    ResolveAndStore,
-    Preview,
-}
-
 /// Only fields below are rewritten by [`Session::build_per_turn_config`].
 /// Comparing this projection is sufficient to decide whether its clone still
 /// represents the base config, without walking unrelated config maps and layer
@@ -641,7 +511,6 @@ fn same_turn_config_projection(left: &Config, right: &Config) -> bool {
         && left.service_tier == right.service_tier
         && left.validation_mode == right.validation_mode
         && left.personality == right.personality
-        && left.web_search_mode == right.web_search_mode
         && left.features == right.features
 }
 
@@ -680,57 +549,6 @@ impl TurnContext {
             .items
             .extend(contexts);
     }
-
-    pub(crate) async fn queue_tool_search_context(
-        &self,
-        call_id: &str,
-        tools: &[codex_tools::ToolName],
-        items: Vec<ResponseItem>,
-    ) {
-        let activations = {
-            let state = self
-                .deferred_tool_activations
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tools
-                .iter()
-                .filter_map(|name| {
-                    state
-                        .capability_revisions
-                        .get(name)
-                        .map(|revision| (name.clone(), revision.clone()))
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut pending = self.pending_post_tool_contexts.lock().await;
-        let context = pending.entry(call_id.into()).or_default();
-        context.activations.extend(activations);
-        context.search_items.extend(items);
-    }
-
-    pub(crate) fn commit_tool_search_activations(&self, context: PendingToolContext) {
-        let mut state = self
-            .deferred_tool_activations
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = false;
-        for (name, revision) in context.activations {
-            if state.capability_revisions.get(&name) != Some(&revision) {
-                continue;
-            }
-            let activation = DeferredToolActivation {
-                root_task_epoch: self.sub_id.clone(),
-                provenance: name.to_string(),
-                capability_revision: revision,
-            };
-            changed |= state.activations.get(&name) != Some(&activation);
-            state.activations.insert(name, activation);
-        }
-        if changed {
-            state.revision = state.revision.saturating_add(1);
-        }
-    }
-
 
     pub(crate) fn record_dispatched_tool_name(&self, tool_name: &str) {
         self.dispatched_tool_names
@@ -772,11 +590,7 @@ impl TurnContext {
             .clone()
     }
 
-    /// Returns the host-native cwd resolved for this turn.
-    ///
-    /// Per-turn config construction derives this value from the primary selected
-    /// environment when its URI uses the host path convention, and otherwise
-    /// preserves the session's explicit legacy fallback.
+    /// Returns the Windows cwd resolved for this turn.
     pub(crate) fn cwd(&self) -> &AbsolutePathBuf {
         &self.config.cwd
     }
@@ -785,14 +599,8 @@ impl TurnContext {
         &self.effective_workspace_roots
     }
 
-    /// Returns the selected environment cwd without projecting foreign paths
-    /// onto the host. Falls back to the resolved host cwd only when no ready
-    /// environment is selected.
     pub(crate) fn cwd_uri(&self) -> PathUri {
-        self.environments
-            .primary()
-            .map(|environment| environment.cwd().clone())
-            .unwrap_or_else(|| PathUri::from_abs_path(self.cwd()))
+        PathUri::from_abs_path(self.cwd())
     }
 
     pub(crate) fn activate_deferred_tools(
@@ -864,10 +672,6 @@ impl TurnContext {
         (state.revision, activated)
     }
 
-    pub(crate) fn activated_deferred_tools(&self) -> HashSet<codex_tools::ToolName> {
-        self.deferred_tool_activation_snapshot().1
-    }
-
     pub(crate) fn refresh_deferred_tool_capabilities(
         &self,
         capability_revisions: Arc<HashMap<codex_tools::ToolName, String>>,
@@ -899,15 +703,15 @@ impl TurnContext {
     }
 
     pub(crate) fn permission_profile(&self) -> PermissionProfile {
-        PermissionProfile::Disabled
+        self.permission_profile.clone()
     }
 
     pub(crate) fn file_system_sandbox_policy(&self) -> FileSystemSandboxPolicy {
-        FileSystemSandboxPolicy::unrestricted()
+        self.permission_profile.file_system_sandbox_policy()
     }
 
     pub(crate) fn network_sandbox_policy(&self) -> NetworkSandboxPolicy {
-        NetworkSandboxPolicy::Enabled
+        self.permission_profile.network_sandbox_policy()
     }
 
     pub(crate) fn sandbox_policy(&self) -> SandboxPolicy {
@@ -949,206 +753,6 @@ impl TurnContext {
         self.model_info.effective_context_window()
     }
 
-    pub(crate) fn apps_enabled(&self) -> bool {
-        let uses_codex_backend = self
-            .auth_manager
-            .as_deref()
-            .is_some_and(AuthManager::current_auth_uses_codex_backend);
-        self.config
-            .features
-            .apps_enabled_for_auth(uses_codex_backend)
-            && self.config.orchestrator_mcp_enabled
-    }
-
-    pub(crate) async fn with_model(
-        &self,
-        model: String,
-        models_manager: &SharedModelsManager,
-    ) -> Self {
-        let mut config = (*self.config).clone();
-        config.model = Some(model.clone());
-        let selection = models_manager
-            .get_model_info_and_available_models(
-                model.as_str(),
-                &config.to_models_manager_config(),
-                RefreshStrategy::OnlineIfUncached,
-                config.http_client_factory(),
-            )
-            .await;
-        if let Some(error) = selection.refresh_error {
-            tracing::warn!(%error, "model refresh failed; using the current scoped catalog");
-        }
-        let model_info = selection.model_info;
-        let available_models = selection.available_models;
-        let supported_reasoning_levels = model_info
-            .supported_reasoning_levels
-            .iter()
-            .map(|preset| preset.effort.clone())
-            .collect::<Vec<_>>();
-        let reasoning_effort = if let Some(current_reasoning_effort) =
-            self.current_reasoning_effort()
-        {
-            if supported_reasoning_levels.contains(&current_reasoning_effort) {
-                Some(current_reasoning_effort)
-            } else {
-                supported_reasoning_levels
-                    .get(supported_reasoning_levels.len().saturating_sub(1) / 2)
-                    .cloned()
-                    .or_else(|| model_info.default_reasoning_level.clone())
-            }
-        } else {
-            supported_reasoning_levels
-                .get(supported_reasoning_levels.len().saturating_sub(1) / 2)
-                .cloned()
-                .or_else(|| model_info.default_reasoning_level.clone())
-        };
-        // The configured effort was selected for the current turn's model.
-        // For previous-model maintenance, use its resolved effort if a known
-        // ordinary preset is not in the previous model's authoritative catalog.
-        // Keep explicit custom/disabled settings and the request builder's
-        // existing Max/Ultra downgrade behavior.
-        let configured_reasoning_effort =
-            self.current_configured_reasoning_effort().and_then(|effort| {
-                if !model_info.used_fallback_model_metadata
-                    && !supported_reasoning_levels.is_empty()
-                    && matches!(
-                        effort,
-                        ReasoningEffortConfig::Minimal
-                            | ReasoningEffortConfig::Low
-                            | ReasoningEffortConfig::Medium
-                            | ReasoningEffortConfig::High
-                            | ReasoningEffortConfig::XHigh
-                    )
-                    && !supported_reasoning_levels.contains(&effort)
-                {
-                    reasoning_effort.clone()
-                } else {
-                    Some(effort)
-                }
-            });
-        config.model_reasoning_effort = reasoning_effort.clone();
-
-        let collaboration_mode = self.collaboration_mode.with_updates(
-            Some(model.clone()),
-            Some(reasoning_effort.clone()),
-            /*developer_instructions*/ None,
-        );
-        let effective_workspace_roots = config.effective_workspace_roots().into();
-
-        Self {
-            hook_context_budget: Arc::clone(&self.hook_context_budget),
-            sub_id: self.sub_id.clone(),
-            trace_id: self.trace_id.clone(),
-            config: Arc::new(config),
-            effective_workspace_roots,
-            model_filesystem_context: OnceLock::new(),
-            // A model switch changes the active catalog metadata, but the provider request must
-            // keep using the base instructions that established this session. The compact
-            // `<model_switch>` delta communicates the compatibility boundary to the new model.
-            base_instructions: Arc::clone(&self.base_instructions),
-            auth_manager: self.auth_manager.clone(),
-            model_info: model_info.clone(),
-            code_mode_available: self.code_mode_available,
-            session_telemetry: self
-                .session_telemetry
-                .clone()
-                .with_model(model.as_str(), model_info.slug.as_str()),
-            provider: self.provider.clone(),
-            configured_reasoning_effort,
-            reasoning_effort,
-            // The variant's efforts above already carry this turn's selection.
-            late_reasoning_effort: Default::default(),
-            reasoning_summary: self.reasoning_summary,
-            session_source: self.session_source.clone(),
-            history_mode: self.history_mode,
-            parent_thread_id: self.parent_thread_id,
-            originator: self.originator.clone(),
-            environments: self.environments.clone(),
-            current_date: self.current_date.clone(),
-            timezone: self.timezone.clone(),
-            app_server_client_name: self.app_server_client_name.clone(),
-            developer_instructions: self.developer_instructions.clone(),
-            collaboration_mode,
-            multi_agent_version: self.multi_agent_version,
-            validation_mode: self.validation_mode,
-            validation_root_turn: self.validation_root_turn.clone(),
-            personality: self.personality,
-            approval_policy: self.approval_policy.clone(),
-            permission_profile: self.permission_profile.clone(),
-            windows_sandbox_level: self.windows_sandbox_level,
-            available_models,
-            final_output_json_schema: self.final_output_json_schema.clone(),
-            dynamic_tools: self.dynamic_tools.clone(),
-            workspace_execution_coordinator: Arc::clone(&self.workspace_execution_coordinator),
-            deferred_tool_activations: Arc::clone(&self.deferred_tool_activations),
-            turn_metadata_state: self.turn_metadata_state.clone(),
-            extension_data: Arc::clone(&self.extension_data),
-            pending_post_tool_contexts: Arc::clone(&self.pending_post_tool_contexts),
-            turn_skills: self.turn_skills.clone(),
-            turn_timing_state: Arc::clone(&self.turn_timing_state),
-            tool_call_acceptance: Arc::clone(&self.tool_call_acceptance),
-            full_suite_budget: Arc::clone(&self.full_suite_budget),
-            durable_history_completed_commits: Arc::clone(&self.durable_history_completed_commits),
-            terminal_error: Arc::clone(&self.terminal_error),
-            post_tool_stop_reason: Arc::clone(&self.post_tool_stop_reason),
-            agent_task_binding: Arc::clone(&self.agent_task_binding),
-            server_model_warning_emitted: AtomicBool::new(
-                self.server_model_warning_emitted.load(Ordering::Relaxed),
-            ),
-            model_verification_emitted: AtomicBool::new(
-                self.model_verification_emitted.load(Ordering::Relaxed),
-            ),
-            service_tier_warning: Arc::clone(&self.service_tier_warning),
-            dispatched_tool_names: Arc::clone(&self.dispatched_tool_names),
-            dispatched_mcp_servers: Arc::clone(&self.dispatched_mcp_servers),
-            cancellation_cause: Arc::new(OnceLock::new()),
-            runtime_identity_cache: Default::default(),
-        }
-    }
-
-    pub(crate) fn file_system_sandbox_context(
-        &self,
-        additional_permissions: Option<AdditionalPermissionProfile>,
-        cwd: &PathUri,
-    ) -> FileSystemSandboxContext {
-        Self::file_system_sandbox_context_for_profile(
-            &self.permission_profile,
-            additional_permissions.as_ref(),
-            cwd,
-            self.effective_workspace_roots(),
-            self.windows_sandbox_level,
-            self.config.permissions.windows_sandbox_private_desktop,
-        )
-    }
-
-    /// Builds the filesystem sandbox context for a permission profile. Turn setup
-    /// uses it before a `TurnContext` exists so host repository-skill discovery
-    /// runs under the same authority that [`Self::file_system_sandbox_context`] gives the turn.
-    pub(crate) fn file_system_sandbox_context_for_profile(
-        _permission_profile: &PermissionProfile,
-        _additional_permissions: Option<&AdditionalPermissionProfile>,
-        _cwd: &PathUri,
-        _workspace_roots: &[AbsolutePathBuf],
-        _windows_sandbox_level: WindowsSandboxLevel,
-        _windows_sandbox_private_desktop: bool,
-    ) -> FileSystemSandboxContext {
-        FileSystemSandboxContext::from_permission_profile(PermissionProfile::Disabled)
-    }
-
-    fn non_legacy_file_system_sandbox_policy(&self) -> Option<FileSystemSandboxPolicy> {
-        // Omit the derived split filesystem policy when it is equivalent to
-        // the legacy sandbox policy. This keeps turn-context payloads stable
-        // while both fields exist; once callers consume only the split policy,
-        // this comparison and the legacy projection should go away.
-        let legacy_file_system_sandbox_policy =
-            FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(
-                &self.sandbox_policy(),
-                self.cwd(),
-            );
-        let file_system_sandbox_policy = self.file_system_sandbox_policy();
-        (file_system_sandbox_policy != legacy_file_system_sandbox_policy)
-            .then_some(file_system_sandbox_policy)
-    }
 
     #[expect(
         clippy::expect_used,
@@ -1198,7 +802,6 @@ impl TurnContext {
                         settings,
                         &turn.reasoning_summary,
                         &turn.config.service_tier,
-                        turn.config.web_search_mode.value(),
                     ))?,
                 ),
                 ("selected_model_v1", serde_json::to_value(&turn.model_info)?),
@@ -1232,24 +835,12 @@ impl TurnContext {
             current_date: self.current_date.clone(),
             timezone: self.timezone.clone(),
             approval_policy: self.approval_policy.value(),
-            sandbox_policy: self.sandbox_policy(),
             permission_profile: Some(self.permission_profile()),
             network: self.turn_context_network_item(),
-            file_system_sandbox_policy: self.non_legacy_file_system_sandbox_policy(),
             model: self.model_info.slug.clone(),
             comp_hash: self.model_info.comp_hash.clone(),
             personality: Some(self.personality),
-            collaboration_mode: Some(match self.late_reasoning_effort.selected() {
-                Some(effort) => self.collaboration_mode.with_updates(
-                    /*model*/ None,
-                    Some(effort),
-                    /*developer_instructions*/ None,
-                ),
-                None => self.collaboration_mode.clone(),
-            }),
-            multi_agent_version: Some(self.multi_agent_version),
-            multi_agent_mode: super::multi_agents::effective_multi_agent_mode(self)
-                .map(|mode| mode.to_persisted_mode()),
+
             validation_mode: Some(self.validation_mode),
             validation_root_turn: Some(self.validation_root_turn.clone()),
             validation_attempts: self.full_suite_budget.persisted_attempts(),
@@ -1292,9 +883,7 @@ fn local_time_context() -> (String, String) {
 
 impl Session {
     fn supports_effort_updates(turn: &TurnContext) -> bool {
-        turn.provider.info().is_openai()
-            && turn.model_info.use_responses_lite
-            && turn.model_info.supports_reasoning_effort_updates
+        turn.model_info.supports_reasoning_effort_updates
             && !turn.session_source.is_non_root_agent()
             && !matches!(turn.session_source, SessionSource::Internal(_))
     }
@@ -1316,10 +905,9 @@ impl Session {
         };
         let selected = {
             let state = self.state.lock().await;
-            let mode = &state.session_configuration.collaboration_mode;
-            (mode.mode == turn.collaboration_mode.mode
-                && mode.model() == turn.collaboration_mode.model())
-            .then(|| mode.reasoning_effort())
+            let configuration = &state.session_configuration;
+            (Some(configuration.model.as_str()) == turn.config.model.as_deref())
+                .then(|| configuration.model_reasoning_effort.clone())
         };
         let Some(effort) = selected.filter(|effort| effort != &turn.current_reasoning_effort())
         else {
@@ -1379,12 +967,7 @@ impl Session {
                         .raw_items()
                         .iter()
                         .rev()
-                        .take_while(|item| {
-                            !matches!(
-                                item,
-                                ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-                            )
-                        })
+                        .take_while(|item| !matches!(item, ResponseItem::Compaction { .. }))
                         .find_map(|item| match item {
                             ResponseItem::ConfigurationUpdate { reasoning } => Some(&reasoning.effort),
                             _ => None,
@@ -1521,15 +1104,14 @@ impl Session {
         let matches_projection = |candidate: &Config| {
             Arc::ptr_eq(&candidate.config_layer_stack, &config.config_layer_stack)
                 && candidate.cwd == cwd
-                && candidate.model.as_deref() == Some(session_configuration.collaboration_mode.model())
+                && candidate.model.as_deref() == Some(session_configuration.model.as_str())
                 && candidate.workspace_roots == session_configuration.workspace_roots
                 && candidate.permissions == permissions
-                && candidate.model_reasoning_effort == session_configuration.collaboration_mode.reasoning_effort()
+                && candidate.model_reasoning_effort == session_configuration.model_reasoning_effort.clone()
                 && candidate.model_reasoning_summary == session_configuration.model_reasoning_summary
                 && candidate.service_tier == session_configuration.service_tier
                 && candidate.validation_mode == session_configuration.validation_mode
                 && candidate.personality == session_configuration.personality
-                && candidate.web_search_mode == config.web_search_mode
                 && candidate.features == config.features
         };
         if matches_projection(&config) {
@@ -1542,10 +1124,10 @@ impl Session {
         }
         let mut per_turn_config = (*config).clone();
         per_turn_config.cwd = cwd;
-        per_turn_config.model = Some(session_configuration.collaboration_mode.model().to_string());
+        per_turn_config.model = Some(session_configuration.model.clone());
         per_turn_config.workspace_roots = session_configuration.workspace_roots.clone();
         per_turn_config.permissions = permissions;
-        per_turn_config.model_reasoning_effort = session_configuration.collaboration_mode.reasoning_effort();
+        per_turn_config.model_reasoning_effort = session_configuration.model_reasoning_effort.clone();
         per_turn_config.model_reasoning_summary = session_configuration.model_reasoning_summary;
         per_turn_config.service_tier = session_configuration.service_tier.clone();
         per_turn_config.validation_mode = session_configuration.validation_mode;
@@ -1575,9 +1157,9 @@ impl Session {
         session_id: SessionId,
         auth_manager: Option<Arc<AuthManager>>,
         session_telemetry: &SessionTelemetry,
-        provider: ModelProviderInfo,
+        provider: SharedModelProvider,
         session_configuration: &SessionConfiguration,
-        multi_agent_version: MultiAgentVersion,
+
         per_turn_config: Arc<Config>,
         model_info: ModelInfo,
         available_models: Arc<Vec<ModelPreset>>,
@@ -1587,18 +1169,16 @@ impl Session {
         skills_snapshot: HostSkillsSnapshot,
     ) -> TurnContext {
         let configured_reasoning_effort =
-            session_configuration.collaboration_mode.reasoning_effort();
+            session_configuration.model_reasoning_effort.clone();
         let reasoning_effort = configured_reasoning_effort.clone();
         let reasoning_summary = session_configuration
             .model_reasoning_summary
             .unwrap_or(model_info.default_reasoning_summary);
         let session_telemetry = session_telemetry.clone().with_model(
-            session_configuration.collaboration_mode.model(),
+            session_configuration.model.as_str(),
             model_info.slug.as_str(),
         );
         let session_source = session_configuration.session_source.clone();
-        let auth_manager_for_context = auth_manager.clone();
-        let provider_for_context = create_model_provider(provider, auth_manager);
         let session_telemetry_for_context = session_telemetry;
         let resolved_service_tier = get_service_tier(
             per_turn_config.service_tier.clone(),
@@ -1619,9 +1199,6 @@ impl Session {
             &session_configuration.session_source,
             session_configuration.thread_source.clone(),
             sub_id.clone(),
-            &session_configuration.permission_profile(),
-            session_configuration.windows_sandbox_level,
-            false,
             git_metadata_source,
         ));
         let (current_date, timezone) = local_time_context();
@@ -1643,17 +1220,15 @@ impl Session {
             effective_workspace_roots,
             model_filesystem_context: OnceLock::new(),
             base_instructions,
-            auth_manager: auth_manager_for_context,
+            auth_manager,
             model_info,
-            code_mode_available: true,
             session_telemetry: session_telemetry_for_context,
-            provider: provider_for_context,
+            provider,
             configured_reasoning_effort,
             reasoning_effort,
             late_reasoning_effort: Default::default(),
             reasoning_summary,
             session_source,
-            history_mode: session_configuration.history_mode,
             parent_thread_id: session_configuration.parent_thread_id,
             originator: session_configuration.originator.clone(),
             environments,
@@ -1661,8 +1236,6 @@ impl Session {
             timezone: Some(timezone),
             app_server_client_name: session_configuration.app_server_client_name.clone(),
             developer_instructions: session_configuration.developer_instructions.clone(),
-            collaboration_mode: session_configuration.collaboration_mode.clone(),
-            multi_agent_version,
             validation_mode: session_configuration.validation_mode,
             validation_root_turn,
             personality: session_configuration.personality,
@@ -1739,12 +1312,12 @@ impl Session {
         sub_id: String,
         session_configuration: SessionConfiguration,
         final_output_json_schema: Option<Option<Arc<PreparedOutputSchema>>>,
-    ) -> Arc<TurnContext> {
+    ) -> CodexResult<Arc<TurnContext>> {
         self.new_turn_context_from_configuration(
             sub_id,
             session_configuration,
             final_output_json_schema,
-            TurnMultiAgentRuntime::ResolveAndStore,
+            /*enrich_git_metadata*/ true,
             /*admitted_turn_start*/ true,
         )
         .await
@@ -1754,12 +1327,12 @@ impl Session {
         &self,
         sub_id: String,
         session_configuration: SessionConfiguration,
-    ) -> Arc<TurnContext> {
+    ) -> CodexResult<Arc<TurnContext>> {
         self.new_turn_context_from_configuration(
             sub_id,
             session_configuration,
             /*final_output_json_schema*/ None,
-            TurnMultiAgentRuntime::Preview,
+            /*enrich_git_metadata*/ false,
             /*admitted_turn_start*/ false,
         )
         .await
@@ -1771,12 +1344,9 @@ impl Session {
         sub_id: String,
         session_configuration: SessionConfiguration,
         final_output_json_schema: Option<Option<Arc<PreparedOutputSchema>>>,
-        multi_agent_runtime: TurnMultiAgentRuntime,
+        enrich_git_metadata: bool,
         admitted_turn_start: bool,
-    ) -> Arc<TurnContext> {
-        // Preview exists only to prepare the startup router/transport. Its
-        // metadata state is discarded; the admitted turn owns fresh enrichment.
-        let enrich_git_metadata = matches!(&multi_agent_runtime, TurnMultiAgentRuntime::ResolveAndStore);
+    ) -> CodexResult<Arc<TurnContext>> {
         // A reattached child already in the current scope uses the root's
         // exact budget even if it has a fresh control handle.
         let root_validation = if admitted_turn_start
@@ -1799,12 +1369,7 @@ impl Session {
             .await
             .primary_local_metadata_source();
         let primary_turn_environment = turn_environments.primary().cloned();
-        // TODO(anp): Migrate per-turn config and legacy TurnContext cwd consumers to PathUri so
-        // a foreign primary environment does not fall back to the session's host cwd.
-        let cwd = primary_turn_environment
-            .as_ref()
-            .and_then(|turn_environment| turn_environment.cwd().to_abs_path().ok())
-            .unwrap_or_else(|| session_configuration.cwd().clone());
+        let cwd = turn_environments.cwd().unwrap_or_else(|| session_configuration.cwd()).clone();
         let previous_config = self.turn_config_cache.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let per_turn_config = Self::build_per_turn_config_with_reuse(
@@ -1814,11 +1379,10 @@ impl Session {
         // Keep the plugin/skill dependency chain independent of the catalog,
         // but resolve model metadata and picker entries from one catalog snapshot.
         let models_config = per_turn_config.to_models_manager_config();
-        let (selection, skills_snapshot) = tokio::join!(
+        let (selection, skills_snapshot) = tokio::try_join!(
             self.services.models_manager.get_model_info_and_available_models(
-                session_configuration.collaboration_mode.model(),
+                session_configuration.model.as_str(),
                 &models_config,
-                RefreshStrategy::Offline,
                 per_turn_config.http_client_factory(),
             ),
             async {
@@ -1839,41 +1403,19 @@ impl Session {
                 let repository_sandbox = fs
                     .as_ref()
                     .and(primary_turn_environment.as_ref())
-                    .map(|environment| {
-                        TurnContext::file_system_sandbox_context_for_profile(
-                            &session_configuration.permission_profile(),
-                            /*additional_permissions*/ None,
-                            environment.cwd(),
-                            &per_turn_config.effective_workspace_roots(),
-                            session_configuration.windows_sandbox_level,
-                            per_turn_config.permissions.windows_sandbox_private_desktop,
-                        )
-                    });
-                self.services
+                    .map(|_| FileSystemSandboxContext::default());
+                Ok(self.services
                     .skills_service
                     .snapshot_for_config(&skills_input, fs, repository_sandbox.as_ref())
-                    .await
+                    .await)
             },
-        );
-        if let Some(error) = selection.refresh_error {
-            tracing::warn!(%error, "model refresh failed; using the current scoped turn catalog");
-        }
+        )?;
         let model_info = selection.model_info;
         let available_models = selection.available_models;
         self.services
             .thread_extension_data
             .insert(model_info.clone());
 
-        let multi_agent_version = match multi_agent_runtime {
-            TurnMultiAgentRuntime::ResolveAndStore => {
-                self.resolve_multi_agent_version_for_model(&model_info, &per_turn_config)
-            }
-            TurnMultiAgentRuntime::Preview => self
-                .multi_agent_version()
-                .or(model_info.multi_agent_version)
-                .unwrap_or_else(|| per_turn_config.multi_agent_version_from_features())
-                .runtime_version(),
-        };
         let resolved_service_tier = get_service_tier(
             per_turn_config.service_tier.clone(),
             per_turn_config.features.enabled(Feature::FastMode),
@@ -1911,7 +1453,6 @@ impl Session {
             &self.services.session_telemetry,
             session_configuration.provider.clone(),
             &session_configuration,
-            multi_agent_version,
             per_turn_config,
             model_info,
             available_models,
@@ -1923,7 +1464,6 @@ impl Session {
         if let Some(final_schema) = final_output_json_schema {
             turn_context.final_output_json_schema = final_schema;
         }
-        turn_context.code_mode_available = self.services.code_mode_service.is_available();
         turn_context.full_suite_budget = self.services.agent_control.task_coordinator()
             .validation_budget_for_turn(
                 &turn_context.validation_root_turn,
@@ -1938,23 +1478,17 @@ impl Session {
         }
         turn_context.full_suite_budget
             .restore_policy_attempts(&session_configuration.validation_attempts);
-        if !turn_context.config.ephemeral {
-            turn_context.turn_timing_state.bind_detail_archive(
-                &turn_context.config.codex_home, &self.thread_id.to_string(), &turn_context.sub_id,
-            );
-        }
+        turn_context.turn_timing_state.bind_detail_archive(
+            &turn_context.config.codex_home, &self.thread_id.to_string(), &turn_context.sub_id,
+        );
         turn_context
             .turn_timing_state
             .bind_live_phase_events(turn_context.sub_id.clone(), self.tx_event.clone());
         let turn_context = Arc::new(turn_context);
-        if enrich_git_metadata && turn_context
-            .environments
-            .single_local_environment_cwd()
-            .is_some()
-        {
+        if enrich_git_metadata && turn_context.environments.primary().is_some() {
             turn_context.turn_metadata_state.spawn_git_enrichment_task();
         }
-        turn_context
+        Ok(turn_context)
     }
 
     /// Resolve a different scope from the authenticated origin selected for this
@@ -2036,53 +1570,24 @@ impl Session {
         self.maybe_emit_service_tier_warning(tc, service_tier.as_deref())
             .await;
 
-        if tc.model_info.used_fallback_model_metadata {
-            self.send_event(
-                tc,
-                EventMsg::Warning(WarningEvent {
-                    message: format!(
-                        "Model metadata for `{}` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.",
-                        tc.model_info.slug
-                    ),
-                }),
-            )
-            .await;
-        }
-
-        if !tc.code_mode_available
-            && matches!(
-                crate::tools::requested_tool_mode(tc),
-                ToolMode::CodeMode | ToolMode::CodeModeOnly
-            )
-            && let Some(message) = self
-                .services
-                .code_mode_service
-                .take_unavailable_warning(crate::tools::effective_tool_mode(tc))
-        {
-            self.send_event(tc, EventMsg::Warning(WarningEvent { message }))
-                .await;
-        }
-
-        if let Some(message) =
-            unsupported_code_mode_warning(&tc.model_info, tc.config.features.get())
-        {
+        if let Some(message) = self.services.code_mode_service.take_unavailable_warning() {
             self.send_event(tc, EventMsg::Warning(WarningEvent { message }))
                 .await;
         }
     }
 
-    pub(crate) async fn new_default_turn(&self) -> Arc<TurnContext> {
+    pub(crate) async fn new_default_turn(&self) -> CodexResult<Arc<TurnContext>> {
         self.new_default_turn_with_sub_id(self.next_internal_sub_id())
             .await
     }
 
-    pub(crate) async fn new_default_turn_with_sub_id(&self, sub_id: String) -> Arc<TurnContext> {
+    pub(crate) async fn new_default_turn_with_sub_id(&self, sub_id: String) -> CodexResult<Arc<TurnContext>> {
         let session_configuration = self.default_turn_configuration().await;
         self.new_turn_context_from_configuration(
             sub_id,
             session_configuration,
             /*final_output_json_schema*/ None,
-            TurnMultiAgentRuntime::ResolveAndStore,
+            /*enrich_git_metadata*/ true,
             /*admitted_turn_start*/ false,
         )
         .await
@@ -2093,7 +1598,7 @@ impl Session {
     pub(crate) async fn new_default_admitted_turn_with_sub_id(
         &self,
         sub_id: String,
-    ) -> Arc<TurnContext> {
+    ) -> CodexResult<Arc<TurnContext>> {
         let session_configuration = self.default_turn_configuration().await;
         self.new_turn_from_configuration(
             sub_id,
@@ -2106,7 +1611,7 @@ impl Session {
     pub(crate) async fn new_startup_prewarm_turn_with_sub_id(
         &self,
         sub_id: String,
-    ) -> Arc<TurnContext> {
+    ) -> CodexResult<Arc<TurnContext>> {
         let session_configuration = self.default_turn_configuration().await;
         self.new_startup_prewarm_turn_from_configuration(sub_id, session_configuration)
             .await

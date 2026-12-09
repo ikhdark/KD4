@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::process::Stdio;
@@ -29,6 +30,7 @@ use super::dispatcher::hook_execution_mode_label;
 use super::dispatcher::hook_handler_type_label;
 use super::dispatcher::hook_scope_label;
 use super::dispatcher::scope_for_event;
+use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::HookExecutionMode;
 use codex_protocol::protocol::HookHandlerType;
 #[cfg(windows)]
@@ -117,29 +119,26 @@ async fn run_command_with_reservation(
     execution: &HookExecution,
     reservation: impl Future<Output = io::Result<codex_utils_pty::ManagedRootProcess>>,
 ) -> CommandRunResult {
-    let mut command = build_command(shell, handler);
+    let mut command = match build_command(shell, handler) {
+        Ok(command) => command,
+        Err(error) => {
+            return finish_command_error(
+                chrono::Utc::now().timestamp(),
+                Instant::now(),
+                error.to_string(),
+                "spawn_error",
+            );
+        }
+    };
     command.current_dir(cwd);
     run_owned_command(
         command,
         input_json,
         handler.timeout_sec,
-        true,
+        handler.event_name,
         reservation,
         handler.plugin_trust.as_ref(),
-        Some(execution),
-    )
-    .await
-}
-
-pub(crate) async fn run_finalizer_command(command: Command, timeout_sec: u64) -> CommandRunResult {
-    run_owned_command(
-        command,
-        "",
-        timeout_sec,
-        false,
-        codex_utils_pty::ManagedRootProcess::reserve_with_reclaim(),
-        /*plugin_trust*/ None,
-        /*execution*/ None,
+        execution,
     )
     .await
 }
@@ -148,10 +147,10 @@ async fn run_owned_command(
     mut command: Command,
     input_json: &str,
     timeout_sec: u64,
-    protocol_streams: bool,
+    event_name: HookEventName,
     reservation: impl Future<Output = io::Result<codex_utils_pty::ManagedRootProcess>>,
     plugin_trust: Option<&super::plugin_trust::PluginHookTrust>,
-    execution: Option<&HookExecution>,
+    execution: &HookExecution,
 ) -> CommandRunResult {
     let started_at = chrono::Utc::now().timestamp();
     let started = Instant::now();
@@ -347,9 +346,10 @@ async fn run_owned_command(
             Err(err) => Err(err),
         }
     };
-    // Keep partial captures and any observed native status outside the timed
-    // future. Exit 2 remains authoritative when only stdout overflows, provided
-    // we captured all of stderr; a partial instruction must never be parsed.
+    // Other events can retain a fully captured exit-2 instruction despite
+    // interrupted capture. A terminal hook's instruction must not authorize a
+    // new completion attempt when execution itself did not settle normally.
+    let terminal = matches!(event_name, HookEventName::Stop | HookEventName::SubagentStop);
     let mut stdout_capture = CapturedOutput::default();
     let mut stderr_capture = CapturedOutput::default();
     let mut root_status = None;
@@ -362,8 +362,8 @@ async fn run_owned_command(
                     .map_err(CommandRunError::Wait)
             },
             async { write_stdin.await.map_err(CommandRunError::Stdin) },
-            capture_output(stdout, &mut stdout_capture, protocol_streams),
-            capture_output(stderr, &mut stderr_capture, protocol_streams),
+            capture_output(stdout, &mut stdout_capture),
+            capture_output(stderr, &mut stderr_capture),
         )?;
         Ok::<_, CommandRunError>(())
     };
@@ -376,33 +376,45 @@ async fn run_owned_command(
                 root_status,
                 stdout_capture,
                 stderr_capture,
-                protocol_streams,
                 /*overflow*/ false,
             )
         }
         Ok(Err(CommandRunError::OutputLimit)) => {
             let cleaned_status = process.cleanup().await;
+            let status = root_status.or(cleaned_status);
+            if terminal {
+                return finish_command_run(
+                    started_at,
+                    started,
+                    CommandRunCompletion {
+                        exit_code: status.and_then(|status| status.code()),
+                        stdout: stdout_capture.into_diagnostic(),
+                        stderr: stderr_capture.into_diagnostic(),
+                        output_failure: Some(CommandOutputFailure::OutputLimit),
+                        outcome: "output_limit",
+                        ..Default::default()
+                    },
+                );
+            }
             finish_captured_command(
                 started_at,
                 started,
-                root_status.or(cleaned_status),
+                status,
                 stdout_capture,
                 stderr_capture,
-                protocol_streams,
                 /*overflow*/ true,
             )
         }
         Ok(Err(err)) => {
             let cleaned_status = process.cleanup().await;
             let status = root_status.or(cleaned_status);
-            if protocol_streams && status.as_ref().and_then(ExitStatus::code) == Some(2) {
+            if !terminal && status.as_ref().and_then(ExitStatus::code) == Some(2) {
                 return finish_captured_command(
                     started_at,
                     started,
                     status,
                     stdout_capture,
                     stderr_capture,
-                    protocol_streams,
                     /*overflow*/ false,
                 );
             }
@@ -417,6 +429,7 @@ async fn run_owned_command(
                 started_at,
                 started,
                 CommandRunCompletion {
+                    exit_code: status.and_then(|status| status.code()),
                     stdout: stdout_capture.into_diagnostic(),
                     stderr: stderr_capture.into_diagnostic(),
                     error: Some(error),
@@ -428,18 +441,18 @@ async fn run_owned_command(
         Err(_) => {
             let cleaned_status = process.cleanup().await;
             let status = root_status.or(cleaned_status);
-            if protocol_streams && status.as_ref().and_then(ExitStatus::code) == Some(2) {
+            if !terminal && status.as_ref().and_then(ExitStatus::code) == Some(2) {
                 return finish_captured_command(
                     started_at,
                     started,
                     status,
                     stdout_capture,
                     stderr_capture,
-                    protocol_streams,
                     /*overflow*/ false,
                 );
             }
             let mut result = finish_timeout(started_at, started, timeout_sec);
+            result.exit_code = status.and_then(|status| status.code());
             result.stdout = stdout_capture.into_diagnostic();
             result.stderr = stderr_capture.into_diagnostic();
             result
@@ -453,11 +466,11 @@ const HOOK_LAUNCH_CANCELLED: u8 = 2;
 
 struct HookLaunchFence<'a> {
     state: Arc<AtomicU8>,
-    execution: Option<&'a HookExecution>,
+    execution: &'a HookExecution,
 }
 
 impl<'a> HookLaunchFence<'a> {
-    fn new(execution: Option<&'a HookExecution>) -> Self {
+    fn new(execution: &'a HookExecution) -> Self {
         Self {
             state: Arc::new(AtomicU8::new(HOOK_LAUNCH_PENDING)),
             execution,
@@ -474,9 +487,7 @@ impl Drop for HookLaunchFence<'_> {
             Ordering::Acquire,
         ) == Err(HOOK_LAUNCH_ENTERED)
         {
-            if let Some(execution) = self.execution {
-                execution.mark_effects_possible();
-            }
+            self.execution.mark_effects_possible();
             crate::mark_command_effects_possible();
         }
     }
@@ -761,20 +772,15 @@ impl CapturedOutput {
 async fn capture_output(
     mut output: impl AsyncRead + Unpin,
     captured: &mut CapturedOutput,
-    enforce_limit: bool,
 ) -> Result<(), CommandRunError> {
     let mut buffer = [0_u8; HOOK_STREAM_READ_BUFFER_BYTES];
     loop {
-        let read_size = if enforce_limit {
-            // Read at most one byte beyond the retained limit, to distinguish
-            // an exact-cap stream followed by EOF from an overflow.
-            let consumed = usize::try_from(captured.total_bytes).unwrap_or(usize::MAX);
-            buffer
-                .len()
-                .min(HOOK_STREAM_CAPTURE_MAX_BYTES.saturating_sub(consumed) + 1)
-        } else {
-            buffer.len()
-        };
+        // Read at most one byte beyond the retained limit, to distinguish
+        // an exact-cap stream followed by EOF from an overflow.
+        let consumed = usize::try_from(captured.total_bytes).unwrap_or(usize::MAX);
+        let read_size = buffer
+            .len()
+            .min(HOOK_STREAM_CAPTURE_MAX_BYTES.saturating_sub(consumed) + 1);
         let bytes_read = output
             .read(&mut buffer[..read_size])
             .await
@@ -784,7 +790,7 @@ async fn capture_output(
             return Ok(());
         }
         captured.push(&buffer[..bytes_read]);
-        if enforce_limit && captured.was_truncated() {
+        if captured.was_truncated() {
             return Err(CommandRunError::OutputLimit);
         }
     }
@@ -796,12 +802,11 @@ fn finish_captured_command(
     status: Option<ExitStatus>,
     stdout_capture: CapturedOutput,
     stderr_capture: CapturedOutput,
-    protocol_streams: bool,
     overflow: bool,
 ) -> CommandRunResult {
     let exit_code = status.and_then(|status| status.code());
     let mut output_failure = None;
-    let stdout = if protocol_streams && exit_code == Some(0) {
+    let stdout = if exit_code == Some(0) {
         if !stdout_capture.is_complete() {
             output_failure = Some(CommandOutputFailure::OutputLimit);
             String::new()
@@ -817,7 +822,7 @@ fn finish_captured_command(
     } else {
         stdout_capture.into_diagnostic()
     };
-    let stderr = if protocol_streams && exit_code == Some(2) {
+    let stderr = if exit_code == Some(2) {
         if !stderr_capture.is_complete() {
             output_failure = Some(CommandOutputFailure::UnavailableBlockingInstruction);
             String::new()
@@ -912,38 +917,21 @@ fn finish_timeout(started_at: i64, started: Instant, timeout_sec: u64) -> Comman
     )
 }
 
-fn build_command(shell: &CommandShell, handler: &ConfiguredHandler) -> Command {
-    let mut command = if shell.program.is_empty() {
-        default_shell_command()
-    } else {
-        Command::new(&shell.program)
-    };
-    let script = plugin_command_for_shell(command.as_std().get_program(), handler);
-    if shell.program.is_empty() {
-        append_shell_command(&mut command, &script, true);
-    } else {
-        command.args(&shell.args);
-
-        append_shell_command(
-            &mut command,
-            &script,
-            shell.args.iter().any(|arg| arg.eq_ignore_ascii_case("/c")),
-        );
-    }
-    command.envs(&handler.env);
+fn build_command(shell: &CommandShell, handler: &ConfiguredHandler) -> io::Result<Command> {
+    let pwsh_path = shell.pwsh_path.as_deref().ok_or_else(|| {
+        io::Error::new(ErrorKind::NotFound, "PowerShell 7 is unavailable for hook execution")
+    })?;
+    let mut command = Command::new(pwsh_path);
     command
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(plugin_command(handler))
+        .envs(&handler.env);
+    Ok(command)
 }
 
 // Keep plugin paths in the environment. Substituting their values into shell
 // source causes legal path characters to be interpreted as executable syntax.
-fn plugin_command_for_shell(shell_program: &std::ffi::OsStr, handler: &ConfiguredHandler) -> String {
-    let program = Path::new(shell_program)
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let cmd = program == "cmd";
-    let powershell = program == "powershell" || program == "pwsh";
+fn plugin_command(handler: &ConfiguredHandler) -> String {
     let mut script = handler.command.clone();
     for key in [
         "PLUGIN_ROOT",
@@ -951,35 +939,9 @@ fn plugin_command_for_shell(shell_program: &std::ffi::OsStr, handler: &Configure
         "PLUGIN_DATA",
         "CLAUDE_PLUGIN_DATA",
     ] {
-        if !handler.env.contains_key(key) {
-            continue;
+        if handler.env.contains_key(key) {
+            script = script.replace(&format!("${{{key}}}"), &format!("${{env:{key}}}"));
         }
-        let replacement = if cmd {
-            format!("%{key}%")
-        } else if powershell {
-            format!("${{env:{key}}}")
-        } else {
-            continue;
-        };
-        script = script.replace(&format!("${{{key}}}"), &replacement);
     }
     script
 }
-
-#[cfg(windows)]
-fn append_shell_command(command: &mut Command, script: &str, use_raw_argument: bool) {
-    if use_raw_argument {
-        command.raw_arg(format!(r#""{script}""#));
-    } else {
-        command.arg(script);
-    }
-}
-
-#[cfg(windows)]
-fn default_shell_command() -> Command {
-    let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
-    let mut command = Command::new(comspec);
-    command.arg("/C");
-    command
-}
-

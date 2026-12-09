@@ -100,7 +100,6 @@ pub(super) async fn thread_inventory_check(config: &Config) -> DoctorCheck {
     thread_inventory_check_for_roots(
         config.codex_home.as_path(),
         config.sqlite_home.as_path(),
-        config.model_provider_id.as_str(),
     )
     .await
 }
@@ -108,14 +107,12 @@ pub(super) async fn thread_inventory_check(config: &Config) -> DoctorCheck {
 async fn thread_inventory_check_for_roots(
     codex_home: &Path,
     sqlite_home: &Path,
-    default_provider: &str,
 ) -> DoctorCheck {
     let scan = scan_rollout_files(codex_home).await;
     let state_db_path = codex_state::state_db_path(sqlite_home);
 
     let observed_suffix = scan.observed_suffix();
     let mut details = vec![
-        format!("default model provider: {default_provider}"),
         format!(
             "rollout DB active files: {}{observed_suffix}",
             scan.active_count()

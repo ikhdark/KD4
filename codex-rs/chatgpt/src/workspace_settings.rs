@@ -102,10 +102,6 @@ pub async fn codex_plugins_enabled_for_workspace(
     let Some(auth) = auth else {
         return Ok(true);
     };
-    if !auth.is_chatgpt_auth() {
-        return Ok(true);
-    }
-
     if !auth.is_workspace_account() {
         return Ok(true);
     }

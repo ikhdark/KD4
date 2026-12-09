@@ -23,7 +23,6 @@ pub(crate) struct CanonicalPathsHandler;
 #[serde(deny_unknown_fields)]
 struct Arguments {
     paths: Vec<String>,
-    environment_id: Option<String>,
 }
 
 impl ToolExecutor<ToolInvocation> for CanonicalPathsHandler {
@@ -38,7 +37,7 @@ impl ToolExecutor<ToolInvocation> for CanonicalPathsHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: "canonical_paths".into(),
-            description: "Inspect existing file or directory paths by resolving symlinks and Windows junctions through the selected environment's filesystem, without a shell or content reads. Accepts 1-32 native paths (1-4096 UTF-8 bytes each). Absolute paths stay absolute; relative paths and dot/parent segments are resolved lexically against the selected environment cwd before filesystem resolution. Uses one bounded filesystem batch (one sandbox helper or remote RPC). Returns one result per input in input order, including duplicates; missing, inaccessible, unsupported and other failures have no canonical_path and do not discard successful siblings. Does not invent paths for missing targets or fall back to the host. inspection_only is always true: each resolution is a separate point-in-time name observation, not an atomic batch, resource identity, confinement proof, permission grant or guarantee for later access. Resolving before access does not prevent replacement races; security-sensitive operations must validate the opened resource in their owning operation. No content, snapshot, read-history or source-inspection credit is delivered.".into(),
+            description: "Inspect existing file or directory paths by resolving symlinks and Windows junctions through the selected environment's filesystem, without a shell or content reads. Accepts 1-32 native paths (1-4096 UTF-8 bytes each). Absolute paths stay absolute; relative paths and dot/parent segments are resolved lexically against the selected environment cwd before filesystem resolution. Uses one bounded filesystem batch (one sandbox helper when required). Returns one result per input in input order, including duplicates; missing, inaccessible, unsupported and other failures have no canonical_path and do not discard successful siblings. Does not invent paths for missing targets or fall back to the host. inspection_only is always true: each resolution is a separate point-in-time name observation, not an atomic batch, resource identity, confinement proof, permission grant or guarantee for later access. Resolving before access does not prevent replacement races; security-sensitive operations must validate the opened resource in their owning operation. No content, snapshot, read-history or source-inspection credit is delivered.".into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
@@ -46,7 +45,6 @@ impl ToolExecutor<ToolInvocation> for CanonicalPathsHandler {
                     JsonSchema::string(Some("Existing native file or directory path, absolute or cwd-relative. No URI, shell expansion or wildcard interpretation.".into())),
                     Some("1-32 paths in result order; each 1-4096 UTF-8 bytes without NUL.".into()),
                 )),
-                ("environment_id".into(), JsonSchema::string(Some("Omit for the selected primary execution environment; never falls back to the host.".into()))),
             ]), Some(vec!["paths".into()]), Some(false.into())),
             output_schema: Some(json!({
                 "type":"object", "additionalProperties":false,
@@ -90,17 +88,13 @@ impl ToolExecutor<ToolInvocation> for CanonicalPathsHandler {
             }
             let environment = wait_for_tool_environment(
                 &invocation.step_context.environments,
-                args.environment_id.as_deref(),
                 &invocation.cancellation_token,
             )
             .await?
             .ok_or_else(|| {
                 error("canonical_paths requires a selected execution environment".into())
             })?;
-            let sandbox = invocation
-                .step_context
-                .turn
-                .file_system_sandbox_context(None, environment.cwd());
+            let sandbox = codex_file_system::FileSystemSandboxContext::default();
             let filesystem = environment.environment.get_filesystem();
             let cancelled =
                 || error("canonical_paths cancelled; no inspection results returned".into());

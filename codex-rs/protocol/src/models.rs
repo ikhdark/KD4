@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -1037,19 +1036,6 @@ pub enum ResponseItem {
         #[ts(optional)]
         internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
     },
-    LocalShellCall {
-        /// Legacy id field retained for compatibility with older payloads.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        id: Option<ResponseItemId>,
-        /// Set when using the Responses API.
-        call_id: Option<String>,
-        status: LocalShellStatus,
-        action: LocalShellAction,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
-    },
     FunctionCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1149,28 +1135,6 @@ pub enum ResponseItem {
         #[ts(optional)]
         internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
     },
-    // Emitted by the Responses API when the agent triggers a web search.
-    // Example payload (from SSE `response.output_item.done`):
-    // {
-    //   "id":"ws_...",
-    //   "type":"web_search_call",
-    //   "status":"completed",
-    //   "action": {"type":"search","query":"weather: San Francisco, CA"}
-    // }
-    WebSearchCall {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        id: Option<ResponseItemId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        status: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        action: Option<WebSearchAction>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
-    },
     // Emitted by the Responses API when the agent triggers image generation.
     // Example payload:
     // {
@@ -1198,7 +1162,6 @@ pub enum ResponseItem {
         #[ts(optional)]
         internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
     },
-    #[serde(alias = "compaction_summary")]
     Compaction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1214,17 +1177,6 @@ pub enum ResponseItem {
     },
     // Compaction triggers are request controls, not durable response items.
     CompactionTrigger {},
-    ContextCompaction {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        id: Option<ResponseItemId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        encrypted_content: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
-    },
     #[serde(other)]
     Other,
 }
@@ -1241,18 +1193,15 @@ impl ResponseItem {
             Self::AdditionalTools { id, .. }
             | Self::Message { id, .. }
             | Self::AgentMessage { id, .. }
-            | Self::LocalShellCall { id, .. }
             | Self::FunctionCall { id, .. }
             | Self::ToolSearchCall { id, .. }
             | Self::FunctionCallOutput { id, .. }
             | Self::CustomToolCall { id, .. }
             | Self::CustomToolCallOutput { id, .. }
             | Self::ToolSearchOutput { id, .. }
-            | Self::WebSearchCall { id, .. }
             | Self::Reasoning { id, .. }
             | Self::ImageGenerationCall { id, .. }
-            | Self::Compaction { id, .. }
-            | Self::ContextCompaction { id, .. } => id.as_ref(),
+            | Self::Compaction { id, .. } => id.as_ref(),
             Self::ConfigurationUpdate { .. } | Self::CompactionTrigger { .. } | Self::Other => None,
         }
     }
@@ -1263,18 +1212,15 @@ impl ResponseItem {
             Self::AdditionalTools { id, .. }
             | Self::Message { id, .. }
             | Self::AgentMessage { id, .. }
-            | Self::LocalShellCall { id, .. }
             | Self::FunctionCall { id, .. }
             | Self::ToolSearchCall { id, .. }
             | Self::FunctionCallOutput { id, .. }
             | Self::CustomToolCall { id, .. }
             | Self::CustomToolCallOutput { id, .. }
             | Self::ToolSearchOutput { id, .. }
-            | Self::WebSearchCall { id, .. }
             | Self::Reasoning { id, .. }
             | Self::ImageGenerationCall { id, .. }
-            | Self::Compaction { id, .. }
-            | Self::ContextCompaction { id, .. } => *id = new_id,
+            | Self::Compaction { id, .. } => *id = new_id,
             Self::ConfigurationUpdate { .. } | Self::CompactionTrigger { .. } | Self::Other => {}
         }
     }
@@ -1286,16 +1232,14 @@ impl ResponseItem {
             Self::Message { .. } => Some("msg"),
             Self::AgentMessage { .. } => Some("amsg"),
             Self::Reasoning { .. } => Some("rs"),
-            Self::LocalShellCall { .. } => Some("lsh"),
             Self::FunctionCall { .. } => Some("fc"),
             Self::ToolSearchCall { .. } => Some("tsc"),
             Self::FunctionCallOutput { .. } => Some("fco"),
             Self::CustomToolCall { .. } => Some("ctc"),
             Self::CustomToolCallOutput { .. } => Some("ctco"),
             Self::ToolSearchOutput { .. } => Some("tso"),
-            Self::WebSearchCall { .. } => Some("ws"),
             Self::ImageGenerationCall { .. } => Some("ig"),
-            Self::Compaction { .. } | Self::ContextCompaction { .. } => Some("cmp"),
+            Self::Compaction { .. } => Some("cmp"),
             Self::ConfigurationUpdate { .. } | Self::CompactionTrigger { .. } | Self::Other => None,
         }
     }
@@ -1367,11 +1311,6 @@ impl ResponseItem {
                 "reasoning", id if id.is_some(), summary,
                 content if !should_serialize_reasoning_content(content), encrypted_content,
             ),
-            Self::LocalShellCall { id, call_id, status, action,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "local_shell_call", id if id.is_some(), call_id, status, action,
-            ),
             Self::FunctionCall { id, name, namespace, arguments, call_id,
                 internal_chat_message_metadata_passthrough: _,
             } => serialize_item!(
@@ -1408,12 +1347,6 @@ impl ResponseItem {
                 "tool_search_output", id if id.is_some(), call_id, status,
                 execution, tools, omitted_result_count if omitted_result_count.is_some(),
             ),
-            Self::WebSearchCall { id, status, action,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "web_search_call", id if id.is_some(), status if status.is_some(),
-                action if action.is_some(),
-            ),
             Self::ImageGenerationCall { id, status, revised_prompt, result, error,
                 internal_chat_message_metadata_passthrough: _,
             } => serialize_item!(
@@ -1425,12 +1358,6 @@ impl ResponseItem {
                 internal_chat_message_metadata_passthrough: _,
             } => serialize_item!(
                 "compaction", id if id.is_some(), encrypted_content,
-            ),
-            Self::ContextCompaction { id, encrypted_content,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "context_compaction", id if id.is_some(),
-                encrypted_content if encrypted_content.is_some(),
             ),
             Self::ConfigurationUpdate { .. }
             | Self::AdditionalTools { .. }
@@ -1452,10 +1379,6 @@ impl ResponseItem {
                 ..
             }
             | Self::Reasoning {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::LocalShellCall {
                 internal_chat_message_metadata_passthrough: metadata,
                 ..
             }
@@ -1483,19 +1406,11 @@ impl ResponseItem {
                 internal_chat_message_metadata_passthrough: metadata,
                 ..
             }
-            | Self::WebSearchCall {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
             | Self::ImageGenerationCall {
                 internal_chat_message_metadata_passthrough: metadata,
                 ..
             }
             | Self::Compaction {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::ContextCompaction {
                 internal_chat_message_metadata_passthrough: metadata,
                 ..
             } => metadata.as_ref(),
@@ -1522,10 +1437,6 @@ impl ResponseItem {
                 internal_chat_message_metadata_passthrough: metadata,
                 ..
             }
-            | Self::LocalShellCall {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
             | Self::FunctionCall {
                 internal_chat_message_metadata_passthrough: metadata,
                 ..
@@ -1550,19 +1461,11 @@ impl ResponseItem {
                 internal_chat_message_metadata_passthrough: metadata,
                 ..
             }
-            | Self::WebSearchCall {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
             | Self::ImageGenerationCall {
                 internal_chat_message_metadata_passthrough: metadata,
                 ..
             }
             | Self::Compaction {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::ContextCompaction {
                 internal_chat_message_metadata_passthrough: metadata,
                 ..
             } => Some(metadata),
@@ -1934,112 +1837,6 @@ impl From<ResponseInputItem> for ResponseItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum LocalShellStatus {
-    Completed,
-    InProgress,
-    Incomplete,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum LocalShellAction {
-    Exec(LocalShellExecAction),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
-pub struct LocalShellExecAction {
-    pub command: Vec<String>,
-    pub timeout_ms: Option<u64>,
-    pub working_directory: Option<String>,
-    #[serde(serialize_with = "serialize_local_shell_env")]
-    pub env: Option<HashMap<String, String>>,
-    pub user: Option<String>,
-}
-
-fn serialize_local_shell_env<S: Serializer>(
-    env: &Option<HashMap<String, String>>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    // Replayed calls deserialize into a fresh hash map. Keep the same request
-    // bytes without changing the values or the null/empty distinction.
-    env.as_ref()
-        .map(|env| env.iter().collect::<std::collections::BTreeMap<_, _>>())
-        .serialize(serializer)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
-#[serde(tag = "type", rename_all = "snake_case")]
-#[schemars(rename = "ResponsesApiWebSearchAction")]
-pub enum WebSearchAction {
-    Search {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        query: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        queries: Option<Vec<String>>,
-    },
-    OpenPage {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        url: Option<String>,
-    },
-    FindInPage {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        url: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        pattern: Option<String>,
-    },
-
-    #[serde(other)]
-    Other,
-}
-
-fn web_search_query_detail(query: &Option<String>, queries: &Option<Vec<String>>) -> String {
-    query
-        .clone()
-        .filter(|query| !query.is_empty())
-        .unwrap_or_else(|| {
-            let items = queries.as_ref();
-            let first = items
-                .and_then(|queries| queries.iter().find(|query| !query.is_empty()))
-                .cloned()
-                .unwrap_or_default();
-            if items.is_some_and(|queries| queries.len() > 1) && !first.is_empty() {
-                format!("{first} ...")
-            } else {
-                first
-            }
-        })
-}
-
-pub fn web_search_action_detail(action: &WebSearchAction) -> String {
-    match action {
-        WebSearchAction::Search { query, queries } => web_search_query_detail(query, queries),
-        WebSearchAction::OpenPage { url } => url.clone().unwrap_or_default(),
-        WebSearchAction::FindInPage { url, pattern } => match (pattern, url) {
-            (Some(pattern), Some(url)) => format!("'{pattern}' in {url}"),
-            (Some(pattern), None) => format!("'{pattern}'"),
-            (None, Some(url)) => url.clone(),
-            (None, None) => String::new(),
-        },
-        WebSearchAction::Other => String::new(),
-    }
-}
-
-pub fn web_search_detail(action: Option<&WebSearchAction>, query: &str) -> String {
-    let detail = action.map(web_search_action_detail).unwrap_or_default();
-    if detail.is_empty() {
-        query.to_string()
-    } else {
-        detail
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ReasoningItemReasoningSummary {
     SummaryText { text: String },
@@ -2301,72 +2098,6 @@ impl<'de> Deserialize<'de> for SearchToolCallParams {
             limit: params.limit,
         })
     }
-}
-
-/// If the `name` of a `ResponseItem::FunctionCall` is `shell_command`, the
-/// `arguments` field should deserialize to this struct.
-#[derive(Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-pub struct ShellCommandToolCallParams {
-    /// Explicit, per-receipt compact success with retained output; default false.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub quiet_on_success: Option<bool>,
-    /// Optional model-visible output token budget, capped by policy.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub max_output_tokens: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub program: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub args: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub script_body: Option<String>,
-    /// Shell executable for this command only; never changes session or machine defaults.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub shell: Option<String>,
-    pub workdir: Option<String>,
-
-    /// Whether to run the shell with login shell semantics
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub login: Option<bool>,
-    /// This is the maximum time in milliseconds that the command is allowed to run.
-    #[serde(alias = "timeout")]
-    pub timeout_ms: Option<u64>,
-    /// Maximum time a running command may produce no stdout or stderr before it is
-    /// treated as stalled. A value of zero disables progress-based stall detection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub stall_timeout_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub sandbox_permissions: Option<SandboxPermissions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub prefix_rule: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub additional_permissions: Option<AdditionalPermissionProfile>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub justification: Option<String>,
-    /// Execute normally rather than reusing prior immutable evidence.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub force_fresh: Option<bool>,
-    /// Required for commands recognized as tests, checks, lints, benchmarks,
-    /// or fuzzers so the harness can scope and reuse their proof.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub validation: Option<crate::validation::ValidationCommandContext>,
 }
 
 /// Responses API compatible content items that can be returned by a tool call.
@@ -2655,23 +2386,14 @@ fn mcp_items_to_function_call_output_payload(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type")]
 enum McpContent<'a> {
-    #[serde(rename = "text")]
     Text {
-        #[serde(borrow)]
         text: Cow<'a, str>,
-        #[serde(rename = "_meta", default)]
         meta: Option<Cow<'a, serde_json::Value>>,
     },
-    #[serde(rename = "image")]
     Image {
-        #[serde(borrow)]
         data: Cow<'a, str>,
-        #[serde(rename = "mimeType", alias = "mime_type", borrow)]
         mime_type: Option<Cow<'a, str>>,
-        #[serde(rename = "_meta", default)]
         meta: Option<Cow<'a, serde_json::Value>>,
     },
 }
@@ -2686,7 +2408,7 @@ fn omitted_mcp_binary(content: &serde_json::Value) -> Option<&'static str> {
             resource.get("blob").is_some_and(|blob| !blob.is_null())
         }) => Some("MCP binary resource omitted: the model interface does not accept resource bytes."),
         "image" if !has_mcp_image_fields(object) => {
-            Some("Malformed MCP image omitted: expected string image data and at most one MIME type.")
+            Some("Malformed MCP image omitted: expected string image data and a string mimeType when present.")
         }
         _ => None,
     }
@@ -2694,11 +2416,8 @@ fn omitted_mcp_binary(content: &serde_json::Value) -> Option<&'static str> {
 
 fn has_mcp_image_fields(object: &serde_json::Map<String, serde_json::Value>) -> bool {
     object.get("data").is_some_and(serde_json::Value::is_string)
-        // Serde rejects duplicate aliases even when one value is null.
-        && !(object.contains_key("mimeType") && object.contains_key("mime_type"))
         && object
             .get("mimeType")
-            .or_else(|| object.get("mime_type"))
             .is_none_or(|value| value.is_null() || value.is_string())
 }
 
@@ -2713,7 +2432,6 @@ fn borrow_mcp_content(object: &serde_json::Map<String, serde_json::Value>) -> Op
             data: Cow::Borrowed(object.get("data")?.as_str()?),
             mime_type: object
                 .get("mimeType")
-                .or_else(|| object.get("mime_type"))
                 .and_then(serde_json::Value::as_str)
                 .map(Cow::Borrowed),
             meta,
@@ -2740,10 +2458,7 @@ fn take_mcp_content(content: &mut serde_json::Value) -> Option<McpContent<'stati
         }),
         McpContent::Image { .. } => Some(McpContent::Image {
             data: take_string(object.remove("data")?)?,
-            mime_type: object
-                .remove("mimeType")
-                .or_else(|| object.remove("mime_type"))
-                .and_then(take_string),
+            mime_type: object.remove("mimeType").and_then(take_string),
             meta: object.remove("_meta").map(Cow::Owned),
         }),
     }
@@ -2755,21 +2470,7 @@ fn convert_mcp_content_to_items(
     contents
         .iter()
         .map(|content| {
-            let parsed = match content {
-                // Older borrowed projection also accepted Serde's sequence
-                // representation and numeric tags. Keep that compatibility
-                // off the normal MCP object path.
-                serde_json::Value::Array(_) => McpContent::deserialize(content).ok(),
-                serde_json::Value::Object(object) => {
-                    if object.get("type").is_some_and(serde_json::Value::is_number) {
-                        McpContent::deserialize(content).ok()
-                    } else {
-                        borrow_mcp_content(object)
-                    }
-                }
-                _ => None,
-            };
-            convert_mcp_content_item(parsed, content)
+            convert_mcp_content_item(content.as_object().and_then(borrow_mcp_content), content)
         })
         .collect()
 }

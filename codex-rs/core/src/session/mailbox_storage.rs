@@ -82,9 +82,6 @@ fn recorded_mail_identity(
         RolloutItem::ResponseItem(response @ ResponseItem::AgentMessage {
             id: Some(id), author, recipient, ..
         }) => Some((id, author.as_str(), recipient.as_str(), response.turn_id())),
-        RolloutItem::InterAgentCommunication(InterAgentCommunication {
-            id: Some(id), author, recipient, ..
-        }) => Some((id, author.as_str(), recipient.as_str(), None)),
         _ => None,
     }
 }
@@ -517,7 +514,11 @@ fn read_snapshot(path: &Path) -> io::Result<MailboxSnapshot> {
         .filter(|mail| mail.trigger_turn)
         .filter_map(|mail| mail.id.as_ref())
         .collect();
+    // Tool-triggered mail must carry the same exact attempt across reattach.
+    // Host notifications and initial spawn mail do not use this tool ID namespace.
     if snapshot.typed_followups.keys().any(|id| !trigger_ids.contains(id))
+        || trigger_ids.iter().any(|id| id.as_str().starts_with("agent-message-")
+            && !snapshot.typed_followups.contains_key(*id))
         || snapshot.pending.iter().any(|mail| mail.id.as_ref().is_some_and(|id|
             snapshot.stale_followups.contains(id)))
     {

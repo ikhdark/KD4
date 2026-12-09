@@ -1,4 +1,3 @@
-use codex_protocol::config_types::ModeKind;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -18,35 +17,10 @@ pub(crate) enum GoalSurfaceState {
     Active,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum EnvironmentSurfaceMode {
-    None,
-    One,
-    Multiple,
-}
-
-impl EnvironmentSurfaceMode {
-    pub(crate) fn from_count(count: usize) -> Self {
-        match count {
-            0 => Self::None,
-            1 => Self::One,
-            _ => Self::Multiple,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct DirectMcpToolEntrypoint {
     pub(crate) server_name: String,
     pub(crate) tool_name: String,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-pub(crate) struct NativeEnvironmentContract {
-    pub(crate) explicit_addressing: bool,
-    pub(crate) primary_foreign_cwd: bool,
-    pub(crate) single_local: bool,
 }
 
 /// Coarse inputs that can change which schemas are model-visible.
@@ -62,14 +36,11 @@ pub(crate) struct ToolExposureIdentity {
     pub(crate) mcp_resources_available: bool,
     pub(crate) tool_search_available: bool,
     pub(crate) request_user_input_eligible: bool,
-    pub(crate) collaboration_mode: ModeKind,
-    pub(crate) environment_mode: EnvironmentSurfaceMode,
     pub(crate) environment_starting: bool,
-    pub(crate) windows_shell_guidance: bool,
+    pub(crate) environment_ready: bool,
     /// `spec_plan::shell_approval_surface`: the approval policy decides which
     /// approval parameters the shell tools advertise.
-    pub(crate) shell_approval_surface: (bool, bool),
-    pub(crate) native_environment_contract: NativeEnvironmentContract,
+    pub(crate) shell_approval_surface: bool,
     /// False narrows only the advertisement of apply_patch for an unbound or
     /// read-only (empty write scope) worker; authorization is unchanged.
     pub(crate) worker_patch_exposed: bool,
@@ -83,12 +54,9 @@ pub(crate) struct DynamicToolExposureIdentity {
     pub(crate) mcp_tool_catalog_revision: u64,
     pub(crate) mcp_resources_available: bool,
     pub(crate) request_user_input_eligible: bool,
-    pub(crate) collaboration_mode: ModeKind,
-    pub(crate) environment_mode: EnvironmentSurfaceMode,
     pub(crate) environment_starting: bool,
-    pub(crate) windows_shell_guidance: bool,
-    pub(crate) shell_approval_surface: (bool, bool),
-    pub(crate) native_environment_contract: NativeEnvironmentContract,
+    pub(crate) environment_ready: bool,
+    pub(crate) shell_approval_surface: bool,
     pub(crate) worker_patch_exposed: bool,
     pub(crate) scoped_read_only_assignment: bool,
 }
@@ -101,12 +69,9 @@ impl ToolExposureIdentity {
             mcp_tool_catalog_revision: self.mcp_tool_catalog_revision,
             mcp_resources_available: self.mcp_resources_available,
             request_user_input_eligible: self.request_user_input_eligible,
-            collaboration_mode: self.collaboration_mode,
-            environment_mode: self.environment_mode,
             environment_starting: self.environment_starting,
-            windows_shell_guidance: self.windows_shell_guidance,
+            environment_ready: self.environment_ready,
             shell_approval_surface: self.shell_approval_surface,
-            native_environment_contract: self.native_environment_contract,
             worker_patch_exposed: self.worker_patch_exposed,
             scoped_read_only_assignment: self.scoped_read_only_assignment,
         }
@@ -125,12 +90,9 @@ impl Default for ToolExposureIdentity {
             mcp_resources_available: true,
             tool_search_available: false,
             request_user_input_eligible: true,
-            collaboration_mode: ModeKind::Default,
-            environment_mode: EnvironmentSurfaceMode::One,
             environment_starting: false,
-            windows_shell_guidance: true,
-            shell_approval_surface: (false, false),
-            native_environment_contract: NativeEnvironmentContract::default(),
+            environment_ready: true,
+            shell_approval_surface: false,
             worker_patch_exposed: true,
             scoped_read_only_assignment: false,
         }

@@ -9,13 +9,11 @@ use std::sync::atomic::Ordering;
 use codex_code_mode::CellId;
 use codex_code_mode::CodeModeSession;
 use codex_code_mode::CodeModeSessionProvider;
-use codex_protocol::openai_models::ToolMode;
 use tokio::sync::OnceCell;
 
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::tools::context::SharedTurnDiffTracker;
-use crate::tools::effective_tool_mode;
 
 use super::CodeModePacketAdmission;
 use super::CodeModeService;
@@ -53,22 +51,18 @@ impl CodeModeService {
         Arc::clone(&self.session_provider)
     }
 
-    /// Whether cells can run at all. Checked once: an unavailable host makes
-    /// ordinary Code Mode turns use direct tools instead.
+    /// Whether the host could be located at startup. When it cannot, cells
+    /// report the startup failure; no tool runs any other way.
     pub(crate) fn is_available(&self) -> bool {
         self.availability.is_ok()
     }
 
     /// Returns the unavailability warning the first time it is requested.
-    pub(crate) fn take_unavailable_warning(&self, tool_mode: ToolMode) -> Option<String> {
+    pub(crate) fn take_unavailable_warning(&self) -> Option<String> {
         let error = self.availability.as_ref().err()?;
-        let behavior = match tool_mode {
-            ToolMode::Direct => "Falling back to direct tools",
-            ToolMode::CodeMode | ToolMode::CodeModeOnly => "Code mode will fail closed",
-        };
         (!self.unavailable_warning_emitted.swap(true, Ordering::Relaxed)).then(|| {
             format!(
-                "Code Mode is unavailable because {error}. {behavior}; check that the matching `codex-code-mode-host` is installed and Code Mode is permitted."
+                "Code Mode is unavailable because {error}. Tools run only through Code Mode, so tool calls fail closed until this is fixed; check that the matching `codex-code-mode-host` is installed and Code Mode is permitted."
             )
         })
     }
@@ -188,14 +182,6 @@ impl CodeModeService {
         self.session().await.map(|_| ())
     }
 
-
-    pub(crate) async fn terminate(
-        &self,
-        cell_id: CellId,
-    ) -> Result<codex_code_mode::WaitOutcome, String> {
-        self.session().await?.terminate(cell_id).await
-    }
-
     pub(super) async fn terminate_with_interrupt_cause(
         &self,
         cell_id: CellId,
@@ -270,22 +256,14 @@ impl CodeModeService {
         step_context: Arc<StepContext>,
         tracker: SharedTurnDiffTracker,
         request_signals: crate::session::turn_execution::SamplingRequestSignalCollector,
-    ) -> Option<CodeModeDispatchWorker> {
+    ) -> CodeModeDispatchWorker {
         self.seal_completed_cells();
-        let turn = &step_context.turn;
-        let tool_mode = effective_tool_mode(turn);
-        if !matches!(tool_mode, ToolMode::CodeMode | ToolMode::CodeModeOnly) {
-            return None;
-        }
-
         let exec = ExecContext {
             session: Arc::clone(session),
-            turn: Arc::clone(turn),
+            turn: Arc::clone(&step_context.turn),
         };
-        Some(
-            self.dispatch_broker
-                .start_turn_worker(exec, step_context, tracker, request_signals),
-        )
+        self.dispatch_broker
+            .start_turn_worker(exec, step_context, tracker, request_signals)
     }
 
     async fn session(&self) -> Result<Arc<dyn CodeModeSession>, String> {

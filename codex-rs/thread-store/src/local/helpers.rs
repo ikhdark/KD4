@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::FileTimes;
@@ -7,25 +6,17 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use chrono::DateTime;
-use chrono::Utc;
 use codex_git_utils::GitSha;
 use codex_protocol::ThreadId;
 use codex_protocol::models::PermissionProfile;
-use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::GitInfo;
-use codex_protocol::protocol::NetworkAccess;
-use codex_protocol::protocol::SandboxPolicy;
-use codex_protocol::protocol::SessionSource;
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
-use codex_rollout::ThreadItem;
 use codex_rollout::find_archived_thread_path_by_id_str;
 use codex_rollout::find_thread_path_by_id_str;
 use codex_state::ThreadMetadata;
 
 use super::LocalThreadStore;
 use super::live_writer;
-use crate::StoredThread;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
@@ -308,75 +299,8 @@ pub(super) fn touch_modified_time(path: &Path) -> std::io::Result<()> {
     OpenOptions::new().append(true).open(path)?.set_times(times)
 }
 
-pub(super) fn stored_thread_from_rollout_item(
-    item: ThreadItem,
-    archived: bool,
-    default_provider: &str,
-) -> Option<StoredThread> {
-    let thread_id = item
-        .thread_id
-        .or_else(|| thread_id_from_rollout_path(item.path.as_path()))?;
-    let created_at = parse_rfc3339(item.created_at.as_deref()).unwrap_or_else(Utc::now);
-    let updated_at = parse_rfc3339(item.updated_at.as_deref()).unwrap_or(created_at);
-    let recency_at = parse_rfc3339(item.recency_at.as_deref()).unwrap_or(updated_at);
-    let archived_at = archived.then_some(updated_at);
-    let git_info = git_info_from_parts(
-        item.git_sha.clone(),
-        item.git_branch.clone(),
-        item.git_origin_url.clone(),
-    );
-    let source = item.source.unwrap_or(SessionSource::Unknown);
-    let preview = item
-        .preview
-        .clone()
-        .or_else(|| item.first_user_message.clone())
-        .unwrap_or_default();
-    let rollout_path = codex_rollout::plain_rollout_path(item.path.as_path());
-
-    Some(StoredThread {
-        project_id: None,
-        thread_id,
-        session_id: None,
-        extra_config: None,
-        rollout_path: Some(rollout_path),
-        forked_from_id: None,
-        parent_thread_id: item.parent_thread_id,
-        preview,
-        name: None,
-        model_provider: item
-            .model_provider
-            .filter(|provider| !provider.is_empty())
-            .unwrap_or_else(|| default_provider.to_string()),
-        model: None,
-        reasoning_effort: None,
-        created_at,
-        updated_at,
-        recency_at,
-        archived_at,
-        cwd: item.cwd.unwrap_or_default(),
-        cli_version: item.cli_version.unwrap_or_default(),
-        source,
-        history_mode: item.history_mode,
-        thread_source: None,
-        agent_nickname: item.agent_nickname,
-        agent_role: item.agent_role,
-        agent_path: None,
-        git_info,
-        approval_mode: AskForApproval::OnRequest,
-        permission_profile: PermissionProfile::read_only(),
-        token_usage: None,
-        first_user_message: item.first_user_message,
-        history: None,
-    })
-}
-
-pub(super) fn permission_profile_from_metadata_value(value: &str, cwd: &Path) -> PermissionProfile {
-    serde_json::from_str::<PermissionProfile>(value)
-        .or_else(|_| {
-            parse_legacy_sandbox_policy(value)
-                .map(|policy| PermissionProfile::from_legacy_sandbox_policy_for_cwd(&policy, cwd))
-        })
-        .unwrap_or_else(|_| PermissionProfile::read_only())
+pub(super) fn permission_profile_from_metadata_value(value: &str) -> PermissionProfile {
+    serde_json::from_str(value).unwrap_or_else(|_| PermissionProfile::read_only())
 }
 
 pub(super) fn permission_profile_to_metadata_value(
@@ -395,63 +319,6 @@ pub(super) fn distinct_thread_metadata_title(metadata: &ThreadMetadata) -> Optio
     metadata.thread_name().map(str::to_owned)
 }
 
-pub(super) fn distinct_thread_title(
-    title: &str,
-    first_user_message: Option<&str>,
-) -> Option<String> {
-    let title = title.trim();
-    if title.is_empty() || first_user_message.map(str::trim) == Some(title) {
-        None
-    } else {
-        Some(title.to_string())
-    }
-}
-
-pub(super) fn thread_item_titles<'a>(
-    items: impl IntoIterator<Item = &'a ThreadItem>,
-) -> (HashMap<ThreadId, String>, HashSet<ThreadId>) {
-    let mut names = HashMap::new();
-    let mut resolved_thread_ids = HashSet::new();
-    for item in items {
-        let (Some(thread_id), Some(title)) = (item.thread_id, item.title.as_deref()) else {
-            continue;
-        };
-        let title = title.trim();
-        if !title.is_empty() && item.first_user_message.as_deref().map(str::trim) != Some(title) {
-            resolved_thread_ids.insert(thread_id);
-            names.insert(thread_id, title.to_string());
-        }
-    }
-    (names, resolved_thread_ids)
-}
-
-pub(super) fn set_thread_name_from_title(thread: &mut StoredThread, title: String) {
-    if title.trim().is_empty() {
-        return;
-    }
-    thread.name = Some(title);
-}
-
-fn parse_rfc3339(value: Option<&str>) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value?)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
-}
-
-fn parse_legacy_sandbox_policy(value: &str) -> serde_json::Result<SandboxPolicy> {
-    serde_json::from_str(value)
-        .or_else(|_| serde_json::from_value(serde_json::Value::String(value.to_string())))
-        .or_else(|_| match value {
-            "danger-full-access" => Ok(SandboxPolicy::DangerFullAccess),
-            "read-only" => Ok(SandboxPolicy::new_read_only_policy()),
-            "workspace-write" => Ok(SandboxPolicy::new_workspace_write_policy()),
-            "external-sandbox" => Ok(SandboxPolicy::ExternalSandbox {
-                network_access: NetworkAccess::Restricted,
-            }),
-            _ => serde_json::from_value(serde_json::Value::String(value.to_string())),
-        })
-}
-
 pub(super) fn git_info_from_parts(
     sha: Option<String>,
     branch: Option<String>,
@@ -465,20 +332,5 @@ pub(super) fn git_info_from_parts(
         branch,
         repository_url: origin_url,
     })
-}
-
-pub(super) fn thread_id_from_rollout_path(path: &Path) -> Option<ThreadId> {
-    let file_name = path.file_name()?.to_str()?;
-    let file_name = file_name.strip_suffix(".zst").unwrap_or(file_name);
-    let stem = file_name.strip_suffix(".jsonl")?;
-    if stem.len() < 37 {
-        return None;
-    }
-    let uuid_start = stem.len().saturating_sub(36);
-    let (prefix, uuid) = stem.split_at_checked(uuid_start)?;
-    if !prefix.ends_with('-') {
-        return None;
-    }
-    ThreadId::from_string(uuid).ok()
 }
 

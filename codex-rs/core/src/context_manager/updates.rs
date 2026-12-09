@@ -1,15 +1,11 @@
 use crate::context::ApprovalPromptContext;
-use crate::context::CollaborationModeInstructions;
 use crate::context::ContextualUserFragment;
-use crate::context::EffectiveMultiAgentMode;
 use crate::context::ModelSwitchInstructions;
-use crate::context::MultiAgentModeInstructions;
 use crate::context::PermissionsInstructions;
 use crate::context::PersonalitySpecInstructions;
 use crate::session::PreviousTurnSettings;
 use crate::session::turn_context::TurnContext;
 use codex_execpolicy::Policy;
-use codex_features::Feature;
 use codex_protocol::config_types::Personality;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
@@ -26,7 +22,7 @@ fn build_permissions_update_item(
     }
 
     let prev = previous?;
-    let settings_unchanged = prev.permission_profile() == next.permission_profile()
+    let settings_unchanged = prev.permission_profile.as_ref() == Some(&next.permission_profile)
         && prev.approval_policy == next.approval_policy.value()
         && prev.model == next.model_info.slug;
     if settings_unchanged && prev.cwd == *next.cwd() {
@@ -45,12 +41,6 @@ fn build_permissions_update_item(
             ),
             exec_policy,
             cwd,
-            next.config
-                .features
-                .enabled(Feature::ExecPermissionApprovals),
-            next.config
-                .features
-                .enabled(Feature::RequestPermissionsTool),
         )
         .render()
     };
@@ -61,65 +51,6 @@ fn build_permissions_update_item(
         return None;
     }
     Some(instructions)
-}
-
-pub(crate) fn build_collaboration_mode_update_item(
-    previous: Option<&TurnContextItem>,
-    next: &TurnContext,
-) -> Option<String> {
-    if !next.config.include_collaboration_mode_instructions {
-        return None;
-    }
-
-    let prev = previous?;
-    let previous_instructions = prev
-        .collaboration_mode
-        .as_ref()
-        .and_then(CollaborationModeInstructions::from_collaboration_mode)
-        .map(|instructions| instructions.render());
-    let next_instructions =
-        CollaborationModeInstructions::from_collaboration_mode(&next.collaboration_mode)
-            .map(|instructions| instructions.render());
-    if previous_instructions == next_instructions {
-        return None;
-    }
-    match next_instructions {
-        Some(instructions) => Some(instructions),
-        None if previous_instructions.is_some() => {
-            Some(CollaborationModeInstructions::reset().render())
-        }
-        None => None,
-    }
-}
-
-fn build_multi_agent_mode_update_item(
-    previous: Option<&TurnContextItem>,
-    next: &TurnContext,
-) -> Option<String> {
-    let effective_multi_agent_mode = crate::session::multi_agents::effective_multi_agent_mode(next);
-    let previous = previous?;
-    if previous.multi_agent_mode
-        == effective_multi_agent_mode
-            .as_ref()
-            .map(EffectiveMultiAgentMode::to_persisted_mode)
-    {
-        return None;
-    }
-
-    match effective_multi_agent_mode {
-        Some(multi_agent_mode) => Some(MultiAgentModeInstructions::new(multi_agent_mode).render()),
-        None if previous
-            .multi_agent_mode
-            .as_ref()
-            .is_some_and(EffectiveMultiAgentMode::needs_inactive_reset) =>
-        {
-            Some(
-                MultiAgentModeInstructions::new(EffectiveMultiAgentMode::ExplicitRequestOnly)
-                    .render(),
-            )
-        }
-        None => None,
-    }
 }
 
 pub(crate) fn build_personality_update_item(
@@ -285,8 +216,6 @@ pub(crate) fn build_settings_update_items(
         } else {
             build_permissions_update_item(previous, next, exec_policy)
         },
-        build_collaboration_mode_update_item(previous, next),
-        build_multi_agent_mode_update_item(previous, next),
         if personality_already_represented {
             None
         } else {

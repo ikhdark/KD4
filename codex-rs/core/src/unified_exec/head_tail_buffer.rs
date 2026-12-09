@@ -73,8 +73,6 @@ pub(crate) struct HeadTailBuffer {
     tail: VecDeque<u8>,
     omitted_bytes: usize,
     unreported_omitted_bytes: usize,
-    lagged_chunks: u64,
-    unreported_lagged_chunks: u64,
     capture_incomplete: bool,
     unreported_capture_incomplete: bool,
     /// Ascending producer positions (retained plus omitted bytes) of output-loss
@@ -113,8 +111,6 @@ impl HeadTailBuffer {
             tail: VecDeque::new(),
             omitted_bytes: 0,
             unreported_omitted_bytes: 0,
-            lagged_chunks: 0,
-            unreported_lagged_chunks: 0,
             capture_incomplete: false,
             unreported_capture_incomplete: false,
             lag_seams: Vec::new(),
@@ -139,20 +135,6 @@ impl HeadTailBuffer {
     /// The cumulative `omitted_bytes` value remains available for final output.
     pub(crate) fn take_unreported_omitted_bytes(&mut self) -> usize {
         std::mem::take(&mut self.unreported_omitted_bytes)
-    }
-
-    pub(crate) fn record_lagged_chunks(&mut self, skipped: u64) {
-        if skipped > 0 {
-            self.record_output_seam();
-        }
-        self.add_lagged_count(skipped);
-    }
-
-    /// A discontinuity has no byte width in retained coordinates.
-    pub(crate) fn record_output_seam(&mut self) {
-        self.stream_ranges = None;
-        self.start_offset = None;
-        self.add_loss_seam(self.retained_bytes().saturating_add(self.unreported_omitted_bytes));
     }
 
     fn add_loss_seam(&mut self, at: usize) {
@@ -180,15 +162,6 @@ impl HeadTailBuffer {
         }
     }
 
-    fn add_lagged_count(&mut self, skipped: u64) {
-        self.lagged_chunks = self.lagged_chunks.saturating_add(skipped);
-        self.unreported_lagged_chunks = self.unreported_lagged_chunks.saturating_add(skipped);
-    }
-
-    pub(crate) fn lagged_chunks(&self) -> u64 {
-        self.lagged_chunks
-    }
-
     pub(crate) fn record_incomplete_capture(&mut self) {
         self.capture_incomplete = true;
         self.unreported_capture_incomplete = true;
@@ -197,15 +170,7 @@ impl HeadTailBuffer {
     }
 
     pub(crate) fn output_is_exact(&self) -> bool {
-        self.omitted_bytes == 0 && self.lagged_chunks == 0 && !self.capture_incomplete
-    }
-
-    /// Consume the lag count not yet reported by an interim tool response.
-    ///
-    /// The cumulative `lagged_chunks` value remains available for the final
-    /// aggregate, so draining output cannot make a prior gap disappear.
-    pub(crate) fn take_unreported_lagged_chunks(&mut self) -> u64 {
-        std::mem::take(&mut self.unreported_lagged_chunks)
+        self.omitted_bytes == 0 && !self.capture_incomplete
     }
 
     /// Append a chunk of bytes to the buffer.
@@ -283,7 +248,6 @@ impl HeadTailBuffer {
     pub(crate) fn has_uncollected_output(&self) -> bool {
         self.retained_bytes() > 0
             || self.unreported_omitted_bytes > 0
-            || self.unreported_lagged_chunks > 0
             || self.unreported_capture_incomplete
     }
 
@@ -329,19 +293,18 @@ impl HeadTailBuffer {
     pub(crate) fn projected_pending_output(
         &mut self,
         closed: bool,
-        suffix: &[u8],
     ) -> (Vec<u8>, Option<OutputChunkRanges>) {
         let Some(report) = self.pending_report.as_mut() else {
             return (Vec::new(), None);
         };
-        let raw = report.to_bytes_with_loss_notice(suffix);
+        let raw = report.to_bytes_with_loss_notice(&[]);
         let mut output = match report.display_bytes(&raw) {
             Cow::Borrowed(_) => raw,
             Cow::Owned(projected) => projected,
         };
         let mut ranges = report.output_ranges();
         report.utf8_tail.clear();
-        if !closed && suffix.is_empty() {
+        if !closed {
             // Validate only the suffix: prior invalid bytes must remain lossy
             // errors, not cause a genuinely incomplete final character to flush.
             let mut offset = output.len().saturating_sub(4);
@@ -421,7 +384,6 @@ impl HeadTailBuffer {
         }
         let target_start = target.retained_bytes().saturating_add(target.unreported_omitted_bytes);
         let omitted = self.take_unreported_omitted_bytes();
-        let lagged = self.take_unreported_lagged_chunks();
         let capture_incomplete = std::mem::take(&mut self.unreported_capture_incomplete);
         let consumed = (self.retained_bytes() as u64).checked_add(omitted as u64);
         if self.start_offset.is_none() {
@@ -431,7 +393,6 @@ impl HeadTailBuffer {
             .start_offset
             .and_then(|start| start.checked_add(consumed?));
         let meaningful = omitted > 0
-            || lagged > 0
             || capture_incomplete
             || self
                 .head
@@ -460,7 +421,6 @@ impl HeadTailBuffer {
             let last = target_start.saturating_add(last);
             target.lag_overflow = Some((target.lag_overflow.map_or(first, |(at, _)| at), last));
         }
-        target.add_lagged_count(lagged);
         if capture_incomplete {
             target.record_incomplete_capture();
         }

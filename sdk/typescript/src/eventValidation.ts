@@ -66,7 +66,7 @@ function validItem(value: unknown): boolean | "unknown" {
   if (!object(value) || !identity(value.id) || !text(value.type)) return false;
   switch (value.type) {
     case "context_compaction":
-      return true;
+      return oneOf(value.status, ["inProgress", "completed", "failed", "cancelled", "unknown"]);
     case "agent_message":
       return (
         text(value.text) &&
@@ -102,7 +102,7 @@ function validItem(value: unknown): boolean | "unknown" {
         identity(value.call_id) &&
         identity(value.cell_id) &&
         text(value.error) &&
-        oneOf(value.status, ["in_progress", "yielded", "completed", "failed", "terminated"])
+        oneOf(value.status, ["in_progress", "yielded", "completed", "failed", "terminated", "cancelled", "unknown"])
       );
     case "code_mode_tool_call":
       return (
@@ -111,7 +111,7 @@ function validItem(value: unknown): boolean | "unknown" {
         identity(value.parent_cell_id) &&
         identity(value.runtime_tool_call_id) &&
         identity(value.tool) &&
-        oneOf(value.status, ["in_progress", "inProgress", "completed", "failed"]) &&
+        oneOf(value.status, ["inProgress", "completed", "failed", "cancelled", "unknown"]) &&
         (value.success === null || typeof value.success === "boolean") &&
         (value.error === null || text(value.error)) &&
         (value.duration_ms === null || count(value.duration_ms)) &&

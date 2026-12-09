@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use codex_protocol::protocol::ToolLifecycleTimerWait;
 use codex_protocol::protocol::ToolLifecycleWakeReason;
+use codex_utils_absolute_path::AbsolutePathBuf;
 
 use crate::scoped_workspace_gate::NativeAdditions;
 use crate::scoped_workspace_gate::ScopedWorkspaceGate;
@@ -20,7 +21,6 @@ use crate::tools::tool_dispatch_trace::observe_resource_wait;
 enum WorkspaceIdentity {
     LocalRepository(PathBuf),
     LocalOutsideRepository,
-    Environment(String),
 }
 
 #[derive(Default)]
@@ -90,28 +90,19 @@ fn duration_ms(duration: Duration) -> Option<u64> {
 }
 
 pub(crate) async fn acquire_patch_operation_with_timeout(
-    environment: &codex_exec_server::Environment,
-    cwd: &codex_utils_path_uri::PathUri,
+    native_cwd: &AbsolutePathBuf,
 ) -> Result<WorkspaceLease, String> {
-    acquire_patch_additions_with_timeout(environment, cwd, None).await
+    acquire_patch_additions_with_timeout(native_cwd, None).await
 }
 
 pub(crate) async fn acquire_patch_additions_with_timeout(
-    environment: &codex_exec_server::Environment,
-    cwd: &codex_utils_path_uri::PathUri,
+    native_cwd: &AbsolutePathBuf,
     additions: Option<&[PathBuf]>,
 ) -> Result<WorkspaceLease, String> {
     let deadline = tokio::time::Instant::now() + PATCH_GATE_TIMEOUT;
     let discovery_record =
         GateWaitRecord::begin("patch_workspace_discovery", Some(PATCH_GATE_TIMEOUT));
     let discovered = tokio::time::timeout_at(deadline, async {
-        if environment.is_remote() {
-            return Ok::<_, String>((
-                WorkspaceIdentity::Environment(environment.coordination_resource_id()),
-                None,
-            ));
-        }
-        let native_cwd = cwd.to_abs_path().map_err(patch_identity_error)?;
         let canonical_cwd = tokio::fs::canonicalize(native_cwd.as_path())
             .await
             .map_err(patch_identity_error)?;
@@ -131,7 +122,7 @@ pub(crate) async fn acquire_patch_additions_with_timeout(
         let identity = repo.map_or(WorkspaceIdentity::LocalOutsideRepository, |root| {
             WorkspaceIdentity::LocalRepository(dunce::simplified(&root).to_path_buf())
         });
-        Ok((identity, footprint))
+        Ok::<_, String>((identity, footprint))
     })
     .await;
     let (identity, footprint) = match discovered {

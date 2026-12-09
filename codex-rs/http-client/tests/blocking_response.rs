@@ -8,6 +8,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use codex_http_client::BlockingHttpClientBuilder;
+use codex_http_client::ClientRouteClass;
+use codex_http_client::HttpClientFactory;
 use http::StatusCode;
 
 #[test]
@@ -15,7 +17,7 @@ fn consumes_only_the_unread_body_through_the_public_blocking_client()
 -> Result<(), Box<dyn std::error::Error>> {
     let client = BlockingHttpClientBuilder::new()
         .timeout(Duration::from_secs(5))
-        .build_direct()?;
+        .build(HttpClientFactory::new(), ClientRouteClass::Other)?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
     let url = format!("http://localhost:{}/", listener.local_addr()?.port());
@@ -72,9 +74,11 @@ async fn async_http_client_keeps_an_ordinary_direct_request_working()
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
 
-    let client = codex_http_client::HttpClientBuilder::new()
-        .timeout(Duration::from_secs(5))
-        .build_direct()?;
+    let client = codex_http_client::RouteAwareClientPool::with_builder(
+        HttpClientFactory::new(),
+        ClientRouteClass::Other,
+        codex_http_client::HttpClientBuilder::new().timeout(Duration::from_secs(5)),
+    );
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("http://localhost:{}/", listener.local_addr()?.port());
     let server = async {

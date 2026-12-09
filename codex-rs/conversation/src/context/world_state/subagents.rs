@@ -5,7 +5,7 @@ use crate::context::environment_context::push_xml_escaped_text;
 
 const HEADING: &str = "\nCurrent subagents (replaces previous subagent lists):\n";
 const CLOSING_NEWLINE: &str = "\n";
-const OMISSION_NOTICE: &str = "Additional subagents omitted; use list_agents for current details.";
+const OMISSION_NOTICE: &str = "Additional subagents omitted; use the list operation of agent_team for current details.";
 
 /// Agent activity changes independently of filesystem and environment facts.
 pub struct SubagentsState(String);

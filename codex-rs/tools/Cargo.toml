@@ -9,7 +9,6 @@ workspace = true
 
 [dependencies]
 codex-code-mode-protocol = { workspace = true }
-codex-connectors = { workspace = true }
 codex-features = { workspace = true }
 codex-file-system = { workspace = true }
 codex-extension-items = { workspace = true }
@@ -17,7 +16,6 @@ codex-protocol = { workspace = true }
 codex-prompts = { workspace = true }
 codex-utils-output-truncation = { workspace = true }
 codex-utils-path-uri = { workspace = true }
-codex-utils-pty = { workspace = true }
 codex-utils-string = { workspace = true }
 hex = { workspace = true }
 jsonptr = { workspace = true }

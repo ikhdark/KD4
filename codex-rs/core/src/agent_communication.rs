@@ -5,18 +5,18 @@ const AGENT_COMMUNICATION_TARGET: &str = "codex_otel.agent_communication";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AgentCommunicationKind {
-    Spawn,
     Message,
     Followup,
+    Nudge,
     Result,
 }
 
 impl AgentCommunicationKind {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Spawn => "spawn",
             Self::Message => "message",
             Self::Followup => "followup",
+            Self::Nudge => "nudge",
             Self::Result => "result",
         }
     }
@@ -59,6 +59,10 @@ impl AgentCommunicationContext {
             .flatten()
     }
 
+    pub(crate) fn needs_attempt(&self) -> bool {
+        matches!(self.kind, AgentCommunicationKind::Followup | AgentCommunicationKind::Nudge)
+    }
+
     pub(crate) fn followup_turn_owner(&self) -> Option<(ThreadId, &str)> {
         (self.kind == AgentCommunicationKind::Followup)
             .then(|| self.sender_turn_id.as_deref().map(|turn| (self.sender_thread_id, turn)))
@@ -68,9 +72,9 @@ impl AgentCommunicationContext {
     pub(crate) fn tracks_last_task_message(&self) -> bool {
         matches!(
             self.kind,
-            AgentCommunicationKind::Spawn
-                | AgentCommunicationKind::Message
+            AgentCommunicationKind::Message
                 | AgentCommunicationKind::Followup
+                | AgentCommunicationKind::Nudge
         )
     }
 

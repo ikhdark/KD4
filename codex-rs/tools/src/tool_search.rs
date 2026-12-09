@@ -157,7 +157,7 @@ impl ToolSearchInfo {
                         .collect(),
                 })
             }
-            ToolSpec::ToolSearch { .. } | ToolSpec::WebSearch { .. } | ToolSpec::Freeform(_) => {
+            ToolSpec::ToolSearch { .. } | ToolSpec::Freeform(_) => {
                 return None;
             }
         };
@@ -208,7 +208,7 @@ fn default_tool_search_text(spec: &ToolSpec) -> Option<String> {
                 append_namespace_member_search_text(&namespace.name, tool, &mut parts);
             }
         }
-        ToolSpec::ToolSearch { .. } | ToolSpec::WebSearch { .. } | ToolSpec::Freeform(_) => {
+        ToolSpec::ToolSearch { .. } | ToolSpec::Freeform(_) => {
             return None;
         }
     }

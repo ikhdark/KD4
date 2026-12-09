@@ -85,24 +85,10 @@ impl HookToolName {
         Self::new("Bash")
     }
 
-    /// Returns the stable hook identity for `shell_command`.
-    ///
-    /// Shell hooks historically receive `Bash` in hook stdin. Keep that
-    /// serialized contract while accepting the concrete Codex tool name as an
-    /// additional matcher input.
-    pub(crate) fn shell_command() -> Self {
-        Self {
-            name: "Bash".to_string(),
-            matcher_aliases: vec!["shell_command".to_string()],
-            mcp_identity: None,
-        }
-    }
-
     /// Returns the stable hook identity for `exec_command`.
     ///
-    /// Unified exec is another shell transport, so preserve the same `Bash`
-    /// payload contract and expose the concrete tool name only as a matcher
-    /// alias.
+    /// Preserve the `Bash` payload contract and expose the concrete tool
+    /// name as a matcher alias.
     pub(crate) fn exec_command() -> Self {
         Self {
             name: "Bash".to_string(),

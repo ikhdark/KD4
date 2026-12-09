@@ -37,9 +37,6 @@ pub enum McpServerSource {
     /// A plugin explicitly selected for this thread through a capability root.
     SelectedPlugin(McpPluginAttribution),
     Config,
-    Compatibility {
-        id: String,
-    },
     Extension {
         id: String,
     },
@@ -58,7 +55,6 @@ enum RegistrationPrecedence {
     Plugin(Reverse<usize>),
     SelectedPlugin(Reverse<usize>),
     Config,
-    Compatibility,
     Extension(usize),
 }
 
@@ -68,8 +64,7 @@ impl RegistrationPrecedence {
             Self::Plugin(_) => 0,
             Self::SelectedPlugin(_) => 1,
             Self::Config => 2,
-            Self::Compatibility => 3,
-            Self::Extension(_) => 4,
+            Self::Extension(_) => 3,
         }
     }
 }
@@ -119,19 +114,6 @@ impl McpServerRegistration {
             McpServerSource::SelectedPlugin(attribution),
             config,
             RegistrationPrecedence::SelectedPlugin(Reverse(selection_order)),
-        )
-    }
-
-    pub fn from_compatibility(
-        name: String,
-        id: impl Into<String>,
-        config: McpServerConfig,
-    ) -> Self {
-        Self::new(
-            name,
-            McpServerSource::Compatibility { id: id.into() },
-            config,
-            RegistrationPrecedence::Compatibility,
         )
     }
 
@@ -240,14 +222,6 @@ impl McpCatalogBuilder {
         self.disabled_server_names.insert(name);
     }
 
-    pub fn remove_compatibility(&mut self, name: String, id: impl Into<String>) {
-        self.actions.push(CatalogAction::Remove {
-            name,
-            source: McpServerSource::Compatibility { id: id.into() },
-            precedence: RegistrationPrecedence::Compatibility,
-        });
-    }
-
     pub fn remove_extension(
         &mut self,
         name: String,
@@ -345,11 +319,6 @@ impl ResolvedMcpServer {
         &self.config
     }
 
-    pub(crate) fn is_host_owned_apps(&self, name: &str) -> bool {
-        name == crate::mcp::CODEX_APPS_MCP_SERVER_NAME
-            && self.config.is_local_environment()
-            && matches!(self.source, McpServerSource::Compatibility { .. })
-    }
 }
 
 /// Immutable result of MCP registration resolution.

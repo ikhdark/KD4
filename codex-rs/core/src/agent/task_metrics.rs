@@ -34,9 +34,6 @@ const TASK_COORDINATOR_ZERO_ACTIVE_RATIO_METRIC: &str =
     "codex.multi_agent.task.coordinator_zero_active.basis_points";
 const TASK_TOKEN_USAGE_METRIC: &str = "codex.multi_agent.task.token_usage";
 const TOKEN_CLASS_TAG: &str = "token_class";
-const SUBTREE_TOKEN_USAGE_METRIC: &str = "codex.multi_agent.subtree.token_usage";
-const SUBTREE_AGENT_COUNT_METRIC: &str = "codex.multi_agent.subtree.agents";
-const SUBTREE_SCOPE_TAG: &str = "scope";
 const TASK_INFERENCE_CALLS_METRIC: &str = "codex.multi_agent.task.inference_calls";
 const TASK_CONCURRENCY_UTILIZATION_METRIC: &str =
     "codex.multi_agent.task.concurrency_utilization.basis_points";
@@ -847,43 +844,6 @@ const fn attempt_state_metric_label(state: AttemptState) -> &'static str {
     }
 }
 
-/// Emits aggregate parent-plus-child usage for one completed delegation subtree.
-///
-/// Root and descendant scopes are reported separately, plus their combined total, so a
-/// delegation that merely moves tokens into children is distinguishable from one that
-/// reduces overall work. `complete` is false when a subtree member's usage could not be
-/// read, which makes the combined figure a lower bound.
-pub(crate) fn emit_subtree_usage(
-    session_telemetry: &SessionTelemetry,
-    usage: &crate::agent::control::SubtreeUsage,
-) {
-    let combined = usage.combined();
-    for (scope, totals) in [
-        ("root", usage.root),
-        ("descendants", usage.descendants),
-        ("combined", combined),
-    ] {
-        for (token_class, value) in totals.known_classes() {
-            // Numeric compatibility sums do not certify absent components.
-            let Some(value) = value else { continue };
-            session_telemetry.histogram(
-                SUBTREE_TOKEN_USAGE_METRIC,
-                saturating_metric_value(value),
-                &[
-                    (SUBTREE_SCOPE_TAG, scope),
-                    (TOKEN_CLASS_TAG, token_class),
-                    ("complete", bool_tag(usage.is_complete())),
-                ],
-            );
-        }
-    }
-    session_telemetry.histogram(
-        SUBTREE_AGENT_COUNT_METRIC,
-        i64::from(usage.descendant_threads),
-        &[("complete", bool_tag(usage.is_complete()))],
-    );
-}
-
 pub(crate) fn terminal_metrics_ready(task: &AgentTask) -> bool {
     if !task.current_attempt.state.is_terminal()
         || (task.current_attempt.state == codex_agent_task_store::AttemptState::Completed
@@ -1023,10 +983,6 @@ fn validate_concurrency_state(active_turns: u32, capacity: u32) -> Result<(), Me
     } else {
         Ok(())
     }
-}
-
-fn bool_tag(value: bool) -> &'static str {
-    if value { "true" } else { "false" }
 }
 
 fn saturating_metric_value(value: u64) -> i64 {

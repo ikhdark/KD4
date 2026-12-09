@@ -15,7 +15,7 @@ cursor?: string | null,
 limit?: number | null,
 /**
  * Controls how much MCP inventory data to fetch for each server.
- * Defaults to `Full` for compatibility. Use `toolsAndAuthOnly` if resources
+ * Defaults to `Full` for compatibility. Use `toolsOnly` if resources
  * and resource templates are not needed.
  */
 detail?: McpServerStatusDetail | null, threadId?: string | null, };

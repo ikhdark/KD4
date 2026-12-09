@@ -13,9 +13,6 @@ use serde::de::Error as SerdeError;
 
 use crate::RequirementSource;
 
-/// Effective MCP environment id when config omits `environment_id`.
-pub const DEFAULT_MCP_SERVER_ENVIRONMENT_ID: &str = "local";
-
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AppToolApproval {
@@ -86,15 +83,11 @@ impl McpServerEnvVar {
         }
     }
 
-    pub fn is_remote_source(&self) -> bool {
-        self.source() == Some("remote")
-    }
-
     pub fn validate_source(&self) -> Result<(), String> {
         match self.source() {
-            None | Some("local") | Some("remote") => Ok(()),
+            None | Some("local") => Ok(()),
             Some(source) => Err(format!(
-                "unsupported env_vars source `{source}`; expected `local` or `remote`"
+                "unsupported MCP env_vars source `{source}`; only `local` is supported"
             )),
         }
     }
@@ -118,52 +111,18 @@ impl AsRef<str> for McpServerEnvVar {
     }
 }
 
-/// OAuth client settings used when Codex launches an MCP OAuth flow.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct McpServerOAuthConfig {
-    /// Explicit OAuth client identifier to present during authorization and token exchange.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_id: Option<String>,
-}
-
-/// Authentication flow Codex attempts after resolving an HTTP MCP server's
-/// configured bearer token and authorization headers, which always take
-/// precedence. ChatGPT authentication falls back to stored OAuth credentials
-/// when its session provider is unavailable; both modes ultimately fall back
-/// to an unauthenticated connection.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum McpServerAuth {
-    /// Use stored MCP OAuth credentials when available. Starting an OAuth login
-    /// is a separate operation.
-    #[default]
-    #[serde(rename = "oauth")]
-    OAuth,
-    /// Use the current ChatGPT session for servers on the trusted first-party
-    /// ChatGPT origin. If no ChatGPT session provider is available, startup can
-    /// still fall back to stored OAuth credentials.
-    #[serde(rename = "chatgpt")]
-    ChatGpt,
-}
-
-impl McpServerAuth {
-    fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
-}
-
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct McpServerConfig {
-    #[serde(flatten)]
-    pub transport: McpServerTransportConfig,
-
-    /// Authentication flow to use when no configured authorization resolves.
-    #[serde(default, skip_serializing_if = "McpServerAuth::is_default")]
-    pub auth: McpServerAuth,
-
-    /// Effective environment id for where Codex should start this MCP server.
-    pub environment_id: String,
+    /// Command to launch the subprocess.
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_vars: Vec<McpServerEnvVar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<LegacyAppPathString>,
 
     /// When `false`, Codex skips initializing this MCP server.
     #[serde(default = "default_enabled")]
@@ -205,50 +164,23 @@ pub struct McpServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled_tools: Option<Vec<String>>,
 
-    /// Optional OAuth scopes to request during MCP login.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scopes: Option<Vec<String>>,
-
-    /// Optional OAuth client settings for MCP login.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth: Option<McpServerOAuthConfig>,
-
-    /// Optional OAuth resource parameter to include during MCP login (RFC 8707).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth_resource: Option<String>,
-
     /// Per-tool approval settings keyed by tool name.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tools: HashMap<String, McpServerToolConfig>,
 }
 
-impl McpServerConfig {
-    pub fn is_local_environment(&self) -> bool {
-        self.environment_id == DEFAULT_MCP_SERVER_ENVIRONMENT_ID
-    }
-
-    pub fn oauth_client_id(&self) -> Option<&str> {
-        self.oauth
-            .as_ref()
-            .and_then(|oauth| oauth.client_id.as_deref())
-    }
-}
-
 /// Raw MCP config shape used for deserialization and supported-field JSON
 /// Schema generation.
 ///
-/// Individual config layers may inherit their transport from another layer, so
-/// the raw schema leaves transport selection to conversion of the effective config.
-/// Fields that are accepted only to produce targeted validation errors should
-/// be skipped in the generated schema.
+/// Individual config layers may inherit the subprocess command from another
+/// layer, so only the effective config requires `command`.
 ///
 /// Keep `TryFrom<RawMcpServerConfig> for McpServerConfig` exhaustively
 /// destructuring this struct so new TOML fields cannot be added here without
 /// updating the validation/mapping logic that produces [`McpServerConfig`].
 #[derive(Deserialize, Clone, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct RawMcpServerConfig {
-    // stdio
     pub command: Option<String>,
     #[serde(default)]
     pub args: Option<Vec<String>>,
@@ -258,26 +190,9 @@ pub struct RawMcpServerConfig {
     pub env_vars: Option<Vec<McpServerEnvVar>>,
     #[serde(default)]
     pub cwd: Option<LegacyAppPathString>,
-    pub http_headers: Option<HashMap<String, String>>,
-    #[serde(default)]
-    pub env_http_headers: Option<HashMap<String, String>>,
-
-    // streamable_http
-    pub url: Option<String>,
-    #[schemars(skip)]
-    pub bearer_token: Option<String>,
-    pub bearer_token_env_var: Option<String>,
-
-    // shared
-    #[serde(default)]
-    pub environment_id: Option<String>,
-    #[serde(default)]
-    pub auth: Option<McpServerAuth>,
     #[serde(default)]
     #[schemars(range(min = 0))]
     pub startup_timeout_sec: Option<f64>,
-    #[serde(default)]
-    pub startup_timeout_ms: Option<u64>,
     #[serde(default, with = "option_duration_secs")]
     #[schemars(with = "Option<f64>", range(min = 0))]
     pub tool_timeout_sec: Option<Duration>,
@@ -294,31 +209,23 @@ pub struct RawMcpServerConfig {
     #[serde(default)]
     pub disabled_tools: Option<Vec<String>>,
     #[serde(default)]
-    pub scopes: Option<Vec<String>>,
-    #[serde(default)]
-    pub oauth: Option<McpServerOAuthConfig>,
-    #[serde(default)]
-    pub oauth_resource: Option<String>,
-    /// Legacy display-name field accepted for backward compatibility.
-    #[serde(default, rename = "name")]
-    pub _name: Option<String>,
-    #[serde(default)]
     pub tools: Option<HashMap<String, McpServerToolConfig>>,
 }
 
 impl RawMcpServerConfig {
-    /// Validate settings whose meaning does not require an inherited transport.
+    /// Validate settings whose meaning does not require an inherited command.
     pub(crate) fn validate_partial(&self) -> Result<(), String> {
         if let Some(sec) = self.startup_timeout_sec {
             Duration::try_from_secs_f64(sec).map_err(|err| err.to_string())?;
         }
+        self.validate_env_var_sources()
+    }
+
+    fn validate_env_var_sources(&self) -> Result<(), String> {
         if let Some(env_vars) = &self.env_vars {
             for env_var in env_vars {
                 env_var.validate_source()?;
             }
-        }
-        if self.bearer_token.is_some() {
-            return Err("bearer_token is not supported; use bearer_token_env_var".to_string());
         }
         Ok(())
     }
@@ -328,21 +235,14 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
     type Error = String;
 
     fn try_from(raw: RawMcpServerConfig) -> Result<Self, Self::Error> {
+        raw.validate_env_var_sources()?;
         let RawMcpServerConfig {
             command,
             args,
             env,
             env_vars,
             cwd,
-            http_headers,
-            env_http_headers,
-            url,
-            bearer_token,
-            bearer_token_env_var,
-            environment_id,
-            auth,
             startup_timeout_sec,
-            startup_timeout_ms,
             tool_timeout_sec,
             enabled,
             required,
@@ -350,77 +250,23 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
             default_tools_approval_mode,
             enabled_tools,
             disabled_tools,
-            scopes,
-            oauth,
-            oauth_resource,
-            _name: _,
             tools,
         } = raw;
 
-        let startup_timeout_sec = match (startup_timeout_sec, startup_timeout_ms) {
-            (Some(sec), _) => {
-                Some(Duration::try_from_secs_f64(sec).map_err(|err| err.to_string())?)
-            }
-            (None, Some(ms)) => Some(Duration::from_millis(ms)),
-            (None, None) => None,
-        };
+        let startup_timeout_sec = startup_timeout_sec
+            .map(Duration::try_from_secs_f64)
+            .transpose()
+            .map_err(|err| err.to_string())?;
 
-        fn throw_if_set<T>(transport: &str, field: &str, value: Option<&T>) -> Result<(), String> {
-            if value.is_none() {
-                return Ok(());
-            }
-            Err(format!("{field} is not supported for {transport}"))
-        }
-
-        let transport = if let Some(command) = command {
-            if url.is_some() {
-                return Err("MCP server transport cannot set both `command` and `url`".to_string());
-            }
-            throw_if_set(
-                "stdio",
-                "bearer_token_env_var",
-                bearer_token_env_var.as_ref(),
-            )?;
-            throw_if_set("stdio", "bearer_token", bearer_token.as_ref())?;
-            throw_if_set("stdio", "http_headers", http_headers.as_ref())?;
-            throw_if_set("stdio", "env_http_headers", env_http_headers.as_ref())?;
-            throw_if_set("stdio", "oauth", oauth.as_ref())?;
-            throw_if_set("stdio", "oauth_resource", oauth_resource.as_ref())?;
-            throw_if_set("stdio", "auth", auth.as_ref())?;
-            let env_vars = env_vars.unwrap_or_default();
-            for env_var in &env_vars {
-                env_var.validate_source()?;
-            }
-            McpServerTransportConfig::Stdio {
-                command,
-                args: args.unwrap_or_default(),
-                env,
-                env_vars,
-                cwd,
-            }
-        } else if let Some(url) = url {
-            throw_if_set("streamable_http", "args", args.as_ref())?;
-            throw_if_set("streamable_http", "env", env.as_ref())?;
-            throw_if_set("streamable_http", "env_vars", env_vars.as_ref())?;
-            throw_if_set("streamable_http", "cwd", cwd.as_ref())?;
-            throw_if_set("streamable_http", "bearer_token", bearer_token.as_ref())?;
-            McpServerTransportConfig::StreamableHttp {
-                url,
-                bearer_token_env_var,
-                http_headers,
-                env_http_headers,
-            }
-        } else {
-            return Err("MCP server transport requires either `command` or `url`".to_string());
-        };
-
-        let environment_id =
-            environment_id.unwrap_or_else(|| DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string());
+        let command = command.ok_or_else(|| "MCP server requires `command`".to_string())?;
+        let env_vars = env_vars.unwrap_or_default();
 
         Ok(Self {
-            transport,
-            auth: auth.unwrap_or_default(),
-            environment_id,
+            command,
+            args: args.unwrap_or_default(),
+            env,
+            env_vars,
+            cwd,
             startup_timeout_sec,
             tool_timeout_sec,
             enabled: enabled.unwrap_or_else(default_enabled),
@@ -430,9 +276,6 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
             default_tools_approval_mode,
             enabled_tools,
             disabled_tools,
-            scopes,
-            oauth,
-            oauth_resource,
             tools: tools.unwrap_or_default(),
         })
     }
@@ -451,38 +294,6 @@ impl<'de> Deserialize<'de> for McpServerConfig {
 
 const fn default_enabled() -> bool {
     true
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
-#[serde(untagged, deny_unknown_fields, rename_all = "snake_case")]
-pub enum McpServerTransportConfig {
-    /// https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#stdio
-    Stdio {
-        command: String,
-        #[serde(default)]
-        args: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        env: Option<HashMap<String, String>>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        env_vars: Vec<McpServerEnvVar>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cwd: Option<LegacyAppPathString>,
-    },
-    /// https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http
-    StreamableHttp {
-        url: String,
-        /// Name of the environment variable to read for an HTTP bearer token.
-        /// When set, requests will include the token via `Authorization: Bearer <token>`.
-        /// The actual secret value must be provided via the environment.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bearer_token_env_var: Option<String>,
-        /// Additional HTTP headers to include in requests to this server.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        http_headers: Option<HashMap<String, String>>,
-        /// HTTP headers where the value is sourced from an environment variable.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        env_http_headers: Option<HashMap<String, String>>,
-    },
 }
 
 mod option_duration_secs {

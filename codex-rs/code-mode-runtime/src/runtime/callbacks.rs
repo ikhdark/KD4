@@ -1,6 +1,7 @@
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
 use codex_code_mode_protocol::MAX_TOOL_TIMEOUT_MS;
 use codex_code_mode_protocol::OutputAttribution;
+use codex_protocol::ToolName;
 use codex_protocol::tool_failure::ToolDispatchState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
@@ -48,19 +49,53 @@ pub(super) fn tool_callback(
             return;
         }
     };
-    // Select the original callable before timeout/process special cases run.
-    // The catalog is host-owned; user arguments can select only its bound routes.
-    let resolved = scope.get_slot::<RuntimeState>()
-        .ok_or_else(|| "runtime state unavailable".to_string())
-        .and_then(|state| state.enabled_tools.resolve_operation(tool_index, input));
-    let (tool_index, input) = match resolved {
-        Ok(resolved) => resolved,
+    // Only the canonical callable and its original payload are sent to the host.
+    // A trusted catalog annotation selects local policy and result projection.
+    let invocation = (|| {
+        let state = scope
+            .get_slot::<RuntimeState>()
+            .ok_or_else(|| "runtime state unavailable".to_string())?;
+        let tool = state
+            .enabled_tools
+            .get(tool_index)
+            .ok_or_else(|| "tool callback data is out of range".to_string())?;
+        let (semantic_name, semantic_input, timeout_override) = match state
+            .enabled_tools
+            .operation_semantics(tool_index, input.as_ref())?
+        {
+            Some((name, arguments)) => {
+                let timeout_override = match (name.namespace.as_deref(), name.name.as_str()) {
+                    // Agent waits own their deadlines and cleanup.
+                    (_, "wait_agent") => Some(0),
+                    // The producer supplies the configured poll deadline on
+                    // the group, but its other operations use the cell default.
+                    (None, "write_stdin") => tool.default_timeout_ms,
+                    _ => None,
+                };
+                (name, Some(arguments), timeout_override)
+            }
+            None => (&tool.tool_name, input.as_ref(), tool.default_timeout_ms),
+        };
+        let default_timeout_ms = tool_timeout_default(
+            semantic_name,
+            semantic_input,
+            timeout_override.unwrap_or(state.default_tool_timeout_ms),
+        );
+        Ok::<_, String>((
+            tool.tool_name.clone(),
+            tool.kind,
+            semantic_name.clone(),
+            default_timeout_ms,
+        ))
+    })();
+    let (tool_name, tool_kind, semantic_name, default_timeout_ms) = match invocation {
+        Ok(invocation) => invocation,
         Err(error) => {
             throw_type_error(scope, &error);
             return;
         }
     };
-    let timeout_ms = match tool_timeout_ms(scope, args, tool_index, input.as_ref()) {
+    let timeout_ms = match tool_timeout_ms(scope, args, default_timeout_ms) {
         Ok(timeout_ms) => timeout_ms,
         Err(error_text) => {
             throw_type_error(scope, &error_text);
@@ -88,18 +123,6 @@ pub(super) fn tool_callback(
     }
 
     let resolver = v8::Global::new(scope, resolver);
-    let (tool_name, tool_kind) = {
-        let Some(state) = scope.get_slot::<RuntimeState>() else {
-            throw_type_error(scope, "runtime state unavailable");
-            return;
-        };
-        let Some(tool) = state.enabled_tools.get(tool_index) else {
-            throw_type_error(scope, "tool callback data is out of range");
-            return;
-        };
-        (tool.tool_name.clone(), tool.kind)
-    };
-
     let (id, event_tx) = {
         let Some(state) = scope.get_slot_mut::<RuntimeState>() else {
             throw_type_error(scope, "runtime state unavailable");
@@ -108,7 +131,7 @@ pub(super) fn tool_callback(
         let id = format!("{}:tool-{}", state.tool_call_id, state.next_tool_call_id);
         state.next_tool_call_id = state.next_tool_call_id.saturating_add(1);
         let event_tx = state.event_tx.clone();
-        state.pending_tool_calls.insert(id.clone(), (resolver, tool_name.clone()));
+        state.pending_tool_calls.insert(id.clone(), (resolver, semantic_name));
         (id, event_tx)
     };
     let causal_predecessors = super::causal::tool(scope, promise, &id);
@@ -1158,68 +1181,56 @@ fn reject_callback_limit(
     retval.set(promise.into());
 }
 
+fn tool_timeout_default(
+    semantic_name: &ToolName,
+    input: Option<&serde_json::Value>,
+    fallback: u64,
+) -> u64 {
+    if semantic_name.namespace.is_none() {
+        let is_write_stdin = semantic_name.name == "write_stdin";
+        if is_write_stdin
+            && let Some(timeout_ms) =
+                input.and_then(|input| input["event_filter"]["timeout_ms"].as_u64())
+        {
+            // A filtered subscription owns a finite lifetime, unlike an
+            // open-ended passive output wait. Preserve wrapper headroom
+            // and bounded workspace admission rather than dropping it.
+            return codex_code_mode_protocol::tool_owned_timeout_with_grace(timeout_ms);
+        }
+        if is_write_stdin
+            && input.is_some_and(|input| {
+                input["status_only"] != true
+                    && input["event_filter"].is_null()
+                    && input["wait_for_output"].as_bool().unwrap_or_else(|| {
+                        input["chars"].as_str().unwrap_or_default().is_empty()
+                            && input["yield_time_ms"].is_null()
+                            && input["terminate"] != true
+                            && input["close_stdin"] != true
+                    })
+            })
+        {
+            return 0;
+        }
+        if semantic_name.name == "wait_processes"
+            && let Some(timeout_ms) = input.and_then(|input| input["timeout_ms"].as_u64())
+        {
+            return codex_code_mode_protocol::tool_owned_timeout_with_grace(timeout_ms);
+        }
+    }
+    // Zero is a host-owned policy (never a valid explicit option): the
+    // invoked tool owns a longer deadline than the wrapper can express.
+    if fallback == 0 {
+        0
+    } else {
+        fallback.clamp(1, MAX_TOOL_TIMEOUT_MS)
+    }
+}
+
 fn tool_timeout_ms(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
-    tool_index: usize,
-    input: Option<&serde_json::Value>,
+    default_timeout_ms: u64,
 ) -> Result<u64, String> {
-    let default_timeout_ms = scope
-        .get_slot::<RuntimeState>()
-        .map(|state| {
-            let is_write_stdin = state.enabled_tools.get(tool_index).is_some_and(|tool| {
-                tool.tool_name.namespace.is_none() && tool.tool_name.name == "write_stdin"
-            });
-            if is_write_stdin
-                && let Some(timeout_ms) = input.and_then(|input| input["event_filter"]["timeout_ms"].as_u64())
-            {
-                // A filtered subscription owns a finite lifetime, unlike an
-                // open-ended passive output wait. Preserve wrapper headroom
-                // and bounded workspace admission rather than dropping it.
-                return codex_code_mode_protocol::tool_owned_timeout_with_grace(timeout_ms);
-            }
-            if is_write_stdin && input.is_some_and(|input| {
-                input["status_only"] != true && input["event_filter"].is_null() && input["wait_for_output"].as_bool().unwrap_or_else(|| {
-                    input["chars"].as_str().unwrap_or_default().is_empty()
-                        && input["yield_time_ms"].is_null()
-                        && input["terminate"] != true
-                        && input["close_stdin"] != true
-                })
-            }) {
-                return 0;
-            }
-            // Tool-owned deadlines get host headroom. An explicit nested
-            // timeout below still takes precedence.
-            let requested_timeout_ms = input.and_then(|input| {
-                let tool = state.enabled_tools.get(tool_index)?;
-                if tool.tool_name.namespace.is_some() {
-                    return None;
-                }
-                match tool.tool_name.name.as_str() {
-                    "shell_command" | "wait_processes" => input["timeout_ms"].as_u64(),
-                    "manage_process" if input["operation"] == "wait" => {
-                        input["arguments"]["timeout_ms"].as_u64()
-                    }
-                    _ => None,
-                }
-            });
-            if let Some(timeout_ms) = requested_timeout_ms {
-                return codex_code_mode_protocol::tool_owned_timeout_with_grace(timeout_ms);
-            }
-            let timeout = state
-                .enabled_tools
-                .get(tool_index)
-                .and_then(|tool| tool.default_timeout_ms)
-                .unwrap_or(state.default_tool_timeout_ms);
-            // Zero is a host-owned policy (never a valid explicit option): the
-            // invoked tool owns a longer deadline than the wrapper can express.
-            if timeout == 0 {
-                0
-            } else {
-                timeout.clamp(1, MAX_TOOL_TIMEOUT_MS)
-            }
-        })
-        .ok_or_else(|| "runtime state unavailable".to_string())?;
     if args.length() < 2 || args.get(1).is_undefined() {
         return Ok(default_timeout_ms);
     }

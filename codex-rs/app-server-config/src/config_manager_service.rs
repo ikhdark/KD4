@@ -19,13 +19,10 @@ use codex_config::ConfigLayerStack;
 use codex_config::ConfigLayerStackOrdering;
 use codex_config::ConfigRequirementsToml;
 use codex_config::config_toml::ConfigToml;
-use codex_config::is_multi_agent_v2_feature_path;
 use codex_config::merge_owned_config_values;
-use codex_config::normalize_multi_agent_v2_feature_value;
 use codex_core::config::deserialize_config_toml_with_base;
 use codex_core::config::edit::ConfigEdit;
 use codex_core::config::edit::ConfigEditsBuilder;
-use codex_core::config::edit::validate_effective_model_provider;
 use codex_core::config::resolve_configured_features;
 use codex_core::config::validate_feature_requirements_for_config_toml;
 use codex_features::Features;
@@ -302,24 +299,7 @@ impl ConfigManager {
             let mut segments = parse_key_path(&key_path).map_err(|message| {
                 ConfigManagerError::write(ConfigWriteErrorCode::ConfigValidationError, message)
             })?;
-            if !value.is_null() {
-                match segments.as_slice() {
-                    [segment] if segment == "profile" => {
-                        return Err(ConfigManagerError::write(
-                            ConfigWriteErrorCode::ConfigValidationError,
-                            "`profile` is a legacy config selector and can no longer be written; use `--profile <name>` with `<name>.config.toml` instead",
-                        ));
-                    }
-                    [segment, ..] if segment == "profiles" => {
-                        return Err(ConfigManagerError::write(
-                            ConfigWriteErrorCode::ConfigValidationError,
-                            "`profiles` contains legacy config profile tables and can no longer be written; use `--profile <name>` with `<name>.config.toml` instead",
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            let original_value = value_at_semantic_path(&user_config, &segments).cloned();
+            let original_value = value_at_path(&user_config, &segments).cloned();
             let parsed_value = parse_value(value).map_err(|message| {
                 ConfigManagerError::write(ConfigWriteErrorCode::ConfigValidationError, message)
             })?;
@@ -339,22 +319,13 @@ impl ConfigManager {
                 },
             )?;
 
-            let updated_value = value_at_semantic_path(&user_config, &segments).cloned();
+            let updated_value = value_at_path(&user_config, &segments).cloned();
             if original_value != updated_value {
                 let edit = match updated_value {
                     Some(value) => {
-                        // Preserve mixed-form intent for the writer's current document,
-                        // rather than persisting settings copied from this earlier view.
-                        let value = match (&parsed_value, &original_value) {
-                            (Some(parsed @ TomlValue::Boolean(_)), _)
-                                if is_multi_agent_v2_feature_path(&segments) => parsed,
-                            (Some(parsed @ TomlValue::Table(_)), Some(TomlValue::Boolean(_)))
-                                if is_multi_agent_v2_feature_path(&segments) => parsed,
-                            _ => &value,
-                        };
                         ConfigEdit::SetPath {
                             segments: segments.clone(),
-                            value: toml_value_to_item(value).map_err(|err| {
+                            value: toml_value_to_item(&value).map_err(|err| {
                                 ConfigManagerError::anyhow("failed to build config edits", err)
                             })?,
                         }
@@ -439,8 +410,6 @@ impl ConfigManager {
         })?;
         let updated_layers = layers.with_user_config(&allowed_path, user_config);
         validate_config(updated_layers.effective_config())
-            .map_err(|err| err.to_string())
-            .and_then(validate_effective_model_provider)
             .map_err(|err| {
                 ConfigManagerError::write(
                     ConfigWriteErrorCode::ConfigValidationError,
@@ -537,14 +506,14 @@ fn explain_config_paths(
             codex_config::merge_toml_values(&mut effective, &layer.config);
         }
         for (segments, (steps, winner)) in paths.values().zip(&mut traces) {
-            let declared = value_at_semantic_path(&layer.config, segments);
+            let declared = value_at_path(&layer.config, segments);
             let state = if disabled {
                 if declared.is_none() {
                     continue;
                 }
                 "disabled"
             } else {
-                let present = value_at_semantic_path(&effective, segments).is_some();
+                let present = value_at_path(&effective, segments).is_some();
                 let state = match (declared.is_some(), present, winner.is_some()) {
                     (true, true, _) => "won",
                     (_, false, true) => "removed",
@@ -571,7 +540,7 @@ fn explain_config_paths(
         .iter()
         .zip(traces)
         .map(|((path, segments), (mut steps, _))| {
-            let (resolution, fallback) = match value_at_semantic_path(&effective, segments) {
+            let (resolution, fallback) = match value_at_path(&effective, segments) {
                 Some(value) if value.is_table() => {
                     // Tables can merge across layers; arrays are replaced by a single supplier.
                     for step in &mut steps {
@@ -608,14 +577,6 @@ fn explain_config_paths(
 fn provenance_value(segments: &[String], value: &TomlValue) -> JsonValue {
     // Only allowlisted scalar settings with the expected type can reach the response.
     match segments {
-        [key]
-            if matches!(
-                key.as_str(),
-                "model_context_window" | "model_auto_compact_token_limit"
-            ) =>
-        {
-            value.as_integer().map(JsonValue::from)
-        }
         [analytics, enabled] if analytics == "analytics" && enabled == "enabled" => {
             value.as_bool().map(JsonValue::from)
         }
@@ -791,36 +752,19 @@ fn apply_merge(
         ));
     };
 
-    if last == "enabled"
-        && is_multi_agent_v2_feature_path(parents)
-        && value.as_bool().is_some()
-        && value_at_path(root, parents).is_some_and(|feature| feature.as_bool().is_some())
-    {
-        return apply_merge(root, parents, Some(value), strategy);
-    }
-
     let existing = value_at_path(root, segments);
-    let preserves_feature_shape = is_multi_agent_v2_feature_path(segments)
-        && matches!(
-            (existing, value),
-            (Some(TomlValue::Table(_)), TomlValue::Boolean(_))
-                | (Some(TomlValue::Boolean(_)), TomlValue::Table(_))
-        );
-    if preserves_feature_shape
-        || matches!(strategy, MergeStrategy::Upsert)
+    if matches!(strategy, MergeStrategy::Upsert)
             && matches!(existing, Some(TomlValue::Table(_)))
             && matches!(value, TomlValue::Table(_))
     {
-        // Merge at the real config root, not at an opaque subtree that happens
-        // to contain keys named features.multi_agent_v2.
+        // Merge only the requested subtree into the original document.
         merge_owned_config_values(root, sparse_overlay(segments, value));
         return Ok(true);
     }
 
     let mut current = root;
 
-    for (index, segment) in parents.iter().enumerate() {
-        normalize_multi_agent_v2_feature_value(&parents[..index], current);
+    for segment in parents {
         match current {
             TomlValue::Table(table) => {
                 current = table
@@ -833,7 +777,6 @@ fn apply_merge(
         }
     }
 
-    normalize_multi_agent_v2_feature_value(parents, current);
     let table = current.as_table_mut().ok_or_else(|| {
         MergeError::Validation("cannot set value on non-table parent".to_string())
     })?;
@@ -855,13 +798,6 @@ fn clear_path(root: &mut TomlValue, segments: &[String]) -> Result<bool, MergeEr
             "keyPath must not be empty".to_string(),
         ));
     };
-
-    if last == "enabled"
-        && is_multi_agent_v2_feature_path(parents)
-        && value_at_path(root, parents).is_some_and(|value| value.as_bool().is_some())
-    {
-        return clear_path(root, parents);
-    }
 
     let mut current = root;
     for segment in parents {
@@ -930,9 +866,7 @@ fn toml_value_to_value(value: &TomlValue) -> anyhow::Result<toml_edit::Value> {
 }
 
 fn validate_config(value: TomlValue) -> Result<ConfigToml, toml::de::Error> {
-    let config: ConfigToml = value.try_into()?;
-    config.validate_context_limits().map_err(<toml::de::Error as serde::de::Error>::custom)?;
-    Ok(config)
+    value.try_into()
 }
 
 fn value_at_path<'a>(root: &'a TomlValue, segments: &[String]) -> Option<&'a TomlValue> {
@@ -951,17 +885,6 @@ fn value_at_path<'a>(root: &'a TomlValue, segments: &[String]) -> Option<&'a Tom
         }
     }
     Some(current)
-}
-
-fn value_at_semantic_path<'a>(root: &'a TomlValue, segments: &[String]) -> Option<&'a TomlValue> {
-    value_at_path(root, segments).or_else(|| {
-        let (field, parents) = segments.split_last()?;
-        if field != "enabled" || !is_multi_agent_v2_feature_path(parents) {
-            return None;
-        }
-        let feature = value_at_path(root, parents)?;
-        feature.as_bool().is_some().then_some(feature)
-    })
 }
 
 fn override_message(layer: &ConfigLayerSource) -> String {
@@ -1014,13 +937,7 @@ fn record_edit_paths(
         return;
     }
 
-    if is_multi_agent_v2_feature_path(segments) && value.is_some_and(|value| value.is_bool()) {
-        segments.push("enabled".to_string());
-        edits.push(segments.clone());
-        segments.pop();
-    } else {
-        edits.push(segments.clone());
-    }
+    edits.push(segments.clone());
 }
 
 fn compute_override_metadata(
@@ -1029,8 +946,8 @@ fn compute_override_metadata(
     segments: &[String],
 ) -> Option<OverriddenMetadata> {
     let user_layer = layers.get_active_user_layer()?;
-    let user_value = value_at_semantic_path(&user_layer.config, segments);
-    let effective_value = value_at_semantic_path(effective, segments);
+    let user_value = value_at_path(&user_layer.config, segments);
+    let effective_value = value_at_path(effective, segments);
 
     // Table merges inherit unrelated lower-precedence leaves. Only requested
     // user leaves that actually differ can be overridden, not the whole table.
@@ -1161,7 +1078,7 @@ fn find_effective_layer(
         if matches!(layer.name, ConfigLayerSource::User { .. }) {
             break;
         }
-        if let Some(meta) = value_at_semantic_path(&layer.config, segments).map(|_| layer.metadata()) {
+        if let Some(meta) = value_at_path(&layer.config, segments).map(|_| layer.metadata()) {
             return Some(meta);
         }
     }

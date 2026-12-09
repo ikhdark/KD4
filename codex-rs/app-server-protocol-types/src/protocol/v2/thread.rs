@@ -1,20 +1,14 @@
 use super::ActivePermissionProfile;
 use super::ApprovalsReviewer;
 use super::AskForApproval;
-use super::SandboxMode;
-use super::SandboxPolicy;
 use super::SortDirection;
 use super::Thread;
-use super::ThreadHistoryMode;
 use super::ThreadSource;
 use super::ThreadTurnsListResponse;
 use super::Turn;
-use super::TurnEnvironmentParams;
 use super::TurnItemsView;
 use codex_experimental_api_macros::ExperimentalApi;
-pub use codex_protocol::capabilities::CapabilityRootLocation;
 pub use codex_protocol::capabilities::SelectedCapabilityRoot;
-use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 pub use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
@@ -54,7 +48,6 @@ pub enum ThreadErrorReason {
     NotFound,
     NotLoaded,
     NotMaterialized,
-    EphemeralTurnsUnavailable,
     ParentNotLoaded,
 }
 
@@ -75,12 +68,6 @@ pub struct ThreadErrorData {
 pub struct ThreadStartParams {
     #[ts(optional = nullable)]
     pub model: Option<String>,
-    #[ts(optional = nullable)]
-    pub model_provider: Option<String>,
-    /// Allow a provider with an authoritative static model catalog to replace an unavailable
-    /// requested model with its default. Requested `gpt-5.6-sol` models remain pinned to Sol.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub allow_provider_model_fallback: bool,
     #[serde(
         default,
         deserialize_with = "crate::protocol::serde_helpers::deserialize_double_option",
@@ -96,16 +83,7 @@ pub struct ThreadStartParams {
     pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
-    #[ts(optional = nullable)]
-    pub sandbox: Option<SandboxMode>,
-    /// Exact permission profile for this thread. When both this and the legacy
-    /// `sandbox` projection are present, this field is authoritative.
-    #[serde(default)]
-    #[schemars(schema_with = "super::permissions::optional_input_permission_profile_schema")]
-    #[ts(optional = nullable)]
-    pub permission_profile: Option<PermissionProfile>,
-    /// Named profile id for this thread. Cannot be combined with `sandbox` or
-    /// `permissionProfile`.
+    /// Named profile id for this thread.
     #[ts(optional = nullable)]
     pub permissions: Option<String>,
     #[ts(optional = nullable)]
@@ -119,30 +97,14 @@ pub struct ThreadStartParams {
     #[ts(optional = nullable)]
     pub personality: Option<Personality>,
     #[ts(optional = nullable)]
-    pub ephemeral: Option<bool>,
-    /// Preferred persisted thread history contract for this new thread.
-    /// Local rollout-backed servers fall back to `legacy` for `paginated` requests.
-    /// The returned thread's `historyMode` reports the selected contract.
-    #[ts(optional = nullable)]
-    pub history_mode: Option<ThreadHistoryMode>,
-    #[ts(optional = nullable)]
     pub session_start_source: Option<ThreadStartSource>,
     /// Optional client-supplied analytics source classification for this thread.
     #[ts(optional = nullable)]
     pub thread_source: Option<ThreadSource>,
-    /// Optional project identity for this new thread. Durable threads persist
-    /// the assignment; ephemeral threads expose it only in live responses.
+    /// Optional project identity for this new thread.
     #[experimental("thread/start.projectId")]
     #[ts(optional = nullable)]
     pub project_id: Option<String>,
-    /// Optional sticky environments for this thread.
-    ///
-    /// Omitted selects the default environment when environment access is
-    /// enabled. Empty disables environment access for turns that do not
-    /// provide a turn override. Non-empty selects the first environment as the
-    /// current turn environment.
-    #[ts(optional = nullable)]
-    pub environments: Option<Vec<TurnEnvironmentParams>>,
     #[experimental("thread/start.dynamicTools")]
     #[serde(
         default,
@@ -168,12 +130,6 @@ pub struct ThreadStartResponse {
     pub model_provider: String,
     pub service_tier: Option<String>,
     pub cwd: AbsolutePathBuf,
-    /// Authoritative primary environment selected for tool execution. Legacy
-    /// host-native fields remain populated for older clients.
-    #[experimental("thread/start.selectedEnvironment")]
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub selected_environment: Option<ThreadSelectedEnvironment>,
     /// Thread-scoped runtime workspace roots used to materialize
     /// `:workspace_roots`.
     #[experimental("thread/start.runtimeWorkspaceRoots")]
@@ -187,18 +143,10 @@ pub struct ThreadStartResponse {
     /// Reviewer currently used for approval requests on this thread.
     #[serde(default)]
     pub approvals_reviewer: ApprovalsReviewer,
-    /// Legacy sandbox policy retained for compatibility. Experimental clients
-    /// should prefer `permissionProfile` for exact permissions and
-    /// `activePermissionProfile` for profile provenance.
-    pub sandbox: SandboxPolicy,
     /// Exact permission profile enforced for this thread.
-    #[experimental("thread/start.permissionProfile")]
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub permission_profile: Option<PermissionProfile>,
+    pub permission_profile: PermissionProfile,
     /// Named or implicit built-in profile that produced the active
     /// permissions, when known.
-    #[experimental("thread/start.activePermissionProfile")]
     #[serde(default)]
     pub active_permission_profile: Option<ActivePermissionProfile>,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -230,18 +178,7 @@ pub struct ThreadSettingsUpdateParams {
     #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
-    /// Legacy compatibility selection; KD4 always executes with full access.
-    #[ts(optional = nullable)]
-    pub sandbox_policy: Option<SandboxPolicy>,
-    /// Compatibility permission profile, normalized to full access by KD4.
-    /// Does not bypass the independent approval policy.
-    #[experimental("thread/settings/update.permissionProfile")]
-    #[serde(default)]
-    #[schemars(schema_with = "super::permissions::optional_input_permission_profile_schema")]
-    #[ts(optional = nullable)]
-    pub permission_profile: Option<PermissionProfile>,
-    /// Select a named permissions profile id for subsequent turns. Cannot be
-    /// combined with `sandboxPolicy` or `permissionProfile`.
+    /// Select a named permissions profile id for subsequent turns.
     #[experimental("thread/settings/update.permissions")]
     #[ts(optional = nullable)]
     pub permissions: Option<String>,
@@ -264,13 +201,6 @@ pub struct ThreadSettingsUpdateParams {
     /// Override the reasoning summary for subsequent turns.
     #[ts(optional = nullable)]
     pub summary: Option<ReasoningSummary>,
-    /// EXPERIMENTAL - Set a pre-set collaboration mode for subsequent turns.
-    ///
-    /// For `collaboration_mode.settings.developer_instructions`, `null` means
-    /// "use the built-in instructions for the selected mode".
-    #[experimental("thread/settings/update.collaborationMode")]
-    #[ts(optional = nullable)]
-    pub collaboration_mode: Option<CollaborationMode>,
     /// Override the personality for subsequent turns.
     #[ts(optional = nullable)]
     pub personality: Option<Personality>,
@@ -286,28 +216,18 @@ pub struct ThreadSettingsUpdateResponse {}
 #[ts(export_to = "v2/")]
 pub struct ThreadSettings {
     pub cwd: AbsolutePathBuf,
-    /// Ordered applied selection; first is primary, empty disables environment access.
-    /// Absent only when restoring legacy settings without selection information.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub environments: Option<Vec<ThreadSelectedEnvironment>>,
     pub approval_policy: AskForApproval,
     /// Reviewer currently used for approval requests on this thread.
     #[serde(default)]
     pub approvals_reviewer: ApprovalsReviewer,
-    pub sandbox_policy: SandboxPolicy,
     /// Exact permission profile enforced for this thread.
-    #[experimental("thread/settings/update.permissionProfile")]
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub permission_profile: Option<PermissionProfile>,
+    pub permission_profile: PermissionProfile,
     pub active_permission_profile: Option<ActivePermissionProfile>,
     pub model: String,
     pub model_provider: String,
     pub service_tier: Option<String>,
     pub effort: Option<ReasoningEffort>,
     pub summary: Option<ReasoningSummary>,
-    pub collaboration_mode: CollaborationMode,
     pub personality: Option<Personality>,
 }
 
@@ -350,10 +270,9 @@ pub struct ThreadSettingsUpdateRejectedNotification {
 /// treats a non-empty path as a consistency check against the active rollout path.
 /// Empty string path values are treated as absent.
 ///
-/// Rejoining a subscribed or busy thread ignores stale legacy `approvalPolicy`
-/// and `sandbox` hints and returns its active permissions without changing them.
-/// Conflicting exact `permissionProfile` and other typed overrides are rejected.
-/// Cold resume still applies configuration overrides.
+/// Rejoining a subscribed or busy thread does not change its permissions.
+/// A named `permissions` override and conflicting typed overrides are rejected;
+/// stale `approvalPolicy` hints are ignored. Cold resume applies configuration overrides.
 ///
 /// Prefer using thread_id whenever possible.
 pub struct ThreadResumeParams {
@@ -385,8 +304,6 @@ pub struct ThreadResumeParams {
     /// Configuration overrides for the resumed thread, if any.
     #[ts(optional = nullable)]
     pub model: Option<String>,
-    #[ts(optional = nullable)]
-    pub model_provider: Option<String>,
     #[serde(
         default,
         deserialize_with = "crate::protocol::serde_helpers::deserialize_double_option",
@@ -402,16 +319,7 @@ pub struct ThreadResumeParams {
     pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
-    #[ts(optional = nullable)]
-    pub sandbox: Option<SandboxMode>,
-    /// Exact permission profile for the resumed thread. When both this and the
-    /// legacy `sandbox` projection are present, this field is authoritative.
-    #[serde(default)]
-    #[schemars(schema_with = "super::permissions::optional_input_permission_profile_schema")]
-    #[ts(optional = nullable)]
-    pub permission_profile: Option<PermissionProfile>,
-    /// Named profile id for the resumed thread. Cannot be combined with
-    /// `sandbox` or `permissionProfile`.
+    /// Named profile id for the resumed thread.
     #[ts(optional = nullable)]
     pub permissions: Option<String>,
     #[ts(optional = nullable)]
@@ -444,12 +352,6 @@ pub struct ThreadResumeResponse {
     pub model_provider: String,
     pub service_tier: Option<String>,
     pub cwd: AbsolutePathBuf,
-    /// Authoritative primary environment selected for tool execution. Legacy
-    /// host-native fields remain populated for older clients.
-    #[experimental("thread/resume.selectedEnvironment")]
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub selected_environment: Option<ThreadSelectedEnvironment>,
     /// Thread-scoped runtime workspace roots used to materialize
     /// `:workspace_roots`.
     #[experimental("thread/resume.runtimeWorkspaceRoots")]
@@ -463,18 +365,10 @@ pub struct ThreadResumeResponse {
     /// Reviewer currently used for approval requests on this thread.
     #[serde(default)]
     pub approvals_reviewer: ApprovalsReviewer,
-    /// Legacy sandbox policy retained for compatibility. Experimental clients
-    /// should prefer `permissionProfile` for exact permissions and
-    /// `activePermissionProfile` for profile provenance.
-    pub sandbox: SandboxPolicy,
     /// Exact permission profile enforced for this thread.
-    #[experimental("thread/resume.permissionProfile")]
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub permission_profile: Option<PermissionProfile>,
+    pub permission_profile: PermissionProfile,
     /// Named or implicit built-in profile that produced the active
     /// permissions, when known.
-    #[experimental("thread/resume.activePermissionProfile")]
     #[serde(default)]
     pub active_permission_profile: Option<ActivePermissionProfile>,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -528,7 +422,7 @@ impl From<ThreadTurnsListResponse> for TurnsPage {
 #[derive(
     Serialize, Deserialize, Debug, Default, Clone, PartialEq, JsonSchema, TS, ExperimentalApi,
 )]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 /// There are two ways to fork a thread:
 /// 1. By thread_id: load the thread from disk by thread_id and fork it into a new thread.
@@ -560,8 +454,6 @@ pub struct ThreadForkParams {
     /// Configuration overrides for the forked thread, if any.
     #[ts(optional = nullable)]
     pub model: Option<String>,
-    #[ts(optional = nullable)]
-    pub model_provider: Option<String>,
     #[serde(
         default,
         deserialize_with = "crate::protocol::serde_helpers::deserialize_double_option",
@@ -577,16 +469,7 @@ pub struct ThreadForkParams {
     pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
-    #[ts(optional = nullable)]
-    pub sandbox: Option<SandboxMode>,
-    /// Exact permission profile for the forked thread. When both this and the
-    /// legacy `sandbox` projection are present, this field is authoritative.
-    #[serde(default)]
-    #[schemars(schema_with = "super::permissions::optional_input_permission_profile_schema")]
-    #[ts(optional = nullable)]
-    pub permission_profile: Option<PermissionProfile>,
-    /// Named profile id for the forked thread. Cannot be combined with
-    /// `sandbox` or `permissionProfile`.
+    /// Named profile id for the forked thread.
     #[ts(optional = nullable)]
     pub permissions: Option<String>,
     #[ts(optional = nullable)]
@@ -595,8 +478,6 @@ pub struct ThreadForkParams {
     pub base_instructions: Option<String>,
     #[ts(optional = nullable)]
     pub developer_instructions: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ephemeral: bool,
     /// Optional client-supplied analytics source classification for this forked thread.
     #[ts(optional = nullable)]
     pub thread_source: Option<ThreadSource>,
@@ -616,12 +497,6 @@ pub struct ThreadForkResponse {
     pub model_provider: String,
     pub service_tier: Option<String>,
     pub cwd: AbsolutePathBuf,
-    /// Authoritative primary environment selected for tool execution. Legacy
-    /// host-native fields remain populated for older clients.
-    #[experimental("thread/fork.selectedEnvironment")]
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub selected_environment: Option<ThreadSelectedEnvironment>,
     /// Thread-scoped runtime workspace roots used to materialize
     /// `:workspace_roots`.
     #[experimental("thread/fork.runtimeWorkspaceRoots")]
@@ -635,18 +510,10 @@ pub struct ThreadForkResponse {
     /// Reviewer currently used for approval requests on this thread.
     #[serde(default)]
     pub approvals_reviewer: ApprovalsReviewer,
-    /// Legacy sandbox policy retained for compatibility. Experimental clients
-    /// should prefer `permissionProfile` for exact permissions and
-    /// `activePermissionProfile` for profile provenance.
-    pub sandbox: SandboxPolicy,
     /// Exact permission profile enforced for this thread.
-    #[experimental("thread/fork.permissionProfile")]
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub permission_profile: Option<PermissionProfile>,
+    pub permission_profile: PermissionProfile,
     /// Named or implicit built-in profile that produced the active
     /// permissions, when known.
-    #[experimental("thread/fork.activePermissionProfile")]
     #[serde(default)]
     pub active_permission_profile: Option<ActivePermissionProfile>,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -944,14 +811,6 @@ pub struct ThreadBackgroundTerminal {
     pub os_pid: Option<u32>,
     pub cpu_percent: Option<f64>,
     pub rss_kb: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ThreadSelectedEnvironment {
-    pub environment_id: String,
-    pub cwd: PathUri,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

@@ -10,7 +10,6 @@ import stat
 import struct
 import subprocess
 from pathlib import Path
-from pathlib import PureWindowsPath
 
 from scripts.common.file_digest import sha256_file as sha256_file
 from scripts.common.process_owner import CleanupFailed
@@ -25,11 +24,7 @@ from .targets import TargetSpec
 from .version import parse_entrypoint_version
 
 
-LAYOUT_VERSION = 3
-LEGACY_LAYOUT_VERSION = 2
-MAX_PATCH_ALIAS_BYTES = 4 * 1024 * 1024
-APPLY_PATCH_ALIASES = ("apply_patch", "applypatch")
-CODEX_CORE_APPLY_PATCH_ARG1 = "--codex-run-as-apply-patch"
+LAYOUT_VERSION = 4
 MANAGED_PACKAGE_PATHS = (
     Path("bin"),
     Path("codex-resources"),
@@ -106,7 +101,6 @@ def validate_package_input_roles(inputs: PackageInputs) -> None:
     role_paths = (
         ("entrypoint", inputs.entrypoint_bin),
         ("code-mode host", inputs.code_mode_host_bin),
-        ("apply-patch-alias", inputs.patch_alias_bin),
         ("ripgrep", inputs.rg_bin),
     )
     resolved: list[tuple[str, Path]] = []
@@ -133,16 +127,11 @@ def build_package_dir(
     build_identity: dict[str, object] | None = None,
 ) -> None:
     validate_package_input_roles(inputs)
-    if not 0 < inputs.patch_alias_bin.stat().st_size <= MAX_PATCH_ALIAS_BYTES:
-        raise RuntimeError("Expected a compact native apply-patch alias (at most 4 MiB)")
-    if pe_machine(inputs.patch_alias_bin) != spec.pe_machine:
-        raise RuntimeError("Native apply-patch alias target does not match package target")
     input_digests = {
         role: sha256_file(path)
         for role, path in (
             ("entrypoint", inputs.entrypoint_bin),
             ("code-mode-host", inputs.code_mode_host_bin),
-            ("apply-patch-alias", inputs.patch_alias_bin),
             ("ripgrep", inputs.rg_bin),
         )
         if path is not None
@@ -167,8 +156,6 @@ def build_package_dir(
         inputs.rg_bin,
         path_dir / spec.rg_name,
     )
-    for alias in APPLY_PATCH_ALIASES:
-        copy_executable(inputs.patch_alias_bin, path_dir / f"{alias}.exe")
 
     shutil.copyfile(REPO_ROOT / "LICENSE", package_dir / "LICENSE")
     shutil.copyfile(REPO_ROOT / "NOTICE", package_dir / "NOTICE")
@@ -190,7 +177,6 @@ def build_package_dir(
                 in {
                     "entrypoint",
                     "code-mode-host",
-                    "apply-patch-alias",
                     "ripgrep",
                 }
             },
@@ -245,10 +231,7 @@ def validate_package_dir(
         )
 
     layout_version = metadata.get("layoutVersion")
-    if type(layout_version) is not int or layout_version not in (
-        LEGACY_LAYOUT_VERSION,
-        LAYOUT_VERSION,
-    ):
+    if type(layout_version) is not int or layout_version != LAYOUT_VERSION:
         raise RuntimeError(f"Unsupported package layout version: {layout_version!r}")
 
     expected_metadata = {
@@ -271,9 +254,7 @@ def validate_package_dir(
     if not isinstance(files, list) or not files:
         raise RuntimeError("Invalid package metadata field 'files'")
     declared_paths: set[str] = set()
-    required_roles = package_file_roles(
-        variant=variant, spec=spec, layout_version=layout_version
-    )
+    required_roles = package_file_roles(variant=variant, spec=spec)
     for entry in files:
         if not isinstance(entry, dict):
             raise RuntimeError("Invalid package file inventory entry")
@@ -283,6 +264,12 @@ def validate_package_dir(
         relative_path = Path(relative)
         if relative_path.is_absolute() or ".." in relative_path.parts:
             raise RuntimeError(f"Unsafe package file inventory path: {relative}")
+        if (
+            relative_path.parts
+            and relative_path.parts[0].casefold() == "codex-path"
+            and relative not in required_roles
+        ):
+            raise RuntimeError(f"Unexpected package PATH helper: {relative}")
         declared_paths.add(relative)
         if relative in required_roles and entry.get("role") != required_roles[relative]:
             raise RuntimeError(f"Invalid package file role: {relative}")
@@ -326,42 +313,11 @@ def validate_package_dir(
         package_dir / str(metadata["entrypoint"]), spec, version
     )
 
-    if layout_version == LEGACY_LAYOUT_VERSION:
-        expected_alias_text = windows_apply_patch_alias_text(
-            PureWindowsPath("..") / "bin" / variant.entrypoint_name(spec)
-        )
-        for alias in APPLY_PATCH_ALIASES:
-            relative_file = Path("codex-path") / f"{alias}.bat"
-            actual = (package_dir / relative_file).read_text(encoding="utf-8")
-            if actual != expected_alias_text:
-                raise RuntimeError(f"Invalid package file contents: {relative_file}")
-    else:
-        if any(f"codex-path/{alias}.bat" in declared_paths for alias in APPLY_PATCH_ALIASES):
-            raise RuntimeError("Native Windows package contains a legacy batch alias")
-        native_paths = {f"codex-path/{alias}.exe" for alias in APPLY_PATCH_ALIASES}
-        aliases = [entry for entry in files if entry["path"] in native_paths]
-        if (
-            len(aliases) != len(APPLY_PATCH_ALIASES)
-            or len({(entry["size"], entry["sha256"]) for entry in aliases}) != 1
-            or not 0 < aliases[0]["size"] <= MAX_PATCH_ALIAS_BYTES
-        ):
-            raise RuntimeError("Native apply-patch aliases must use the same compact executable")
-
 
 def copy_executable(src: Path, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.unlink(missing_ok=True)
     shutil.copyfile(src, dest)
-
-
-def windows_apply_patch_alias_text(entrypoint_relative_path: PureWindowsPath) -> str:
-    return "\n".join(
-        [
-            "@echo off",
-            f'"%~dp0{entrypoint_relative_path}" {CODEX_CORE_APPLY_PATCH_ARG1} %*',
-            "",
-        ]
-    )
 
 
 def write_json(path: Path, value: object) -> None:
@@ -371,14 +327,12 @@ def write_json(path: Path, value: object) -> None:
 
 
 def package_file_roles(
-    *, variant: PackageVariant, spec: TargetSpec, layout_version: int = LAYOUT_VERSION
+    *, variant: PackageVariant, spec: TargetSpec
 ) -> dict[str, str]:
-    suffix = "bat" if layout_version == LEGACY_LAYOUT_VERSION else "exe"
     return {
         f"bin/{variant.entrypoint_name(spec)}": "entrypoint",
         f"bin/{spec.code_mode_host_name}": "code-mode-host",
         f"codex-path/{spec.rg_name}": "ripgrep",
-        **{f"codex-path/{alias}.{suffix}": "apply-patch-alias" for alias in APPLY_PATCH_ALIASES},
         "LICENSE": "license",
         "NOTICE": "notice",
     }

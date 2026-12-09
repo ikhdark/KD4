@@ -3,7 +3,6 @@ use codex_tools::LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME;
 use codex_tools::REQUEST_PLUGIN_INSTALL_TOOL_NAME;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
-use serde_json::json;
 use std::collections::BTreeMap;
 
 use crate::tools::router::ToolSuggestPresentation;
@@ -15,41 +14,23 @@ pub(crate) fn create_request_plugin_install_tool(
         ToolSuggestPresentation::ListTool => (
             BTreeMap::from([
                 (
-                    "tool_type".to_string(),
-                    JsonSchema::string_enum(
-                        vec![json!("connector"), json!("plugin")],
-                        Some(
-                            "Type of discoverable tool to suggest. Use \"connector\" or \"plugin\"."
-                                .to_string(),
-                        ),
-                    ),
-                ),
-                (
-                    "action_type".to_string(),
-                    JsonSchema::string_enum(
-                        vec![json!("install")],
-                        Some("Omit to install. The only supported action is \"install\".".to_string()),
-                    ),
-                ),
-                (
                     "tool_id".to_string(),
-                    JsonSchema::string(Some("Connector or plugin id to suggest.".to_string())),
+                    JsonSchema::string(Some("Plugin id to suggest.".to_string())),
                 ),
                 (
                     "suggest_reason".to_string(),
                     JsonSchema::string(Some(
-                        "Concise one-line user-facing reason why this plugin or connector can help with the current request."
+                        "Concise one-line user-facing reason why this plugin can help with the current request."
                             .to_string(),
                     )),
                 ),
             ]),
             vec![
-                "tool_type".to_string(),
                 "tool_id".to_string(),
                 "suggest_reason".to_string(),
             ],
             format!(
-                "# Request plugin/connector install\n\nUse this tool only after `{LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME}` returns a plugin or connector that exactly matches the user's explicit request.\n\nDo not use it for adjacent capabilities, broad recommendations, or tools that merely seem useful. Pass the returned `tool_type` through directly, and pass the returned `id` as `tool_id`.\n\nIMPORTANT: DO NOT call this tool in parallel with other tools."
+                "# Request plugin install\n\nUse this tool only after `{LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME}` returns a plugin that exactly matches the user's explicit request.\n\nDo not use it for adjacent capabilities, broad recommendations, or tools that merely seem useful. Pass the returned `id` as `tool_id`.\n\nIMPORTANT: DO NOT call this tool in parallel with other tools."
             ),
         ),
         ToolSuggestPresentation::RecommendationContext => (

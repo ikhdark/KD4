@@ -1,46 +1,7 @@
 use codex_runtime_config::Config;
-use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
-use codex_extension_api::McpServerContribution;
-use codex_extension_api::McpServerContributionContext;
-use codex_extension_api::McpServerContributor;
-use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
-use codex_mcp::hosted_plugin_runtime_mcp_server_config;
 
 mod executor_plugin;
-
-struct HostedPluginRuntimeExtension;
-
-impl McpServerContributor<Config> for HostedPluginRuntimeExtension {
-    fn id(&self) -> &'static str {
-        "hosted_plugin_runtime"
-    }
-
-    fn contribute<'a>(
-        &'a self,
-        context: McpServerContributionContext<'a, Config>,
-    ) -> ExtensionFuture<'a, Vec<McpServerContribution>> {
-        Box::pin(async move {
-            let config = context.config();
-            let name = CODEX_APPS_MCP_SERVER_NAME.to_string();
-            let mut server = hosted_plugin_runtime_mcp_server_config(
-                &config.chatgpt_base_url,
-                config.apps_mcp_product_sku.as_deref(),
-                context.originator(),
-            );
-            // Retain the endpoint identity for cached installed apps even when calls are disabled.
-            server.enabled = config.features.enabled(codex_features::Feature::Apps);
-            vec![McpServerContribution::Set {
-                name,
-                config: Box::new(server),
-            }]
-        })
-    }
-}
-
-pub fn install(builder: &mut ExtensionRegistryBuilder<Config>) {
-    builder.mcp_server_contributor(std::sync::Arc::new(HostedPluginRuntimeExtension));
-}
 
 /// Installs discovery for MCP servers declared by thread-selected executor plugins.
 pub fn install_executor_plugins(

@@ -1,7 +1,6 @@
 use crate::auth::SharedAuthProvider;
 use crate::error::ApiError;
 use crate::provider::Provider;
-use crate::telemetry::TimedStreamResponse;
 use crate::telemetry::run_with_request_telemetry;
 use crate::telemetry::run_with_request_telemetry_non_idempotent;
 use bytes::Bytes;
@@ -18,7 +17,6 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -92,44 +90,6 @@ async fn prepare_request(request: Request) -> Result<Request, TransportError> {
     request.into_prepared_async().await.map_err(TransportError::Build)
 }
 
-/// Opt-in, one-shot KDR observation at the real pre-dispatch auth boundary.
-/// An operator must arm an exact private loopback URL after the seed turn.
-async fn kdr_transient_auth_probe(request_url: &str, attempt: u64) -> bool {
-    let Some(path) = std::env::var_os("CODEX_KDR_TRANSIENT_AUTH_ARM") else {
-        return false;
-    };
-    let Ok(url) = url::Url::parse(request_url) else {
-        return false;
-    };
-    if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") {
-        return false;
-    }
-
-    let request_url = request_url.to_owned();
-    // Keep the arm check and one-shot marker write in the same blocking job.
-    let observation = tokio::task::spawn_blocking(move || {
-        let path = std::path::PathBuf::from(path);
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(request_url.as_str()) {
-            return false;
-        }
-        let Ok(mut marker) = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path.with_extension("used"))
-        else {
-            return false;
-        };
-        let observation = serde_json::json!({
-            "phase": "transient_auth_before_dispatch",
-            "attempt": attempt,
-        })
-        .to_string();
-        std::io::Write::write_all(&mut marker, observation.as_bytes()).is_ok()
-    })
-    .await;
-    matches!(observation, Ok(true))
-}
-
 pub(crate) struct EndpointSession<T: HttpTransport> {
     transport: T,
     provider: Provider,
@@ -153,10 +113,6 @@ impl<T: HttpTransport> EndpointSession<T> {
     ) -> Self {
         self.request_telemetry = request;
         self
-    }
-
-    pub(crate) fn provider(&self) -> &Provider {
-        &self.provider
     }
 
     fn make_request(
@@ -344,115 +300,5 @@ impl<T: HttpTransport> EndpointSession<T> {
         .await?;
 
         Ok(response)
-    }
-
-    #[instrument(
-        name = "endpoint_session.stream_encoded_json_with",
-        level = "info",
-        skip_all,
-        fields(http.method = %method, api.path = path)
-    )]
-    pub(crate) async fn stream_encoded_json_with<C>(
-        &self,
-        method: Method,
-        path: &str,
-        extra_headers: HeaderMap,
-        body: Option<EncodedJsonBody>,
-        http_response_header_timeout: Option<Duration>,
-        configure: C,
-    ) -> Result<TimedStreamResponse, ApiError>
-    where
-        C: Fn(&mut Request),
-    {
-        let body = body.map(RequestBody::EncodedJson);
-        let mut request = self.make_request(&method, path, &extra_headers, body);
-        configure(&mut request);
-        let request = prepare_request(request).await?;
-        let make_request = || request.clone();
-        let header_timeout =
-            http_response_header_timeout.unwrap_or(self.provider.stream_idle_timeout);
-        let header_deadline_elapsed = AtomicBool::new(false);
-
-        // The new header deadline must not replay an ambiguously dispatched
-        // model request. Native post-send errors need the same outer guard.
-        // Scope the deadline to obtaining headers, not the response body's lifetime.
-        let stream = run_with_request_telemetry_non_idempotent(
-            self.provider.retry.to_policy(),
-            self.request_telemetry.clone(),
-            make_request,
-            |req, attempt| {
-                let auth = self.auth.clone();
-                let transport = &self.transport;
-                let header_deadline_elapsed = &header_deadline_elapsed;
-                let request_telemetry = self.request_telemetry.clone();
-                async move {
-                    let req = if kdr_transient_auth_probe(&req.url, attempt).await {
-                        Err(crate::auth::AuthError::Transient(
-                            "KDR one-shot private auth observation".into(),
-                        ))
-                    } else {
-                        auth.apply_auth(req).await
-                    }
-                    .map_err(TransportError::from)?;
-                    if let Some(telemetry) = request_telemetry {
-                        telemetry.on_request_dispatched_attempt(attempt);
-                    }
-                    // Authentication and safe pre-dispatch retry backoff are
-                    // not response silence. Give each dispatch its own budget.
-                    // This marker stays set across redirect and route fallback hops.
-                    let may_have_dispatched = Arc::new(AtomicBool::new(false));
-                    let result = codex_client::with_dispatch_guard(
-                        auth.dispatch_guard(),
-                        transport.stream_with_header_timeout_and_dispatch_observation(
-                            req,
-                            header_timeout,
-                            Arc::clone(&may_have_dispatched),
-                        ),
-                    )
-                    .await;
-                    match result {
-                        Ok(Err(TransportError::Timeout)) | Err(_)
-                            if !may_have_dispatched.load(Ordering::Relaxed) =>
-                        {
-                            Err(TransportError::ConnectionTimeout)
-                        }
-                        Ok(result) => result,
-                        Err(_) => {
-                            header_deadline_elapsed.store(true, Ordering::Relaxed);
-                            Err(TransportError::Timeout)
-                        }
-                    }
-                    .map(|response| TimedStreamResponse {
-                        response,
-                        timing: codex_http_client::TransportTimingHandoff::capture(),
-                    })
-                }
-            },
-        )
-        .await;
-        if header_deadline_elapsed.load(Ordering::Relaxed) {
-            return Err(ApiError::ProviderFailure {
-                code: Some("response_header_timeout".to_string()),
-                message: format!(
-                    "deadline waiting for model response headers after {}ms",
-                    header_timeout.as_millis()
-                ),
-            });
-        }
-
-        match stream {
-            Err(error)
-                if matches!(&error, TransportError::Timeout | TransportError::Network(_))
-                    || matches!(&error, TransportError::Connection(error) if !error.initial_request_not_sent()) =>
-            {
-                Err(ApiError::ProviderFailure {
-                    code: Some("dispatch_outcome_unknown".to_string()),
-                    message: format!(
-                        "Model request outcome is unknown after dispatch ({error}); automatic replay was stopped to avoid duplicate generation."
-                    ),
-                })
-            }
-            result => Ok(result?),
-        }
     }
 }

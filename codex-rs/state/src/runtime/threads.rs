@@ -279,52 +279,9 @@ WHERE NOT EXISTS (
         Ok(edges)
     }
 
-    /// Fetches `(id, title, first_user_message, title_is_explicit)` for requested threads.
-    /// A JSON array keeps this to one query without SQLite's bind-variable limit.
-    pub async fn get_thread_titles(
-        &self,
-        ids: &[ThreadId],
-    ) -> anyhow::Result<Vec<(ThreadId, String, Option<String>, bool)>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let rows: Vec<(String, String, Option<String>, bool)> = sqlx::query_as(
-            "SELECT id, title, first_user_message, title_is_explicit FROM threads \
-             WHERE id IN (SELECT value FROM json_each(?))",
-        )
-        .bind(serde_json::to_string(ids)?)
-        .fetch_all(self.pool.as_ref())
-        .await?;
-        rows.into_iter()
-            .map(|(id, title, first_user_message, title_is_explicit)| {
-                Ok((ThreadId::try_from(id)?, title, first_user_message, title_is_explicit))
-            })
-            .collect()
-    }
-
     pub async fn get_thread(&self, id: ThreadId) -> anyhow::Result<Option<crate::ThreadMetadata>> {
         let mut connection = self.pool.acquire().await?;
         Self::get_thread_on_connection(&mut connection, id).await
-    }
-
-    /// Best-effort metadata hydration for a scan listing. Missing or undecodable
-    /// rows are omitted independently, just as individual optional lookups are.
-    pub async fn get_threads_for_listing(
-        &self,
-        ids: &[ThreadId],
-    ) -> anyhow::Result<Vec<crate::ThreadMetadata>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut query = QueryBuilder::<Sqlite>::new("");
-        push_thread_select_columns(&mut query);
-        query.push(" FROM threads WHERE threads.id IN (SELECT value FROM json_each(");
-        query.push_bind(serde_json::to_string(ids)?);
-        query.push("))");
-        let rows = query.build().fetch_all(self.pool.as_ref()).await?;
-        Ok(rows.iter().filter_map(|row| {
-            ThreadRow::try_from_row(row).and_then(ThreadMetadata::try_from).ok()
-        }).collect())
     }
 
     /// Decode metadata as strictly as individual reads before deletion staging.
@@ -373,13 +330,15 @@ WHERE NOT EXISTS (
 SELECT
     threads.id,
     threads.session_id,
+    threads.forked_from_id,
+    threads.rollout_parent_thread_id,
+    threads.legacy_name,
     (SELECT parent_thread_id FROM thread_spawn_edges WHERE child_thread_id = threads.id) AS current_parent_thread_id,
     threads.rollout_path,
     threads.created_at_ms AS created_at,
     threads.updated_at_ms AS updated_at,
     threads.recency_at_ms AS recency_at,
     threads.source,
-    threads.history_mode,
     threads.thread_source,
     threads.agent_nickname,
     threads.agent_role,
@@ -926,7 +885,6 @@ ON CONFLICT(child_thread_id) DO NOTHING
         &self,
         title: &str,
         allowed_sources: &[String],
-        model_providers: Option<&[String]>,
         archived_only: bool,
     ) -> anyhow::Result<Vec<crate::ThreadMetadata>> {
         let mut builder = QueryBuilder::<Sqlite>::new("");
@@ -938,7 +896,6 @@ ON CONFLICT(child_thread_id) DO NOTHING
                 project_id: None,
                 archived_only,
                 allowed_sources,
-                model_providers,
                 cwd_filters: None,
                 anchor: None,
                 sort_key: crate::SortKey::UpdatedAt,
@@ -948,49 +905,37 @@ ON CONFLICT(child_thread_id) DO NOTHING
             /*include_empty_preview*/ false,
             /*include_thread_id_tiebreaker*/ false,
         );
-        builder.push(" AND threads.title = ");
+        builder.push(" AND (threads.title = ");
         builder.push_bind(title);
-        builder.push(" ORDER BY threads.updated_at_ms DESC, threads.id DESC");
+        builder.push(" OR (NOT threads.title_is_explicit AND
+            (trim(threads.title) = '' OR trim(threads.title) = trim(threads.first_user_message))
+            AND threads.legacy_name = ");
+        builder.push_bind(title);
+        builder.push(")) ORDER BY threads.updated_at_ms DESC, threads.id DESC");
 
-        let rows = builder.build().fetch_all(self.pool.as_ref()).await?;
+        let mut tx = self.pool.begin().await?;
+        Self::ensure_thread_index_coverage_on_reader(&mut tx).await?;
+        let rows = builder.build().fetch_all(&mut *tx).await?;
+        tx.commit().await?;
         rows.iter()
             .map(|row| ThreadRow::try_from_row(row).and_then(crate::ThreadMetadata::try_from))
             .collect()
     }
 
-    /// List threads using the underlying database.
+    /// Read one thread without separating the absence decision from certification.
+    pub async fn get_thread_certified(
+        &self,
+        id: ThreadId,
+    ) -> anyhow::Result<Option<crate::ThreadMetadata>> {
+        let mut tx = self.pool.begin().await?;
+        Self::ensure_thread_index_coverage_on_reader(&mut tx).await?;
+        let metadata = Self::get_thread_on_connection(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(metadata)
+    }
+
+    /// List an authoritative page from a single certified snapshot.
     pub async fn list_threads(
-        &self,
-        page_size: usize,
-        filters: ThreadFilterOptions<'_>,
-    ) -> anyhow::Result<crate::ThreadsPage> {
-        self.list_threads_matching(page_size, filters, /*relation_filter*/ None, /*candidate_ids*/ None)
-            .await
-    }
-
-    /// List threads matching a persisted spawn-graph relationship.
-    pub async fn list_threads_by_relation(
-        &self,
-        page_size: usize,
-        relation_filter: crate::ThreadRelationFilter,
-        filters: ThreadFilterOptions<'_>,
-    ) -> anyhow::Result<crate::ThreadsPage> {
-        self.list_threads_matching(page_size, filters, Some(relation_filter), /*candidate_ids*/ None)
-            .await
-    }
-
-    /// List only verified search candidate identities, using the normal catalog order.
-    pub async fn list_threads_for_search(
-        &self,
-        page_size: usize,
-        filters: ThreadFilterOptions<'_>,
-        candidate_ids: &[ThreadId],
-    ) -> anyhow::Result<crate::ThreadsPage> {
-        self.list_threads_matching(page_size, filters, /*relation_filter*/ None, Some(candidate_ids))
-            .await
-    }
-
-    async fn list_threads_matching(
         &self,
         page_size: usize,
         filters: ThreadFilterOptions<'_>,
@@ -1005,7 +950,10 @@ ON CONFLICT(child_thread_id) DO NOTHING
         let candidate_ids = candidate_ids.map(serde_json::to_string).transpose()?;
         push_list_threads_query(&mut builder, filters, relation_filter, candidate_ids, limit);
 
-        let rows = builder.build().fetch_all(self.pool.as_ref()).await?;
+        let mut tx = self.pool.begin().await?;
+        Self::ensure_thread_index_coverage_on_reader(&mut tx).await?;
+        let rows = builder.build().fetch_all(&mut *tx).await?;
+        tx.commit().await?;
         let mut items = Vec::with_capacity(rows.len());
         let mut parent_thread_ids = std::collections::HashMap::new();
         for row in rows {
@@ -1034,53 +982,6 @@ ON CONFLICT(child_thread_id) DO NOTHING
         })
     }
 
-    /// List thread ids using the underlying database (no rollout scanning).
-    pub async fn list_thread_ids(
-        &self,
-        limit: usize,
-        anchor: Option<&crate::Anchor>,
-        sort_key: crate::SortKey,
-        allowed_sources: &[String],
-        model_providers: Option<&[String]>,
-        archived_only: bool,
-    ) -> anyhow::Result<Vec<ThreadId>> {
-        let limit = i64::try_from(limit)
-            .map_err(|_| anyhow::anyhow!("thread ID query limit exceeds the SQLite integer range"))?;
-        let mut builder = QueryBuilder::<Sqlite>::new("SELECT threads.id FROM threads");
-        push_thread_filters(
-            &mut builder,
-            ThreadFilterOptions {
-                project_id: None,
-                archived_only,
-                allowed_sources,
-                model_providers,
-                cwd_filters: None,
-                anchor,
-                sort_key,
-                sort_direction: SortDirection::Desc,
-                search_term: None,
-            },
-            /*include_empty_preview*/ false,
-            /*include_thread_id_tiebreaker*/ true,
-        );
-        push_thread_order_and_limit(
-            &mut builder,
-            sort_key,
-            SortDirection::Desc,
-            OrderByIndex::Enabled,
-            /*include_thread_id_tiebreaker*/ true,
-            limit,
-        );
-
-        let rows = builder.build().fetch_all(self.pool.as_ref()).await?;
-        rows.into_iter()
-            .map(|row| {
-                let id: String = row.try_get("id")?;
-                Ok(ThreadId::try_from(id)?)
-            })
-            .collect()
-    }
-
     /// Insert or replace thread metadata directly.
     pub async fn upsert_thread(&self, metadata: &crate::ThreadMetadata) -> anyhow::Result<()> {
         self.upsert_thread_with_timestamps(metadata, /*allocate_timestamps*/ true)
@@ -1103,52 +1004,10 @@ ON CONFLICT(child_thread_id) DO NOTHING
                 advance_recency_at,
                 patch,
                 None::<(ExplicitThreadGitFields, GitCompatibilityRecordBuilder)>,
-                /*import_content_sha256*/ None,
             )
             .await?;
         commit.lineage_result?;
         Ok(commit.metadata)
-    }
-
-    /// Durably commit an external import's metadata and exact content receipt together.
-    /// A receipt already present for the reserved ID rejects the patch without replay.
-    /// Like a normal metadata patch, this can report a lineage error after commit;
-    /// the receipt proves only the metadata transaction, not lineage.
-    pub async fn patch_imported_thread_metadata(
-        &self,
-        fallback: &crate::ThreadMetadata,
-        content_sha256: &str,
-        patch: impl FnOnce(&mut crate::ThreadMetadata) -> Result<(), String> + Send,
-    ) -> anyhow::Result<crate::ThreadMetadata> {
-        let commit = self
-            .patch_thread_metadata_transaction(
-                fallback.id,
-                Some(fallback),
-                /*advance_recency_at*/ None,
-                patch,
-                None::<(ExplicitThreadGitFields, GitCompatibilityRecordBuilder)>,
-                Some(content_sha256),
-            )
-            .await?;
-        commit.lineage_result?;
-        Ok(commit.metadata)
-    }
-
-    /// Check the receipt for this exact reserved ID and content fingerprint.
-    /// Missing or different receipts return false; database failures return errors.
-    pub async fn has_imported_thread_metadata_receipt(
-        &self,
-        id: ThreadId,
-        content_sha256: &str,
-    ) -> anyhow::Result<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM external_session_import_metadata_receipts \
-             WHERE thread_id = ? AND content_sha256 = ?)",
-        )
-        .bind(id.to_string())
-        .bind(content_sha256)
-        .fetch_one(self.pool.as_ref())
-        .await?)
     }
 
     /// Atomically commit a patch to an existing thread and enqueue its changed
@@ -1178,7 +1037,6 @@ ON CONFLICT(child_thread_id) DO NOTHING
             advance_recency_at,
             patch,
             Some((explicit_git_fields, build_record)),
-            /*import_content_sha256*/ None,
         )
         .await
     }
@@ -1197,9 +1055,8 @@ ON CONFLICT(child_thread_id) DO NOTHING
             ) -> anyhow::Result<ThreadGitCompatibilityRecord>
             + Send,
         )>,
-        import_content_sha256: Option<&str>,
     ) -> anyhow::Result<ThreadMetadataPatchCommit> {
-        let mut durable_connection = if git.is_some() || import_content_sha256.is_some() {
+        let mut durable_connection = if git.is_some() {
             Some(self.acquire_extra_durability_connection().await?)
         } else {
             None
@@ -1209,16 +1066,6 @@ ON CONFLICT(child_thread_id) DO NOTHING
         } else {
             self.pool.begin_with("BEGIN IMMEDIATE").await?
         };
-        if import_content_sha256.is_some() {
-            let occupied: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM external_session_import_metadata_receipts \
-                 WHERE thread_id = ?)",
-            )
-            .bind(id.to_string())
-            .fetch_one(&mut *tx)
-            .await?;
-            anyhow::ensure!(!occupied, "external import metadata receipt already exists: {id}");
-        }
         let current = Self::get_thread_with_clear_mask_on_connection(&mut tx, id).await?;
         let before = current.as_ref().map(|(metadata, _)| metadata);
         let mut metadata = before
@@ -1226,9 +1073,6 @@ ON CONFLICT(child_thread_id) DO NOTHING
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("thread metadata unavailable before git update: {id}"))?;
         patch(&mut metadata).map_err(anyhow::Error::msg)?;
-        if import_content_sha256.is_some() {
-            anyhow::ensure!(metadata.id == id, "external import patch changed the thread ID");
-        }
         let fields = git.as_ref().map(|(fields, _)| *fields).unwrap_or_default();
         let is_git_patch = git.is_some();
         if is_git_patch {
@@ -1323,16 +1167,6 @@ ON CONFLICT(child_thread_id) DO NOTHING
         } else {
             None
         };
-        if let Some(content_sha256) = import_content_sha256 {
-            sqlx::query(
-                "INSERT INTO external_session_import_metadata_receipts (thread_id, content_sha256) \
-                 VALUES (?, ?)",
-            )
-            .bind(id.to_string())
-            .bind(content_sha256)
-            .execute(&mut *tx)
-            .await?;
-        }
         tx.commit().await?;
         // The pool may only have one slot. Return the connection before lineage.
         if let Some(connection) = durable_connection {
@@ -1662,22 +1496,28 @@ WHERE thread_id = ?1 AND sequence = ?2 AND publication_checkpoint IS NOT NULL
             .await
     }
 
-    /// Only the older-source branch of reconciliation is eligible for a
-    /// read-only observation. A newer or rewritable source still needs the
-    /// normal fenced path, even if its exposed metadata looks identical.
-    /// The caller must revalidate the physical source and the expected row.
-    pub fn can_observe_current_search_candidate(
+    /// Replace the fallback compatibility names observed for a discovery batch.
+    /// Existing explicit titles and clears are never altered here.
+    pub async fn update_backfill_legacy_names(
         &self,
-        extracted: &crate::ThreadMetadata,
-        expected: &crate::ThreadMetadata,
-        physical_path: &Path,
-        archived: bool,
-    ) -> bool {
-        extracted.id == expected.id
-            && extracted.updated_at < expected.updated_at
-            && (expected.session_id.is_some() || extracted.session_id.is_none())
-            && expected.rollout_path.as_os_str() == physical_path.as_os_str()
-            && expected.archived_at.is_some() == archived
+        claim: &crate::BackfillClaim,
+        names: &std::collections::HashMap<ThreadId, Option<String>>,
+    ) -> anyhow::Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::ensure_backfill_claim_on_writer(&mut tx, claim).await?;
+        sqlx::query(
+            "UPDATE threads SET legacy_name = names.value FROM json_each(?) AS names
+             WHERE threads.id = names.key AND threads.legacy_name IS NOT names.value
+               AND NOT threads.title_is_explicit",
+        )
+        .bind(serde_json::to_string(names)?)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Publish a backfill candidate only under its current lease. Keep the row
@@ -1751,6 +1591,16 @@ WHERE thread_id = ?1 AND sequence = ?2 AND publication_checkpoint IS NOT NULL
         if let Some(claim) = claim {
             Self::ensure_backfill_claim_on_writer(&mut tx, claim).await?;
         }
+        let retired = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM deleted_thread_owners WHERE thread_id = ?)",
+        )
+        .bind(extracted.id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if retired {
+            // Rollout remnants do not revoke a committed owner tombstone.
+            return Ok(());
+        }
         let current = Self::get_thread_on_connection(&mut tx, extracted.id).await?;
         let _source_guard = tokio::task::spawn_blocking(source_fence).await??;
         if expected.is_none()
@@ -1775,13 +1625,19 @@ WHERE thread_id = ?1 AND sequence = ?2 AND publication_checkpoint IS NOT NULL
             if extracted.updated_at < current.updated_at {
                 // Identity is immutable and can be recovered independently of newer
                 // mutable settings. Do not leave legacy rows permanently unknown.
-                if current.session_id.is_none()
-                    && let Some(session_id) = extracted.session_id
+                if (current.session_id.is_none() && extracted.session_id.is_some())
+                    || (current.forked_from_id.is_none() && extracted.forked_from_id.is_some())
+                    || (current.rollout_parent_thread_id.is_none()
+                        && extracted.rollout_parent_thread_id.is_some())
                 {
                     sqlx::query(
-                        "UPDATE threads SET session_id = ? WHERE id = ? AND session_id IS NULL",
+                        "UPDATE threads SET session_id = COALESCE(session_id, ?), \
+                         forked_from_id = COALESCE(forked_from_id, ?), \
+                         rollout_parent_thread_id = COALESCE(rollout_parent_thread_id, ?) WHERE id = ?",
                     )
-                    .bind(session_id.to_string())
+                    .bind(extracted.session_id.map(|id| id.to_string()))
+                    .bind(extracted.forked_from_id.map(|id| id.to_string()))
+                    .bind(extracted.rollout_parent_thread_id.map(|id| id.to_string()))
                     .bind(current.id.to_string())
                     .execute(&mut *tx)
                     .await?;
@@ -2002,7 +1858,6 @@ INSERT INTO threads (
     updated_at_ms,
     recency_at_ms,
     source,
-    history_mode,
     thread_source,
     agent_nickname,
     agent_role,
@@ -2025,36 +1880,40 @@ INSERT INTO threads (
     git_branch,
     git_origin_url,
     project_id,
-    git_explicit_clear_mask
+    git_explicit_clear_mask,
+    forked_from_id,
+    rollout_parent_thread_id,
+    legacy_name
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-    ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34
+    ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?38, ?39, ?40
 )
 ON CONFLICT(id) DO UPDATE SET
     session_id = COALESCE(threads.session_id, excluded.session_id),
+    forked_from_id = COALESCE(threads.forked_from_id, excluded.forked_from_id),
+    rollout_parent_thread_id = COALESCE(threads.rollout_parent_thread_id, excluded.rollout_parent_thread_id),
     rollout_path = excluded.rollout_path,
     created_at = excluded.created_at,
-    updated_at = CASE WHEN ?38 THEN (MAX(excluded.updated_at_ms, threads.updated_at_ms + 1) / 1000 - (MAX(excluded.updated_at_ms, threads.updated_at_ms + 1) % 1000 < 0)) ELSE excluded.updated_at END,
-    recency_at = CASE WHEN ?37 IS NULL THEN threads.recency_at
-        ELSE MAX(?37, threads.recency_at_ms + 1) / 1000
-            - (MAX(?37, threads.recency_at_ms + 1) % 1000 < 0) END,
+    updated_at = CASE WHEN ?37 THEN (MAX(excluded.updated_at_ms, threads.updated_at_ms + 1) / 1000 - (MAX(excluded.updated_at_ms, threads.updated_at_ms + 1) % 1000 < 0)) ELSE excluded.updated_at END,
+    recency_at = CASE WHEN ?36 IS NULL THEN threads.recency_at
+        ELSE MAX(?36, threads.recency_at_ms + 1) / 1000
+            - (MAX(?36, threads.recency_at_ms + 1) % 1000 < 0) END,
     created_at_ms = excluded.created_at_ms,
-    updated_at_ms = CASE WHEN ?38 THEN MAX(excluded.updated_at_ms, threads.updated_at_ms + 1) ELSE excluded.updated_at_ms END,
-    recency_at_ms = CASE WHEN ?37 IS NULL THEN threads.recency_at_ms
-        ELSE MAX(?37, threads.recency_at_ms + 1) END,
+    updated_at_ms = CASE WHEN ?37 THEN MAX(excluded.updated_at_ms, threads.updated_at_ms + 1) ELSE excluded.updated_at_ms END,
+    recency_at_ms = CASE WHEN ?36 IS NULL THEN threads.recency_at_ms
+        ELSE MAX(?36, threads.recency_at_ms + 1) END,
     source = excluded.source,
-    history_mode = excluded.history_mode,
     thread_source = excluded.thread_source,
     agent_nickname = excluded.agent_nickname,
     agent_role = excluded.agent_role,
     agent_path = excluded.agent_path,
-    model_provider = excluded.model_provider,
+    model_provider = COALESCE(NULLIF(excluded.model_provider, ''), threads.model_provider),
     model = excluded.model,
     reasoning_effort = excluded.reasoning_effort,
     cwd = excluded.cwd,
     cli_version = excluded.cli_version,
-    title = CASE WHEN NOT ?36 AND threads.title_is_explicit THEN threads.title ELSE excluded.title END,
-    title_is_explicit = CASE WHEN NOT ?36 AND threads.title_is_explicit THEN threads.title_is_explicit ELSE excluded.title_is_explicit END,
+    title = CASE WHEN NOT ?35 AND threads.title_is_explicit THEN threads.title ELSE excluded.title END,
+    title_is_explicit = CASE WHEN NOT ?35 AND threads.title_is_explicit THEN threads.title_is_explicit ELSE excluded.title_is_explicit END,
     preview = COALESCE(NULLIF(excluded.preview, ''), threads.preview),
     sandbox_policy = excluded.sandbox_policy,
     approval_mode = excluded.approval_mode,
@@ -2062,14 +1921,14 @@ ON CONFLICT(id) DO UPDATE SET
     first_user_message = excluded.first_user_message,
     archived = excluded.archived,
     archived_at = excluded.archived_at,
-    git_sha = CASE WHEN (threads.git_explicit_clear_mask & 1) != 0 AND (?35 & 1) = 0 THEN NULL
-        WHEN ?36 THEN excluded.git_sha ELSE COALESCE(threads.git_sha, excluded.git_sha) END,
-    git_branch = CASE WHEN (threads.git_explicit_clear_mask & 2) != 0 AND (?35 & 2) = 0 THEN NULL
-        WHEN ?36 THEN excluded.git_branch ELSE COALESCE(threads.git_branch, excluded.git_branch) END,
-    git_origin_url = CASE WHEN (threads.git_explicit_clear_mask & 4) != 0 AND (?35 & 4) = 0 THEN NULL
-        WHEN ?36 THEN excluded.git_origin_url ELSE COALESCE(threads.git_origin_url, excluded.git_origin_url) END,
-    project_id = CASE WHEN ?36 THEN excluded.project_id ELSE threads.project_id END,
-    git_explicit_clear_mask = (threads.git_explicit_clear_mask & ~?35) | excluded.git_explicit_clear_mask
+    git_sha = CASE WHEN (threads.git_explicit_clear_mask & 1) != 0 AND (?34 & 1) = 0 THEN NULL
+        WHEN ?35 THEN excluded.git_sha ELSE COALESCE(threads.git_sha, excluded.git_sha) END,
+    git_branch = CASE WHEN (threads.git_explicit_clear_mask & 2) != 0 AND (?34 & 2) = 0 THEN NULL
+        WHEN ?35 THEN excluded.git_branch ELSE COALESCE(threads.git_branch, excluded.git_branch) END,
+    git_origin_url = CASE WHEN (threads.git_explicit_clear_mask & 4) != 0 AND (?34 & 4) = 0 THEN NULL
+        WHEN ?35 THEN excluded.git_origin_url ELSE COALESCE(threads.git_origin_url, excluded.git_origin_url) END,
+    project_id = CASE WHEN ?35 THEN excluded.project_id ELSE threads.project_id END,
+    git_explicit_clear_mask = (threads.git_explicit_clear_mask & ~?34) | excluded.git_explicit_clear_mask
             "#,
         )
         .bind(metadata.id.to_string())
@@ -2082,7 +1941,6 @@ ON CONFLICT(id) DO UPDATE SET
         .bind(datetime_to_epoch_millis(updated_at))
         .bind(datetime_to_epoch_millis(insert_recency_at))
         .bind(metadata.source.as_str())
-        .bind(metadata.history_mode.as_str())
         .bind(
             metadata
                 .thread_source
@@ -2120,6 +1978,9 @@ ON CONFLICT(id) DO UPDATE SET
         .bind(authoritative_patch)
         .bind(advance_recency_at.map(datetime_to_epoch_millis))
         .bind(allocate_timestamps)
+        .bind(metadata.forked_from_id.map(|id| id.to_string()))
+        .bind(metadata.rollout_parent_thread_id.map(|id| id.to_string()))
+        .bind(metadata.legacy_name.as_deref())
         .execute(connection)
         .await?;
         Ok(())
@@ -2147,10 +2008,12 @@ ON CONFLICT(id) DO UPDATE SET
             Self::get_thread_on_connection(&mut transaction, builder.id).await?;
         let mut metadata = existing_metadata
             .clone()
-            .unwrap_or_else(|| builder.build(&self.default_provider));
+            .unwrap_or_else(|| builder.build());
         metadata.session_id = metadata.session_id.or(builder.session_id);
+        metadata.forked_from_id = metadata.forked_from_id.or(builder.forked_from_id);
+        metadata.rollout_parent_thread_id = metadata.rollout_parent_thread_id.or(builder.parent_thread_id);
         metadata.rollout_path = builder.rollout_path.clone();
-        crate::extract::apply_rollout_items(&mut metadata, items, &self.default_provider);
+        crate::extract::apply_rollout_items(&mut metadata, items);
         if let Some(existing_metadata) = existing_metadata.as_ref() {
             metadata.prefer_existing_git_info(existing_metadata);
         }
@@ -2209,19 +2072,26 @@ ON CONFLICT(id) DO UPDATE SET
         rollout_path: &Path,
         archived_at: Option<DateTime<Utc>>,
     ) -> anyhow::Result<()> {
-        let updated_at = file_modified_time_utc(rollout_path)
-            .await
-            .map(|time| self.allocate_thread_updated_at(time))
-            .transpose()?;
-        // Archive state does not own titles, usage, models, or other metadata.
-        sqlx::query("UPDATE threads SET rollout_path = ?, archived = ?, archived_at = ?, updated_at = CASE WHEN ?4 IS NULL THEN updated_at ELSE (MAX(?4, updated_at_ms + 1) / 1000 - (MAX(?4, updated_at_ms + 1) % 1000 < 0)) END, updated_at_ms = CASE WHEN ?4 IS NULL THEN updated_at_ms ELSE MAX(?4, updated_at_ms + 1) END WHERE id = ?5")
-            .bind(rollout_path.display().to_string())
-            .bind(archived_at.is_some())
-            .bind(archived_at.map(datetime_to_epoch_seconds))
-            .bind(updated_at.map(datetime_to_epoch_millis))
-            .bind(thread_id.to_string())
-            .execute(self.pool.as_ref()).await?;
-        Ok(())
+        let settlement = async {
+            let updated_at = file_modified_time_utc(rollout_path)
+                .await
+                .map(|time| self.allocate_thread_updated_at(time))
+                .transpose()?;
+            // Archive state does not own titles, usage, models, or other metadata.
+            let written = sqlx::query("UPDATE threads SET rollout_path = ?, archived = ?, archived_at = ?, updated_at = CASE WHEN ?4 IS NULL THEN updated_at ELSE (MAX(?4, updated_at_ms + 1) / 1000 - (MAX(?4, updated_at_ms + 1) % 1000 < 0)) END, updated_at_ms = CASE WHEN ?4 IS NULL THEN updated_at_ms ELSE MAX(?4, updated_at_ms + 1) END WHERE id = ?5")
+                .bind(rollout_path.display().to_string())
+                .bind(archived_at.is_some())
+                .bind(archived_at.map(datetime_to_epoch_seconds))
+                .bind(updated_at.map(datetime_to_epoch_millis))
+                .bind(thread_id.to_string())
+                .execute(self.pool.as_ref()).await?;
+            anyhow::ensure!(written.rows_affected() == 1, "moved rollout has no indexed thread row");
+            Ok(())
+        }.await;
+        if settlement.is_err() && let Err(error) = self.invalidate_thread_index().await {
+            warn!(%thread_id, %error, "failed to withdraw coverage after rollout movement");
+        }
+        settlement
     }
 
     /// Delete a thread and all associated state by id.
@@ -2310,7 +2180,6 @@ ON CONFLICT(id) DO UPDATE SET
             .map(ThreadId::to_string)
             .collect::<Vec<_>>();
         let thread_ids_json = serde_json::to_string(&thread_id_strings)?;
-        let now = Utc::now().timestamp();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some((cutoff, indexed_path)) = archive_cutoff {
             let eligible: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM threads WHERE id=? AND archived=1 AND archive_observed_at<=? AND archived_at<=? AND rollout_path=?)")
@@ -2338,48 +2207,11 @@ SELECT EXISTS (
             );
         }
 
-        // If both the job runner and worker are being deleted, requeueing the worker item would
-        // leave a running job with no loop to consume it.
-        let cancelled_jobs = sqlx::query(
-            r#"
-UPDATE agent_jobs
-SET status = ?, updated_at = ?, completed_at = ?, last_error = ?
-WHERE status IN (?, ?)
-  AND id IN (
-    SELECT item.job_id
-    FROM agent_job_items AS item
-    JOIN thread_spawn_edges AS edge ON edge.child_thread_id = item.assigned_thread_id
-    WHERE item.status = ?
-      AND item.assigned_thread_id IN (SELECT value FROM json_each(?))
-      AND edge.parent_thread_id IN (SELECT value FROM json_each(?))
-  )
-            "#,
-        )
-        .bind(AgentJobStatus::Cancelled.as_str())
-        .bind(now)
-        .bind(now)
-        .bind("agent job runner thread was deleted")
-        .bind(AgentJobStatus::Pending.as_str())
-        .bind(AgentJobStatus::Running.as_str())
-        .bind(AgentJobItemStatus::Running.as_str())
-        .bind(&thread_ids_json)
-        .bind(&thread_ids_json)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-
         sqlx::query(
             "DELETE FROM thread_dynamic_tools WHERE thread_id IN (SELECT value FROM json_each(?))",
         )
         .bind(&thread_ids_json)
         .execute(&mut *tx)
-        .await?;
-
-        let repaired_assignments = agent_jobs::repair_agent_job_assignments_for_deleted_threads(
-            &mut tx,
-            &thread_ids_json,
-            now,
-        )
         .await?;
 
         sqlx::query(
@@ -2396,6 +2228,14 @@ WHERE parent_thread_id IN (SELECT value FROM json_each(?))
 
         sqlx::query(
             "DELETE FROM mailbox_history_ids WHERE thread_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&thread_ids_json)
+        .execute(&mut *tx)
+        .await?;
+
+        // A deleted thread has no rollout left to reconcile.
+        sqlx::query(
+            "DELETE FROM pending_rollout_publications WHERE thread_id IN (SELECT value FROM json_each(?))",
         )
         .bind(&thread_ids_json)
         .execute(&mut *tx)
@@ -2418,9 +2258,6 @@ WHERE parent_thread_id IN (SELECT value FROM json_each(?))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        if cancelled_jobs != 0 || repaired_assignments {
-            self.notify_agent_job_change();
-        }
         self.schedule_deleted_thread_log_cleanup();
 
         Ok(rows_affected)
@@ -2593,6 +2430,9 @@ fn push_thread_select_columns_with_parent(builder: &mut QueryBuilder<Sqlite>, pa
 SELECT
     threads.id,
     threads.session_id,
+    threads.forked_from_id,
+    threads.rollout_parent_thread_id,
+    threads.legacy_name,
     "#,
     );
     builder.push(parent);
@@ -2603,7 +2443,6 @@ SELECT
     threads.updated_at_ms AS updated_at,
     threads.recency_at_ms AS recency_at,
     threads.source,
-    threads.history_mode,
     threads.thread_source,
     threads.agent_nickname,
     threads.agent_role,
@@ -2640,7 +2479,6 @@ pub struct ThreadFilterOptions<'a> {
     pub project_id: Option<Option<&'a str>>,
     pub archived_only: bool,
     pub allowed_sources: &'a [String],
-    pub model_providers: Option<&'a [String]>,
     pub cwd_filters: Option<&'a [PathBuf]>,
     pub anchor: Option<&'a crate::Anchor>,
     pub sort_key: SortKey,
@@ -2658,7 +2496,6 @@ pub(super) fn push_thread_filters<'a>(
         project_id,
         archived_only,
         allowed_sources,
-        model_providers,
         cwd_filters,
         anchor,
         sort_key,
@@ -2691,16 +2528,6 @@ pub(super) fn push_thread_filters<'a>(
         }
         separated.push_unseparated(")");
     }
-    if let Some(model_providers) = model_providers
-        && !model_providers.is_empty()
-    {
-        builder.push(" AND threads.model_provider IN (");
-        let mut separated = builder.separated(", ");
-        for provider in model_providers {
-            separated.push_bind(provider);
-        }
-        separated.push_unseparated(")");
-    }
     match cwd_filters {
         Some([]) => {
             builder.push(" AND 1 = 0");
@@ -2720,7 +2547,11 @@ pub(super) fn push_thread_filters<'a>(
         builder.push_bind(search_term);
         builder.push(") > 0 OR instr(threads.preview, ");
         builder.push_bind(search_term);
-        builder.push(") > 0)");
+        builder.push(") > 0 OR (NOT threads.title_is_explicit AND
+            (trim(threads.title) = '' OR trim(threads.title) = trim(threads.first_user_message))
+            AND instr(threads.legacy_name, ");
+        builder.push_bind(search_term);
+        builder.push(") > 0))");
     }
     if let Some(anchor) = anchor {
         let anchor_ts = datetime_to_epoch_millis(anchor.ts);

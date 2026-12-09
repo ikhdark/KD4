@@ -32,7 +32,6 @@ struct SaveTurnDiffArgs {
     name: String,
     extension: Option<NetDiffExtension>,
     operation: Option<u64>,
-    environment_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -76,9 +75,6 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
             defer_loading: None,
             parameters: JsonSchema::object(
                 BTreeMap::from([
-                    ("environment_id".into(), JsonSchema::string(Some(
-                        "Select one environment when several have tracked edits; save each separately. Replay paths are relative to that environment's working root, never UI labels.".into(),
-                    ))),
                     (
                         "extension".into(),
                         JsonSchema {
@@ -134,7 +130,7 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
                             .owned_operation_receipt(sequence)
                             .ok_or_else(|| tracker.owned_operation_summary()),
                     ),
-                    None => match tracker.exact_export_diff(args.environment_id.as_deref()) {
+                    None => match tracker.exact_export_diff(None) {
                         Ok(diff) => TrackedExport::Net(diff),
                         Err(paths) => {
                             TrackedExport::Unexportable(paths, tracker.owned_operation_summary())
@@ -144,7 +140,7 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
                 (export, tracker.unattributed_display_paths())
             };
             let mut receipt_files = 0;
-            let mut export_environment = args.environment_id.clone();
+            let mut export_environment = None;
             let diff = match export {
                 TrackedExport::Operation(sequence, receipt) => {
                     let receipt = receipt.map_err(|operations| {
@@ -176,7 +172,6 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
             };
             let environment = wait_for_tool_environment(
                 &invocation.step_context.environments,
-                export_environment.as_deref(),
                 &invocation.cancellation_token,
             )
             .await?
@@ -185,6 +180,11 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
                     "save_turn_diff requires a selected execution environment".into(),
                 )
             })?;
+            if export_environment.as_ref().is_some_and(|id| id != &environment.environment_id) {
+                return Err(FunctionCallError::RespondToModel(
+                    "The tracked diff belongs to a different execution environment.".into(),
+                ));
+            }
             let directory = environment
                 .cwd()
                 .join(GITDIFF_DIRECTORY)
@@ -195,10 +195,7 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
                     None => format!("{name}.{}", args.extension.unwrap_or_default().as_str()),
                 })
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-            let sandbox = invocation
-                .step_context
-                .turn
-                .file_system_sandbox_context(None, environment.cwd());
+            let sandbox = codex_file_system::FileSystemSandboxContext::default();
             let filesystem = environment.environment.get_filesystem();
             let native_path = path.inferred_native_path_string();
             let save_error = |error: std::io::Error| {

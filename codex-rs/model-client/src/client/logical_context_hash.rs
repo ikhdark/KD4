@@ -12,6 +12,14 @@ use sha2::Digest;
 use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
 
+// Keep the established Lite diagnostic format ["", input, null, text] so
+// the hash and token estimates remain comparable. Only input and text vary.
+pub(super) const LOGICAL_PROMPT_HEAD: &[u8] = b"[\"\",";
+pub(super) const LOGICAL_PROMPT_SEPARATOR: &[u8] = b",null,";
+pub(super) const LOGICAL_PROMPT_TAIL: &[u8] = b"]";
+pub(super) const LOGICAL_PROMPT_FRAMING_BYTES: usize =
+    LOGICAL_PROMPT_HEAD.len() + LOGICAL_PROMPT_SEPARATOR.len() + LOGICAL_PROMPT_TAIL.len();
+
 /// Only the preceding logical request in this turn. This is measurement state,
 /// not proof of a dispatch or authority to reuse a provider response ID.
 #[derive(Default)]
@@ -21,7 +29,6 @@ pub(super) struct LogicalContextHash {
 }
 
 struct Prefix {
-    instructions: Arc<str>,
     input: ResponsesInput,
     /// Hash state before closing the input array, so appends can extend it.
     writer: HashWriter,
@@ -129,25 +136,22 @@ impl LogicalContextHashMeasurement {
         cancellation: &CancellationToken,
     ) -> serde_json::Result<(String, u64, u64, Prefix)> {
         let previous = previous.filter(|previous| {
-            (Arc::ptr_eq(&previous.instructions, &request.instructions)
-                || previous.instructions == request.instructions)
-                && previous.input.len() <= request.input.len()
+            previous.input.len() <= request.input.len()
                 && previous
                     .input
                     .iter()
                     .zip(request.input.iter())
                     .all(|(before, after)| !cancellation.is_cancelled() && same_serialized_item(before, after))
         });
-        // Hash the compact JSON of (instructions, input, tools, text controls),
-        // checkpointed inside the inner array. Drain neither input segment
-        // into a contiguous copy. Do not reuse the old closing bytes or tools.
+        // Policy and tool schemas are sent as part of input. Checkpoint inside
+        // that array without materializing a contiguous copy, and always hash
+        // the current text controls after closing the array.
         let (mut writer, skip) = match previous {
             Some(previous) => (previous.writer.clone(), previous.input.len()),
             None => {
                 let mut writer = HashWriter { cancellation: cancellation.clone(), ..HashWriter::default() };
+                writer.feed(LOGICAL_PROMPT_HEAD);
                 writer.feed(b"[");
-                serde_json::to_writer(&mut writer, &request.instructions)?;
-                writer.feed(b",[");
                 (writer, 0)
             }
         };
@@ -160,15 +164,13 @@ impl LogicalContextHashMeasurement {
             serde_json::to_writer(&mut writer, item)?;
         }
         let mut complete = writer.clone();
-        complete.feed(b"],");
-        serde_json::to_writer(&mut complete, &request.tools)?;
-        complete.feed(b",");
-        serde_json::to_writer(&mut complete, &request.text)?;
         complete.feed(b"]");
+        complete.feed(LOGICAL_PROMPT_SEPARATOR);
+        serde_json::to_writer(&mut complete, &request.text)?;
+        complete.feed(LOGICAL_PROMPT_TAIL);
         let hash = hex::encode(complete.hash.finalize());
 
         let prefix = Prefix {
-            instructions: Arc::clone(&request.instructions),
             input: request.input.clone(),
             writer,
         };
@@ -213,8 +215,7 @@ pub(super) fn same_serialized_item(before: &ResponseItem, after: &ResponseItem) 
             | ResponseItem::CustomToolCall { .. }
             | ResponseItem::CustomToolCallOutput { .. }
             | ResponseItem::ConfigurationUpdate { .. }
-            | ResponseItem::Compaction { .. }
-            | ResponseItem::ContextCompaction { .. },
+            | ResponseItem::Compaction { .. },
             _,
         ) => before == after,
         // Do not infer byte equality for unknown representations, unordered

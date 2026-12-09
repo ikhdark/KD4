@@ -40,34 +40,7 @@ pub fn create_list_mcp_resources_tool() -> ToolSpec {
         description: "Lists resources (default), or parameterized URI templates with `kind: \"templates\"`, provided by MCP servers. Use a known relevant resource or template for the requested source and scope. Do not list entries as a prerequisite for public web research or tool discovery. If an aggregate response includes `remainingServers`, those servers were omitted from the inline preview. Recover their retained entries with read_tool_output using the supplied artifact before listing them again. Use each server's cursor only to fetch pages not yet collected. In Code Mode, inspect the returned resource or template fields directly; printing the entire result shows a bounded preview.".to_string(),
         strict: false,
         defer_loading: None,
-        parameters: listing_parameters(properties, /*supports_kind*/ true),
-        output_schema: None,
-    })
-}
-
-pub fn create_list_mcp_resource_templates_tool() -> ToolSpec {
-    let properties = BTreeMap::from([
-        (
-            "server".to_string(),
-            nonblank_selector(
-                "MCP server name. Omit to list resource templates from every configured server.",
-            ).allow_null(),
-        ),
-        (
-            "cursor".to_string(),
-            nonblank_selector(
-                "Opaque cursor for an explicit single-server page. Omit to collect all bounded pages from the selected server or servers. A cursor requires `server`.",
-            ).allow_null(),
-        ),
-        page_only_property(),
-    ]);
-
-    ToolSpec::Function(ResponsesApiTool {
-        name: "list_mcp_resource_templates".to_string(),
-        description: "Lists resource templates provided by MCP servers, such as parameterized files, database schemas, or application-specific information. Use a known relevant template for the requested source and scope. Do not list templates as a prerequisite for public web research or tool discovery. If an aggregate response includes `remainingServers`, those servers were omitted from the inline preview. Recover their retained entries with read_tool_output using the supplied artifact before listing them again. Use each server's cursor only to fetch pages not yet collected. In Code Mode, inspect the returned resource or template fields directly; printing the entire result shows a bounded preview.".to_string(),
-        strict: false,
-        defer_loading: None,
-        parameters: listing_parameters(properties, /*supports_kind*/ false),
+        parameters: listing_parameters(properties),
         output_schema: None,
     })
 }
@@ -79,18 +52,13 @@ fn nonblank_selector(description: &str) -> JsonSchema {
     }
 }
 
-fn listing_parameters(
-    properties: BTreeMap<String, JsonSchema>,
-    supports_kind: bool,
-) -> JsonSchema {
+fn listing_parameters(properties: BTreeMap<String, JsonSchema>) -> JsonSchema {
     let mode = |fields: &[(&str, JsonSchema)], required: &[&str], kind: JsonSchema| {
         let mut selectors = fields
             .iter()
             .map(|(name, schema)| ((*name).into(), schema.clone()))
             .collect::<BTreeMap<_, _>>();
-        if supports_kind {
-            selectors.insert("kind".into(), kind);
-        }
+        selectors.insert("kind".into(), kind);
         JsonSchema::object(
             selectors,
             (!required.is_empty()).then(|| required.iter().map(|name| (*name).into()).collect()),
@@ -102,7 +70,7 @@ fn listing_parameters(
         ..JsonSchema::boolean(None)
     };
     // server and cursor historically accept null as omission in the argument decoder.
-    let mut modes = vec![
+    let modes = vec![
         mode(
             &[
                 ("server", JsonSchema::null(None)),
@@ -121,9 +89,7 @@ fn listing_parameters(
             &["server"],
             JsonSchema::default(),
         ),
-    ];
-    if supports_kind {
-        modes.push(mode(
+        mode(
             &[
                 ("server", JsonSchema::string(None)),
                 ("cursor", JsonSchema::null(None)),
@@ -132,8 +98,8 @@ fn listing_parameters(
             ],
             &["server", "stop_after_uri_prefix"],
             JsonSchema::string_enum(vec![json!("resources")], None),
-        ));
-    }
+        ),
+    ];
     JsonSchema {
         one_of: Some(modes),
         ..JsonSchema::object(properties, None, Some(false.into()))

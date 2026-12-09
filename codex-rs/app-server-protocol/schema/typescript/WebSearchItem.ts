@@ -5,6 +5,6 @@ import type { WebSearchAction } from "./v2/WebSearchAction";
 
 export type WebSearchItem = { id: string, query: string, action: WebSearchAction | null,
 /**
- * Absent on historical/hosted items whose terminal outcome was not recorded.
+ * Lifecycle status of the standalone search.
  */
 status?: string, error?: string, };

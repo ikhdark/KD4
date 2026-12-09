@@ -34,7 +34,6 @@ codex-apply-patch = { workspace = true }
 codex-async-utils = { workspace = true }
 codex-code-mode = { workspace = true }
 codex-command-analysis = { workspace = true }
-codex-connectors = { workspace = true }
 codex-context-fragments = { workspace = true }
 codex-conversation = { workspace = true }
 codex-config = { workspace = true }
@@ -78,8 +77,6 @@ codex-utils-output-truncation = { workspace = true }
 codex-utils-path-uri = { workspace = true }
 codex-utils-pty = { workspace = true }
 codex-utils-string = { workspace = true }
-codex-utils-stream-parser = { workspace = true }
-csv = { workspace = true }
 dunce = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }
@@ -139,7 +136,6 @@ windows-sys = { workspace = true, features = [
     "Win32_Globalization",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }

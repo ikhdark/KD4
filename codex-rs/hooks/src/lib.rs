@@ -2,13 +2,11 @@ mod config_rules;
 mod declarations;
 mod engine;
 pub(crate) mod events;
-mod legacy_notify;
 mod mcp;
 pub use mcp::{HookMcpCall, HookMcpExecutor};
 mod output_spill;
 mod registry;
 mod schema;
-mod types;
 
 pub use codex_protocol::protocol::HookEventName;
 
@@ -71,23 +69,13 @@ pub use events::stop::StopHookTarget;
 pub use events::stop::StopOutcome;
 pub use events::stop::StopRequest;
 pub use events::user_prompt_submit::UserPromptSubmitRequest;
-pub use legacy_notify::legacy_notify_json;
-pub use legacy_notify::mutating_finalizer_hook;
-pub use legacy_notify::notify_hook;
 pub use output_spill::retain_hook_completion_output;
 pub use registry::HookListOutcome;
 pub use registry::Hooks;
 pub use registry::HooksConfig;
-pub use registry::command_from_argv;
 pub use registry::list_hooks;
 pub use registry::list_hooks_cancellable;
 pub use schema::write_schema_fixtures;
-pub use types::Hook;
-pub use types::HookEvent;
-pub use types::HookEventAfterAgent;
-pub use types::HookPayload;
-pub use types::HookResponse;
-pub use types::HookResult;
 
 /// Returns the hook event label used in persisted hook-state keys.
 pub fn hook_event_key_label(event_name: HookEventName) -> &'static str {

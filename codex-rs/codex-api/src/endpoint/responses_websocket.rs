@@ -17,7 +17,6 @@ use crate::response_event_channel::response_event_channel;
 use crate::responses_stream::ResponsesEventError;
 use crate::responses_stream::ResponsesEventInterpreter;
 use crate::responses_stream::ResponsesStreamMetadata;
-use crate::responses_stream::ScopedTokenReceiptLimit;
 use crate::responses_stream::json_headers_to_http_headers;
 use crate::telemetry::WebsocketTelemetry;
 use bytes::Bytes;
@@ -741,7 +740,6 @@ pub struct ResponsesWebsocketConnection {
     // TODO (pakrym): is this the right place for timeout?
     idle_timeout: Duration,
     metadata: ResponsesStreamMetadata,
-    uses_published_openai_output_limits: bool,
     telemetry: Option<Arc<dyn WebsocketTelemetry>>,
 }
 
@@ -770,7 +768,6 @@ impl ResponsesWebsocketConnection {
             stream: Arc::new(Mutex::new(Some(stream))),
             idle_timeout,
             metadata,
-            uses_published_openai_output_limits: false,
             telemetry,
         }
     }
@@ -936,13 +933,7 @@ impl ResponsesWebsocketConnection {
         let retired = Arc::clone(&self.retired);
         let idle_timeout = self.idle_timeout;
         let response_idle_timeout = response_idle_timeout.unwrap_or(idle_timeout);
-        let mut metadata = self.metadata.clone();
-        // Interpret receipts against this request, not the reused handshake model.
-        let ResponsesWsRequest::ResponseCreate(payload) = request;
-        let published_model = self
-            .uses_published_openai_output_limits
-            .then_some(payload.model.as_str());
-        metadata.scoped_receipt_limit = ScopedTokenReceiptLimit::for_request(published_model, None);
+        let metadata = self.metadata.clone();
         let upstream_request_id = metadata.upstream_request_id().map(str::to_string);
         let telemetry = request_telemetry.or_else(|| self.telemetry.clone());
         // The serialized size is not known without traversing the request (an
@@ -980,7 +971,7 @@ impl ResponsesWebsocketConnection {
                                 Ok(guard) => guard,
                                 Err(_) => {
                                     // Nothing was sent: do not retire the active connection or
-                                    // turn local contention into a provider replay/fallback.
+                                    // treat local contention as a dispatched request.
                                     notify_send_complete();
                                     let _ = tx_event.send(Err(ApiError::Transport(
                                         TransportError::PreDispatch(
@@ -1267,8 +1258,6 @@ impl ResponsesWebsocketClient {
             telemetry,
         );
         connection.dispatch_auth = Some(self.auth.clone());
-        connection.uses_published_openai_output_limits =
-            self.provider.uses_published_openai_output_limits();
         Ok(connection)
     }
 
@@ -1630,7 +1619,6 @@ struct WrappedWebsocketError {
 
 #[derive(Debug, Deserialize)]
 struct WrappedWebsocketErrorEvent {
-    #[serde(alias = "status_code")]
     status: Option<u16>,
     #[serde(default)]
     error: Option<WrappedWebsocketError>,
@@ -1748,7 +1736,7 @@ async fn run_websocket_response_stream(
 ) -> Result<(), ApiError> {
     let history = std::mem::take(&mut ws_stream.response_history);
     let mut interpreter =
-        ResponsesEventInterpreter::new(&metadata, turn_state).with_connection_history(history);
+        ResponsesEventInterpreter::new(&metadata, turn_state, history);
     let mut progress_deadline = tokio::time::Instant::now() + idle_timeout;
     let mut received_text = false;
     let mut response_accepted = false;
@@ -1879,7 +1867,7 @@ async fn run_websocket_response_stream(
                         t.on_provider_observation(observation);
                     }
                 });
-                let events = match interpreter.process_payload_with_error_mapper(
+                let events = match interpreter.process_payload(
                     &text,
                     received_at,
                     |envelope, interpreter| {

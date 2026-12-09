@@ -27,7 +27,6 @@ struct Arguments {
     max_files: Option<usize>,
     #[serde(default)]
     compact_files: bool,
-    environment_id: Option<String>,
     wait_ms: Option<u64>,
     baseline: Option<String>,
     #[serde(default)]
@@ -70,7 +69,6 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
                 ("paths".into(), JsonSchema { max_items: Some(64), ..JsonSchema::array(JsonSchema::string(None), Some("Literal, case-sensitive repository-root-relative file/directory paths; omitted means the whole repository.".into())) }),
                 ("max_files".into(), JsonSchema { minimum: Some(1.into()), maximum: Some(1000.into()), ..JsonSchema::integer(Some("Maximum file records per view; default 50. Totals cover all selected changes.".into())) }),
                 ("compact_files".into(), JsonSchema::boolean(Some("Default false. Return each displayed record once in top-level files; each view's files are zero-based indices into it, in unchanged view order. View totals and truncation are unchanged. False returns full records in each view.".into()))),
-                ("environment_id".into(), JsonSchema::string(Some("Selected local execution environment.".into()))),
             ]), Some(vec![]), Some(false.into())),
             output_schema: Some(crate::tools::context::exact_or_retained_output_schema(json!({"type":"object","additionalProperties":false,"properties":{
                 "environment_id":string,"repository_root":string,"paths":{"type":"array","items":string},
@@ -109,7 +107,6 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
             }
             let environment = prepare_git_read(
                 &invocation,
-                args.environment_id.as_deref(),
                 "git_status",
                 "remote/restricted reads are unsupported",
             )

@@ -24,7 +24,7 @@ pub struct PlanItemArg {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct UpdatePlanArgs {
-    /// Arguments for the `update_plan` todo/checklist tool (not plan mode).
+    /// Explanation of the checklist update.
     #[serde(default)]
     pub explanation: Option<String>,
     /// Checklist rows; at most one row can be in_progress.

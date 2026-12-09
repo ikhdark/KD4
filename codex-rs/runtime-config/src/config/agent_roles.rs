@@ -306,7 +306,7 @@ fn agent_roles_from_layer(
         return BTreeMap::new();
     };
     agents.iter().filter_map(|(name, value)| {
-        if matches!(name.as_str(), "max_threads" | "max_depth" | "job_max_runtime_seconds" | "interrupt_message") {
+        if matches!(name.as_str(), "max_depth" | "interrupt_message") {
             return None;
         }
         match value.clone().try_into() {

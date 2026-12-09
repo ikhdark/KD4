@@ -95,14 +95,6 @@ impl ComposableRequirementsLayer {
             );
         }
         strip_special_fields(&mut regular_toml);
-        // Validate first so a layer declaring both spellings still fails.
-        // Across layers, the accepted alias must share the canonical merge key.
-        if let Some(table) = regular_toml.as_table_mut()
-            && let Some(features) = table.remove("feature_requirements")
-        {
-            table.insert("features".to_string(), features);
-        }
-
         Ok(Self {
             source,
             regular_toml,

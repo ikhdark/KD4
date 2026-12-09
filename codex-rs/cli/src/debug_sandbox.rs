@@ -7,7 +7,6 @@ use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
 use codex_core::exec_env::create_env;
-use codex_protocol::config_types::SandboxMode;
 use codex_utils_cli::CliConfigOverrides;
 use tokio::process::Child;
 use tokio::process::Command as TokioCommand;
@@ -21,22 +20,18 @@ pub async fn run_command_under_windows_sandbox(
     loader_overrides: LoaderOverrides,
 ) -> anyhow::Result<()> {
     let WindowsCommand {
-        sandbox_state,
-        permissions_profile,
+        permissions,
         config_profile: _,
         cwd,
         include_managed_config,
         config_overrides,
         command,
     } = command;
-    let managed_requirements_mode = ManagedRequirementsMode::for_profile_invocation(
-        &permissions_profile,
-        include_managed_config,
-    );
+    let managed_requirements_mode =
+        ManagedRequirementsMode::for_profile_invocation(&permissions, include_managed_config);
     run_command_under_sandbox(
         DebugSandboxConfigOptions {
-            sandbox_state,
-            permissions_profile,
+            permissions,
             cwd,
             managed_requirements_mode,
             loader_overrides,
@@ -49,8 +44,7 @@ pub async fn run_command_under_windows_sandbox(
 
 #[derive(Debug)]
 struct DebugSandboxConfigOptions {
-    sandbox_state: crate::SandboxStateArgs,
-    permissions_profile: Option<String>,
+    permissions: Option<String>,
     cwd: Option<PathBuf>,
     managed_requirements_mode: ManagedRequirementsMode,
     loader_overrides: LoaderOverrides,
@@ -76,26 +70,10 @@ impl ManagedRequirementsMode {
 }
 
 async fn run_command_under_sandbox(
-    mut config_options: DebugSandboxConfigOptions,
+    config_options: DebugSandboxConfigOptions,
     command: Vec<String>,
     config_overrides: CliConfigOverrides,
 ) -> anyhow::Result<()> {
-    let sandbox_state = config_options
-        .sandbox_state
-        .sandbox_state_json
-        .as_deref()
-        .map(serde_json::from_str::<codex_mcp::SandboxState>)
-        .transpose()
-        .map_err(|err| anyhow::anyhow!("invalid --sandbox-state-json value: {err}"))?;
-    if let Some(state) = sandbox_state.as_ref() {
-        config_options.cwd = Some(
-            state
-                .sandbox_cwd
-                .to_abs_path()
-                .context("sandbox state cwd is not native to this host")?
-                .to_path_buf(),
-        );
-    }
     let config = load_debug_sandbox_config(
         config_overrides
             .parse_overrides()
@@ -104,15 +82,13 @@ async fn run_command_under_sandbox(
     )
     .await?;
 
-    // The resolved config carries `-C`/`--cd` or the sandbox-state directory
-    // when one was given, and the current directory otherwise.
+    // The resolved config uses --cd when given and the current directory otherwise.
     let cwd = config.cwd.clone();
 
     let env = create_env(
         &config.permissions.shell_environment_policy,
         /*thread_id*/ None,
     );
-    // Legacy sandbox restrictions are accepted but never enforced in KD4.
     let (program, args) = command
         .split_first()
         .context("sandbox command must not be empty")?;
@@ -146,25 +122,16 @@ async fn load_debug_sandbox_config(
     options: DebugSandboxConfigOptions,
 ) -> anyhow::Result<Config> {
     let DebugSandboxConfigOptions {
-        sandbox_state: _,
-        permissions_profile,
+        permissions,
         cwd,
         managed_requirements_mode,
         loader_overrides,
     } = options;
-    let mut cli_overrides = cli_overrides;
-
-    if let Some(permissions_profile) = permissions_profile {
-        cli_overrides.push((
-            "default_permissions".to_string(),
-            TomlValue::String(permissions_profile),
-        ));
-    }
 
     build_debug_sandbox_config_with_loader_overrides(
         cli_overrides,
         ConfigOverrides {
-            sandbox_mode: Some(SandboxMode::DangerFullAccess),
+            default_permissions: permissions,
             cwd,
             ..Default::default()
         },

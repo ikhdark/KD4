@@ -5,17 +5,16 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
 import type { PathUri } from "../PathUri";
 import type { RequestPermissionProfile } from "./RequestPermissionProfile";
 
-export type PermissionsRequestApprovalParams = { threadId: string, turnId: string, itemId: string, environmentId: string | null,
+export type PermissionsRequestApprovalParams = { threadId: string, turnId: string, itemId: string,
 /**
  * Unix timestamp (in milliseconds) when this approval request started.
  */
 startedAtMs: number,
 /**
- * Legacy native working directory. For foreign selected environments this
- * is a compatibility fallback; `cwdUri` is authoritative.
+ * Local working directory for this permission request.
  */
 cwd: AbsolutePathBuf,
 /**
- * URI-preserving working directory for the selected environment.
+ * The same local working directory as a file URI.
  */
 cwdUri: PathUri, reason: string | null, permissions: RequestPermissionProfile, };

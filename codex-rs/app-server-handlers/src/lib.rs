@@ -13,7 +13,6 @@ mod bespoke_event_handling;
 mod build_info;
 mod dynamic_tools;
 mod extensions;
-mod external_auth;
 mod filters;
 mod fs_watch;
 mod fuzzy_file_search;

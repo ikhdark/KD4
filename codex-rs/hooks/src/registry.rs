@@ -1,11 +1,8 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 
-use codex_config::ConfigLayerEntry;
 use codex_config::ConfigLayerStack;
-use codex_config::config_toml::AfterAgentPolicy;
 use codex_plugin::PluginHookSource;
-use codex_protocol::protocol::HookSource;
-use tokio::process::Command;
 
 use crate::engine::ClaudeHooksEngine;
 use crate::engine::CommandShell;
@@ -26,35 +23,26 @@ use crate::events::session_start::SessionStartRequest;
 use crate::events::stop::StopOutcome;
 use crate::events::stop::StopRequest;
 use crate::events::user_prompt_submit::UserPromptSubmitRequest;
-use crate::types::Hook;
-use crate::types::HookEvent;
-use crate::types::HookPayload;
-use crate::types::HookResponse;
 
 #[derive(Default, Clone)]
 pub struct HooksConfig {
-    pub legacy_notify_argv: Option<Vec<String>>,
-    pub mutating_finalizer: bool,
-    pub feature_enabled: bool,
     pub bypass_hook_trust: bool,
     pub config_layer_stack: Option<ConfigLayerStack>,
     pub plugin_hook_sources: Vec<PluginHookSource>,
     pub plugin_hook_load_warnings: Vec<String>,
-    pub shell_program: Option<String>,
-    pub shell_args: Vec<String>,
+    /// Canonical executable from the host's PowerShell 7 resolver, if available.
+    pub pwsh_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HookListOutcome {
     pub hooks: Vec<HookListEntry>,
-    /// Discovery warnings and the separate legacy AfterAgent inventory notice.
-    /// Legacy notify is not a modern hook approval candidate.
+    /// Warnings encountered during hook discovery.
     pub warnings: Vec<String>,
 }
 
 #[derive(Clone)]
 pub struct Hooks {
-    after_agent: Vec<Hook>,
     engine: ClaudeHooksEngine,
 }
 
@@ -66,46 +54,17 @@ impl Default for Hooks {
 
 impl Hooks {
     pub fn new(config: HooksConfig) -> Self {
-        // Legacy executables obey managed provenance even when the modern
-        // hook engine's feature is disabled.
-        let stack = config.config_layer_stack.as_ref();
-        let legacy_allowed = config.legacy_notify_argv.as_deref().is_none_or(|argv| {
-            let (_, is_managed) = legacy_notify_provenance(legacy_notify_layer(stack), argv);
-            legacy_notify_allowed(stack, is_managed)
-        });
-        let mut warnings = config.plugin_hook_load_warnings;
-        if !legacy_allowed && config.legacy_notify_argv.as_ref().is_some_and(|argv| !argv.is_empty()) {
-            warnings.push("legacy notify disabled: managed hooks only requires managed configuration provenance".to_owned());
-        }
-        let after_agent = config
-            .legacy_notify_argv
-            .filter(|_| legacy_allowed)
-            .filter(|argv| legacy_notify_has_program(argv))
-            .map(|argv| {
-                if config.mutating_finalizer {
-                    crate::mutating_finalizer_hook(argv)
-                } else {
-                    crate::notify_hook(argv)
-                }
-            })
-            .into_iter()
-            .collect();
         let engine = ClaudeHooksEngine::new(
-            config.feature_enabled,
             config.bypass_hook_trust,
             config.config_layer_stack.as_ref(),
             config.plugin_hook_sources,
-            warnings,
+            config.plugin_hook_load_warnings,
             CommandShell {
-                program: config.shell_program.unwrap_or_default(),
-                args: config.shell_args,
+                pwsh_path: config.pwsh_path,
                 mcp_executor: None,
             },
         );
-        Self {
-            after_agent,
-            engine,
-        }
+        Self { engine }
     }
 
     pub fn with_mcp_executor(mut self, executor: std::sync::Arc<dyn crate::mcp::HookMcpExecutor>) -> Self {
@@ -125,10 +84,6 @@ impl Hooks {
         self.engine.warnings()
     }
 
-    pub fn has_legacy_after_agent_hooks(&self) -> bool {
-        !self.after_agent.is_empty()
-    }
-
     /// Keeps the `once_per` run history of the hook set this one replaces, so a
     /// config refresh does not re-admit handlers that already ran in their scope.
     pub fn with_run_history_from(mut self, previous: &Hooks) -> Self {
@@ -139,27 +94,6 @@ impl Hooks {
     /// Releases completed-turn claims without disturbing session-scoped limits.
     pub fn finish_turn(&self, session_id: codex_protocol::ThreadId, turn_id: &str) {
         self.engine.finish_turn(session_id, turn_id);
-    }
-
-    fn hooks_for_event(&self, hook_event: &HookEvent) -> &[Hook] {
-        match hook_event {
-            HookEvent::AfterAgent { .. } => &self.after_agent,
-        }
-    }
-
-    pub async fn dispatch(&self, hook_payload: HookPayload) -> Vec<HookResponse> {
-        let hooks = self.hooks_for_event(&hook_payload.hook_event);
-        let mut outcomes = Vec::with_capacity(hooks.len());
-        for hook in hooks {
-            let outcome = hook.execute(&hook_payload).await;
-            let should_abort_operation = outcome.result.should_abort_operation();
-            outcomes.push(outcome);
-            if should_abort_operation {
-                break;
-            }
-        }
-
-        outcomes
     }
 
     /// Previews the handlers `run_session_start` would spawn with the same `turn_id`.
@@ -335,8 +269,7 @@ impl Hooks {
     }
 }
 
-/// Lists modern handlers and reports configured legacy AfterAgent execution
-/// through the separate inventory notice in `HookListOutcome::warnings`.
+/// Lists configured hook handlers and discovery warnings.
 pub fn list_hooks(config: HooksConfig) -> HookListOutcome {
     discover_hook_listing(config, &|| false)
 }
@@ -355,14 +288,6 @@ pub fn list_hooks_cancellable(
 }
 
 fn discover_hook_listing(config: HooksConfig, cancelled: &dyn Fn() -> bool) -> HookListOutcome {
-    let legacy_notice = legacy_notify_listing_notice(&config);
-    if !config.feature_enabled {
-        return HookListOutcome {
-            warnings: legacy_notice.into_iter().collect(),
-            ..HookListOutcome::default()
-        };
-    }
-
     let discovered = crate::engine::discovery::discover_handlers_with_cancel(
         config.config_layer_stack.as_ref(),
         config.plugin_hook_sources,
@@ -371,101 +296,8 @@ fn discover_hook_listing(config: HooksConfig, cancelled: &dyn Fn() -> bool) -> H
         crate::engine::discovery::DiscoveryMode::Listing,
         cancelled,
     );
-    let mut warnings = discovered.warnings;
-    warnings.extend(legacy_notice);
     HookListOutcome {
         hooks: discovered.hook_entries,
-        warnings,
+        warnings: discovered.warnings,
     }
-}
-
-fn legacy_notify_layer(stack: Option<&ConfigLayerStack>) -> Option<&ConfigLayerEntry> {
-    stack?
-        .layers_high_to_low()
-        .into_iter()
-        .find(|layer| layer.config.get("notify").is_some())
-}
-
-fn legacy_notify_layer_argv(layer: &ConfigLayerEntry) -> Option<Vec<String>> {
-    layer.config.get("notify")?.clone().try_into().ok()
-}
-
-fn legacy_notify_provenance(layer: Option<&ConfigLayerEntry>, argv: &[String]) -> (HookSource, bool) {
-    let Some(layer) = layer else {
-        return (HookSource::Unknown, false);
-    };
-    if legacy_notify_layer_argv(layer).as_deref() == Some(argv) {
-        crate::engine::discovery::hook_metadata_for_config_layer_source(&layer.name)
-    } else {
-        (HookSource::Unknown, false)
-    }
-}
-
-fn legacy_notify_allowed(stack: Option<&ConfigLayerStack>, is_managed: bool) -> bool {
-    is_managed
-        || !stack.is_some_and(|stack| {
-            stack
-                .requirements()
-                .allow_managed_hooks_only
-                .as_ref()
-                .is_some_and(|requirement| requirement.value)
-        })
-}
-
-fn legacy_notify_has_program(argv: &[String]) -> bool {
-    argv.first().is_some_and(|program| !program.is_empty())
-}
-
-fn legacy_notify_listing_notice(config: &HooksConfig) -> Option<String> {
-    let stack = config.config_layer_stack.as_ref();
-    let layer = legacy_notify_layer(stack);
-    let resolved_argv;
-    let (argv, mutating_finalizer) = if let Some(argv) = config.legacy_notify_argv.as_deref() {
-        (argv, config.mutating_finalizer)
-    } else {
-        // The app-server listing supplies the effective config stack rather
-        // than the session's explicit legacy settings. Both fields replace
-        // at the highest enabled layer that supplies them.
-        resolved_argv = legacy_notify_layer_argv(layer?)?;
-        let policy = stack?
-            .layers_high_to_low()
-            .into_iter()
-            .find_map(|layer| layer.config.get("after_agent_policy"))
-            .and_then(|value| value.clone().try_into::<AfterAgentPolicy>().ok())
-            .unwrap_or_default();
-        (
-            resolved_argv.as_slice(),
-            policy == AfterAgentPolicy::MutatingFinalizer,
-        )
-    };
-    if !legacy_notify_has_program(argv) {
-        return None;
-    }
-
-    let (source, is_managed) = legacy_notify_provenance(layer, argv);
-    let mode = if mutating_finalizer {
-        "mutating finalizer (awaited)"
-    } else {
-        "notification (not awaited)"
-    };
-    let provenance = if is_managed { "managed" } else { "not managed" };
-    let disposition = if legacy_notify_allowed(stack, is_managed) {
-        "active under legacy configuration (not subject to modern hook approval)"
-    } else {
-        "disabled: managed hooks only requires managed configuration provenance"
-    };
-    let source = source.as_snake_case_label();
-    Some(format!(
-        "Legacy AfterAgent hook: {mode}; provenance: {source} ({provenance}); {disposition}"
-    ))
-}
-
-pub fn command_from_argv(argv: &[String]) -> Option<Command> {
-    let (program, args) = argv.split_first()?;
-    if program.is_empty() {
-        return None;
-    }
-    let mut command = Command::new(program);
-    command.args(args);
-    Some(command)
 }

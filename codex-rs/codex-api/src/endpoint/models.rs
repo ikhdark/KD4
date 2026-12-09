@@ -6,7 +6,6 @@ use crate::provider::Provider;
 use codex_client::HttpTransport;
 use codex_client::RequestTelemetry;
 use codex_protocol::openai_models::ModelInfo;
-use codex_protocol::openai_models::ModelsResponse;
 use http::HeaderMap;
 use http::Method;
 use http::StatusCode;
@@ -15,15 +14,18 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum ModelsEnvelope {
-    Codex(ModelsResponse),
-    Public { data: Vec<PublicModel> },
+struct CodexModelsResponse {
+    models: Vec<CodexModel>,
 }
 
+// This is the service's current capability field, consumed at discovery only.
+// Internal catalogs contain verified models, not a generation dialect setting.
 #[derive(Deserialize)]
-struct PublicModel {
-    id: String,
+struct CodexModel {
+    #[serde(default)]
+    use_responses_lite: Option<bool>,
+    #[serde(flatten)]
+    info: ModelInfo,
 }
 
 #[derive(Debug)]
@@ -77,22 +79,6 @@ impl<T: HttpTransport> ModelsClient<T> {
         request.url
     }
 
-    pub async fn list_models(
-        &self,
-        request_url: String,
-        extra_headers: HeaderMap,
-    ) -> Result<(Vec<ModelInfo>, Option<String>), ApiError> {
-        match self
-            .list_models_conditional(request_url, extra_headers)
-            .await?
-        {
-            ModelsListResult::Modified { models, etag } => Ok((models, etag)),
-            ModelsListResult::NotModified => Err(ApiError::Stream(
-                "models endpoint returned 304 without a conditional request".to_string(),
-            )),
-        }
-    }
-
     pub async fn list_models_conditional(
         &self,
         request_url: String,
@@ -124,7 +110,7 @@ impl<T: HttpTransport> ModelsClient<T> {
 
         let status = resp.status;
         let models = process_json_response(resp.body, move |body| {
-            let envelope = serde_json::from_slice::<ModelsEnvelope>(&body).map_err(|e| {
+            let envelope = serde_json::from_slice::<CodexModelsResponse>(&body).map_err(|e| {
                 ApiError::Stream(format!(
                     "failed to decode models response: {:?} at line {} column {}; status: {status}; body length: {}",
                     e.classify(),
@@ -133,14 +119,24 @@ impl<T: HttpTransport> ModelsClient<T> {
                     body.len()
                 ))
             })?;
-            match envelope {
-                ModelsEnvelope::Codex(ModelsResponse { models }) => Ok(models),
-                ModelsEnvelope::Public { data } => {
-                    // Apply the same per-row quarantine and all-invalid check as
-                    // full catalog responses at the publication boundary.
-                    Ok(ModelInfo::from_public_model_ids(data.into_iter().map(|model| model.id)))
+            let mut rejected = std::collections::BTreeSet::new();
+            for model in &envelope.models {
+                if model.use_responses_lite != Some(true) {
+                    tracing::warn!(model = %model.info.slug, "model does not declare the required Responses Lite capability");
+                    rejected.insert(model.info.slug.clone());
                 }
             }
+            let nonempty = !envelope.models.is_empty();
+            let models: Vec<_> = envelope.models.into_iter()
+                .map(|model| model.info)
+                .filter(|model| !rejected.contains(&model.slug))
+                .collect();
+            if nonempty && models.is_empty() {
+                return Err(ApiError::Stream(
+                    "model catalog contained no models with the required Responses Lite capability".to_string(),
+                ));
+            }
+            Ok(models)
         })
         .await?;
 

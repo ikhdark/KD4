@@ -200,9 +200,6 @@ impl NetworkSandboxPolicy {
 pub enum FileSystemAccessMode {
     Read,
     Write,
-    /// Use `deny` in schema-validated requests. Runtime decoding also accepts
-    /// `none` as a legacy input alias; responses always serialize as `deny`.
-    #[serde(alias = "none")]
     Deny,
 }
 
@@ -228,7 +225,6 @@ impl FileSystemAccessMode {
 pub enum FileSystemSpecialPath {
     Root,
     Minimal,
-    #[serde(alias = "current_working_directory")]
     ProjectRoots {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]

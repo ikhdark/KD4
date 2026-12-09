@@ -7,6 +7,7 @@ use codex_prompts::render_review_exit_incomplete;
 use codex_prompts::render_review_exit_success;
 use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
+use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::EnteredReviewModeItem;
 use codex_protocol::items::ExitedReviewModeItem;
 use codex_protocol::items::TurnItem;
@@ -171,9 +172,9 @@ struct ReviewProgress {
 }
 
 impl ReviewProgress {
-    fn record_message(&mut self, message: &codex_protocol::protocol::AgentMessageEvent) {
-        if let Some(excerpt) = review_recovery_excerpt(&message.message) {
-            if message.phase == Some(MessagePhase::Commentary) {
+    fn record_message(&mut self, text: &str, phase: Option<&MessagePhase>) {
+        if let Some(excerpt) = review_recovery_excerpt(text) {
+            if phase == Some(&MessagePhase::Commentary) {
                 self.update = Some(excerpt);
             } else {
                 self.unvalidated_output = Some(excerpt);
@@ -271,7 +272,6 @@ impl SessionTask for ReviewTask {
                 trace_id: ctx.trace_id.clone(),
                 started_at: ctx.turn_timing_state.started_at_unix_secs().await,
                 model_context_window: ctx.model_context_window(),
-                collaboration_mode_kind: ctx.collaboration_mode.mode,
             });
             sess.send_event(ctx.as_ref(), start_event).await;
 
@@ -434,12 +434,7 @@ async fn process_review_events(
     task: &ReviewTask,
     cancellation_token: &CancellationToken,
 ) -> Option<ReviewOutcome> {
-    let mut prev_agent_message: Option<codex_protocol::protocol::AgentMessageEvent> = None;
-    let mut mirrored_web_search_starts = HashSet::new();
-    let mut mirrored_web_search_ends = HashSet::new();
-    let mut mirrored_patch_apply_begins = HashSet::new();
-    let mut mirrored_patch_apply_ends = HashSet::new();
-    let mut pending_completion_mirrors = Vec::<(String, serde_json::Value)>::new();
+    let mut prev_agent_message: Option<(ItemCompletedEvent, String)> = None;
     let mut forwarded_terminal_error = None;
     loop {
         let event = tokio::select! {
@@ -450,46 +445,36 @@ async fn process_review_events(
                 Err(_) => break,
             },
         };
-        if is_review_completion_mirror(&event.msg)
-            && let Ok(payload) = serde_json::to_value(&event.msg)
-            && let Some(index) = pending_completion_mirrors
-                .iter()
-                .position(|(turn, expected)| *turn == event.id && *expected == payload)
-        {
-            pending_completion_mirrors.swap_remove(index);
-            continue;
-        }
         match event.msg {
-            EventMsg::AgentMessage(message) => {
+            EventMsg::ItemCompleted(message)
+                if matches!(&message.item, TurnItem::AgentMessage(item) if item.interruption.is_none()) =>
+            {
+                let TurnItem::AgentMessage(item) = &message.item else {
+                    unreachable!()
+                };
+                let text: String = item.content.iter().map(|part| match part {
+                    AgentMessageContent::Text { text } => text.as_str(),
+                }).collect();
                 {
                     let mut state = task.state();
-                    // A preceding message was not the final result even for
-                    // legacy delegates that do not label commentary.
-                    if let Some(update) = prev_agent_message
-                        .as_ref()
-                        .and_then(|previous| review_recovery_excerpt(&previous.message))
+                    // A previous completed message is not the review verdict.
+                    if let Some(update) = prev_agent_message.as_ref()
+                        .and_then(|(_, previous)| review_recovery_excerpt(previous))
                     {
                         state.progress.update = Some(update);
                     }
-                    state.progress.record_message(&message);
+                    state.progress.record_message(&text, item.phase.as_ref());
                 }
-                if let Some(message) = prev_agent_message.take() {
-                    let item = TurnItem::AgentMessage(codex_protocol::items::AgentMessageItem {
-                        id: uuid::Uuid::now_v7().to_string(),
-                        content: vec![codex_protocol::items::AgentMessageContent::Text {
-                            text: message.message,
-                        }],
-                        phase: message.phase,
-                        interruption: None,
-                    });
-                    session.emit_turn_item_started(ctx, &item).await;
-                    session.emit_turn_item_completed(ctx, item).await;
+                if let Some((previous, _)) = prev_agent_message.replace((message, text)) {
+                    let mut event = EventMsg::ItemCompleted(previous);
+                    reparent_review_event(&mut event, session.thread_id, &ctx.sub_id);
+                    if let EventMsg::ItemCompleted(completed) = event {
+                        session.emit_turn_item_started(ctx, &completed.item).await;
+                        session.emit_turn_item_completed(ctx, completed.item).await;
+                    }
                 }
-                prev_agent_message = Some(message);
             }
-            // Suppress the entire hidden assistant lifecycle: forwarding it
-            // would trigger legacy AgentMessage via as_legacy_events(), which this
-            // review flow intentionally hides in favor of structured output.
+            // A review verdict is exposed only through the structured result.
             EventMsg::ItemStarted(codex_protocol::protocol::ItemStartedEvent {
                 item: TurnItem::AgentMessage(_),
                 ..
@@ -557,70 +542,9 @@ async fn process_review_events(
                 );
                 return Some(outcome);
             }
-            // Parent dispatch generates a legacy mirror from each canonical
-            // item. Do not also forward the delegate's pre-namespace mirror.
-            // If no canonical item reached us, keep the standalone legacy event.
-            EventMsg::WebSearchBegin(event)
-                if mirrored_web_search_starts.remove(&event.call_id) => {}
-            EventMsg::WebSearchEnd(event)
-                if mirrored_web_search_ends.remove(&event.call_id) => {}
-            EventMsg::PatchApplyBegin(event)
-                if mirrored_patch_apply_begins.remove(&event.call_id) => {}
-            EventMsg::PatchApplyEnd(event)
-                if mirrored_patch_apply_ends.remove(&event.call_id) => {}
             mut other => {
-                match &other {
-                    EventMsg::ItemStarted(event) => match &event.item {
-                        TurnItem::WebSearch(item) => {
-                            mirrored_web_search_starts.insert(item.id.clone());
-                        }
-                        TurnItem::FileChange(item) => {
-                            mirrored_patch_apply_begins.insert(item.id.clone());
-                        }
-                        _ => {}
-                    },
-                    EventMsg::ItemCompleted(completed) => match &completed.item {
-                        TurnItem::Reasoning(_) | TurnItem::UserMessage(_) | TurnItem::ImageView(_) => {
-                            // Compare the full delegate projection before reparenting.
-                            // Each generated parent copy consumes at most one identical
-                            // delegate mirror; unmatched legacy-only events stay visible.
-                            pending_completion_mirrors.extend(
-                                completed.item
-                                    .as_legacy_events(session.services.show_raw_agent_reasoning)
-                                    .into_iter()
-                                    .filter_map(|mirror| serde_json::to_value(mirror).ok())
-                                    .map(|payload| (event.id.clone(), payload)),
-                            );
-                        }
-                        TurnItem::WebSearch(item) => {
-                            mirrored_web_search_ends.insert(item.id.clone());
-                        }
-                        TurnItem::FileChange(item) if item.status.is_some() => {
-                            mirrored_patch_apply_ends.insert(item.id.clone());
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
                 reparent_review_event(&mut other, session.thread_id, &ctx.sub_id);
-                if matches!(
-                    &other,
-                    EventMsg::ItemCompleted(ItemCompletedEvent {
-                        item: TurnItem::ContextCompaction(_),
-                        ..
-                    })
-                ) {
-                    // A completed item closes the attempt even on failure. Only
-                    // the delegate knows whether to emit the legacy success marker.
-                    session
-                        .send_event_raw(Event {
-                            id: ctx.sub_id.clone(),
-                            msg: other,
-                        })
-                        .await;
-                } else {
-                    session.send_event(ctx, other).await;
-                }
+                session.send_event(ctx, other).await;
             }
         }
     }
@@ -642,16 +566,6 @@ fn review_failed(reason: String, emit_diagnostic: bool) -> ReviewOutcome {
         required_action: "Resolve the reported reviewer error before resuming the remaining review.",
         emit_diagnostic,
     }
-}
-
-fn is_review_completion_mirror(event: &EventMsg) -> bool {
-    matches!(
-        event,
-        EventMsg::AgentReasoning(_)
-            | EventMsg::AgentReasoningRawContent(_)
-            | EventMsg::UserMessage(_)
-            | EventMsg::ViewImageToolCall(_)
-    )
 }
 
 // The parent owns the only announced lifecycle. Namespace provider IDs and
@@ -678,21 +592,8 @@ fn reparent_review_event(event: &mut EventMsg, thread_id: codex_protocol::Thread
             event.turn_id = turn_id.to_string();
             event.item_id = format!("review-{turn_id}:{}", event.item_id);
         }
-        EventMsg::PlanDelta(event) => {
-            event.thread_id = thread_id.to_string();
-            event.turn_id = turn_id.to_string();
-            event.item_id = format!("review-{turn_id}:{}", event.item_id);
-        }
         EventMsg::AgentReasoningSectionBreak(event) => {
             event.item_id = format!("review-{turn_id}:{}", event.item_id)
-        }
-        EventMsg::ExecCommandBegin(event) => {
-            event.turn_id = turn_id.to_string();
-            event.call_id = format!("review-{turn_id}:{}", event.call_id);
-        }
-        EventMsg::ExecCommandEnd(event) => {
-            event.turn_id = turn_id.to_string();
-            event.call_id = format!("review-{turn_id}:{}", event.call_id);
         }
         EventMsg::ExecCommandOutputDelta(event) => {
             event.call_id = format!("review-{turn_id}:{}", event.call_id)
@@ -700,34 +601,10 @@ fn reparent_review_event(event: &mut EventMsg, thread_id: codex_protocol::Thread
         EventMsg::TerminalInteraction(event) => {
             event.call_id = format!("review-{turn_id}:{}", event.call_id)
         }
-        EventMsg::McpToolCallBegin(event) => {
-            event.call_id = format!("review-{turn_id}:{}", event.call_id)
-        }
         EventMsg::McpToolCallProgress(event) => {
             event.call_id = format!("review-{turn_id}:{}", event.call_id)
         }
-        EventMsg::McpToolCallEnd(event) => {
-            event.call_id = format!("review-{turn_id}:{}", event.call_id)
-        }
-        EventMsg::DynamicToolCallResponse(event) => {
-            event.turn_id = turn_id.to_string();
-            event.call_id = format!("review-{turn_id}:{}", event.call_id);
-        }
-        EventMsg::WebSearchBegin(event) => {
-            event.call_id = format!("review-{turn_id}:{}", event.call_id);
-        }
-        EventMsg::WebSearchEnd(event) => {
-            event.call_id = format!("review-{turn_id}:{}", event.call_id);
-        }
-        EventMsg::PatchApplyBegin(event) => {
-            event.turn_id = turn_id.to_string();
-            event.call_id = format!("review-{turn_id}:{}", event.call_id);
-        }
         EventMsg::PatchApplyUpdated(event) => {
-            event.call_id = format!("review-{turn_id}:{}", event.call_id);
-        }
-        EventMsg::PatchApplyEnd(event) => {
-            event.turn_id = turn_id.to_string();
             event.call_id = format!("review-{turn_id}:{}", event.call_id);
         }
         EventMsg::TurnPhaseChanged(event) => event.turn_id = turn_id.to_string(),
@@ -745,7 +622,6 @@ fn namespace_review_item(item: &mut TurnItem, turn_id: &str) {
         TurnItem::UserMessage(item) => namespace!(item),
         TurnItem::HookPrompt(item) => namespace!(item),
         TurnItem::AgentMessage(item) => namespace!(item),
-        TurnItem::Plan(item) => namespace!(item),
         TurnItem::Reasoning(item) => namespace!(item),
         TurnItem::CommandExecution(item) => {
             namespace!(item);
@@ -756,7 +632,6 @@ fn namespace_review_item(item: &mut TurnItem, turn_id: &str) {
         TurnItem::DynamicToolCall(item) => namespace!(item),
         TurnItem::CollabAgentToolCall(item) => namespace!(item),
         TurnItem::SubAgentActivity(item) => namespace!(item),
-        TurnItem::WebSearch(item) => namespace!(item),
         TurnItem::ImageView(item) => namespace!(item),
         TurnItem::Sleep(item) => namespace!(item),
         TurnItem::ImageGeneration(item) => namespace!(item),

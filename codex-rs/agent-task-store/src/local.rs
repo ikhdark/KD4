@@ -118,6 +118,7 @@ const EXTERNAL_WAKE_RECHECK_INTERVAL: std::time::Duration = std::time::Duration:
 const DATABASE_FILENAME: &str = "agent_tasks.sqlite";
 const DATABASE_MAX_CONNECTIONS: u32 = 4;
 const PENDING_TERMINAL_OUTCOME_PAGE_SIZE: i64 = 64;
+const ASSIGNMENT_RECORD_VERSION: i64 = 1;
 
 fn workspace_actor_lease_state(
     state: &str,
@@ -206,10 +207,9 @@ impl DeferredHostCompletionWake {
     pub async fn seal_receipt(
         &mut self,
         receipt: ReceiptDraft,
-        host_legacy_outcome: bool,
     ) -> StoreResult<AgentReceipt> {
         let receipt = self.store.submit_agent_receipt_impl(
-            self.attempt_id, receipt, host_legacy_outcome, self.pending.clone(),
+            self.attempt_id, receipt, self.pending.clone(),
         ).await?;
         self.pending = None;
         self.store.notify_wake_waiters();
@@ -431,7 +431,6 @@ impl LocalAgentTaskStore {
             pool.close().await;
             return Err(error);
         }
-        upgrade_legacy_repository_bindings(&pool).await?;
         let wake_revision = Arc::new(watch::channel(0).0);
         let mut wake_connection = pool.acquire().await?;
         let durable_wake_watermark = durable_wake_watermark(&mut wake_connection).await?;
@@ -546,9 +545,6 @@ impl LocalAgentTaskStore {
         .map_err(|error| {
             StoreError::CorruptData(format!("assignment normalization task failed: {error}"))
         })??;
-        if selective {
-            assignment.validate_selective_role_contract()?;
-        }
         if assignment.repository_id != repository.id {
             return Err(StoreError::InvalidScope(
                 "repository root changed while the assignment was normalized".to_string(),
@@ -654,7 +650,10 @@ impl LocalAgentTaskStore {
         )
         .bind(assignment.assignment_id.to_string())
         .bind(&assignment.root_session_id)
-        .bind(encode(&assignment)?)
+        .bind(encode(&StoredAssignment {
+            assignment_record_version: ASSIGNMENT_RECORD_VERSION,
+            assignment: &assignment,
+        })?)
         .bind(encode(&assignment.created_at)?)
         .execute(&mut *transaction)
         .await?;
@@ -963,7 +962,6 @@ impl LocalAgentTaskStore {
         let terminal = sqlx::query_scalar::<_, String>(
             "SELECT body_json FROM observations WHERE attempt_id = ? AND kind = ?
              AND json_extract(body_json, '$.call_id') NOT LIKE '%:parent-delivery'
-             AND json_extract(body_json, '$.call_id') NOT LIKE '%:result-retention'
              ORDER BY sequence DESC LIMIT 1",
         )
         .bind(current_attempt.attempt_id.to_string())
@@ -977,18 +975,13 @@ impl LocalAgentTaskStore {
                 "{}:parent-delivery",
                 terminal.call_id.as_deref().unwrap_or_default()
             );
-            let legacy_retention_origin = format!(
-                "{}:result-retention",
-                terminal.call_id.as_deref().unwrap_or_default()
-            );
             let delivery = sqlx::query_scalar::<_, String>(
                 "SELECT body_json FROM observations WHERE attempt_id = ? AND kind = ?
-                 AND json_extract(body_json, '$.call_id') IN (?, ?) ORDER BY sequence DESC LIMIT 1",
+                 AND json_extract(body_json, '$.call_id') = ? ORDER BY sequence DESC LIMIT 1",
             )
             .bind(current_attempt.attempt_id.to_string())
             .bind(encode(&ObservationKind::HostCompletion)?)
             .bind(delivery_origin)
-            .bind(legacy_retention_origin)
             .fetch_optional(&mut *transaction)
             .await?
             .map(|body| decode::<RuntimeObservation>(&body))
@@ -1061,10 +1054,10 @@ impl LocalAgentTaskStore {
             .filter(|gate| gate.status == GateStatus::Pending)
             .map(|gate| gate.kind)
             .collect::<Vec<_>>();
-        let mut next_required_action = (assignment.admission_origin
-            == crate::AssignmentAdmissionOrigin::Typed
-            && pending_gates.iter().any(|kind| !kind.is_waivable()))
-        .then(|| "resolve pending gates before completion".to_string());
+        let mut next_required_action = pending_gates
+            .iter()
+            .any(|kind| !kind.is_waivable())
+            .then(|| "resolve pending gates before completion".to_string());
         if assignment.integration_plan == IntegrationPlan::TypedIntegratorRequired {
             next_required_action = Some("required destination-bound integration evidence is unavailable; isolated completion is not integration".into());
         }
@@ -1156,7 +1149,7 @@ LIMIT 1
         .fetch_optional(&self.pool)
         .await?
         .ok_or(StoreError::AssignmentNotFound(assignment_id))?;
-        let assignment: Assignment = decode(row.get::<String, _>("assignment_body_json").as_str())?;
+        let assignment = decode_assignment(row.get::<String, _>("assignment_body_json").as_str())?;
         let assignment = reconcile_assignment_binding(
             assignment,
             assignment_id,
@@ -1171,7 +1164,6 @@ LIMIT 1
 
         Ok(AgentTaskAuthorization {
             root_session_id: assignment.root_session_id.clone(),
-            admission_origin: assignment.admission_origin.clone(),
             assignment,
             repo_root: row.get("repo_root"),
             current_attempt: attempt_from_row(attempt_id, &row)?,
@@ -1360,13 +1352,16 @@ LIMIT 1
                     bound_at, agent_task_bindings.updated_at
              FROM agent_task_bindings
              JOIN attempts ON attempts.attempt_id = agent_task_bindings.attempt_id
+             JOIN assignments ON assignments.assignment_id = agent_task_bindings.assignment_id
              WHERE agent_task_bindings.root_session_id = ?
+               AND CASE WHEN json_valid(assignments.body_json) THEN json_extract(assignments.body_json, '$.assignment_record_version') = ? ELSE 0 END
              ORDER BY CASE WHEN attempts.state = '\"active\"' THEN 0 ELSE 1 END,
                       julianday(json_extract(agent_task_bindings.updated_at, '$')) DESC, agent_path,
                       agent_task_bindings.assignment_id
              LIMIT ?",
         )
         .bind(root_session_id)
+        .bind(ASSIGNMENT_RECORD_VERSION)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -1713,11 +1708,13 @@ LIMIT 1
         // Reserve the writer before reading; see heartbeat_typed_workspace_actor_impl.
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let body = sqlx::query_scalar::<_, String>(
-            "SELECT body_json FROM validation_calls
-             WHERE call_id = ? AND status = ?",
+            "SELECT validation_calls.body_json FROM validation_calls
+             JOIN attempts USING (attempt_id) JOIN assignments a USING (assignment_id)
+             WHERE call_id = ? AND status = ? AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END",
         )
         .bind(&call_id)
         .bind(encode(&crate::ValidationCallStatus::Running)?)
+        .bind(ASSIGNMENT_RECORD_VERSION)
         .fetch_optional(&mut *transaction)
         .await?;
         let Some(body) = body else {
@@ -1771,12 +1768,11 @@ LIMIT 1
         &self,
         attempt_id: AttemptId,
         draft: ReceiptDraft,
-        host_legacy_outcome: bool,
         host_completion: Option<(String, String)>,
     ) -> StoreResult<AgentReceipt> {
         source_sensitive_write(|eager| {
             Box::pin(self.publish_agent_receipt(
-                attempt_id, draft.clone(), host_legacy_outcome, host_completion.as_ref(), eager,
+                attempt_id, draft.clone(), host_completion.as_ref(), eager,
             ))
         }).await
     }
@@ -1785,7 +1781,6 @@ LIMIT 1
         &self,
         attempt_id: AttemptId,
         mut draft: ReceiptDraft,
-        host_legacy_outcome: bool,
         host_completion: Option<&(String, String)>,
         eager: bool,
     ) -> StoreResult<AgentReceipt> {
@@ -1797,11 +1792,11 @@ LIMIT 1
                 "receipt summary cannot be empty".to_string(),
             ));
         }
-        let capsule_snapshot = if draft.status == AgentStatusClaim::Completed && !host_legacy_outcome {
+        let capsule_snapshot = if draft.status == AgentStatusClaim::Completed {
             let body: String = sqlx::query_scalar("SELECT assignments.body_json FROM assignments JOIN attempts USING (assignment_id) WHERE attempt_id = ?")
                 .bind(attempt_id.to_string()).fetch_optional(&self.pool).await?
                 .ok_or(StoreError::AttemptNotFound(attempt_id))?;
-            let mut assignment: Assignment = decode(&body)?;
+            let mut assignment = decode_assignment(&body)?;
             let lease = try_capsule_lease(task_capsule_path(&self.coordination_root, assignment.assignment_id).with_extension("lock")).await?
                 .ok_or_else(|| StoreError::InvalidTaskCapsule("capsule publication or recovery is still active".into()))?;
             hydrate_task_capsule(&self.pool, &self.coordination_root, &mut assignment).await?;
@@ -1831,9 +1826,7 @@ LIMIT 1
             return Err(StoreError::InvalidTaskCapsule("capsule authority changed before completion".into()));
         }
         if draft.status == AgentStatusClaim::Completed {
-            if assignment.admission_origin == crate::AssignmentAdmissionOrigin::Typed
-                && !draft.blockers.is_empty()
-            {
+            if !draft.blockers.is_empty() {
                 return Err(StoreError::CriterionResultsInvalid(
                     "completed typed receipts cannot carry unresolved blockers".into(),
                 ));
@@ -1844,60 +1837,15 @@ LIMIT 1
                 return Err(StoreError::DependencyBlocked { blockers });
             }
         }
-        let compact_handoff_error =
-            if draft.status == AgentStatusClaim::Completed && draft.blockers.is_empty() {
-                assignment.admission_origin.compact_handoff_for(&attempt)
-                    .and_then(|contract| contract.parse_report(&draft.summary).err())
-            } else {
-                None
-            };
-        if host_legacy_outcome {
-            if !matches!(
-                assignment.admission_origin,
-                crate::AssignmentAdmissionOrigin::LegacyMessage { .. }
-            ) {
-                return Err(StoreError::InvalidAssignment(
-                    "host turn outcomes require a plain-message assignment".to_string(),
-                ));
-            }
-            if let Some(error) = compact_handoff_error {
-                // Seal the exact authored text for recovery, but do not present
-                // an invalid opt-in report as a successful handoff.
-                draft.status = AgentStatusClaim::NeedsMain;
-                draft.blockers.push(format!("Invalid compact handoff: {error}"));
-                draft.next_action = Some(
-                    "Inspect the original report and reconcile its unresolved scope; no findings were accepted."
-                        .to_string(),
-                );
-            }
-            // A final response establishes turn completion, not acceptance or validation.
-            // This also handles persisted legacy assignments whose synthetic required_evidence
-            // was prose rather than an executable validation obligation.
-            draft.criterion_results = effective_criteria(&assignment, attempt.amendment.as_ref())
-                .iter()
-                .map(|criterion| crate::CriterionResult {
-                    criterion_id: criterion.id.clone(),
-                    status: crate::CriterionStatus::NotRun,
-                    evidence: None,
-                    evidence_ref: None,
-                })
-                .collect();
-        } else {
-            // Authored receipts must not bypass compact handoff validation.
-            // Refuse an invalid claim without sealing the live attempt.
-            if let Some(error) = compact_handoff_error {
-                return Err(StoreError::InvalidAssignment(format!("Invalid compact handoff: {error}")));
-            }
-            crate::require_write_contract(&assignment, attempt.amendment.as_ref())?;
-            validate_criterion_results(&assignment, attempt.amendment.as_ref(), &draft)?;
-            validate_receipt_citations_tx(&mut transaction, attempt_id, &draft.validation_call_ids).await?;
-            let assessments = source_inspection::assess_tx(
-                &mut transaction, &assignment, &attempt, &draft.criterion_results,
-                &draft.validation_call_ids, false,
-            ).await?;
-            source_inspection::require_passed(&assessments, &draft.criterion_results, draft.status)?;
-        }
-        let handoff_source_manifest = if draft.status == AgentStatusClaim::Completed && !host_legacy_outcome {
+        crate::require_write_contract(&assignment, attempt.amendment.as_ref())?;
+        validate_criterion_results(&assignment, attempt.amendment.as_ref(), &draft)?;
+        validate_receipt_citations_tx(&mut transaction, attempt_id, &draft.validation_call_ids).await?;
+        let assessments = source_inspection::assess_tx(
+            &mut transaction, &assignment, &attempt, &draft.criterion_results,
+            &draft.validation_call_ids, false,
+        ).await?;
+        source_inspection::require_passed(&assessments, &draft.criterion_results, draft.status)?;
+        let handoff_source_manifest = if draft.status == AgentStatusClaim::Completed {
             validate_declared_changes_tx(&mut transaction, &assignment, &attempt, &mut draft).await?
         } else { None };
         let dispatch_manifest_sha256 = if handoff_source_manifest.is_some() {
@@ -1918,9 +1866,7 @@ LIMIT 1
             assignment_id: attempt.assignment_id,
             attempt_id,
             status: draft.status,
-            preserved_amendment_contract: (!host_legacy_outcome
-                && assignment.admission_origin == crate::AssignmentAdmissionOrigin::Typed
-                && attempt.amendment.is_some()).then_some(true),
+            preserved_amendment_contract: attempt.amendment.is_some().then_some(true),
             summary: draft.summary,
             criterion_results: draft.criterion_results,
             declared_changes: draft.declared_changes,
@@ -1971,8 +1917,7 @@ LIMIT 1
         if updated.rows_affected() != 1 {
             return Err(StoreError::AttemptSealed(attempt_id));
         }
-        if host_legacy_outcome
-            || !receipt.status.is_success()
+        if !receipt.status.is_success()
             || pending_gate_count(&mut transaction, attempt.assignment_id).await? == 0
         {
             finish_task_actor(&mut transaction, attempt.assignment_id).await?;
@@ -2002,13 +1947,11 @@ LIMIT 1
         actor: TaskActor,
         assignment_id: AssignmentId,
         amendment: AttemptAmendment,
-        host_legacy_followup: bool,
     ) -> StoreResult<(Attempt, Option<AgentTaskBinding>)> {
         actor.require_root()?;
         source_sensitive_write(|eager| {
             Box::pin(self.publish_amendment(
-                &actor, assignment_id, amendment.clone(), host_legacy_followup,
-                eager || host_legacy_followup,
+                &actor, assignment_id, amendment.clone(), eager,
             ))
         }).await
     }
@@ -2018,7 +1961,6 @@ LIMIT 1
         actor: &TaskActor,
         assignment_id: AssignmentId,
         mut amendment: AttemptAmendment,
-        host_legacy_followup: bool,
         eager: bool,
     ) -> StoreResult<(Attempt, Option<AgentTaskBinding>)> {
         let mut transaction = self.pool.begin_with(
@@ -2030,32 +1972,14 @@ LIMIT 1
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         actor.require_root_for(&assignment.root_session_id)?;
         amendment.preserve_assignment_contract(&assignment)?;
-        if host_legacy_followup
-            && !matches!(
-                assignment.admission_origin,
-                crate::AssignmentAdmissionOrigin::LegacyMessage { .. }
-            )
-        {
-            return Err(StoreError::InvalidAssignment(
-                "host follow-up attempts require a plain-message assignment".to_string(),
-            ));
-        }
-        if assignment.role != AgentRole::Worker
-            && !(host_legacy_followup && assignment.role == AgentRole::Explorer)
-        {
+        if assignment.role != AgentRole::Worker {
             return Err(StoreError::WorkerCorrectionRequired(assignment_id));
         }
         let current = load_current_attempt_tx(&mut transaction, assignment_id).await?;
-        if !host_legacy_followup && current.ordinal != 0 {
+        if current.ordinal != 0 {
             return Err(StoreError::AmendmentLimitReached(assignment_id));
         }
         if !current.state.is_terminal() {
-            if host_legacy_followup {
-                let binding = legacy_attempt_binding_tx(
-                    &mut transaction, assignment_id, current.attempt_id,
-                ).await?;
-                return Ok((current, Some(binding)));
-            }
             return Err(StoreError::InvalidAssignment(
                 "the original attempt must be sealed before amendment".to_string(),
             ));
@@ -2069,7 +1993,7 @@ LIMIT 1
         .fetch_one(&mut *transaction)
         .await?
             != 0;
-        if !host_legacy_followup && !changes_requested {
+        if !changes_requested {
             return Err(StoreError::InvalidAssignment(
                 "a correction attempt requires a changes_requested review gate".to_string(),
             ));
@@ -2090,17 +2014,7 @@ LIMIT 1
             ordinal: current
                 .ordinal
                 .checked_add(1)
-                .ok_or_else(|| {
-                    if host_legacy_followup {
-                        // Follow-ups are exempt from the one-correction rule
-                        // above; here they exhausted the attempt ordinal.
-                        StoreError::InvalidAssignment(
-                            "this agent's assignment has reached its 256-attempt limit; start a new agent to continue".to_string(),
-                        )
-                    } else {
-                        StoreError::AmendmentLimitReached(assignment_id)
-                    }
-                })?,
+                .ok_or(StoreError::AmendmentLimitReached(assignment_id))?,
             amendment: Some(amendment),
             state: AttemptState::Active,
             created_at: Utc::now(),
@@ -2150,10 +2064,9 @@ LIMIT 1
         .bind(current.attempt_id.to_string())
         .execute(&mut *transaction)
         .await?;
-        if !host_legacy_followup {
-            let gate_now = Utc::now();
-            let gate_epoch = 0;
-            for kind in [GateKind::Review, GateKind::Verification] {
+        let gate_now = Utc::now();
+        let gate_epoch = 0;
+        for kind in [GateKind::Review, GateKind::Verification] {
             let correction_gate = AgentGate {
                 assignment_id,
                 kind,
@@ -2165,26 +2078,20 @@ LIMIT 1
                 sealed_at: None,
             };
             sqlx::query("INSERT INTO gates (assignment_id, kind, status, body_json, updated_at, sealed_at) VALUES (?, ?, ?, ?, ?, NULL) ON CONFLICT(assignment_id, kind) DO UPDATE SET status = excluded.status, body_json = excluded.body_json, updated_at = excluded.updated_at, sealed_at = NULL")
-            .bind(assignment_id.to_string())
-            .bind(encode(&kind)?)
-            .bind(encode(&GateStatus::Pending)?)
-            .bind(encode(&correction_gate)?)
-            .bind(encode(&gate_now)?)
-            .execute(&mut *transaction)
-            .await?;
-            }
+                .bind(assignment_id.to_string())
+                .bind(encode(&kind)?)
+                .bind(encode(&GateStatus::Pending)?)
+                .bind(encode(&correction_gate)?)
+                .bind(encode(&gate_now)?)
+                .execute(&mut *transaction)
+                .await?;
         }
         append_observation_tx(
             &mut transaction,
             &assignment,
             next.attempt_id,
             ObservationKind::Accepted,
-            if host_legacy_followup {
-                "plain-message follow-up turn accepted"
-            } else {
-                "single correction attempt accepted"
-            }
-            .to_string(),
+            "single correction attempt accepted".to_string(),
             None,
         )
         .await?;
@@ -2196,9 +2103,6 @@ LIMIT 1
             .await?
             .map(|row| binding_from_row(&row))
             .transpose()?;
-        if host_legacy_followup {
-            check_legacy_attempt_binding(binding.as_ref(), next.attempt_id)?;
-        }
         transaction.commit().await?;
         Ok((next, binding))
     }
@@ -2820,7 +2724,8 @@ LIMIT 1
             transaction.commit().await?;
             return Ok(false);
         }
-        let workspace_id = assignment_workspace_id_tx(&mut transaction, assignment_id).await?;
+        let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
+        let workspace_id = assignment.workspace_id;
         let now = comparison_now();
         let active_operation = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(
@@ -3082,26 +2987,30 @@ LIMIT 1
         capsule_dir: &Path,
         page: &mut Vec<(PathBuf, String, bool)>,
     ) -> StoreResult<()> {
-        let published_ids = page.iter().filter_map(|(_, stem, is_stage)|
-            (!is_stage).then_some(stem)).collect::<Vec<_>>();
-        let committed = if published_ids.is_empty() {
-            HashSet::new()
-        } else {
-            // Committed copies are immutable and their reads compare exact
-            // sidecar bytes. Batch only the healthy-path membership lookup.
-            sqlx::query_scalar::<_, String>(
-                "SELECT assignment_id FROM assignments
-                 WHERE assignment_id IN (SELECT value FROM json_each(?))
-                 AND CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.task_capsule') END IS NOT NULL",
-            )
-            .bind(encode(&published_ids)?)
-            .fetch_all(&self.pool)
-            .await?
-            .into_iter()
-            .collect()
-        };
+        let ids = page.iter().map(|(_, stem, _)| stem).collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Unsupported records are never recovery candidates. Preserve their
+        // sidecars without interpreting or moving them, including staged bytes.
+        let rows = sqlx::query_as::<_, (String, bool, bool)>(
+            "SELECT assignment_id,
+                    CASE WHEN json_valid(body_json)
+                         THEN coalesce(json_extract(body_json, '$.assignment_record_version') = ?, 0)
+                         ELSE 0 END,
+                    CASE WHEN json_valid(body_json)
+                         THEN json_extract(body_json, '$.task_capsule') IS NOT NULL
+                         ELSE 0 END
+             FROM assignments WHERE assignment_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(ASSIGNMENT_RECORD_VERSION)
+        .bind(encode(&ids)?)
+        .fetch_all(&self.pool)
+        .await?;
+        let state = rows.into_iter().map(|(id, supported, attached)| (id, (supported, attached)))
+            .collect::<HashMap<_, _>>();
         for (path, stem, is_stage) in page.drain(..) {
-            if !is_stage && committed.contains(&stem) {
+            if state.get(&stem).is_some_and(|&(supported, attached)| !supported || (!is_stage && attached)) {
                 continue;
             }
             let lease_path = capsule_dir.join(format!("{stem}.lock"));
@@ -3454,6 +3363,7 @@ impl LocalAgentTaskStore {
         if !retained_terminal_exists_tx(&mut transaction, attempt_id, Some(turn_id)).await? {
             return Err(StoreError::CorruptData("terminal validation settlement has no retained event".into()));
         }
+        load_assignment_tx(&mut transaction, assignment_id).await?;
         let now = comparison_now();
         if active_validation_leases_tx(&mut transaction, attempt_id, now).await? != 0 {
             transaction.commit().await?;
@@ -3474,6 +3384,7 @@ impl LocalAgentTaskStore {
             "SELECT p.* FROM pending_terminal_outcomes p
              JOIN assignments a USING (assignment_id)
              WHERE a.root_session_id = ? AND p.acknowledged = 0
+               AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END
                AND NOT EXISTS (
                    SELECT 1 FROM pending_terminal_outcomes newer
                    WHERE newer.attempt_id = p.attempt_id AND newer.sequence > p.sequence
@@ -3481,6 +3392,7 @@ impl LocalAgentTaskStore {
              ORDER BY p.sequence",
         )
         .bind(root)
+        .bind(ASSIGNMENT_RECORD_VERSION)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -3510,6 +3422,7 @@ impl LocalAgentTaskStore {
             "SELECT p.* FROM pending_terminal_outcomes p
              JOIN assignments a USING (assignment_id)
              WHERE a.root_session_id = ? AND p.acknowledged = 0
+               AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END
                AND p.sequence > ? AND p.sequence <= ?
                AND NOT EXISTS (
                    SELECT 1 FROM pending_terminal_outcomes newer
@@ -3519,6 +3432,7 @@ impl LocalAgentTaskStore {
              LIMIT ?",
         )
         .bind(root)
+        .bind(ASSIGNMENT_RECORD_VERSION)
         .bind(after_sequence)
         .bind(through_sequence)
         .bind(PENDING_TERMINAL_OUTCOME_PAGE_SIZE)
@@ -3555,9 +3469,14 @@ impl LocalAgentTaskStore {
     }
 
     pub async fn acknowledge_terminal_outcome(&self, attempt: AttemptId, turn_id: &str) -> StoreResult<()> {
-        sqlx::query("UPDATE pending_terminal_outcomes SET acknowledged = 1 WHERE attempt_id = ? AND turn_id = ?")
+        sqlx::query(
+            "UPDATE pending_terminal_outcomes SET acknowledged = 1 WHERE attempt_id = ? AND turn_id = ?
+             AND EXISTS (SELECT 1 FROM assignments a WHERE a.assignment_id = pending_terminal_outcomes.assignment_id
+                         AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END)",
+        )
             .bind(attempt.to_string())
             .bind(turn_id)
+            .bind(ASSIGNMENT_RECORD_VERSION)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -3606,8 +3525,8 @@ impl LocalAgentTaskStore {
         &self,
         root: &str,
     ) -> StoreResult<Vec<(AssignmentId, Option<String>)>> {
-        let rows = sqlx::query("SELECT a.assignment_id, b.launch_owner FROM assignments a JOIN attempts t USING (assignment_id) LEFT JOIN agent_task_bindings b USING (assignment_id) WHERE a.root_session_id = ? AND t.state = ? AND t.ordinal = (SELECT MAX(current.ordinal) FROM attempts current WHERE current.assignment_id = a.assignment_id) AND b.thread_id IS NULL")
-            .bind(root).bind(encode(&AttemptState::Active)?).fetch_all(&self.pool).await?;
+        let rows = sqlx::query("SELECT a.assignment_id, b.launch_owner FROM assignments a JOIN attempts t USING (assignment_id) LEFT JOIN agent_task_bindings b USING (assignment_id) WHERE a.root_session_id = ? AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END AND t.state = ? AND t.ordinal = (SELECT MAX(current.ordinal) FROM attempts current WHERE current.assignment_id = a.assignment_id) AND b.thread_id IS NULL")
+            .bind(root).bind(ASSIGNMENT_RECORD_VERSION).bind(encode(&AttemptState::Active)?).fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|row| {
                 Ok((
@@ -4089,25 +4008,7 @@ impl LocalAgentTaskStore {
     ) -> TaskStoreFuture<'_, AgentReceipt> {
         Box::pin(async move {
             let result = self
-                .submit_agent_receipt_impl(attempt_id, receipt, false, None)
-                .await;
-            if result.is_ok() {
-                self.notify_wake_waiters();
-            }
-            result
-        })
-    }
-
-    /// Persist an observed plain-message child outcome without treating its prose as proof.
-    /// Explicit typed assignments must still submit and satisfy their receipt contract.
-    pub fn record_legacy_agent_outcome(
-        &self,
-        attempt_id: AttemptId,
-        receipt: ReceiptDraft,
-    ) -> TaskStoreFuture<'_, AgentReceipt> {
-        Box::pin(async move {
-            let result = self
-                .submit_agent_receipt_impl(attempt_id, receipt, true, None)
+                .submit_agent_receipt_impl(attempt_id, receipt, None)
                 .await;
             if result.is_ok() {
                 self.notify_wake_waiters();
@@ -4137,42 +4038,12 @@ impl LocalAgentTaskStore {
     ) -> TaskStoreFuture<'_, (Attempt, Option<AgentTaskBinding>)> {
         Box::pin(async move {
             let result = self
-                .amend_agent_task_impl(actor, assignment_id, amendment, false)
+                .amend_agent_task_impl(actor, assignment_id, amendment)
                 .await;
             if result.is_ok() {
                 self.notify_wake_waiters();
             }
             result
-        })
-    }
-
-    /// Reuse an active ordinary attempt or start a fresh one for a subsequent model turn.
-    /// This host operation cannot amend an explicit typed contract.
-    pub fn begin_legacy_agent_turn(
-        &self,
-        assignment_id: AssignmentId,
-    ) -> TaskStoreFuture<'_, AgentTaskBinding> {
-        Box::pin(async move {
-            let result = self
-                .amend_agent_task_impl(
-                    TaskActor::Root,
-                    assignment_id,
-                    AttemptAmendment {
-                        source_manifest: None,
-                        reason: "plain-message follow-up turn".to_string(),
-                        objective: None,
-                        acceptance_criteria: None,
-                        stop_condition: None,
-                    },
-                    true,
-                )
-                .await;
-            if result.is_ok() {
-                self.notify_wake_waiters();
-            }
-            result.map(|(_, binding)| {
-                binding.expect("legacy attempt binding validated before success")
-            })
         })
     }
 
@@ -4537,7 +4408,8 @@ async fn validation_context(
     attempt_id: AttemptId,
 ) -> StoreResult<ValidationContext> {
     let row = sqlx::query(
-        "SELECT assignments.body_json, assignment_repositories.canonical_root,
+        "SELECT assignments.body_json, assignments.assignment_id, assignments.root_session_id,
+                assignment_repositories.canonical_root,
                 assignment_repositories.repository_id, assignment_repositories.workspace_id
          FROM attempts
          JOIN assignments USING (assignment_id)
@@ -4548,9 +4420,13 @@ async fn validation_context(
     .fetch_optional(pool)
     .await?
     .ok_or(StoreError::AttemptNotFound(attempt_id))?;
-    let mut assignment: Assignment = decode(&row.get::<String, _>("body_json"))?;
-    assignment.repository_id = row.get("repository_id");
-    assignment.workspace_id = row.get("workspace_id");
+    let assignment = reconcile_assignment_binding(
+        decode_assignment(&row.get::<String, _>("body_json"))?,
+        parse_persisted_id(&row.get::<String, _>("assignment_id"), "assignments.assignment_id")?,
+        &row.get::<String, _>("root_session_id"),
+        row.get("repository_id"),
+        row.get("workspace_id"),
+    )?;
     Ok(ValidationContext {
         assignment,
         repo_root: PathBuf::from(row.get::<String, _>("canonical_root")),
@@ -4713,8 +4589,13 @@ async fn lock_attempt_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     attempt_id: AttemptId,
 ) -> StoreResult<()> {
-    let result = sqlx::query("UPDATE attempts SET state = state WHERE attempt_id = ?")
+    let result = sqlx::query(
+        "UPDATE attempts SET state = state WHERE attempt_id = ?
+         AND EXISTS (SELECT 1 FROM assignments a WHERE a.assignment_id = attempts.assignment_id
+                     AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END)",
+    )
         .bind(attempt_id.to_string())
+        .bind(ASSIGNMENT_RECORD_VERSION)
         .execute(&mut **transaction)
         .await?;
     if result.rows_affected() == 0 {
@@ -4806,8 +4687,13 @@ async fn lock_assignment_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
 ) -> StoreResult<()> {
-    let result = sqlx::query("UPDATE attempts SET state = state WHERE assignment_id = ?")
+    let result = sqlx::query(
+        "UPDATE attempts SET state = state WHERE assignment_id = ?
+         AND EXISTS (SELECT 1 FROM assignments a WHERE a.assignment_id = attempts.assignment_id
+                     AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END)",
+    )
         .bind(assignment_id.to_string())
+        .bind(ASSIGNMENT_RECORD_VERSION)
         .execute(&mut **transaction)
         .await?;
     if result.rows_affected() == 0 {
@@ -4825,7 +4711,7 @@ async fn load_assignment_tx(
         .fetch_optional(&mut **transaction)
         .await?
         .ok_or(StoreError::AssignmentNotFound(assignment_id))?;
-    let assignment: Assignment = decode(row.get::<String, _>("body_json").as_str())?;
+    let assignment = decode_assignment(row.get::<String, _>("body_json").as_str())?;
     reconcile_assignment_binding(
         assignment,
         assignment_id,
@@ -4836,7 +4722,7 @@ async fn load_assignment_tx(
 }
 
 fn reconcile_assignment_binding(
-    mut assignment: Assignment,
+    assignment: Assignment,
     assignment_id: AssignmentId,
     root_session_id: &str,
     bound_repository_id: Option<String>,
@@ -4852,26 +4738,21 @@ fn reconcile_assignment_binding(
             "assignment root session does not match {assignment_id}"
         )));
     }
-    if let Some(bound_repository_id) = bound_repository_id {
-        let legacy_body_identity = bound_workspace_id
-            .as_deref()
-            .is_some_and(|workspace_id| assignment.repository_id == workspace_id);
-        if assignment.repository_id.is_empty() || legacy_body_identity {
-            assignment.repository_id = bound_repository_id;
-        } else if assignment.repository_id != bound_repository_id {
-            return Err(StoreError::CorruptData(format!(
-                "assignment repository identity does not match {assignment_id}"
-            )));
-        }
+    let Some(bound_repository_id) = bound_repository_id else {
+        return Err(StoreError::RepositoryBindingMissing(assignment_id));
+    };
+    if assignment.repository_id != bound_repository_id || assignment.repository_id.is_empty() {
+        return Err(StoreError::CorruptData(format!(
+            "assignment repository identity does not match {assignment_id}"
+        )));
     }
-    if let Some(bound_workspace_id) = bound_workspace_id {
-        if assignment.workspace_id.is_empty() {
-            assignment.workspace_id = bound_workspace_id;
-        } else if assignment.workspace_id != bound_workspace_id {
-            return Err(StoreError::CorruptData(format!(
-                "assignment workspace identity does not match {assignment_id}"
-            )));
-        }
+    let Some(bound_workspace_id) = bound_workspace_id else {
+        return Err(StoreError::RepositoryBindingMissing(assignment_id));
+    };
+    if assignment.workspace_id != bound_workspace_id || assignment.workspace_id.is_empty() {
+        return Err(StoreError::CorruptData(format!(
+            "assignment workspace identity does not match {assignment_id}"
+        )));
     }
     Ok(assignment)
 }
@@ -4980,111 +4861,6 @@ async fn ensure_task_workspace_tx(
     Ok(())
 }
 
-async fn upgrade_legacy_repository_bindings(pool: &SqlitePool) -> StoreResult<()> {
-    let rows = sqlx::query(
-        "SELECT assignment_id, repository_id, workspace_id, canonical_root
-         FROM assignment_repositories
-         WHERE repository_id = workspace_id
-         ORDER BY assignment_id",
-    )
-    .fetch_all(pool)
-    .await?;
-    // Non-Git roots legitimately retain repository_id == workspace_id. Resolve
-    // each distinct root once per open, not once per historical assignment.
-    let mut identities = std::collections::HashMap::new();
-    for row in rows {
-        let assignment_id = row.get::<String, _>("assignment_id");
-        let legacy_repository_id = row.get::<String, _>("repository_id");
-        let workspace_id = row.get::<String, _>("workspace_id");
-        let canonical_root = row.get::<String, _>("canonical_root");
-        if !identities.contains_key(&canonical_root) {
-            let identity = match repository_identity_async(Path::new(&canonical_root)).await {
-                Ok(repository) => Some(repository),
-                Err(StoreError::InvalidScope(_)) => None,
-                Err(error) => return Err(error),
-            };
-            identities.insert(canonical_root.clone(), identity);
-        }
-        let Some(repository) = identities.get(&canonical_root).and_then(Option::as_ref) else {
-            continue;
-        };
-        if repository.workspace_id != workspace_id {
-            if crate::scope::is_legacy_workspace_id(&repository.canonical_root, &workspace_id) {
-                // Folded identities may have merged case-sensitive checkouts.
-                // Preserve these historical bindings without authorizing reuse.
-                continue;
-            }
-            return Err(StoreError::CorruptData(format!(
-                "legacy workspace identity does not match assignment {assignment_id}"
-            )));
-        }
-        if repository.id == legacy_repository_id {
-            continue;
-        }
-        let now = Utc::now();
-        let mut transaction = pool.begin().await?;
-        let binding_update = sqlx::query(
-            "UPDATE assignment_repositories
-             SET repository_id = ?
-             WHERE assignment_id = ? AND repository_id = ? AND workspace_id = ?",
-        )
-        .bind(&repository.id)
-        .bind(&assignment_id)
-        .bind(&legacy_repository_id)
-        .bind(&workspace_id)
-        .execute(&mut *transaction)
-        .await?;
-        if binding_update.rows_affected() != 1 {
-            let current: Option<(String, String, String)> = sqlx::query_as(
-                "SELECT repository_id, workspace_id, canonical_root FROM assignment_repositories WHERE assignment_id = ?",
-            )
-            .bind(&assignment_id)
-            .fetch_optional(&mut *transaction)
-            .await?;
-            if current
-                != Some((
-                    repository.id.clone(),
-                    workspace_id.clone(),
-                    canonical_root.clone(),
-                ))
-            {
-                return Err(StoreError::CorruptData(format!(
-                    "legacy repository binding changed during upgrade for assignment {assignment_id}"
-                )));
-            }
-        }
-        sqlx::query(
-            "UPDATE workspace_repositories
-             SET repository_id = ?, updated_at = ?
-             WHERE workspace_id = ? AND repository_id = ?",
-        )
-        .bind(&repository.id)
-        .bind(encode(&now)?)
-        .bind(&workspace_id)
-        .bind(&legacy_repository_id)
-        .execute(&mut *transaction)
-        .await?;
-        let workspace_repository_id = sqlx::query_scalar::<_, String>(
-            "SELECT repository_id FROM workspace_repositories WHERE workspace_id = ?",
-        )
-        .bind(&workspace_id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or_else(|| {
-            StoreError::CorruptData(format!(
-                "legacy workspace binding is missing for assignment {assignment_id}"
-            ))
-        })?;
-        if workspace_repository_id != repository.id {
-            return Err(StoreError::CorruptData(format!(
-                "legacy workspace lineage does not match assignment {assignment_id}"
-            )));
-        }
-        transaction.commit().await?;
-    }
-    Ok(())
-}
-
 /// Receipt bodies are evidence only when they agree with their relational seal.
 async fn load_receipt_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -5149,53 +4925,6 @@ async fn load_receipt_tx(
     Ok(Some((receipt, body)))
 }
 
-/// Read compatibility for an already committed capsule, never fresh dispatch
-/// authority. The legacy body and capsule keep their original identities while
-/// the relational binding carries the upgraded lineage for this same workspace.
-async fn matches_legacy_capsule_repository_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    assignment: &Assignment,
-    capsule: &TaskCapsuleV1,
-    manifest: &crate::SourceManifest,
-) -> StoreResult<bool> {
-    if assignment.workspace_id.is_empty()
-        || manifest.repository_id != assignment.workspace_id
-        || manifest.workspace_id != assignment.workspace_id
-    {
-        return Ok(false);
-    }
-    let Some(payload) = assignment.task_capsule.as_deref() else {
-        return Ok(false);
-    };
-    let body = sqlx::query_scalar::<_, String>(
-        "SELECT a.body_json FROM assignments a
-         JOIN assignment_repositories ar ON ar.assignment_id = a.assignment_id
-         JOIN workspace_repositories wr ON wr.workspace_id = ar.workspace_id
-             AND wr.repository_id = ar.repository_id AND wr.canonical_root = ar.canonical_root
-         WHERE a.assignment_id = ? AND a.root_session_id = ?
-             AND ar.repository_id = ? AND ar.workspace_id = ?",
-    )
-    .bind(assignment.assignment_id.to_string())
-    .bind(&assignment.root_session_id)
-    .bind(&assignment.repository_id)
-    .bind(&assignment.workspace_id)
-    .fetch_optional(&mut **transaction)
-    .await?;
-    let Some(body) = body else {
-        return Ok(false);
-    };
-    let original: Assignment = decode(&body)?;
-    if original.assignment_id != assignment.assignment_id
-        || original.root_session_id != assignment.root_session_id
-        || original.repository_id != manifest.repository_id
-        || original.workspace_id != manifest.workspace_id
-        || original.task_capsule.as_deref() != Some(payload)
-    {
-        return Ok(false);
-    }
-    Ok(decode::<TaskCapsuleV1>(payload)? == *capsule)
-}
-
 async fn validate_capsule_contract_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment: &Assignment,
@@ -5223,9 +4952,7 @@ async fn validate_capsule_contract_tx(
     }
     if let Some(manifest) = &capsule.source_manifest {
         manifest.verify()?;
-        let repository_matches = manifest.repository_id == assignment.repository_id
-            || matches_legacy_capsule_repository_tx(transaction, assignment, capsule, manifest).await?;
-        if !repository_matches || manifest.workspace_id != assignment.workspace_id
+        if manifest.repository_id != assignment.repository_id || manifest.workspace_id != assignment.workspace_id
             || capsule.workspace_manifest_hash != manifest.sha256 || capsule.source_manifest_error.is_some()
             || (!assignment.write_scope.is_empty() && manifest.scopes != assignment.write_scope)
         {
@@ -5281,8 +5008,13 @@ async fn load_attempt_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     attempt_id: AttemptId,
 ) -> StoreResult<Attempt> {
-    let row = sqlx::query("SELECT assignment_id, ordinal, amendment_json, state, created_at, sealed_at FROM attempts WHERE attempt_id = ?")
+    let row = sqlx::query(
+        "SELECT assignment_id, ordinal, amendment_json, state, attempts.created_at, sealed_at
+         FROM attempts JOIN assignments a USING (assignment_id)
+         WHERE attempt_id = ? AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END",
+    )
         .bind(attempt_id.to_string())
+        .bind(ASSIGNMENT_RECORD_VERSION)
         .fetch_optional(&mut **transaction)
         .await?
         .ok_or(StoreError::AttemptNotFound(attempt_id))?;
@@ -5293,8 +5025,14 @@ async fn load_current_attempt_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
 ) -> StoreResult<Attempt> {
-    let Some(row) = sqlx::query("SELECT attempt_id, assignment_id, ordinal, amendment_json, state, created_at, sealed_at FROM attempts WHERE assignment_id = ? ORDER BY ordinal DESC LIMIT 1")
+    let Some(row) = sqlx::query(
+        "SELECT attempt_id, assignment_id, ordinal, amendment_json, state,
+                attempts.created_at, sealed_at FROM attempts JOIN assignments a USING (assignment_id)
+         WHERE assignment_id = ? AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END
+         ORDER BY ordinal DESC LIMIT 1",
+    )
         .bind(assignment_id.to_string())
+        .bind(ASSIGNMENT_RECORD_VERSION)
         .fetch_optional(&mut **transaction)
         .await?
     else {
@@ -5309,9 +5047,11 @@ async fn classify_missing_current_attempt_tx(
     assignment_id: AssignmentId,
 ) -> StoreResult<StoreError> {
     let exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM assignments WHERE assignment_id = ?)",
+        "SELECT EXISTS(SELECT 1 FROM assignments a WHERE assignment_id = ?
+                       AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END)",
     )
     .bind(assignment_id.to_string())
+    .bind(ASSIGNMENT_RECORD_VERSION)
     .fetch_one(&mut **transaction)
     .await?;
     Ok(if exists {
@@ -5394,7 +5134,7 @@ async fn dependency_reaches_tx(
                 .fetch_optional(&mut **transaction)
                 .await?;
                 let dependencies = match json {
-                    Some(json) => decode::<Assignment>(&json)?.dependencies,
+                    Some(json) => decode_assignment(&json)?.dependencies,
                     None => Vec::new(),
                 };
                 entry.insert(dependencies)
@@ -5648,9 +5388,7 @@ async fn validate_direct_dependencies_tx(
             });
             continue;
         }
-        if dependency_assignment.admission_origin == crate::AssignmentAdmissionOrigin::Typed
-            && !receipt.completes_current_contract(&dependency_assignment, &dependency_attempt)
-        {
+        if !receipt.completes_current_contract(&dependency_assignment, &dependency_attempt) {
             blockers.push(DependencyBlocker {
                 assignment_id: *dependency,
                 state: DependencyState::Blocked,
@@ -5960,14 +5698,15 @@ fn canonicalize_architecture_contract(
         };
         let criteria = &contract.acceptance_criteria;
         if contract.write_scope.is_empty()
-            || contract.prohibited_changes.iter().any(|p| matches!(p, crate::WriteProhibition::Legacy(_)))
-            || !criteria.iter().any(|criterion| criterion.evidence_policy.as_ref()
-                .is_some_and(|policy| policy.kind == Kind::SourceInspection))
-            || criteria.iter().any(|criterion| criterion.evidence_policy.as_ref()
-                .is_none_or(|policy| !(allowed(policy) || policy.kind == Kind::ReportOnly)))
-            || contract.required_evidence.iter().any(|required| !criteria.iter().any(|criterion|
-                criterion.evidence_policy.as_ref().is_some_and(|policy| allowed(policy)
-                    && policy.required_evidence.as_ref() == Some(required))))
+            || !criteria.iter().any(|criterion| criterion.evidence_policy.kind == Kind::SourceInspection)
+            || criteria.iter().any(|criterion| {
+                let policy = &criterion.evidence_policy;
+                !(allowed(policy) || policy.kind == Kind::ReportOnly)
+            })
+            || contract.required_evidence.iter().any(|required| !criteria.iter().any(|criterion| {
+                let policy = &criterion.evidence_policy;
+                allowed(policy) && policy.required_evidence.as_ref() == Some(required)
+            }))
         {
             return Err(StoreError::InvalidAssignment(
                 "architecture contract must project to a writable Worker's scope and evidence policies".into(),
@@ -6286,6 +6025,9 @@ pub(crate) async fn heartbeat_typed_workspace_actor_tx(
                  )
                  AND assignments.root_session_id = ?
                  AND repositories.workspace_id = ?
+                 AND CASE WHEN json_valid(assignments.body_json)
+                          THEN json_extract(assignments.body_json, '$.assignment_record_version') = ?
+                          ELSE 0 END
            )",
     )
     .bind(encode(&lease_expires_at)?)
@@ -6306,6 +6048,7 @@ pub(crate) async fn heartbeat_typed_workspace_actor_tx(
     .bind(encode(&AttemptState::Active)?)
     .bind(&binding.root_session_id)
     .bind(workspace_id)
+    .bind(ASSIGNMENT_RECORD_VERSION)
     .execute(&mut **transaction)
     .await?;
     Ok(updated.rows_affected() == 1)
@@ -6330,6 +6073,7 @@ async fn selective_admission_tx(
          LEFT JOIN agent_task_bindings bindings ON bindings.assignment_id = assignments.assignment_id
          WHERE repositories.repository_id = ?
            AND assignments.root_session_id = ?
+           AND CASE WHEN json_valid(assignments.body_json) THEN json_extract(assignments.body_json, '$.assignment_record_version') = ? ELSE 0 END
            AND attempts.state = ? AND attempts.sealed_at IS NULL
            AND attempts.ordinal = (
                SELECT MAX(current.ordinal)
@@ -6340,6 +6084,7 @@ async fn selective_admission_tx(
     )
     .bind(&assignment.repository_id)
     .bind(&assignment.root_session_id)
+    .bind(ASSIGNMENT_RECORD_VERSION)
     .bind(encode(&AttemptState::Active)?)
     .fetch_all(&mut **transaction)
     .await?;
@@ -6352,7 +6097,7 @@ async fn selective_admission_tx(
     let mut overlaps = AdmissionOverlapSummary::default();
     let mut conflicting_writer_count = 0_u32;
     for row in rows {
-        let existing: Assignment = decode(row.get::<String, _>("body_json").as_str())?;
+        let existing = decode_assignment(row.get::<String, _>("body_json").as_str())?;
         let read_overlaps = existing.read_scope.iter().any(|existing_scope| {
             assignment
                 .read_scope
@@ -6472,35 +6217,6 @@ async fn transition_attempt_to_needs_main_tx(
         ));
     }
     finish_task_actor(transaction, attempt.assignment_id).await
-}
-
-pub(crate) async fn legacy_attempt_binding_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    assignment_id: AssignmentId,
-    attempt_id: AttemptId,
-) -> Result<AgentTaskBinding, StoreError> {
-    let binding = sqlx::query("SELECT assignment_id, attempt_id, root_session_id, agent_path, task_name, thread_id, bound_at, updated_at FROM agent_task_bindings WHERE assignment_id = ?")
-        .bind(assignment_id.to_string())
-        .fetch_optional(&mut **transaction)
-        .await?
-        .map(|row| binding_from_row(&row))
-        .transpose()?;
-    check_legacy_attempt_binding(binding.as_ref(), attempt_id)?;
-    binding.ok_or_else(missing_legacy_attempt_binding)
-}
-
-fn check_legacy_attempt_binding(
-    binding: Option<&AgentTaskBinding>,
-    attempt_id: AttemptId,
-) -> Result<(), StoreError> {
-    if binding.is_none_or(|binding| binding.attempt_id != attempt_id) {
-        return Err(missing_legacy_attempt_binding());
-    }
-    Ok(())
-}
-
-fn missing_legacy_attempt_binding() -> StoreError {
-    StoreError::CorruptData("plain-message follow-up lost its durable binding".to_string())
 }
 
 fn binding_from_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<AgentTaskBinding> {
@@ -7049,6 +6765,32 @@ where
 
 fn hash_bytes(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+// The version is storage-only. Keep the assignment in the same JSON object
+// so the existing capsule slot and SQL indexes retain their layout.
+#[derive(Serialize)]
+struct StoredAssignment<A> {
+    assignment_record_version: i64,
+    #[serde(flatten)]
+    assignment: A,
+}
+
+fn decode_assignment(body: &str) -> StoreResult<Assignment> {
+    #[derive(serde::Deserialize)]
+    struct AssignmentRecord {
+        assignment_record_version: i64,
+        // Decode the version and fields separately. A flattened strict
+        // Assignment would mix incompatible serde deserialization attributes.
+        #[serde(flatten)]
+        assignment: serde_json::Map<String, serde_json::Value>,
+    }
+
+    let stored: AssignmentRecord = decode(body)?;
+    if stored.assignment_record_version != ASSIGNMENT_RECORD_VERSION {
+        return Err(StoreError::CorruptData("unsupported assignment record version".into()));
+    }
+    Ok(serde_json::from_value(serde_json::Value::Object(stored.assignment))?)
 }
 
 fn encode<T: Serialize + ?Sized>(value: &T) -> StoreResult<String> {

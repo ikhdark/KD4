@@ -21,7 +21,6 @@ export type {
   ThreadItem,
   UnknownThreadItem,
   AgentMessageItem,
-  PlanItem,
   ReasoningItem,
   ContextCompactionItem,
   CommandExecutionItem,
@@ -55,8 +54,6 @@ export type { CodexOptions } from "./codexOptions";
 export type {
   ThreadOptions,
   ApprovalMode,
-  SandboxMode,
   ModelReasoningEffort,
-  WebSearchMode,
 } from "./threadOptions";
 export type { TurnOptions } from "./turnOptions";

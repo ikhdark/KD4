@@ -1,7 +1,6 @@
 use super::config_errors::ConfigLoadResultExt;
 use super::AbsolutePathBuf;
 use super::AnalyticsEventsClient;
-use super::AppInfo;
 use super::AppSummary;
 use super::AppTemplateSummary;
 use super::AppTemplateUnavailableReason;
@@ -13,15 +12,12 @@ use super::Config;
 use super::ConfigManager;
 use super::CorePluginInstallError;
 use super::CorePluginUninstallError;
-use super::Feature;
 use super::HashMap;
 use super::HashSet;
 use super::JSONRPCErrorError;
 use super::MarketplaceError;
 use super::MarketplaceInterface;
 use super::MarketplacePluginSource;
-use super::McpServerOauthLoginCompletedNotification;
-use super::OutgoingMessageSender;
 use super::Path;
 use super::PathBuf;
 use super::PluginDetail;
@@ -71,13 +67,9 @@ use super::RemoteMarketplaceSource;
 use super::RemotePluginCatalogError;
 use super::RemotePluginServiceConfig;
 use super::Result;
-use super::ServerNotification;
 use super::SkillSummary;
 use super::ThreadManager;
 use super::connectors;
-use super::load_plugin_apps;
-use super::load_plugin_mcp_servers;
-use super::resolve_oauth_scopes;
 use super::warn;
 use super::workspace_codex_plugins_enabled;
 use super::workspace_settings;
@@ -91,7 +83,6 @@ use codex_app_server_protocol_types::PluginRemoteErrorReason;
 use codex_app_server_protocol_types::PluginSharePrincipalRole;
 use codex_app_server_protocol_types::PluginShareTargetRole;
 use codex_app_server_protocol_types::RemoteMarketplaceLoadErrorInfo;
-use codex_config::types::McpServerConfig;
 use codex_core_plugins::OPENAI_CURATED_MARKETPLACE_NAME;
 use codex_core_plugins::PluginListBackgroundTaskOptions;
 use codex_core_plugins::PluginMarketplaceScope;
@@ -107,17 +98,8 @@ use codex_core_plugins::remote::RemoteMarketplaceLoadFailure;
 use codex_core_plugins::remote::is_valid_remote_plugin_id;
 use codex_core_plugins::remote::validate_remote_plugin_id;
 use codex_core_plugins::remote_bundle::RemotePluginBundleInstallError;
-use codex_mcp::McpOAuthLoginSupport;
-use codex_mcp::oauth_login_support_with_http_client;
-use codex_mcp::should_retry_without_scopes;
 use codex_plugin::PluginId;
 use codex_plugin::PluginTelemetryMetadata;
-use codex_protocol::auth::AuthMode as DomainAuthMode;
-use codex_rmcp_client::perform_oauth_login_silent_with_http_client;
-use futures::StreamExt;
-
-const PLUGIN_OAUTH_DISCOVERY_CONCURRENCY: usize = 8;
-/// Serializes plugin MCP OAuth logins that share the configured callback port.
 
 async fn join_plugin_listing_reads<L, R, E>(
     local: impl std::future::Future<Output = Result<L, E>>,
@@ -133,7 +115,6 @@ async fn join_plugin_listing_reads<L, R, E>(
 pub(crate) struct PluginRequestProcessor {
     auth_manager: Arc<AuthManager>,
     thread_manager: Arc<ThreadManager>,
-    outgoing: Arc<OutgoingMessageSender>,
     analytics_events_client: AnalyticsEventsClient,
     config_manager: ConfigManager,
     workspace_settings_cache: Arc<workspace_settings::WorkspaceSettingsCache>,
@@ -346,28 +327,16 @@ async fn hydrate_remote_plugin_local_versions(
     Ok(())
 }
 
-fn remote_installed_plugin_visible_marketplaces(config: &Config) -> Vec<&'static str> {
-    let mut marketplaces = Vec::new();
-    if !config.features.enabled(Feature::Plugins) {
-        return marketplaces;
-    }
-    if config.features.enabled(Feature::RemotePlugin) {
-        marketplaces.push(REMOTE_GLOBAL_MARKETPLACE_NAME);
-        marketplaces.push(REMOTE_CREATED_BY_ME_MARKETPLACE_NAME);
-    }
-    marketplaces.push(REMOTE_WORKSPACE_MARKETPLACE_NAME);
-    if config.features.enabled(Feature::PluginSharing) {
-        marketplaces.push(REMOTE_WORKSPACE_SHARED_WITH_ME_MARKETPLACE_NAME);
-        marketplaces.push(REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME);
-        marketplaces.push(REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME);
-    }
-    marketplaces
-}
+const REMOTE_INSTALLED_PLUGIN_MARKETPLACES: &[&str] = &[
+    REMOTE_GLOBAL_MARKETPLACE_NAME,
+    REMOTE_CREATED_BY_ME_MARKETPLACE_NAME,
+    REMOTE_WORKSPACE_MARKETPLACE_NAME,
+    REMOTE_WORKSPACE_SHARED_WITH_ME_MARKETPLACE_NAME,
+    REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME,
+    REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME,
+];
 
-fn filter_openai_curated_installed_conflicts(
-    marketplaces: &mut Vec<PluginMarketplaceEntry>,
-    prefer_remote_curated_conflicts: bool,
-) {
+fn filter_openai_curated_installed_conflicts(marketplaces: &mut Vec<PluginMarketplaceEntry>) {
     let local_installed_plugin_names = marketplaces
         .iter()
         .filter(|marketplace| is_openai_curated_marketplace_name(&marketplace.name))
@@ -387,11 +356,7 @@ fn filter_openai_curated_installed_conflicts(
     }
 
     for marketplace in marketplaces.iter_mut() {
-        if prefer_remote_curated_conflicts {
-            if !is_openai_curated_marketplace_name(&marketplace.name) {
-                continue;
-            }
-        } else if marketplace.name != REMOTE_GLOBAL_MARKETPLACE_NAME {
+        if !is_openai_curated_marketplace_name(&marketplace.name) {
             continue;
         }
         marketplace
@@ -546,7 +511,6 @@ impl PluginRequestProcessor {
     pub(crate) fn new(
         auth_manager: Arc<AuthManager>,
         thread_manager: Arc<ThreadManager>,
-        outgoing: Arc<OutgoingMessageSender>,
         analytics_events_client: AnalyticsEventsClient,
         config_manager: ConfigManager,
         workspace_settings_cache: Arc<workspace_settings::WorkspaceSettingsCache>,
@@ -554,7 +518,6 @@ impl PluginRequestProcessor {
         Self {
             auth_manager,
             thread_manager,
-            outgoing,
             analytics_events_client,
             config_manager,
             workspace_settings_cache,
@@ -788,19 +751,13 @@ impl PluginRequestProcessor {
         } else {
             (Vec::new(), Vec::new())
         };
-        let global_plugins_enabled = config.features.enabled(Feature::Plugins);
-        let include_vertical = global_plugins_enabled
-            && marketplace_kinds.contains(&PluginListMarketplaceKind::Vertical);
+        let include_vertical = marketplace_kinds.contains(&PluginListMarketplaceKind::Vertical);
         let empty_response = || PluginListResponse {
             marketplaces: Vec::new(),
             marketplace_load_errors: Vec::new(),
             remote_marketplace_load_errors: Vec::new(),
             featured_plugin_ids: Vec::new(),
         };
-        if !global_plugins_enabled && !scopes.iter().any(|scope| scope.config.plugins_enabled)
-            && scope_load_errors.is_empty() {
-            return Ok(empty_response());
-        }
         let auth = self.auth_manager.auth().await;
         if !workspace_codex_plugins_enabled(
             &config,
@@ -811,19 +768,15 @@ impl PluginRequestProcessor {
         {
             return Ok(empty_response());
         }
-        let auth_mode = auth.as_ref().map(CodexAuth::api_auth_mode);
+        let auth_mode = auth.as_ref().map(CodexAuth::auth_mode);
         plugins_manager.set_auth_mode(auth_mode);
         let plugins_input = config.plugins_config_input();
-        let include_shared_with_me = global_plugins_enabled &&
-            marketplace_kinds.contains(&PluginListMarketplaceKind::SharedWithMe);
-        let include_created_by_me_remote = global_plugins_enabled && marketplace_kinds
-            .contains(&PluginListMarketplaceKind::CreatedByMeRemote)
-            && config.features.enabled(Feature::RemotePlugin);
-        let include_global_remote = global_plugins_enabled
-            && (!explicit_marketplace_kinds || include_vertical)
-            && config.features.enabled(Feature::RemotePlugin);
-        let use_remote_global_catalog =
-            include_global_remote && auth_mode.is_some_and(DomainAuthMode::uses_codex_backend);
+        let include_shared_with_me = marketplace_kinds
+            .contains(&PluginListMarketplaceKind::SharedWithMe);
+        let include_created_by_me_remote = marketplace_kinds
+            .contains(&PluginListMarketplaceKind::CreatedByMeRemote);
+        let include_global_remote = !explicit_marketplace_kinds || include_vertical;
+        let use_remote_global_catalog = include_global_remote && auth.is_some();
         let remote_plugin_service_config = RemotePluginServiceConfig::new(
             config.chatgpt_base_url.clone(),
             config.http_client_factory(),
@@ -912,30 +865,15 @@ impl PluginRequestProcessor {
             } else {
                 None
             };
-            // Vertical uses the normal Global catalog when enabled and supported. Otherwise
-            // keep the legacy collection, including its auth preflight for explicit requests.
-            if include_vertical && !use_remote_global_catalog {
-                match codex_core_plugins::remote::fetch_openai_curated_remote_collection_marketplace(
-                    &remote_plugin_service_config,
-                    auth.as_ref(),
-                )
-                .await
-                {
-                    Ok(Some(remote_marketplace)) => {
-                        successful_sources += 1;
-                        data.push(remote_marketplace_to_info(remote_marketplace));
-                    }
-                    Ok(None) => successful_sources += 1,
-                    Err(RemotePluginCatalogError::UnsupportedAuthMode) => {}
-                    Err(RemotePluginCatalogError::AuthRequired) if !explicit_marketplace_kinds => {}
-                    Err(error) => failures.push((
-                        "list OpenAI Curated remote plugin catalog",
-                        RemoteMarketplaceLoadFailure {
-                            marketplace_names: &[REMOTE_GLOBAL_MARKETPLACE_NAME],
-                            error: Arc::new(error),
-                        },
-                    )),
-                }
+            // Keep the explicit Vertical auth diagnostic without querying a second catalog.
+            if include_vertical && auth.is_none() {
+                failures.push((
+                    "list OpenAI Curated remote plugin catalog",
+                    RemoteMarketplaceLoadFailure {
+                        marketplace_names: &[REMOTE_GLOBAL_MARKETPLACE_NAME],
+                        error: Arc::new(RemotePluginCatalogError::AuthRequired),
+                    },
+                ));
             }
 
             let mut remote_sources = Vec::new();
@@ -945,10 +883,10 @@ impl PluginRequestProcessor {
             if include_created_by_me_remote {
                 remote_sources.push(RemoteMarketplaceSource::CreatedByMeRemote);
             }
-            if global_plugins_enabled && marketplace_kinds.contains(&PluginListMarketplaceKind::WorkspaceDirectory) {
+            if marketplace_kinds.contains(&PluginListMarketplaceKind::WorkspaceDirectory) {
                 remote_sources.push(RemoteMarketplaceSource::WorkspaceDirectory);
             }
-            if include_shared_with_me && config.features.enabled(Feature::PluginSharing) {
+            if include_shared_with_me {
                 remote_sources.push(RemoteMarketplaceSource::SharedWithMe);
             }
             if !remote_sources.is_empty() {
@@ -971,7 +909,7 @@ impl PluginRequestProcessor {
                     Err(err) if explicit_marketplace_kinds => {
                         return Err(remote_plugin_catalog_error_to_jsonrpc(err, "list remote plugin catalog"));
                     }
-                    Err(RemotePluginCatalogError::AuthRequired | RemotePluginCatalogError::UnsupportedAuthMode) => {}
+                    Err(RemotePluginCatalogError::AuthRequired) => {}
                     Err(err) => return Err(remote_plugin_catalog_error_to_jsonrpc(err, "list remote plugin catalog")),
                 }
             }
@@ -1087,11 +1025,6 @@ impl PluginRequestProcessor {
         };
         let config = self.config_manager.load_non_project_config().await.map_config_load_error()?;
         let (scopes, scope_load_errors) = self.load_marketplace_scopes(&roots, &config).await;
-        if !config.features.enabled(Feature::Plugins)
-            && !scopes.iter().any(|scope| scope.config.plugins_enabled)
-            && scope_load_errors.is_empty() {
-            return Ok(empty_response());
-        }
         let auth = self.auth_manager.auth().await;
         if !workspace_codex_plugins_enabled(
             &config,
@@ -1102,11 +1035,9 @@ impl PluginRequestProcessor {
         {
             return Ok(empty_response());
         }
-        plugins_manager.set_auth_mode(auth.as_ref().map(CodexAuth::api_auth_mode));
+        plugins_manager.set_auth_mode(auth.as_ref().map(CodexAuth::auth_mode));
 
         let plugins_input = config.plugins_config_input();
-        let remote_installed_plugin_visible_marketplaces =
-            remote_installed_plugin_visible_marketplaces(&config);
         let manager = Arc::clone(&plugins_manager);
         let input = plugins_input.clone();
         let background_auth = auth.clone();
@@ -1134,17 +1065,14 @@ impl PluginRequestProcessor {
                 Ok::<_, JSONRPCErrorError>(self.load_remote_installed_plugins(
                     plugins_manager,
                     &plugins_input,
-                    &remote_installed_plugin_visible_marketplaces,
+                    REMOTE_INSTALLED_PLUGIN_MARKETPLACES,
                     auth.as_ref(),
                 ).await)
             },
         ).await?;
         marketplace_load_errors.extend(scope_load_errors);
         data.extend(remote);
-        filter_openai_curated_installed_conflicts(
-            &mut data,
-            config.features.enabled(Feature::RemotePlugin),
-        );
+        filter_openai_curated_installed_conflicts(&mut data);
 
         hydrate_remote_plugin_local_versions(
             config.codex_home.as_path(),
@@ -1250,7 +1178,7 @@ impl PluginRequestProcessor {
         visible_marketplaces: &[&str],
         auth: Option<&CodexAuth>,
     ) -> (Vec<PluginMarketplaceEntry>, Vec<RemoteMarketplaceLoadErrorInfo>) {
-        if !plugins_input.plugins_enabled || visible_marketplaces.is_empty() {
+        if visible_marketplaces.is_empty() {
             return (Vec::new(), Vec::new());
         }
         if let Some(remote_marketplaces) =
@@ -1286,7 +1214,7 @@ impl PluginRequestProcessor {
             ),
             Err(
                 RemotePluginCatalogError::AuthRequired
-                | RemotePluginCatalogError::UnsupportedAuthMode,
+               ,
             ) => (Vec::new(), Vec::new()),
             Err(err) => (
                 Vec::new(),
@@ -1324,7 +1252,7 @@ impl PluginRequestProcessor {
         let config = self.load_latest_config(config_cwd).await?;
         let plugins_input = config.plugins_config_input();
         let auth = self.auth_manager.auth().await;
-        plugins_manager.set_auth_mode(auth.as_ref().map(CodexAuth::api_auth_mode));
+        plugins_manager.set_auth_mode(auth.as_ref().map(CodexAuth::auth_mode));
 
         let mut plugin = match read_source {
             Ok(marketplace_path) => {
@@ -1441,11 +1369,6 @@ impl PluginRequestProcessor {
                 }
             }
             Err(remote_marketplace_name) => {
-                if !config.features.enabled(Feature::Plugins) {
-                    return Err(invalid_request(format!(
-                        "remote plugin read is not enabled for marketplace {remote_marketplace_name}"
-                    )));
-                }
                 let remote_plugin_service_config = RemotePluginServiceConfig::new(
                     config.chatgpt_base_url.clone(),
                     config.http_client_factory(),
@@ -1497,11 +1420,6 @@ impl PluginRequestProcessor {
         } = params;
 
         let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        if !config.features.enabled(Feature::Plugins) {
-            return Err(invalid_request(format!(
-                "remote plugin skill read is not enabled for marketplace {remote_marketplace_name}"
-            )));
-        }
         validate_remote_plugin_id(&remote_plugin_id)?;
         if skill_name.is_empty() {
             return Err(invalid_request(
@@ -1536,9 +1454,6 @@ impl PluginRequestProcessor {
         params: PluginShareSaveParams,
     ) -> Result<PluginShareSaveResponse, JSONRPCErrorError> {
         let (config, auth) = self.load_plugin_share_config_and_auth().await?;
-        if !config.features.enabled(Feature::PluginSharing) {
-            return Err(invalid_request("plugin sharing is disabled"));
-        }
         let PluginShareSaveParams {
             plugin_path,
             remote_plugin_id,
@@ -1595,9 +1510,6 @@ impl PluginRequestProcessor {
         params: PluginShareUpdateTargetsParams,
     ) -> Result<PluginShareUpdateTargetsResponse, JSONRPCErrorError> {
         let (config, auth) = self.load_plugin_share_config_and_auth().await?;
-        if !config.features.enabled(Feature::PluginSharing) {
-            return Err(invalid_request("plugin sharing is disabled"));
-        }
         let PluginShareUpdateTargetsParams {
             remote_plugin_id,
             discoverability,
@@ -1677,9 +1589,6 @@ impl PluginRequestProcessor {
         params: PluginShareCheckoutParams,
     ) -> Result<PluginShareCheckoutResponse, JSONRPCErrorError> {
         let (config, auth) = self.load_plugin_share_config_and_auth().await?;
-        if !config.features.enabled(Feature::PluginSharing) {
-            return Err(invalid_request("plugin sharing is disabled"));
-        }
         let PluginShareCheckoutParams { remote_plugin_id } = params;
         if remote_plugin_id.is_empty() || !is_valid_remote_plugin_id(&remote_plugin_id) {
             return Err(invalid_request("invalid remote plugin id"));
@@ -1739,9 +1648,6 @@ impl PluginRequestProcessor {
         &self,
     ) -> Result<(Config, Option<CodexAuth>), JSONRPCErrorError> {
         let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        if !config.features.enabled(Feature::Plugins) {
-            return Err(invalid_request("plugin sharing is not enabled"));
-        }
         let auth = self.auth_manager.auth().await;
         Ok((config, auth))
     }
@@ -1813,43 +1719,16 @@ impl PluginRequestProcessor {
             }
         };
         self.on_effective_plugins_changed();
-        let config = match self.load_latest_config(config_cwd).await {
-            Ok(config) => config,
-            Err(err) => {
-                warn!(
-                    "failed to reload config after plugin install, using current config: {err:?}"
-                );
-                config
-            }
-        };
-
-        let plugin_mcp_servers = load_plugin_mcp_servers(
-            result.installed_path.as_path(),
-            auth.as_ref().map(CodexAuth::auth_mode),
-        )
-        .await;
-        if !plugin_mcp_servers.is_empty() {
-            self.start_plugin_mcp_oauth_logins(&config, plugin_mcp_servers);
+        if let Err(err) = self.load_latest_config(config_cwd).await {
+            warn!("failed to reload config after plugin install, using current config: {err:?}");
         }
-
-        let plugin_app_declarations = load_plugin_apps(result.installed_path.as_path()).await;
-        let plugin_apps =
-            codex_plugin::app_connector_ids_from_declarations(&plugin_app_declarations);
-        let apps_needing_auth = self
-            .plugin_apps_needing_auth_for_install(
-                &config,
-                auth.as_ref().is_some_and(CodexAuth::is_chatgpt_auth),
-                &result.plugin_id.as_key(),
-                &plugin_apps,
-            )
-            .await;
 
         if observation != 0 {
             codex_protocol::timing::client_probe::record(721, observation, 0, 0, 0, [0; 4]);
         }
         Ok(PluginInstallResponse {
             auth_policy: result.auth_policy.into(),
-            apps_needing_auth,
+            apps_needing_auth: Vec::new(),
         })
     }
 
@@ -1885,11 +1764,6 @@ impl PluginRequestProcessor {
         let auth_epoch = self.auth_manager.with_policy_identity(|identity| identity.current_epoch)
             .map_err(|error| internal_error(error.to_string()))?;
         let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        if !config.features.enabled(Feature::Plugins) {
-            return Err(invalid_request(format!(
-                "remote plugin install is not enabled for marketplace {remote_marketplace_name}"
-            )));
-        }
         validate_remote_plugin_id(&remote_plugin_id)?;
 
         let auth = self.remote_plugin_mutation_auth(auth_epoch).await?;
@@ -2044,22 +1918,10 @@ impl PluginRequestProcessor {
         self.analytics_events_client
             .track_plugin_installed(plugin_metadata);
 
-        let plugin_mcp_servers = load_plugin_mcp_servers(
-            result.installed_path.as_path(),
-            auth.as_ref().map(CodexAuth::auth_mode),
-        )
-        .await;
-        if !plugin_mcp_servers.is_empty() {
-            self.start_plugin_mcp_oauth_logins(&config, plugin_mcp_servers);
-        }
-
-        let is_chatgpt_auth = auth.as_ref().is_some_and(CodexAuth::is_chatgpt_auth);
         let apps_needing_auth = if let Some(app_ids_needing_auth) =
             install_result.app_ids_needing_auth
         {
-            if app_ids_needing_auth.is_empty()
-                || !config.features.apps_enabled_for_auth(is_chatgpt_auth)
-            {
+            if app_ids_needing_auth.is_empty() {
                 Vec::new()
             } else {
                 let plugin_apps = app_ids_needing_auth
@@ -2071,7 +1933,7 @@ impl PluginRequestProcessor {
                     .as_ref()
                     .map(plugin_app_category_by_id_from_value)
                     .unwrap_or_default();
-                let all_connectors = connectors::list_cached_all_connectors(&config, &[])
+                let all_connectors = connectors::list_cached_connector_directory(&config, &[])
                     .await
                     .unwrap_or_default();
                 // This helper already supplies summaries (including install URLs)
@@ -2094,16 +1956,7 @@ impl PluginRequestProcessor {
                     .collect()
             }
         } else {
-            let plugin_app_declarations = load_plugin_apps(result.installed_path.as_path()).await;
-            let plugin_apps =
-                codex_plugin::app_connector_ids_from_declarations(&plugin_app_declarations);
-            self.plugin_apps_needing_auth_for_install(
-                &config,
-                is_chatgpt_auth,
-                &result.plugin_id.as_key(),
-                &plugin_apps,
-            )
-            .await
+            Vec::new()
         };
 
         Ok(PluginInstallResponse {
@@ -2145,189 +1998,6 @@ impl PluginRequestProcessor {
             PluginInstallSource::Manual,
             error_type.to_string(),
         );
-    }
-
-    async fn plugin_apps_needing_auth_for_install(
-        &self,
-        config: &Config,
-        is_chatgpt_auth: bool,
-        plugin_id: &str,
-        plugin_apps: &[codex_plugin::AppConnectorId],
-    ) -> Vec<AppSummary> {
-        if plugin_apps.is_empty() || !config.features.apps_enabled_for_auth(is_chatgpt_auth) {
-            return Vec::new();
-        }
-
-        let environment_manager = self.thread_manager.environment_manager();
-        let mcp_manager = self.thread_manager.mcp_manager();
-        let (all_connectors_result, accessible_connectors_result) = tokio::join!(
-            connectors::list_all_connectors_with_options(config, /*force_refetch*/ false, &[]),
-            connectors::list_accessible_connectors_from_mcp_tools_with_mcp_manager(
-                config,
-                /*force_refetch*/ true,
-                Arc::clone(&environment_manager),
-                Arc::clone(&mcp_manager),
-            ),
-        );
-
-        // Preserve diagnostics, but do not load response-only fallbacks when
-        // accessibility has already established that the result must be empty.
-        if let Err(err) = &all_connectors_result {
-            warn!(plugin = plugin_id, "failed to load app metadata after plugin install: {err:#}");
-        }
-        let accessible_connectors = match accessible_connectors_result {
-            Ok(status) if status.codex_apps_ready => status.connectors,
-            result => {
-                if let Err(err) = result {
-                    warn!(plugin = plugin_id, "failed to load accessible apps after plugin install: {err:#}");
-                }
-                warn!(plugin = plugin_id, "codex_apps MCP not ready after plugin install; skipping appsNeedingAuth check");
-                return Vec::new();
-            }
-        };
-        let all_connectors = match all_connectors_result {
-            Ok(connectors) => connectors,
-            Err(_) => {
-                connectors::list_cached_all_connectors(config, &[])
-                    .await
-                    .unwrap_or_default()
-            }
-        };
-        let all_connectors = connectors::connectors_for_plugin_apps(all_connectors, plugin_apps);
-        plugin_apps_needing_auth(
-            &all_connectors,
-            &accessible_connectors,
-            plugin_apps,
-        )
-    }
-
-    fn start_plugin_mcp_oauth_logins(
-        &self,
-        config: &Config,
-        plugin_mcp_servers: HashMap<String, McpServerConfig>,
-    ) {
-        // Own discovery as well as login after the install commits. Neither
-        // stage is part of the install acknowledgement's result contract.
-        let processor = self.clone();
-        let config = config.clone();
-        tokio::spawn(async move {
-            processor.run_plugin_mcp_oauth_logins(config, plugin_mcp_servers).await;
-        });
-    }
-
-    async fn run_plugin_mcp_oauth_logins(
-        &self,
-        config: Config,
-        plugin_mcp_servers: HashMap<String, McpServerConfig>,
-    ) {
-        let runtime_context = codex_mcp::McpRuntimeContext::new(
-            self.thread_manager.environment_manager(),
-            config.cwd.to_path_buf(),
-        );
-        let discoveries = futures::stream::iter(plugin_mcp_servers)
-            .map(|(name, server)| {
-                let http_client = runtime_context.resolve_http_client(&name, &server);
-                async move {
-                    let http_client = match http_client {
-                        Ok(http_client) => http_client,
-                        Err(err) => {
-                            warn!("failed to resolve plugin MCP OAuth runtime for {name}: {err}");
-                            return None;
-                        }
-                    };
-                    let support = oauth_login_support_with_http_client(
-                        &server.transport, Arc::clone(&http_client),
-                    ).await;
-                    Some((name, server, support, http_client))
-                }
-            })
-            .buffer_unordered(PLUGIN_OAUTH_DISCOVERY_CONCURRENCY);
-        tokio::pin!(discoveries);
-        while let Some(discovery) = discoveries.next().await {
-            let Some((name, server, support, http_client)) = discovery else { continue };
-            let oauth_config = match support {
-                McpOAuthLoginSupport::Supported(config) => config,
-                McpOAuthLoginSupport::Unsupported => continue,
-                McpOAuthLoginSupport::Unknown(err) => {
-                    warn!(
-                        "MCP server may or may not require login for plugin install {name}: {err}"
-                    );
-                    continue;
-                }
-            };
-
-            let resolved_scopes = resolve_oauth_scopes(
-                /*explicit_scopes*/ None,
-                server.scopes.clone(),
-                oauth_config.discovered_scopes.clone(),
-            );
-
-            let store_mode = config.mcp_oauth_credentials_store_mode;
-            let keyring_backend_kind = config.auth_keyring_backend_kind();
-            let callback_port = config.mcp_oauth_callback_port;
-            let callback_url = config.mcp_oauth_callback_url.clone();
-            let codex_home = config.codex_home.clone();
-            let outgoing = Arc::clone(&self.outgoing);
-            let notification_name = name.clone();
-
-            tokio::spawn(async move {
-                let oauth_client_id = server.oauth_client_id();
-                let first_attempt = perform_oauth_login_silent_with_http_client(
-                    &codex_home,
-                    &name,
-                    &oauth_config.url,
-                    store_mode,
-                    keyring_backend_kind,
-                    oauth_config.http_headers.clone(),
-                    oauth_config.env_http_headers.clone(),
-                    &resolved_scopes.scopes,
-                    oauth_client_id,
-                    server.oauth_resource.as_deref(),
-                    callback_port,
-                    callback_url.as_deref(),
-                    Arc::clone(&http_client),
-                )
-                .await;
-
-                let final_result = match first_attempt {
-                    Err(err) if should_retry_without_scopes(&resolved_scopes, &err) => {
-                        perform_oauth_login_silent_with_http_client(
-                            &codex_home,
-                            &name,
-                            &oauth_config.url,
-                            store_mode,
-                            keyring_backend_kind,
-                            oauth_config.http_headers,
-                            oauth_config.env_http_headers,
-                            &[],
-                            oauth_client_id,
-                            server.oauth_resource.as_deref(),
-                            callback_port,
-                            callback_url.as_deref(),
-                            http_client,
-                        )
-                        .await
-                    }
-                    result => result,
-                };
-
-                let (success, error) = match final_result {
-                    Ok(()) => (true, None),
-                    Err(err) => (false, Some(err.to_string())),
-                };
-
-                let notification = ServerNotification::McpServerOauthLoginCompleted(
-                    McpServerOauthLoginCompletedNotification {
-                        name: notification_name,
-                        login_id: None,
-                        thread_id: None,
-                        success,
-                        error,
-                    },
-                );
-                outgoing.send_server_notification(notification).await;
-            });
-        }
     }
 
     async fn plugin_uninstall_response(
@@ -2401,7 +2071,6 @@ impl PluginRequestProcessor {
             | MarketplaceError::InvalidMarketplaceFile { .. }
             | MarketplaceError::PluginNotFound { .. }
             | MarketplaceError::PluginNotAvailable { .. }
-            | MarketplaceError::PluginsDisabled
             | MarketplaceError::InvalidPlugin(_) => invalid_request(err.to_string()),
             MarketplaceError::Io { .. } => internal_error(format!("failed to {action}: {err}")),
         }
@@ -2414,9 +2083,6 @@ impl PluginRequestProcessor {
         let auth_epoch = self.auth_manager.with_policy_identity(|identity| identity.current_epoch)
             .map_err(|error| internal_error(error.to_string()))?;
         let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        if !config.features.enabled(Feature::Plugins) {
-            return Err(invalid_request("remote plugin uninstall is not enabled"));
-        }
         validate_remote_plugin_id(&plugin_id)?;
 
         let auth = self.remote_plugin_mutation_auth(auth_epoch).await?;
@@ -2519,17 +2185,13 @@ async fn load_plugin_app_summaries(
         return Vec::new();
     }
 
-    let connectors = match connectors::list_all_connectors_with_options(
-        config,
-        /*force_refetch*/ false,
-        &[],
-    )
+    let connectors = match connectors::list_connector_directory(config, &[])
     .await
     {
         Ok(connectors) => connectors,
         Err(err) => {
             warn!("failed to load app metadata for plugin/read: {err:#}");
-            connectors::list_cached_all_connectors(config, &[])
+            connectors::list_cached_connector_directory(config, &[])
                 .await
                 .unwrap_or_default()
         }
@@ -2567,41 +2229,6 @@ fn plugin_app_category_by_id_from_value(value: &serde_json::Value) -> HashMap<St
         .filter_map(|app| {
             let id = codex_connectors::canonical_connector_id(&app.connector_id.0)?.to_string();
             app.category.map(|category| (id, category))
-        })
-        .collect()
-}
-
-fn plugin_apps_needing_auth(
-    all_connectors: &[AppInfo],
-    accessible_connectors: &[AppInfo],
-    plugin_apps: &[codex_plugin::AppConnectorId],
-) -> Vec<AppSummary> {
-    let accessible_ids = accessible_connectors
-        .iter()
-        .filter_map(|connector| codex_connectors::canonical_connector_id(&connector.id))
-        .collect::<HashSet<_>>();
-    let plugin_app_ids = plugin_apps
-        .iter()
-        .filter_map(|connector_id| codex_connectors::canonical_connector_id(&connector_id.0))
-        .collect::<HashSet<_>>();
-
-    all_connectors
-        .iter()
-        .filter(|connector| {
-            codex_connectors::canonical_connector_id(&connector.id).is_some_and(|id| {
-                plugin_app_ids.contains(id) && !accessible_ids.contains(id)
-            })
-        })
-        .cloned()
-        .map(|connector| {
-            let category = connector.category();
-            AppSummary {
-                category,
-                id: connector.id,
-                name: connector.name,
-                description: connector.description,
-                install_url: connector.install_url,
-            }
         })
         .collect()
 }
@@ -2814,7 +2441,7 @@ fn remote_plugin_catalog_error_ref_to_jsonrpc(
     let data = err.error_data();
     let mut error = match data.reason {
         PluginRemoteErrorReason::AuthenticationRequired
-        | PluginRemoteErrorReason::UnsupportedAuthMode
+
         | PluginRemoteErrorReason::AccessDenied
         | PluginRemoteErrorReason::NotFound
         | PluginRemoteErrorReason::InvalidRequest => invalid_request(message),

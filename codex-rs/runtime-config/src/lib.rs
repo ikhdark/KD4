@@ -2,7 +2,6 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 pub mod config;
 pub mod config_lock;
-pub mod windows_sandbox;
 pub use config::*;
 
 impl codex_rollout::RolloutConfigView for Config {
@@ -16,9 +15,5 @@ impl codex_rollout::RolloutConfigView for Config {
 
     fn cwd(&self) -> &std::path::Path {
         self.cwd.as_path()
-    }
-
-    fn model_provider_id(&self) -> &str {
-        self.model_provider_id.as_str()
     }
 }

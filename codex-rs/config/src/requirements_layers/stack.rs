@@ -218,10 +218,10 @@ fn populate_merged_regular_fields_with_sources(
         allowed_permission_profiles,
         default_permissions,
         remote_sandbox_config: _,
-        allowed_web_search_modes,
         allow_managed_hooks_only,
         allow_appshots,
         allow_remote_control,
+        allow_chatgpt_login,
         computer_use,
         windows,
         feature_requirements,
@@ -244,13 +244,13 @@ fn populate_merged_regular_fields_with_sources(
         &["allowed_permission_profiles"]
     );
     set_sourced!(default_permissions, &["default_permissions"]);
-    set_sourced!(allowed_web_search_modes, &["allowed_web_search_modes"]);
     set_sourced!(allow_managed_hooks_only, &["allow_managed_hooks_only"]);
     set_sourced!(allow_appshots, &["allow_appshots"]);
     set_sourced!(allow_remote_control, &["allow_remote_control"]);
+    set_sourced!(allow_chatgpt_login, &["allow_chatgpt_login"]);
     set_sourced!(computer_use, &["computer_use"]);
     set_sourced!(windows, &["windows"]);
-    set_sourced!(feature_requirements, &["features", "feature_requirements"]);
+    set_sourced!(feature_requirements, &["features"]);
     set_sourced!(mcp_servers, &["mcp_servers"]);
     set_sourced!(plugins, &["plugins"]);
     set_sourced!(marketplaces, &["marketplaces"]);

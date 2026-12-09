@@ -5,7 +5,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex as StdMutex;
-use std::sync::Weak;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -158,17 +157,12 @@ struct DirectoryRefresh {
 }
 
 impl DirectoryRefresh {
-    fn admit(
-        cache_key: &ConnectorDirectoryCacheKey,
-        force_refetch: bool,
-    ) -> DirectoryRefreshAdmission {
+    fn admit(cache_key: &ConnectorDirectoryCacheKey) -> DirectoryRefreshAdmission {
         let mut active = DIRECTORY_REFRESHES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Recheck after acquiring admission in case another refresh just completed.
-        if !force_refetch
-            && let Some(connectors) = unexpired_directory_connectors_in_memory(cache_key)
-        {
+        if let Some(connectors) = unexpired_directory_connectors_in_memory(cache_key) {
             return DirectoryRefreshAdmission::Cached(connectors);
         }
         if let Some(receiver) = active.get(cache_key) {
@@ -218,28 +212,22 @@ async fn wait_for_directory_refresh(
 #[derive(Debug, Deserialize)]
 pub struct DirectoryListResponse {
     apps: Vec<DirectoryApp>,
-    #[serde(alias = "nextToken")]
     next_token: Option<String>,
 }
 
+/// Connector-directory response row; the directory spells its own keys in snake_case.
 #[derive(Debug, Deserialize, Clone)]
 pub struct DirectoryApp {
     id: String,
     name: String,
     description: Option<String>,
-    #[serde(alias = "appMetadata")]
     app_metadata: Option<AppMetadata>,
     branding: Option<AppBranding>,
     labels: Option<HashMap<String, String>>,
-    #[serde(alias = "logoUrl")]
     logo_url: Option<String>,
-    #[serde(alias = "logoUrlDark")]
     logo_url_dark: Option<String>,
-    #[serde(alias = "iconAssets")]
     icon_assets: Option<HashMap<String, String>>,
-    #[serde(alias = "iconDarkAssets")]
     icon_dark_assets: Option<HashMap<String, String>>,
-    #[serde(alias = "distributionChannel")]
     distribution_channel: Option<String>,
     visibility: Option<String>,
 }
@@ -313,77 +301,31 @@ fn unexpired_directory_connectors_in_memory(
     None
 }
 
-/// Identifies a published directory without retaining its connector list.
-pub struct DirectoryConnectorsGeneration(Weak<Vec<AppInfo>>);
-
-impl DirectoryConnectorsGeneration {
-    pub fn matches(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
-    }
-}
-
-/// Returns the live directory generation, never an advisory disk/expired entry.
-pub fn current_directory_connector_generation(
-    cache_context: &ConnectorDirectoryCacheContext,
-) -> Option<DirectoryConnectorsGeneration> {
-    unexpired_directory_connectors_in_memory(&cache_context.cache_key)
-        .map(|connectors| DirectoryConnectorsGeneration(Arc::downgrade(&connectors)))
-}
-
-fn directory_connectors_with_generation(
-    connectors: &SharedConnectorDirectory,
-) -> (Vec<AppInfo>, DirectoryConnectorsGeneration) {
-    (
-        connectors.as_ref().clone(),
-        DirectoryConnectorsGeneration(Arc::downgrade(connectors)),
-    )
-}
-
-/// Lists and caches the directory for the scope in `cache_context`.
+/// Lists and caches directory metadata for the scope in `cache_context`.
 /// `fetch_page` must use the backend and authenticated identity represented by its key.
-pub async fn list_all_connectors_with_options<F, Fut>(
+pub async fn list_connector_directory<F, Fut>(
     cache_context: ConnectorDirectoryCacheContext,
-    force_refetch: bool,
-    fetch_page: F,
+    mut fetch_page: F,
 ) -> anyhow::Result<Vec<AppInfo>>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = anyhow::Result<DirectoryListResponse>>,
 {
-    list_all_connectors_with_generation(cache_context, force_refetch, fetch_page)
-        .await
-        .map(|(connectors, _)| connectors)
-}
-
-/// Returns the exact directory generation used for this load.
-///
-/// A forced load bypasses completed generations but joins an active refresh for
-/// the same scope. Callback failures can be inspected via [DirectoryRefreshError].
-pub async fn list_all_connectors_with_generation<F, Fut>(
-    cache_context: ConnectorDirectoryCacheContext,
-    force_refetch: bool,
-    mut fetch_page: F,
-) -> anyhow::Result<(Vec<AppInfo>, DirectoryConnectorsGeneration)>
-where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = anyhow::Result<DirectoryListResponse>>,
-{
-    if !force_refetch
-        && let Some(cached_connectors) =
-            unexpired_directory_connectors_in_memory(&cache_context.cache_key)
+    if let Some(cached_connectors) =
+        unexpired_directory_connectors_in_memory(&cache_context.cache_key)
     {
-        return Ok(directory_connectors_with_generation(&cached_connectors));
+        return Ok(cached_connectors.as_ref().clone());
     }
 
     let refresh = loop {
-        match DirectoryRefresh::admit(&cache_context.cache_key, force_refetch) {
+        match DirectoryRefresh::admit(&cache_context.cache_key) {
             DirectoryRefreshAdmission::Cached(connectors) => {
-                return Ok(directory_connectors_with_generation(&connectors));
+                return Ok(connectors.as_ref().clone());
             }
             DirectoryRefreshAdmission::Join(receiver) => {
                 if let Some(result) = wait_for_directory_refresh(receiver).await {
                     return result
-                        .map(|connectors| directory_connectors_with_generation(&connectors))
+                        .map(|connectors| connectors.as_ref().clone())
                         .map_err(anyhow::Error::new);
                 }
             }
@@ -459,10 +401,10 @@ where
         CONNECTORS_CACHE_TTL,
     );
     // Enqueue before releasing refresh admission. The writer owns persistence
-    // after this point, independently of the callers receiving this generation.
+    // after this point, independently of the callers receiving this result.
     directory_cache::schedule_directory_write(cache_context, Arc::clone(&connectors));
     refresh.complete(Ok(Arc::clone(&connectors)));
-    Ok(directory_connectors_with_generation(&connectors))
+    Ok(connectors.as_ref().clone())
 }
 
 fn write_cached_directory_connectors_in_memory(

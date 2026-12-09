@@ -2,7 +2,6 @@ use super::AgentControl;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionSource;
 use std::collections::HashMap;
@@ -15,10 +14,9 @@ use tokio::sync::Semaphore;
 
 type ExecutionPermitKey = (ThreadId, String);
 
-#[derive(Default)]
 pub(super) struct AgentExecutionLimiter {
     permits: OnceLock<Arc<Semaphore>>,
-    max_threads: OnceLock<usize>,
+    max_threads: usize,
     pending: Mutex<HashMap<ExecutionPermitKey, AgentExecutionGuard>>,
 }
 
@@ -100,21 +98,16 @@ impl AgentControl {
         if thread.codex.session.active_turn.lock().await.is_some() {
             return Ok(None);
         }
-        let config = thread.codex.session.get_config().await;
-        let multi_agent_version = thread
-            .multi_agent_version()
-            .unwrap_or_else(|| config.multi_agent_version_from_features());
-        self.reserve_execution_capacity(multi_agent_version, &thread.session_source)
+        self.reserve_execution_capacity(&thread.session_source)
     }
 
     /// Reject known execution saturation early without tying up an active slot
     /// during spawn preparation. Initial submission still acquires a real permit.
     pub(super) fn check_execution_capacity(
         &self,
-        multi_agent_version: MultiAgentVersion,
         session_source: &SessionSource,
     ) -> CodexResult<()> {
-        if is_execution_limited(multi_agent_version, session_source)
+        if is_execution_limited(session_source)
             && self.agent_execution_limiter.permits().available_permits() == 0
         {
             return Err(CodexErr::AgentLimitReached {
@@ -126,10 +119,9 @@ impl AgentControl {
 
     pub(crate) fn reserve_execution_capacity(
         &self,
-        multi_agent_version: MultiAgentVersion,
         session_source: &SessionSource,
     ) -> CodexResult<Option<AgentExecutionGuard>> {
-        if !is_execution_limited(multi_agent_version, session_source) {
+        if !is_execution_limited(session_source) {
             return Ok(None);
         }
         Arc::clone(&self.agent_execution_limiter)
@@ -160,10 +152,9 @@ impl AgentControl {
     /// Cancelling this future removes its waiter without consuming capacity.
     pub(crate) async fn wait_for_execution_capacity(
         &self,
-        multi_agent_version: MultiAgentVersion,
         session_source: &SessionSource,
     ) -> Option<AgentExecutionGuard> {
-        if !is_execution_limited(multi_agent_version, session_source) {
+        if !is_execution_limited(session_source) {
             return None;
         }
         #[expect(
@@ -207,7 +198,6 @@ impl AgentControl {
         &self,
         thread_id: ThreadId,
         submission_id: &str,
-        multi_agent_version: MultiAgentVersion,
         session_source: &SessionSource,
     ) -> CodexResult<Option<AgentExecutionGuard>> {
         if let Some(guard) = self
@@ -216,17 +206,21 @@ impl AgentControl {
         {
             return Ok(Some(guard));
         }
-        self.reserve_execution_capacity(multi_agent_version, session_source)
+        self.reserve_execution_capacity(session_source)
     }
 }
 
 impl AgentExecutionLimiter {
-    pub(super) fn initialize(&self, max_threads: usize) {
-        self.max_threads.get_or_init(|| max_threads);
+    pub(super) fn new(max_threads: usize) -> Self {
+        Self {
+            permits: OnceLock::new(),
+            max_threads,
+            pending: Mutex::default(),
+        }
     }
 
-    fn max_threads(&self) -> usize {
-        self.max_threads.get().copied().unwrap_or(usize::MAX)
+    pub(super) fn max_threads(&self) -> usize {
+        self.max_threads
     }
 
     fn permits(&self) -> Arc<Semaphore> {
@@ -302,11 +296,7 @@ fn op_starts_turn(op: &Op) -> bool {
         || matches!(op, Op::InterAgentCommunication { communication } if communication.trigger_turn)
 }
 
-fn is_execution_limited(
-    multi_agent_version: MultiAgentVersion,
-    session_source: &SessionSource,
-) -> bool {
-    multi_agent_version == MultiAgentVersion::V2
-        && matches!(session_source, SessionSource::SubAgent(_))
+fn is_execution_limited(session_source: &SessionSource) -> bool {
+    matches!(session_source, SessionSource::SubAgent(codex_protocol::protocol::SubAgentSource::ThreadSpawn { .. }))
 }
 

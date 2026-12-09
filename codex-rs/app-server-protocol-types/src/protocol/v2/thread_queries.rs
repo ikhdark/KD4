@@ -29,10 +29,6 @@ pub struct ThreadListParams {
     /// Optional sort direction; defaults to descending (newest first).
     #[ts(optional = nullable)]
     pub sort_direction: Option<SortDirection>,
-    /// Optional provider filter; when set, only sessions recorded under these
-    /// providers are returned. When present but empty, includes all providers.
-    #[ts(optional = nullable)]
-    pub model_providers: Option<Vec<String>>,
     /// Optional source filter; when set, only sessions from these source kinds
     /// are returned. When omitted or empty, defaults to interactive sources.
     #[ts(optional = nullable)]
@@ -56,12 +52,6 @@ pub struct ThreadListParams {
     /// exactly matches one of these paths are returned.
     #[ts(optional = nullable, type = "string | Array<string> | null")]
     pub cwd: Option<ThreadListCwdFilter>,
-    /// Selects local listing storage. Omitted or null prefers SQLite and permits
-    /// scan-and-repair fallback only before pagination begins; true requires
-    /// SQLite; false explicitly selects scan-and-repair.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub use_state_db_only: Option<bool>,
     /// Optional substring filter for thread summary metadata used by listing
     /// (the title and, when available, cached preview text). For persisted
     /// conversation messages and matching excerpts, use the

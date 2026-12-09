@@ -2,10 +2,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
-use codex_api::AllowedCaller;
 use codex_api::ApproximateLocation;
-use codex_api::ExternalWebAccess;
-use codex_api::ExternalWebAccessMode;
 use codex_api::LocationType;
 use codex_api::SearchContextSize;
 use codex_api::SearchFilters;
@@ -22,36 +19,27 @@ use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthManager;
+use codex_model_provider::SharedModelProvider;
 use codex_model_provider::create_model_provider;
-use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::config_types::WebSearchContextSize;
-use codex_protocol::config_types::WebSearchMode;
 
 use crate::tool::WebSearchTool;
 
 #[derive(Clone)]
 struct WebSearchExtension {
-    auth_manager: Arc<AuthManager>,
+    provider: SharedModelProvider,
 }
 
 #[derive(Clone, PartialEq)]
 struct WebSearchSettings {
-    available: bool,
-    provider: ModelProviderInfo,
     request_settings: SearchSettings,
     http_client_factory: HttpClientFactory,
 }
 
 impl From<&Config> for WebSearchSettings {
     fn from(config: &Config) -> Self {
-        let web_search_mode = config.web_search_mode.value();
         Self {
-            // Core selects this executor per turn using the model's search transport.
-            available: (config.model_provider.is_openai()
-                || config.model_provider.uses_openai_actor_authorization())
-                && web_search_mode != WebSearchMode::Disabled,
-            provider: config.model_provider.clone(),
-            request_settings: search_settings(config, web_search_mode),
+            request_settings: search_settings(config),
             http_client_factory: config.http_client_factory(),
         }
     }
@@ -80,12 +68,10 @@ impl WebSearchThreadState {
             // Unrelated callbacks can run after a newer web config was already published.
             let same_settings = !settings_changed || previous.settings == settings;
             let settings = if same_settings { &previous.settings } else { &settings };
-            // Keep caches scoped to the effective provider and transport. An
-            // existing client retains its TLS roots, so process trust overrides
+            // An existing client retains its TLS roots, so process trust overrides
             // still trigger refreshes, including in-place certificate rotation.
             let reuse = !previous.mutable_tls_roots
                 && !mutable_tls_roots
-                && previous.settings.provider == settings.provider
                 && previous.settings.http_client_factory == settings.http_client_factory;
             if same_settings && reuse {
                 return;
@@ -114,7 +100,7 @@ impl WebSearchThreadState {
     }
 }
 
-fn search_settings(config: &Config, web_search_mode: WebSearchMode) -> SearchSettings {
+fn search_settings(config: &Config) -> SearchSettings {
     let web_search_config = config.web_search_config.as_ref();
     SearchSettings {
         user_location: web_search_config
@@ -139,17 +125,6 @@ fn search_settings(config: &Config, web_search_mode: WebSearchMode) -> SearchSet
                 allowed_domains: filters.allowed_domains.clone(),
                 blocked_domains: None,
             }),
-        allowed_callers: Some(vec![AllowedCaller::Direct]),
-        external_web_access: Some(external_web_access_for_mode(web_search_mode)),
-        ..Default::default()
-    }
-}
-
-fn external_web_access_for_mode(web_search_mode: WebSearchMode) -> ExternalWebAccess {
-    match web_search_mode {
-        WebSearchMode::Disabled | WebSearchMode::Cached => ExternalWebAccess::Boolean(false),
-        WebSearchMode::Indexed => ExternalWebAccess::Mode(ExternalWebAccessMode::Indexed),
-        WebSearchMode::Live => ExternalWebAccess::Boolean(true),
     }
 }
 
@@ -185,16 +160,10 @@ impl ToolContributor for WebSearchExtension {
         let Some(config) = WebSearchThreadState::snapshot(thread_store) else {
             return Vec::new();
         };
-        if !config.settings.available {
-            return Vec::new();
-        }
 
         vec![Arc::new(WebSearchTool {
             session_id: session_store.level_id().to_string(),
-            provider: create_model_provider(
-                config.settings.provider.clone(),
-                Some(self.auth_manager.clone()),
-            ),
+            provider: Arc::clone(&self.provider),
             settings: config.settings.request_settings.clone(),
             http_clients: config.http_clients.clone(),
         })]
@@ -202,7 +171,9 @@ impl ToolContributor for WebSearchExtension {
 }
 
 pub fn install(registry: &mut ExtensionRegistryBuilder<Config>, auth_manager: Arc<AuthManager>) {
-    let extension = Arc::new(WebSearchExtension { auth_manager });
+    let extension = Arc::new(WebSearchExtension {
+        provider: create_model_provider(Some(auth_manager)),
+    });
     registry.thread_lifecycle_contributor(extension.clone());
     registry.config_contributor(extension.clone());
     registry.tool_contributor(extension);

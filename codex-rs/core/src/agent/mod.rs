@@ -14,4 +14,3 @@ pub(crate) use registry::AgentRegistry;
 pub(crate) use registry::AgentTreeClosingGuard;
 pub(crate) use registry::next_thread_spawn_depth;
 pub(crate) use status::agent_status_from_event;
-pub(crate) use status::agent_status_from_task;

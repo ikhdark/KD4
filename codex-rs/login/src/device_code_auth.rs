@@ -51,7 +51,7 @@ impl std::fmt::Debug for DeviceCode {
 #[derive(Deserialize)]
 struct UserCodeResp {
     device_auth_id: String,
-    #[serde(alias = "user_code", alias = "usercode")]
+    #[serde(alias = "usercode")]
     user_code: String,
     #[serde(
         default = "default_poll_interval",
@@ -302,11 +302,7 @@ pub async fn request_device_code(opts: &ServerOptions) -> std::io::Result<Device
     let mut opts = opts.clone();
     normalize_login_options(&mut opts)?;
     let (opts, prepared) = tokio::task::spawn_blocking(move || {
-        let prepared = crate::auth::PreparedAuthCommit::new(
-            &opts.codex_home,
-            opts.cli_auth_credentials_store_mode,
-            opts.auth_keyring_backend_kind,
-        )?;
+        let prepared = crate::auth::PreparedAuthCommit::new(&opts.codex_home)?;
         Ok::<_, io::Error>((opts, std::sync::Arc::new(prepared)))
     })
     .await
@@ -377,8 +373,7 @@ pub async fn prepare_device_code_login(
         || opts.issuer != acquired.issuer
         || opts.client_id != acquired.client_id
         || opts.forced_chatgpt_workspace_id != acquired.forced_chatgpt_workspace_id
-        || opts.cli_auth_credentials_store_mode != acquired.cli_auth_credentials_store_mode
-        || opts.auth_keyring_backend_kind != acquired.auth_keyring_backend_kind
+
         || opts.auth_route_config != acquired.auth_route_config
     {
         return Err(io::Error::new(

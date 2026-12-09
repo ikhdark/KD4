@@ -222,7 +222,6 @@ function Invoke-ParseRequest {
         $standaloneCall = Get-StandaloneCommand $ast $true
         if ($null -ne $standaloneCall -and
             $standaloneCall.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand -and
-            $PSVersionTable.PSVersion.Major -eq 7 -and
             $PSNativeCommandArgumentPassing -in @('Standard', 'Windows')) {
             $argv = Get-DirectArgvCandidate $standaloneCall $true
             if ($null -ne $argv -and $argv[0] -match '^(?:[a-z]:[\\/]|\\\\).+\.exe$') {
@@ -242,12 +241,12 @@ function Invoke-ParseRequest {
     $nativeArgumentMode = $null
     $powershellVersion = $null
     if ($directArgv -ne $null -or $inspectionArgv -ne $null) {
-        # Windows PowerShell and PowerShell's Legacy mode reconstruct one native command line.
+        # PowerShell's Legacy argument mode reconstructs one native command line.
         # That is not unambiguously equivalent to passing an argv vector, especially for empty
         # and quoted arguments. Standard and Windows mode both use the modern argv contract for
         # .exe applications; the Rust side separately proves that the resolved target is an .exe.
         $modeVariable = Get-Variable -Name PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue
-        if ($modeVariable -ne $null -and $PSVersionTable.PSVersion.Major -eq 7) {
+        if ($modeVariable -ne $null) {
             $mode = $modeVariable.Value.ToString()
             if ($mode -eq 'Standard' -or $mode -eq 'Windows') {
                 $nativeArgumentMode = $mode
@@ -522,8 +521,7 @@ function Invoke-ResolveRequest {
     param($Request)
 
     $application = $null
-    if ($PSVersionTable.PSVersion.Major -eq 7 -and
-        $PSVersionTable.PSVersion.ToString() -ceq $Request.powershell_version -and
+    if ($PSVersionTable.PSVersion.ToString() -ceq $Request.powershell_version -and
         $PSNativeCommandArgumentPassing -in @('Standard', 'Windows') -and
         $PSNativeCommandArgumentPassing.ToString() -ceq $Request.native_argument_mode) {
         # Accept only the literal name certified by syntax analysis, not script
@@ -1013,9 +1011,7 @@ function Add-CommandsFromPipelineBase {
         return Add-CommandsFromPipelineAst $pipeline $commands $localConstants
     }
 
-    # Windows PowerShell 5.1 does not define PipelineChainAst, so avoid a direct type
-    # reference here and instead check the runtime type name.
-    if ($pipeline.GetType().FullName -eq 'System.Management.Automation.Language.PipelineChainAst') {
+    if ($pipeline -is [System.Management.Automation.Language.PipelineChainAst]) {
         return Add-CommandsFromPipelineChain $pipeline $commands $localConstants
     }
 

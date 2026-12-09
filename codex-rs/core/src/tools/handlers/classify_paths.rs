@@ -24,7 +24,6 @@ pub(crate) struct ClassifyPathsHandler;
 struct Arguments {
     paths: Vec<String>,
     repository: Option<String>,
-    environment_id: Option<String>,
 }
 
 impl ToolExecutor<ToolInvocation> for ClassifyPathsHandler {
@@ -39,13 +38,12 @@ impl ToolExecutor<ToolInvocation> for ClassifyPathsHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: "classify_paths".into(),
-            description: "Classify a batch of literal paths in one local Git repository. Returns independent tracked, ignored, generated and build_output labels: true, false, or null with unknown_reason, each with evidence. Labels are not mutually exclusive: tracked paths are still evaluated with check-ignore --no-index (including global/info excludes and winning negations). tracked means exact live-index membership, not a directory's descendants; tracked_descendants reports those separately. generated uses effective linguist-generated/generated Git attributes and recognized generated-file comment headers in at most the first 8192 bytes/16 lines. build_output uses an explicit build-output Git attribute or a Cargo-created CACHEDIR.TAG in an ancestor within this repository. Attribute set/true means true; unset/false means false; unspecified or other values are not proof. Conflicting declarations yield unknown. No declaration, absent marker, extension, directory name, ignored status or tracked status proves another label false. Directories and missing files can still have Git evidence; headers are not followed through symlinks/junctions. Per-mechanism failures remain errors/unknown rather than erasing independent evidence; path errors reference a shared observation_errors entry when available. Provenance declarations are not generator execution proof; point-in-time observations are not coherent snapshots or source-review coverage. No fetches, filters, hooks or repository writes. Remote/restricted environments are unsupported; select a local environment with full disk read access. Outputs must fit the delivery budget; narrow the path batch if necessary.".into(),
+            description: "Classify a batch of literal paths in one local Git repository. Returns independent tracked, ignored, generated and build_output labels: true, false, or null with unknown_reason, each with evidence. Labels are not mutually exclusive: tracked paths are still evaluated with check-ignore --no-index (including global/info excludes and winning negations). tracked means exact live-index membership, not a directory's descendants; tracked_descendants reports those separately. generated uses effective linguist-generated/generated Git attributes and recognized generated-file comment headers in at most the first 8192 bytes/16 lines. build_output uses an explicit build-output Git attribute or a Cargo-created CACHEDIR.TAG in an ancestor within this repository. Attribute set/true means true; unset/false means false; unspecified or other values are not proof. Conflicting declarations yield unknown. No declaration, absent marker, extension, directory name, ignored status or tracked status proves another label false. Directories and missing files can still have Git evidence; headers are not followed through symlinks/junctions. Per-mechanism failures remain errors/unknown rather than erasing independent evidence; path errors reference a shared observation_errors entry when available. Provenance declarations are not generator execution proof; point-in-time observations are not coherent snapshots or source-review coverage. No fetches, filters, hooks or repository writes. Requires access to the local repository. Outputs must fit the delivery budget; narrow the path batch if necessary.".into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("paths".into(), JsonSchema { min_items: Some(1), max_items: Some(64), ..JsonSchema::array(JsonSchema::string(None), Some("1-64 literal paths relative to the discovered repository root, not cwd. No absolute, empty, dot, parent or trailing-separator components; at most 4096 UTF-8 bytes/64 components per path. Wildcards are literal.".into())) }),
                 ("repository".into(), JsonSchema::string(Some("Directory in the repository to inspect, relative to the selected environment cwd or absolute. Defaults to that cwd; Git discovers its worktree root.".into()))),
-                ("environment_id".into(), JsonSchema::string(Some("Selected local environment; omit for the primary environment.".into()))),
             ]), Some(vec!["paths".into()]), Some(false.into())),
             output_schema: Some(output_schema().into()),
         })
@@ -61,7 +59,6 @@ impl ToolExecutor<ToolInvocation> for ClassifyPathsHandler {
             let args: Arguments = parse_arguments(arguments)?;
             let environment = wait_for_tool_environment(
                 &invocation.step_context.environments,
-                args.environment_id.as_deref(),
                 &invocation.cancellation_token,
             )
             .await?
@@ -70,8 +67,7 @@ impl ToolExecutor<ToolInvocation> for ClassifyPathsHandler {
                     "classify_paths requires a selected local environment".into(),
                 )
             })?;
-            if environment.environment.is_remote()
-                || !invocation
+            if !invocation
                     .step_context
                     .turn
                     .file_system_sandbox_policy()

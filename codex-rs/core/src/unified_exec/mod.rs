@@ -17,7 +17,7 @@
 //! This keeps policy logic and user interaction centralized while the PTY/process
 //! concerns remain isolated here. The implementation is split between:
 //! - `process.rs`: PTY process lifecycle + output buffering.
-//! - `process_state.rs`: shared exit/failure state for local and remote processes.
+//! - `process_state.rs`: shared exit/failure state for native processes.
 //! - `process_manager.rs`: orchestration (approvals, sandboxing, reuse) and request handling.
 
 use std::collections::HashMap;
@@ -44,7 +44,6 @@ use crate::sandboxing::SandboxPermissions;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_context::TurnEnvironment;
-use crate::shell::ShellType;
 use crate::tools::command_execution::CommandAttemptKey;
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::context::SharedTurnDiffTracker;
@@ -57,8 +56,6 @@ mod process;
 pub(crate) mod process_inventory;
 mod process_manager;
 mod process_state;
-pub(crate) mod speculative_shell;
-
 
 pub(crate) use errors::UnifiedExecError;
 pub(crate) use process::ObservedSpawnLifecycle;
@@ -77,7 +74,6 @@ pub(crate) const MAX_INITIAL_YIELD_TIME_MS: u64 = 300_000;
 pub(crate) use codex_features::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
 
 pub(crate) const UNIFIED_EXEC_OUTPUT_MAX_BYTES: usize = 1024 * 1024; // 1 MiB
-pub(crate) const UNIFIED_EXEC_OUTPUT_MAX_TOKENS: usize = UNIFIED_EXEC_OUTPUT_MAX_BYTES / 4;
 pub(crate) const MAX_UNIFIED_EXEC_PROCESSES: usize = 64;
 
 pub(crate) struct UnifiedExecContext {
@@ -138,7 +134,6 @@ pub(crate) struct ExecCommandRequest {
     pub attempt_key: CommandAttemptKey,
     pub managed_build_wait_key: Option<ManagedBuildWaitKey>,
     pub raw_output_artifact: RawOutputArtifact,
-    pub shell_type: Option<ShellType>,
     pub shell_wrapper_is_owned: bool,
     pub hook_command: String,
     pub process_id: u32,
@@ -165,19 +160,19 @@ pub(crate) struct ExecCommandRequest {
 #[derive(Clone, Default)]
 pub(crate) struct PendingSpawnRegistration {
     processes: Arc<StdMutex<Vec<Arc<UnifiedExecProcess>>>>,
-    termination_owner: Option<process::ProcessTerminationOwner>,
-    /// Set by the launch owner before its first spawn, remote start or
-    /// prepared-host hand-off. Unset means this request created no process;
+    owner_runtime: Option<tokio::runtime::Handle>,
+    /// Set by the launch owner before its first native spawn. Unset means
+    /// this request created no process;
     /// set says nothing about how the launch ended.
     launch_attempted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 
 impl PendingSpawnRegistration {
-    fn with_termination_owner(owner: process::ProcessTerminationOwner) -> Self {
+    fn with_owner_runtime(owner: tokio::runtime::Handle) -> Self {
         Self {
             processes: Arc::default(),
-            termination_owner: Some(owner),
+            owner_runtime: Some(owner),
             launch_attempted: Arc::default(),
         }
     }
@@ -194,8 +189,8 @@ impl PendingSpawnRegistration {
 
 
     pub(crate) fn register(&self, process: Arc<UnifiedExecProcess>) {
-        if let Some(owner) = self.termination_owner.as_ref() {
-            process.set_termination_owner(owner.clone());
+        if let Some(owner) = self.owner_runtime.as_ref() {
+            process.set_owner_runtime(owner.clone());
         }
         self.processes
             .lock()
@@ -221,8 +216,8 @@ impl PendingSpawnRegistration {
         if processes.is_empty() {
             return;
         }
-        // The final process owner can run native/client destructors. Keep both
-        // those destructors and their nested locks off the asynchronous caller.
+        // The final process owner can run native destructors. Keep those
+        // destructors and their nested locks off the asynchronous caller.
         // The worker owns the vector even if the awaiting caller is cancelled.
         if let Err(error) = tokio::task::spawn_blocking(move || {
             drop(processes);
@@ -495,7 +490,6 @@ pub(crate) struct UnifiedExecProcessManager {
     pending_cleanup_owners: Arc<process_manager::PendingProcessCleanupOwners>,
     max_write_stdin_yield_time_ms: u64,
     executor_ready_environments: StdMutex<HashSet<String>>,
-    speculative_shell: Arc<speculative_shell::SpeculativeShellSlot>,
 }
 
 impl UnifiedExecProcessManager {
@@ -506,13 +500,7 @@ impl UnifiedExecProcessManager {
             max_write_stdin_yield_time_ms: max_write_stdin_yield_time_ms
                 .max(MIN_EMPTY_YIELD_TIME_MS),
             executor_ready_environments: StdMutex::new(HashSet::new()),
-            speculative_shell: Arc::default(),
         }
-    }
-
-    /// Lookahead for an announced shell-capable call (speculative shell prototype).
-    pub(crate) fn prime_speculative_shell(&self) {
-        self.speculative_shell.prime();
     }
 
     /// Effective ceiling for an empty `write_stdin` poll. A nested tool call
@@ -555,8 +543,7 @@ struct ProcessEntry {
     cwd: PathUri,
     initial_exec_command_active: Arc<std::sync::atomic::AtomicBool>,
     hook_command: String,
-    /// `PostToolUse` cwd captured at launch: the command cwd for local
-    /// environments, `None` for remote ones. Later polls may run in other turns.
+    /// `PostToolUse` cwd captured at launch. Later polls may run in other turns.
     hook_cwd: Option<PathUri>,
     search_exit_one_is_no_match: bool,
     tty: bool,

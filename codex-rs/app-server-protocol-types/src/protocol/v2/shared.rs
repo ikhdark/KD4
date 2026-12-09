@@ -1,6 +1,5 @@
 use codex_experimental_api_macros::ExperimentalApi;
 use codex_protocol::config_types::SandboxMode as CoreSandboxMode;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval as CoreAskForApproval;
 use codex_protocol::protocol::CodexErrorInfo as CoreCodexErrorInfo;
 use codex_protocol::protocol::GranularApprovalConfig as CoreGranularApprovalConfig;
@@ -12,7 +11,6 @@ use serde::de::IgnoredAny;
 use serde::de::MapAccess;
 use serde::de::Visitor;
 use std::fmt;
-use std::path::Path;
 use ts_rs::TS;
 
 // Macro to declare a camelCased API v2 enum mirroring a core enum which
@@ -350,45 +348,6 @@ pub enum SandboxMode {
     ReadOnly,
     WorkspaceWrite,
     DangerFullAccess,
-}
-
-impl SandboxMode {
-    pub fn to_core(self) -> CoreSandboxMode {
-        match self {
-            SandboxMode::ReadOnly => CoreSandboxMode::ReadOnly,
-            SandboxMode::WorkspaceWrite => CoreSandboxMode::WorkspaceWrite,
-            SandboxMode::DangerFullAccess => CoreSandboxMode::DangerFullAccess,
-        }
-    }
-
-    /// Produces a lossy classification for the legacy app-server sandbox field.
-    /// The canonical permission profile remains authoritative for authorization;
-    /// this label does not capture all filesystem grants, denials, or network restrictions.
-    ///
-    /// `None` means the profile cannot be represented by the legacy field. Callers should send
-    /// the richer permissions selection when one is available.
-    pub fn from_permission_profile(
-        permission_profile: &PermissionProfile,
-        cwd: &Path,
-    ) -> Option<Self> {
-        match permission_profile {
-            PermissionProfile::Disabled => Some(Self::DangerFullAccess),
-            PermissionProfile::External { .. } => None,
-            PermissionProfile::Managed { .. } => {
-                let file_system_policy = permission_profile.file_system_sandbox_policy();
-                if file_system_policy.has_full_disk_write_access() {
-                    permission_profile
-                        .network_sandbox_policy()
-                        .is_enabled()
-                        .then_some(Self::DangerFullAccess)
-                } else if file_system_policy.can_write_path_with_cwd(cwd, cwd) {
-                    Some(Self::WorkspaceWrite)
-                } else {
-                    Some(Self::ReadOnly)
-                }
-            }
-        }
-    }
 }
 
 impl From<CoreSandboxMode> for SandboxMode {

@@ -1,39 +1,22 @@
-use codex_protocol::config_types::ForcedLoginMethod;
-
 /// Authentication restrictions supplied by locally managed requirements.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedAuthPolicy {
-    pub allowed_login_methods: Option<Vec<ForcedLoginMethod>>,
+    pub allow_chatgpt_login: bool,
     pub allowed_chatgpt_workspaces: Option<Vec<String>>,
 }
 
-impl ManagedAuthPolicy {
-    pub fn allows_login_method(
-        &self,
-        method: ForcedLoginMethod,
-        forced_login_method: Option<ForcedLoginMethod>,
-        forced_workspaces: Option<&[String]>,
-    ) -> bool {
-        forced_login_method.is_none_or(|forced| forced == method)
-            && self
-                .allowed_login_methods
-                .as_ref()
-                .is_none_or(|allowed| allowed.contains(&method))
-            && (method != ForcedLoginMethod::Chatgpt
-                || self.has_eligible_chatgpt_workspace(forced_workspaces))
+impl Default for ManagedAuthPolicy {
+    fn default() -> Self {
+        Self {
+            allow_chatgpt_login: true,
+            allowed_chatgpt_workspaces: None,
+        }
     }
+}
 
-    pub fn allowed_login_methods(
-        &self,
-        forced_login_method: Option<ForcedLoginMethod>,
-        forced_workspaces: Option<&[String]>,
-    ) -> Vec<ForcedLoginMethod> {
-        [ForcedLoginMethod::Api, ForcedLoginMethod::Chatgpt]
-            .into_iter()
-            .filter(|method| {
-                self.allows_login_method(*method, forced_login_method, forced_workspaces)
-            })
-            .collect()
+impl ManagedAuthPolicy {
+    pub fn allows_chatgpt_login(&self, forced_workspaces: Option<&[String]>) -> bool {
+        self.allow_chatgpt_login && self.has_eligible_chatgpt_workspace(forced_workspaces)
     }
 
     fn has_eligible_chatgpt_workspace(&self, forced_workspaces: Option<&[String]>) -> bool {

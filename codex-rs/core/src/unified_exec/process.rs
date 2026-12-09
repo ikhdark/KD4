@@ -22,26 +22,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::command_output_artifact::capture::RawOutputArtifactTask;
-use codex_exec_server::ExecProcess;
-use codex_exec_server::ExecProcessEvent;
-use codex_exec_server::ProcessSignal as ExecServerProcessSignal;
-use codex_exec_server::StartedExecProcess;
-use codex_exec_server::WriteStatus;
 use codex_protocol::protocol::ExecOutputStream;
-use codex_sandboxing::SandboxType;
 use codex_utils_pty::ExecCommandSession;
 use codex_utils_pty::ProcessSignal as PtyProcessSignal;
 use codex_utils_pty::SpawnedPty;
 
 use super::PendingSpawnRegistration;
 use super::UnifiedExecError;
-use super::async_watcher::lagged_output_marker;
 use super::head_tail_buffer::HeadTailBuffer;
 use super::head_tail_buffer::StreamLayout;
 use super::head_tail_buffer::split_valid_utf8_prefix_with_max;
 use super::process_state::ProcessState;
 
-const EARLY_EXIT_GRACE_PERIOD: Duration = Duration::from_millis(150);
 const CONFIRMED_TERMINATION_TIMEOUT: Duration = Duration::from_secs(30);
 // Increasing background durability grace must not extend foreground reads.
 const RAW_OUTPUT_ARTIFACT_READINESS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -183,21 +175,10 @@ async fn flush_aggregate_output(
     pending: &OutputBuffer,
     completion: &OutputBuffer,
     decoder: &mut AggregateOutputDecoder,
-    gap: Option<&ProcessOutputGap>,
 ) {
-    let (stdout, stderr) = match gap {
-        Some(ProcessOutputGap::Capture(ExecOutputStream::Stdout)) => {
-            (std::mem::take(&mut decoder.stdout), Vec::new())
-        }
-        Some(ProcessOutputGap::Capture(ExecOutputStream::Stderr)) => {
-            (Vec::new(), std::mem::take(&mut decoder.stderr))
-        }
-        _ => (
-            std::mem::take(&mut decoder.stdout),
-            std::mem::take(&mut decoder.stderr),
-        ),
-    };
-    if gap.is_none() && stdout.is_empty() && stderr.is_empty() {
+    let stdout = std::mem::take(&mut decoder.stdout);
+    let stderr = std::mem::take(&mut decoder.stderr);
+    if stdout.is_empty() && stderr.is_empty() {
         return;
     }
     let mut pending = pending.lock().await;
@@ -209,19 +190,6 @@ async fn flush_aggregate_output(
         }
         buffer.push_stream_chunk(0, &stdout);
         buffer.push_stream_chunk(1, &stderr);
-        match gap {
-            Some(ProcessOutputGap::Evicted(skipped)) => buffer.record_lagged_chunks(*skipped),
-            Some(ProcessOutputGap::Capture(_)) => {
-                buffer.record_output_seam();
-                buffer.record_incomplete_capture();
-            }
-            None => {}
-        }
-    }
-    if let Some(ProcessOutputGap::Evicted(skipped)) = gap {
-        // Polling reports its lag count as a suffix. The completion snapshot
-        // is independent of polling and needs its own notice.
-        completion.push_display_notice(&lagged_output_marker(*skipped));
     }
 }
 
@@ -298,18 +266,6 @@ impl ProcessArtifactCapture {
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum ProcessOutputGap {
-    Evicted(u64),
-    Capture(ExecOutputStream),
-}
-
-#[derive(Clone, Debug)]
-pub(super) enum ProcessOutputEvent {
-    Chunk(ProcessOutputChunk),
-    Gap(ProcessOutputGap),
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct ProcessOutputChunk {
     pub(crate) stream: ExecOutputStream,
     pub(crate) bytes: Arc<Vec<u8>>,
@@ -318,7 +274,7 @@ pub(crate) struct ProcessOutputChunk {
 impl ProcessOutputChunk {
     async fn publish(
         self,
-        output_tx: &broadcast::Sender<ProcessOutputEvent>,
+        output_tx: &broadcast::Sender<ProcessOutputChunk>,
         output_notify: &Notify,
         output_progress: &watch::Sender<std::time::Instant>,
         artifact: Option<&ProcessArtifactCapture>,
@@ -329,7 +285,7 @@ impl ProcessOutputChunk {
             output_progress.send_replace(std::time::Instant::now());
             artifact.map(|capture| (capture, Arc::clone(&self.bytes)))
         };
-        let _ = output_tx.send(ProcessOutputEvent::Chunk(self));
+        let _ = output_tx.send(self);
         output_notify.notify_waiters();
         if let Some((capture, bytes)) = raw {
             capture.send(ArtifactMessage::Chunk(bytes)).await;
@@ -387,18 +343,6 @@ pub(crate) struct OutputHandles {
     pub(crate) cancellation_token: CancellationToken,
 }
 
-/// Transport-specific process handle used by unified exec.
-enum ProcessHandle {
-    Local(Arc<ExecCommandSession>),
-    ExecServer(Arc<dyn ExecProcess>),
-}
-
-#[derive(Clone)]
-pub(super) struct ProcessTerminationOwner {
-    pub(super) tasks: tokio_util::task::TaskTracker,
-    pub(super) runtime: tokio::runtime::Handle,
-}
-
 type TerminalCompletionReceiver = watch::Receiver<Option<Result<(), String>>>;
 
 #[derive(Clone, Copy)]
@@ -422,21 +366,20 @@ impl Drop for TerminationAttempt<'_> {
     }
 }
 
-/// Unified wrapper over directly spawned PTY sessions and exec-server-backed
-/// processes.
+/// Process state and output custody over a native PTY or pipe session.
 pub(crate) struct UnifiedExecProcess {
     launch_observation: Option<codex_utils_pty::process_observation::ProcessObservationContext>,
     pub(crate) environment: std::sync::OnceLock<crate::session::turn_context::TurnEnvironment>,
     // Host-observed launch acknowledgement, before output readers or startup
-    // reporting can wait. This is not an exact remote OS start timestamp.
+    // reporting can wait.
     launch_observed_at: std::time::Instant,
     incarnation: std::sync::OnceLock<uuid::Uuid>,
     validation: std::sync::OnceLock<crate::validation::CommandValidation>,
-    process_handle: ProcessHandle,
-    termination_owner: std::sync::OnceLock<ProcessTerminationOwner>,
-    output_tx: broadcast::Sender<ProcessOutputEvent>,
+    process_handle: Arc<ExecCommandSession>,
+    owner_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
+    output_tx: broadcast::Sender<ProcessOutputChunk>,
     output_progress: watch::Sender<std::time::Instant>,
-    initial_output_rx: StdMutex<Option<broadcast::Receiver<ProcessOutputEvent>>>,
+    initial_output_rx: StdMutex<Option<broadcast::Receiver<ProcessOutputChunk>>>,
     output_buffer: OutputBuffer,
     completion_output_buffer: OutputBuffer,
     stdout_buffer: OutputBuffer,
@@ -459,11 +402,9 @@ pub(crate) struct UnifiedExecProcess {
     terminal_completion: StdMutex<Option<TerminalCompletionReceiver>>,
     native_validation_proof: std::sync::OnceLock<crate::validation_task::ExecCompilationProof>,
     cargo_reconciliation_probe: std::sync::Mutex<Option<crate::tools::handlers::source_path_repair::completion::CargoProbe>>,
-    output_shutdown: CancellationToken,
     raw_output_artifact: Option<Arc<Mutex<RawOutputArtifact>>>,
     raw_output_target: Option<RawOutputArtifact>,
     artifact_ready: CancellationToken,
-    sandbox_type: SandboxType,
     _spawn_lifecycle: Arc<StdMutex<Option<SpawnLifecycleHandle>>>,
 }
 
@@ -472,7 +413,6 @@ impl std::fmt::Debug for UnifiedExecProcess {
         f.debug_struct("UnifiedExecProcess")
             .field("has_exited", &self.has_exited())
             .field("exit_code", &self.exit_code())
-            .field("sandbox_type", &self.sandbox_type)
             .finish_non_exhaustive()
     }
 }
@@ -539,16 +479,16 @@ impl UnifiedExecProcess {
             }
         };
         // An idle observer owns no shutdown-barrier slot.
-        if let Some(owner) = self.termination_owner.get() {
-            owner.runtime.spawn(watchdog);
+        if let Some(runtime) = self.owner_runtime.get() {
+            runtime.spawn(watchdog);
         } else {
             tokio::spawn(watchdog);
         }
     }
 
 
-    pub(super) fn set_termination_owner(&self, owner: ProcessTerminationOwner) {
-        let _ = self.termination_owner.set(owner);
+    pub(super) fn set_owner_runtime(&self, runtime: tokio::runtime::Handle) {
+        let _ = self.owner_runtime.set(runtime);
     }
 
     pub(super) fn set_validation(&self, context: Option<crate::validation::CommandValidation>) {
@@ -565,8 +505,7 @@ impl UnifiedExecProcess {
     }
 
     fn new(
-        process_handle: ProcessHandle,
-        sandbox_type: SandboxType,
+        process_handle: Arc<ExecCommandSession>,
         spawn_lifecycle: Option<SpawnLifecycleHandle>,
         raw_output_artifact: Option<RawOutputArtifact>,
     ) -> Self {
@@ -634,7 +573,7 @@ impl UnifiedExecProcess {
             validation: std::sync::OnceLock::new(),
             incarnation: std::sync::OnceLock::new(),
             process_handle,
-            termination_owner: std::sync::OnceLock::new(),
+            owner_runtime: std::sync::OnceLock::new(),
             output_tx,
             output_progress,
             initial_output_rx: StdMutex::new(Some(output_rx)),
@@ -660,11 +599,9 @@ impl UnifiedExecProcess {
             terminal_completion: StdMutex::new(None),
             native_validation_proof: std::sync::OnceLock::new(),
             cargo_reconciliation_probe: std::sync::Mutex::new(None),
-            output_shutdown: CancellationToken::new(),
             raw_output_target: raw_output_artifact.clone(),
             raw_output_artifact: raw_output_artifact.map(|artifact| Arc::new(Mutex::new(artifact))),
             artifact_ready: CancellationToken::new(),
-            sandbox_type,
             _spawn_lifecycle: spawn_lifecycle,
         }
     }
@@ -726,65 +663,27 @@ impl UnifiedExecProcess {
         // Commit before awaiting: cancellation must not reopen input or permit
         // later writes while an already-requested close continues at its owner.
         self.stdin_closed.store(true, Ordering::Release);
-        match &self.process_handle {
-            ProcessHandle::Local(handle) => handle.close_stdin_ordered().await
-                .map_err(|error| UnifiedExecError::CloseStdin { message: error.to_string() }),
-            ProcessHandle::ExecServer(handle) => match handle.close_stdin().await {
-                Ok(response) if matches!(response.status, WriteStatus::Accepted | WriteStatus::StdinClosed) => Ok(()),
-                Ok(response) => Err(UnifiedExecError::CloseStdin {
-                    message: format!("executor returned {:?}; EOF is unconfirmed", response.status),
-                }),
-                Err(error) => Err(UnifiedExecError::CloseStdin { message: error.to_string() }),
-            },
-        }
+        self.process_handle.close_stdin_ordered().await
+            .map_err(|error| UnifiedExecError::CloseStdin { message: error.to_string() })
     }
 
     pub(super) async fn write(&self, data: &[u8]) -> Result<(), UnifiedExecError> {
         if self.stdin_closed.load(Ordering::Acquire) {
             return Err(UnifiedExecError::StdinClosed);
         }
-        match &self.process_handle {
-            ProcessHandle::Local(process_handle) => process_handle
-                .writer_sender()
-                .send_slice(data)
-                .await
-                .map_err(|error| match error {
-                    codex_utils_pty::StdinSendError::Closed(()) => {
-                        self.stdin_closed.store(true, Ordering::Release);
-                        UnifiedExecError::StdinClosed
-                    }
-                    codex_utils_pty::StdinSendError::TooLarge { actual, limit, .. } => {
-                        UnifiedExecError::StdinInputTooLarge { actual, limit }
-                    }
-                }),
-            ProcessHandle::ExecServer(process_handle) => {
-                match process_handle.write(data.to_vec()).await {
-                    Ok(response) => match response.status {
-                        WriteStatus::Accepted => Ok(()),
-                        WriteStatus::StdinClosed => {
-                            self.stdin_closed.store(true, Ordering::Release);
-                            Err(UnifiedExecError::StdinClosed)
-                        }
-                        WriteStatus::UnknownProcess => Err(UnifiedExecError::process_failed(
-                            "remote executor no longer recognizes the process; exit is unconfirmed"
-                                .to_string(),
-                        )),
-                        WriteStatus::Starting => Err(UnifiedExecError::WriteToStdin),
-                    },
-                    Err(err) => Err(UnifiedExecError::process_failed(err.to_string())),
+        self.process_handle
+            .writer_sender()
+            .send_slice(data)
+            .await
+            .map_err(|error| match error {
+                codex_utils_pty::StdinSendError::Closed(()) => {
+                    self.stdin_closed.store(true, Ordering::Release);
+                    UnifiedExecError::StdinClosed
                 }
-            }
-        }
-    }
-
-    /// Whether an abandoned `write` is known to have queued nothing.
-    pub(super) fn cancelled_write_is_unsent(&self) -> bool {
-        match &self.process_handle {
-            // Local write has no await after queue admission. Cancelling a
-            // pending mpsc send cannot have delivered any of this message.
-            ProcessHandle::Local(_) => true,
-            ProcessHandle::ExecServer(process) => process.cancelled_write_is_unsent(),
-        }
+                codex_utils_pty::StdinSendError::TooLarge { actual, limit, .. } => {
+                    UnifiedExecError::StdinInputTooLarge { actual, limit }
+                }
+            })
     }
 
     pub(super) fn output_handles(&self) -> OutputHandles {
@@ -804,7 +703,7 @@ impl UnifiedExecProcess {
         self.output_closed.load(Ordering::Acquire)
     }
 
-    pub(super) fn take_output_receiver(&self) -> Option<broadcast::Receiver<ProcessOutputEvent>> {
+    pub(super) fn take_output_receiver(&self) -> Option<broadcast::Receiver<ProcessOutputChunk>> {
         self.initial_output_rx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -964,10 +863,7 @@ impl UnifiedExecProcess {
 
     pub(super) fn has_exited(&self) -> bool {
         let state = self.state_rx.borrow().clone();
-        let exited = match &self.process_handle {
-            ProcessHandle::Local(process_handle) => state.has_exited || process_handle.has_exited(),
-            ProcessHandle::ExecServer(_) => state.has_exited,
-        };
+        let exited = state.has_exited || self.process_handle.has_exited();
         if exited && state.exit_observed_at.is_none() {
             self.state_tx.send_if_modified(|state| {
                 if state.exit_observed_at.is_some() {
@@ -990,64 +886,29 @@ impl UnifiedExecProcess {
 
     pub(super) fn exit_code(&self) -> Option<i32> {
         let state = self.state_rx.borrow().clone();
-        match &self.process_handle {
-            ProcessHandle::Local(process_handle) => {
-                state.exit_code.or_else(|| process_handle.exit_code())
-            }
-            ProcessHandle::ExecServer(_) => state.exit_code,
-        }
+        state.exit_code.or_else(|| self.process_handle.exit_code())
     }
 
     pub(super) fn finish_termination(&self) {
-        match &self.process_handle {
-            ProcessHandle::Local(process_handle) => {
-                // Closing the PTY helpers drops the output senders. Let the output task observe
-                // that closure so it can finalize the raw-output artifact before publishing the
-                // output-closed lifecycle signal.
-                if process_handle.termination_is_confirmed() {
-                    process_handle.finish();
-                } else {
-                    // Root exit and the output grace deadline do not prove
-                    // that the native tree is empty. Keep cleanup control for
-                    // stored-process shutdown, releasing it only on the native
-                    // empty-tree observation used by replay retirement.
-                    process_handle.finish_for_replay();
-                }
-            }
-            ProcessHandle::ExecServer(_) => {
-                // The output worker owns artifact finalization and publishes
-                // output closure only after the retained bytes are durable.
-                self.output_shutdown.cancel();
-            }
+        // Closing the PTY helpers drops the output senders. Let the output task observe
+        // that closure so it can finalize the raw-output artifact before publishing the
+        // output-closed lifecycle signal.
+        if self.process_handle.termination_is_confirmed() {
+            self.process_handle.finish();
+        } else {
+            // Root exit and the output grace deadline do not prove
+            // that the native tree is empty. Keep cleanup control for
+            // stored-process shutdown, releasing it only on the native
+            // empty-tree observation used by replay retirement.
+            self.process_handle.finish_for_replay();
         }
         self.cancellation_token.cancel();
     }
 
     pub(super) fn terminate(&self) {
         self.termination_requested.store(true, Ordering::Release);
-        match &self.process_handle {
-            ProcessHandle::Local(process_handle) => {
-                process_handle.schedule_termination();
-                self.cancellation_token.cancel();
-            }
-            ProcessHandle::ExecServer(process_handle) => {
-                let process_handle = Arc::clone(process_handle);
-                let termination = async move {
-                    if let Err(error) = process_handle.terminate().await {
-                        process_handle.record_unresolved_termination(&error.to_string());
-                        tracing::warn!(%error, "failed to terminate remote unified-exec process");
-                    }
-                };
-                if let Some(owner) = self.termination_owner.get() {
-                    owner.tasks.spawn_on(termination, &owner.runtime);
-                } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    // Standalone processes have no session cleanup owner.
-                    runtime.spawn(termination);
-                } else {
-                    tracing::warn!("remote process termination has no runtime owner");
-                }
-            }
-        }
+        self.process_handle.schedule_termination();
+        self.cancellation_token.cancel();
     }
 
     pub(super) async fn terminate_confirmed(&self) -> Result<(), UnifiedExecError> {
@@ -1082,50 +943,38 @@ impl UnifiedExecProcess {
 
     async fn terminate_confirmed_inner(&self) -> Result<(), UnifiedExecError> {
         // Even an exited root can leave live descendants in the retained job.
-        match &self.process_handle {
-            ProcessHandle::Local(process_handle) => {
-                let termination_handle = Arc::clone(process_handle);
-                tokio::task::spawn_blocking(move || termination_handle.request_terminate())
-                    .await
-                    .map_err(|err| {
-                        UnifiedExecError::process_failed(format!(
-                            "process termination worker failed: {err}"
-                        ))
-                    })?
-                    .map_err(|err| UnifiedExecError::process_failed(err.to_string()))?;
+        let process_handle = &self.process_handle;
+        let termination_handle = Arc::clone(process_handle);
+        tokio::task::spawn_blocking(move || termination_handle.request_terminate())
+            .await
+            .map_err(|err| {
+                UnifiedExecError::process_failed(format!(
+                    "process termination worker failed: {err}"
+                ))
+            })?
+            .map_err(|err| UnifiedExecError::process_failed(err.to_string()))?;
 
-                let mut state_rx = self.state_rx.clone();
-                while !self.has_exited() {
-                    if process_handle.exit_observation_lost() {
-                        return Err(UnifiedExecError::process_failed(
-                            MISSING_LOCAL_EXIT_STATUS_MESSAGE.to_string(),
-                        ));
-                    }
-                    state_rx.changed().await.map_err(|_| {
-                        UnifiedExecError::process_failed(
-                            "process state channel closed before termination was confirmed"
-                                .to_string(),
-                        )
-                    })?;
-                }
-                if !process_handle.termination_is_confirmed() {
-                    self.finish_termination();
-                    return Err(UnifiedExecError::process_failed(
-                        "shutdown uncertain: native cancellation and root exit do not confirm tree shutdown".to_string(),
-                    ));
-                }
+        let mut state_rx = self.state_rx.clone();
+        while !self.has_exited() {
+            if process_handle.exit_observation_lost() {
+                return Err(UnifiedExecError::process_failed(
+                    MISSING_LOCAL_EXIT_STATUS_MESSAGE.to_string(),
+                ));
             }
-            ProcessHandle::ExecServer(process_handle) => {
-                process_handle
-                    .terminate()
-                    .await
-                    .map_err(|err| UnifiedExecError::process_failed(err.to_string()))?;
-            }
+            state_rx.changed().await.map_err(|_| {
+                UnifiedExecError::process_failed(
+                    "process state channel closed before termination was confirmed"
+                        .to_string(),
+                )
+            })?;
         }
-        let native_exit_code = match &self.process_handle {
-            ProcessHandle::Local(process_handle) => process_handle.exit_code(),
-            ProcessHandle::ExecServer(_) => None,
-        };
+        if !process_handle.termination_is_confirmed() {
+            self.finish_termination();
+            return Err(UnifiedExecError::process_failed(
+                "shutdown uncertain: native cancellation and root exit do not confirm tree shutdown".to_string(),
+            ));
+        }
+        let native_exit_code = process_handle.exit_code();
         // The collector can publish an exit code while termination is in
         // flight. Prefer that observation under the same lock as the update.
         self.state_tx.send_modify(|state| {
@@ -1139,25 +988,17 @@ impl UnifiedExecProcess {
     /// An interrupt is not a termination request: the process may handle it and
     /// keep running, so stall notices and observations stay live.
     pub(super) async fn interrupt(&self) -> Result<(), UnifiedExecError> {
-        match &self.process_handle {
-            ProcessHandle::Local(process_handle) => {
-                let process_handle = Arc::clone(process_handle);
-                tokio::task::spawn_blocking(move || {
-                    process_handle.signal(PtyProcessSignal::Interrupt)
-                })
-                .await
-                .map_err(|err| {
-                    UnifiedExecError::process_failed(format!(
-                        "process interrupt worker failed: {err}"
-                    ))
-                })?
-                .map_err(|err| UnifiedExecError::process_failed(err.to_string()))
-            }
-            ProcessHandle::ExecServer(process_handle) => process_handle
-                .signal(ExecServerProcessSignal::Interrupt)
-                .await
-                .map_err(|err| UnifiedExecError::process_failed(err.to_string())),
-        }
+        let process_handle = Arc::clone(&self.process_handle);
+        tokio::task::spawn_blocking(move || {
+            process_handle.signal(PtyProcessSignal::Interrupt)
+        })
+        .await
+        .map_err(|err| {
+            UnifiedExecError::process_failed(format!(
+                "process interrupt worker failed: {err}"
+            ))
+        })?
+        .map_err(|err| UnifiedExecError::process_failed(err.to_string()))
     }
 
     pub(super) fn session_capabilities(
@@ -1165,10 +1006,8 @@ impl UnifiedExecProcess {
         tty: bool,
     ) -> crate::tools::context::ExecSessionCapabilities {
         let running = !self.has_exited();
-        // Non-PTY Windows and remote backends do not guarantee interrupt
-        // delivery. Never advertise a speculative Ctrl-C operation.
-        let interrupt =
-            tty || matches!(&self.process_handle, ProcessHandle::Local(_)) && !cfg!(windows);
+        // Non-PTY Windows does not guarantee interrupt delivery.
+        let interrupt = tty || !cfg!(windows);
         let silent_for_ms = self.silent_for_ms.load(Ordering::Acquire);
         let silent_for_ms = if silent_for_ms == 0 { 0 } else {
             self.silence_notice_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1217,7 +1056,7 @@ impl UnifiedExecProcess {
         self.termination_requested.store(true, Ordering::Release);
         self.state_tx.send_if_modified(|state| {
             if state.shutdown.is_some() { return false; }
-            if was_live && !state.has_exited && !state.sandbox_denied
+            if was_live && !state.has_exited
                 && state.failure_message.is_none()
                 && let Some(interruption) = interruption
             {
@@ -1246,7 +1085,6 @@ impl UnifiedExecProcess {
             };
             state.shutdown == Some(ExecShutdownStatus::ShutdownConfirmed)
                 && state.has_exited
-                && !state.sandbox_denied
                 && match interruption {
                     ValidationInterruption::ExplicitCancellation => {
                         state.exit_code != Some(0) && state.failure_message.is_none()
@@ -1285,7 +1123,7 @@ impl UnifiedExecProcess {
     pub(super) fn native_validation_passed(&self) -> bool {
         let state = self.state_rx.borrow();
         state.has_exited && state.exit_code == Some(0) && state.shutdown.is_none()
-            && state.failure_message.is_none() && !state.sandbox_denied
+            && state.failure_message.is_none()
     }
 
     pub(super) fn retain_native_validation_proof(
@@ -1341,15 +1179,8 @@ impl UnifiedExecProcess {
         self.state_rx.borrow().failure_message.clone()
     }
 
-    /// Only the remote executor's typed notification can establish denial.
-    pub(super) fn sandbox_denied(&self) -> bool {
-        let state = self.state_rx.borrow();
-        state.has_exited && state.sandbox_denied
-    }
-
     pub(super) async fn from_spawned(
         spawned: SpawnedPty,
-        sandbox_type: SandboxType,
         spawn_lifecycle: SpawnLifecycleHandle,
         raw_output_artifact: Option<RawOutputArtifact>,
         pending_spawns: &PendingSpawnRegistration,
@@ -1362,8 +1193,7 @@ impl UnifiedExecProcess {
         } = spawned;
         let capture = process_handle.output_capture();
         let managed = Self::new(
-            ProcessHandle::Local(Arc::new(process_handle)),
-            sandbox_type,
+            Arc::new(process_handle),
             Some(spawn_lifecycle),
             raw_output_artifact,
         );
@@ -1387,8 +1217,6 @@ impl UnifiedExecProcess {
             Ok(exit_code) => {
                 managed.signal_exit(Some(exit_code));
                 managed.finish_termination();
-                // Only remote executors report typed denials. The manager
-                // owns ordinary local output observation, including fast exits.
                 return Ok(managed);
             }
             Err(TryRecvError::Closed) => {
@@ -1402,7 +1230,6 @@ impl UnifiedExecProcess {
             Err(TryRecvError::Empty) => {}
         }
 
-        let mut state_rx = managed.state_rx.clone();
         tokio::spawn({
             let managed = Arc::clone(&managed);
             async move {
@@ -1413,9 +1240,7 @@ impl UnifiedExecProcess {
                         // Session release closes input and schedules native close
                         // without waiting on the blocking pool.
                         #[cfg(windows)]
-                        if let ProcessHandle::Local(process_handle) = &managed.process_handle {
-                            process_handle.release_pty_after_exit();
-                        }
+                        managed.process_handle.release_pty_after_exit();
                     }
                     Err(_) => {
                         managed.signal_exit_failure(MISSING_LOCAL_EXIT_STATUS_MESSAGE.to_string())
@@ -1424,325 +1249,8 @@ impl UnifiedExecProcess {
             }
         });
 
-        // Ordinary commands are observed by the manager's output/deadline
-        // wait. Keep the early exit-status grace only for sandboxed launches.
-        if sandbox_type == SandboxType::None {
-            return Ok(managed);
-        }
-
-        match tokio::time::timeout(EARLY_EXIT_GRACE_PERIOD, async {
-            state_rx
-                .wait_for(|state| state.has_exited)
-                .await
-                .map(|_| ())
-        })
-        .await
-        {
-            Ok(Ok(())) => {
-                managed.finish_termination();
-                if let Some(message) = managed.failure_message() {
-                    return Err(UnifiedExecError::process_failed(message));
-                }
-                return Ok(managed);
-            }
-            Ok(Err(_)) => {
-                managed.finish_termination();
-                return Err(UnifiedExecError::process_failed(
-                    MISSING_LOCAL_EXIT_STATUS_MESSAGE.to_string(),
-                ));
-            }
-            Err(_) => {}
-        }
-
+        // Commands are observed by the manager's output/deadline wait.
         Ok(managed)
-    }
-
-    pub(super) async fn from_exec_server_started(
-        started: StartedExecProcess,
-        raw_output_artifact: Option<RawOutputArtifact>,
-        pending_spawns: &PendingSpawnRegistration,
-    ) -> Result<Arc<Self>, UnifiedExecError> {
-        let process_handle = ProcessHandle::ExecServer(Arc::clone(&started.process));
-        let managed = Self::new(
-            process_handle,
-            SandboxType::None,
-            /*spawn_lifecycle*/ None,
-            raw_output_artifact,
-        );
-        let output_handles = managed.output_handles();
-        // Shutdown and output closure remain owned by their existing signals.
-        drop(Self::spawn_exec_server_output_task(
-            started,
-            output_handles,
-            managed.output_tx.clone(),
-            managed.output_progress.clone(),
-            managed.state_tx.clone(),
-            managed.raw_output_artifact.clone(),
-            managed.artifact_ready.clone(),
-            managed.raw_output_target.clone(),
-            managed.output_shutdown.clone(),
-        ));
-        let managed = Arc::new(managed);
-        pending_spawns.register(Arc::clone(&managed));
-
-        // Already-exited peers still use the normal process owner, so denial
-        // cannot bypass stream custody or the start/end receipt.
-        Ok(managed)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn spawn_exec_server_output_task(
-        started: StartedExecProcess,
-        output_handles: OutputHandles,
-        output_tx: broadcast::Sender<ProcessOutputEvent>,
-        output_progress: watch::Sender<std::time::Instant>,
-        state_tx: watch::Sender<ProcessState>,
-        raw_output_artifact: Option<Arc<Mutex<RawOutputArtifact>>>,
-        artifact_ready: CancellationToken,
-        raw_output_target: Option<RawOutputArtifact>,
-        output_shutdown: CancellationToken,
-    ) -> JoinHandle<()> {
-        let OutputHandles {
-            output_buffer,
-            completion_output_buffer,
-            stdout_buffer,
-            stderr_buffer,
-            output_notify,
-            output_closed,
-            output_closed_notify,
-            cancellation_token,
-        } = output_handles;
-        let process = started.process;
-        let mut events = process.subscribe_events();
-        tokio::spawn(async move {
-            let artifact = ProcessArtifactCapture::spawn(
-                raw_output_artifact,
-                artifact_ready,
-                raw_output_target,
-            );
-            let mut last_seq: u64 = 0;
-            let mut exit_known = false;
-            let mut replay = std::collections::VecDeque::new();
-            let mut capture_closed = false;
-            let mut decoder = AggregateOutputDecoder::default();
-            loop {
-                let replayed = !replay.is_empty();
-                let received = if let Some(event) = replay.pop_front() {
-                    Ok(event)
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = output_shutdown.cancelled() => break,
-                        received = events.recv() => received,
-                    }
-                };
-                let event = match received {
-                    Ok(event) => Some(event),
-                    Err(broadcast::error::RecvError::Lagged(_)) => None,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        state_tx.send_modify(|state| {
-                            *state =
-                                state.failed("exec-server process event stream closed".to_string());
-                        });
-                        break;
-                    }
-                };
-                let event_seq = event.as_ref().and_then(|event| match event {
-                    ExecProcessEvent::Output(chunk) => Some(chunk.seq),
-                    ExecProcessEvent::Exited { seq, .. } | ExecProcessEvent::Closed { seq, .. } => {
-                        Some(*seq)
-                    }
-                    ExecProcessEvent::OutputGap {
-                        through_seq,
-                        capture_incomplete: Some(_),
-                    } => Some(*through_seq),
-                    ExecProcessEvent::Failed(_) => None,
-                    ExecProcessEvent::OutputGap { .. } => None,
-                });
-                let missing_sandbox_denial = matches!(
-                    event.as_ref(),
-                    Some(ExecProcessEvent::Exited {
-                        sandbox_denied: None,
-                        ..
-                    })
-                );
-                if !replayed
-                    && (event.is_none()
-                        || event_seq.is_some_and(|seq| seq > last_seq.saturating_add(1))
-                        || missing_sandbox_denial)
-                {
-                    let response = tokio::select! {
-                        biased;
-                        _ = output_shutdown.cancelled() => break,
-                        response = process.read(
-                            Some(last_seq),
-                            /*max_bytes*/ None,
-                            /*wait_ms*/ Some(0),
-                        ) => response,
-                    };
-                    let response = match response {
-                        Ok(response) => response,
-                        Err(err) => {
-                            state_tx.send_modify(|state| *state = state.failed(err.to_string()));
-                            break;
-                        }
-                    };
-                    match codex_exec_server::replay_process_events(
-                        last_seq, exit_known, response, event,
-                    ) {
-                        Ok(recovered) => replay.extend(recovered),
-                        Err(error) => {
-                            state_tx.send_modify(|state| *state = state.failed(error.to_string()));
-                            break;
-                        }
-                    }
-                    continue;
-                }
-
-                let Some(event) = event else {
-                    continue;
-                };
-                match event {
-                    ExecProcessEvent::OutputGap {
-                        through_seq,
-                        capture_incomplete,
-                    } => {
-                        let skipped = through_seq.saturating_sub(last_seq);
-                        // A producer capture loss occupies its own position; it is not receiver lag.
-                        let lagged = skipped.saturating_sub(u64::from(capture_incomplete.is_some()));
-                        if skipped == 0 {
-                            continue;
-                        }
-                        let capture_gap = capture_incomplete.map(|stream| match stream {
-                            codex_exec_server::ExecOutputStream::Stderr => ExecOutputStream::Stderr,
-                            _ => ExecOutputStream::Stdout,
-                        });
-                        let gaps = [
-                            (lagged > 0).then_some(ProcessOutputGap::Evicted(lagged)),
-                            capture_gap.map(ProcessOutputGap::Capture),
-                        ];
-                        for gap in gaps.into_iter().flatten() {
-                            flush_aggregate_output(
-                                &output_buffer,
-                                &completion_output_buffer,
-                                &mut decoder,
-                                Some(&gap),
-                            )
-                            .await;
-                            match &gap {
-                                ProcessOutputGap::Evicted(skipped) => {
-                                    for buffer in [&stdout_buffer, &stderr_buffer] {
-                                        buffer.lock().await.record_lagged_chunks(*skipped);
-                                    }
-                                }
-                                ProcessOutputGap::Capture(stream) => {
-                                    let buffer = match stream {
-                                        ExecOutputStream::Stdout => &stdout_buffer,
-                                        ExecOutputStream::Stderr => &stderr_buffer,
-                                    };
-                                    let mut buffer = buffer.lock().await;
-                                    buffer.record_output_seam();
-                                    buffer.record_incomplete_capture();
-                                }
-                            }
-                            let _ = output_tx.send(ProcessOutputEvent::Gap(gap));
-                        }
-                        last_seq = through_seq;
-                        output_notify.notify_waiters();
-                        if let Some(capture) = &artifact {
-                            capture.send(ArtifactMessage::Gap).await;
-                        }
-                    }
-                    ExecProcessEvent::Output(chunk) => {
-                        if chunk.seq <= last_seq {
-                            continue;
-                        }
-                        last_seq = chunk.seq;
-                        let (stream, stream_buffer) = match chunk.stream {
-                            codex_exec_server::ExecOutputStream::Stderr => {
-                                (ExecOutputStream::Stderr, &stderr_buffer)
-                            }
-                            _ => (ExecOutputStream::Stdout, &stdout_buffer),
-                        };
-                        let bytes = Arc::new(chunk.chunk.into_inner());
-                        append_output_chunk(
-                            &output_buffer,
-                            &completion_output_buffer,
-                            stream_buffer,
-                            &mut decoder,
-                            &stream,
-                            &bytes,
-                        )
-                        .await;
-                        ProcessOutputChunk { stream, bytes }
-                            .publish(&output_tx, &output_notify, &output_progress, artifact.as_ref())
-                            .await;
-                    }
-                    ExecProcessEvent::Exited {
-                        seq,
-                        exit_code,
-                        sandbox_denied,
-                    } => {
-                        if seq <= last_seq {
-                            continue;
-                        }
-                        last_seq = seq;
-                        exit_known = true;
-                        state_tx.send_modify(|state| {
-                            state.sandbox_denied |= sandbox_denied.unwrap_or(false);
-                            *state = state.exited(Some(exit_code));
-                        });
-                        cancellation_token.cancel();
-                    }
-                    ExecProcessEvent::Closed {
-                        seq,
-                        sandbox_denied,
-                    } => {
-                        if seq <= last_seq {
-                            continue;
-                        }
-                        state_tx.send_modify(|state| {
-                            state.sandbox_denied |= sandbox_denied.unwrap_or(false);
-                        });
-                        capture_closed = true;
-                        break;
-                    }
-                    ExecProcessEvent::Failed(message) => {
-                        state_tx.send_modify(|state| *state = state.failed(message));
-                        break;
-                    }
-                }
-            }
-            // Without a terminal Closed event, neither stream's EOF is confirmed.
-            if !capture_closed {
-                for buffer in [&output_buffer, &completion_output_buffer, &stdout_buffer, &stderr_buffer] {
-                    buffer.lock().await.record_incomplete_capture();
-                }
-            }
-            flush_aggregate_output(
-                &output_buffer,
-                &completion_output_buffer,
-                &mut decoder,
-                None,
-            )
-            .await;
-            let artifact_task = if let Some(capture) = artifact {
-                // Stopping the reader (including transport failure) is not
-                // evidence that every producer byte reached the artifact.
-                if !capture_closed {
-                    capture.send(ArtifactMessage::Gap).await;
-                }
-                capture.drain().await
-            } else {
-                None
-            };
-            output_closed.store(true, Ordering::Release);
-            output_closed_notify.notify_waiters();
-            cancellation_token.cancel();
-            if let Some(task) = artifact_task {
-                task.finish().await;
-            }
-        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1751,7 +1259,7 @@ impl UnifiedExecProcess {
         mut stderr_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         capture: codex_utils_pty::OutputCapture,
         output_handles: OutputHandles,
-        output_tx: broadcast::Sender<ProcessOutputEvent>,
+        output_tx: broadcast::Sender<ProcessOutputChunk>,
         output_progress: watch::Sender<std::time::Instant>,
         raw_output_artifact: Option<Arc<Mutex<RawOutputArtifact>>>,
         artifact_ready: CancellationToken,
@@ -1823,7 +1331,6 @@ impl UnifiedExecProcess {
                 &output_buffer,
                 &completion_output_buffer,
                 &mut decoder,
-                None,
             )
             .await;
             let capture_complete = capture.complete();

@@ -18,7 +18,6 @@ use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
-use serde::de::DeserializeOwned;
 use serde::de::Error;
 use strum_macros::Display;
 use strum_macros::EnumIter;
@@ -30,7 +29,6 @@ use crate::config_types::ReasoningSummary;
 use crate::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use crate::config_types::ServiceTier;
 use crate::config_types::Verbosity;
-use crate::protocol::MultiAgentVersion;
 
 const PERSONALITY_PLACEHOLDER: &str = "{{ personality }}";
 pub const SPEED_TIER_FAST: &str = "fast";
@@ -230,8 +228,6 @@ pub struct ModelPreset {
     pub show_in_picker: bool,
     /// Availability NUX shown when this preset becomes accessible to the user.
     pub availability_nux: Option<ModelAvailabilityNux>,
-    /// whether this model is supported in the api
-    pub supported_in_api: bool,
     /// Input modalities accepted when composing user turns for this preset.
     #[serde(
         default = "default_input_modalities",
@@ -252,95 +248,12 @@ pub enum ModelVisibility {
     None,
 }
 
-/// Shell execution capability for a model.
-#[derive(
-    Debug,
-    Serialize,
-    Deserialize,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    TS,
-    JsonSchema,
-    EnumIter,
-    Display,
-    Hash,
-)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum ConfigShellToolType {
-    Default,
-    Local,
-    UnifiedExec,
-    Disabled,
-    ShellCommand,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, TS, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ApplyPatchToolType {
-    Freeform,
-}
-
-#[derive(
-    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, TS, JsonSchema, Default,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum WebSearchToolType {
-    #[default]
-    Text,
-    TextAndImage,
-}
-
 /// Server-provided truncation policy metadata for a model.
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, TS, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TruncationMode {
     Bytes,
     Tokens,
-}
-
-/// Code Mode is the only tool execution policy, so a catalog cannot select one.
-/// A retired `tool_mode` hint is decoded only to diagnose a conflicting value;
-/// nothing is stored, forwarded or serialized.
-fn deserialize_retired_tool_mode<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<(), D::Error> {
-    let hint = Option::<serde_json::Value>::deserialize(deserializer)?;
-    if hint.is_some_and(|hint| hint.as_str() != Some("code_mode_only")) {
-        warn!(
-            field = "tool_mode",
-            "ignoring unsupported model selector; Code Mode is the only tool execution policy"
-        );
-    }
-    Ok(())
-}
-
-fn deserialize_multi_agent_version<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<MultiAgentVersion>, D::Error> {
-    deserialize_optional_model_selector(deserializer, "multi_agent_version")
-}
-
-fn deserialize_optional_model_selector<'de, D, T>(
-    deserializer: D,
-    field: &'static str,
-) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: DeserializeOwned,
-{
-    let Some(value) = Option::<String>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    match serde_json::from_value(serde_json::Value::String(value)) {
-        Ok(selector) => Ok(Some(selector)),
-        Err(_) => {
-            warn!(field, "ignoring unsupported model selector");
-            Ok(None)
-        }
-    }
 }
 
 fn deserialize_input_modalities<'de, D>(deserializer: D) -> Result<Vec<InputModality>, D::Error>
@@ -407,9 +320,7 @@ pub struct ModelInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_reasoning_level: Option<ReasoningEffort>,
     pub supported_reasoning_levels: Vec<ReasoningEffortPreset>,
-    pub shell_type: ConfigShellToolType,
     pub visibility: ModelVisibility,
-    pub supported_in_api: bool,
     pub priority: i32,
     #[serde(default)]
     pub additional_speed_tiers: Vec<String>,
@@ -444,11 +355,7 @@ pub struct ModelInfo {
     pub default_reasoning_summary: ReasoningSummary,
     pub support_verbosity: bool,
     pub default_verbosity: Option<Verbosity>,
-    pub apply_patch_tool_type: Option<ApplyPatchToolType>,
-    #[serde(default)]
-    pub web_search_tool_type: WebSearchToolType,
     pub truncation_policy: TruncationPolicyConfig,
-    pub supports_parallel_tool_calls: bool,
     #[serde(default)]
     pub supports_image_detail_original: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -468,114 +375,30 @@ pub struct ModelInfo {
     /// reserving headroom for system prompts, tool overhead, and model output.
     #[serde(default = "default_effective_context_window_percent")]
     pub effective_context_window_percent: i64,
-    pub experimental_supported_tools: Vec<String>,
     /// Input modalities accepted by the backend for this model.
-    #[serde(
-        default = "default_input_modalities",
-        deserialize_with = "deserialize_input_modalities"
-    )]
+    #[serde(deserialize_with = "deserialize_input_modalities")]
     pub input_modalities: Vec<InputModality>,
-    /// Internal-only marker set by core when a model slug resolved to fallback metadata.
-    #[serde(default, skip_serializing, skip_deserializing)]
-    #[schemars(skip)]
-    #[ts(skip)]
-    pub used_fallback_model_metadata: bool,
     #[serde(default)]
     pub supports_search_tool: bool,
-    #[serde(default)]
-    pub use_responses_lite: bool,
-    /// Boundary sink for the retired `tool_mode` catalog hint; holds no value.
-    #[serde(
-        default,
-        rename = "tool_mode",
-        skip_serializing,
-        deserialize_with = "deserialize_retired_tool_mode"
-    )]
+    /// Bound by a fresh, exact lookup. This proof is never serialized.
+    #[serde(skip)]
     #[schemars(skip)]
     #[ts(skip)]
-    pub retired_tool_mode: (),
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_multi_agent_version"
-    )]
-    pub multi_agent_version: Option<MultiAgentVersion>,
+    pub catalog_identity: Option<String>,
 }
 
 impl ModelInfo {
-    /// A public `/models` listing establishes membership, not model capabilities.
-    pub fn from_public_model_id(id: String) -> Self {
-        Self::public_descriptor(id, crate::models::default_base_instructions())
-    }
-
-    /// Construct a public listing from one instruction snapshot so a refresh
-    /// cannot give sibling descriptors different defaults.
-    pub fn from_public_model_ids(ids: impl IntoIterator<Item = String>) -> Vec<Self> {
-        let mut instructions = None;
-        ids.into_iter()
-            .map(|id| {
-                let snapshot =
-                    instructions.get_or_insert_with(crate::models::default_base_instructions);
-                Self::public_descriptor(id, snapshot.clone())
-            })
-            .collect()
-    }
-
-    fn public_descriptor(id: String, base_instructions: String) -> Self {
-        Self {
-            display_name: id.clone(),
-            slug: id,
-            description: Some(
-                "Provider model; capabilities are unknown unless configured in model_catalog_json."
-                    .into(),
-            ),
-            default_reasoning_level: None,
-            supported_reasoning_levels: Vec::new(),
-            shell_type: ConfigShellToolType::Default,
-            visibility: ModelVisibility::List,
-            supported_in_api: true,
-            priority: 99,
-            additional_speed_tiers: Vec::new(),
-            service_tiers: Vec::new(),
-            default_service_tier: None,
-            availability_nux: None,
-            upgrade: None,
-            base_instructions,
-            uses_default_base_instructions: true,
-            model_messages: None,
-            include_skills_usage_instructions: true,
-            include_apps_usage_instructions: true,
-            include_plugin_usage_instructions: true,
-            supports_reasoning_summaries: false,
-            supports_reasoning_effort_updates: false,
-            default_reasoning_summary: ReasoningSummary::Auto,
-            support_verbosity: false,
-            default_verbosity: None,
-            apply_patch_tool_type: None,
-            web_search_tool_type: WebSearchToolType::Text,
-            truncation_policy: TruncationPolicyConfig::bytes(10_000),
-            supports_parallel_tool_calls: false,
-            supports_image_detail_original: false,
-            context_window: None,
-            max_context_window: None,
-            auto_compact_token_limit: None,
-            comp_hash: None,
-            effective_context_window_percent: default_effective_context_window_percent(),
-            experimental_supported_tools: Vec::new(),
-            input_modalities: vec![InputModality::Text],
-            used_fallback_model_metadata: true,
-            supports_search_tool: false,
-            use_responses_lite: false,
-            retired_tool_mode: (),
-            multi_agent_version: None,
-        }
-    }
-
     /// Validate model-owned capabilities before activating a descriptor.
     /// Tool-output truncation has a different, intentionally zero-clamping policy.
     pub fn validate_capabilities(&self) -> Result<(), String> {
         if invalid_catalog_identifier(&self.slug) {
             return Err(format!("invalid model slug {:?}", self.slug));
+        }
+        if self.resolved_context_window().is_none() {
+            return Err(format!("model `{}`: catalog did not provide a context window", self.slug));
+        }
+        if !self.input_modalities.contains(&InputModality::Text) {
+            return Err(format!("model `{}`: catalog did not advertise text input", self.slug));
         }
         // Modern and legacy tiers can intentionally overlap (e.g. Fast).
         self.validate_tier_ids(
@@ -851,7 +674,6 @@ impl From<ModelInfo> for ModelPreset {
             upgrade,
             show_in_picker: info.visibility == ModelVisibility::List,
             availability_nux: info.availability_nux,
-            supported_in_api: info.supported_in_api,
             input_modalities: info.input_modalities,
         }
     }
@@ -884,7 +706,6 @@ impl From<&ModelInfo> for ModelPreset {
             }),
             show_in_picker: info.visibility == ModelVisibility::List,
             availability_nux: info.availability_nux.clone(),
-            supported_in_api: info.supported_in_api,
             input_modalities: info.input_modalities.clone(),
         }
     }

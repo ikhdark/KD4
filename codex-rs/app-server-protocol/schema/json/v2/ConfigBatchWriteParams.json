@@ -45,10 +45,6 @@
         "string",
         "null"
       ]
-    },
-    "reloadUserConfig": {
-      "description": "Legacy compatibility field. The server refreshes the user config for loaded threads after writing, regardless of this value.",
-      "type": "boolean"
     }
   },
   "required": [

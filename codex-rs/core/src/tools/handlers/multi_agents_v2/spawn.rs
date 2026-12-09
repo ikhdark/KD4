@@ -1,31 +1,25 @@
 use super::*;
-use crate::agent::control::SpawnAgentForkMode;
 use crate::agent::control::SpawnAgentOptions;
 use crate::agent::next_thread_spawn_depth;
 use crate::agent::role::DEFAULT_ROLE_NAME;
-use crate::agent_communication::AgentCommunicationContext;
-use crate::agent_communication::AgentCommunicationKind;
 use crate::context::ContextualUserFragment;
 use crate::context::TaskCapsuleFragment;
 use crate::tools::handlers::multi_agents_common::SpawnAgentDefaults;
 use crate::tools::handlers::multi_agents_spec::SpawnAgentToolOptions;
 use crate::tools::handlers::multi_agents_spec::create_spawn_agent_tool_v2;
-use crate::tools::handlers::multi_agents_v2::message_tool::message_content;
 use codex_agent_task_store::AcceptanceCriterion;
 use codex_agent_task_store::AdmissionRejectionReason;
 use codex_agent_task_store::AgentRole;
 use codex_agent_task_store::AgentTaskBindingDraft;
 use codex_agent_task_store::ArchitectureContractRef;
 use codex_agent_task_store::Assignment;
-use codex_agent_task_store::AssignmentAdmissionOrigin;
 use codex_agent_task_store::AssignmentDraft;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AssignmentRelation;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptState;
-use codex_agent_task_store::CompactHandoffContract;
-use codex_agent_task_store::DependencyAdmission;
 use codex_agent_task_store::IntegrationPlan;
+use codex_agent_task_store::DependencyAdmission;
 use codex_agent_task_store::LocalAgentTaskStore;
 use codex_agent_task_store::RelevantHandle;
 use codex_agent_task_store::RepoScope;
@@ -44,8 +38,6 @@ use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::protocol::AgentStatus;
-use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::tool_failure::ToolDispatchState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
@@ -96,18 +88,20 @@ struct AdmittedLaunchGuard {
     session: Arc<crate::session::session::Session>,
     telemetry: SessionTelemetry,
     assignment_id: AssignmentId,
-    armed: bool,
+    launch_lease: Option<crate::agent::task_coordinator::TaskLaunchLease>,
 }
 
 impl Drop for AdmittedLaunchGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        let Some(launch_lease) = self.launch_lease.take() else {
             return;
-        }
+        };
         let session = Arc::clone(&self.session);
         let assignment_id = self.assignment_id;
         let telemetry = self.telemetry.clone();
         self.session.terminal_tasks.spawn(async move {
+            // Keep the attempt fenced until rollback has settled or ownership is lost.
+            let _launch_lease = launch_lease;
             let control = &session.services.agent_control;
             let coordinator = control.task_coordinator();
             if let Some(binding) = coordinator.binding_for_assignment(assignment_id)
@@ -180,7 +174,6 @@ async fn wait_for_live_spawn_dependency(
         let mut cursor = store.current_wake_cursor(&root).await.ok()?;
         let task = coordinator.get_agent_task_authorization(dependency).await.ok()?;
         if workspace != task.assignment.workspace_id
-            || task.admission_origin != AssignmentAdmissionOrigin::Typed
             || task.current_attempt.state != AttemptState::Active
             || task.current_attempt.attempt_id != binding.attempt_id
         {
@@ -260,73 +253,23 @@ async fn spawn_agent_with_coverage(
         ..
     } = invocation;
     let turn = Arc::clone(&step_context.turn);
-    // Enforce persistence intent even for a stale/deferred tool invocation,
-    // before reservations, task admission or capsules can be created.
-    if turn.config.ephemeral {
-        return Err(pre_effect_capability_refusal(
-            "spawn_agent: unavailable in ephemeral sessions because task coordination requires disk persistence; no agent was started",
-        ));
-    }
     let arguments = function_arguments(payload)?;
-    let mut args: SpawnAgentArgs = parse_arguments(&arguments)?;
+    let args: SpawnAgentArgs = parse_arguments(&arguments)?;
     // Reject the canonical lexical domain before configuration, environment
     // observation or task-store startup can run.
     AgentPath::root()
         .join(&args.task_name)
         .map_err(|error| pre_effect_refusal("spawn_agent_task_name", error))?;
     args.validate_generic()?;
-    // A typed role selects a store contract, not a runtime configuration profile.
-    // Preserve the existing Worker default and the separate message-only draft.
-    let typed_role = args.assignment.as_ref()
-        .and_then(|assignment| assignment.role)
-        .unwrap_or(AgentRole::Worker);
-    let independent_verification = args.independent_verification
-        || matches!(typed_role, AgentRole::Reviewer | AgentRole::Verifier);
-    let fork_mode = args.fork_mode(turn.config.multi_agent_v2.allow_full_history_forks)?;
-    if independent_verification && !matches!(fork_mode, SpawnAgentForkMode::TaskCapsule) {
-        return Err(pre_effect_refusal(
-            "spawn_agent_fork_turns",
-            "spawn_agent: independent review or verification cannot inherit parent conversation. Use fork_turns=\"none\" and provide the review scope and source-bound evidence references in the assignment.",
+    if turn.session_source.is_non_root_agent() {
+        return Err(pre_effect_capability_refusal(
+            "spawn_agent: only the root actor may admit a new worker",
         ));
     }
-
-    let legacy_message = match (args.message.take(), args.assignment.is_some()) {
-        (Some(_), true) => {
-            return Err(pre_effect_refusal(
-                "spawn_agent_task_form",
-                "spawn_agent: use either assignment or message, never both",
-            ));
-        }
-        (None, false) => {
-            return Err(pre_effect_refusal(
-                "spawn_agent_task_form",
-                "spawn_agent: either assignment or message is required",
-            ));
-        }
-        (Some(message), false) => {
-            // Preserve the legacy validation contract before converting the task into a durable
-            // assignment. Empty or otherwise invalid message payloads still fail as before.
-            let _ = message_content(message.clone()).map_err(|error| match error {
-                FunctionCallError::RespondToModel(message) => {
-                    pre_effect_refusal("spawn_agent_message", message)
-                }
-                other => other,
-            })?;
-            Some(message)
-        }
-        (None, true) => None,
-    };
-    let legacy_parent_assignment_id = if turn.session_source.is_non_root_agent() {
-        if matches!(&turn.session_source, SessionSource::SubAgent(SubAgentSource::Other(label)) if label.starts_with("agent_job:")) {
-            return Err(pre_effect_capability_refusal("CSV workers cannot spawn nested agents until structured ancestry is supported; ask the root agent to delegate"));
-        }
-        let coordinator = session.services.agent_control.task_coordinator();
-        coordinator
-            .binding_for_turn(&turn)
-            .map(|binding| binding.assignment_id)
-    } else {
-        None
-    };
+    // The role selects a store contract, not a runtime configuration profile.
+    let typed_role = args.assignment.role.unwrap_or(AgentRole::Worker);
+    let independent_verification = args.independent_verification
+        || matches!(typed_role, AgentRole::Reviewer | AgentRole::Verifier);
     let session_source = turn.session_source.clone();
     let child_depth = next_thread_spawn_depth(&session_source);
     let mut config = build_agent_spawn_config_for_step(&step_context)?;
@@ -334,12 +277,10 @@ async fn spawn_agent_with_coverage(
     // authority used by native tools before touching the local task store.
     let primary = crate::tools::handlers::wait_for_observed_tool_environment(
         &step_context.environments,
-        None,
         &cancellation_token,
     )
     .await?
-    // `None` means no primary environment was ready or starting, so nothing was
-    // waited on, refreshed or connected (handlers/mod.rs wait_for_tool_environment).
+    // `None` means no local environment was ready or starting.
     .ok_or_else(|| {
         pre_effect_capability_refusal(
             "spawn_agent: durable assignments require a selected local environment",
@@ -350,17 +291,7 @@ async fn spawn_agent_with_coverage(
             "spawn_agent cancelled".to_string(),
         ));
     }
-    // The wait above can connect, reconnect or start a remote exec-server client,
-    // so this refusal keeps the generic unknown-effects mapping.
-    if primary.environment.is_remote() {
-        return Err(FunctionCallError::RespondToModel(
-            "spawn_agent: durable assignments require a local primary environment; remote native tools remain available".to_string(),
-        ));
-    }
-    let admission_cwd = primary
-        .cwd()
-        .to_abs_path()
-        .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
+    let admission_cwd = primary.native_cwd().clone();
     let admission_cwd = if let Some(cwd) = args.cwd.as_deref() {
         let selected = tokio::fs::canonicalize(cwd).await.map_err(|error| {
             pre_effect_refusal("spawn_agent_cwd", format!("spawn_agent: cannot resolve cwd {cwd}: {error}"))
@@ -395,9 +326,9 @@ async fn spawn_agent_with_coverage(
     // known only after store startup; normalization checks only that it is
     // non-empty, so this probe uses the caller's session id. Other outcomes,
     // including an unresolvable repository identity, keep the staged path.
-    if let Some(assignment) = args.assignment.as_ref() {
+    {
         let cwd = admission_cwd.to_path_buf();
-        let draft = assignment
+        let draft = args.assignment
             .clone()
             .into_draft(session.thread_id.to_string(), typed_role);
         let stop = cancellation_token.clone();
@@ -430,29 +361,18 @@ async fn spawn_agent_with_coverage(
             return Err(pre_effect_refusal(kind, format!("spawn_agent: {error}")));
         }
     }
-    let mut spawn_environments = Some(step_context.environments.to_selections());
-    if args.cwd.is_some()
-        && let Some(primary) = spawn_environments.as_mut().and_then(|environments| environments.first_mut())
-    {
-        primary.cwd = codex_utils_path_uri::PathUri::from_abs_path(&admission_cwd);
-    }
     if let Some(service_tier) = args.service_tier.as_ref() {
         config.service_tier = Some(service_tier.clone());
     }
     // Generic subagents inherit runtime authority; configured role profiles cannot
     // replace their model, effort, instructions, or permissions.
-    let defaults = if args
-        .assignment
-        .as_ref()
-        .is_none_or(|assignment| assignment.write_scope.is_empty())
-    {
+    let defaults = if args.assignment.write_scope.is_empty() {
         SpawnAgentDefaults::ReadOnly
     } else {
         SpawnAgentDefaults::General
     };
     apply_spawn_agent_model_defaults_and_overrides(
         &session,
-        turn.as_ref(),
         &mut config,
         defaults,
         args.model.as_deref(),
@@ -462,7 +382,6 @@ async fn spawn_agent_with_coverage(
     .map_err(|error| pre_effect_settings_refusal(error, &args))?;
     apply_spawn_agent_service_tier(
         &session,
-        turn.as_ref(),
         &mut config,
         defaults,
         args.service_tier.as_deref(),
@@ -473,13 +392,11 @@ async fn spawn_agent_with_coverage(
     worker_startup_preflight(&session, &turn, &config, &primary, &cancellation_token).await?;
 
     if !turn.session_source.is_non_root_agent()
-        && let Some(assignment) = args.assignment.as_ref()
-        && let [dependency] = assignment.dependencies.as_slice()
+        && let [dependency] = args.assignment.dependencies.as_slice()
     {
         wait_for_live_spawn_dependency(&session, &admission_cwd, *dependency, &cancellation_token).await?;
     }
 
-    // Preserve the legacy message spawn tag; typed calls carry their requested role.
     let durable_role_name = agent_role_metric_label(typed_role);
     let spawn_source = thread_spawn_source(
         session.thread_id,
@@ -495,7 +412,7 @@ async fn spawn_agent_with_coverage(
     })?;
 
     let coverage_id = session
-        .retain_delegation_coverage(&turn, &call_id, /*standalone_batch*/ false, /*completed_batch*/ None)
+        .retain_delegation_coverage(&turn, &call_id)
         .await
         .map_err(|error| {
             FunctionCallError::RespondToModel(format!(
@@ -564,24 +481,11 @@ async fn spawn_agent_with_coverage(
         turn.session_telemetry.clone(),
         typed_role_metric,
     );
-    let mut consumed_typed_spawn;
+    let consumed_typed_spawn;
     let mut admitted_launch_guard;
     let overlap_warnings;
     let typed_task = {
-        let role = typed_role;
         let coordinator = session.services.agent_control.task_coordinator();
-        if coordinator.store().is_none() {
-            coordinator
-                .initialize_for_workspace_coordination(
-                    session.services.state_db.clone(),
-                    config.sqlite_home.clone(),
-                    config.model_provider_id.clone(),
-                    session.services.agent_control.session_id().to_string(),
-                    config.ephemeral,
-                )
-                .await
-                .map_err(typed_task_store_error)?;
-        }
         let store = coordinator.store().ok_or_else(|| {
             FunctionCallError::RespondToModel(
                 "spawn_agent: durable typed assignment store became unavailable".to_string(),
@@ -600,7 +504,7 @@ async fn spawn_agent_with_coverage(
             .await
             .map_err(typed_task_store_error)?;
         // Resolve again at the durable stage rather than reusing the advisory
-        // probe's root. Both typed and legacy admission use this same result.
+        // probe's root.
         let cwd = admission_cwd.to_path_buf();
         let repo_root = await_spawn_read_only(&session, &cancellation_token, move || {
             get_git_repo_root(&cwd).unwrap_or(cwd)
@@ -611,28 +515,8 @@ async fn spawn_agent_with_coverage(
                 "spawn_agent: repository root discovery failed: {error}"
             ))
         })?;
-        let (mut draft, relevant_handles) = match args.assignment.take() {
-            Some(assignment_args) => {
-                let relevant_handles = assignment_args.relevant_handles.clone();
-                (
-                    assignment_args.into_draft(root_session_id, role),
-                    relevant_handles,
-                )
-            }
-            None => (
-                legacy_message_draft(
-                    root_session_id,
-                    legacy_message.as_deref().ok_or_else(|| {
-                        FunctionCallError::RespondToModel(
-                            "spawn_agent: either assignment or message is required".to_string(),
-                        )
-                    })?,
-                    legacy_parent_assignment_id,
-                    args.compact_handoff.take(),
-                ),
-                Vec::new(),
-            ),
-        };
+        let relevant_handles = args.assignment.relevant_handles.clone();
+        let mut draft = args.assignment.into_draft(root_session_id, typed_role);
         draft.independent_verification = independent_verification;
         if cancellation_token.is_cancelled() {
             return Err(FunctionCallError::RespondToModel(
@@ -644,18 +528,16 @@ async fn spawn_agent_with_coverage(
             .agent_control
             .consume_prepared_typed_spawn(
                 prepared_typed_spawn,
-                &config,
                 &spawn_source,
                 Some(session.thread_id),
             )
-            .await
         {
-            Ok(consumed) => Some(consumed),
+            Ok(consumed) => consumed,
             Err(error) => {
                 return Err(collab_spawn_error(error));
             }
         };
-        let admitted = match coordinator
+        let (admitted, launch_lease) = match coordinator
             .create_admitted_assignment(
                 &repo_root,
                 draft,
@@ -687,13 +569,13 @@ async fn spawn_agent_with_coverage(
         };
         emit_admission_overlap_metrics(&turn.session_telemetry, &admitted.overlaps);
         overlap_warnings = admitted.overlaps.warnings;
-        let mut assignment = admitted.assignment;
+        let assignment = admitted.assignment;
         let attempt = admitted.attempt;
         admitted_launch_guard = AdmittedLaunchGuard {
             session: Arc::clone(&session),
             telemetry: turn.session_telemetry.clone(),
             assignment_id: assignment.assignment_id,
-            armed: true,
+            launch_lease: Some(launch_lease),
         };
         let canonical_capsule = match construct_and_attach_task_capsule(
             store.as_ref(),
@@ -737,81 +619,51 @@ async fn spawn_agent_with_coverage(
                 ));
             }
         };
-        let task_capsule = matches!(fork_mode, SpawnAgentForkMode::TaskCapsule).then(|| {
-            let rendered = capsule_with_launch_pins(&canonical_capsule, &admitted.dependency_admissions)
-                .unwrap_or_else(|| canonical_capsule.clone());
-            // The empty diagnostic manifest adds no source observations for
-            // ordinary workers. Keep it in the canonical, persisted capsule,
-            // but omit it from the model input; retain its hash and all pins.
-            if assignment.admission_origin != AssignmentAdmissionOrigin::Typed
-                && let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(&rendered)
-                && let Some(capsule) = payload.as_object_mut()
-                && let Some(manifest) = capsule.get("source_manifest")
-                && manifest.get("scopes").and_then(serde_json::Value::as_array).is_some_and(Vec::is_empty)
-                && manifest.get("entries").and_then(serde_json::Value::as_array).is_some_and(Vec::is_empty)
-            {
-                capsule.remove("source_manifest");
-                return payload.to_string();
-            }
-            model_capsule_payload(rendered)
-        });
-        assignment.task_capsule = Some(canonical_capsule);
-        (assignment, attempt, task_capsule)
+        let launch_payload = capsule_with_launch_pins(&canonical_capsule, &admitted.dependency_admissions)
+            .unwrap_or_else(|| model_capsule_payload(canonical_capsule));
+        (assignment, attempt, launch_payload)
     };
-    if typed_task.0.admission_origin == AssignmentAdmissionOrigin::Typed {
-        // Capsule and history forks share the same receipt lifecycle. Keep it in the
-        // child configuration so the canonical capsule payload remains unchanged.
-        let instructions = config.developer_instructions.get_or_insert_default();
-        if !instructions.is_empty() {
-            instructions.push_str("\n\n");
-        }
-        instructions.push_str(TYPED_RECEIPT_LIFECYCLE);
-        instructions.push_str(&typed_receipt_arguments(&typed_task.0, &typed_task.1));
-        if !typed_task.0.write_scope.is_empty() {
-            instructions.push_str(TYPED_WRITABLE_VALIDATION);
-        }
-        if !typed_task.0.dependencies.is_empty() {
-            instructions.push_str(TYPED_DEPENDENCY_RECEIPTS);
-        }
+    // Keep receipt instructions in child configuration, not the canonical capsule.
+    let instructions = config.developer_instructions.get_or_insert_default();
+    if !instructions.is_empty() {
+        instructions.push_str("\n\n");
+    }
+    instructions.push_str(TYPED_RECEIPT_LIFECYCLE);
+    instructions.push_str(&typed_receipt_arguments(&typed_task.0, &typed_task.1));
+    if !typed_task.0.write_scope.is_empty() {
+        instructions.push_str(TYPED_WRITABLE_VALIDATION);
+    }
+    if !typed_task.0.dependencies.is_empty() {
+        instructions.push_str(TYPED_DEPENDENCY_RECEIPTS);
     }
     let options = SpawnAgentOptions {
-        fork_parent_spawn_call_id: Some(call_id.clone()),
-        fork_mode: Some(fork_mode),
-        parent_thread_id: Some(session.thread_id),
         parent_turn_id: Some(turn.sub_id.clone()),
-        environments: spawn_environments,
         captured_environments: Some(step_context.environments.clone()),
-        typed_task_binding: Some({
-            let (assignment, attempt, _) = &typed_task;
-            AgentTaskBindingDraft {
-                assignment_id: assignment.assignment_id,
-                attempt_id: attempt.attempt_id,
-                agent_path: new_agent_path.to_string(),
-                task_name: args.task_name.clone(),
-                thread_id: None,
-            }
-        }),
-        agent_job_binding: None,
+    };
+    let binding = AgentTaskBindingDraft {
+        assignment_id: typed_task.0.assignment_id,
+        attempt_id: typed_task.1.attempt_id,
+        agent_path: new_agent_path.to_string(),
+        task_name: args.task_name.clone(),
+        thread_id: None,
     };
     let mut effective_capabilities = JsonValue::Null;
     let spawned_agent = async {
-    // Recheck after workspace/capsule preparation, through the same selected
-    // backend. Errors enter the normal admitted-launch cleanup below.
-    let launch_environment = crate::tools::handlers::wait_for_observed_tool_environment(
-        &step_context.environments, None, &cancellation_token,
-    ).await.map_err(|error| CodexErr::InvalidRequest(error.to_string()))?
-        .ok_or_else(|| CodexErr::InvalidRequest("worker launch environment disappeared".into()))?;
-    effective_capabilities = worker_startup_preflight(
-        &session, &turn, &config, &launch_environment, &cancellation_token,
-    ).await.map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
-    if let Some(launch_payload) = typed_task
-        .2.as_ref()
-    {
-        let prepared = consumed_typed_spawn.take().ok_or_else(|| {
-            CodexErr::InvalidRequest(
-                "spawn_agent: typed spawn reservation became unavailable".to_string(),
-            )
+        // Recheck after workspace/capsule preparation, through the same selected
+        // backend. Errors enter the normal admitted-launch cleanup below.
+        let launch_environment = crate::tools::handlers::wait_for_observed_tool_environment(
+            &step_context.environments,
+            &cancellation_token,
+        )
+        .await
+        .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?
+        .ok_or_else(|| {
+            CodexErr::InvalidRequest("worker launch environment disappeared".into())
         })?;
+        effective_capabilities =
+            worker_startup_preflight(&session, &turn, &config, &launch_environment, &cancellation_token)
+                .await
+                .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
         await_spawn_or_cancel(
             &cancellation_token,
             Box::pin(
@@ -820,51 +672,16 @@ async fn spawn_agent_with_coverage(
                     .agent_control
                     .spawn_agent_with_prepared_typed_task_capsule(
                         config,
-                        launch_payload.clone(),
-                        spawn_source,
+                        typed_task.2,
+                        binding,
                         options,
-                        prepared,
+                        consumed_typed_spawn,
                     ),
             ),
         )
         .await
-    } else {
-        let author = turn
-            .session_source
-            .get_agent_path()
-            .unwrap_or_else(AgentPath::root);
-        let (assignment, attempt, _) = &typed_task;
-        let communication = communication_from_plaintext_message(
-            author,
-            new_agent_path.clone(),
-            typed_assignment_message(assignment, attempt),
-        );
-        let context =
-            AgentCommunicationContext::new(AgentCommunicationKind::Spawn, session.thread_id);
-        let prepared = consumed_typed_spawn.take().ok_or_else(|| {
-            CodexErr::InvalidRequest(
-                "spawn_agent: typed spawn reservation became unavailable".to_string(),
-            )
-        })?;
-        await_spawn_or_cancel(
-                &cancellation_token,
-                Box::pin(
-                    session
-                        .services
-                        .agent_control
-                        .spawn_agent_with_prepared_typed_communication(
-                            config,
-                            communication,
-                            context,
-                            spawn_source,
-                            options,
-                            prepared,
-                        ),
-                ),
-            )
-            .await
     }
-    }.await;
+    .await;
     let spawned_agent = match spawned_agent {
         Ok(spawned_agent) => spawned_agent,
         Err(error) => {
@@ -933,7 +750,7 @@ async fn spawn_agent_with_coverage(
             return Err(collab_spawn_error(error));
         }
     };
-    admitted_launch_guard.armed = false;
+    drop(admitted_launch_guard.launch_lease.take());
     drop(admitted_launch_guard);
 
     typed_reservation_metric.mark_retained();
@@ -978,10 +795,7 @@ async fn spawn_agent_with_coverage(
     let attempt_id = typed_task.1.attempt_id.to_string();
     let integration_plan = typed_task.0.integration_plan;
     effective_capabilities["task_contract"] = serde_json::json!({
-        "mode": if typed_task.0.admission_origin == AssignmentAdmissionOrigin::Typed { "structured" } else { "legacy_message" },
-        "write_scope": if typed_task.0.admission_origin == AssignmentAdmissionOrigin::Typed { "native_patch_enforced" } else { "read_only_enforced" },
-        "typed_prohibitions": typed_task.0.prohibited_changes.iter().filter(|value| matches!(value, codex_agent_task_store::WriteProhibition::Typed(_))).count(),
-        "prose_restrictions": "unverified",
+        "typed_prohibitions": typed_task.0.prohibited_changes.len(),
         "acceptance": "unverified_until_evidence_assessed",
         "source_identity": "see_saved_task_capsule",
     });
@@ -1187,104 +1001,24 @@ impl CoreToolRuntime for Handler {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SpawnAgentArgs {
-    /// Other agent APIs call this task text `prompt` or `instructions`; the
-    /// published schema lists both aliases. Supplying two spellings is rejected.
-    #[serde(alias = "prompt", alias = "instructions")]
-    message: Option<String>,
-    // Required for writable tasks. Message-only calls are enforced read-only.
-    assignment: Option<TypedAssignmentArgs>,
-    compact_handoff: Option<CompactHandoffContract>,
+    assignment: TypedAssignmentArgs,
     task_name: String,
     cwd: Option<String>,
     #[serde(default)]
     independent_verification: bool,
-    agent_type: Option<String>,
     model: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
     service_tier: Option<String>,
-    fork_turns: Option<String>,
-    fork_context: Option<bool>,
 }
 
 impl SpawnAgentArgs {
     fn validate_generic(&self) -> Result<(), FunctionCallError> {
-        if let Some(contract) = &self.compact_handoff {
-            if self.assignment.is_some() {
-                return Err(pre_effect_refusal(
-                    "spawn_agent_compact_handoff",
-                    "spawn_agent: compact_handoff is only for message-only assignments",
-                ));
-            }
-            contract.validate().map_err(|error| {
-                pre_effect_refusal("spawn_agent_compact_handoff", format!("compact_handoff: {error}"))
-            })?;
-        }
         if self.cwd.as_deref().is_some_and(|cwd| !Path::new(cwd).is_absolute()) {
             return Err(pre_effect_refusal("spawn_agent_cwd", "spawn_agent: cwd must be an absolute local directory; assignment scopes remain repository-relative"));
-        }
-        if self.agent_type.is_some() {
-            return Err(pre_effect_refusal(
-                "spawn_agent_agent_type",
-                "spawn_agent: agent_type configuration profiles are not supported; use assignment.role to select a typed task contract",
-            ));
         }
         Ok(())
     }
 
-    fn fork_mode(
-        &self,
-        allow_full_history_forks: bool,
-    ) -> Result<SpawnAgentForkMode, FunctionCallError> {
-        if self.fork_context.is_some() {
-            return Err(pre_effect_refusal(
-                "spawn_agent_fork_context",
-                "fork_context is not supported in MultiAgentV2; use fork_turns instead",
-            ));
-        }
-
-        let explicit_fork_turns = self
-            .fork_turns
-            .as_deref()
-            .map(str::trim)
-            .filter(|fork_turns| !fork_turns.is_empty());
-
-        let Some(fork_turns) = explicit_fork_turns else {
-            return Ok(SpawnAgentForkMode::TaskCapsule);
-        };
-
-        if fork_turns.eq_ignore_ascii_case("none") {
-            return Ok(SpawnAgentForkMode::TaskCapsule);
-        }
-        if fork_turns.eq_ignore_ascii_case("all") {
-            if allow_full_history_forks {
-                return Ok(SpawnAgentForkMode::FullHistory);
-            }
-            return Err(pre_effect_refusal(
-                "spawn_agent_fork_turns",
-                "fork_turns=\"all\" is disabled. Use \"none\" or one of the strings \"1\" through \"5\".",
-            ));
-        }
-
-        let last_n_turns = fork_turns.parse::<usize>().map_err(|_| {
-            pre_effect_refusal(
-                "spawn_agent_fork_turns",
-                "fork_turns must be \"none\" or one of the strings \"1\" through \"5\"",
-            )
-        })?;
-        if last_n_turns == 0 {
-            return Err(pre_effect_refusal(
-                "spawn_agent_fork_turns",
-                "fork_turns must be \"none\" or one of the strings \"1\" through \"5\"",
-            ));
-        }
-        if last_n_turns > 5 {
-            return Err(pre_effect_refusal("spawn_agent_fork_turns", format!(
-                "requested {last_n_turns} fork turns exceeds configured limit 5; use \"none\" or one of the strings \"1\" through \"5\""
-            )));
-        }
-
-        Ok(SpawnAgentForkMode::LastNTurns(last_n_turns))
-    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1318,7 +1052,6 @@ impl TypedAssignmentArgs {
         AssignmentDraft {
             root_session_id,
             independent_verification: false,
-            admission_origin: AssignmentAdmissionOrigin::Typed,
             role,
             capability_profile: role.capability_profile(),
             objective: self.objective,
@@ -1334,56 +1067,6 @@ impl TypedAssignmentArgs {
             relation: self.relation,
             architecture_contract_ref: self.architecture_contract_ref,
         }
-    }
-}
-
-
-
-fn legacy_message_draft(
-    root_session_id: String,
-    message: &str,
-    parent_assignment_id: Option<AssignmentId>,
-    compact_handoff: Option<CompactHandoffContract>,
-) -> AssignmentDraft {
-    let role = AgentRole::Explorer;
-    let read_scope = vec![RepoScope { path: ".".into(), recursive: true }];
-    let write_scope = Vec::new();
-    let stop_condition = match &compact_handoff {
-        Some(contract) => format!(
-            "Return exactly one JSON object as the entire final response, without fences or prose: \
-             {{\"v\":1,\"findings\":[{{\"id\":\"...\",\"disposition\":\"...\",\"claim\":\"...\",\"evidence\":[\"...\"]}}],\"unresolved_ids\":[\"...\"]}}. \
-             Use only the declared IDs and dispositions: {}. \
-             List every assigned ID as a finding, unresolved, or both. Keep evidence references exact and parent-recoverable. \
-             The final response is host-recorded; no receipt tool call is required.",
-            serde_json::json!(contract),
-        ),
-        None => "Stop after reporting the requested result to the parent agent.".to_string(),
-    };
-    AssignmentDraft {
-        root_session_id,
-        independent_verification: false,
-        admission_origin: AssignmentAdmissionOrigin::LegacyMessage {
-            parent_assignment_id,
-            compact_handoff,
-        },
-        role,
-        capability_profile: role.capability_profile(),
-        objective: message.to_string(),
-        acceptance_criteria: vec![AcceptanceCriterion {
-            evidence_policy: None,
-            id: "legacy-message-result".to_string(),
-            text: "Return a final response for the requested task to the parent agent.".to_string(),
-        }],
-        read_scope,
-        write_scope,
-        stop_condition,
-        dependencies: Vec::new(),
-        risk_hints: Vec::new(),
-        required_evidence: Vec::new(),
-        prohibited_changes: Vec::new(),
-        contract_claims: Vec::new(),
-        relation: None,
-        architecture_contract_ref: None,
     }
 }
 
@@ -1404,7 +1087,7 @@ async fn construct_and_attach_task_capsule(
 
     // Writable assignments need an immutable host baseline for write
     // authorization and later reconciliation. For read-only assignments,
-    // capture is diagnostic; never inventory a legacy synthetic repo claim.
+    // capture is diagnostic and limited to the declared handles.
     let manifest_scopes = if assignment.write_scope.is_empty() {
         normalized_handles.iter().map(|handle| RepoScope { path: match handle {
             TaskCapsuleHandle::File { path, .. } | TaskCapsuleHandle::Symbol { path, .. } => path.clone(),
@@ -1628,8 +1311,8 @@ async fn normalize_relevant_handles(
     Ok(normalized_handles)
 }
 
-const TYPED_RECEIPT_LIFECYCLE: &str = "This is an explicit typed assignment. Before acting on a follow-up, use get_agent_task with your own assignment_id to recover the current attempt and effective contract; the immutable bootstrap may describe an earlier attempt. Otherwise use get_agent_task only when effective contract details are missing or you need to disambiguate recorded evidence. The receipt automatically cites unambiguous eligible recorded evidence for passing criteria. Before your final response, call submit_agent_receipt with the actual outcome and available evidence; report missing validation honestly. A final response alone does not seal this typed assignment. Your read_scope names primary inputs and overlap identity, not a read restriction: read and search any other relevant, permitted file; write_scope and prohibited_changes limit changes.";
-const TYPED_DEPENDENCY_RECEIPTS: &str = "\n\nUse dependency_receipt_pins to fetch the admitted prerequisite receipts by assignment_id and attempt_id. If the pins are absent or you are resuming, use get_agent_task with your own assignment_id and read task.dependency_admissions; do not substitute a prerequisite's latest attempt. These pins are historical, not current authorization.";
+const TYPED_RECEIPT_LIFECYCLE: &str = "This is an explicit typed assignment. Before acting on a follow-up, use agent_task/get with your own assignment_id to recover the current attempt and effective contract; the immutable bootstrap may describe an earlier attempt. Otherwise use agent_task/get only when effective contract details are missing or you need to disambiguate recorded evidence. The receipt automatically cites unambiguous eligible recorded evidence for passing criteria. Before your final response, call agent_task/submit_receipt with the actual outcome and available evidence; report missing validation honestly. A final response alone does not seal this typed assignment. Your read_scope names primary inputs and overlap identity, not a read restriction: read and search any other relevant, permitted file; write_scope and prohibited_changes limit changes.";
+const TYPED_DEPENDENCY_RECEIPTS: &str = "\n\nUse dependency_receipt_pins to fetch the admitted prerequisite receipts by assignment_id and attempt_id. If the pins are absent or you are resuming, use agent_task/get with your own assignment_id and read task.dependency_admissions; do not substitute a prerequisite's latest attempt. These pins are historical, not current authorization.";
 const TYPED_WRITABLE_VALIDATION: &str = "\n\nUse permitted native tools to verify your work. The parent owns any required commands, including builds and benchmarks; report the exact remaining verification and inputs. Run a check the contract names, or one direct check of your changed files. Do not search for fixtures, retained evidence, prior results or workloads the contract does not name; report that verification as not run. For report_only criteria, put the actual outcome, input identity and raw result or locator in criterion_results.evidence. Report failures and unperformed work honestly. Reports do not replace native source evidence or root acceptance.";
 
 /// The one mandatory call's argument shape with this assignment's criterion
@@ -1655,66 +1338,6 @@ fn typed_receipt_arguments(assignment: &Assignment, attempt: &Attempt) -> String
     });
     format!(
         "\n\nComplete submit_agent_receipt arguments for the contract admitted at spawn; call it with these directly, without printing its description first (replace each placeholder; a correction may add criterion IDs but never removes the original IDs; declared_changes is [] when nothing changed; add blockers, risks or next_action only when they exist; omit evidence_ref and validation_call_ids):\n{arguments}"
-    )
-}
-
-fn typed_assignment_message(assignment: &Assignment, attempt: &Attempt) -> String {
-    if matches!(
-        assignment.admission_origin,
-        AssignmentAdmissionOrigin::LegacyMessage { .. }
-    ) {
-        if assignment.admission_origin.compact_handoff_for(attempt).is_some() {
-            return format!("{}\n\n{}", assignment.objective, assignment.stop_condition);
-        }
-        return format!(
-            "{}\n\nReturn your result in the final response. The host records the outcome; no receipt tool call is required.",
-            assignment.objective
-        );
-    }
-    let integration_directive = match assignment.integration_plan {
-        IntegrationPlan::SingleWriter => {
-            "Integration plan: single_writer; you own the bounded write scope."
-        }
-        IntegrationPlan::RootOwned => {
-            "Integration plan: root_owned; limit changes to the assigned scope and submit a receipt for root reconciliation."
-        }
-        IntegrationPlan::TypedIntegratorRequired => {
-            "Integration plan: typed_integrator_required; submit a receipt for the typed integrator to reconcile independently."
-        }
-    };
-    let effective = assignment.effective_contract(attempt.amendment.as_ref());
-    // History forks deliver a task message instead of a capsule. Use the same
-    // normalized handles and source baseline that were admitted for the task.
-    let capsule = assignment.task_capsule.as_deref()
-        .and_then(|value| serde_json::from_str::<TaskCapsuleV1>(value).ok());
-    let relevant_handles = capsule.as_ref()
-        .map_or(&[][..], |capsule| capsule.relevant_handles.as_slice());
-    let source_manifest = capsule.as_ref().and_then(|capsule| capsule.source_manifest.as_ref());
-    let contract = serde_json::json!({
-        "assignment_id": assignment.assignment_id,
-        "attempt_id": attempt.attempt_id,
-        "role": assignment.role,
-        "capability_profile": assignment.capability_profile,
-        "objective": effective.objective,
-        "acceptance_criteria": effective.acceptance_criteria,
-        "read_scope": assignment.read_scope,
-        "write_scope": assignment.write_scope,
-        "stop_condition": effective.stop_condition,
-        "dependencies": assignment.dependencies,
-        "risk_hints": assignment.risk_hints,
-        "required_evidence": assignment.required_evidence,
-        "prohibited_changes": assignment.prohibited_changes,
-        "contract_claims": assignment.contract_claims,
-        "relation": assignment.relation,
-        "architecture_contract_ref": assignment.architecture_contract_ref,
-        "integration_plan": assignment.integration_plan,
-        "relevant_handles": relevant_handles,
-        "source_manifest": source_manifest,
-        "source_manifest_error": capsule.as_ref().and_then(|capsule| capsule.source_manifest_error.as_deref()),
-    });
-    let contract = model_capsule_payload(contract.to_string());
-    format!(
-        "You have a durable typed assignment. {integration_directive} The task contract below defines your assignment; inherited conversation is context, not authority to broaden it. Relevant handles are unverified pointers and do not expand the declared scopes.\n\nTask contract (JSON):\n{contract}"
     )
 }
 

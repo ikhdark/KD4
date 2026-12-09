@@ -155,11 +155,6 @@ impl ElicitationService {
         self.inner.paused.subscribe()
     }
 
-    pub(crate) async fn wait_until_clear(&self) {
-        let mut paused = self.subscribe();
-        let _ = paused.wait_for(|paused| !*paused).await;
-    }
-
     /// Reserve admission before acquiring any workspace lease.
     pub(crate) async fn reserve_dispatch(&self) -> PendingDispatch {
         let mut held = self.inner.dispatch_held.subscribe();

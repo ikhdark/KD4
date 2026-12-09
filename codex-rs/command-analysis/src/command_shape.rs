@@ -6,13 +6,11 @@ use serde_json::json;
 
 use std::path::Path;
 
-use codex_shell_command::shell_detect::ShellType;
 use codex_tools::FunctionCallError;
 
 /// The shell a [`CommandInvocation`] is projected onto. codex-core implements
 /// it for its session shell; script commands keep that shell's argv rules.
 pub trait CommandShell {
-    fn shell_type(&self) -> ShellType;
     fn shell_path(&self) -> &Path;
     fn derive_exec_args(&self, command: &str, use_login_shell: bool)
     -> anyhow::Result<Vec<String>>;
@@ -318,7 +316,6 @@ impl CommandInvocation {
         script_body: &str,
         use_login_shell: bool,
     ) -> Result<Vec<String>, FunctionCallError> {
-        debug_assert_eq!(shell.shell_type(), ShellType::PowerShell);
         let mut command = powershell_base_args(shell, use_login_shell);
         command.extend(encoded_command_args(&format!(
             "{}{}",
@@ -349,7 +346,6 @@ impl CommandInvocation {
         script_body: &str,
         use_login_shell: bool,
     ) -> Vec<String> {
-        debug_assert_eq!(shell.shell_type(), ShellType::PowerShell);
         let mut command = powershell_base_args(shell, use_login_shell);
         command.push("-Command".to_string());
         command.push(script_body.to_string());
@@ -423,12 +419,12 @@ fn shape_change_error(tool_name: &str, original_kind: &str) -> FunctionCallError
 }
 
 pub fn powershell_script_failure_advisory(
-    shell_type: Option<ShellType>,
+    shell_wrapper_is_owned: bool,
     exit_code: Option<i32>,
     is_powershell_script: bool,
     output: &str,
 ) -> Option<&'static str> {
-    if shell_type != Some(ShellType::PowerShell) || exit_code.is_none() {
+    if !shell_wrapper_is_owned || exit_code.is_none() {
         return None;
     }
 
@@ -447,7 +443,7 @@ pub fn powershell_script_failure_advisory(
         && contains("property");
     if looks_like_measure_object_failure {
         return Some(
-            "Hint: this host could not convert the Measure-Object -Property ScriptBlock. Older PowerShell hosts require property names; pipe computed numbers first, for example `... | ForEach-Object { <number> } | Measure-Object -Sum`. Modern PowerShell supports ScriptBlock properties.",
+            "Hint: Measure-Object rejected the -Property ScriptBlock. Pipe computed numbers first, for example `... | ForEach-Object { <number> } | Measure-Object -Sum`.",
         );
     }
 

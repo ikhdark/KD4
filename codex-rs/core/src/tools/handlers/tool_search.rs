@@ -510,9 +510,16 @@ fn index_output_name(
     output_names: &mut HashMap<String, HashSet<String>>,
     tool_name: &ToolName,
 ) {
+    let code_mode_name = codex_tools::code_mode_name_for_tool_name(tool_name);
+    if code_mode_name.contains('.') {
+        let normalized = normalize_tool_search_query(&code_mode_name);
+        entry_names.insert(normalized.clone());
+        output_names.entry(normalized).or_default().insert(tool_name.name.clone());
+        return;
+    }
     let aliases = [
         tool_name.name.clone(),
-        codex_tools::code_mode_name_for_tool_name(tool_name),
+        code_mode_name,
         tool_name.to_string(),
         match &tool_name.namespace {
             Some(namespace) => format!("{namespace}.{}", tool_name.name),
@@ -1052,8 +1059,6 @@ impl ToolSearchHandler {
             payload,
             step_context,
             cancellation_token,
-            call_id,
-            source,
             ..
         } = invocation;
         let turn = Arc::clone(&step_context.turn);
@@ -1095,76 +1100,14 @@ impl ToolSearchHandler {
         // The runtime catalog already retains authoritative callable contracts.
         // Omitted/compacted contracts resolve locally in the same cell; never
         // bypass the search budget by republishing them as developer history.
-        if source != crate::tools::context::ToolCallSource::Direct {
-            // Nested searches must enable calls in the same executing cell.
-            // Their result already carries all diagnostics, with no side writes.
-            turn.activate_deferred_tools(result.activation_tools.iter().cloned());
-        }
-
-        let mut supplemental_contexts = Vec::new();
-        if (!result.unactivated_matches.is_empty() || !result.unmatched_identifiers.is_empty())
-            && source == crate::tools::context::ToolCallSource::Direct
-            && crate::tools::effective_tool_mode(&turn)
-                != codex_protocol::openai_models::ToolMode::CodeModeOnly
-        {
-            supplemental_contexts.extend([
-                codex_protocol::models::ResponseItem::Message {
-                    id: Some(codex_protocol::ResponseItemId::with_suffix(
-                        "msg_turn_advice_tool_search_low", &call_id,
-                    )),
-                    role: "developer".to_string(),
-                    content: vec![codex_protocol::models::ContentItem::InputText {
-                        text: format!(
-                            "Low-relevance tool names only (not activated; refine the query): {}. Unmatched query identifiers (not tool names or provider filters): {}",
-                            serde_json::to_string(&result.unactivated_matches)
-                                .map_err(|error| FunctionCallError::Fatal(error.to_string()))?,
-                            serde_json::to_string(&result.unmatched_identifiers)
-                                .map_err(|error| FunctionCallError::Fatal(error.to_string()))?,
-                        ),
-                    }],
-                    phase: None,
-                    internal_chat_message_metadata_passthrough: None,
-                },
-            ]);
-        }
+        // Search runs inside Code Mode, so its activations enable calls in the
+        // same executing cell; the result carries all diagnostics, with no side writes.
+        turn.activate_deferred_tools(result.activation_tools.iter().cloned());
         let returned_names = result
             .tools
             .iter()
             .flat_map(loadable_tool_names)
             .collect::<HashSet<_>>();
-        if let Some(ambiguity) = &result.exact_name_ambiguity
-            && source == crate::tools::context::ToolCallSource::Direct
-            && crate::tools::effective_tool_mode(&turn)
-                != codex_protocol::openai_models::ToolMode::CodeModeOnly
-        {
-            // Native tool-search outputs accept definitions only. Keep the
-            // disambiguation receipt in the same call's existing history owner.
-            supplemental_contexts.extend([codex_protocol::models::ResponseItem::Message {
-                id: Some(codex_protocol::ResponseItemId::with_suffix(
-                    "msg_turn_advice_tool_search_ambiguous",
-                    &call_id,
-                )),
-                role: "developer".into(),
-                content: vec![codex_protocol::models::ContentItem::InputText {
-                    text: format!(
-                        "Ambiguous exact tool name; use a qualified alternative: {ambiguity}"
-                    ),
-                }],
-                phase: None,
-                internal_chat_message_metadata_passthrough: None,
-            }]);
-        }
-        for item in &mut supplemental_contexts {
-            item.set_turn_id_if_missing(&turn.sub_id);
-        }
-        if source == crate::tools::context::ToolCallSource::Direct {
-            turn.queue_tool_search_context(
-                &call_id,
-                &result.activation_tools,
-                supplemental_contexts,
-            )
-            .await;
-        }
         Ok(boxed_tool_output(ToolSearchOutput {
             search_complete: self.search_complete(&result),
             tools: result.serialized_tools.clone(),
@@ -1358,23 +1301,6 @@ impl ToolSearchHandler {
             && (key.query.split_whitespace().count() == 1
                 || query_terms.iter().all(|term| term.contains('_')))
         {
-            // Legacy native names that now run as an operation of a grouped
-            // front door get that callable instead of a dead-end search.
-            let grouped = missing_names
-                .iter()
-                .filter_map(|name| {
-                    let (group, operation) =
-                        super::native_tools::grouped_operation_for(name)?;
-                    let access = if self.exact_name_index.contains_key(group) {
-                        format!("search `{group}` to load it")
-                    } else {
-                        format!("call `{group}` directly if it is in your tool list")
-                    };
-                    Some(format!(
-                        " `{name}` is operation `{operation}` of the grouped tool `{group}` ({access}); pass {{\"operation\":\"{operation}\",\"arguments\":{{...}}}}."
-                    ))
-                })
-                .collect::<String>();
             // Eager native tools are outside this deferred index. Give a
             // conditional call hint without implying the tool is available.
             let guidance = if key.source.is_none() && key.query == "read_file" {
@@ -1383,7 +1309,7 @@ impl ToolSearchHandler {
                 "Use plain-language capability terms to search for alternatives."
             };
             return Err(FunctionCallError::RespondToModel(format!(
-                "No deferred tool by these exact names exists in the current inventory: {}. {guidance}{grouped}",
+                "No deferred tool by these exact names exists in the current inventory: {}. {guidance}",
                 missing_names
                     .iter()
                     .map(String::as_str)

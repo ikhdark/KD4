@@ -23,4 +23,4 @@ with Codex(config=runtime_config()) as codex:
     print("login.auth_url:", login.auth_url)
     print("login.cancel.status:", canceled.status)
     print("login.completed.success:", completed.success)
-    print("account.requires_openai_auth:", account.requires_openai_auth)
+    print("account.present:", account.account is not None)

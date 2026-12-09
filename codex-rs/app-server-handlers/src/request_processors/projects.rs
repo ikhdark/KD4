@@ -28,6 +28,7 @@ use codex_app_server_protocol_types::SortDirection;
 use codex_app_server_protocol_types::ThreadProjectUpdatedNotification;
 use codex_thread_store::CreateProjectParams as StoreCreateProjectParams;
 use codex_thread_store::ListProjectsParams as StoreListProjectsParams;
+use codex_thread_store::LocalThreadStore;
 use codex_thread_store::MoveProjectParams as StoreMoveProjectParams;
 use codex_thread_store::ProjectMoveOutcome;
 use codex_thread_store::ProjectSortKey as StoreProjectSortKey;
@@ -51,8 +52,7 @@ use crate::outgoing_message::OutgoingMessageSender;
 
 #[derive(Clone)]
 pub(crate) struct ProjectRequestProcessor {
-    thread_store: Arc<dyn ThreadStore>,
-    thread_state_manager: crate::thread_state::ThreadStateManager,
+    thread_store: Arc<LocalThreadStore>,
     outgoing: Arc<OutgoingMessageSender>,
     thread_list_state_permit: Arc<ThreadListState>,
     background_tasks: TaskTracker,
@@ -60,15 +60,13 @@ pub(crate) struct ProjectRequestProcessor {
 
 impl ProjectRequestProcessor {
     pub(crate) fn new(
-        thread_store: Arc<dyn ThreadStore>,
-        thread_state_manager: crate::thread_state::ThreadStateManager,
+        thread_store: Arc<LocalThreadStore>,
         outgoing: Arc<OutgoingMessageSender>,
         thread_list_state_permit: Arc<ThreadListState>,
         background_tasks: TaskTracker,
     ) -> Self {
         Self {
             thread_store,
-            thread_state_manager,
             outgoing,
             thread_list_state_permit,
             background_tasks,
@@ -301,11 +299,6 @@ impl ProjectRequestProcessor {
             .await
             .map_err(|error| project_store_error("project/delete", error))?
             .ok_or_else(|| invalid_params(format!("project not found: {}", params.project_id)))?;
-        deleted.affected_active_thread_ids.extend(
-            self.thread_state_manager
-                .clear_volatile_project(&params.project_id)
-                .await,
-        );
         deleted.affected_active_thread_ids.sort();
         deleted.affected_active_thread_ids.dedup();
         drop(permit);

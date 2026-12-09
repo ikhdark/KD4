@@ -19,7 +19,6 @@ use codex_app_server_protocol_types::Turn;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::TokenUsageInfo;
 use codex_rollout::is_persisted_rollout_item;
 
@@ -130,7 +129,7 @@ pub(super) fn snapshot_from_history(
 ) -> Option<TokenUsageReplaySnapshot> {
     let mut replay = TokenUsageReplay::default();
     let mut turns = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_observer(
-        rollout_items.iter().filter(|item| is_persisted_rollout_item(item, ThreadHistoryMode::Legacy)),
+        rollout_items.iter().filter(|item| is_persisted_rollout_item(item)),
         codex_app_server_protocol_types::TurnItemsView::NotLoaded,
         |builder, item, applied| {
             if !applied {
@@ -164,7 +163,7 @@ pub(super) fn build_turns_with_token_usage_replay(
 ) -> (Vec<Turn>, TokenUsageReplay) {
     let mut token_usage_replay = TokenUsageReplay::default();
     let turns = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_observer(
-        rollout_items.iter().filter(|item| is_persisted_rollout_item(item, ThreadHistoryMode::Legacy)),
+        rollout_items.iter().filter(|item| is_persisted_rollout_item(item)),
         codex_app_server_protocol_types::TurnItemsView::Full,
         |builder, item, applied| {
             if !applied {

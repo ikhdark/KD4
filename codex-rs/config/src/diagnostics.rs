@@ -291,16 +291,13 @@ enum LayerValueMatch {
     Absent,
     // A replacement ancestor cut off lower layers.
     Blocked,
-    Found {
-        raw_path_len: usize,
-        may_merge: bool,
-    },
+    Found { may_merge: bool },
 }
 
 fn layer_value_at_path(value: &TomlValue, path: &[ConfigPathSegment<'_>]) -> LayerValueMatch {
     let mut value = value;
     let mut inside_array = false;
-    for (index, segment) in path.iter().enumerate() {
+    for segment in path {
         value = match (segment, value) {
             (ConfigPathSegment::Key(key), TomlValue::Table(table)) => match table.get(*key) {
                 Some(value) => value,
@@ -316,33 +313,8 @@ fn layer_value_at_path(value: &TomlValue, path: &[ConfigPathSegment<'_>]) -> Lay
             }
             _ => return LayerValueMatch::Blocked,
         };
-        // The merge can turn a boolean feature into a table's enabled
-        // field without replacing lower settings at other subkeys.
-        if index == 1
-            && let [
-                ConfigPathSegment::Key("features"),
-                ConfigPathSegment::Key("multi_agent_v2"),
-                ConfigPathSegment::Key(key),
-                ..,
-            ] = path
-            && value.is_bool()
-        {
-            return if *key == "enabled" {
-                if path.len() == 3 {
-                    LayerValueMatch::Found {
-                        raw_path_len: 2,
-                        may_merge: false,
-                    }
-                } else {
-                    LayerValueMatch::Blocked
-                }
-            } else {
-                LayerValueMatch::Absent
-            };
-        }
     }
     LayerValueMatch::Found {
-        raw_path_len: path.len(),
         may_merge: !inside_array && value.is_table(),
     }
 }
@@ -367,10 +339,7 @@ pub(crate) fn config_error_for_layered_path<'a>(
         match layer_value_at_path(&layer.config, path) {
             LayerValueMatch::Absent => continue,
             LayerValueMatch::Blocked => break,
-            LayerValueMatch::Found {
-                raw_path_len,
-                may_merge,
-            } => {
+            LayerValueMatch::Found { may_merge } => {
                 if winner.is_some() {
                     // Two contributing tables cannot uniquely locate a
                     // container-level error (for example, a missing field).
@@ -379,23 +348,7 @@ pub(crate) fn config_error_for_layered_path<'a>(
                     }
                     break;
                 }
-                if matches!(
-                    path,
-                    [
-                        ConfigPathSegment::Key("features"),
-                        ConfigPathSegment::Key("multi_agent_v2")
-                    ]
-                ) && layer
-                    .config
-                    .get("features")?
-                    .get("multi_agent_v2")?
-                    .is_bool()
-                {
-                    // This valid toggle can coexist with a lower settings
-                    // table; it is not the cause of a whole-feature error.
-                    return None;
-                }
-                winner = Some((layer, raw_path_len));
+                winner = Some(layer);
                 if !may_merge {
                     break;
                 }
@@ -403,7 +356,7 @@ pub(crate) fn config_error_for_layered_path<'a>(
         }
     }
 
-    let (layer, raw_path_len) = winner?;
+    let layer = winner?;
     if matches!(path.first(), Some(ConfigPathSegment::Key("hooks")))
         && let ConfigLayerSource::Project { dot_codex_folder } = &layer.name
         && layer.hooks_config_folder().as_ref() != Some(dot_codex_folder)
@@ -418,7 +371,7 @@ pub(crate) fn config_error_for_layered_path<'a>(
     let contents = layer.raw_toml_source()?;
     let doc = contents.parse::<Document<String>>().ok()?;
     let mut node = TomlNode::Item(doc.as_item());
-    for segment in &path[..raw_path_len] {
+    for segment in path {
         node = match segment {
             ConfigPathSegment::Key(key) => map_child(&node, key)?,
             ConfigPathSegment::Index(index) => seq_child(&node, *index)?,

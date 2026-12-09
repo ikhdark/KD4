@@ -4,22 +4,14 @@ use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 
 use crate::FunctionCallError;
 use crate::apply_patch;
-use crate::apply_patch::InternalApplyPatchInvocation;
 use crate::apply_patch::convert_apply_patch_to_protocol;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_context::TurnEnvironment;
-use crate::tools::command_execution::CommandAttemptKey;
-use crate::tools::command_execution::CommandExecutionLedger;
-use crate::tools::command_execution::InputStateDetermined;
-use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::context::ApplyPatchToolOutput;
-use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolOutput;
@@ -39,10 +31,8 @@ use crate::tools::orchestrator::ToolOrchestrator;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
 use crate::tools::registry::PreToolUsePayload;
-use crate::tools::registry::ToolArgumentDiffConsumer;
 use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
-use crate::tools::registry::require_implementation_mode;
 use crate::tools::runtimes::apply_patch::ApplyPatchRequest;
 use crate::tools::runtimes::apply_patch::ApplyPatchRuntime;
 use crate::tools::runtimes::apply_patch::ApplyPatchRuntimeOutput;
@@ -51,13 +41,11 @@ use crate::tools::sandboxing::ToolError;
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
 use codex_apply_patch::Hunk;
-use codex_apply_patch::ParseError;
-use codex_apply_patch::StreamingPatchParser;
 use codex_exec_server::ExecutorFileSystem;
-use codex_features::Feature;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::models::FileSystemPermissions;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::FileChange;
 use codex_protocol::protocol::PatchApplyUpdatedEvent;
@@ -69,242 +57,10 @@ use codex_tools::ToolSpec;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 
-const APPLY_PATCH_ARGUMENT_DIFF_BUFFER_INTERVAL: Duration = Duration::from_millis(500);
-
-pub(crate) struct ApplyPatchInterceptionError {
-    error: FunctionCallError,
-    proof: Option<InputStateDetermined>,
-}
-
-impl ApplyPatchInterceptionError {
-    fn correctness(error: codex_apply_patch::ApplyPatchError) -> Self {
-        let proof = match &error {
-            codex_apply_patch::ApplyPatchError::ImplicitInvocation => {
-                Some(InputStateDetermined::ApplyPatchImplicitInvocation)
-            }
-            codex_apply_patch::ApplyPatchError::EnvironmentIdMismatch { .. } => {
-                Some(InputStateDetermined::ApplyPatchEnvironmentIdMismatch)
-            }
-            _ => None,
-        };
-        let mut failure = crate::tools::runtimes::apply_patch::patch_failure(&error);
-        mark_intercepted_patch_refusal(&mut failure);
-        Self {
-            error: FunctionCallError::structured(failure),
-            proof,
-        }
-    }
-
-    pub(crate) async fn record_attempt_failure(
-        &self,
-        ledger: &CommandExecutionLedger,
-        key: &CommandAttemptKey,
-    ) {
-        if let Some(proof) = self.proof {
-            ledger
-                .record_input_state_determined_failure(
-                    key,
-                    proof,
-                    RawOutputArtifact::unavailable(proof.evidence_description()),
-                    -1,
-                )
-                .await;
-        } else {
-            ledger.record_exit(key, -1).await;
-        }
-    }
-
-    pub(crate) fn into_error(self) -> FunctionCallError {
-        self.error
-    }
-}
-
-impl From<FunctionCallError> for ApplyPatchInterceptionError {
-    fn from(error: FunctionCallError) -> Self {
-        Self { error, proof: None }
-    }
-}
-
 /// Handles freeform `apply_patch` requests and routes verified patches to the
 /// selected environment filesystem.
 #[derive(Default)]
-pub struct ApplyPatchHandler {
-    multi_environment: bool,
-}
-
-impl ApplyPatchHandler {
-    pub(crate) fn new(multi_environment: bool) -> Self {
-        Self { multi_environment }
-    }
-}
-
-#[derive(Default)]
-struct ApplyPatchArgumentDiffConsumer {
-    parser: StreamingPatchParser,
-    input: String,
-    prefix_scanned: usize,
-    prefix_line_start: usize,
-    prefix_has_begin: bool,
-    envelope_kind: Option<bool>,
-    parse_error: Option<ParseError>,
-    last_sent_at: Option<Instant>,
-    pending: Option<String>,
-}
-
-impl ToolArgumentDiffConsumer for ApplyPatchArgumentDiffConsumer {
-    fn consume_diff(
-        &mut self,
-        turn: &TurnContext,
-        call_id: String,
-        diff: &str,
-    ) -> Option<EventMsg> {
-        if !turn
-            .config
-            .features
-            .enabled(Feature::ApplyPatchStreamingEvents)
-        {
-            return None;
-        }
-
-        self.push_delta(call_id, diff)
-            .map(EventMsg::PatchApplyUpdated)
-    }
-
-    fn finish(&mut self) -> Result<Option<EventMsg>, FunctionCallError> {
-        self.finish_update_on_complete()
-            .map(|event| event.map(EventMsg::PatchApplyUpdated))
-    }
-}
-
-impl ApplyPatchArgumentDiffConsumer {
-    fn push_delta(&mut self, call_id: String, delta: &str) -> Option<PatchApplyUpdatedEvent> {
-        if self.parse_error.is_some() {
-            return None;
-        }
-        let delta = match self.envelope_kind {
-            Some(false) => delta,
-            Some(true) => {
-                self.input.push_str(delta);
-                return None;
-            }
-            None => {
-                self.input.push_str(delta);
-                // Inspect complete leading lines once; body lines (including
-                // diff content containing marker strings) belong to the parser.
-                for (relative, _) in self.input[self.prefix_scanned..].match_indices('\n') {
-                    let end = self.prefix_scanned + relative;
-                    let line = self.input[self.prefix_line_start..end].trim_end_matches('\r');
-                    self.prefix_line_start = end + 1;
-                    if !self.prefix_has_begin {
-                        let line = line.trim_start();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        self.prefix_has_begin = line == "*** Begin Patch";
-                        if self.prefix_has_begin {
-                            continue;
-                        }
-                        self.envelope_kind = Some(line.starts_with("*** Retry Patch: "));
-                    } else {
-                        self.envelope_kind = Some(
-                            line.starts_with("*** Operation ID: ")
-                                || line.starts_with("*** Evidence Review:")
-                                || line.starts_with("*** Retry Patch: "),
-                        );
-                    }
-                    break;
-                }
-                self.prefix_scanned = self.input.len();
-                if self.envelope_kind != Some(false) {
-                    return None;
-                }
-                &self.input
-            }
-        };
-        let includes_newline = delta.contains('\n');
-        let parsed = self.parser.push_delta_in_place(delta);
-        self.input = String::new();
-        match parsed {
-            Ok(()) => {}
-            Err(err) => {
-                self.parse_error = Some(err);
-                self.pending = None;
-                return None;
-            }
-        }
-        if self.parser.hunks().is_empty() {
-            return None;
-        }
-        // A fragment without a newline is buffered by the parser and cannot
-        // change the preview. Only use it to flush an already pending update.
-        if self.pending.is_none() && !includes_newline {
-            return None;
-        }
-
-        let now = Instant::now();
-        match self.last_sent_at {
-            Some(last_sent_at)
-                if now.duration_since(last_sent_at) < APPLY_PATCH_ARGUMENT_DIFF_BUFFER_INTERVAL =>
-            {
-                self.pending = Some(call_id);
-                None
-            }
-            Some(_) | None => {
-                self.pending = None;
-                self.last_sent_at = Some(now);
-                Some(PatchApplyUpdatedEvent {
-                    call_id,
-                    changes: convert_apply_patch_hunks_to_protocol(self.parser.hunks()),
-                })
-            }
-        }
-    }
-
-    fn finish_update_on_complete(
-        &mut self,
-    ) -> Result<Option<PatchApplyUpdatedEvent>, FunctionCallError> {
-        let (operation, patch) = apply_patch_operations::split(&self.input)?;
-        if operation.is_some() || patch != self.input.trim_start() {
-            if !apply_patch_retries::is_retry(&patch) {
-                codex_apply_patch::parse_patch(&patch).map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-            }
-            return Ok(None);
-        }
-        if apply_patch_retries::is_retry(&self.input) {
-            apply_patch_retries::validate_retry(&self.input)
-                .map_err(FunctionCallError::RespondToModel)?;
-            return Ok(None);
-        }
-        if let Some(err) = &self.parse_error {
-            return Err(FunctionCallError::structured(crate::tools::runtimes::apply_patch::patch_failure(
-                &codex_apply_patch::ApplyPatchError::ParseError(err.clone()),
-            )));
-        }
-
-        let end = if self.envelope_kind.is_none() {
-            self.parser.push_delta_in_place(&self.input)
-        } else {
-            Ok(())
-        };
-        if let Err(err) = end.and_then(|()| self.parser.finish_in_place()) {
-            self.pending = None;
-            let response = FunctionCallError::structured(crate::tools::runtimes::apply_patch::patch_failure(
-                &codex_apply_patch::ApplyPatchError::ParseError(err.clone()),
-            ));
-            self.parse_error = Some(err);
-            return Err(response);
-        }
-
-        let event = self.pending.take().map(|call_id| PatchApplyUpdatedEvent {
-            call_id,
-            changes: convert_apply_patch_hunks_to_protocol(self.parser.hunks()),
-        });
-        if event.is_some() {
-            self.last_sent_at = Some(Instant::now());
-        }
-        Ok(event)
-    }
-}
+pub struct ApplyPatchHandler;
 
 // A vendor directory, a caller's provenance claim, or a digest supplied in
 // the patch is not evidence. Match the final bytes to a regular member of an
@@ -732,7 +488,6 @@ fn external_patch_permissions(
             file_paths,
             crate::tools::handlers::EffectiveAdditionalPermissions {
                 sandbox_permissions: crate::sandboxing::SandboxPermissions::UseDefault,
-                additional_permissions: None,
                 additional_permissions_uri: None,
                 permissions_preapproved: false,
             },
@@ -747,7 +502,7 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_apply_patch_freeform_tool(self.multi_environment)
+        create_apply_patch_freeform_tool()
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -770,7 +525,7 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
             let thread = invocation.session.thread_id.to_string();
             let id = operation_id.clone();
             let terminal_tasks = invocation.session.terminal_tasks.clone();
-            let handler = Self::new(self.multi_environment);
+            let handler = Self;
             // The tracked owner holds the reservation from admission through
             // filesystem finalization and the durable receipt write.
             terminal_tasks.spawn(async move {
@@ -926,13 +681,9 @@ impl ApplyPatchHandler {
         let mut unattempted = codex_apply_patch::AppliedPatchDelta::default();
         let mut response_environment_id = None;
         let result = async {
-            let selected_environment_id =
-                require_environment_id(args.environment_id.as_deref(), self.multi_environment)?;
-
             // Verify the parsed patch against the selected environment filesystem.
             let turn_environment = crate::tools::handlers::wait_for_observed_tool_environment(
                 &step_context.environments,
-                selected_environment_id.as_deref(),
                 &cancellation_token,
             ).await?;
             let Some(turn_environment) = turn_environment.as_ref()
@@ -954,11 +705,11 @@ impl ApplyPatchHandler {
                 tool_name: tool_name.clone(),
             };
             if let Some(refusal) =
-                ApplyPatchRuntime::assignment_refusal(&refusal_ctx, turn_environment).await
+                ApplyPatchRuntime::assignment_refusal(&refusal_ctx).await
             {
                 return Err(FunctionCallError::structured(refusal));
             }
-            tracker.lock().await.observe_environment_scope(&step_context.environments, turn_environment);
+            tracker.lock().await.observe_environment_scope(turn_environment);
             if retry_scope.as_ref().is_some_and(|(id, instance, cwd)| {
                 id != &turn_environment.environment_id
                     || instance != &turn_environment.owner_id()
@@ -968,14 +719,25 @@ impl ApplyPatchHandler {
                     "retained patch belongs to a different execution environment or working directory".into(),
                 ));
             }
+            // Code Mode provides the complete native argument after evaluation.
+            // Preview its parsed hunks before verification or mutation; never
+            // parse the outer script or replay a patch just to emit progress.
+            if !cancellation_token.is_cancelled()
+                && !args.hunks.is_empty()
+                && args.patch.len() <= codex_mcp::event_queue::MAX_EVENT_BYTES
+            {
+                session.try_send_live_event(Event {
+                    id: turn.sub_id.clone(),
+                    msg: EventMsg::PatchApplyUpdated(PatchApplyUpdatedEvent {
+                        call_id: call_id.clone(),
+                        changes: convert_apply_patch_hunks_to_protocol(&args.hunks),
+                    }),
+                });
+            }
             let fs = turn_environment.environment.get_filesystem();
-            let sandbox = turn.file_system_sandbox_context(
-                /*additional_permissions*/ None,
-                turn_environment.cwd(),
-            );
+            let sandbox = codex_file_system::FileSystemSandboxContext::default();
             let workspace_operation_permit = match acquire_patch_workspace(
-                turn_environment,
-                turn_environment.cwd(),
+                turn_environment.native_cwd(),
                 native_addition_paths(&args.hunks).as_deref(),
                 &cancellation_token,
                 &turn.turn_timing_state,
@@ -1034,14 +796,14 @@ impl ApplyPatchHandler {
                 prior.call_id,
             )).unwrap_or_default();
             let verified = match reused_failure {
-                Some(prior) => codex_apply_patch::MaybeApplyPatchVerified::CorrectnessError(
+                Some(prior) => Err(
                     codex_apply_patch::ApplyPatchError::PatchContextMismatch(prior.mismatch)),
                 None => codex_apply_patch::verify_apply_patch_args(
                     args, turn_environment.cwd(), fs.as_ref(), Some(&sandbox),
                 ).await,
             };
             match verified {
-                codex_apply_patch::MaybeApplyPatchVerified::Body(changes) => {
+                Ok(changes) => {
                     let (changes, reconciliation) = super::source_path_repair::prepare(
                         changes, &refusal_ctx, turn_environment, &cancellation_token,
                     ).await;
@@ -1060,53 +822,29 @@ impl ApplyPatchHandler {
                                 "apply_patch cannot enforce filesystem permissions for the selected environment: {error}"
                             ))
                         })?;
-                    let invocation =
-                        apply_patch::apply_patch(turn.as_ref(), &file_system_sandbox_policy, changes)
-                            .await;
-                    match invocation {
-                        InternalApplyPatchInvocation::Output(item) => {
-                            let content = item?;
-                            Ok(ApplyPatchToolOutput::from_text(content, call_id.clone()))
-                        }
-                        InternalApplyPatchInvocation::DelegateToRuntime(apply) => {
-                            let changes = convert_apply_patch_to_protocol(&apply.action);
-                            let emitter = ToolEmitter::apply_patch_for_environment(
-                                changes.clone(),
-                                apply.auto_approved,
-                                turn_environment.environment_id.clone(),
-                            ).with_captured_environment(turn_environment);
-                            let req = ApplyPatchRequest {
-                                native_checkpoint: Some(checkpoint),
-                                cancellation_token,
-                                turn_environment: turn_environment.clone(),
-                                action: apply.action,
-                                file_paths,
-                                changes,
-                                exec_approval_requirement: apply.exec_approval_requirement,
-                                permissions_preapproved: effective_additional_permissions
-                                    .permissions_preapproved,
-                            };
-
-                            let tool_ctx = ToolCtx {
-                                session: session.clone(),
-                                turn: turn.clone(),
-                                call_id: call_id.clone(),
-                                tool_name: tool_name.clone(),
-                            };
-                            let output = run_owned_patch(
-                                req,
-                                tool_ctx,
-                                Some(tracker),
-                                emitter,
-                                workspace_operation_permit,
-                                reconciliation,
-                            )
-                            .await?;
-                            Ok(output)
-                        }
-                    }
+                    let apply =
+                        apply_patch::assess_apply_patch(&turn, &file_system_sandbox_policy, changes)?;
+                    let changes = convert_apply_patch_to_protocol(&apply.action);
+                    let emitter = ToolEmitter::apply_patch_for_environment(
+                        changes.clone(),
+                        apply.auto_approved,
+                        turn_environment.environment_id.clone(),
+                    ).with_captured_environment(turn_environment);
+                    let req = ApplyPatchRequest {
+                        native_checkpoint: checkpoint,
+                        workspace_lease: Arc::new(workspace_operation_permit),
+                        cancellation_token,
+                        turn_environment: turn_environment.clone(),
+                        action: apply.action,
+                        file_paths,
+                        changes,
+                        exec_approval_requirement: apply.exec_approval_requirement,
+                        permissions_preapproved: effective_additional_permissions
+                            .permissions_preapproved,
+                    };
+                    run_owned_patch(req, refusal_ctx, Some(tracker), emitter, reconciliation).await
                 }
-                codex_apply_patch::MaybeApplyPatchVerified::CorrectnessError(parse_error) => {
+                Err(parse_error) => {
                     if !failure_was_reused
                         && matches!(&parse_error, codex_apply_patch::ApplyPatchError::PatchContextMismatch(_))
                     {
@@ -1174,17 +912,6 @@ impl ApplyPatchHandler {
                         .with_failure(crate::tools::runtimes::apply_patch::patch_failure(&parse_error))
                     )
                 }
-                codex_apply_patch::MaybeApplyPatchVerified::ShellParseError(error) => {
-                    tracing::trace!("Failed to parse apply_patch input, {error:?}");
-                    Err(FunctionCallError::RespondToModel(format!(
-                        "apply_patch received invalid patch input: {error:?}"
-                    )))
-                }
-                codex_apply_patch::MaybeApplyPatchVerified::NotApplyPatch => {
-                    Err(FunctionCallError::RespondToModel(
-                        "apply_patch expects a patch beginning with *** Begin Patch and ending with *** End Patch".to_string(),
-                    ))
-                }
             }
         }
         .await;
@@ -1245,9 +972,6 @@ impl CoreToolRuntime for ApplyPatchHandler {
                 };
                 let (_, patch) = apply_patch_operations::split(input).ok()?;
                 let args = codex_apply_patch::parse_patch(&patch).ok()?;
-                if args.environment_id.is_some() {
-                    return None;
-                }
                 native_addition_paths(&args.hunks)
             })()
             .unwrap_or_default(),
@@ -1268,10 +992,6 @@ impl CoreToolRuntime for ApplyPatchHandler {
 
     fn matches_kind(&self, payload: &ToolPayload) -> bool {
         matches!(payload, ToolPayload::Custom { .. })
-    }
-
-    fn create_diff_consumer(&self) -> Option<Box<dyn ToolArgumentDiffConsumer>> {
-        Some(Box::<ApplyPatchArgumentDiffConsumer>::default())
     }
 
     fn pre_tool_use_hook_name(
@@ -1354,12 +1074,12 @@ impl CoreToolRuntime for ApplyPatchHandler {
             }
             let environment = resolve_tool_environment(
                 &invocation.step_context.environments,
-                Some(&retry.environment_id),
             )?
             .ok_or_else(|| {
                 FunctionCallError::RespondToModel("retained patch environment is not ready".into())
             })?;
-            if environment.cwd() != &retry.cwd
+            if environment.environment_id != retry.environment_id
+                || environment.cwd() != &retry.cwd
                 || environment.owner_id() != retry.environment_instance
             {
                 return Err(FunctionCallError::RespondToModel(
@@ -1426,13 +1146,12 @@ impl From<PatchWorkspaceWaitError> for FunctionCallError {
 }
 
 async fn acquire_patch_workspace(
-    environment: &TurnEnvironment,
-    cwd: &PathUri,
+    cwd: &codex_utils_absolute_path::AbsolutePathBuf,
     additions: Option<&[PathBuf]>,
     cancellation_token: &tokio_util::sync::CancellationToken,
     turn_timing_state: &Arc<crate::turn_timing::TurnTimingState>,
     holder: crate::scoped_workspace_gate::WorkspaceGateCall,
-) -> Result<Option<crate::scoped_workspace_gate::WorkspaceLease>, PatchWorkspaceWaitError> {
+) -> Result<crate::scoped_workspace_gate::WorkspaceLease, PatchWorkspaceWaitError> {
     // Waiting for another patch is tool activity, not model orchestration or
     // executor setup. Validation has a separate gate.
     let _tool_wait = turn_timing_state.begin_tool_execution();
@@ -1441,16 +1160,12 @@ async fn acquire_patch_workspace(
     // in any session of this process can attribute its wait.
     let acquisition = crate::scoped_workspace_gate::WORKSPACE_GATE_CALL.scope(
         holder,
-        crate::workspace_operation_gate::acquire_patch_additions_with_timeout(
-            &environment.environment,
-            cwd,
-            additions,
-        ),
+        crate::workspace_operation_gate::acquire_patch_additions_with_timeout(cwd, additions),
     );
     tokio::select! {
         biased;
         _ = cancellation_token.cancelled() => Err(PatchWorkspaceWaitError::Cancelled),
-        permit = acquisition => permit.map(Some).map_err(PatchWorkspaceWaitError::Admission),
+        permit = acquisition => permit.map_err(PatchWorkspaceWaitError::Admission),
     }
 }
 
@@ -1496,7 +1211,6 @@ async fn run_owned_patch(
     tool_ctx: ToolCtx,
     tracker: Option<SharedTurnDiffTracker>,
     emitter: ToolEmitter,
-    workspace_operation_permit: Option<crate::scoped_workspace_gate::WorkspaceLease>,
     mut reconciliation: super::source_path_repair::Reconciliation,
 ) -> Result<ApplyPatchToolOutput, FunctionCallError> {
     let terminal_tasks = tool_ctx.session.terminal_tasks.clone();
@@ -1509,8 +1223,7 @@ async fn run_owned_patch(
             &tool_ctx.call_id,
             tracker.as_ref(),
         );
-        // Both direct and intercepted invocations reach this owner before the
-        // orchestrator can enter native mutation, including additions-only.
+        // Register completion evidence before native mutation, including additions-only.
         let admission = reconciliation.register(&req.action, &tool_ctx).await.map_err(|error| {
             FunctionCallError::RespondToModel(format!(
                 "apply_patch did not start: could not register completion evidence: {error}",
@@ -1528,8 +1241,7 @@ async fn run_owned_patch(
             return Err(FunctionCallError::Fatal(error.to_string()));
         }
         let mut orchestrator = ToolOrchestrator::new();
-        let mut runtime =
-            ApplyPatchRuntime::with_workspace_operation_permit(workspace_operation_permit);
+        let mut runtime = ApplyPatchRuntime::new();
         let admission = admission.map(Arc::new);
         if let Some(admission) = &admission {
             runtime.set_reconciliation(Arc::clone(admission), reconciliation.native_diagnostics());
@@ -1662,13 +1374,9 @@ async fn run_owned_patch(
             Err(FunctionCallError::RespondToModel(text)) => {
                 let exact_anchor = parsed.as_ref().is_none_or(|args|
                     args.hunks.iter().any(codex_apply_patch::Hunk::has_exact_anchor));
-                // Shell interception can verify relative paths after `cd`.
-                // The dedicated tool cannot select that working directory, so
-                // never offer a receipt that would replay those paths elsewhere.
-                // A receipt also replays the submitted revision guards, so a
-                // stale guard needs a fresh reconciled patch instead.
-                let retry = (req.action.cwd == *req.turn_environment.cwd()
-                    && !runtime.revision_guard_mismatch()
+                // A receipt replays its revision guards, so a stale guard
+                // needs a fresh reconciled patch instead.
+                let retry = (!runtime.revision_guard_mismatch()
                     && !exact_anchor
                     && !terminal_failure.as_ref().is_some_and(|failure|
                         matches!(failure.code, ToolFailureCode::PermissionDenied | ToolFailureCode::Cancelled)))
@@ -1725,226 +1433,3 @@ async fn run_owned_patch(
         })?
 }
 
-/// A failed intercepted patch reports what the apply_patch tool reports: the
-/// exactness note, the committed-change inventory and, when the model can use
-/// it through that tool, the retained retry receipt.
-fn intercepted_patch_failure(
-    output: ApplyPatchToolOutput,
-    apply_patch_tool_offered: bool,
-) -> FunctionCallError {
-    let output = if apply_patch_tool_offered {
-        output
-    } else {
-        output.with_retry(None)
-    };
-    let mut failure = output.failure().unwrap_or_else(||
-        codex_protocol::tool_failure::ToolFailure::new(
-            codex_protocol::tool_failure::ToolFailureCode::Failed, "Intercepted patch failed.",
-        ));
-    // Preserve the established mutation/recovery receipt through shell relay.
-    // A capability refusal keeps the `denial_kind` the direct route reports.
-    let receipt = output.code_mode_result(&ToolPayload::Custom { input: String::new() });
-    let mut details = serde_json::json!({"patch_result": receipt});
-    if let Some(kind) = failure.details.as_ref().and_then(|details| details.get("denial_kind")) {
-        details["denial_kind"] = kind.clone();
-    }
-    failure.details = Some(details);
-    mark_intercepted_patch_refusal(&mut failure);
-    FunctionCallError::structured(failure)
-}
-
-/// A no-effects `InvalidInput` from an intercepted patch is the patch owner's
-/// verdict on a command the shell tool's decoder accepted, so mark it as the
-/// handler's own refusal. A direct-call dispatcher otherwise re-explains such a
-/// failure from the shell tool's schema, which omits accepted compatibility
-/// fields, and the model never sees the patch reason.
-fn mark_intercepted_patch_refusal(failure: &mut codex_protocol::tool_failure::ToolFailure) {
-    use codex_protocol::tool_failure::{ToolEffectsState, ToolFailure, ToolFailureCode};
-    if failure.code != ToolFailureCode::InvalidInput || failure.effects != ToolEffectsState::None {
-        return;
-    }
-    let Some(serde_json::Value::Object(marker)) =
-        ToolFailure::handler_refusal(failure.code, String::new(), "intercepted_patch").details
-    else {
-        return;
-    };
-    if let Some(details) = failure.details.get_or_insert_with(|| serde_json::json!({})).as_object_mut() {
-        details.extend(marker);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn intercept_apply_patch(
-    is_validation: bool,
-    command: &[String],
-    cwd: &PathUri,
-    fs: &dyn ExecutorFileSystem,
-    turn_environment: TurnEnvironment,
-    session: Arc<Session>,
-    turn: Arc<TurnContext>,
-    tracker: Option<&SharedTurnDiffTracker>,
-    call_id: &str,
-    tool_name: &str,
-    cancellation_token: tokio_util::sync::CancellationToken,
-) -> Result<Option<FunctionToolOutput>, ApplyPatchInterceptionError> {
-    if is_validation {
-        return Ok(None);
-    }
-    // Identify patch commands without reading files so ordinary shell calls do not
-    // wait for the patch gate. Verification below must run while holding the permit.
-    // Like the apply_patch tool, the permit claims only this patch's endpoints when
-    // they are safely narrow, so an approval wait does not hold every other patch.
-    let patch_scope = codex_apply_patch::apply_patch_command_scope(command, cwd);
-    // The router refuses an unauthorized apply_patch tool call before the workspace
-    // wait, verification, safety assessment or approval. A patch relayed through a
-    // shell tool passed that gate as a shell call, so give it the same refusal
-    // here: otherwise a gate timeout, a patch error, a sandbox verdict or a user
-    // prompt decides an unauthorized write first and the refusal is never recorded.
-    let refusal_ctx = || ToolCtx {
-        session: session.clone(),
-        turn: turn.clone(),
-        call_id: call_id.to_string(),
-        tool_name: ToolName::plain(tool_name),
-    };
-    let scoped = patch_scope.is_some();
-    if scoped {
-        require_implementation_mode(turn.collaboration_mode.mode, "apply_patch")?;
-    }
-    if scoped
-        && let Some(refusal) =
-            ApplyPatchRuntime::assignment_refusal(&refusal_ctx(), &turn_environment).await
-    {
-        return Err(FunctionCallError::structured(refusal).into());
-    }
-    let workspace_operation_permit = if let Some((patch_cwd, hunks)) = patch_scope {
-        acquire_patch_workspace(
-            &turn_environment,
-            &patch_cwd,
-            native_addition_paths(&hunks).as_deref(),
-            &cancellation_token,
-            &turn.turn_timing_state,
-            crate::scoped_workspace_gate::WorkspaceGateCall {
-                tool_name: tool_name.to_string(),
-                call_id: call_id.to_string(),
-            },
-        )
-        .await.map_err(FunctionCallError::from)?
-    } else {
-        None
-    };
-    let sandbox = turn.file_system_sandbox_context(/*additional_permissions*/ None, cwd);
-    let verified = codex_apply_patch::maybe_parse_apply_patch_verified_for_environment(
-        command,
-        cwd,
-        fs,
-        Some(&sandbox),
-        &turn_environment.environment_id,
-    )
-    .await;
-    // A patch command with no scope to claim (malformed, or a bare patch body)
-    // waited for no gate and read no file above; it is refused the same way here.
-    if !scoped
-        && matches!(
-            verified,
-            codex_apply_patch::MaybeApplyPatchVerified::Body(_)
-                | codex_apply_patch::MaybeApplyPatchVerified::CorrectnessError(_)
-        )
-        && let Some(refusal) =
-            ApplyPatchRuntime::assignment_refusal(&refusal_ctx(), &turn_environment).await
-    {
-        return Err(FunctionCallError::structured(refusal).into());
-    }
-    match verified {
-        codex_apply_patch::MaybeApplyPatchVerified::Body(changes) => {
-            if !scoped {
-                require_implementation_mode(turn.collaboration_mode.mode, "apply_patch")?;
-            }
-            let tool_ctx = refusal_ctx();
-            let (changes, reconciliation) = super::source_path_repair::prepare(
-                changes, &tool_ctx, &turn_environment, &cancellation_token,
-            ).await;
-            refuse_test_creation(&changes, fs, &sandbox).await?;
-            let (approval_keys, effective_additional_permissions, file_system_sandbox_policy) =
-                effective_patch_permissions(
-                    session.as_ref(),
-                    turn.as_ref(),
-                    turn_environment.environment.approval_scope_id(),
-                    &changes,
-                    cwd,
-                )
-                .await
-                .map_err(|error| {
-                    FunctionCallError::RespondToModel(format!(
-                        "apply_patch cannot enforce filesystem permissions for the selected environment: {error}"
-                    ))
-                })?;
-            let invocation =
-                apply_patch::apply_patch(turn.as_ref(), &file_system_sandbox_policy, changes).await;
-            match invocation {
-                InternalApplyPatchInvocation::Output(item) => {
-                    let content = item?;
-                    Ok(Some(FunctionToolOutput::from_text(content, Some(true))))
-                }
-                InternalApplyPatchInvocation::DelegateToRuntime(apply) => {
-                    let changes = convert_apply_patch_to_protocol(&apply.action);
-                    let emitter = ToolEmitter::apply_patch_for_environment(
-                        changes.clone(),
-                        apply.auto_approved,
-                        turn_environment.environment_id.clone(),
-                    )
-                    .with_captured_environment(&turn_environment);
-                    let req = ApplyPatchRequest {
-                        native_checkpoint: None,
-                        cancellation_token,
-                        turn_environment,
-                        action: apply.action,
-                        file_paths: approval_keys,
-                        changes,
-                        exec_approval_requirement: apply.exec_approval_requirement,
-                        permissions_preapproved: effective_additional_permissions
-                            .permissions_preapproved,
-                    };
-
-                    let output = run_owned_patch(
-                        req,
-                        tool_ctx,
-                        tracker.cloned(),
-                        emitter,
-                        workspace_operation_permit,
-                        reconciliation,
-                    )
-                    .await?;
-                    if !output.success {
-                        return Err(intercepted_patch_failure(
-                            output,
-                            turn.model_info.apply_patch_tool_type.is_some(),
-                        )
-                        .into());
-                    }
-                    Ok(Some(FunctionToolOutput::from_text(output.model_text(), Some(true))))
-                }
-            }
-        }
-        codex_apply_patch::MaybeApplyPatchVerified::CorrectnessError(parse_error) => {
-            Err(ApplyPatchInterceptionError::correctness(parse_error))
-        }
-        codex_apply_patch::MaybeApplyPatchVerified::ShellParseError(error) => {
-            tracing::trace!("Failed to parse apply_patch input, {error:?}");
-            Ok(None)
-        }
-        codex_apply_patch::MaybeApplyPatchVerified::NotApplyPatch => Ok(None),
-    }
-}
-
-fn require_environment_id(
-    parsed_environment_id: Option<&str>,
-    allow_environment_id: bool,
-) -> Result<Option<String>, FunctionCallError> {
-    match parsed_environment_id {
-        Some(_) if !allow_environment_id => Err(FunctionCallError::RespondToModel(
-            "apply_patch environment selection is unavailable for this turn".to_string(),
-        )),
-        Some(environment_id) => Ok(Some(environment_id.to_string())),
-        None => Ok(None),
-    }
-}

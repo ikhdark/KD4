@@ -7,17 +7,14 @@
  */
 export type InstalledApp = { id: string,
 /**
- * Best-effort name carried by the runtime tool catalog. Canonical app metadata remains owned
- * by `app/read`.
+ * Name carried by the runtime tool catalog, if available. See `app/read` for directory metadata.
  */
 runtimeName: string | null,
 /**
- * Effective enabled state after applying global, workspace, local, and managed configuration
- * at read time.
+ * Effective enabled state after applying global, workspace, local, and managed policy.
  */
 enabled: boolean,
 /**
- * Whether the connector is enabled and has a non-synthetic, model-visible tool allowed by
- * effective MCP and app/tool policy in the committed runtime snapshot.
+ * Whether the app is enabled and has a model-visible, allowed tool in the live snapshot.
  */
 callable: boolean, };

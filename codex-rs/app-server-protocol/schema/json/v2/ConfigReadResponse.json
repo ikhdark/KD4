@@ -67,7 +67,7 @@
       ]
     },
     "AutoCompactTokenLimitScope": {
-      "description": "Selects which part of the active context is charged against `model_auto_compact_token_limit`.",
+      "description": "Selects which part of the active context is charged against the model's auto-compaction limit.",
       "oneOf": [
         {
           "description": "Count the full active context against the limit.",
@@ -108,7 +108,8 @@
             }
           ]
         },
-        "compact_prompt": {
+        "default_permissions": {
+          "description": "Configured default named permission profile.",
           "type": [
             "string",
             "null"
@@ -137,16 +138,6 @@
             }
           ]
         },
-        "forced_login_method": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ForcedLoginMethod"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "instructions": {
           "type": [
             "string",
@@ -159,15 +150,6 @@
             "null"
           ]
         },
-        "model_auto_compact_token_limit": {
-          "format": "int64",
-          "maximum": 9223372036854775807,
-          "minimum": -9223372036854775808,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
         "model_auto_compact_token_limit_scope": {
           "anyOf": [
             {
@@ -176,21 +158,6 @@
             {
               "type": "null"
             }
-          ]
-        },
-        "model_context_window": {
-          "format": "int64",
-          "maximum": 9223372036854775807,
-          "minimum": -9223372036854775808,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "model_provider": {
-          "type": [
-            "string",
-            "null"
           ]
         },
         "model_reasoning_effort": {
@@ -229,26 +196,6 @@
             "null"
           ]
         },
-        "sandbox_mode": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/SandboxMode"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "sandbox_workspace_write": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/SandboxWorkspaceWrite"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "service_tier": {
           "type": [
             "string",
@@ -259,16 +206,6 @@
           "anyOf": [
             {
               "$ref": "#/definitions/ToolsV2"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "web_search": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/WebSearchMode"
             },
             {
               "type": "null"
@@ -520,13 +457,6 @@
       ],
       "description": "Backward-compatible API shape for ChatGPT workspace login restrictions."
     },
-    "ForcedLoginMethod": {
-      "enum": [
-        "chatgpt",
-        "api"
-      ],
-      "type": "string"
-    },
     "ReasoningEffort": {
       "description": "A non-empty reasoning effort value advertised by the model.",
       "minLength": 1,
@@ -551,38 +481,6 @@
           "type": "string"
         }
       ]
-    },
-    "SandboxMode": {
-      "enum": [
-        "read-only",
-        "workspace-write",
-        "danger-full-access"
-      ],
-      "type": "string"
-    },
-    "SandboxWorkspaceWrite": {
-      "properties": {
-        "exclude_slash_tmp": {
-          "default": false,
-          "type": "boolean"
-        },
-        "exclude_tmpdir_env_var": {
-          "default": false,
-          "type": "boolean"
-        },
-        "network_access": {
-          "default": false,
-          "type": "boolean"
-        },
-        "writable_roots": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "type": "object"
     },
     "ToolsV2": {
       "properties": {
@@ -645,15 +543,6 @@
         }
       },
       "type": "object"
-    },
-    "WebSearchMode": {
-      "enum": [
-        "disabled",
-        "cached",
-        "indexed",
-        "live"
-      ],
-      "type": "string"
     },
     "WebSearchToolConfig": {
       "additionalProperties": false,

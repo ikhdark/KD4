@@ -4,11 +4,12 @@ use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::UnauthorizedRecovery;
 use std::future::Future;
-use std::future::poll_fn;
 use std::io;
 use std::io::ErrorKind;
 use std::sync::Arc;
-use std::task::Poll;
+use std::sync::Mutex;
+use codex_http_client::RequestDispatchGuard;
+use codex_http_client::with_dispatch_guard;
 use tokio::sync::watch;
 use tracing::info;
 use tracing::warn;
@@ -17,6 +18,7 @@ pub(super) const REMOTE_CONTROL_ACCOUNT_ID_HEADER: &str = "chatgpt-account-id";
 // Initial attempt plus the managed Reload and RefreshToken recovery steps.
 pub(super) const REMOTE_CONTROL_AUTH_ATTEMPTS: usize = 3;
 
+#[derive(Clone)]
 pub(super) struct RemoteControlConnectionAuth {
     pub(super) account_id: String,
     auth: CodexAuth,
@@ -34,24 +36,15 @@ impl RemoteControlConnectionAuth {
     }
 
     pub(super) async fn dispatch_request<F: Future>(&self, send: F) -> io::Result<F::Output> {
-        let mut send = std::pin::pin!(send);
-        let mut first_poll = true;
-        poll_fn(|context| {
-            if std::mem::take(&mut first_poll) {
-                // Admit the exact auth revision that supplied the headers. Only the first
-                // poll runs under the auth guard; a pending response must not block logout.
-                match self.with_current_auth(
-                    "remote control credentials changed before request dispatch",
-                    |_| Ok(send.as_mut().poll(context)),
-                ) {
-                    Ok(result) => result.map(Ok),
-                    Err(error) => Poll::Ready(Err(error)),
-                }
-            } else {
-                send.as_mut().poll(context).map(Ok)
-            }
-        })
-        .await
+        let guard = Arc::new(RemoteControlDispatchGuard {
+            auth: self.clone(),
+            rejected: Mutex::new(None),
+        });
+        let output = with_dispatch_guard(Some(guard.clone()), send).await;
+        if let Some(error) = guard.rejected.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            return Err(error);
+        }
+        Ok(output)
     }
 
     fn with_current_auth<T>(
@@ -91,6 +84,29 @@ impl RemoteControlConnectionAuth {
     }
 }
 
+struct RemoteControlDispatchGuard {
+    auth: RemoteControlConnectionAuth,
+    rejected: Mutex<Option<io::Error>>,
+}
+
+impl RequestDispatchGuard for RemoteControlDispatchGuard {
+    fn admit(&self, dispatch: &mut dyn FnMut()) -> Result<(), String> {
+        // Recheck the exact auth revision after proxy/transport preparation,
+        // at the first actual network poll of each request or redirect hop.
+        self.auth.with_current_auth(
+            "remote control credentials changed before request dispatch",
+            |_| {
+                dispatch();
+                Ok(())
+            },
+        ).map_err(|error| {
+            let message = error.to_string();
+            *self.rejected.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+            message
+        })
+    }
+}
+
 pub(super) async fn load_remote_control_auth(
     auth_manager: &Arc<AuthManager>,
 ) -> io::Result<RemoteControlConnectionAuth> {
@@ -107,9 +123,6 @@ pub(super) async fn load_remote_control_auth(
             reloaded = true;
             continue;
         };
-        if !auth.uses_codex_backend() {
-            break auth;
-        }
         if auth.get_account_id().is_none() && !reloaded {
             auth_manager.reload().await;
             reloaded = true;
@@ -118,12 +131,6 @@ pub(super) async fn load_remote_control_auth(
         break auth;
     };
 
-    if !auth.uses_codex_backend() {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "remote control requires ChatGPT authentication; API key auth is not supported",
-        ));
-    }
 
     let (epoch, _) = auth_manager.policy_auth_snapshot()?;
     let revision = auth_manager.auth_revision_for_snapshot(&auth).ok_or_else(|| {

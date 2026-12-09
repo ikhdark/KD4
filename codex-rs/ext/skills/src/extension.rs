@@ -4,7 +4,6 @@ use futures::StreamExt;
 
 use codex_core_skills::HostSkillsSnapshot;
 use codex_core_skills::injection::InjectedHostSkillPrompts;
-use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_extension_api::ConfigContributor;
 use codex_extension_api::ContextContributor;
 use codex_extension_api::ContextualUserFragment;
@@ -15,14 +14,10 @@ use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::PromptFragment;
 use codex_extension_api::ThreadLifecycleContributor;
 use codex_extension_api::ThreadStartInput;
-use codex_extension_api::ToolCall;
-use codex_extension_api::ToolContributor;
-use codex_extension_api::ToolExecutor;
 use codex_extension_api::TurnInputContext;
 use codex_extension_api::TurnInputContributor;
 use codex_extension_api::WorldStateContributionInput;
 use codex_extension_api::WorldStateSectionContribution;
-use codex_mcp::McpResourceClient;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
@@ -49,7 +44,6 @@ use crate::sources::SkillProviders;
 use crate::state::EmittedTurnWarnings;
 use crate::state::ExecutorSkillPlanningReads;
 use crate::state::SkillsThreadState;
-use crate::tools::skill_tools;
 use crate::world_state::SKILLS_WORLD_STATE_ID;
 use crate::world_state::SKILLS_DISCOVERY_WORLD_STATE_ID;
 use crate::world_state::SKILLS_PARTIAL_WORLD_STATE_ID;
@@ -82,14 +76,9 @@ where
 {
     fn on_thread_start<'a>(&'a self, input: ThreadStartInput<'a, C>) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
-            let orchestrator_skills_available = !input
-                .environments
-                .iter()
-                .any(|environment| environment.environment_id == LOCAL_ENVIRONMENT_ID);
-            input.thread_store.insert(SkillsThreadState::new(
-                (self.config_from_host)(input.config),
-                orchestrator_skills_available,
-            ));
+            input
+                .thread_store
+                .insert(SkillsThreadState::new((self.config_from_host)(input.config)));
         })
     }
 }
@@ -109,11 +98,7 @@ where
         if let Some(state) = thread_store.get::<SkillsThreadState>() {
             state.set_config(next_config);
         } else {
-            let orchestrator_skills_available = true;
-            thread_store.insert(SkillsThreadState::new(
-                next_config,
-                orchestrator_skills_available,
-            ));
+            thread_store.insert(SkillsThreadState::new(next_config));
         }
     }
 }
@@ -128,7 +113,7 @@ where
 
     fn estimate_thread_context<'a>(
         &'a self,
-        session_store: &'a ExtensionData,
+        _session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
         Box::pin(async move {
@@ -140,21 +125,18 @@ where
                 return Vec::new();
             }
             let catalog = self
-                .list_skills(
+                .providers
+                .list_for_turn(
                     SkillListQuery {
                         continuation: None,
                         turn_id: thread_store.level_id().to_string(),
                         bound_executor_roots: Vec::new(),
                         executor_roots: Vec::new(),
-                        executor_file_system_sandboxes: Vec::new(),
+                        local_file_system_sandbox: None,
                         host_snapshot: None,
                         include_host_skills: false,
                         include_bundled_skills: config.bundled_skills_enabled,
-                        include_orchestrator_skills: thread_state.orchestrator_skills_enabled(),
-                        mcp_resources: session_store.get::<McpResourceClient>(),
                     },
-                    &thread_state,
-                    true,
                     None,
                 )
                 .await;
@@ -164,7 +146,7 @@ where
 
     fn contribute_thread_context<'a>(
         &'a self,
-        session_store: &'a ExtensionData,
+        _session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<PromptFragment>> + Send + 'a>> {
         Box::pin(async move {
@@ -176,21 +158,18 @@ where
                 return Vec::new();
             }
             let catalog = self
-                .list_skills(
+                .providers
+                .list_for_turn(
                     SkillListQuery {
                         continuation: None,
                         turn_id: thread_store.level_id().to_string(),
                         bound_executor_roots: Vec::new(),
                         executor_roots: Vec::new(),
-                        executor_file_system_sandboxes: Vec::new(),
+                        local_file_system_sandbox: None,
                         host_snapshot: None,
                         include_host_skills: false,
                         include_bundled_skills: config.bundled_skills_enabled,
-                        include_orchestrator_skills: thread_state.orchestrator_skills_enabled(),
-                        mcp_resources: session_store.get::<McpResourceClient>(),
                     },
-                    &thread_state,
-                    false,
                     None,
                 )
                 .await;
@@ -228,12 +207,13 @@ where
                         turn_id: input.turn_id.to_string(),
                         bound_executor_roots: input.bound_selected_capability_roots.to_vec(),
                         executor_roots: input.ready_selected_capability_roots.to_vec(),
-                        executor_file_system_sandboxes: input.file_system_sandboxes.to_vec(),
+                        local_file_system_sandbox: input
+                            .local_environment
+                            .and_then(current_local_sandbox)
+                            .cloned(),
                         host_snapshot: None,
                         include_host_skills: false,
                         include_bundled_skills: config.bundled_skills_enabled,
-                        include_orchestrator_skills: false,
-                        mcp_resources: input.session_store.get::<McpResourceClient>(),
                     },
                     settlement_deadline,
                 )
@@ -267,12 +247,13 @@ where
                         turn_id: input.turn_id.to_string(),
                         bound_executor_roots: input.bound_selected_capability_roots.to_vec(),
                         executor_roots: input.ready_selected_capability_roots.to_vec(),
-                        executor_file_system_sandboxes: input.file_system_sandboxes.to_vec(),
+                        local_file_system_sandbox: input
+                            .local_environment
+                            .and_then(current_local_sandbox)
+                            .cloned(),
                         host_snapshot: None,
                         include_host_skills: false,
                         include_bundled_skills: config.bundled_skills_enabled,
-                        include_orchestrator_skills: false,
-                        mcp_resources: input.session_store.get::<McpResourceClient>(),
                     },
                     settlement_deadline,
                 )
@@ -284,30 +265,10 @@ where
     }
 }
 
-impl<C> ToolContributor for SkillsExtension<C>
-where
-    C: Send + Sync + 'static,
-{
-    fn tools(
-        &self,
-        session_store: &ExtensionData,
-        thread_store: &ExtensionData,
-    ) -> Vec<Arc<dyn ToolExecutor<ToolCall>>> {
-        let Some(thread_state) = thread_store.get::<SkillsThreadState>() else {
-            return Vec::new();
-        };
-        if !self.providers.has_orchestrator_provider()
-            || !thread_state.orchestrator_skills_enabled()
-        {
-            return Vec::new();
-        }
-
-        skill_tools(
-            self.providers.clone(),
-            session_store.get::<McpResourceClient>(),
-            thread_state,
-        )
-    }
+fn current_local_sandbox(
+    local: &codex_extension_api::TurnInputEnvironment,
+) -> Option<&codex_exec_server::FileSystemSandboxContext> {
+    crate::provider::local_sandbox_for(Some(&local.file_system_sandbox), &local.environment_id)
 }
 
 /// Preserve viable ordinary allocations first, then redistribute space from
@@ -355,7 +316,7 @@ where
     fn contribute<'a>(
         &'a self,
         input: &'a TurnInputContext,
-        session_store: &'a ExtensionData,
+        _session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
         turn_store: &'a ExtensionData,
     ) -> ExtensionFuture<'a, Vec<Box<dyn ContextualUserFragment + Send>>> {
@@ -384,12 +345,10 @@ where
                 turn_id: input.turn_id.clone(),
                 bound_executor_roots: Vec::new(),
                 executor_roots: Vec::new(),
-                executor_file_system_sandboxes: Vec::new(),
+                local_file_system_sandbox: None,
                 host_snapshot: host_snapshot.clone(),
                 include_host_skills: true,
                 include_bundled_skills: config.bundled_skills_enabled,
-                include_orchestrator_skills: thread_state.orchestrator_skills_enabled(),
-                mcp_resources: session_store.get::<McpResourceClient>(),
             };
             let settlement_deadline = executor_catalog_settlement_deadline(
                 input.contribution_deadline,
@@ -407,19 +366,21 @@ where
                             turn_id: input.turn_id.clone(),
                             bound_executor_roots: input.bound_selected_capability_roots.to_vec(),
                             executor_roots: input.ready_selected_capability_roots.clone(),
-                            executor_file_system_sandboxes: input.file_system_sandboxes.clone(),
+                            local_file_system_sandbox: input
+                                .local_environment
+                                .as_ref()
+                                .and_then(current_local_sandbox)
+                                .cloned(),
                             host_snapshot: None,
                             include_host_skills: false,
                             include_bundled_skills: config.bundled_skills_enabled,
-                            include_orchestrator_skills: false,
-                            mcp_resources: session_store.get::<McpResourceClient>(),
                         },
                         settlement_deadline,
                     )
                     .await)
             };
             let (mut catalog, executor) = tokio::join!(
-                self.list_skills(query, &thread_state, false, Some(settlement_deadline)),
+                self.providers.list_for_turn(query, Some(settlement_deadline)),
                 executor,
             );
             let mut executor_settled = true;
@@ -446,7 +407,7 @@ where
                     return Vec::new();
                 }
             };
-            // Catalog publication is owned by thread context (orchestrator and custom),
+            // Catalog publication is owned by thread context (custom),
             // host core, and executor World State. Only selected bodies belong here.
             let mut fragments: Vec<Box<dyn ContextualUserFragment + Send>> = Vec::new();
 
@@ -500,8 +461,7 @@ where
                             (index, self.read_main_prompt(
                                 entry,
                                 snapshot,
-                                &input.file_system_sandboxes,
-                                session_store,
+                                input.local_environment.as_ref().and_then(current_local_sandbox),
                                 state,
                                 planning_reads,
                             ).await)
@@ -515,7 +475,7 @@ where
                 let mut reads = std::pin::pin!(reads);
                 while let Some((index, read)) = reads.next().await {
                     selected_reads[index] = Some(read.map(|read| {
-                        PreparedSkillPrompt::new(&read.contents, &selected_entries[index])
+                        PreparedSkillPrompt::new(&read.contents)
                     }));
                 }
             }
@@ -695,54 +655,12 @@ where
 }
 
 impl<C> SkillsExtension<C> {
-    #[tracing::instrument(level = "trace", skip_all)]
-    async fn list_skills(
-        &self,
-        mut query: SkillListQuery,
-        thread_state: &SkillsThreadState,
-        estimate: bool,
-        settlement_deadline: Option<tokio::time::Instant>,
-    ) -> SharedSkillCatalog {
-        let orchestrator_query = query.include_orchestrator_skills.then(|| query.clone());
-        query.include_orchestrator_skills = false;
-
-        let orchestrator = async {
-            let Some(orchestrator_query) = orchestrator_query else {
-                return SharedSkillCatalog::default();
-            };
-            if estimate {
-                thread_state
-                    .estimate_orchestrator_catalog_snapshot(
-                        &self.providers,
-                        orchestrator_query,
-                        settlement_deadline,
-                    )
-                    .await
-            } else {
-                thread_state
-                    .orchestrator_catalog_snapshot(
-                        &self.providers,
-                        orchestrator_query,
-                        settlement_deadline,
-                    )
-                    .await
-            }
-        };
-        let (mut catalog, orchestrator) = tokio::join!(
-            self.providers.list_for_turn(query, settlement_deadline),
-            orchestrator,
-        );
-        catalog.extend(orchestrator);
-        catalog
-    }
-
     #[tracing::instrument(level = "trace", skip_all, fields(skill = %entry.name))]
     async fn read_main_prompt(
         &self,
         entry: &SkillCatalogEntry,
         host_snapshot: Option<Arc<HostSkillsSnapshot>>,
-        file_system_sandboxes: &[codex_extension_api::EnvironmentFileSystemSandbox],
-        session_store: &ExtensionData,
+        local_file_system_sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
         thread_state: &SkillsThreadState,
         planning_reads: &ExecutorSkillPlanningReads,
     ) -> Result<Arc<SkillReadResult>, String> {
@@ -753,18 +671,11 @@ impl<C> SkillsExtension<C> {
                     authority: entry.authority.clone(),
                     package: entry.id.clone(),
                     resource: entry.main_prompt.clone(),
-                    executor_file_system_sandboxes: if entry.authority.kind
-                        == SkillSourceKind::Executor
-                    {
-                        file_system_sandboxes.to_vec()
-                    } else {
-                        Vec::new()
-                    },
+                    local_file_system_sandbox: local_file_system_sandbox
+                        .filter(|_| entry.authority.kind == SkillSourceKind::Executor)
+                        .cloned(),
                     host_snapshot,
-                    mcp_resources: session_store.get::<McpResourceClient>(),
-                    // Only host and executor sources are read from a file system
-                    // that can stop at the prompt cap; the orchestrator's cached
-                    // read and its cursors need the complete resource.
+                    // Host and executor can stop reading at the prompt cap.
                     max_text_bytes: matches!(
                         entry.authority.kind,
                         SkillSourceKind::Host | SkillSourceKind::Executor
@@ -832,6 +743,5 @@ pub fn install_with_providers<C>(
     registry.thread_lifecycle_contributor(extension.clone());
     registry.config_contributor(extension.clone());
     registry.prompt_contributor(extension.clone());
-    registry.turn_input_contributor(extension.clone());
-    registry.tool_contributor(extension);
+    registry.turn_input_contributor(extension);
 }

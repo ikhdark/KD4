@@ -26,7 +26,7 @@ use codex_config::project_root_markers_from_config;
 use codex_exec_server::ExecutorFileSystem;
 use codex_extension_api::UserInstructions;
 use codex_file_system::FindUpErrorPolicy;
-use codex_file_system::find_nearest_ancestor_with_markers;
+use codex_file_system::find_nearest_native_ancestor_with_markers;
 use codex_otel::MetricsClient;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
@@ -65,7 +65,7 @@ fn project_instruction_source_header(source_path: &PathUri) -> String {
 }
 
 enum ProjectDiscoveryReuse {
-    Hit(PathUri),
+    Hit(AbsolutePathBuf),
     Miss(&'static str),
 }
 
@@ -91,8 +91,6 @@ pub(crate) use codex_conversation::instruction_snapshot::AgentsMdFreshness;
 struct EnvironmentProjectInstructions {
     loaded: Option<LoadedAgentsMd>,
     retained_sources: Vec<RetainedProjectDoc>,
-    retained_source_bytes: usize,
-    rendered_bytes: usize,
     omitted_documents: Vec<ProjectDocOmission>,
 }
 
@@ -238,8 +236,7 @@ struct ProjectDocCandidate {
 }
 
 pub(crate) struct ProjectInstructionsDiscovery {
-    environments: Vec<EnvironmentProjectInstructionsDiscovery>,
-    environment_labels_required: bool,
+    workspace: Option<EnvironmentProjectInstructionsDiscovery>,
     complete: bool,
 }
 
@@ -280,51 +277,37 @@ pub(crate) async fn discover_project_instructions_with_markers(
 ) -> ProjectInstructionsDiscovery {
     if config.project_doc_max_bytes == 0 {
         return ProjectInstructionsDiscovery {
-            environments: Vec::new(),
-            environment_labels_required: false,
+            workspace: None,
             complete: true,
         };
     }
 
-    let environment_labels_required = environments.to_selections().len() > 1;
-    let complete = environments.starting.is_empty();
-    let project_root_markers: Arc<[String]> = Arc::from(project_root_markers.to_vec());
-    let environments =
-        futures::stream::iter(environments.turn_environments.clone().into_iter().map(
-            move |turn_environment| {
-                let config = Arc::clone(&config);
-                let project_root_markers = Arc::clone(&project_root_markers);
-                let environment_id = turn_environment.environment_id.clone();
-                let environment = Arc::clone(&turn_environment.environment);
-                let cwd = turn_environment.cwd().clone();
-                async move {
-                    let filesystem = environment.get_filesystem();
-                    // Discover only applicable ancestors. Optional descendant inventories
-                    // must not spawn a repository walk at every sampling boundary.
-                    let result = agents_md_paths_with_markers(
-                        config.as_ref(),
-                        &cwd,
-                        filesystem.as_ref(),
-                        !environment.is_remote(),
-                        project_root_markers.as_ref(),
-                    )
-                    .await;
-                    EnvironmentProjectInstructionsDiscovery {
-                        environment_id,
-                        cwd,
-                        filesystem,
-                        result,
-                    }
-                }
-            },
-        ))
-        .buffered(MAX_CONCURRENT_DIRECTORY_SEARCHES)
-        .collect::<Vec<_>>()
+    let complete = environments.starting().is_none();
+    let workspace = if let (Some(environment), Some(filesystem)) = (
+        environments.primary(),
+        environments.primary_host_path_filesystem(),
+    ) {
+        // Discover only applicable ancestors. Optional descendant inventories
+        // must not spawn a repository walk at every sampling boundary.
+        let result = agents_md_paths_with_markers(
+            config.as_ref(),
+            environment.native_cwd(),
+            filesystem.as_ref(),
+            project_root_markers,
+        )
         .await;
+        Some(EnvironmentProjectInstructionsDiscovery {
+            environment_id: environment.environment_id.clone(),
+            cwd: environment.cwd().clone(),
+            filesystem,
+            result,
+        })
+    } else {
+        None
+    };
 
     ProjectInstructionsDiscovery {
-        environments,
-        environment_labels_required,
+        workspace,
         complete,
     }
 }
@@ -337,9 +320,7 @@ pub(crate) async fn load_project_instructions_with_fallback(
     previous: Option<(&LoadedAgentsMd, &[RetainedProjectDoc])>,
 ) -> ProjectInstructionsLoad {
     let mut loaded = LoadedAgentsMd::from_user_instructions(user_instructions);
-    loaded.environment_labels_required =
-        discovery.environment_labels_required || discovery.environments.len() > 1;
-    let mut remaining_source_bytes = config.project_doc_max_bytes;
+    let remaining_source_bytes = config.project_doc_max_bytes;
     let mut remaining_rendered_bytes = project_doc_rendered_max_bytes(config.project_doc_max_bytes);
     let aggregate_reserve =
         remaining_rendered_bytes.min(PROJECT_DOC_AGGREGATE_NOTICE_RESERVE_BYTES);
@@ -355,30 +336,13 @@ pub(crate) async fn load_project_instructions_with_fallback(
         };
     }
 
-    // Resolve failed discoveries from accepted source bytes before counting
-    // contributors, so cached environments pay the same generated overhead.
-    let environments = discovery
-        .environments
-        .into_iter()
-        .map(|discovery| {
-            let retained = if discovery.result.is_err() {
-                retain_failed_environment(previous, &discovery.environment_id, &discovery.cwd)
-            } else {
-                Vec::new()
-            };
-            (discovery, retained)
-        })
-        .collect::<Vec<_>>();
-    let environment_labels_required = loaded.environment_labels_required;
-    let mut first_project_environment = true;
-    // Discovery is parallel, but body reads start only after the earlier
-    // environment has charged the shared budget.
-    for (EnvironmentProjectInstructionsDiscovery {
+    if let Some(EnvironmentProjectInstructionsDiscovery {
         environment_id,
         cwd,
         filesystem,
         result,
-    }, retained) in environments {
+    }) = discovery.workspace
+    {
         let (candidates, retained) = match result {
             Ok(candidates) => (candidates, None),
             Err(err) => {
@@ -387,27 +351,16 @@ pub(crate) async fn load_project_instructions_with_fallback(
                     environment_id,
                     "error trying to find AGENTS.md docs: {err:#}"
                 );
+                let retained = retain_failed_environment(previous, &environment_id, &cwd);
                 let candidates = retained.iter().map(|doc| doc.candidate.clone()).collect();
                 (candidates, Some(retained))
             }
         };
-        if candidates.is_empty() {
-            continue;
-        }
-        let mut generated_overhead = 0usize;
-        if first_project_environment && loaded.user_instructions.is_some() {
-            generated_overhead += AGENTS_MD_SEPARATOR.len();
-        }
-        if environment_labels_required {
-            if !first_project_environment {
-                generated_overhead += 2;
-            }
-            generated_overhead += ContextUserInstructions::escaped_text_len(&format!(
-                "for `{}` with cwd {}\n\n",
-                environment_id,
-                cwd.inferred_native_path_string()
-            ));
-        }
+        let generated_overhead = if loaded.user_instructions.is_some() {
+            AGENTS_MD_SEPARATOR.len()
+        } else {
+            0
+        };
         if generated_overhead >= remaining_rendered_bytes {
             omitted_documents.extend(candidates.iter().map(|candidate| ProjectDocOmission {
                 environment_id: environment_id.clone(),
@@ -415,66 +368,58 @@ pub(crate) async fn load_project_instructions_with_fallback(
                 path: candidate.path.inferred_native_path_string(),
                 source_bytes: candidate.size,
             }));
-            remaining_rendered_bytes = 0;
-            first_project_environment = false;
-            continue;
+        } else if !candidates.is_empty() {
+            remaining_rendered_bytes -= generated_overhead;
+            let source_order = candidates
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| (candidate.path.clone(), index))
+                .collect::<std::collections::HashMap<_, _>>();
+            let mut project_docs = if let Some(retained) = retained {
+                retained
+            } else {
+                let (project_docs, failed_sources, skipped) = read_discovered_project_docs(
+                    filesystem.as_ref(),
+                    &candidates,
+                    remaining_source_bytes.min(remaining_rendered_bytes),
+                    previous.map(|(_, sources)| (sources, environment_id.as_str(), &cwd)),
+                ).await;
+                complete &= failed_sources.is_empty();
+                omitted_documents.extend(skipped.iter().map(|candidate| ProjectDocOmission {
+                    environment_id: environment_id.clone(),
+                    cwd: cwd.inferred_native_path_string(),
+                    path: candidate.path.inferred_native_path_string(),
+                    source_bytes: candidate.size,
+                }));
+                project_docs
+            };
+            // Allocation uses actual retained prefixes, including fallback bodies
+            // and UTF-8 boundary slack, rather than discovery metadata estimates.
+            let mut remaining = remaining_source_bytes;
+            for doc in project_docs.iter_mut().rev() {
+                truncate_project_doc_to_budget(&mut doc.read, remaining);
+                remaining = remaining.saturating_sub(doc.read.retained_data.len());
+            }
+            let environment_load = render_project_docs(
+                &environment_id,
+                &cwd,
+                project_docs,
+                remaining_rendered_bytes,
+            );
+            omitted_documents.extend(environment_load.omitted_documents);
+            retained_sources = environment_load.retained_sources;
+            let environment_start = loaded.entries.len();
+            if let Some(docs) = environment_load.loaded {
+                loaded.entries.extend(docs.entries);
+            }
+            loaded.entries[environment_start..].sort_by_key(|entry| match &entry.provenance {
+                InstructionProvenance::Project { source_path, .. } => source_order
+                    .get(source_path)
+                    .copied()
+                    .unwrap_or(usize::MAX),
+                _ => usize::MAX,
+            });
         }
-        remaining_rendered_bytes -= generated_overhead;
-
-        let source_order = candidates
-            .iter()
-            .enumerate()
-            .map(|(index, candidate)| (candidate.path.clone(), index))
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut project_docs = if let Some(retained) = retained {
-            retained
-        } else {
-            let (project_docs, failed_sources, skipped) = read_discovered_project_docs(
-                filesystem.as_ref(),
-                &candidates,
-                remaining_source_bytes.min(remaining_rendered_bytes),
-                previous.map(|(_, sources)| (sources, environment_id.as_str(), &cwd)),
-            ).await;
-            complete &= failed_sources.is_empty();
-            omitted_documents.extend(skipped.iter().map(|candidate| ProjectDocOmission {
-                environment_id: environment_id.clone(),
-                cwd: cwd.inferred_native_path_string(),
-                path: candidate.path.inferred_native_path_string(),
-                source_bytes: candidate.size,
-            }));
-            project_docs
-        };
-        // Allocation uses actual retained prefixes, including fallback bodies
-        // and UTF-8 boundary slack, rather than discovery metadata estimates.
-        let mut remaining = remaining_source_bytes;
-        for doc in project_docs.iter_mut().rev() {
-            truncate_project_doc_to_budget(&mut doc.read, remaining);
-            remaining = remaining.saturating_sub(doc.read.retained_data.len());
-        }
-        let environment_load = render_project_docs(
-            &environment_id,
-            &cwd,
-            project_docs,
-            remaining_rendered_bytes,
-        );
-        remaining_source_bytes =
-            remaining_source_bytes.saturating_sub(environment_load.retained_source_bytes);
-        remaining_rendered_bytes =
-            remaining_rendered_bytes.saturating_sub(environment_load.rendered_bytes);
-        omitted_documents.extend(environment_load.omitted_documents);
-        retained_sources.extend(environment_load.retained_sources);
-        let environment_start = loaded.entries.len();
-        if let Some(docs) = environment_load.loaded {
-            loaded.entries.extend(docs.entries);
-        }
-        loaded.entries[environment_start..].sort_by_key(|entry| match &entry.provenance {
-            InstructionProvenance::Project { source_path, .. } => source_order
-                .get(source_path)
-                .copied()
-                .unwrap_or(usize::MAX),
-            _ => usize::MAX,
-        });
-        first_project_environment = false;
     }
 
     if !omitted_documents.is_empty() {
@@ -609,11 +554,10 @@ fn render_project_docs(
     let mut loaded = LoadedAgentsMd::default();
     let mut entries = Vec::new();
     let mut retained_sources = Vec::new();
-    let mut retained_source_bytes = 0usize;
     let mut omitted_documents = Vec::new();
 
-    // Reapply the shared budget nearest-first. Each environment was prefetched with at least
-    // this much local capacity, so narrowing a retained prefix never requires more I/O.
+    // Reapply the rendered budget nearest-first. Narrowing a retained prefix
+    // never requires more I/O.
     let mut project_docs = project_docs.into_iter().rev();
     while let Some(LoadedProjectDoc {
         candidate,
@@ -644,9 +588,7 @@ fn render_project_docs(
                     source_bytes: read.original_bytes,
                 });
             }
-            // Do not let a shorter broad-file notice displace this nearer document, or let a
-            // later environment consume the capacity that was unavailable to this one.
-            remaining = 0;
+            // Do not let a shorter broad-file notice displace this nearer document.
             break;
         };
         let omitted_bytes = read.original_bytes.saturating_sub(retained_bytes as u64);
@@ -675,7 +617,6 @@ fn render_project_docs(
                 cwd: cwd.clone(),
             },
         });
-        retained_source_bytes = retained_source_bytes.saturating_add(retained_bytes);
         remaining =
             remaining.saturating_sub(rendered_bytes + separator_bytes + source_header_bytes);
     }
@@ -685,8 +626,6 @@ fn render_project_docs(
     EnvironmentProjectInstructions {
         loaded: (!loaded.is_empty()).then_some(loaded),
         retained_sources,
-        retained_source_bytes,
-        rendered_bytes: max_rendered_bytes.saturating_sub(remaining),
         omitted_documents,
     }
 }
@@ -1031,9 +970,8 @@ fn project_doc_truncation_notice(
 
 async fn agents_md_paths_with_markers(
     config: &Config,
-    cwd: &PathUri,
+    cwd: &AbsolutePathBuf,
     fs: &dyn ExecutorFileSystem,
-    reuse_project_discovery: bool,
     project_root_markers: &[String],
 ) -> io::Result<Vec<ProjectDocCandidate>> {
     let metrics = codex_otel::global();
@@ -1041,7 +979,6 @@ async fn agents_md_paths_with_markers(
         config,
         cwd,
         fs,
-        reuse_project_discovery,
         project_root_markers,
         metrics.as_ref(),
     )
@@ -1050,37 +987,26 @@ async fn agents_md_paths_with_markers(
 
 async fn agents_md_paths_with_metrics_and_markers(
     config: &Config,
-    cwd: &PathUri,
+    cwd: &AbsolutePathBuf,
     fs: &dyn ExecutorFileSystem,
-    reuse_project_discovery: bool,
     project_root_markers: &[String],
     metrics: Option<&MetricsClient>,
 ) -> io::Result<Vec<ProjectDocCandidate>> {
-    let dir = cwd.clone();
-
-    let reuse = if !reuse_project_discovery {
-        ProjectDiscoveryReuse::Miss("reuse_disabled")
-    } else if let Ok(cwd) = dir.to_abs_path() {
-        match config.config_layer_stack.project_discovery() {
-            None => ProjectDiscoveryReuse::Miss("context_unavailable"),
-            Some(discovery) if !discovery.matches_cwd(&cwd) => {
-                ProjectDiscoveryReuse::Miss("cwd_mismatch")
-            }
-            Some(discovery) if discovery.project_root_markers() != project_root_markers => {
-                ProjectDiscoveryReuse::Miss("markers_mismatch")
-            }
-            Some(discovery) => {
-                ProjectDiscoveryReuse::Hit(PathUri::from_abs_path(discovery.project_root()))
-            }
+    let reuse = match config.config_layer_stack.project_discovery() {
+        None => ProjectDiscoveryReuse::Miss("context_unavailable"),
+        Some(discovery) if !discovery.matches_cwd(cwd) => {
+            ProjectDiscoveryReuse::Miss("cwd_mismatch")
         }
-    } else {
-        ProjectDiscoveryReuse::Miss("cwd_unavailable")
+        Some(discovery) if discovery.project_root_markers() != project_root_markers => {
+            ProjectDiscoveryReuse::Miss("markers_mismatch")
+        }
+        Some(discovery) => ProjectDiscoveryReuse::Hit(discovery.project_root().clone()),
     };
     // Configuration evidence has a different lifetime from project-file scope.
     // Revalidate the bounded lexical ancestor chain, including nearer markers.
-    let project_root = find_nearest_ancestor_with_markers(
+    let project_root = find_nearest_native_ancestor_with_markers(
         fs,
-        &dir,
+        cwd,
         project_root_markers.to_vec(),
         FindUpErrorPolicy::Propagate,
         /*sandbox*/ None,
@@ -1099,7 +1025,7 @@ async fn agents_md_paths_with_metrics_and_markers(
     }
     let search_dirs = if let Some(root) = project_root {
         let mut dirs = Vec::new();
-        let mut cursor = dir.clone();
+        let mut cursor = cwd.clone();
         loop {
             dirs.push(cursor.clone());
             if cursor == root {
@@ -1113,7 +1039,7 @@ async fn agents_md_paths_with_metrics_and_markers(
         dirs.reverse();
         dirs
     } else {
-        vec![dir]
+        vec![cwd.clone()]
     };
     let candidate_filenames: Arc<[String]> = project_doc_candidate_filenames(config)
         .into_iter()
@@ -1124,9 +1050,15 @@ async fn agents_md_paths_with_metrics_and_markers(
         let candidate_filenames = Arc::clone(&candidate_filenames);
         directory_searches.push(async move {
             for name in candidate_filenames.iter() {
-                let candidate = directory
-                    .join(name)
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                if name.contains('\0') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "AGENTS.md candidate path contains a null character",
+                    ));
+                }
+                let candidate =
+                    AbsolutePathBuf::try_resolve_literal_path_against_base(name, &directory)?;
+                let candidate = PathUri::from_abs_path(&candidate);
                 match fs.get_metadata(&candidate, /*sandbox*/ None).await {
                     Ok(metadata) if metadata.is_file => {
                         return Ok(Some(ProjectDocCandidate {

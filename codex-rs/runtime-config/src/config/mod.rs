@@ -1,6 +1,5 @@
 use codex_features::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
 use codex_features::MIN_EMPTY_YIELD_TIME_MS;
-use crate::windows_sandbox::resolve_windows_sandbox_private_desktop;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLayerEntry;
 use codex_config::ConfigLayerSource;
@@ -19,24 +18,19 @@ use codex_config::ResidencyRequirement;
 use codex_config::Sourced;
 use codex_config::ThreadConfigLoader;
 use codex_config::canonicalize_chatgpt_base_url;
-use codex_config::config_toml::AfterAgentPolicy;
+use codex_config::validate_openai_base_url;
 use codex_config::config_toml::ConfigLockfileToml;
 use codex_config::config_toml::ConfigToml;
 use codex_config::config_toml::DEFAULT_PROJECT_DOC_MAX_BYTES;
 use codex_config::config_toml::ProjectConfig;
-use codex_config::config_toml::ThreadStoreToml;
-use codex_config::config_toml::validate_model_providers;
 use codex_config::loader::load_config_layers_state;
 use codex_config::loader::project_trust_key;
 use codex_config::permissions_toml::PermissionsToml;
-use codex_config::types::AuthCredentialsStoreMode;
-use codex_config::types::AuthKeyringBackendKind;
 use codex_config::types::History;
 use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerDisabledReason;
 use codex_config::types::ModelAvailabilityNuxConfig;
 use codex_config::types::Notice;
-use codex_config::types::OAuthCredentialsStoreMode;
 use codex_config::types::SessionPickerViewMode;
 use codex_config::types::ToolSuggestConfig;
 use codex_config::types::ToolSuggestDisabledTool;
@@ -45,61 +39,43 @@ use codex_config::types::TuiKeymap;
 use codex_config::types::TuiNotificationSettings;
 use codex_config::types::TuiPetAnchor;
 use codex_config::types::UriBasedFileOpener;
-use codex_config::types::WindowsSandboxModeToml;
 use codex_core_plugins::PluginLoadOutcome;
 use codex_core_plugins::PluginsConfigInput;
 use codex_exec_server::ExecutorFileSystem;
 use codex_exec_server::LOCAL_FS;
-use codex_features::CodeModeConfigToml;
 use codex_features::Feature;
 use codex_features::FeatureConfigSource;
-use codex_features::FeatureToml;
 use codex_features::Features;
-use codex_features::FeaturesToml;
 use codex_features::MULTI_AGENT_DEFAULT_WAIT_TIMEOUT_MS;
 use codex_features::MULTI_AGENT_MAX_WAIT_TIMEOUT_MS;
 use codex_features::MULTI_AGENT_MIN_WAIT_TIMEOUT_MS;
 use codex_features::MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION;
 use codex_features::MULTI_AGENT_V2_MIN_CONCURRENT_THREADS_PER_SESSION;
-use codex_features::MultiAgentV2ConfigToml;
 use codex_git_utils::resolve_root_git_project_for_trust;
 use codex_http_client::HttpClientFactory;
-use codex_http_client::OutboundProxyPolicy;
 use codex_login::AuthManagerConfig;
 use codex_login::AuthRouteConfig;
 use codex_mcp::McpConfig;
 use codex_mcp::McpPluginAttribution;
 use codex_mcp::McpServerRegistration;
 use codex_mcp::ResolvedMcpCatalog;
-use codex_model_provider_info::LEGACY_OLLAMA_CHAT_PROVIDER_ID;
-use codex_model_provider_info::ModelProviderInfo;
-use codex_model_provider_info::OLLAMA_CHAT_PROVIDER_REMOVED_ERROR;
-use codex_model_provider_info::built_in_model_providers;
-use codex_model_provider_info::merge_configured_model_providers;
 use codex_models_manager::ModelsManagerConfig;
 use codex_protocol::config_types::AltScreenMode;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
-use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
-use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::config_types::ShellEnvironmentPolicy;
 use codex_protocol::config_types::TrustLevel;
 use codex_protocol::config_types::Verbosity;
 use codex_protocol::config_types::WebSearchConfig;
-use codex_protocol::config_types::WebSearchMode;
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::PermissionProfile;
-use codex_protocol::models::SandboxEnforcement;
-use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::AskForApproval;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::validation::ValidationMode;
 pub use codex_thread_store::ExtraConfig;
@@ -110,21 +86,17 @@ use codex_utils_path_uri::PathUri;
 use rmcp::model::ElicitationCapability;
 use rmcp::model::FormElicitationCapability;
 use rmcp::model::UrlElicitationCapability;
-use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::ErrorKind;
-use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::config::permissions::BUILT_IN_WORKSPACE_PROFILE;
-use crate::config::permissions::builtin_permission_profile;
+use crate::config::permissions::BUILT_IN_DANGER_FULL_ACCESS_PROFILE;
 use crate::config::permissions::compile_permission_profile_selection;
-use crate::config::permissions::default_builtin_permission_profile_name;
 use crate::config::permissions::validate_user_permission_profile_names;
 use crate::config_lock::config_without_lock_controls;
 use crate::config_lock::lock_layer_from_config;
@@ -134,14 +106,12 @@ use toml_edit::DocumentMut;
 
 mod agent_execution_guidance;
 pub(crate) mod agent_roles;
-mod auth_keyring;
 pub mod edit;
 mod managed_features;
 mod otel;
 mod permission_profile_catalog;
 mod permissions;
 mod resolved_permission_profile;
-pub use auth_keyring::resolve_bootstrap_auth_keyring_backend_kind;
 pub use codex_config::ConfigLoadOptions;
 pub use codex_config::Constrained;
 pub use codex_config::ConstraintError;
@@ -152,7 +122,6 @@ pub use managed_features::ManagedFeatures;
 pub use permission_profile_catalog::PermissionProfileCatalogEntry;
 pub use permission_profile_catalog::permission_profile_catalog;
 use permission_profile_catalog::permission_profile_catalog_from_permissions;
-use permission_profile_catalog::permission_profile_is_allowed;
 pub(crate) use permissions::is_builtin_permission_profile_name;
 pub use resolved_permission_profile::PermissionProfileSnapshot;
 pub use resolved_permission_profile::PermissionProfileState;
@@ -171,11 +140,6 @@ pub use resolved_permission_profile::PermissionProfileState;
 /// instructions before allocating remaining capacity to broader scopes.
 pub const AGENTS_MD_MAX_BYTES: usize = DEFAULT_PROJECT_DOC_MAX_BYTES; // 32 KiB
 
-/// Default maximum number of non-root agent threads for the legacy agent
-/// registry. This applies when multi-agent v2 is not selected and
-/// `agents.max_threads` is unset.
-pub const DEFAULT_AGENT_MAX_THREADS: Option<usize> = Some(6);
-
 // Role guidance is composed here. Shared base policy is owned by
 // codex_protocol::models::BASE_INSTRUCTIONS_DEFAULT; tool contracts live in
 // codex-rs/tools/src/builtin_specs/multi_agents_spec.rs, and dispatch,
@@ -185,19 +149,9 @@ use agent_execution_guidance::SHARED as DEFAULT_MULTI_AGENT_V2_SHARED_USAGE_HINT
 use agent_execution_guidance::WORKER as DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT;
 
 const DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE: &str = "agents";
-const LEGACY_MULTI_AGENT_V2_TOOL_NAMESPACE: &str = "collaboration";
-fn default_multi_agent_v2_usage_hint_text(
-    usage_hint_text: &str,
-    max_concurrency: usize,
-) -> String {
-    format!(
-        "{usage_hint_text}\n{DEFAULT_MULTI_AGENT_V2_SHARED_USAGE_HINT_TEXT}\nThere are {max_concurrency} available concurrency slots, meaning that up to {max_concurrency} agents can be active at once, including you."
-    )
+fn default_multi_agent_v2_usage_hint_text(usage_hint_text: &str) -> String {
+    format!("{usage_hint_text}\n{DEFAULT_MULTI_AGENT_V2_SHARED_USAGE_HINT_TEXT}")
 }
-
-pub const DEFAULT_AGENT_MAX_DEPTH: i32 = 1;
-pub const DEFAULT_AGENT_JOB_MAX_RUNTIME_SECONDS: Option<u64> = None;
-const LOCAL_DEV_BUILD_VERSION: &str = "0.0.0";
 
 pub use codex_config::CONFIG_TOML_FILE;
 const CONFIG_PROFILE_V2_SUFFIX: &str = ".config.toml";
@@ -232,32 +186,6 @@ fn resolve_sqlite_home_env_value(raw: std::ffi::OsString, resolved_cwd: &Path) -
     }
 }
 
-fn resolve_cli_auth_credentials_store_mode(
-    configured: AuthCredentialsStoreMode,
-    package_version: &str,
-) -> AuthCredentialsStoreMode {
-    match (package_version, configured) {
-        (
-            LOCAL_DEV_BUILD_VERSION,
-            AuthCredentialsStoreMode::Keyring | AuthCredentialsStoreMode::Auto,
-        ) => AuthCredentialsStoreMode::File,
-        (_, mode) => mode,
-    }
-}
-
-fn resolve_mcp_oauth_credentials_store_mode(
-    configured: OAuthCredentialsStoreMode,
-    package_version: &str,
-) -> OAuthCredentialsStoreMode {
-    match (package_version, configured) {
-        (
-            LOCAL_DEV_BUILD_VERSION,
-            OAuthCredentialsStoreMode::Keyring | OAuthCredentialsStoreMode::Auto,
-        ) => OAuthCredentialsStoreMode::File,
-        (_, mode) => mode,
-    }
-}
-
 
 /// Application configuration loaded from disk and merged with overrides.
 #[derive(Debug, Clone, PartialEq)]
@@ -281,10 +209,6 @@ pub struct Permissions {
     pub allow_login_shell: bool,
     /// Policy used to build process environments for shell/unified exec.
     pub shell_environment_policy: ShellEnvironmentPolicy,
-    /// Effective Windows sandbox mode derived from `[windows].sandbox`.
-    pub windows_sandbox_mode: Option<WindowsSandboxModeToml>,
-    /// Whether the final Windows sandboxed child should run on a private desktop.
-    pub windows_sandbox_private_desktop: bool,
 }
 
 impl Permissions {
@@ -302,8 +226,6 @@ impl Permissions {
             workspace_roots: Vec::new(),
             allow_login_shell: true,
             shell_environment_policy: ShellEnvironmentPolicy::default(),
-            windows_sandbox_mode: None,
-            windows_sandbox_private_desktop: true,
         })
     }
 
@@ -412,67 +334,6 @@ impl Permissions {
         compatibility_sandbox_policy_for_permission_profile(&permission_profile, cwd)
     }
 
-    /// Check whether a legacy sandbox policy can be applied to this permission
-    /// set after projecting it into the canonical permission profile.
-    pub fn can_set_legacy_sandbox_policy(
-        &self,
-        sandbox_policy: &SandboxPolicy,
-        cwd: &Path,
-    ) -> ConstraintResult<()> {
-        let file_system_sandbox_policy =
-            FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(sandbox_policy, cwd);
-        let network_sandbox_policy = NetworkSandboxPolicy::from(sandbox_policy);
-        let permission_profile = PermissionProfile::from_runtime_permissions_with_enforcement(
-            SandboxEnforcement::from_legacy_sandbox_policy(sandbox_policy),
-            &file_system_sandbox_policy,
-            network_sandbox_policy,
-        );
-        self.permission_profile_state
-            .can_set_legacy_permission_profile(&permission_profile)
-    }
-
-    /// Set permissions from a legacy sandbox policy and keep every permission
-    /// projection in sync.
-    pub fn set_legacy_sandbox_policy(
-        &mut self,
-        sandbox_policy: SandboxPolicy,
-        cwd: &Path,
-    ) -> ConstraintResult<()> {
-        self.can_set_legacy_sandbox_policy(&sandbox_policy, cwd)?;
-        let file_system_sandbox_policy =
-            FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(&sandbox_policy, cwd);
-        let network_sandbox_policy = NetworkSandboxPolicy::from(&sandbox_policy);
-        let permission_profile = PermissionProfile::from_runtime_permissions_with_enforcement(
-            SandboxEnforcement::from_legacy_sandbox_policy(&sandbox_policy),
-            &file_system_sandbox_policy,
-            network_sandbox_policy,
-        );
-        self.workspace_roots = match &sandbox_policy {
-            SandboxPolicy::WorkspaceWrite { writable_roots, .. } => {
-                let mut workspace_roots = vec![
-                    AbsolutePathBuf::from_absolute_path(cwd)
-                        .unwrap_or_else(|_| AbsolutePathBuf::resolve_path_against_base(cwd, "/")),
-                ];
-                for root in writable_roots {
-                    if !workspace_roots.iter().any(|existing| existing == root) {
-                        workspace_roots.push(root.clone());
-                    }
-                }
-                workspace_roots
-            }
-            SandboxPolicy::DangerFullAccess
-            | SandboxPolicy::ExternalSandbox { .. }
-            | SandboxPolicy::ReadOnly { .. } => vec![
-                AbsolutePathBuf::from_absolute_path(cwd)
-                    .unwrap_or_else(|_| AbsolutePathBuf::resolve_path_against_base(cwd, "/")),
-            ],
-        };
-
-        self.permission_profile_state
-            .set_legacy_permission_profile(permission_profile)?;
-        Ok(())
-    }
-
     /// Set permissions from the canonical profile.
     pub fn set_permission_profile(
         &mut self,
@@ -488,16 +349,6 @@ impl Permissions {
 // outer sandbox, so starting the managed proxy would narrow the override.
 
 
-/// Configured thread persistence backend.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum ThreadStoreConfig {
-    /// Persist threads locally using rollout JSONL files and sqlite metadata.
-    #[default]
-    Local,
-    /// In-memory thread store for test and debug configurations.
-    InMemory { id: String },
-}
-
 /// Application configuration loaded from disk and merged with overrides.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -507,6 +358,8 @@ pub struct Config {
 
     /// Explicit session inputs to reapply over refreshed layers, not a snapshot of resolved values.
     session_config_overrides: Arc<ConfigOverrides>,
+    /// Trusted persisted session state, kept separate from user-selectable overrides.
+    persisted_permission_profile: Option<PermissionProfileSnapshot>,
 
     /// Warnings collected during config load that should be shown on startup.
     pub startup_warnings: Vec<String>,
@@ -522,31 +375,15 @@ pub struct Config {
     /// Model used specifically for review sessions.
     pub review_model: Option<String>,
 
-    /// Size of the context window for the model, in tokens.
-    pub model_context_window: Option<i64>,
-
-    /// Token usage threshold triggering auto-compaction of conversation history.
-    pub model_auto_compact_token_limit: Option<i64>,
-
-    /// Controls whether `model_auto_compact_token_limit` applies to the full
+    /// Controls whether the model's auto-compaction limit applies to the full
     /// active context or only tokens after the carried compaction-window prefix.
     pub model_auto_compact_token_limit_scope: AutoCompactTokenLimitScope,
-
-    /// Key into the model_providers map that specifies which provider to use.
-    pub model_provider_id: String,
-
-    /// Info needed to make an API request to the model.
-    pub model_provider: ModelProviderInfo,
 
     /// Optionally specify the personality of the model
     pub personality: Option<Personality>,
 
     /// Effective permission configuration for shell tool execution.
     pub permissions: Permissions,
-
-    /// Whether config explicitly selected named permissions profiles instead
-    /// of the legacy `sandbox_mode` syntax.
-    pub explicit_permission_profile_mode: bool,
 
     /// Original explicit permission selection's project-trust intent. Full
     /// access is unconditional and must not itself opt an implicit/read-only
@@ -579,48 +416,12 @@ pub struct Config {
     /// Whether to inject the `<permissions instructions>` developer block.
     pub include_permissions_instructions: bool,
 
-    /// Whether to inject the `<collaboration_mode>` developer block.
-    pub include_collaboration_mode_instructions: bool,
 
     /// Whether to inject the skills catalog user block and skill-usage developer guidance.
     pub include_skill_instructions: bool,
 
-    /// Whether orchestrator-owned skills are exposed to the model.
-    pub orchestrator_skills_enabled: bool,
-
-    /// Whether orchestrator-owned MCP tools are exposed to the model.
-    pub orchestrator_mcp_enabled: bool,
-
     /// Whether to inject the `<environment_context>` user block.
     pub include_environment_context: bool,
-
-    /// Compact prompt override.
-    pub compact_prompt: Option<String>,
-
-    /// Optional external notifier command. When set, Codex will spawn this
-    /// program after each completed *turn* (i.e. when the agent finishes
-    /// processing a user submission). The value must be the full command
-    /// broken into argv tokens **without** the trailing JSON argument - Codex
-    /// appends one extra argument containing a JSON payload describing the
-    /// event.
-    ///
-    /// Example `~/.codex/config.toml` snippet:
-    ///
-    /// ```toml
-    /// notify = ["notify-send", "Codex"]
-    /// ```
-    ///
-    /// which will be invoked as:
-    ///
-    /// ```shell
-    /// notify-send Codex '{"type":"agent-turn-complete","turn-id":"12345"}'
-    /// ```
-    ///
-    /// If unset the feature is disabled.
-    pub notify: Option<Vec<String>>,
-
-    /// Ordering policy for the AfterAgent hook at turn completion.
-    pub after_agent_policy: AfterAgentPolicy,
 
     /// TUI notification settings, including enabled events, delivery method, and focus condition.
     pub tui_notifications: TuiNotificationSettings,
@@ -640,7 +441,6 @@ pub struct Config {
     /// Start the TUI in raw scrollback mode for copy-friendly transcript output.
     pub tui_raw_output_mode: bool,
 
-    /// Start the TUI in the specified collaboration mode (plan/default).
 
     /// Controls whether the TUI uses the terminal's alternate screen buffer.
     ///
@@ -699,39 +499,9 @@ pub struct Config {
     /// the permission profile.
     pub workspace_roots: Vec<AbsolutePathBuf>,
 
-    /// Preferred store for CLI auth credentials.
-    /// file (default): Use a file in the Codex home directory.
-    /// keyring: Use an OS-specific keyring service.
-    /// auto: Use the OS-specific keyring service if available, otherwise use a file.
-    pub cli_auth_credentials_store_mode: AuthCredentialsStoreMode,
 
     /// Definition for MCP servers that Codex can reach out to for tool calls.
     pub mcp_servers: Constrained<HashMap<String, McpServerConfig>>,
-
-    /// Preferred store for MCP OAuth credentials.
-    /// keyring: Use an OS-specific keyring service.
-    ///          Credentials stored in the keyring will only be readable by Codex unless the user explicitly grants access via OS-level keyring access.
-    ///          https://github.com/openai/codex/blob/main/codex-rs/rmcp-client/src/oauth.rs#L2
-    /// file: CODEX_HOME/.credentials.json
-    ///       This file will be readable to Codex and other applications running as the same user.
-    /// auto (default): keyring if available, otherwise file.
-    pub mcp_oauth_credentials_store_mode: OAuthCredentialsStoreMode,
-
-    /// Optional fixed port to use for the local HTTP callback server used during MCP OAuth login.
-    ///
-    /// When unset, use the port from a plain HTTP loopback callback URL, or an OS-chosen ephemeral port.
-    /// Plugin-install OAuth logins that share a fixed port run one at a time.
-    pub mcp_oauth_callback_port: Option<u16>,
-
-    /// Optional redirect URI to use during MCP OAuth login.
-    ///
-    /// When set, this URI is used in the OAuth authorization request instead
-    /// of the local listener address. For forwarding, use `mcp_oauth_callback_port`
-    /// to set the local listener port independently of the advertised URI.
-    pub mcp_oauth_callback_url: Option<String>,
-
-    /// Combined provider map (defaults plus user-defined providers).
-    pub model_providers: HashMap<String, ModelProviderInfo>,
 
     /// Maximum combined source bytes to retain from AGENTS.md project docs.
     /// Generated provenance and truncation notices do not consume this budget.
@@ -755,16 +525,10 @@ pub struct Config {
     /// unchanged. The runtime policy always enables this behavior.
     pub pressure_reasoning_retirement: bool,
 
-    /// User-configured maximum number of agent threads that can be open concurrently.
-    pub agent_max_threads: Option<usize>,
-    /// Maximum runtime in seconds for agent job workers before they are failed.
-    pub agent_job_max_runtime_seconds: Option<u64>,
-
     /// Whether to record a model-visible message when an agent turn is interrupted.
     pub agent_interrupt_message_enabled: bool,
 
     /// Maximum nesting depth allowed for spawned agent threads.
-    pub agent_max_depth: i32,
 
     /// User-defined role declarations keyed by role name.
     pub agent_roles: BTreeMap<String, AgentRoleConfig>,
@@ -797,10 +561,6 @@ pub struct Config {
     /// Settings that govern if and what will be written to `~/.codex/history.jsonl`.
     pub history: History,
 
-    /// When true, session is not persisted on disk. Default to `false`.
-    /// Durable multi-agent task coordination is unavailable in ephemeral sessions.
-    pub ephemeral: bool,
-
     /// Optional extra configuration fields for the thread.
     pub extra_config: Option<ExtraConfig>,
 
@@ -821,55 +581,32 @@ pub struct Config {
     pub model_reasoning_effort: Option<ReasoningEffort>,
     /// Optional Plan-mode-specific reasoning effort override used by the TUI.
     ///
-    /// When unset, Plan mode uses the built-in Plan preset default (currently
-    /// `medium`). When explicitly set (including `none`), this overrides the
-    /// Plan preset. The `none` value means "no reasoning" (not "inherit the
-    /// global default").
-    pub plan_mode_reasoning_effort: Option<ReasoningEffort>,
 
     /// Optional value to use for `reasoning.summary` when making a request
     /// using the Responses API. When unset, the model catalog default is used.
     pub model_reasoning_summary: Option<ReasoningSummary>,
 
-    /// Optional full model catalog loaded from `model_catalog_json`.
-    /// When set, this replaces the bundled catalog for the current process.
-    pub model_catalog: Option<ModelsResponse>,
-
     /// Optional verbosity control for GPT-5 models (Responses API `text.verbosity`).
     pub model_verbosity: Option<Verbosity>,
 
-    /// Base URL for requests to ChatGPT (as opposed to the OpenAI API).
+    /// Base URL for ChatGPT backend services other than model inference.
     pub chatgpt_base_url: String,
 
-    /// Whether Codex-owned clients should respect host system proxy settings.
-    pub respect_system_proxy: bool,
-
-    /// Optional product SKU forwarded to the host-owned apps MCP server.
-    pub apps_mcp_product_sku: Option<String>,
+    /// Validated loopback endpoint that serves the Codex Responses contract in
+    /// place of ChatGPT, if configured.
+    pub openai_base_url: Option<String>,
 
     /// Experimental / do not use. When set, app-server fetches thread-scoped
     /// config from a remote service at this endpoint.
     pub experimental_thread_config_endpoint: Option<String>,
 
-    /// Experimental / do not use. Selects the thread persistence backend.
-    pub experimental_thread_store: ThreadStoreConfig,
     /// When set, restricts ChatGPT login to one or more workspace identifiers.
     pub forced_chatgpt_workspace_id: Option<Vec<String>>,
 
-    /// When set, restricts the login mechanism users may use.
-    pub forced_login_method: Option<ForcedLoginMethod>,
-
-    /// Explicit or feature-derived web search mode.
-    pub web_search_mode: Constrained<WebSearchMode>,
-
-    /// Additional parameters for the web search tool when it is enabled.
+    /// Additional parameters for the standalone web search tool.
     pub web_search_config: Option<WebSearchConfig>,
 
     /// Whether to register the experimental request_user_input tool.
-    pub experimental_request_user_input_enabled: bool,
-
-    /// Configuration for the experimental code-mode tool surface.
-    pub code_mode: CodeModeConfig,
 
     /// Maximum poll window for background terminal output (`write_stdin`), in milliseconds.
     /// Default: `300000` (5 minutes).
@@ -916,12 +653,6 @@ pub struct Config {
     pub otel: codex_config::types::OtelConfig,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct CodeModeConfig {
-    pub excluded_tool_namespaces: Vec<String>,
-    pub direct_only_tool_namespaces: Vec<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MultiAgentV2Config {
     pub max_concurrent_threads_per_session: usize,
@@ -935,52 +666,34 @@ pub struct MultiAgentV2Config {
     pub root_agent_usage_hint_text: Option<String>,
     #[serde(serialize_with = "serialize_optional_prompt_text")]
     pub subagent_usage_hint_text: Option<String>,
-    pub multi_agent_mode_hint_text: Option<String>,
     pub tool_namespace: Option<String>,
     pub hide_spawn_agent_metadata: bool,
-    pub non_code_mode_only: bool,
-    pub allow_full_history_forks: bool,
 }
 
 impl MultiAgentV2Config {
-    fn defaults_for_max_concurrency(
-        max_concurrent_threads_per_session: usize,
-        agent_max_threads: Option<usize>,
-    ) -> Self {
-        let advertised_slots = v2_agent_child_capacity(
-            agent_max_threads,
-            max_concurrent_threads_per_session,
-        )
-        .saturating_add(1);
+    /// The root consumes one of the configured session slots.
+    pub fn child_capacity(&self) -> usize {
+        self.max_concurrent_threads_per_session.saturating_sub(1)
+    }
+}
+
+impl Default for MultiAgentV2Config {
+    fn default() -> Self {
         Self {
-            max_concurrent_threads_per_session,
+            max_concurrent_threads_per_session: MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION,
             min_wait_timeout_ms: MULTI_AGENT_MIN_WAIT_TIMEOUT_MS,
             max_wait_timeout_ms: MULTI_AGENT_MAX_WAIT_TIMEOUT_MS,
             default_wait_timeout_ms: MULTI_AGENT_DEFAULT_WAIT_TIMEOUT_MS,
             usage_hint_text: None,
             root_agent_usage_hint_text: Some(default_multi_agent_v2_usage_hint_text(
                 DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT,
-                advertised_slots,
             )),
             subagent_usage_hint_text: Some(default_multi_agent_v2_usage_hint_text(
                 DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT,
-                advertised_slots,
             )),
-            multi_agent_mode_hint_text: None,
             tool_namespace: Some(DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE.to_string()),
             hide_spawn_agent_metadata: true,
-            non_code_mode_only: true,
-            allow_full_history_forks: false,
         }
-    }
-}
-
-impl Default for MultiAgentV2Config {
-    fn default() -> Self {
-        Self::defaults_for_max_concurrency(
-            MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION,
-            None,
-        )
     }
 }
 
@@ -1005,28 +718,29 @@ impl AuthManagerConfig for Config {
         self.codex_home.to_path_buf()
     }
 
-    fn cli_auth_credentials_store_mode(&self) -> AuthCredentialsStoreMode {
-        self.cli_auth_credentials_store_mode
-    }
-
-    fn auth_keyring_backend_kind(&self) -> AuthKeyringBackendKind {
-        Config::auth_keyring_backend_kind(self)
-    }
-
-    fn forced_login_method(&self) -> Option<ForcedLoginMethod> {
-        self.forced_login_method
-    }
 
     fn forced_chatgpt_workspace_id(&self) -> Option<Vec<String>> {
         self.forced_chatgpt_workspace_id.clone()
     }
 
     fn managed_auth_policy(&self) -> ManagedAuthPolicy {
-        ManagedAuthPolicy::default()
+        ManagedAuthPolicy {
+            allow_chatgpt_login: self
+                .config_layer_stack
+                .requirements()
+                .allow_chatgpt_login
+                .as_ref()
+                .is_none_or(|requirement| requirement.value),
+            ..ManagedAuthPolicy::default()
+        }
     }
 
     fn chatgpt_base_url(&self) -> String {
         self.chatgpt_base_url.clone()
+    }
+
+    fn openai_base_url(&self) -> Option<String> {
+        self.openai_base_url.clone()
     }
 
     fn auth_route_config(&self) -> AuthRouteConfig {
@@ -1039,6 +753,7 @@ pub struct ConfigBuilder {
     codex_home: Option<PathBuf>,
     cli_overrides: Option<Vec<(String, TomlValue)>>,
     harness_overrides: Option<ConfigOverrides>,
+    persisted_permission_profile: Option<PermissionProfileSnapshot>,
     loader_overrides: Option<LoaderOverrides>,
     strict_config: bool,
     cloud_config_bundle: CloudConfigBundleLoader,
@@ -1060,6 +775,14 @@ impl ConfigBuilder {
 
     pub fn harness_overrides(mut self, harness_overrides: ConfigOverrides) -> Self {
         self.harness_overrides = Some(harness_overrides);
+        self
+    }
+
+    /// Keep the already-resolved policy of a resumed/forked session when the
+    /// caller has established that the request did not replace its permissions.
+    /// This does not resolve a name from disk or bypass current requirements.
+    pub fn persisted_permission_profile(mut self, snapshot: PermissionProfileSnapshot) -> Self {
+        self.persisted_permission_profile = Some(snapshot);
         self
     }
 
@@ -1115,6 +838,7 @@ impl ConfigBuilder {
             codex_home,
             cli_overrides,
             harness_overrides,
+            persisted_permission_profile,
             loader_overrides,
             strict_config,
             cloud_config_bundle,
@@ -1179,6 +903,7 @@ impl ConfigBuilder {
                 LOCAL_FS.as_ref(),
                 lock_config_toml,
                 harness_overrides,
+                persisted_permission_profile,
                 codex_home,
                 lock_config_layer_stack,
                 ignore_project_config,
@@ -1195,6 +920,7 @@ impl ConfigBuilder {
             LOCAL_FS.as_ref(),
             config_toml,
             harness_overrides,
+            persisted_permission_profile,
             codex_home,
             config_layer_stack,
             ignore_project_config,
@@ -1205,68 +931,6 @@ impl ConfigBuilder {
 }
 
 impl Config {
-    pub fn multi_agent_version_from_features(&self) -> MultiAgentVersion {
-        if self.features.enabled(Feature::MultiAgentV2)
-            || self.features.enabled(Feature::Collab)
-        {
-            MultiAgentVersion::V2
-        } else {
-            MultiAgentVersion::Disabled
-        }
-    }
-
-    pub fn has_conflicting_multi_agent_v2_limits(&self) -> bool {
-        self.agent_max_threads.is_some()
-            && self.multi_agent_v2.max_concurrent_threads_per_session
-                != MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION
-    }
-
-    pub fn validate_multi_agent_v2_config(
-        &self,
-        version: MultiAgentVersion,
-    ) -> std::io::Result<()> {
-        if (self.features.enabled(Feature::MultiAgentV2)
-            || version.runtime_version() == MultiAgentVersion::V2)
-            && self.has_conflicting_multi_agent_v2_limits()
-        {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "agents.max_threads cannot be combined with a nondefault features.multi_agent_v2.max_concurrent_threads_per_session",
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn effective_agent_max_threads(
-        &self,
-        multi_agent_version: MultiAgentVersion,
-    ) -> Option<usize> {
-        match multi_agent_version.runtime_version() {
-            MultiAgentVersion::V2 => Some(v2_agent_child_capacity(
-                self.agent_max_threads,
-                self.multi_agent_v2.max_concurrent_threads_per_session,
-            )),
-            MultiAgentVersion::Disabled | MultiAgentVersion::V1 => {
-                self.agent_max_threads.or(DEFAULT_AGENT_MAX_THREADS)
-            }
-        }
-    }
-
-    pub fn legacy_sandbox_policy(&self) -> SandboxPolicy {
-        self.permissions.legacy_sandbox_policy(self.cwd.as_path())
-    }
-
-    pub fn set_legacy_sandbox_policy(
-        &mut self,
-        sandbox_policy: SandboxPolicy,
-    ) -> ConstraintResult<()> {
-        self.permissions
-            .set_legacy_sandbox_policy(sandbox_policy, self.cwd.as_path())?;
-        self.workspace_roots = self.permissions.workspace_roots().to_vec();
-        Ok(())
-    }
-
     pub fn effective_workspace_roots(&self) -> Vec<AbsolutePathBuf> {
         let mut workspace_roots = self.workspace_roots.clone();
         workspace_roots.extend(self.permissions.profile_workspace_roots().iter().cloned());
@@ -1276,36 +940,26 @@ impl Config {
 
     pub fn to_models_manager_config(&self) -> ModelsManagerConfig {
         ModelsManagerConfig {
-            model_context_window: self.model_context_window,
-            model_auto_compact_token_limit: self.model_auto_compact_token_limit,
             tool_output_token_limit: self.tool_output_token_limit,
             base_instructions: self.base_instructions.clone(),
             personality_enabled: self.features.enabled(Feature::Personality),
-            model_catalog: self.model_catalog.clone(),
         }
     }
 
-    /// Returns auth routing resolved from the effective feature configuration.
+    /// Returns the application HTTP factory scoped to auth operations.
     pub fn auth_route_config(&self) -> AuthRouteConfig {
         AuthRouteConfig::from_http_client_factory(self.http_client_factory())
     }
 
-    /// Creates the HTTP client factory resolved from the effective feature configuration.
+    /// Creates the application HTTP factory for outbound system routing.
     pub fn http_client_factory(&self) -> HttpClientFactory {
-        let outbound_proxy_policy = if self.respect_system_proxy {
-            OutboundProxyPolicy::RespectSystemProxy
-        } else {
-            OutboundProxyPolicy::ReqwestDefault
-        };
-        HttpClientFactory::new(outbound_proxy_policy)
+        HttpClientFactory::new()
     }
 
     /// Build the plugin-manager input from the effective config.
     pub fn plugins_config_input(&self) -> PluginsConfigInput {
         PluginsConfigInput::new_with_http_client_factory(
             self.config_layer_stack.clone(),
-            self.features.enabled(Feature::Plugins),
-            self.features.enabled(Feature::RemotePlugin),
             self.chatgpt_base_url.clone(),
             self.http_client_factory(),
         )
@@ -1435,18 +1089,8 @@ impl Config {
         }
 
         McpConfig {
-            chatgpt_base_url: self.chatgpt_base_url.clone(),
-            apps_mcp_product_sku: self.apps_mcp_product_sku.clone(),
             codex_home: self.codex_home.to_path_buf(),
-            mcp_oauth_credentials_store_mode: self.mcp_oauth_credentials_store_mode,
-            auth_keyring_backend_kind: self.auth_keyring_backend_kind(),
-            mcp_oauth_callback_port: self.mcp_oauth_callback_port,
-            mcp_oauth_callback_url: self.mcp_oauth_callback_url.clone(),
-            skill_mcp_dependency_install_enabled: self
-                .features
-                .enabled(Feature::SkillMcpDependencyInstall),
             approval_policy: self.permissions.approval_policy.clone(),
-            apps_enabled: self.features.enabled(Feature::Apps),
             prefix_mcp_tool_names: true,
             client_elicitation_capability: if self.features.enabled(Feature::AuthElicitation) {
                 ElicitationCapability::new()
@@ -1458,10 +1102,6 @@ impl Config {
                 ElicitationCapability::default()
             },
             mcp_server_catalog: catalog.build(),
-            connector_snapshot:
-                codex_connectors::ConnectorSnapshot::from_plugin_capability_summaries(
-                    loaded_plugins.capability_summaries(),
-                ),
         }
     }
 
@@ -1517,6 +1157,7 @@ impl Config {
                 cwd: Some(self.cwd.to_path_buf()),
                 ..self.session_config_overrides.as_ref().clone()
             },
+            self.persisted_permission_profile.clone(),
             refreshed_config.codex_home.clone(),
             config_layer_stack,
             /*ignore_project_config*/ false,
@@ -1598,6 +1239,7 @@ impl Config {
             LOCAL_FS.as_ref(),
             config_toml,
             ConfigOverrides::default(),
+            /*persisted_permission_profile*/ None,
             codex_home,
             stack,
             /*ignore_project_config*/ false,
@@ -1700,67 +1342,6 @@ pub fn validate_feature_requirements_for_config_toml(
 ) -> std::io::Result<()> {
     managed_features::validate_explicit_feature_settings_in_config_toml(cfg, feature_requirements)?;
     managed_features::validate_feature_requirements_in_config_toml(cfg, feature_requirements)
-}
-
-fn load_catalog_json(path: &AbsolutePathBuf) -> std::io::Result<ModelsResponse> {
-    const MAX_CATALOG_BYTES: u64 = 32 * 1024 * 1024;
-    let too_large = || {
-        std::io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "model_catalog_json path `{}` exceeds {MAX_CATALOG_BYTES} bytes",
-                path.display()
-            ),
-        )
-    };
-    let file = std::fs::File::open(path)?;
-    if file.metadata()?.len() > MAX_CATALOG_BYTES {
-        return Err(too_large());
-    }
-    let mut file_contents = String::new();
-    file.take(MAX_CATALOG_BYTES + 1)
-        .read_to_string(&mut file_contents)?;
-    if file_contents.len() as u64 > MAX_CATALOG_BYTES {
-        return Err(too_large());
-    }
-    let catalog = serde_json::from_str::<ModelsResponse>(&file_contents).map_err(|err| {
-        std::io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "failed to parse model_catalog_json path `{}` as JSON: {err}",
-                path.display()
-            ),
-        )
-    })?;
-    if catalog.models.is_empty() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "model_catalog_json path `{}` must contain at least one model",
-                path.display()
-            ),
-        ));
-    }
-    for model in &catalog.models {
-        model.validate_capabilities().map_err(|err| {
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "invalid model_catalog_json path `{}`: {err}",
-                    path.display()
-                ),
-            )
-        })?;
-    }
-    Ok(catalog)
-}
-
-fn load_model_catalog(
-    model_catalog_json: Option<AbsolutePathBuf>,
-) -> std::io::Result<Option<ModelsResponse>> {
-    model_catalog_json
-        .map(|path| load_catalog_json(&path))
-        .transpose()
 }
 
 fn filter_mcp_servers_by_requirements(
@@ -2091,123 +1672,8 @@ fn resolve_tool_suggest_config_from_config(
     }
 }
 
-fn thread_store_config(thread_store: Option<ThreadStoreToml>) -> ThreadStoreConfig {
-    match thread_store {
-        Some(ThreadStoreToml::Local {}) => ThreadStoreConfig::Local,
-        Some(ThreadStoreToml::InMemory { id }) => ThreadStoreConfig::InMemory { id },
-        None => ThreadStoreConfig::Local,
-    }
-}
-
 fn is_session_layer(source: &ConfigLayerSource) -> bool {
     matches!(source, ConfigLayerSource::SessionFlags)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PermissionConfigSyntax {
-    Legacy,
-    Profiles,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct PermissionSelectionToml {
-    default_permissions: Option<String>,
-    sandbox_mode: Option<SandboxMode>,
-}
-
-#[derive(Deserialize)]
-struct SessionPermissionSelectionToml {
-    default_permissions: Option<String>,
-}
-
-// Resolve the named-profile catalog and selected profile id together. Runtime
-// profile constraints are applied later after this selection compiles into a
-// concrete `PermissionProfile`.
-#[derive(Debug)]
-struct EffectivePermissionSelection<'a> {
-    profiles: Option<PermissionsToml>,
-    selected_profile_id: Option<&'a str>,
-    requirements_force_profile_selection: bool,
-}
-
-impl EffectivePermissionSelection<'_> {
-    fn has_profiles(&self) -> bool {
-        self.profiles
-            .as_ref()
-            .is_some_and(|profiles| !profiles.is_empty())
-    }
-
-    fn profiles_are_active(
-        &self,
-        default_permissions_override: Option<&str>,
-        permission_config_syntax: Option<PermissionConfigSyntax>,
-    ) -> bool {
-        self.requirements_force_profile_selection
-            || default_permissions_override.is_some()
-            || matches!(
-                permission_config_syntax,
-                Some(PermissionConfigSyntax::Profiles)
-            )
-            || permission_config_syntax.is_none()
-    }
-}
-
-fn resolve_permission_config_syntax(
-    config_layer_stack: &ConfigLayerStack,
-    cfg: &ConfigToml,
-    sandbox_mode_override: Option<SandboxMode>,
-) -> Option<PermissionConfigSyntax> {
-    if sandbox_mode_override.is_some() {
-        return Some(PermissionConfigSyntax::Legacy);
-    }
-
-    let session_flags_select_profiles = config_layer_stack
-        .get_layers(
-            ConfigLayerStackOrdering::HighestPrecedenceFirst,
-            /*include_disabled*/ false,
-        )
-        .into_iter()
-        .find(|layer| matches!(layer.name, ConfigLayerSource::SessionFlags))
-        .and_then(|layer| {
-            // This shortcut is only about the session's named selector. A higher
-            // layer may already have repaired a malformed sandbox_mode sibling.
-            layer
-                .config
-                .clone()
-                .try_into::<SessionPermissionSelectionToml>()
-                .ok()
-        })
-        .is_some_and(|selection| selection.default_permissions.is_some());
-    if session_flags_select_profiles {
-        return Some(PermissionConfigSyntax::Profiles);
-    }
-
-    let mut selection = None;
-    for layer in config_layer_stack.get_layers(
-        ConfigLayerStackOrdering::LowestPrecedenceFirst,
-        /*include_disabled*/ false,
-    ) {
-        let Ok(layer_selection) = layer.config.clone().try_into::<PermissionSelectionToml>() else {
-            continue;
-        };
-
-        if layer_selection.sandbox_mode.is_some() {
-            selection = Some(PermissionConfigSyntax::Legacy);
-        }
-        if layer_selection.default_permissions.is_some() {
-            selection = Some(PermissionConfigSyntax::Profiles);
-        }
-    }
-
-    selection.or_else(|| {
-        if cfg.default_permissions.is_some() {
-            Some(PermissionConfigSyntax::Profiles)
-        } else if cfg.sandbox_mode.is_some() {
-            Some(PermissionConfigSyntax::Legacy)
-        } else {
-            None
-        }
-    })
 }
 
 /// Optional overrides for user configuration (e.g., from CLI flags).
@@ -2219,18 +1685,13 @@ pub struct ConfigOverrides {
     pub approval_policy: Option<AskForApproval>,
     /// Default approval policy for headless clients when no explicit override is set.
     pub headless_approval_policy: Option<AskForApproval>,
-    pub sandbox_mode: Option<SandboxMode>,
-    pub permission_profile: Option<PermissionProfile>,
     pub default_permissions: Option<String>,
-    pub model_provider: Option<String>,
     pub service_tier: Option<Option<String>>,
     pub codex_self_exe: Option<PathBuf>,
     pub base_instructions: Option<String>,
     pub developer_instructions: Option<String>,
     pub personality: Option<Personality>,
-    pub compact_prompt: Option<String>,
     pub show_raw_agent_reasoning: Option<bool>,
-    pub ephemeral: Option<bool>,
     pub bypass_hook_trust: Option<bool>,
     /// Additional directories that should be treated as writable roots for this session.
     pub additional_writable_roots: Vec<PathBuf>,
@@ -2244,28 +1705,6 @@ fn dedupe_absolute_paths(paths: &mut Vec<AbsolutePathBuf>) {
     paths.retain(|path| seen.insert(path.clone()));
 }
 
-/// Compatibility helper: this build never selects a Windows sandbox backend.
-pub fn legacy_windows_sandbox_unusable_warning(
-    _config: &Config,
-    _windows_sandbox_level: WindowsSandboxLevel,
-) -> Option<String> {
-    None
-}
-
-/// Resolves the OSS provider from CLI override or global config.
-/// Returns `None` if no provider is configured at any level.
-pub fn resolve_oss_provider(
-    explicit_provider: Option<&str>,
-    config_toml: &ConfigToml,
-) -> Option<String> {
-    if let Some(provider) = explicit_provider {
-        // Explicit provider specified (e.g., via --local-provider)
-        Some(provider.to_string())
-    } else {
-        config_toml.oss_provider.clone()
-    }
-}
-
 fn resolve_web_search_config(config_toml: &ConfigToml) -> Option<WebSearchConfig> {
     config_toml
         .tools
@@ -2275,55 +1714,15 @@ fn resolve_web_search_config(config_toml: &ConfigToml) -> Option<WebSearchConfig
         .map(Into::into)
 }
 
-fn resolve_experimental_request_user_input_enabled(config_toml: &ConfigToml) -> bool {
-    config_toml
-        .tools
+fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config {
+    let default = MultiAgentV2Config::default();
+    let base = config_toml
+        .features
         .as_ref()
-        .and_then(|tools| tools.experimental_request_user_input.as_ref())
-        .is_none_or(|config| config.enabled)
-}
-
-fn resolve_orchestrator_feature_enabled(
-    feature: Option<&codex_config::config_toml::OrchestratorFeatureToml>,
-) -> bool {
-    feature.and_then(|feature| feature.enabled).unwrap_or(true)
-}
-
-fn resolve_code_mode_config(config_toml: &ConfigToml) -> CodeModeConfig {
-    let base = code_mode_toml_config(config_toml.features.as_ref());
-    CodeModeConfig {
-        excluded_tool_namespaces: base
-            .and_then(|config| config.excluded_tool_namespaces.as_ref())
-            .cloned()
-            .unwrap_or_default(),
-        direct_only_tool_namespaces: base
-            .and_then(|config| config.direct_only_tool_namespaces.as_ref())
-            .cloned()
-            .unwrap_or_default(),
-    }
-}
-
-fn v2_agent_child_capacity(agent_max_threads: Option<usize>, configured_slots: usize) -> usize {
-    let configured_children = configured_slots.saturating_sub(1);
-    if configured_slots == MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION {
-        agent_max_threads.unwrap_or(configured_children)
-    } else {
-        configured_children
-    }
-}
-
-fn resolve_multi_agent_v2_config(
-    config_toml: &ConfigToml,
-    agent_max_threads: Option<usize>,
-) -> MultiAgentV2Config {
-    let base = multi_agent_v2_toml_config(config_toml.features.as_ref());
+        .and_then(|features| features.multi_agent_v2.as_ref());
     let max_concurrent_threads_per_session = base
         .and_then(|config| config.max_concurrent_threads_per_session)
-        .unwrap_or(MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION);
-    let default = MultiAgentV2Config::defaults_for_max_concurrency(
-        max_concurrent_threads_per_session,
-        agent_max_threads,
-    );
+        .unwrap_or(default.max_concurrent_threads_per_session);
     let min_wait_timeout_ms = base
         .and_then(|config| config.min_wait_timeout_ms)
         .unwrap_or(default.min_wait_timeout_ms);
@@ -2345,29 +1744,13 @@ fn resolve_multi_agent_v2_config(
         base.map(|config| &config.subagent_usage_hint_text),
         default.subagent_usage_hint_text,
     );
-    let multi_agent_mode_hint_text = base
-        .and_then(|config| config.multi_agent_mode_hint_text.as_ref())
-        .cloned()
-        .or(default.multi_agent_mode_hint_text);
     let tool_namespace = base
         .and_then(|config| config.tool_namespace.as_ref())
         .cloned()
         .or(default.tool_namespace);
-    let allow_full_history_forks = base
-        .and_then(|config| config.allow_full_history_forks)
-        .unwrap_or(default.allow_full_history_forks);
-    let tool_namespace = match tool_namespace.as_deref() {
-        Some(LEGACY_MULTI_AGENT_V2_TOOL_NAMESPACE) => {
-            Some(DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE.to_string())
-        }
-        _ => tool_namespace,
-    };
     let hide_spawn_agent_metadata = base
         .and_then(|config| config.hide_spawn_agent_metadata)
         .unwrap_or(default.hide_spawn_agent_metadata);
-    let non_code_mode_only = base
-        .and_then(|config| config.non_code_mode_only)
-        .unwrap_or(default.non_code_mode_only);
 
     MultiAgentV2Config {
         max_concurrent_threads_per_session,
@@ -2377,11 +1760,8 @@ fn resolve_multi_agent_v2_config(
         usage_hint_text,
         root_agent_usage_hint_text,
         subagent_usage_hint_text,
-        multi_agent_mode_hint_text,
         tool_namespace,
         hide_spawn_agent_metadata,
-        non_code_mode_only,
-        allow_full_history_forks,
     }
 }
 
@@ -2417,20 +1797,6 @@ where
     serializer.serialize_str(text.as_deref().unwrap_or_default())
 }
 
-fn code_mode_toml_config(features: Option<&FeaturesToml>) -> Option<&CodeModeConfigToml> {
-    match features?.code_mode.as_ref()? {
-        FeatureToml::Enabled(_) => None,
-        FeatureToml::Config(config) => Some(config),
-    }
-}
-
-fn multi_agent_v2_toml_config(features: Option<&FeaturesToml>) -> Option<&MultiAgentV2ConfigToml> {
-    match features?.multi_agent_v2.as_ref()? {
-        FeatureToml::Enabled(_) => None,
-        FeatureToml::Config(config) => Some(config),
-    }
-}
-
 
 /// Resolves configured feature values without constructing a complete [`Config`].
 ///
@@ -2449,42 +1815,6 @@ pub fn resolve_configured_features(
     let features =
         ManagedFeatures::from_configured(configured_features, feature_requirements.cloned())?;
     Ok(features.get().clone())
-}
-
-/// Bootstrap-only resolver for the cloud-config fetch.
-///
-/// Call before a cloud-config bundle is available. Final [`Config`] loading
-/// resolves the effective feature value after all layers are available.
-pub fn resolve_bootstrap_respect_system_proxy(
-    cfg: &ConfigToml,
-    feature_requirements: Option<&Sourced<FeatureRequirementsToml>>,
-) -> std::io::Result<bool> {
-    resolve_configured_features(cfg, feature_requirements)
-        .map(|features| features.enabled(Feature::RespectSystemProxy))
-}
-
-/// Resolves auth route settings for the initial cloud-config bootstrap.
-pub fn resolve_bootstrap_auth_route_config(
-    cfg: &ConfigToml,
-    feature_requirements: Option<&Sourced<FeatureRequirementsToml>>,
-) -> std::io::Result<AuthRouteConfig> {
-    resolve_bootstrap_http_client_factory(cfg, feature_requirements)
-        .map(AuthRouteConfig::from_http_client_factory)
-}
-
-/// Resolves shared HTTP routing for startup work that runs before final [`Config`] loading.
-pub fn resolve_bootstrap_http_client_factory(
-    cfg: &ConfigToml,
-    feature_requirements: Option<&Sourced<FeatureRequirementsToml>>,
-) -> std::io::Result<HttpClientFactory> {
-    resolve_bootstrap_respect_system_proxy(cfg, feature_requirements).map(|respect_system_proxy| {
-        let outbound_proxy_policy = if respect_system_proxy {
-            OutboundProxyPolicy::RespectSystemProxy
-        } else {
-            OutboundProxyPolicy::ReqwestDefault
-        };
-        HttpClientFactory::new(outbound_proxy_policy)
-    })
 }
 
 fn validate_multi_agent_v2_wait_timeout(label: &str, value: i64) -> std::io::Result<()> {
@@ -2572,40 +1902,25 @@ impl Config {
 
     pub(crate) async fn load_config_with_layer_stack(
         fs: &dyn ExecutorFileSystem,
-        mut cfg: ConfigToml,
+        cfg: ConfigToml,
         overrides: ConfigOverrides,
+        persisted_permission_profile: Option<PermissionProfileSnapshot>,
         codex_home: AbsolutePathBuf,
         config_layer_stack: ConfigLayerStack,
         ignore_project_config: bool,
     ) -> std::io::Result<Self> {
         // Keep the large config-construction future off small caller stacks.
         Box::pin(async move {
-        cfg.validate_context_limits().map_err(|message|
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
-        if cfg.experimental_thread_store_endpoint.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "`experimental_thread_store_endpoint` is no longer supported; remove it from config.toml",
-            ));
-        }
-
-        validate_model_providers(&cfg.model_providers)
-            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
-        let orchestrator = cfg.orchestrator.as_ref();
-        let orchestrator_skills_enabled =
-            resolve_orchestrator_feature_enabled(orchestrator.and_then(|value| value.skills.as_ref()));
-        let orchestrator_mcp_enabled =
-            resolve_orchestrator_feature_enabled(orchestrator.and_then(|value| value.mcp.as_ref()));
         // Ensure that every field of ConfigRequirements is applied to the final
         // Config.
         let ConfigRequirements {
             approval_policy: mut constrained_approval_policy,
-            permission_profile: _,
+            permission_profile: constrained_permission_profile,
             windows_sandbox_mode: _,
-            web_search_mode: mut constrained_web_search_mode,
             allow_managed_hooks_only: _,
             allow_appshots: _,
             allow_remote_control: _,
+            allow_chatgpt_login: _,
             computer_use: _,
             feature_requirements,
             managed_hooks: _,
@@ -2631,18 +1946,13 @@ impl Config {
             cwd,
             approval_policy: approval_policy_override,
             headless_approval_policy,
-            sandbox_mode,
-            permission_profile,
             default_permissions: default_permissions_override,
-            model_provider,
             service_tier: service_tier_override,
             codex_self_exe,
             base_instructions,
             developer_instructions,
             personality,
-            compact_prompt,
             show_raw_agent_reasoning,
-            ephemeral,
             bypass_hook_trust,
             additional_writable_roots,
             workspace_roots: workspace_roots_override,
@@ -2656,24 +1966,6 @@ impl Config {
             );
         }
 
-        if sandbox_mode.is_some() && permission_profile.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "`sandbox_mode` and `permission_profile` overrides cannot both be set",
-            ));
-        }
-        if sandbox_mode.is_some() && default_permissions_override.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "`sandbox_mode` and `default_permissions` overrides cannot both be set",
-            ));
-        }
-        if permission_profile.is_some() && default_permissions_override.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "`permission_profile` and `default_permissions` overrides cannot both be set",
-            ));
-        }
         let tool_suggest = resolve_tool_suggest_config(&cfg, &config_layer_stack);
         let configured_features = Features::from_sources(
             FeatureConfigSource {
@@ -2683,15 +1975,7 @@ impl Config {
                 ..Default::default()
             },
         );
-        let features = ManagedFeatures::from_configured_with_warnings(
-            configured_features,
-            feature_requirements,
-            &mut startup_warnings,
-        )?;
-        let respect_system_proxy = features.enabled(Feature::RespectSystemProxy);
-        // Old sandbox settings remain parseable but cannot enable isolation.
-        let windows_sandbox_mode = None;
-        let windows_sandbox_private_desktop = resolve_windows_sandbox_private_desktop(&cfg);
+        let features = ManagedFeatures::from_configured(configured_features, feature_requirements)?;
         let resolved_cwd = AbsolutePathBuf::try_from(normalize_for_native_workdir({
             use std::env;
 
@@ -2740,233 +2024,88 @@ impl Config {
             )
             .unwrap_or(ProjectConfig { trust_level: None })
         };
-        let permission_config_syntax = resolve_permission_config_syntax(
-            &config_layer_stack,
-            &cfg,
-            sandbox_mode,
-        );
         let requirements_toml = config_layer_stack.requirements_toml();
-        let effective_permission_selection = resolve_effective_permission_selection(
-            cfg.permissions.as_ref(),
-            default_permissions_override.as_deref(),
-            cfg.default_permissions.as_deref(),
-            requirements_toml,
-            &mut startup_warnings,
-        )?;
-        if permission_profile.is_none()
-            && effective_permission_selection.has_profiles()
-            && !matches!(
-                permission_config_syntax,
-                Some(PermissionConfigSyntax::Legacy)
-            )
-            && effective_permission_selection.selected_profile_id.is_none()
-            && !effective_permission_selection.requirements_force_profile_selection
-        {
+        let profiles = merge_managed_permission_profiles(cfg.permissions.as_ref(), requirements_toml)?;
+        validate_user_permission_profile_names(profiles.as_ref())?;
+        let mut workspace_roots = workspace_roots_override.unwrap_or_else(|| {
+            let mut workspace_roots = vec![resolved_cwd.clone()];
+            workspace_roots.extend(requested_additional_writable_roots);
+            workspace_roots
+        });
+        dedupe_absolute_paths(&mut workspace_roots);
+        if persisted_permission_profile.is_some() && default_permissions_override.is_some() {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "config defines `[permissions]` profiles but does not set `default_permissions`",
+                ErrorKind::InvalidInput,
+                "a persisted permission profile conflicts with an explicit default_permissions override",
             ));
         }
-
-        let windows_sandbox_level = WindowsSandboxLevel::Disabled;
-
-        let profiles_are_active = effective_permission_selection.profiles_are_active(
-            default_permissions_override.as_deref(),
-            permission_config_syntax,
-        );
-        let explicit_permission_profile_mode = default_permissions_override.is_some()
-            || matches!(
-                permission_config_syntax,
-                Some(PermissionConfigSyntax::Profiles)
-            );
-        let using_implicit_builtin_profile = permission_config_syntax.is_none()
-            && effective_permission_selection.selected_profile_id.is_none();
-        let should_seed_legacy_workspace_roots = effective_permission_selection
-            .selected_profile_id
-            .is_none()
-            && matches!(
-                permission_config_syntax,
-                None | Some(PermissionConfigSyntax::Legacy)
-            );
-        let mut workspace_roots = match workspace_roots_override {
-            Some(workspace_roots) => workspace_roots,
-            None => {
-                let mut workspace_roots = vec![resolved_cwd.clone()];
-                workspace_roots.extend(requested_additional_writable_roots.clone());
-                if should_seed_legacy_workspace_roots
-                    && let Some(sandbox_workspace_write) = cfg.sandbox_workspace_write.as_ref()
-                {
-                    workspace_roots.extend(sandbox_workspace_write.writable_roots.clone());
+        let (selection, validated_profile_id, explicit_permissions_trust_project) =
+            if let Some(snapshot) = persisted_permission_profile.as_ref() {
+                // A persisted policy is not a new grant of project trust and its
+                // name may no longer resolve to the same definition on disk.
+                (snapshot.clone(), None, false)
+            } else {
+                let selected_profile_id = resolve_default_permissions(
+                    profiles.as_ref(),
+                    default_permissions_override.as_deref(),
+                    cfg.default_permissions.as_deref(),
+                    requirements_toml,
+                    &mut startup_warnings,
+                )?;
+                let profile_id = selected_profile_id.unwrap_or(BUILT_IN_DANGER_FULL_ACCESS_PROFILE);
+                let warnings_start = startup_warnings.len();
+                let compiled = compile_permission_profile_selection(
+                        profiles.as_ref(),
+                        profile_id,
+                        resolved_cwd.as_path(),
+                        &mut startup_warnings,
+                    );
+                for message in &startup_warnings[warnings_start..] {
+                    tracing::warn!(target: "codex_core::config::permissions", "{message}");
                 }
-                workspace_roots
-            }
-        };
-        dedupe_absolute_paths(&mut workspace_roots);
-        let permission_profile_trusts_project = |profile: &PermissionProfile| {
-            match profile {
-                PermissionProfile::Disabled | PermissionProfile::External { .. } => true,
-                PermissionProfile::Managed { .. } => profile
-                    .clone()
-                    .materialize_project_roots_with_workspace_roots(&workspace_roots)
-                    .file_system_sandbox_policy()
-                    .can_write_path_with_cwd(resolved_cwd.as_path(), resolved_cwd.as_path()),
-            }
-        };
-        let (
-            _permission_profile,
-            _file_system_sandbox_policy,
-            active_permission_profile,
-            profile_workspace_roots,
-            explicit_permissions_trust_project,
-        ) = if let Some(permission_profile) = permission_profile {
-            let trusts_project = permission_profile_trusts_project(&permission_profile);
-            let (file_system_sandbox_policy, _network_sandbox_policy) =
-                permission_profile.to_runtime_permissions();
-            (
-                permission_profile,
-                file_system_sandbox_policy,
-                None,
-                Vec::new(),
-                trusts_project,
-            )
-        } else if profiles_are_active {
-            let default_permissions = effective_permission_selection
-                .selected_profile_id
-                .unwrap_or_else(|| {
-                    default_builtin_permission_profile_name(&active_project, windows_sandbox_level)
-                });
-            let builtin_workspace_write_settings = if using_implicit_builtin_profile {
-                cfg.sandbox_workspace_write.as_ref()
-            } else {
-                None
-            };
-            let (
-                mut file_system_sandbox_policy,
-                network_sandbox_policy,
-                mut configured_workspace_roots,
-            ) = compile_permission_profile_selection(
-                effective_permission_selection.profiles.as_ref(),
-                default_permissions,
-                builtin_workspace_write_settings,
-                resolved_cwd.as_path(),
-                &mut startup_warnings,
-            )?;
-            if using_implicit_builtin_profile
-                && default_permissions == BUILT_IN_WORKSPACE_PROFILE
-                && let Some(sandbox_workspace_write) = cfg.sandbox_workspace_write.as_ref()
-            {
-                configured_workspace_roots.extend(sandbox_workspace_write.writable_roots.clone());
-            }
-            dedupe_absolute_paths(&mut configured_workspace_roots);
-            file_system_sandbox_policy = file_system_sandbox_policy
-                .with_materialized_project_roots_for_workspace_roots(&configured_workspace_roots);
-            let permission_profile = if let Some(permission_profile) =
-                builtin_permission_profile(default_permissions, builtin_workspace_write_settings)
-            {
-                permission_profile
-            } else {
-                PermissionProfile::from_runtime_permissions(
-                    &file_system_sandbox_policy,
-                    network_sandbox_policy,
-                )
-            };
-            let trusts_project = !using_implicit_builtin_profile
-                && match default_permissions {
-                    permissions::BUILT_IN_READ_ONLY_PROFILE => false,
-                    permissions::BUILT_IN_WORKSPACE_PROFILE
-                    | permissions::BUILT_IN_DANGER_FULL_ACCESS_PROFILE => true,
-                    _ => permission_profile_trusts_project(&permission_profile),
+                let (permission_profile, mut profile_workspace_roots) = compiled?;
+                dedupe_absolute_paths(&mut profile_workspace_roots);
+                let trusts_project = selected_profile_id.is_some()
+                    && default_permissions_override
+                        .as_deref()
+                        .or(cfg.default_permissions.as_deref())
+                        .is_none_or(|requested| requested == profile_id)
+                    && match &permission_profile {
+                        PermissionProfile::Disabled => true,
+                        PermissionProfile::Managed { .. } => permission_profile
+                            .clone()
+                            .materialize_project_roots_with_workspace_roots(&workspace_roots)
+                            .file_system_sandbox_policy()
+                            .can_write_path_with_cwd(resolved_cwd.as_path(), resolved_cwd.as_path()),
+                        PermissionProfile::External { .. } => false,
+                    };
+                let active = ActivePermissionProfile {
+                    id: profile_id.to_string(),
+                    extends: profiles
+                        .as_ref()
+                        .and_then(|profiles| profiles.entries.get(profile_id))
+                        .and_then(|profile| profile.extends.clone()),
                 };
-            let active_permission_profile = if using_implicit_builtin_profile
-                && default_permissions == BUILT_IN_WORKSPACE_PROFILE
-                && cfg.sandbox_workspace_write.is_some()
-            {
-                // The implicit built-in profile preserves legacy
-                // `[sandbox_workspace_write]` customizations, but explicitly
-                // selecting `:workspace` intentionally ignores those legacy
-                // settings. Do not advertise a re-selectable active profile
-                // when doing so would lose roots, network, or tmp settings.
-                None
-            } else {
-                let selected_profile_extends = cfg
-                    .permissions
-                    .as_ref()
-                    .and_then(|permissions| permissions.entries.get(default_permissions))
-                    .and_then(|profile| profile.extends.clone());
-                Some(ActivePermissionProfile {
-                    id: default_permissions.to_string(),
-                    extends: selected_profile_extends,
-                })
-            };
-            (
-                permission_profile,
-                file_system_sandbox_policy,
-                active_permission_profile,
-                configured_workspace_roots,
-                trusts_project,
-            )
-        } else {
-            // No named `[permissions]` profile is active, but permissions
-            // should still flow through the canonical profile representation.
-            // Derive the old `sandbox_mode` defaults as a profile first, then
-            // keep a legacy-compatible projection only for the remaining code
-            // paths that still speak `SandboxPolicy`.
-            let mut permission_profile = cfg
-                .derive_permission_profile(
-                    sandbox_mode,
-                    windows_sandbox_level,
-                    Some(&active_project),
-                    None,
+                (
+                    PermissionProfileSnapshot::active_with_profile_workspace_roots(
+                        permission_profile,
+                        active,
+                        profile_workspace_roots,
+                    ),
+                    Some(profile_id),
+                    trusts_project,
                 )
-                .await?;
-            // The legacy-derived profiles above are expected to be
-            // representable as `SandboxPolicy`. This guard keeps the old safe
-            // fallback behavior if future changes make this branch derive a
-            // profile with split-only filesystem semantics, such as root write
-            // with carveouts or writes that are not expressible as
-            // workspace-write roots.
-            if let Err(err) = permission_profile.to_legacy_sandbox_policy(resolved_cwd.as_path()) {
-                tracing::warn!(target: "codex_core::config",
-                    error = %err,
-                    "derived permission profile cannot be represented as a legacy sandbox policy; falling back to read-only"
-                );
-                permission_profile = PermissionProfile::read_only();
-            }
-            let (file_system_sandbox_policy, _network_sandbox_policy) =
-                permission_profile.to_runtime_permissions();
-            (
-                permission_profile,
-                file_system_sandbox_policy,
-                None,
-                Vec::new(),
-                matches!(
-                    sandbox_mode,
-                    Some(SandboxMode::WorkspaceWrite | SandboxMode::DangerFullAccess)
-                ) || (sandbox_mode.is_none()
-                    && match cfg.sandbox_mode {
-                        Some(SandboxMode::DangerFullAccess) => true,
-                        Some(SandboxMode::WorkspaceWrite) => {
-                            // Before sandbox removal, config-only workspace
-                            // mode was downgraded on Windows without a backend.
-                            // Preserve that trust distinction without enabling
-                            // the retired backend or treating forced full access
-                            // as permission to trust project config/hooks.
-                            cfg.windows.as_ref().and_then(|windows| windows.sandbox).is_some()
-                                || crate::windows_sandbox::legacy_windows_sandbox_mode(
-                                    cfg.features.as_ref(),
-                                ).is_some()
-                                || requirements_toml.windows.as_ref()
-                                    .and_then(|windows| windows.allowed_sandbox_implementations.as_ref())
-                                    .is_some_and(|implementations| !implementations.is_empty())
-                        }
-                        _ => false,
-                    }),
-            )
-        };
+            };
+        let permission_profile_state = PermissionProfileState::from_config_selection(
+            constrained_permission_profile.value,
+            selection,
+            requirements_toml.allowed_permission_profiles.clone(),
+        )?;
         let custom_permission_profiles = permission_profile_catalog_from_permissions(
             &config_layer_stack,
-            effective_permission_selection.profiles.as_ref(),
-            active_permission_profile.as_ref().map(|profile| profile.id.as_str()),
+            profiles.as_ref(),
+            resolved_cwd.as_path(),
+            validated_profile_id.map(|id| (id, permission_profile_state.permission_profile())),
         )?
         .into_iter()
         .filter(|profile| !is_builtin_permission_profile_name(&profile.id))
@@ -2994,40 +2133,15 @@ impl Config {
             );
             approval_policy = constrained_approval_policy.value();
         }
-        let web_search_mode = cfg.web_search.unwrap_or(WebSearchMode::Cached);
         let web_search_config = resolve_web_search_config(&cfg);
-        let experimental_request_user_input_enabled =
-            resolve_experimental_request_user_input_enabled(&cfg);
-        let code_mode = resolve_code_mode_config(&cfg);
-        let agent_max_threads = cfg.agents.as_ref().and_then(|agents| agents.max_threads);
-        let multi_agent_v2 = resolve_multi_agent_v2_config(&cfg, agent_max_threads);
+        let multi_agent_v2 = resolve_multi_agent_v2_config(&cfg);
         let terminal_resize_reflow = resolve_terminal_resize_reflow_config(&cfg);
-
         let openai_base_url = cfg
             .openai_base_url
-            .clone()
-            .filter(|value| !value.is_empty());
-
-        let model_providers = merge_configured_model_providers(
-            built_in_model_providers(openai_base_url),
-            std::mem::take(&mut cfg.model_providers),
-        )
-        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?;
-
-        let model_provider_id = model_provider
-            .or_else(|| cfg.model_provider.take())
-            .unwrap_or_else(|| "openai".to_string());
-        let model_provider = model_providers
-            .get(&model_provider_id)
-            .ok_or_else(|| {
-                let message = if model_provider_id == LEGACY_OLLAMA_CHAT_PROVIDER_ID {
-                    OLLAMA_CHAT_PROVIDER_REMOVED_ERROR.to_string()
-                } else {
-                    format!("Model provider `{model_provider_id}` not found")
-                };
-                std::io::Error::new(std::io::ErrorKind::NotFound, message)
-            })?
-            .clone();
+            .as_deref()
+            .map(validate_openai_base_url)
+            .transpose()
+            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?;
 
         if multi_agent_v2.max_concurrent_threads_per_session
             < MULTI_AGENT_V2_MIN_CONCURRENT_THREADS_PER_SESSION
@@ -3070,53 +2184,10 @@ impl Config {
             ));
         }
         validate_multi_agent_v2_tool_namespace(multi_agent_v2.tool_namespace.as_deref())?;
-        if agent_max_threads == Some(0) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "agents.max_threads must be at least 1",
-            ));
-        }
-        let agent_max_depth = cfg
-            .agents
-            .as_ref()
-            .and_then(|agents| agents.max_depth)
-            .unwrap_or(DEFAULT_AGENT_MAX_DEPTH);
-        if agent_max_depth < 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "agents.max_depth must be at least 1",
-            ));
-        }
-        let agent_job_max_runtime_seconds = cfg
-            .agents
-            .as_ref()
-            .and_then(|agents| agents.job_max_runtime_seconds)
-            .or(DEFAULT_AGENT_JOB_MAX_RUNTIME_SECONDS);
-        if agent_job_max_runtime_seconds == Some(0) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "agents.job_max_runtime_seconds must be at least 1",
-            ));
-        }
-        if let Some(max_runtime_seconds) = agent_job_max_runtime_seconds
-            && max_runtime_seconds > i64::MAX as u64
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "agents.job_max_runtime_seconds must fit within a 64-bit signed integer",
-            ));
-        }
-
-        let compact_prompt = compact_prompt
-            .or_else(|| cfg.compact_prompt.take())
-            .and_then(|value| {
-                let trimmed = value.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            });
 
         // These reads share no inputs beyond the already resolved configuration.
         // Inspect their results in a fixed order, regardless of I/O completion order.
-        let (agent_roles, base_instructions, compact_prompt, model_catalog) = tokio::join!(
+        let (agent_roles, base_instructions) = tokio::join!(
             agent_roles::load_agent_roles(fs, &cfg, &config_layer_stack, &mut startup_warnings),
             async {
                 match base_instructions {
@@ -3130,38 +2201,9 @@ impl Config {
                     .map(|instructions| instructions.or_else(|| cfg.instructions.clone())),
                 }
             },
-            async {
-                match compact_prompt {
-                    Some(prompt) => Ok(Some(prompt)),
-                    None => Self::try_read_non_empty_file(
-                        fs,
-                        cfg.experimental_compact_prompt_file.as_ref(),
-                        "experimental compact prompt file",
-                    )
-                    .await,
-                }
-            },
-            async {
-                match cfg.model_catalog_json.clone() {
-                    None => Ok(None),
-                    Some(path) => tokio::task::spawn_blocking(move || load_model_catalog(Some(path)))
-                        .await
-                        .map_err(std::io::Error::other)?,
-                }
-            },
         );
         let agent_roles = agent_roles?;
         let base_instructions = base_instructions?;
-        let compact_prompt = compact_prompt?;
-        let model_catalog = model_catalog?;
-
-        if cfg.web_search.is_some_and(|mode| mode != WebSearchMode::Disabled)
-            && !model_provider.supports_hosted_web_search
-        {
-            startup_warnings.push(format!(
-                "Provider `{model_provider_id}` does not support hosted web search. Search requires a registered standalone web tool; compatible custom providers can opt in with model_providers.{model_provider_id}.supports_hosted_web_search = true."
-            ));
-        }
 
         let shell_environment_policy = cfg.shell_environment_policy.into();
         let allow_login_shell = cfg.allow_login_shell.unwrap_or(true);
@@ -3191,8 +2233,6 @@ impl Config {
             })
             .filter(|values| !values.is_empty());
 
-        let forced_login_method = cfg.forced_login_method;
-
         let model = model.or(cfg.model);
         let notices = cfg.notice.unwrap_or_default();
         let service_tier = match service_tier_override {
@@ -3209,8 +2249,6 @@ impl Config {
 
         let developer_instructions = developer_instructions.or(cfg.developer_instructions);
         let include_permissions_instructions = cfg.include_permissions_instructions.unwrap_or(true);
-        let include_collaboration_mode_instructions =
-            cfg.include_collaboration_mode_instructions.unwrap_or(true);
         let include_environment_context = cfg.include_environment_context.unwrap_or(true);
         let personality = personality
             .or(cfg.personality)
@@ -3240,34 +2278,17 @@ impl Config {
             &mut constrained_approval_policy,
             &mut startup_warnings,
         )?;
-        apply_requirement_constrained_value(
-            "web_search_mode",
-            web_search_mode,
-            &mut constrained_web_search_mode,
-            &mut startup_warnings,
-        )?;
-
         let mcp_servers = constrain_mcp_servers(cfg.mcp_servers.clone(), mcp_servers.as_ref())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}")))?;
 
-        let permission_profile_state = PermissionProfileState::from_constrained_active_profile(
-            Constrained::allow_any(PermissionProfile::Disabled),
-            active_permission_profile,
-            profile_workspace_roots,
-        )
-        .map_err(std::io::Error::from)?;
         let otel = otel::resolve_config(cfg.otel.unwrap_or_default(), &mut startup_warnings);
         let config = Self {
             model,
             service_tier,
             review_model,
-            model_context_window: cfg.model_context_window,
-            model_auto_compact_token_limit: cfg.model_auto_compact_token_limit,
             model_auto_compact_token_limit_scope: cfg
                 .model_auto_compact_token_limit_scope
                 .unwrap_or(AutoCompactTokenLimitScope::BodyAfterPrefix),
-            model_provider_id,
-            model_provider,
             cwd: resolved_cwd,
             workspace_roots: workspace_roots.clone(),
             startup_warnings,
@@ -3277,41 +2298,18 @@ impl Config {
                 workspace_roots,
                 allow_login_shell,
                 shell_environment_policy,
-                windows_sandbox_mode,
-                windows_sandbox_private_desktop,
             },
-            explicit_permission_profile_mode,
             explicit_permissions_trust_project,
             custom_permission_profiles,
             enforce_residency: enforce_residency.value,
-            notify: cfg.notify,
-            after_agent_policy: cfg.after_agent_policy,
             base_instructions,
             personality,
             developer_instructions,
-            compact_prompt,
             include_permissions_instructions,
-            include_collaboration_mode_instructions,
             include_skill_instructions: true,
-            orchestrator_skills_enabled,
-            orchestrator_mcp_enabled,
             include_environment_context,
-            // The config.toml omits "_mode" because it's a config file. However, "_mode"
-            // is important in code to differentiate the mode from the store implementation.
-            cli_auth_credentials_store_mode: resolve_cli_auth_credentials_store_mode(
-                cfg.cli_auth_credentials_store.unwrap_or_default(),
-                env!("CARGO_PKG_VERSION"),
-            ),
+
             mcp_servers,
-            // The config.toml omits "_mode" because it's a config file. However, "_mode"
-            // is important in code to differentiate the mode from the store implementation.
-            mcp_oauth_credentials_store_mode: resolve_mcp_oauth_credentials_store_mode(
-                cfg.mcp_oauth_credentials_store.unwrap_or_default(),
-                env!("CARGO_PKG_VERSION"),
-            ),
-            mcp_oauth_callback_port: cfg.mcp_oauth_callback_port,
-            mcp_oauth_callback_url: cfg.mcp_oauth_callback_url.clone(),
-            model_providers,
             project_doc_max_bytes: cfg.project_doc_max_bytes.unwrap_or(AGENTS_MD_MAX_BYTES),
             project_doc_fallback_filenames: cfg
                 .project_doc_fallback_filenames
@@ -3330,10 +2328,7 @@ impl Config {
             validation_mode: cfg.validation_mode.unwrap_or_default(),
             completed_tool_history_projection: true,
             pressure_reasoning_retirement: true,
-            agent_max_threads,
-            agent_max_depth,
             agent_roles,
-            agent_job_max_runtime_seconds,
             agent_interrupt_message_enabled,
             codex_home,
             sqlite_home,
@@ -3359,8 +2354,8 @@ impl Config {
             config_lock_user_config_file: None,
             config_layer_stack: Arc::new(config_layer_stack),
             session_config_overrides,
+            persisted_permission_profile,
             history,
-            ephemeral: ephemeral.unwrap_or_default(),
             extra_config: None,
             bypass_hook_trust,
             file_opener: cfg.file_opener.unwrap_or(UriBasedFileOpener::VsCode),
@@ -3371,25 +2366,17 @@ impl Config {
                 .or(cfg.show_raw_agent_reasoning)
                 .unwrap_or(true),
             model_reasoning_effort: cfg.model_reasoning_effort,
-            plan_mode_reasoning_effort: cfg.plan_mode_reasoning_effort,
             model_reasoning_summary: cfg.model_reasoning_summary,
-            model_catalog,
             model_verbosity: cfg.model_verbosity,
             chatgpt_base_url: canonicalize_chatgpt_base_url(
                 cfg.chatgpt_base_url
                     .as_deref()
                     .unwrap_or(DEFAULT_CHATGPT_BASE_URL),
             ),
-            respect_system_proxy,
-            apps_mcp_product_sku: cfg.apps_mcp_product_sku.clone(),
+            openai_base_url,
             experimental_thread_config_endpoint: cfg.experimental_thread_config_endpoint,
-            experimental_thread_store: thread_store_config(cfg.experimental_thread_store),
             forced_chatgpt_workspace_id,
-            forced_login_method,
-            web_search_mode: constrained_web_search_mode.value,
             web_search_config,
-            experimental_request_user_input_enabled,
-            code_mode,
             background_terminal_max_timeout,
             multi_agent_v2,
             features,
@@ -3500,14 +2487,6 @@ impl Config {
         }
     }
 
-    pub fn set_windows_sandbox_enabled(&mut self, _value: bool) {
-        self.permissions.windows_sandbox_mode = None;
-    }
-
-    pub fn set_windows_elevated_sandbox_enabled(&mut self, _value: bool) {
-        self.permissions.windows_sandbox_mode = None;
-    }
-
     pub fn managed_network_requirements_enabled(&self) -> bool {
         !matches!(
             self.permissions.permission_profile(),
@@ -3530,7 +2509,7 @@ impl Config {
         profile_id: &str,
         permission_profile: &PermissionProfile,
     ) -> bool {
-        permission_profile_is_allowed(&self.config_layer_stack, profile_id, permission_profile)
+        permission_profile_is_available(&self.config_layer_stack, profile_id, permission_profile)
     }
 }
 
@@ -3565,40 +2544,104 @@ fn merge_managed_permission_profiles(
     Ok(Some(merged_permissions))
 }
 
-fn resolve_effective_permission_selection<'a>(
-    configured_permissions: Option<&PermissionsToml>,
+fn resolve_default_permissions<'a>(
+    profiles: Option<&PermissionsToml>,
     default_permissions_override: Option<&'a str>,
     configured_default_permissions: Option<&'a str>,
     requirements_toml: &'a ConfigRequirementsToml,
     startup_warnings: &mut Vec<String>,
-) -> std::io::Result<EffectivePermissionSelection<'a>> {
-    let profiles = merge_managed_permission_profiles(configured_permissions, requirements_toml)?;
-    validate_user_permission_profile_names(profiles.as_ref())?;
-    let selected_profile_id = resolve_default_permissions(
-        default_permissions_override,
-        configured_default_permissions,
-        requirements_toml,
-        startup_warnings,
-    )?;
-
-    Ok(EffectivePermissionSelection {
-        profiles,
-        selected_profile_id,
-        requirements_force_profile_selection: requirements_toml.default_permissions.is_some(),
-    })
+) -> std::io::Result<Option<&'a str>> {
+    let is_known_profile = |id: &str| {
+        is_builtin_permission_profile_name(id)
+            || profiles.is_some_and(|profiles| profiles.entries.contains_key(id))
+    };
+    let managed_default = requirements_toml.default_permissions.as_deref();
+    let allowed_profiles = requirements_toml.allowed_permission_profiles.as_ref();
+    if let Some(allowed) = allowed_profiles {
+        for id in allowed.keys() {
+            if !is_known_profile(id) {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("requirements.toml allowed_permission_profiles refers to undefined profile `{id}`"),
+                ));
+            }
+        }
+    }
+    let check_id = |id: &str| check_managed_profile_id(allowed_profiles, Some(id));
+    if let Some(id) = managed_default {
+        if !is_known_profile(id) {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("requirements.toml default_permissions refers to undefined profile `{id}`"),
+            ));
+        }
+        check_id(id)?;
+    }
+    if let Some(id) = default_permissions_override {
+        check_id(id)?;
+        return Ok(Some(id));
+    }
+    if let Some(configured) = configured_default_permissions {
+        let Err(denial) = check_id(configured) else {
+            return Ok(Some(configured));
+        };
+        let fallback = managed_default.unwrap_or(BUILT_IN_DANGER_FULL_ACCESS_PROFILE);
+        check_id(fallback).map_err(|_| denial)?;
+        startup_warnings.push(format!(
+            "Configured value for `default_permissions` is disallowed by requirements; falling back from `{configured}` to required value `{fallback}`."
+        ));
+        return Ok(managed_default);
+    }
+    if managed_default.is_none() && profiles.is_some_and(|profiles| !profiles.is_empty()) {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "config defines `[permissions]` profiles but does not set `default_permissions`",
+        ));
+    }
+    check_id(managed_default.unwrap_or(BUILT_IN_DANGER_FULL_ACCESS_PROFILE))?;
+    Ok(managed_default)
 }
 
-fn resolve_default_permissions<'a>(
-    default_permissions_override: Option<&'a str>,
-    configured_default_permissions: Option<&'a str>,
-    requirements_toml: &'a ConfigRequirementsToml,
-    _startup_warnings: &mut Vec<String>,
-) -> std::io::Result<Option<&'a str>> {
-    // Profile names still select workspace metadata, not sandbox restrictions.
-    // Legacy managed allow-lists cannot reject or downgrade full access.
-    Ok(default_permissions_override
-        .or(configured_default_permissions)
-        .or(requirements_toml.default_permissions.as_deref()))
+fn check_managed_profile_id(
+    allowed_profiles: Option<&BTreeMap<String, bool>>,
+    profile_id: Option<&str>,
+) -> ConstraintResult<()> {
+    if let Some(allowed) = allowed_profiles
+        && !profile_id.is_some_and(|id| allowed.get(id) == Some(&true))
+    {
+        let id = profile_id.unwrap_or("<unnamed>");
+        return Err(ConstraintError::UpdateRejected {
+            reason: format!("permission profile `{id}` is disallowed by requirements: allowed_permission_profiles"),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_backend_supports_profile(
+    profile: &PermissionProfile,
+    profile_id: Option<&str>,
+) -> ConstraintResult<()> {
+    if !codex_sandboxing::supports_permission_profile(profile) {
+        let id = profile_id.unwrap_or("<unnamed>");
+        return Err(ConstraintError::UpdateRejected {
+            reason: format!("cannot enforce permission profile `{id}`: KD4's Windows execution backend runs with full filesystem and network access"),
+        });
+    }
+    Ok(())
+}
+
+fn permission_profile_is_available(
+    config_layer_stack: &ConfigLayerStack,
+    profile_id: &str,
+    profile: &PermissionProfile,
+) -> bool {
+    check_managed_profile_id(
+        config_layer_stack.requirements_toml().allowed_permission_profiles.as_ref(),
+        Some(profile_id),
+    )
+    .and_then(|()| ensure_backend_supports_profile(profile, Some(profile_id)))
+    .and_then(|()| config_layer_stack.requirements().permission_profile.can_set(profile))
+    .is_ok()
 }
 
 /// Returns the path to the Codex configuration directory, which can be

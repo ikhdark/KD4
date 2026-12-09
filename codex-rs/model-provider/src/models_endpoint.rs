@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use codex_api::AgentIdentityTelemetry;
 use codex_api::ModelsClient;
 use codex_api::ModelsListResult;
 use codex_api::RequestTelemetry;
@@ -21,108 +20,71 @@ use codex_login::CodexAuth;
 use codex_login::collect_auth_env_telemetry;
 use codex_login::default_client::create_client_pool_with_headers;
 use codex_login::default_client::default_headers;
-use codex_model_provider_info::ModelProviderInfo;
 use codex_models_manager::manager::ModelsEndpointClient;
 use codex_models_manager::manager::ModelsEndpointFuture;
 use codex_models_manager::manager::ModelsFetchResult;
-use codex_otel::TelemetryAuthMode;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CoreResult;
-use codex_protocol::openai_models::ModelInfo;
 use codex_response_debug_context::extract_response_debug_context;
 use codex_response_debug_context::telemetry_transport_error_message;
 use http::HeaderMap;
 use http::header::IF_NONE_MATCH;
 use tokio::time::timeout;
 
-use crate::auth::agent_identity_telemetry;
-use crate::auth::resolve_catalog_provider_auth;
+use crate::auth::resolve_unscoped_provider_auth;
 
-// Command-backed auth retains its separately configured deadline. This bounds transport setup and HTTP only.
 const MODELS_NETWORK_TIMEOUT: Duration = Duration::from_secs(5);
 const MODELS_ENDPOINT: &str = "/models";
 
-/// Provider-owned OpenAI-compatible `/models` endpoint.
+/// Base of the service whose catalog and requests this account authority uses.
+/// Catalog snapshots are scoped to it, so a loopback catalog never serves ChatGPT.
+pub(crate) fn service_base_url(auth_manager: Option<&AuthManager>) -> &str {
+    auth_manager
+        .and_then(AuthManager::openai_base_url)
+        .unwrap_or(codex_model_provider_info::CHATGPT_CODEX_BASE_URL)
+}
+
+/// ChatGPT Codex catalog endpoint.
 #[derive(Debug)]
 pub(crate) struct OpenAiModelsEndpoint {
-    model_provider_id: String,
-    provider_info: ModelProviderInfo,
     auth_manager: Option<Arc<AuthManager>>,
     transport_builder: RouteAwareModelsTransportBuilder,
-    cache_identity_components: std::sync::OnceLock<crate::provider::ModelProviderCacheIdentity>,
 }
 
 impl OpenAiModelsEndpoint {
-    pub(crate) fn new(
-        model_provider_id: String,
-        provider_info: ModelProviderInfo,
-        auth_manager: Option<Arc<AuthManager>>,
-    ) -> Self {
+    pub(crate) fn new(auth_manager: Option<Arc<AuthManager>>) -> Self {
         Self {
-            model_provider_id,
-            provider_info,
             auth_manager,
             transport_builder: RouteAwareModelsTransportBuilder::default(),
-            cache_identity_components: std::sync::OnceLock::new(),
         }
     }
 
     pub(crate) fn current_cache_identity(&self) -> String {
-        self.cache_identity_for_auth_identity(crate::auth::provider_cache_auth_identity(
-            self.auth_manager.as_deref(),
-        ))
+        Self::cache_identity_for_auth_identity(
+            service_base_url(self.auth_manager.as_deref()),
+            crate::auth::provider_cache_auth_identity(self.auth_manager.as_deref()),
+        )
     }
 
-    fn cache_identity_for_auth_identity(
-        &self,
+    pub(crate) fn cache_identity_for_auth_identity(
+        service_base_url: &str,
         auth_identity: crate::auth::ProviderCacheAuthIdentity,
     ) -> String {
-        self.cache_identity_components
-            .get_or_init(|| crate::provider::ModelProviderCacheIdentity::new(
-                &self.model_provider_id,
-                &self.provider_info,
-            ))
-            .for_auth_identity(&self.provider_info, auth_identity)
-    }
-
-    async fn auth(&self) -> Option<CodexAuth> {
-        match self.auth_manager.as_ref() {
-            Some(auth_manager) => auth_manager.auth().await,
-            None => None,
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        // Do not confer Lite capability on snapshots cached before discovery verified it.
+        hash.update(b"CODEX_MODELS_CACHE_CHATGPT_RESPONSES_LITE_V3\0");
+        hash.update(service_base_url.as_bytes());
+        hash.update([0]);
+        hash.update(auth_identity.account_scope_digest.as_bytes());
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = hash.finalize();
+        let mut identity = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            identity.push(char::from(HEX[usize::from(byte >> 4)]));
+            identity.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
-    }
-
-    async fn uses_codex_backend(&self) -> bool {
-        self.auth()
-            .await
-            .as_ref()
-            .is_some_and(CodexAuth::uses_codex_backend)
-    }
-
-    async fn list_models(
-        &self,
-        client_version: &str,
-        http_client_factory: HttpClientFactory,
-    ) -> CoreResult<(Vec<ModelInfo>, Option<String>)> {
-        match self
-            .list_models_conditional(client_version, http_client_factory, None)
-            .await?
-        {
-            ModelsFetchResult::Modified { models, etag } => Ok((models, etag)),
-            ModelsFetchResult::NotModified => Err(CodexErr::InvalidRequest(
-                "models endpoint returned 304 without an ETag validator".to_string(),
-            )),
-        }
-    }
-
-    async fn list_models_conditional(
-        &self,
-        client_version: &str,
-        http_client_factory: HttpClientFactory,
-        etag: Option<&str>,
-    ) -> CoreResult<ModelsFetchResult> {
-        self.list_models_for_identity(client_version, http_client_factory, etag, None)
-            .await
+        identity
     }
 
     async fn list_models_for_identity(
@@ -130,7 +92,7 @@ impl OpenAiModelsEndpoint {
         client_version: &str,
         http_client_factory: HttpClientFactory,
         etag: Option<&str>,
-        expected_identity: Option<&str>,
+        expected_identity: &str,
     ) -> CoreResult<ModelsFetchResult> {
         let _timer =
             codex_otel::start_global_timer("codex.remote_models.fetch_update.duration_ms", &[]);
@@ -143,38 +105,29 @@ impl OpenAiModelsEndpoint {
                 })?,
             );
         }
-        let (auth, api_auth) = resolve_catalog_provider_auth(
-            &self.provider_info,
-            self.auth_manager.as_ref(),
-            expected_identity.is_some(),
-        )
-        .await?;
-        let request_identity = self.cache_identity_for_auth_identity(
+        let (auth, api_auth) = resolve_unscoped_provider_auth(self.auth_manager.as_ref()).await?;
+        let request_identity = Self::cache_identity_for_auth_identity(
+            service_base_url(self.auth_manager.as_deref()),
             crate::auth::provider_cache_auth_identity_for_auth(
                 auth.as_ref(),
                 self.auth_manager.as_deref(),
             ),
         );
-        if expected_identity.is_some_and(|expected| expected != request_identity) {
+        if expected_identity != request_identity {
             return Err(CodexErr::InvalidRequest(
                 "model catalog authentication changed before dispatch".into(),
             ));
         }
         let auth_mode = auth.as_ref().map(CodexAuth::auth_mode);
-        let api_provider = crate::provider::request_api_provider(&self.provider_info, auth_mode)?;
+        let api_provider = crate::provider::request_api_provider(self.auth_manager.as_deref())?;
         let request_url =
             ModelsClient::<ReqwestTransport>::request_url(&api_provider, client_version);
         let auth_telemetry = auth_header_telemetry(api_auth.as_ref());
-        let agent_identity_telemetry = if let Some(CodexAuth::AgentIdentity(auth)) = auth.as_ref() {
-            Some(agent_identity_telemetry(auth))
-        } else {
-            None
-        };
+
         let request_telemetry: Arc<dyn RequestTelemetry> = Arc::new(ModelsRequestTelemetry {
-            auth_mode: auth_mode.map(|mode| TelemetryAuthMode::from(mode).to_string()),
+            auth_mode: auth_mode.map(|_| "Chatgpt".to_string()),
             auth_header_attached: auth_telemetry.attached,
             auth_header_name: auth_telemetry.name,
-            agent_identity_telemetry,
             auth_env: self.auth_env(),
         });
         timeout(MODELS_NETWORK_TIMEOUT, async {
@@ -207,52 +160,20 @@ impl OpenAiModelsEndpoint {
     }
 
     fn auth_env(&self) -> AuthEnvTelemetry {
-        let codex_api_key_env_enabled = self
-            .auth_manager
-            .as_ref()
-            .is_some_and(|auth_manager| auth_manager.codex_api_key_env_enabled());
-        collect_auth_env_telemetry(&self.provider_info, codex_api_key_env_enabled)
+        collect_auth_env_telemetry()
     }
 }
 
 impl ModelsEndpointClient for OpenAiModelsEndpoint {
-    fn has_authoritative_catalog(&self) -> bool {
-        self.provider_info.kind == codex_model_provider_info::ProviderKind::Custom
+    fn prepare_auth(&self) -> ModelsEndpointFuture<'_, CoreResult<()>> {
+        Box::pin(async move {
+            if self.auth_manager.as_ref().is_none_or(|manager| !manager.has_auth()) {
+                resolve_unscoped_provider_auth(self.auth_manager.as_ref()).await?;
+            }
+            Ok(())
+        })
     }
 
-    fn has_command_auth(&self) -> bool {
-        self.provider_info.has_command_auth()
-    }
-
-    fn uses_codex_backend(&self) -> ModelsEndpointFuture<'_, bool> {
-        Box::pin(OpenAiModelsEndpoint::uses_codex_backend(self))
-    }
-
-    fn list_models<'a>(
-        &'a self,
-        client_version: &'a str,
-        http_client_factory: HttpClientFactory,
-    ) -> ModelsEndpointFuture<'a, CoreResult<(Vec<ModelInfo>, Option<String>)>> {
-        Box::pin(OpenAiModelsEndpoint::list_models(
-            self,
-            client_version,
-            http_client_factory,
-        ))
-    }
-
-    fn list_models_conditional<'a>(
-        &'a self,
-        client_version: &'a str,
-        http_client_factory: HttpClientFactory,
-        etag: Option<&'a str>,
-    ) -> ModelsEndpointFuture<'a, CoreResult<ModelsFetchResult>> {
-        Box::pin(OpenAiModelsEndpoint::list_models_conditional(
-            self,
-            client_version,
-            http_client_factory,
-            etag,
-        ))
-    }
     fn list_models_for_identity<'a>(
         &'a self,
         client_version: &'a str,
@@ -265,14 +186,14 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
             client_version,
             http_client_factory,
             etag,
-            Some(expected_identity),
+            expected_identity,
         ))
     }
 }
 
 #[derive(Debug, Default)]
 struct RouteAwareModelsTransportBuilder {
-    pool: Mutex<Option<(HttpClientFactory, HeaderMap, bool, RouteAwareClientPool)>>,
+    pool: Mutex<Option<(HttpClientFactory, HeaderMap, RouteAwareClientPool)>>,
 }
 
 impl RouteAwareModelsTransportBuilder {
@@ -280,7 +201,6 @@ impl RouteAwareModelsTransportBuilder {
         self.pool_for_defaults(
             factory,
             default_headers(),
-            std::env::var("CODEX_SANDBOX").as_deref() == Ok("seatbelt"),
         )
     }
 
@@ -288,16 +208,14 @@ impl RouteAwareModelsTransportBuilder {
         &self,
         factory: HttpClientFactory,
         headers: HeaderMap,
-        sandboxed: bool,
     ) -> RouteAwareClientPool {
         let mut cached = self
             .pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((previous, previous_headers, previous_sandboxed, pool)) = cached.as_ref()
+        if let Some((previous, previous_headers, pool)) = cached.as_ref()
             && previous == &factory
             && previous_headers == &headers
-            && *previous_sandboxed == sandboxed
         {
             return pool.clone();
         }
@@ -306,12 +224,7 @@ impl RouteAwareModelsTransportBuilder {
             ClientRouteClass::Api,
             headers.clone(),
         );
-        let pool = if sandboxed {
-            pool.with_direct_routing()
-        } else {
-            pool
-        };
-        *cached = Some((factory, headers, sandboxed, pool.clone()));
+        *cached = Some((factory, headers, pool.clone()));
         pool
     }
 }
@@ -321,7 +234,6 @@ struct ModelsRequestTelemetry {
     auth_mode: Option<String>,
     auth_header_attached: bool,
     auth_header_name: Option<&'static str>,
-    agent_identity_telemetry: Option<AgentIdentityTelemetry>,
     auth_env: AuthEnvTelemetry,
 }
 
@@ -375,19 +287,12 @@ impl ModelsRequestTelemetry {
             endpoint = MODELS_ENDPOINT,
             auth.header_attached = self.auth_header_attached,
             auth.header_name = self.auth_header_name,
-            auth.env_openai_api_key_present = self.auth_env.openai_api_key_env_present,
-            auth.env_codex_api_key_present = self.auth_env.codex_api_key_env_present,
-            auth.env_codex_api_key_enabled = self.auth_env.codex_api_key_env_enabled,
-            auth.env_provider_key_name = self.auth_env.provider_env_key_name.as_deref(),
-            auth.env_provider_key_present = self.auth_env.provider_env_key_present,
             auth.env_refresh_token_url_override_present = self.auth_env.refresh_token_url_override_present,
             auth.request_id = response_debug.request_id.as_deref(),
             auth.cf_ray = response_debug.cf_ray.as_deref(),
             auth.error = response_debug.auth_error.as_deref(),
             auth.error_code = response_debug.auth_error_code.as_deref(),
             auth.mode = self.auth_mode.as_deref(),
-            auth.agent_id = self.agent_identity_telemetry.as_ref().map(|metadata| metadata.agent_id.as_str()),
-            auth.task_id = self.agent_identity_telemetry.as_ref().map(|metadata| metadata.task_id.as_str()),
         );
         tracing::event!(
             target: "codex_otel.trace_safe",
@@ -402,19 +307,12 @@ impl ModelsRequestTelemetry {
             endpoint = MODELS_ENDPOINT,
             auth.header_attached = self.auth_header_attached,
             auth.header_name = self.auth_header_name,
-            auth.env_openai_api_key_present = self.auth_env.openai_api_key_env_present,
-            auth.env_codex_api_key_present = self.auth_env.codex_api_key_env_present,
-            auth.env_codex_api_key_enabled = self.auth_env.codex_api_key_env_enabled,
-            auth.env_provider_key_name = self.auth_env.provider_env_key_name.as_deref(),
-            auth.env_provider_key_present = self.auth_env.provider_env_key_present,
             auth.env_refresh_token_url_override_present = self.auth_env.refresh_token_url_override_present,
             auth.request_id = response_debug.request_id.as_deref(),
             auth.cf_ray = response_debug.cf_ray.as_deref(),
             auth.error = response_debug.auth_error.as_deref(),
             auth.error_code = response_debug.auth_error_code.as_deref(),
             auth.mode = self.auth_mode.as_deref(),
-            auth.agent_id = self.agent_identity_telemetry.as_ref().map(|metadata| metadata.agent_id.as_str()),
-            auth.task_id = self.agent_identity_telemetry.as_ref().map(|metadata| metadata.task_id.as_str()),
         );
         emit_feedback_request_tags_with_auth_env(
             &FeedbackRequestTags {

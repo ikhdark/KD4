@@ -1,5 +1,4 @@
 use super::*;
-use codex_http_client::OutboundProxyPolicy;
 use codex_model_provider_info::CHATGPT_CODEX_BASE_URL;
 use codex_model_provider_info::ProviderKind;
 
@@ -7,7 +6,6 @@ fn delivery_projection(request: Option<&ResponsesApiRequest>, lite: bool) -> ser
     let clock = ModelAttemptClock {
         started: Instant::now(),
         started_at_us: 0,
-        provider_event_at_transport: false,
         websocket_first_message_seen: Arc::default(),
         offsets: Arc::default(),
     };
@@ -54,10 +52,9 @@ async fn cache_comparison_wire_contract() {
             SessionSource::Exec,
             "cache-comparison-test".to_owned(),
             None,
-            false,
             None,
             None,
-            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+            HttpClientFactory::new(),
         );
         model.use_responses_lite = lite;
         let mut setup = client.current_client_setup().await.unwrap();

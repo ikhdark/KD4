@@ -6,10 +6,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 use super::RequestOrigin;
-use super::OutboundProxyRoute;
 use super::RouteFailureClass;
 use super::SystemProxyDecision;
-use super::validate_native_proxy_url;
+use super::native_proxy_decision;
 use system_configuration::core_foundation::array::CFArray;
 use system_configuration::core_foundation::array::CFArrayRef;
 use system_configuration::core_foundation::base::CFEqual;
@@ -86,7 +85,7 @@ unsafe extern "C" {
 
 pub(super) fn resolve(
     request_url: &str,
-    origin: &RequestOrigin,
+    _origin: &RequestOrigin,
     is_cancelled: &dyn Fn() -> bool,
 ) -> SystemProxyDecision {
     if is_cancelled() {
@@ -110,7 +109,7 @@ pub(super) fn resolve(
         };
     };
 
-    proxy_array_decision(&proxies, &target_url, origin, is_cancelled)
+    proxy_array_decision(&proxies, &target_url, is_cancelled, true)
 }
 
 fn system_proxy_settings() -> Option<CFDictionary<CFString, CFType>> {
@@ -138,69 +137,32 @@ fn copy_proxies_for_url(
 fn proxy_array_decision(
     proxies: &ProxyArray,
     target_url: &CFURL,
-    origin: &RequestOrigin,
     is_cancelled: &dyn Fn() -> bool,
+    allow_pac: bool,
 ) -> SystemProxyDecision {
-    proxy_entries_decision(
-        proxies
-            .into_iter()
-            .take_while(|_| !is_cancelled())
-            .map(|proxy| proxy_entry_decision(&proxy, target_url, origin, is_cancelled)),
-    )
-}
-
-fn proxy_entries_decision(
-    entries: impl IntoIterator<Item = ProxyEntryDecision>,
-) -> SystemProxyDecision {
-    let mut saw_unsupported = false;
-    let mut failure = None;
-    let mut routes = Vec::new();
-    for entry in entries {
-        match entry {
-            ProxyEntryDecision::Direct => routes.push(OutboundProxyRoute::Direct),
-            ProxyEntryDecision::Proxy { url } => routes.push(OutboundProxyRoute::Proxy { url, no_proxy: None }),
-            ProxyEntryDecision::Fallback(candidates) => routes.extend(candidates),
-            ProxyEntryDecision::UnsupportedScheme => saw_unsupported = true,
-            ProxyEntryDecision::Unavailable(reason) => {
-                if failure.is_none()
-                    || failure == Some(RouteFailureClass::ProxyResolutionUnavailable)
-                {
-                    failure = Some(reason);
-                }
-            }
-        }
+    if is_cancelled() {
+        return SystemProxyDecision::Unavailable { failure: RouteFailureClass::ConnectTimeout };
     }
-
-    if !routes.is_empty() {
-        return match routes.as_slice() {
-            [OutboundProxyRoute::Direct] => SystemProxyDecision::Direct,
-            [OutboundProxyRoute::Proxy { url, .. }] => SystemProxyDecision::Proxy { url: url.clone() },
-            _ => SystemProxyDecision::Fallback { routes },
-        };
-    }
-    if saw_unsupported {
-        SystemProxyDecision::Unavailable {
-            failure: RouteFailureClass::UnsupportedProxyScheme,
-        }
-    } else if let Some(failure) = failure {
-        SystemProxyDecision::Unavailable { failure }
-    } else {
-        SystemProxyDecision::Direct
+    match proxies.into_iter().next() {
+        Some(proxy) => proxy_entry_decision(&proxy, target_url, is_cancelled, allow_pac),
+        None => SystemProxyDecision::Unavailable {
+            failure: RouteFailureClass::ProxyResolutionUnavailable,
+        },
     }
 }
 
 fn proxy_entry_decision(
     proxy: &ProxyDictionary,
     target_url: &CFURL,
-    origin: &RequestOrigin,
     is_cancelled: &dyn Fn() -> bool,
-) -> ProxyEntryDecision {
+    allow_pac: bool,
+) -> SystemProxyDecision {
     let Some(proxy_type) = cf_string_value(proxy, unsafe { kCFProxyTypeKey }) else {
-        return ProxyEntryDecision::Unavailable(RouteFailureClass::ProxyResolutionUnavailable);
+        return SystemProxyDecision::Unavailable { failure: RouteFailureClass::ProxyResolutionUnavailable };
     };
 
     if cf_string_equals(&proxy_type, unsafe { kCFProxyTypeNone }) {
-        return ProxyEntryDecision::Direct;
+        return SystemProxyDecision::Direct;
     }
 
     if cf_string_equals(&proxy_type, unsafe { kCFProxyTypeHTTP }) {
@@ -214,28 +176,27 @@ fn proxy_entry_decision(
     }
 
     if cf_string_equals(&proxy_type, unsafe { kCFProxyTypeSOCKS }) {
-        return ProxyEntryDecision::UnsupportedScheme;
+        return SystemProxyDecision::Unavailable { failure: RouteFailureClass::UnsupportedProxyScheme };
     }
 
-    if cf_string_equals(&proxy_type, unsafe { kCFProxyTypeAutoConfigurationURL }) {
+    if allow_pac && cf_string_equals(&proxy_type, unsafe { kCFProxyTypeAutoConfigurationURL }) {
         let Some(pac_url) = cf_url_value(proxy, unsafe { kCFProxyAutoConfigurationURLKey }) else {
-            return ProxyEntryDecision::Unavailable(RouteFailureClass::ProxyResolutionUnavailable);
+            return SystemProxyDecision::Unavailable { failure: RouteFailureClass::ProxyResolutionUnavailable };
         };
         return pac_decision(
             execute_pac_url(&pac_url, target_url, is_cancelled),
             target_url,
-            origin,
             is_cancelled,
         );
     }
 
-    if cf_string_equals(&proxy_type, unsafe {
+    if allow_pac && cf_string_equals(&proxy_type, unsafe {
         kCFProxyTypeAutoConfigurationJavaScript
     }) {
         let Some(script) =
             cf_string_value(proxy, unsafe { kCFProxyAutoConfigurationJavaScriptKey })
         else {
-            return ProxyEntryDecision::Unavailable(RouteFailureClass::ProxyResolutionUnavailable);
+            return SystemProxyDecision::Unavailable { failure: RouteFailureClass::ProxyResolutionUnavailable };
         };
         return pac_decision(
             execute_pac(is_cancelled, |callback, context| unsafe {
@@ -247,36 +208,21 @@ fn proxy_entry_decision(
                 )
             }),
             target_url,
-            origin,
             is_cancelled,
         );
     }
 
-    ProxyEntryDecision::Unavailable(RouteFailureClass::ProxyResolutionUnavailable)
+    SystemProxyDecision::Unavailable { failure: RouteFailureClass::ProxyResolutionUnavailable }
 }
 
 fn pac_decision(
     result: Result<ProxyArray, RouteFailureClass>,
     target_url: &CFURL,
-    origin: &RequestOrigin,
     is_cancelled: &dyn Fn() -> bool,
-) -> ProxyEntryDecision {
-    let proxies = match result {
-        Ok(proxies) => proxies,
-        Err(RouteFailureClass::UnsupportedProxyScheme) => {
-            return ProxyEntryDecision::UnsupportedScheme;
-        }
-        Err(failure) => return ProxyEntryDecision::Unavailable(failure),
-    };
-
-    match proxy_array_decision(&proxies, target_url, origin, is_cancelled) {
-        SystemProxyDecision::Direct => ProxyEntryDecision::Direct,
-        SystemProxyDecision::Proxy { url } => ProxyEntryDecision::Proxy { url },
-        SystemProxyDecision::Fallback { routes } => ProxyEntryDecision::Fallback(routes),
-        SystemProxyDecision::Unavailable {
-            failure: RouteFailureClass::UnsupportedProxyScheme,
-        } => ProxyEntryDecision::UnsupportedScheme,
-        SystemProxyDecision::Unavailable { failure } => ProxyEntryDecision::Unavailable(failure),
+) -> SystemProxyDecision {
+    match result {
+        Ok(proxies) => proxy_array_decision(&proxies, target_url, is_cancelled, false),
+        Err(failure) => SystemProxyDecision::Unavailable { failure },
     }
 }
 
@@ -360,12 +306,12 @@ struct PacRunLoopState {
     result: Option<Result<ProxyArray, RouteFailureClass>>,
 }
 
-fn concrete_proxy_entry(proxy: &ProxyDictionary, proxy_scheme: &str) -> ProxyEntryDecision {
+fn concrete_proxy_entry(proxy: &ProxyDictionary, proxy_scheme: &str) -> SystemProxyDecision {
     let Some(host) = cf_string_value(proxy, unsafe { kCFProxyHostNameKey })
         .map(|host| host.to_string())
         .filter(|host| !host.is_empty())
     else {
-        return ProxyEntryDecision::Unavailable(RouteFailureClass::ProxyResolutionUnavailable);
+        return SystemProxyDecision::Unavailable { failure: RouteFailureClass::ProxyResolutionUnavailable };
     };
 
     let host = bracket_ipv6_host(&host);
@@ -385,10 +331,7 @@ fn concrete_proxy_entry(proxy: &ProxyDictionary, proxy_scheme: &str) -> ProxyEnt
         String::new()
     };
     let url = format!("{proxy_scheme}://{userinfo}{authority}");
-    match validate_native_proxy_url(&url) {
-        Ok(_) => ProxyEntryDecision::Proxy { url },
-        Err(failure) => ProxyEntryDecision::Unavailable(failure),
-    }
+    native_proxy_decision(url)
 }
 
 fn encode_proxy_credential(value: &str) -> String {
@@ -459,12 +402,4 @@ fn cf_url(value: &str) -> Option<CFURL> {
     } else {
         Some(unsafe { CFURL::wrap_under_create_rule(url) })
     }
-}
-
-enum ProxyEntryDecision {
-    Direct,
-    Proxy { url: String },
-    Fallback(Vec<OutboundProxyRoute>),
-    UnsupportedScheme,
-    Unavailable(RouteFailureClass),
 }

@@ -1,21 +1,17 @@
-//! Shared retry and transport fallback decisions for Responses requests.
+//! Shared same-transport recovery for Responses requests.
 
 use std::time::Duration;
 
 use crate::client::ModelClientSession;
-use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::retry::backoff_with_cap;
-use crate::session::get_service_tier;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::turn_timing::retries::RetryAction;
 use crate::turn_timing::retries::RetryStreamFailure;
 use crate::turn_timing::retries::RetryStreamFailureClass;
 use crate::turn_timing::retries::RetryTrigger;
-use codex_features::Feature;
 use codex_http_client::RetryAfter;
 use codex_model_client::client_common::ResponseAttemptIdentity;
-use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::UsageLimitReachedError;
 use codex_protocol::error::WebsocketRecoveryReason;
@@ -50,7 +46,6 @@ const ACCOUNT_CHANGE_RELOAD_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ResponsesStreamRequest {
     Sampling,
-    LocalCompaction,
     RemoteCompactionV2,
 }
 
@@ -75,8 +70,8 @@ impl ResponsesRecoveryWait {
 
 /// Retry bookkeeping for one Responses stream loop.
 ///
-/// `retries` tracks the bounded generation replay budget. Pre-dispatch connection
-/// failures are tracked separately; interactive recovery shares one wait budget.
+/// Connection failures and safe request retries have separate budgets. All
+/// automatic recovery shares the same elapsed wait budget.
 #[derive(Debug)]
 pub(crate) struct ResponsesStreamRetryState<'a> {
     configured_retries: Option<u64>,
@@ -86,10 +81,6 @@ pub(crate) struct ResponsesStreamRetryState<'a> {
     connection_retry_delay: Duration,
     recovery_wait: &'a mut ResponsesRecoveryWait,
     account_wait_started: bool,
-    /// Whether this request already spent its one WebSocket reconnect on a
-    /// close that invited another connection. It also consumes `retries`:
-    /// reconnect and HTTPS fallback share the post-dispatch replay budget.
-    reconnected_after_close: bool,
     repaired_explicit_rejection: bool,
     failed_sampling_source: Option<ResponseAttemptIdentity>,
 }
@@ -104,7 +95,6 @@ impl<'a> ResponsesStreamRetryState<'a> {
             connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
             recovery_wait,
             account_wait_started: false,
-            reconnected_after_close: false,
             repaired_explicit_rejection: false,
             failed_sampling_source: None,
         }
@@ -142,7 +132,7 @@ impl<'a> ResponsesStreamRetryState<'a> {
             "bounded_connection_recovery": {"retry_limit": retry_limit,
                 "retries_reserved": self.connection_retries,
                 "retries_remaining": self.configured_retries.map(|limit| limit.saturating_sub(self.connection_retries))},
-            "network_recovery": {"retry_limit": if network_recovery_eligible(source, turn.provider.info()) {
+            "network_recovery": {"retry_limit": if network_recovery_eligible(source) {
                 "unlimited"
             } else { "not_applicable" }, "shares_connection_counter": true},
             "websocket_repair_used": self.repaired_explicit_rejection,
@@ -193,13 +183,25 @@ pub(crate) async fn handle_retryable_response_stream_error(
     request: ResponsesStreamRequest,
     cancellation_token: &CancellationToken,
 ) -> Result<(), CodexErr> {
-    let preconnect_failed = client_session.take_preconnect_failure_credit();
-    // Do not mutate the session-wide transport choice or announce another
-    // attempt after the turn owner has already cancelled this request.
+    // Cancellation must win before another recovery action is reserved.
     if cancellation_token.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }
-    if !should_retry_response_stream(&err) {
+    let preconnect_failed = client_session.take_preconnect_failure_credit();
+    let err = response_stream_failure(err, client_session.request_may_have_been_dispatched());
+    if matches!(err, CodexErr::ResponseDispatchOutcomeUnknown { .. }) {
+        warn!(
+            event.name = "codex.responses_replay_stopped",
+            turn_id = %turn_context.sub_id,
+            ?request,
+            trigger = ?retry_trigger(&err),
+            stream_failure = ?retry_stream_failure(&err),
+            "response outcome unknown after transport handoff; automatic replay stopped"
+        );
+        // Do not keep a socket whose previous response did not close cleanly.
+        client_session.replace_websocket_for_recovery();
+    }
+    if !err.is_retryable() {
         return Err(err);
     }
     let source = retry_state.failed_sampling_source.take();
@@ -213,7 +215,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
                 source.as_ref(), trigger, status, stream_failure, action, backoff,
             ),
             // Compaction has separate stream consumers and does not supply this receipt.
-            ResponsesStreamRequest::LocalCompaction | ResponsesStreamRequest::RemoteCompactionV2 =>
+            ResponsesStreamRequest::RemoteCompactionV2 =>
                 timing.record_retry_decision_with_stream_failure(
                     trigger, status, stream_failure, action, backoff,
                 ),
@@ -240,184 +242,18 @@ pub(crate) async fn handle_retryable_response_stream_error(
     )?;
 
     if let CodexErr::WebsocketRejected { reason, .. } = &err {
-        if err.requires_http_fallback() {
-            if !client_session.try_switch_fallback_transport(&turn_context.session_telemetry) {
-                return Err(err);
-            }
-            // This explicit refusal accepted no sampling. Preserve all replay/repair
-            // counters; HTTP failures still spend the existing bounded replay budget.
-            record_decision(&err, RetryAction::FallbackHttp,
-                Some(retry_after.map_or(Duration::ZERO, |advice| advice.remaining_delay())));
-            turn_context.turn_timing_state.record_model_fallback();
-            send_retry_notice_until(
-                sess.send_event(
-                    turn_context,
-                    EventMsg::Warning(WarningEvent {
-                        message: "Falling back from WebSockets to HTTPS transport after an early message-size rejection.".into(),
-                    }),
-                ),
-                Some(tokio::time::Instant::now()),
-                cancellation_token,
-            )
-            .await?;
-        } else {
-            if retry_state.repaired_explicit_rejection {
-                return Err(err);
-            }
-            retry_state.repaired_explicit_rejection = true;
-            record_decision(&err, RetryAction::WebsocketRepair,
-                Some(retry_after.map_or(Duration::ZERO, |advice| advice.remaining_delay())));
-            // Reconnect and replay full input in either case. A missing ID alone
-            // does not require abandoning the provider's same-turn affinity.
-            if *reason == WebsocketRecoveryReason::PreviousResponseNotFound {
-                client_session.replace_websocket_after_predecessor_eviction();
-            } else {
-                client_session.replace_websocket_for_recovery();
-            }
+        if retry_state.repaired_explicit_rejection {
+            return Err(err);
         }
-        retry_state.emit_budget(turn_context, request);
-        if let Some(advice) = retry_after {
-            wait_for_response_retry_deadline(
-                advice.deadline(),
-                wait_deadline,
-                true,
-                sess,
-                turn_context,
-                cancellation_token,
-            )
-            .await?;
-        }
-        return retry_state.check_retry_budget(cancellation_token);
-    }
-
-    // A server that closed mid-response with "connect again" is not a reason to
-    // abandon WebSockets for the session: rebuild the stream once first. Placed
-    // ahead of the fallback branch because that branch switches transport on the
-    // first stream-read failure, which would otherwise consume this case.
-    if retry_state.retries < max_retries && should_reconnect_after_close(&err, retry_state) {
-        retry_state.retries += 1;
-        retry_state.reconnected_after_close = true;
-        retry_state.emit_budget(turn_context, request);
-        let local_delay = reconnect_after_close_delay(&err, retry_state.retries);
-        let (retry_at, delay) = response_replay_deadline(local_delay, retry_after, wait_deadline);
-        record_decision(&err, RetryAction::Reconnect, Some(delay));
-        warn!(
-            turn_id = %turn_context.sub_id,
-            ?request,
-            ?delay,
-            error = ?retry_trigger(&err),
-            "provider closed the stream and invited a reconnect; rebuilding the websocket"
-        );
-        client_session.replace_websocket_for_recovery();
-        let prewarm_deadline = wait_deadline.map_or(retry_at, |limit| retry_at.min(limit));
-        if matches!(request, ResponsesStreamRequest::Sampling)
-            && tokio::time::Instant::now() < prewarm_deadline
-        {
-            // Preparation is optional too: state reads or preconnect setup must not
-            // delay dispatch or the retry owner's normal deadline handling.
-            tokio::select! {
-                biased;
-                result = wait_for_retry_deadline(prewarm_deadline, cancellation_token) => result?,
-                () = async {
-                    let metadata = turn_context.turn_metadata_state.to_responses_metadata(
-                        sess.installation_id.clone(),
-                        sess.current_window_id().await,
-                        CodexResponsesRequestKind::Turn,
-                    );
-                    // Only dispatch should publish a tier warning or update its dedup state.
-                    let service_tier = get_service_tier(
-                        sess.configured_service_tier().await,
-                        turn_context.config.features.enabled(Feature::FastMode),
-                        &turn_context.model_info,
-                    );
-                    if !cancellation_token.is_cancelled()
-                        && tokio::time::Instant::now() < prewarm_deadline
-                    {
-                        client_session
-                            .prewarm_websocket_during_backoff(
-                                &turn_context.model_info,
-                                service_tier,
-                                &turn_context.session_telemetry,
-                                &metadata,
-                            )
-                            .await;
-                    }
-                } => {}
-            }
-        }
-        send_retry_notice_until(
-            sess.notify_stream_error(
-                turn_context,
-                format!("Reconnecting... the server closed the stream (next retry in {delay:.1?}){}",
-                    retry_state.visible_budget(turn_context)),
-                err,
-            ),
-            Some(wait_deadline.map_or(retry_at, |deadline| deadline.min(retry_at))),
-            cancellation_token,
-        )
-        .await?;
-        wait_for_response_retry_deadline(
-            retry_at,
-            wait_deadline,
-            retry_after.is_some(),
-            sess,
-            turn_context,
-            cancellation_token,
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let wait_for_connection_recovery = should_wait_for_connection_recovery(
-        &err,
-        &turn_context.session_source,
-        turn_context.provider.info(),
-    );
-    let failed_upgrade = is_websocket_upgrade_failure(&err);
-    let pre_dispatch_failure = matches!(err, CodexErr::ConnectionFailed(_)) || failed_upgrade;
-    // The ordinary dial already ran immediately. Account for a matching failed
-    // speculative dial once, without inserting a backoff before transient
-    // recovery or granting another retry window after persistent failure.
-    if preconnect_failed && max_retries > 0 {
-        if pre_dispatch_failure {
-            retry_state.connection_retries = retry_state.connection_retries.saturating_add(1);
-        } else {
-            retry_state.retries = retry_state.retries.saturating_add(1);
-        }
-    }
-    // ConnectionFailed is pre-dispatch: try healthy HTTPS before spending a
-    // whole provider retry window on blocked upgrades. HTTP upgrade failures
-    // fall back after their separate connection budget, even when it is zero.
-    // A possibly accepted generation may fall back only while replay is allowed.
-    let fallback_due = matches!(err, CodexErr::ConnectionFailed(_))
-        || (failed_upgrade && retry_state.connection_retries >= max_retries)
-        || (matches!(err, CodexErr::ResponseStreamFailed(_)) && retry_state.retries < max_retries);
-    if fallback_due
-        && should_switch_fallback_transport(&err)
-        && client_session
-            .try_switch_fallback_transport_after_error(&turn_context.session_telemetry, &err)
-    {
-        record_decision(&err, RetryAction::FallbackHttp,
+        retry_state.repaired_explicit_rejection = true;
+        record_decision(&err, RetryAction::WebsocketRepair,
             Some(retry_after.map_or(Duration::ZERO, |advice| advice.remaining_delay())));
-        turn_context.turn_timing_state.record_model_fallback();
-        let message = if retry_stream_failure(&err)
-            .is_some_and(|failure| matches!(failure.class, RetryStreamFailureClass::IdleTimeout))
-        {
-            "Falling back from WebSockets to HTTPS transport: no model progress before the WebSocket idle timeout."
-                .into()
+        // This rejection proves the current generation was not accepted.
+        // Reconnect and send full input, preserving affinity only for eviction.
+        if *reason == WebsocketRecoveryReason::PreviousResponseNotFound {
+            client_session.replace_websocket_after_predecessor_eviction();
         } else {
-            format!("Falling back from WebSockets to HTTPS transport. Retry trigger: {:?}.", retry_trigger(&err))
-        };
-        send_retry_notice_until(
-            sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message })),
-            Some(tokio::time::Instant::now()),
-            cancellation_token,
-        )
-        .await?;
-        // A post-dispatch HTTPS replay spends the same budget as a reconnect.
-        // Proven pre-dispatch connection recovery does not spend that budget.
-        if !pre_dispatch_failure {
-            retry_state.retries += 1;
+            client_session.replace_websocket_for_recovery();
         }
         retry_state.emit_budget(turn_context, request);
         if let Some(advice) = retry_after {
@@ -432,6 +268,15 @@ pub(crate) async fn handle_retryable_response_stream_error(
             .await?;
         }
         return retry_state.check_retry_budget(cancellation_token);
+    }
+
+    let wait_for_connection_recovery =
+        should_wait_for_connection_recovery(&err, &turn_context.session_source);
+    let pre_dispatch_connection_failure = matches!(err, CodexErr::ConnectionFailed(_))
+        || is_websocket_upgrade_failure(&err);
+    // A matching failed speculative dial already spent a connection attempt.
+    if preconnect_failed && max_retries > 0 && pre_dispatch_connection_failure {
+        retry_state.connection_retries = retry_state.connection_retries.saturating_add(1);
     }
 
     if wait_for_connection_recovery {
@@ -476,16 +321,12 @@ pub(crate) async fn handle_retryable_response_stream_error(
         )
         .await?;
         retry_state.connection_retry_delay = next_connection_retry_delay(nominal_retry_delay);
-        // This branch only handles proven pre-dispatch connection failures. An HTTP-only
-        // outage must not pin this same request to HTTP forever after WebSockets recover.
-        // Keep ordinary post-dispatch retries sticky and preserve the shared cooldown.
-        client_session.refresh_transport_after_cooldown();
         return Ok(());
     }
 
-    // Failed connections and HTTP upgrades never dispatched response.create.
-    // They cannot consume the later accepted generation's replay budget.
-    let retries = if pre_dispatch_failure {
+    // Failed connections and upgrades never dispatched response.create and
+    // use only the connection retry budget.
+    let retries = if pre_dispatch_connection_failure {
         &mut retry_state.connection_retries
     } else {
         &mut retry_state.retries
@@ -496,7 +337,12 @@ pub(crate) async fn handle_retryable_response_stream_error(
         retry_state.emit_budget(turn_context, request);
         let local_delay = response_stream_retry_delay(&err, retry_count);
         let (retry_at, delay) = response_replay_deadline(local_delay, retry_after, wait_deadline);
-        record_decision(&err, RetryAction::Replay, Some(delay));
+        let action = if pre_dispatch_connection_failure {
+            RetryAction::Reconnect
+        } else {
+            RetryAction::Replay
+        };
+        record_decision(&err, action, Some(delay));
         log_retry(request, turn_context, &err, retry_count, max_retries, delay);
 
         // Surface retry information from the first attempt so a reconnect never looks frozen.
@@ -532,21 +378,6 @@ pub(crate) async fn handle_retryable_response_stream_error(
     Err(err)
 }
 
-/// Decides whether a mid-response close should rebuild the WebSocket instead of
-/// abandoning the transport for the rest of the session.
-///
-/// Applies once per request, and only to a close whose code invites another
-/// connection. Recovery backs off so a restarting or overloaded backend has
-/// time to recover, while a normal or going-away close redials on the shorter
-/// connection cadence ([`reconnect_after_close_delay`]); a second close of the
-/// same request falls through to the ordinary fallback path. A close code that rejects the request (policy,
-/// protocol, payload) is never reconnected, since a new socket would only repeat
-/// the rejection.
-fn should_reconnect_after_close(err: &CodexErr, state: &ResponsesStreamRetryState<'_>) -> bool {
-    !state.reconnected_after_close
-        && matches!(err, CodexErr::ResponseStreamFailed(failed) if failed.reconnectable_close)
-}
-
 /// Decides whether a failed stream should wait for the network instead of
 /// spending the bounded provider retry budget.
 ///
@@ -554,27 +385,22 @@ fn should_reconnect_after_close(err: &CodexErr, state: &ResponsesStreamRetryStat
 /// transport, so an outage that outlasts its smaller budget would fail the turn
 /// even though the next sampling request would wait for the network anyway.
 /// Restricted to user-facing sessions: internal sessions must fail fast for
-/// their callers, and Amazon Bedrock reports unrelated failures through the
-/// same error class.
+/// their callers.
 ///
-/// Post-dispatch silence is not evidence of an offline connection: the provider
-/// may already be generating. It must consume the bounded retry budget rather
-/// than regenerating indefinitely under the offline wait policy.
+/// Post-dispatch silence is not evidence of an offline connection; it never
+/// enters this recovery policy.
 fn should_wait_for_connection_recovery(
     err: &CodexErr,
     session_source: &SessionSource,
-    provider: &ModelProviderInfo,
 ) -> bool {
-    let recoverable_stall = matches!(err, CodexErr::ConnectionFailed(_));
-    recoverable_stall && network_recovery_eligible(session_source, provider)
+    matches!(err, CodexErr::ConnectionFailed(_)) && network_recovery_eligible(session_source)
 }
 
-fn network_recovery_eligible(session_source: &SessionSource, provider: &ModelProviderInfo) -> bool {
+fn network_recovery_eligible(session_source: &SessionSource) -> bool {
     matches!(
-            session_source,
-            SessionSource::Cli | SessionSource::VSCode | SessionSource::Mcp
-        )
-        && !provider.is_amazon_bedrock()
+        session_source,
+        SessionSource::Cli | SessionSource::VSCode | SessionSource::Mcp
+    )
 }
 
 fn next_connection_retry_delay(delay: Duration) -> Duration {
@@ -784,18 +610,6 @@ fn retry_wait_budget_error(reason: &str) -> CodexErr {
     }
 }
 
-/// Context retirement may recover an ordinary compaction failure, not a deliberate
-/// stop that handed retry/model choice back to the user.
-pub(crate) fn is_retry_wait_budget_exhausted(error: &CodexErr) -> bool {
-    match error {
-        CodexErr::TerminalResponse { source, .. } => is_retry_wait_budget_exhausted(source),
-        CodexErr::ProviderFailure { code, .. } => {
-            code.as_deref() == Some(INTERACTIVE_RETRY_BUDGET_ERROR_CODE)
-        }
-        _ => false,
-    }
-}
-
 fn check_retry_wait_budget(
     retry_at: tokio::time::Instant,
     wait_deadline: Option<tokio::time::Instant>,
@@ -815,32 +629,6 @@ fn check_retry_wait_budget(
         )));
     }
     Ok(())
-}
-
-/// A compaction fallback is still a provider retry, not permission to ignore its delay.
-pub(crate) async fn wait_for_response_retry_after(
-    error: &CodexErr,
-    sess: &Session,
-    turn_context: &TurnContext,
-    recovery_wait: &mut ResponsesRecoveryWait,
-    cancellation_token: &CancellationToken,
-) -> Result<(), CodexErr> {
-    if cancellation_token.is_cancelled() {
-        return Err(CodexErr::TurnAborted);
-    }
-    let wait_deadline = recovery_wait.interactive_deadline(&turn_context.session_source);
-    let Some(advice) = error.retry_after() else {
-        return check_retry_wait_budget(tokio::time::Instant::now(), wait_deadline, false);
-    };
-    wait_for_response_retry_deadline(
-        advice.deadline(),
-        wait_deadline,
-        true,
-        sess,
-        turn_context,
-        cancellation_token,
-    )
-    .await
 }
 
 async fn wait_for_response_retry_deadline(
@@ -891,8 +679,8 @@ async fn send_retry_notice_until(
         biased;
         _ = cancellation_token.cancelled() => Err(CodexErr::TurnAborted),
         () = notice => Ok(()),
-        // Poll the notice once even on immediate fallback. If it cannot be
-        // delivered now, it must not hold retry admission.
+        // Poll the notice once even when retry is immediate, but do not hold
+        // retry admission if it cannot be delivered now.
         _ = async {
             match cutoff {
                 Some(cutoff) if cutoff > tokio::time::Instant::now() => {
@@ -929,22 +717,24 @@ async fn wait_for_retry_deadline(
     }
 }
 
-fn should_retry_response_stream(err: &CodexErr) -> bool {
-    err.is_retryable()
-        && !matches!(
-            err,
-            CodexErr::UnexpectedStatus(error) if error.status == StatusCode::UNAUTHORIZED
+/// Keep the original diagnostic while preventing any caller from replaying a
+/// request whose outcome is unknown. Only positive before-send or provider
+/// rejection evidence can override the model client's conservative send flag.
+pub(crate) fn response_stream_failure(err: CodexErr, may_have_dispatched: bool) -> CodexErr {
+    if !may_have_dispatched
+        || matches!(
+            &err,
+            CodexErr::TurnAborted
+                | CodexErr::Interrupted
+                | CodexErr::TerminalResponse { .. }
+                | CodexErr::IncompleteResponse(_)
+                | CodexErr::ResponseDispatchOutcomeUnknown { .. }
+                | CodexErr::WebsocketRejected { .. }
         )
-}
-
-fn should_switch_fallback_transport(err: &CodexErr) -> bool {
-    match err {
-        CodexErr::RequestTimeout
-        | CodexErr::ConnectionFailed(_)
-        | CodexErr::ResponseStreamFailed(_) => true,
-        CodexErr::UnexpectedStatus(error) => error.status.is_server_error(),
-        _ => false,
+    {
+        return err;
     }
+    CodexErr::ResponseDispatchOutcomeUnknown { source: Box::new(err) }
 }
 
 /// Only connect_websocket attaches a ws(s) URL to an HTTP status error.
@@ -955,7 +745,7 @@ fn is_websocket_upgrade_failure(err: &CodexErr) -> bool {
     matches!(
         err,
         CodexErr::UnexpectedStatus(error)
-            if error.status.is_server_error()
+            if (error.status.is_server_error() || error.status == StatusCode::TOO_MANY_REQUESTS)
                 && error.url.as_deref().is_some_and(|url| {
                     url.starts_with("ws://") || url.starts_with("wss://")
                 })
@@ -992,13 +782,9 @@ fn response_replay_deadline(
 }
 
 fn response_stream_retry_delay(err: &CodexErr, retry_count: u64) -> Duration {
-    if is_server_busy(err)
-        || matches!(err, CodexErr::ResponseStreamFailed(failed) if failed.reconnectable_close)
-    {
-        // Reuse the shared jitter implementation so simultaneous agents do not
-        // retry in lockstep after capacity rejection or a server restart. A
-        // close is not proof that a replacement backend is ready to accept work.
-        // No new retry loop or independent budget is added.
+    if is_server_busy(err) {
+        // Reuse shared jitter so simultaneous agents do not retry in lockstep
+        // after a proven capacity rejection.
         return codex_client::capped_backoff(
             INITIAL_CAPACITY_RETRY_DELAY,
             retry_count,
@@ -1006,27 +792,6 @@ fn response_stream_retry_delay(err: &CodexErr, retry_count: u64) -> Duration {
         );
     }
     backoff_with_cap(retry_count, MAX_RESPONSE_STREAM_RETRY_DELAY)
-}
-
-/// Delay before the single reconnect after a close that invites another
-/// connection. A normal (1000) or going-away (1001) close ends one socket,
-/// not the service, so the new socket is dialed on the jittered connection
-/// cadence instead of the capacity backoff. Restart and try-again-later closes
-/// (1012/1013) keep the capacity backoff. Server advice is applied afterward
-/// as a minimum wait.
-fn reconnect_after_close_delay(err: &CodexErr, retry_count: u64) -> Duration {
-    if matches!(
-        err,
-        CodexErr::ResponseStreamFailed(failed)
-            if failed.reconnectable_close && matches!(failed.close_code, Some(1000 | 1001))
-    ) {
-        return codex_client::capped_backoff(
-            INITIAL_CONNECTION_RETRY_DELAY,
-            1,
-            MAX_CONNECTION_RETRY_DELAY,
-        );
-    }
-    response_stream_retry_delay(err, retry_count)
 }
 
 fn log_retry(
@@ -1045,15 +810,6 @@ fn log_retry(
                 "stream disconnected - retrying sampling request ({retries}/{max_retries} in {delay:?})...",
             );
         }
-        ResponsesStreamRequest::LocalCompaction => {
-            warn!(
-                turn_id = %turn_context.sub_id,
-                retries,
-                max_retries,
-                compact_error = ?retry_trigger(err),
-                "local compaction stream failed; retrying request after delay"
-            );
-        }
         ResponsesStreamRequest::RemoteCompactionV2 => {
             warn!(
                 turn_id = %turn_context.sub_id,
@@ -1070,7 +826,8 @@ fn log_retry(
 /// never copied into retry diagnostics, even when they contain unrecognized credentials.
 pub(crate) fn retry_trigger(err: &CodexErr) -> RetryTrigger {
     match err {
-        CodexErr::TerminalResponse { source, .. } => retry_trigger(source),
+        CodexErr::TerminalResponse { source, .. }
+        | CodexErr::ResponseDispatchOutcomeUnknown { source } => retry_trigger(source),
         CodexErr::ConnectionFailed(_) | CodexErr::PreDispatchRetryExhausted(_) => RetryTrigger::Connection,
         CodexErr::UnexpectedStatus(_)
         | CodexErr::RegionRestricted(_)
@@ -1089,7 +846,8 @@ pub(crate) fn retry_trigger(err: &CodexErr) -> RetryTrigger {
 /// booleans and the numeric close code are copied, never messages or ids.
 fn retry_stream_failure(err: &CodexErr) -> Option<RetryStreamFailure> {
     let (class, close_code, reconnectable_close) = match err {
-        CodexErr::TerminalResponse { source, .. } => return retry_stream_failure(source),
+        CodexErr::TerminalResponse { source, .. }
+        | CodexErr::ResponseDispatchOutcomeUnknown { source } => return retry_stream_failure(source),
         CodexErr::ResponseStreamFailed(failed) => (
             if failed.idle_timeout {
                 RetryStreamFailureClass::IdleTimeout

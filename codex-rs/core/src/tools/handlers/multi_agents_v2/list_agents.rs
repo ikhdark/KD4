@@ -76,24 +76,6 @@ impl Handler {
             .await
             .map_err(collab_spawn_error)?;
         let coordinator = session.services.agent_control.task_coordinator();
-        if coordinator.store().is_none() {
-            coordinator
-                .initialize_for_workspace_coordination(
-                    session.services.state_db.clone(),
-                    turn.config.sqlite_home.clone(),
-                    turn.config.model_provider_id.clone(),
-                    session.services.agent_control.session_id().to_string(),
-                    turn.config.ephemeral,
-                )
-                .await
-                .map_err(|error| {
-                    task_store_context_error(
-                        "list_agents",
-                        "list_agents: durable typed-task state could not initialize",
-                        error,
-                    )
-                })?;
-        }
         let resolved_prefix = args
             .path_prefix
             .as_deref()
@@ -299,7 +281,7 @@ impl ListAgentsResult {
                 agent.last_task_message = None;
             }
             let failure = self.task_text_recovery.take().unwrap_or_default();
-            self.task_text_recovery = Some(format!("Call the advertised list_agents entrypoint with compact:false, status_only:false, and no since_revision to retrieve current task messages and reports that fit inline. Use completed_report_recovery for the exact omitted report snapshot. A changed/unknown revision returns a replacement snapshot for the requested view; unchanged:true preserves the prior visible snapshot, including its failures. Hidden report recovery can change independently.{failure}"));
+            self.task_text_recovery = Some(format!("Call the advertised agent_team/list entrypoint with compact:false, status_only:false, and no since_revision to retrieve current task messages and reports that fit inline. Use completed_report_recovery for the exact omitted report snapshot. A changed/unknown revision returns a replacement snapshot for the requested view; unchanged:true preserves the prior visible snapshot, including its failures. Hidden report recovery can change independently.{failure}"));
         }
         // Hash only the delivered view. Omitted report bytes have their own
         // canonical recovery identity, which is returned even on unchanged

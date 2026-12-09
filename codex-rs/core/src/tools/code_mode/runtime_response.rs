@@ -533,7 +533,7 @@ pub(super) fn failed_code_mode_cell_item(
     // event's Vec so live and replayed full history serialize identically.
     // In-progress cells still have unknown content.
     let content_items = match status {
-        DynamicToolCallStatus::InProgress => None,
+        DynamicToolCallStatus::InProgress | DynamicToolCallStatus::Cancelled | DynamicToolCallStatus::Unknown => None,
         DynamicToolCallStatus::Completed | DynamicToolCallStatus::Failed => Some(Vec::new()),
     };
     Some(DynamicToolCallItem {
@@ -546,7 +546,7 @@ pub(super) fn failed_code_mode_cell_item(
             "state": state,
         }),
         success: match status {
-            DynamicToolCallStatus::InProgress => None,
+            DynamicToolCallStatus::InProgress | DynamicToolCallStatus::Cancelled | DynamicToolCallStatus::Unknown => None,
             DynamicToolCallStatus::Completed => Some(true),
             DynamicToolCallStatus::Failed => Some(false),
         },

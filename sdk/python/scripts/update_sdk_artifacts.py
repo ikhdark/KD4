@@ -1764,39 +1764,8 @@ def _model_arg_lines(fields: list[PublicFieldSpec], *, indent: str = "          
                 f'{indent}**({{"service_tier": service_tier}} if service_tier is not UNSET else {{}}),'
             )
             continue
-        arg = field.py_name
-        if field.wire_name == "sandbox":
-            arg = "_sandbox_mode(sandbox)"
-        elif field.wire_name == "sandbox_policy":
-            arg = "_sandbox_policy(sandbox)"
-        lines.append(f"{indent}{field.wire_name}={arg},")
+        lines.append(f"{indent}{field.wire_name}={field.py_name},")
     return lines
-
-
-def _replace_public_sandbox_field(
-    fields: list[PublicFieldSpec], *, wire_name: str
-) -> list[PublicFieldSpec]:
-    """Expose stable wire sandbox settings through one public enum parameter."""
-    public_fields: list[PublicFieldSpec] = []
-    replaced = False
-    for field in fields:
-        if field.wire_name != wire_name:
-            public_fields.append(field)
-            continue
-        if replaced:
-            raise RuntimeError(f"Found more than one generated sandbox field named {wire_name}")
-        public_fields.append(
-            PublicFieldSpec(
-                wire_name=wire_name,
-                py_name="sandbox",
-                annotation="Sandbox | None",
-                required=False,
-            )
-        )
-        replaced = True
-    if not replaced:
-        raise RuntimeError(f"Could not find generated sandbox field named {wire_name}")
-    return public_fields
 
 
 def _replace_generated_block(source: str, block_name: str, body: str) -> str:
@@ -2057,34 +2026,31 @@ def generate_public_api_flat_methods() -> None:
 
 
 def _render_public_api_flat_methods(public_api_path: Path, module: types.ModuleType) -> None:
-    approval_fields = {"approval_policy"}
+    # Keep retired selection formats out of public wrappers, even with older schemas.
+    settings_fields = {"approval_policy", "permission_profile", "sandbox", "sandbox_policy"}
     thread_start_fields = _load_public_fields(
         module,
         "ThreadStartParams",
-        exclude=approval_fields,
+        exclude=settings_fields,
     )
-    thread_start_fields = _replace_public_sandbox_field(thread_start_fields, wire_name="sandbox")
     thread_list_fields = _load_public_fields(module, "ThreadListParams")
     thread_resume_fields = _load_public_fields(
         module,
         "ThreadResumeParams",
-        exclude={"thread_id", *approval_fields},
+        exclude={"thread_id", *settings_fields},
     )
-    thread_resume_fields = _replace_public_sandbox_field(thread_resume_fields, wire_name="sandbox")
     thread_fork_fields = _load_public_fields(
         module,
         "ThreadForkParams",
-        exclude={"thread_id", *approval_fields},
+        exclude={"thread_id", *settings_fields},
     )
-    thread_fork_fields = _replace_public_sandbox_field(thread_fork_fields, wire_name="sandbox")
     turn_start_fields = _load_public_fields(
         module,
         "TurnStartParams",
         # Keep the wire model current without exposing this app-server field
         # through the ergonomic Python API yet.
-        exclude={"thread_id", "input", "client_user_message_id", *approval_fields},
+        exclude={"thread_id", "input", "client_user_message_id", *settings_fields},
     )
-    turn_start_fields = _replace_public_sandbox_field(turn_start_fields, wire_name="sandbox_policy")
 
     source = public_api_path.read_text()
     source = _replace_generated_block(

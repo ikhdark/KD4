@@ -27,10 +27,6 @@ pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
     timeout: Duration,
 ) -> anyhow::Result<T> {
     anyhow::ensure!(
-        auth.uses_codex_backend(),
-        "ChatGPT backend requests require Codex backend auth"
-    );
-    anyhow::ensure!(
         auth.get_account_id().is_some(),
         "ChatGPT account ID not available, please re-run `codex login`"
     );

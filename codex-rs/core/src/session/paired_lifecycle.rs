@@ -1,8 +1,11 @@
-//! Publication custody for compaction items and session/subagent start hooks.
+//! Publication custody for compaction, collaboration waits, and start hooks.
 //! This tracks the live stream, not hook execution or replacement-history commits.
 
 use super::*;
+use codex_protocol::items::CollabAgentToolCallItem;
+use codex_protocol::items::CollabAgentToolCallStatus;
 use codex_protocol::items::ContextCompactionItem;
+use codex_protocol::items::ContextCompactionStatus;
 use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookStartedEvent;
@@ -19,6 +22,7 @@ pub(crate) struct StartHookInvocation(u64);
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum PairKey {
     Compaction(String),
+    CollabWait(String),
     StartHook(StartHookInvocation, String),
 }
 
@@ -95,8 +99,7 @@ impl PairedLifecycle {
     }
 
     /// Close only live, unclaimed starts. An exact close owns its original
-    /// append, live event and any success-only legacy event from submission;
-    /// never retry it (or replace it with a fallback) on ambiguous delivery.
+    /// append and live event; never retry or substitute it on ambiguous delivery.
     pub(crate) async fn settle(
         self: &Arc<Self>,
         session: &Session,
@@ -127,7 +130,6 @@ impl PairedLifecycle {
                             turn_id,
                             Publication::Close,
                             unreported_completion(started),
-                            Vec::new(),
                         ));
                     }
                     self.wait_for_jobs().await;
@@ -166,7 +168,7 @@ impl PairedLifecycle {
             }
             let warning = (!gaps.is_empty()).then(|| {
                 format!(
-                    "Turn {turn_id}: compaction/start-hook lifecycle publication unresolved: {}.",
+                    "Turn {turn_id}: paired item/start-hook lifecycle publication unresolved: {}.",
                     gaps.join("; ")
                 )
             });
@@ -184,7 +186,6 @@ impl PairedLifecycle {
         turn_id: &str,
         key: PairKey,
         msg: EventMsg,
-        legacy: Vec<EventMsg>,
     ) {
         let job = {
             let mut state = self.state();
@@ -192,9 +193,9 @@ impl PairedLifecycle {
                 return;
             }
             if matches!(&msg, EventMsg::ItemStarted(_) | EventMsg::HookStarted(_)) {
-                self.spawn(&mut state, session, turn_id, Publication::Start(key), msg, legacy)
+                self.spawn(&mut state, session, turn_id, Publication::Start(key), msg)
             } else {
-                let job = self.spawn(&mut state, session, turn_id, Publication::Close, msg, legacy);
+                let job = self.spawn(&mut state, session, turn_id, Publication::Close, msg);
                 // From here the owned job, not the cancellable worker, owes
                 // the exact close. This is not a receipt for either sink.
                 state.open.shift_remove(&key);
@@ -215,7 +216,6 @@ impl PairedLifecycle {
         turn_id: &str,
         publication: Publication,
         msg: EventMsg,
-        legacy: Vec<EventMsg>,
     ) -> tokio::task::JoinHandle<()> {
         let id = state.next_job;
         state.next_job += 1;
@@ -225,13 +225,13 @@ impl PairedLifecycle {
             finished: false,
         };
         let channel = session.tx_event.clone();
-        let rollout = session.live_thread().cloned();
+        let rollout = session.live_thread().clone();
         let turn_id = turn_id.to_string();
         let handle = tokio::spawn(
             async move {
                 let mut job = job;
                 job.custody
-                    .publish(&channel, rollout.as_ref(), &turn_id, publication, msg, legacy)
+                    .publish(&channel, &rollout, &turn_id, publication, msg)
                     .await;
                 job.finished = true;
             }
@@ -244,11 +244,10 @@ impl PairedLifecycle {
     async fn publish(
         &self,
         channel: &Sender<Event>,
-        rollout: Option<&LiveThread>,
+        rollout: &LiveThread,
         turn_id: &str,
         publication: Publication,
         msg: EventMsg,
-        legacy: Vec<EventMsg>,
     ) {
         let start = match publication {
             Publication::Start(key) => Some((key, msg.clone())),
@@ -272,19 +271,10 @@ impl PairedLifecycle {
                 state.unconfirmed_publication = true;
             }
         }
-        for msg in legacy {
-            if self.state().frozen {
-                return;
-            }
-            self.append(rollout, &msg).await;
-            if !self.send(channel, turn_id, msg, None).await {
-                self.state().unconfirmed_publication = true;
-            }
-        }
     }
 
-    async fn append(&self, rollout: Option<&LiveThread>, msg: &EventMsg) -> bool {
-        if let Some(rollout) = rollout.filter(|rollout| rollout.should_persist_event(msg)) {
+    async fn append(&self, rollout: &LiveThread, msg: &EventMsg) -> bool {
+        if rollout.should_persist_event(msg) {
             if let Err(error) = rollout
                 .append_items_ordered(&[RolloutItem::EventMsg(msg.clone())])
                 .await
@@ -353,8 +343,17 @@ fn unreported_completion(started: EventMsg) -> EventMsg {
         EventMsg::ItemStarted(started) => EventMsg::ItemCompleted(ItemCompletedEvent {
             thread_id: started.thread_id,
             turn_id: started.turn_id,
-            // The start contains only the item identity, not replacement metadata.
-            item: started.item,
+            item: match started.item {
+                TurnItem::ContextCompaction(mut item) => {
+                    item.status = ContextCompactionStatus::Unknown;
+                    TurnItem::ContextCompaction(item)
+                }
+                TurnItem::CollabAgentToolCall(mut item) => {
+                    item.status = CollabAgentToolCallStatus::Failed;
+                    TurnItem::CollabAgentToolCall(item)
+                }
+                _ => unreachable!("only admitted paired items can be open"),
+            },
             completed_at_ms: now_unix_timestamp_ms(),
         }),
         EventMsg::HookStarted(started) => {
@@ -372,6 +371,34 @@ fn unreported_completion(started: EventMsg) -> EventMsg {
 }
 
 impl Session {
+    pub(crate) async fn emit_collab_wait_started(
+        &self,
+        turn_context: &TurnContext,
+        item: CollabAgentToolCallItem,
+    ) {
+        let key = PairKey::CollabWait(item.id.clone());
+        turn_context.paired_lifecycle().submit(
+            self,
+            &turn_context.sub_id,
+            key,
+            self.turn_item_started_event(turn_context, TurnItem::CollabAgentToolCall(item)),
+        ).await;
+    }
+
+    pub(crate) async fn emit_collab_wait_completed(
+        &self,
+        turn_context: &TurnContext,
+        item: CollabAgentToolCallItem,
+    ) {
+        let key = PairKey::CollabWait(item.id.clone());
+        turn_context.paired_lifecycle().submit(
+            self,
+            &turn_context.sub_id,
+            key,
+            self.turn_item_completed_event(turn_context, TurnItem::CollabAgentToolCall(item)),
+        ).await;
+    }
+
     pub(crate) async fn emit_compaction_started(
         &self,
         turn_context: &TurnContext,
@@ -389,7 +416,6 @@ impl Session {
                     item: TurnItem::ContextCompaction(item.clone()),
                     started_at_ms: now_unix_timestamp_ms(),
                 }),
-                Vec::new(),
             )
             .await;
     }
@@ -397,10 +423,11 @@ impl Session {
     pub(crate) async fn emit_compaction_completed(
         &self,
         turn_context: &TurnContext,
-        item: ContextCompactionItem,
-        emit_legacy: bool,
+        mut item: ContextCompactionItem,
+        status: ContextCompactionStatus,
     ) {
         let key = PairKey::Compaction(item.id.clone());
+        item.status = status;
         let item = TurnItem::ContextCompaction(item);
         record_turn_ttfm_metric(turn_context, &item);
         let msg = EventMsg::ItemCompleted(ItemCompletedEvent {
@@ -409,14 +436,9 @@ impl Session {
             item,
             completed_at_ms: now_unix_timestamp_ms(),
         });
-        let legacy = if emit_legacy {
-            msg.as_legacy_events(self.show_raw_agent_reasoning())
-        } else {
-            Vec::new()
-        };
         turn_context
             .paired_lifecycle()
-            .submit(self, &turn_context.sub_id, key, msg, legacy)
+            .submit(self, &turn_context.sub_id, key, msg)
             .await;
     }
 
@@ -434,7 +456,6 @@ impl Session {
                 &turn_context.sub_id,
                 key,
                 EventMsg::HookStarted(event),
-                Vec::new(),
             )
             .await;
     }
@@ -453,7 +474,6 @@ impl Session {
                 &turn_context.sub_id,
                 key,
                 EventMsg::HookCompleted(event),
-                Vec::new(),
             )
             .await;
     }

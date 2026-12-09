@@ -1,6 +1,5 @@
 //! Enforceable source-write contracts and bounded, content-bound source manifests.
-//! Legacy prose remains readable evidence, never mutation authority.
-use crate::{Assignment, AssignmentAdmissionOrigin, AttemptAmendment, CapabilityProfile,
+use crate::{Assignment, AttemptAmendment, CapabilityProfile,
     RepoScope, StoreError, StoreResult, WorkspaceManifestEntry};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,15 +10,8 @@ use std::io::Read;
 use std::path::Path;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum WriteProhibition {
-    Typed(WriteProhibitionKind),
-    Legacy(String),
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum WriteProhibitionKind {
+pub enum WriteProhibition {
     Paths { scopes: Vec<RepoScope> },
     Create,
     Delete,
@@ -33,19 +25,19 @@ pub fn normalize_write_prohibitions(root: &Path, values: &[WriteProhibition])
     -> StoreResult<Vec<WriteProhibition>>
 {
     values.iter().map(|value| Ok(match value {
-        WriteProhibition::Typed(WriteProhibitionKind::Paths { scopes }) => {
+        WriteProhibition::Paths { scopes } => {
             if scopes.is_empty() {
                 return Err(StoreError::InvalidAssignment("paths prohibition requires explicit scopes".into()));
             }
-            WriteProhibition::Typed(WriteProhibitionKind::Paths {
+            WriteProhibition::Paths {
                 scopes: crate::normalize_repo_scopes(root, scopes)?,
-            })
+            }
         }
         other => other.clone(),
     })).collect()
 }
 
-/// Legacy and report-only contracts cannot acquire source-write authority.
+/// Source-write authority requires explicit scopes and an owned evidence contract.
 pub fn require_write_contract(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
     -> StoreResult<()>
 {
@@ -58,14 +50,8 @@ pub fn require_write_contract(assignment: &Assignment, amendment: Option<&Attemp
         return Ok(());
     }
     let invalid = |reason: &str| StoreError::InvalidAssignment(reason.into());
-    if assignment.admission_origin != AssignmentAdmissionOrigin::Typed {
-        return Err(invalid("writable workers require an explicit typed assignment and write_scope; create a replacement assignment"));
-    }
     if assignment.write_scope.is_empty() {
         return Err(invalid("writable assignment has an empty write_scope (typed role defaults to worker); declare the intended write_scope, or select role explorer for read-only work"));
-    }
-    if assignment.prohibited_changes.iter().any(|value| matches!(value, WriteProhibition::Legacy(_))) {
-        return Err(invalid("free-text prohibited_changes cannot authorize a writable worker; use typed operation/path prohibitions"));
     }
     let criteria = assignment.effective_criteria(amendment);
     for criterion in criteria.iter() {
@@ -77,13 +63,16 @@ pub fn require_write_contract(assignment: &Assignment, amendment: Option<&Attemp
     let source_policy = |policy: &crate::CriterionEvidencePolicy| policy.kind == Kind::SourceInspection;
     let syntax_policy = |policy: &crate::CriterionEvidencePolicy|
         policy.kind == Kind::ValidationExecution && policy.freshness == crate::EvidenceFreshness::Current;
-    if !criteria.iter().any(|criterion| criterion.evidence_policy.as_ref().is_some_and(source_policy))
-        || criteria.iter().any(|criterion| criterion.evidence_policy.as_ref().is_none_or(|policy|
-            !(source_policy(policy) || syntax_policy(policy) || policy.kind == Kind::ReportOnly)))
-        || assignment.required_evidence.iter().any(|required| !criteria.iter().any(|criterion|
-            criterion.evidence_policy.as_ref().is_some_and(|policy|
-                (source_policy(policy) || syntax_policy(policy))
-                    && policy.required_evidence.as_ref() == Some(required))))
+    if !criteria.iter().any(|criterion| source_policy(&criterion.evidence_policy))
+        || criteria.iter().any(|criterion| {
+            let policy = &criterion.evidence_policy;
+            !(source_policy(policy) || syntax_policy(policy) || policy.kind == Kind::ReportOnly)
+        })
+        || assignment.required_evidence.iter().any(|required| !criteria.iter().any(|criterion| {
+            let policy = &criterion.evidence_policy;
+            (source_policy(policy) || syntax_policy(policy))
+                && policy.required_evidence.as_ref() == Some(required)
+        }))
     {
         return Err(invalid("writable assignments require owned source inspection; bind each required_evidence entry to source_inspection or additional current native syntax evidence. Other worker verification uses report_only"));
     }
@@ -134,13 +123,11 @@ impl<'a> SourceWriteAuthorizer<'a> {
         }
         for prohibition in &assignment.prohibited_changes {
             let denied = match prohibition {
-                WriteProhibition::Typed(WriteProhibitionKind::Paths { scopes }) =>
+                WriteProhibition::Paths { scopes } =>
                     scopes.iter().any(|scope| self.paths.covers(scope, path, true)),
-                WriteProhibition::Typed(WriteProhibitionKind::Create) => operation == SourceWriteOperation::Create,
-                WriteProhibition::Typed(WriteProhibitionKind::Delete) => operation == SourceWriteOperation::Delete,
-                WriteProhibition::Typed(WriteProhibitionKind::Move) => operation == SourceWriteOperation::Move,
-                // Historical prose is evidence, not a mechanically enforced policy.
-                WriteProhibition::Legacy(_) => true,
+                WriteProhibition::Create => operation == SourceWriteOperation::Create,
+                WriteProhibition::Delete => operation == SourceWriteOperation::Delete,
+                WriteProhibition::Move => operation == SourceWriteOperation::Move,
             };
             if denied {
                 return Err(StoreError::InvalidScope(format!("declared prohibition rejects {operation:?}: {path}")));

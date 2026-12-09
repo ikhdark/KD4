@@ -20,8 +20,8 @@ pub enum RetryTrigger {
     Other,
 }
 
-/// Which stream failure a `Stream`-triggered decision answered. Additive to
-/// schema_version 1: older rows omit the field; `null` means no stream failure.
+/// Which stream failure a `Stream`-triggered decision answered.
+/// `null` means no stream failure.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetryStreamFailureClass {
@@ -54,19 +54,11 @@ pub struct RetryStreamFailure {
 pub enum RetryAction {
     Replay,
     Reconnect,
-    FallbackHttp,
     NetworkRecovery,
     WebsocketRepair,
     AccountRecovery,
     TransportRetry,
     AuthRecovery,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RetryRoute {
-    Http,
-    Websocket,
 }
 
 /// The result-bound source entered its physical transport. Not a socket-write receipt.
@@ -102,7 +94,6 @@ pub struct RetryDecision {
     source_acceptance: Option<RetrySourceAcceptance>,
     executed_sampling_request_id: Option<String>,
     executed_physical_attempt_id: Option<String>,
-    executed_route: Option<RetryRoute>,
     started_ns: u128,
     ended_ns: Option<u128>,
     planned_backoff_ns: Option<u128>,
@@ -165,14 +156,9 @@ pub struct RetryExecution<'a> {
     pub generation_index: Option<u32>,
     pub sampling_request_id: &'a str,
     pub physical_attempt_id: &'a str,
-    pub route: RetryRoute,
 }
 
 impl RetryDecisionLedger {
-    pub fn has_pending(&self) -> bool {
-        self.pending.is_some()
-    }
-
     /// Close only the abandoned generation's plan, preserving its original
     /// relation. An unscoped startup plan is still eligible for the next dispatch.
     pub fn finish_undispatched_generation(&mut self, now_ns: u128, generation_index: u32, emit: bool) {
@@ -185,19 +171,11 @@ impl RetryDecisionLedger {
         }
     }
 
-    pub fn is_fallback_for(&self, generation_index: Option<u32>) -> bool {
-        self.pending.as_ref().is_some_and(|decision| {
-            matches!(decision.action, RetryAction::FallbackHttp)
-                && (decision.generation_index.is_none()
-                    || decision.generation_index == generation_index)
-        })
-    }
-
     pub fn plan(&mut self, now_ns: u128, plan: RetryPlan<'_>) {
         self.finish(now_ns, None);
         self.actual_decisions = self.actual_decisions.saturating_add(1);
         let decision = RetryDecision {
-            schema_version: 1,
+            schema_version: 2,
             clock_id: plan.clock_id,
             decision_id: NEXT_DECISION_ID.fetch_add(1, Ordering::Relaxed),
             phase: "planned",
@@ -212,7 +190,6 @@ impl RetryDecisionLedger {
             source_acceptance: plan.source.and_then(|source| source.acceptance),
             executed_sampling_request_id: None,
             executed_physical_attempt_id: None,
-            executed_route: None,
             started_ns: now_ns,
             ended_ns: None,
             planned_backoff_ns: plan.backoff_ns,
@@ -257,7 +234,6 @@ impl RetryDecisionLedger {
         }) {
             decision.executed_sampling_request_id = Some(execution.sampling_request_id.to_owned());
             decision.executed_physical_attempt_id = Some(execution.physical_attempt_id.to_owned());
-            decision.executed_route = Some(execution.route);
             "executed"
         } else {
             "not_executed"

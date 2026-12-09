@@ -30,8 +30,8 @@ pub(crate) async fn observe_network_poll<F: Future>(future: F) -> F::Output {
     future.await
 }
 
-/// Start one logical request, retaining its first authority across retries and
-/// transport fallback. Independent requests get independent scope state.
+/// Retain the first authority for one logical request without rebinding it
+/// during preparation. Independent requests get independent scope state.
 pub fn with_request_dispatch_scope<F: Future>(future: F) -> impl Future<Output = F::Output> {
     // Keep transport-sized futures out of both this wrapper's captured state
     // and Tokio's task-local scope adapter. Polling and guard ownership remain

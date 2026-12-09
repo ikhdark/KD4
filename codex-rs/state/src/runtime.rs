@@ -1,10 +1,3 @@
-use crate::AgentJob;
-use crate::AgentJobCreateParams;
-use crate::AgentJobItem;
-use crate::AgentJobItemCreateParams;
-use crate::AgentJobItemStatus;
-use crate::AgentJobProgress;
-use crate::AgentJobStatus;
 use crate::LOGS_DB_FILENAME;
 use crate::LogEntry;
 use crate::LogQuery;
@@ -16,11 +9,9 @@ use crate::ThreadMetadataBuilder;
 use crate::ThreadsPage;
 use crate::migrations::migrate_tolerating_concurrent_initializers;
 use crate::migrations::repair_legacy_recency_migration_version;
-use crate::migrations::repair_legacy_validation_index_migration_order;
 use crate::migrations::runtime_logs_migrator;
 use crate::migrations::runtime_migrator_for_pool;
 use crate::migrations::runtime_state_migrator;
-use crate::model::AgentJobRow;
 use crate::model::ThreadRow;
 use crate::model::anchor_from_item;
 use crate::model::datetime_to_epoch_millis;
@@ -36,7 +27,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutItem;
 use log::LevelFilter;
 use serde_json::Value;
-use sqlx::Acquire;
 use sqlx::ConnectOptions;
 use sqlx::QueryBuilder;
 use sqlx::Row;
@@ -52,16 +42,15 @@ use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 use tracing::warn;
 use uuid::Uuid;
 
-mod agent_jobs;
 mod backfill;
-mod external_agent_config_imports;
-pub use external_agent_config_imports::{ExternalAgentConfigImportFailureRecord, ExternalAgentConfigImportHistoryCursor, ExternalAgentConfigImportHistoryRecord, ExternalAgentConfigImportSuccessRecord};
 
 mod logs;
 pub use logs::LogReader;
@@ -147,19 +136,12 @@ pub struct RuntimeDbPath {
 #[derive(Clone)]
 pub struct StateRuntime {
     codex_home: PathBuf,
-    default_provider: String,
     pool: Arc<sqlx::SqlitePool>,
     input_receipts_pool: Arc<tokio::sync::Mutex<Option<sqlx::SqlitePool>>>,
-    import_history_scan: Arc<tokio::sync::Mutex<Option<tokio::fs::ReadDir>>>,
     logs_pool: Arc<std::sync::OnceLock<SqlitePool>>,
     logs_initialization: Arc<tokio::sync::Mutex<()>>,
     deleted_thread_log_cleanup: Arc<logs::DeletedThreadLogCleanup>,
-    agent_job_runner_instance_id: String,
-    // Capability for owning jobs; the actual lease is enrolled on first use.
-    agent_job_runner_registered: bool,
-    agent_job_runner_enrollment: Arc<tokio::sync::Mutex<bool>>,
-    agent_job_runner_heartbeat_shutdown: tokio::sync::watch::Sender<bool>,
-    agent_job_updates: tokio::sync::watch::Sender<u64>,
+    closing: Arc<AtomicBool>,
     db_telemetry: Option<DbTelemetryHandle>,
     thread_updated_at_millis: Arc<AtomicI64>,
     thread_recency_at_millis: Arc<AtomicI64>,
@@ -167,51 +149,46 @@ pub struct StateRuntime {
 }
 
 impl StateRuntime {
-    /// Initialize the state runtime using the provided Codex home and default provider.
+    /// Initialize the state runtime using the provided Codex home.
     ///
     /// This opens (and migrates) the SQLite databases under `codex_home`,
     /// keeping logs in a dedicated file to reduce lock contention with the
     /// rest of the state store.
-    pub async fn init(codex_home: PathBuf, default_provider: String) -> anyhow::Result<Arc<Self>> {
+    pub async fn init(codex_home: PathBuf) -> anyhow::Result<Arc<Self>> {
         Self::init_serialized(
             codex_home,
-            default_provider,
             /*telemetry_override*/ None,
-            /*register_job_runner*/ true,
+            /*owning*/ true,
         )
         .await
     }
 
-    /// Open state for non-owning access without starting a job-runner lease.
+    /// Open state for non-owning access without starting background log cleanup.
     /// State migrations remain enabled; this is not a SQLite read-only pool.
     /// The log database is opened and migrated only on the first log operation.
-    pub async fn init_for_read(codex_home: PathBuf, default_provider: String) -> anyhow::Result<Arc<Self>> {
-        Self::init_serialized(codex_home, default_provider, None, false).await
+    pub async fn init_for_read(codex_home: PathBuf) -> anyhow::Result<Arc<Self>> {
+        Self::init_serialized(codex_home, None, false).await
     }
-
 
     async fn init_serialized(
         codex_home: PathBuf,
-        default_provider: String,
         telemetry_override: Option<DbTelemetryHandle>,
-        register_job_runner: bool,
+        owning: bool,
     ) -> anyhow::Result<Arc<Self>> {
-        let operation = if register_job_runner {
+        let operation = if owning {
             "init"
         } else {
             "init_for_read"
         };
         let telemetry = telemetry_override.clone();
         let total = RuntimeInitTimer::total(telemetry.as_deref(), operation);
-        let state_only_path = (!register_job_runner).then(|| STATE_DB.path(&codex_home));
+        let state_only_path = (!owning).then(|| STATE_DB.path(&codex_home));
         let result = run_owned_initialization(
             codex_home,
             state_only_path.as_deref(),
             telemetry.as_deref(),
             operation,
-            move |home| {
-                Self::init_inner(home, default_provider, telemetry_override, register_job_runner)
-            },
+            move |home| Self::init_inner(home, telemetry_override, owning),
         )
         .await;
         total.finish(&result);
@@ -222,7 +199,6 @@ impl StateRuntime {
     /// will report any independent failure in the other database.
     pub async fn recover_for_fresh_start(
         database_path: PathBuf,
-        _default_provider: String,
     ) -> anyhow::Result<Vec<RuntimeDbBackup>> {
         let total = RuntimeInitTimer::total(None, "recover_for_fresh_start");
         let result = async {
@@ -279,16 +255,15 @@ impl StateRuntime {
 
     async fn init_inner(
         codex_home: PathBuf,
-        default_provider: String,
         telemetry_override: Option<DbTelemetryHandle>,
-        register_job_runner: bool,
+        owning: bool,
     ) -> anyhow::Result<Arc<Self>> {
         tokio::fs::create_dir_all(&codex_home).await?;
 
         let state_migrator = runtime_state_migrator();
         let state_path = STATE_DB.path(codex_home.as_path());
         let telemetry = telemetry_override.as_deref();
-        let (pool, logs_pool) = if register_job_runner {
+        let (pool, logs_pool) = if owning {
             let logs_migrator = runtime_logs_migrator();
             let logs_path = LOGS_DB.path(codex_home.as_path());
             // Await both independent openers so failure cleanup can close
@@ -321,32 +296,23 @@ impl StateRuntime {
             };
         let thread_updated_at_millis = thread_updated_at_millis.unwrap_or(0);
         let thread_recency_at_millis = thread_recency_at_millis.unwrap_or(0);
-        let agent_job_runner_instance_id = Uuid::new_v4().to_string();
-        let (agent_job_runner_heartbeat_shutdown, _) =
-            tokio::sync::watch::channel(false);
         let runtime = Arc::new(Self {
             pool,
             input_receipts_pool: Default::default(),
-            import_history_scan: Default::default(),
             logs_pool: Arc::new(logs_pool.map_or_else(
                 std::sync::OnceLock::new,
                 std::sync::OnceLock::from,
             )),
             logs_initialization: Default::default(),
             deleted_thread_log_cleanup: Default::default(),
-            agent_job_runner_instance_id,
-            agent_job_runner_registered: register_job_runner,
-            agent_job_runner_enrollment: Arc::new(tokio::sync::Mutex::new(false)),
-            agent_job_runner_heartbeat_shutdown,
-            agent_job_updates: tokio::sync::watch::channel(0).0,
+            closing: Default::default(),
             db_telemetry: telemetry_override,
             codex_home,
-            default_provider,
             thread_updated_at_millis: Arc::new(AtomicI64::new(thread_updated_at_millis)),
             thread_recency_at_millis: Arc::new(AtomicI64::new(thread_recency_at_millis)),
             backfill_worker: Default::default(),
         });
-        if register_job_runner {
+        if owning {
             runtime.schedule_deleted_thread_log_cleanup();
         }
         Ok(runtime)
@@ -360,7 +326,7 @@ impl StateRuntime {
         if let Some(pool) = self.logs_pool.get() {
             return Ok(pool);
         }
-        if self.is_closed() {
+        if self.is_closing() || self.is_closed() {
             return Err(sqlx::Error::PoolClosed.into());
         }
 
@@ -402,28 +368,17 @@ impl StateRuntime {
         self.pool.is_closed()
     }
 
+    fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
     /// Close all SQLite pools and wait for outstanding pool workers to exit.
     #[expect(
         clippy::await_holding_invalid_type,
-        reason = "enrollment custody serializes runner unregistration against heartbeat registration"
+        reason = "Keep lazy-pool initialization excluded until the primary pool closes"
     )]
     pub async fn close(&self) {
-        // Registration and close share custody: a cancelled observer cannot
-        // enroll a heartbeat after shutdown or leave enrollment half-settled.
-        let mut enrolled = self.agent_job_runner_enrollment.lock().await;
-        self.agent_job_runner_heartbeat_shutdown.send_replace(true);
-        if *enrolled && let Err(error) = agent_jobs::unregister_agent_job_runner_instance(
-            self.pool.as_ref(),
-            self.agent_job_runner_instance_id.as_str(),
-        )
-        .await
-        {
-            warn!(%error, "failed to unregister agent job runner instance");
-        }
-        *enrolled = false;
-        drop(enrolled);
-        // Release the directory cursor before closing the state pool.
-        *self.import_history_scan.lock().await = None;
+        self.closing.store(true, Ordering::Release);
         // Retain lazy-pool custody until the primary pool is closed. An
         // admission cannot initialize a fresh writer after shutdown checked it.
         let input_receipts_pool = self.input_receipts_pool.lock().await;
@@ -613,7 +568,6 @@ async fn open_sqlite(
     let pool_ref = &pool;
     let migrate_result = migrate_tolerating_concurrent_initializers(pool_ref, move || async move {
         if matches!(spec.kind, DbKind::State) {
-            repair_legacy_validation_index_migration_order(pool_ref, migrator).await?;
             repair_legacy_recency_migration_version(pool_ref, migrator).await?;
         }
         // Build per-version checksum overrides only after all legacy rows have

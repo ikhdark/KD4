@@ -48,30 +48,6 @@
     }
   },
   "ThreadForkResponse": {
-    "activePermissionProfile": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/ActivePermissionProfile"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Named or implicit built-in profile that produced the active permissions, when known."
-    },
-    "permissionProfile": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Exact permission profile enforced for this thread."
-    },
     "runtimeWorkspaceRoots": {
       "default": [],
       "description": "Thread-scoped runtime workspace roots used to materialize `:workspace_roots`.",
@@ -79,45 +55,9 @@
         "$ref": "#/definitions/AbsolutePathBuf"
       },
       "type": "array"
-    },
-    "selectedEnvironment": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/ThreadSelectedEnvironment"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Authoritative primary environment selected for tool execution. Legacy host-native fields remain populated for older clients."
     }
   },
   "ThreadResumeResponse": {
-    "activePermissionProfile": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/ActivePermissionProfile"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Named or implicit built-in profile that produced the active permissions, when known."
-    },
-    "permissionProfile": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Exact permission profile enforced for this thread."
-    },
     "runtimeWorkspaceRoots": {
       "default": [],
       "description": "Thread-scoped runtime workspace roots used to materialize `:workspace_roots`.",
@@ -125,59 +65,9 @@
         "$ref": "#/definitions/AbsolutePathBuf"
       },
       "type": "array"
-    },
-    "selectedEnvironment": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/ThreadSelectedEnvironment"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Authoritative primary environment selected for tool execution. Legacy host-native fields remain populated for older clients."
-    }
-  },
-  "ThreadSettings": {
-    "permissionProfile": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Exact permission profile enforced for this thread."
     }
   },
   "ThreadStartResponse": {
-    "activePermissionProfile": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/ActivePermissionProfile"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Named or implicit built-in profile that produced the active permissions, when known."
-    },
-    "permissionProfile": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Exact permission profile enforced for this thread."
-    },
     "runtimeWorkspaceRoots": {
       "default": [],
       "description": "Thread-scoped runtime workspace roots used to materialize `:workspace_roots`.",
@@ -185,18 +75,6 @@
         "$ref": "#/definitions/AbsolutePathBuf"
       },
       "type": "array"
-    },
-    "selectedEnvironment": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/ThreadSelectedEnvironment"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Authoritative primary environment selected for tool execution. Legacy host-native fields remain populated for older clients."
     }
   }
 }

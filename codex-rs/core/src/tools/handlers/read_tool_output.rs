@@ -14,7 +14,6 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_MAX_BYTES;
-use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_MAX_LEGACY_RANGES;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_MAX_SELECTORS;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_TOOL_NAME;
@@ -38,7 +37,6 @@ use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_LINE_COUNT: usize = 200;
-const MAX_AGGREGATE_LINES: usize = 2_000;
 const MAX_AUTOMATIC_CONTINUATION_PAGES: u32 = 64;
 // A nested result is serialized into a code-mode cell and then into the outer
 // exec result. Reserve enough space for that outer envelope so a fitting exact
@@ -61,22 +59,9 @@ struct ReadToolOutputArgs {
     #[serde(default)]
     selectors: Option<Vec<ToolOutputSelector>>,
     #[serde(default)]
-    start_line: Option<usize>,
-    #[serde(default)]
-    end_line: Option<usize>,
-    #[serde(default)]
-    ranges: Option<Vec<ReadToolOutputRangeArgs>>,
-    #[serde(default)]
     max_bytes: Option<usize>,
     #[serde(default)]
     cell_recovery: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadToolOutputRangeArgs {
-    start_line: usize,
-    end_line: usize,
 }
 
 pub struct ReadToolOutputHandler;
@@ -314,8 +299,7 @@ async fn select_and_deliver(
         }
     }
     if args.audit_only {
-        if args.selectors.is_some() || args.start_line.is_some() || args.end_line.is_some()
-            || args.ranges.is_some() || args.max_bytes.is_some() || args.cell_recovery
+        if args.selectors.is_some() || args.max_bytes.is_some() || args.cell_recovery
         {
             return Err(FunctionCallError::RespondToModel(
                 "audit_only cannot be combined with content selectors or delivery controls; no content was read".into(),
@@ -1078,78 +1062,12 @@ fn resolved_selectors(
                 "selectors may contain at most {READ_TOOL_OUTPUT_MAX_SELECTORS} entries"
             )));
         }
-        if args.start_line.is_some() || args.end_line.is_some() || args.ranges.is_some() {
-            return Err(FunctionCallError::RespondToModel(
-                "selectors cannot be combined with legacy line arguments".to_string(),
-            ));
-        }
         return Ok(selectors.clone());
     }
-    if let Some(ranges) = &args.ranges {
-        if args.start_line.is_some() || args.end_line.is_some() {
-            return Err(FunctionCallError::RespondToModel(
-                "ranges is mutually exclusive with start_line/end_line".to_string(),
-            ));
-        }
-        if ranges.is_empty() {
-            return Err(FunctionCallError::RespondToModel(
-                "ranges must contain at least one range".to_string(),
-            ));
-        }
-        if ranges.len() > READ_TOOL_OUTPUT_MAX_LEGACY_RANGES {
-            return Err(FunctionCallError::RespondToModel(format!(
-                "ranges may contain at most {READ_TOOL_OUTPUT_MAX_LEGACY_RANGES} entries"
-            )));
-        }
-        let ranges = ranges
-            .iter()
-            .map(|range| {
-                if range.start_line == 0 || range.end_line < range.start_line {
-                    Err(FunctionCallError::RespondToModel(
-                        "each range requires 1-based start_line <= end_line".to_string(),
-                    ))
-                } else {
-                    Ok((range.start_line, range.end_line))
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        // The union determines the admission budget. Preserve individual starts
-        // until the artifact owner can distinguish unavailable lines from a
-        // valid range whose end merely needs clamping.
-        let normalized = crate::tools::command_output_artifact::normalize_line_ranges(ranges.clone());
-        let aggregate_lines = normalized.iter().try_fold(0_usize, |total, (start, end)| {
-            total.checked_add(end - start + 1)
-        });
-        if aggregate_lines.is_none_or(|lines| lines > MAX_AGGREGATE_LINES) {
-            return Err(FunctionCallError::RespondToModel(format!(
-                "ranges may request at most {MAX_AGGREGATE_LINES} aggregate lines"
-            )));
-        }
-        return Ok(ranges
-            .into_iter()
-            .map(|(start, end)| ToolOutputSelector::Lines { start, end })
-            .collect());
-    }
-    let (start, end) = resolved_line_range(args)?;
-    Ok(vec![ToolOutputSelector::Lines { start, end }])
-}
-
-fn resolved_line_range(args: &ReadToolOutputArgs) -> Result<(usize, usize), FunctionCallError> {
-    let start_line = args.start_line.unwrap_or(1);
-    let end_line = match args.end_line {
-        Some(end_line) => end_line,
-        None => start_line
-            .checked_add(DEFAULT_LINE_COUNT - 1)
-            .ok_or_else(|| {
-                FunctionCallError::RespondToModel("start_line is too large".to_string())
-            })?,
-    };
-    if start_line == 0 || end_line < start_line {
-        return Err(FunctionCallError::RespondToModel(
-            "line ranges require 1-based start_line <= end_line".to_string(),
-        ));
-    }
-    Ok((start_line, end_line))
+    Ok(vec![ToolOutputSelector::Lines {
+        start: 1,
+        end: DEFAULT_LINE_COUNT,
+    }])
 }
 
 fn resolved_max_bytes(max_bytes: Option<usize>) -> Result<usize, FunctionCallError> {

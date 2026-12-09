@@ -25,11 +25,7 @@
       "type": "boolean"
     },
     "hookSpecificOutput": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/SubagentStartHookSpecificOutputWire"
-        }
-      ]
+      "$ref": "#/definitions/SubagentStartHookSpecificOutputWire"
     },
     "stopReason": {
       "type": "string"

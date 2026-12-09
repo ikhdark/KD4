@@ -12,10 +12,6 @@ use schemars::schema::SubschemaValidation;
 use serde::Deserialize;
 use serde::Serialize;
 
-const fn default_enabled() -> bool {
-    true
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SkillConfig {
@@ -36,14 +32,6 @@ pub struct SkillConfig {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SkillsConfig {
-    #[serde(default, skip_serializing)]
-    #[schemars(skip)]
-    pub bundled: Option<BundledSkillsConfig>,
-
-    #[serde(default, skip_serializing)]
-    #[schemars(skip)]
-    pub include_instructions: Option<bool>,
-
     /// Each rule must select a skill using either `path` or a non-blank `name`, not both.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "skill_rules_schema")]
@@ -76,19 +64,6 @@ fn skill_rules_schema(generator: &mut SchemaGenerator) -> Schema {
         })),
         ..Default::default()
     })
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct BundledSkillsConfig {
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
-}
-
-impl Default for BundledSkillsConfig {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
 }
 
 impl TryFrom<toml::Value> for SkillsConfig {

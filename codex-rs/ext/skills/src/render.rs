@@ -45,7 +45,6 @@ pub(crate) fn available_skills_fragment(
         let locator_kind = match &entry.authority.kind {
             SkillSourceKind::Host => "file",
             SkillSourceKind::Executor => "environment resource",
-            SkillSourceKind::Orchestrator => "orchestrator resource",
             SkillSourceKind::Custom(_) => "custom resource",
         };
         let line = render_skill_line(entry, description.as_ref(), locator_kind);
@@ -63,11 +62,7 @@ pub(crate) fn available_skills_fragment(
     if skill_lines.is_empty() && omitted == 0 && !can_continue {
         return None;
     }
-    if catalog.discovery_blocked() {
-        skill_lines.push("- Orchestrator skill discovery stopped on repeated pagination. Known skills remain available; use skills.list and follow next_cursor to retry incomplete discovery.".to_string());
-    } else if can_continue {
-        skill_lines.push("- Orchestrator skill discovery is incomplete; undiscovered skills may still be available. Continue discovery only if needed for this task.".to_string());
-    } else if !catalog.is_complete() {
+    if !catalog.is_complete() {
         skill_lines.push("- Skill discovery is incomplete. This listing does not establish absence or uniqueness; check provider availability or metadata if a needed skill is missing.".to_string());
     }
     if omitted > 0 {
@@ -75,15 +70,6 @@ pub(crate) fn available_skills_fragment(
         skill_lines.push(format!(
             "- {omitted} additional {skill_word} omitted from this bounded skills list."
         ));
-    }
-    if can_continue
-        || catalog.entries.iter().any(|entry| {
-            entry.enabled
-                && entry.prompt_visible
-                && entry.authority.kind == SkillSourceKind::Orchestrator
-        })
-    {
-        skill_lines.push("- Read a listed orchestrator skill directly with skills.read: use authority {\"kind\":\"orchestrator\"} and the listed locator as package; omit resource for the main instructions. For unlisted skills, use skills.list with the same authority and follow next_cursor as cursor.".to_string());
     }
     if omitted > 0
         && catalog.entries.iter().any(|entry| {
@@ -99,7 +85,7 @@ pub(crate) fn available_skills_fragment(
                 && entry.authority.kind == SkillSourceKind::Executor
         })
     {
-        skill_lines.push("- For environment skills, discover SKILL.md files under the selected capability roots using that environment's filesystem tools; read them with read_file and its environment_id.".to_string());
+        skill_lines.push("- For selected capability-root skills, discover SKILL.md files under those roots using local filesystem tools and read them with read_file.".to_string());
     }
 
     Some(AvailableSkillsInstructions::from_skill_lines(skill_lines))
@@ -159,29 +145,22 @@ pub(crate) fn selected_prompt_budgets(costs: &[usize], cap: usize) -> Vec<usize>
 /// fit below this amount because it needs no recovery notice.
 pub(crate) fn minimum_selected_prompt_bytes(entry: &SkillCatalogEntry) -> usize {
     prompt_envelope_len(entry).saturating_add(
-        PromptRecovery::new(entry, 0).rendered_len(MAX_SELECTED_PROMPT_BYTES),
+        PromptRecovery::new(entry).rendered_len(MAX_SELECTED_PROMPT_BYTES),
     )
 }
 
 pub(crate) struct PreparedSkillPrompt {
     prefix: String,
     full_escaped_bytes: usize,
-    fingerprint: u64,
 }
 
 impl PreparedSkillPrompt {
-    pub(crate) fn new(contents: &str, entry: &SkillCatalogEntry) -> Self {
+    pub(crate) fn new(contents: &str) -> Self {
         let full_escaped_bytes = xml_text_len(contents);
-        let fingerprint = if entry.authority.kind == SkillSourceKind::Orchestrator {
-            // Even a small body may be truncated by sharing the contribution budget.
-            crate::tools::read::value_fingerprint(contents)
-        } else {
-            0
-        };
         // XML escaping cannot shrink the body, so no selected fragment needs
         // source bytes beyond this valid UTF-8 prefix.
         let (prefix, _) = truncate_utf8_to_bytes(contents, MAX_SELECTED_PROMPT_BYTES);
-        Self { prefix, full_escaped_bytes, fingerprint }
+        Self { prefix, full_escaped_bytes }
     }
 
     pub(crate) fn complete_cost(&self, entry: &SkillCatalogEntry) -> usize {
@@ -204,7 +183,7 @@ pub(crate) fn main_prompt_fragment(
     if prompt.full_escaped_bytes <= body_room {
         return Some((fragment(prompt.prefix), false));
     }
-    let recovery = PromptRecovery::new(entry, prompt.fingerprint);
+    let recovery = PromptRecovery::new(entry);
     let remaining = body_room.checked_sub(recovery.rendered_base_len)?;
     if recovery.offset_digits(0) > remaining {
         return None;
@@ -248,17 +227,10 @@ struct PromptRecovery {
 }
 
 impl PromptRecovery {
-    fn new(entry: &SkillCatalogEntry, fingerprint: u64) -> Self {
+    fn new(entry: &SkillCatalogEntry) -> Self {
         let (before_offset, after_offset) = match &entry.authority.kind {
-            SkillSourceKind::Orchestrator => (
-                format!(
-                    "Read the remaining instructions with skills.read({{\"authority\":{{\"kind\":\"orchestrator\"}},\"package\":{},\"cursor\":\"{fingerprint:016x}:",
-                    serde_json::json!(entry.id.0),
-                ),
-                Some("\"}); follow next_cursor as cursor until absent.".to_string()),
-            ),
             SkillSourceKind::Host => match entry.main_prompt.host_catalog_locator() {
-                Some(locator) => Self::file(locator, None),
+                Some(locator) => Self::file(locator),
                 None => (
                     format!(
                         "Read the full instructions from the host file {} using filesystem tools.",
@@ -268,11 +240,11 @@ impl PromptRecovery {
                 ),
             },
             SkillSourceKind::Executor => match entry.main_prompt.environment_path() {
-                Some((environment_id, path)) => {
-                    Self::file(&path.inferred_native_path_string(), Some(environment_id))
+                Some((codex_exec_server::LOCAL_ENVIRONMENT_ID, path)) => {
+                    Self::file(&path.inferred_native_path_string())
                 }
-                None => (
-                    "Report that the resource has no environment binding and its instructions are unavailable.".to_string(),
+                _ => (
+                    "Report that the resource has no local environment binding and its instructions are unavailable.".to_string(),
                     None,
                 ),
             },
@@ -292,18 +264,11 @@ impl PromptRecovery {
         }
     }
 
-    fn file(path: &str, environment_id: Option<&str>) -> (String, Option<String>) {
+    fn file(path: &str) -> (String, Option<String>) {
         let mut before_offset = format!(
             "Read the remaining instructions with read_file({{\"path\":{}",
             serde_json::json!(path),
         );
-        if let Some(environment_id) = environment_id {
-            let _ = write!(
-                before_offset,
-                ",\"environment_id\":{}",
-                serde_json::json!(environment_id),
-            );
-        }
         before_offset.push_str(",\"selectors\":[{\"kind\":\"bytes\",\"start\":");
         let after_offset = format!(
             ",\"end\":{FILE_RECOVERY_EOF}}}]}}); follow its recovery or range_recovery until the selection is complete."

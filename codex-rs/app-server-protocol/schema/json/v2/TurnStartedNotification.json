@@ -250,17 +250,6 @@
     },
     "CollabAgentState": {
       "properties": {
-        "completion": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/HistoricalTaskCompletionGate"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Recorded v1 gate result, independent of the execution lifecycle status."
-        },
         "lastAgentMessage": {
           "type": [
             "string",
@@ -531,6 +520,16 @@
       ],
       "type": "string"
     },
+    "ContextCompactionStatus": {
+      "enum": [
+        "inProgress",
+        "completed",
+        "failed",
+        "cancelled",
+        "unknown"
+      ],
+      "type": "string"
+    },
     "DeterministicContinuationClass": {
       "enum": [
         "unchanged_wait",
@@ -594,25 +593,11 @@
       "enum": [
         "inProgress",
         "completed",
-        "failed"
+        "failed",
+        "cancelled",
+        "unknown"
       ],
       "type": "string"
-    },
-    "EnvironmentProvenance": {
-      "properties": {
-        "environmentId": {
-          "type": "string"
-        },
-        "ownerId": {
-          "description": "Opaque registration/logical-session identity captured before dispatch.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "environmentId",
-        "ownerId"
-      ],
-      "type": "object"
     },
     "FileChangeEffect": {
       "properties": {
@@ -686,39 +671,6 @@
         "path"
       ],
       "type": "object"
-    },
-    "HistoricalTaskCompletionGate": {
-      "description": "Historical diagnostics, not a live acceptance decision.",
-      "properties": {
-        "evidencePath": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "reasons": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "status": {
-          "$ref": "#/definitions/HistoricalTaskCompletionStatus"
-        }
-      },
-      "required": [
-        "status"
-      ],
-      "type": "object"
-    },
-    "HistoricalTaskCompletionStatus": {
-      "description": "Disposition of the retired v1 task completion gate.",
-      "enum": [
-        "passed",
-        "partial",
-        "blocked"
-      ],
-      "type": "string"
     },
     "HookPromptFragment": {
       "properties": {
@@ -1262,28 +1214,24 @@
           "type": "object"
         },
         {
-          "description": "Proposed plan item content. The completed plan item is authoritative and may not match the concatenation of `PlanDelta` text.",
+          "description": "A historical tool item whose payload was intentionally omitted.",
           "properties": {
             "id": {
               "type": "string"
             },
-            "text": {
-              "type": "string"
-            },
             "type": {
               "enum": [
-                "plan"
+                "omittedTool"
               ],
-              "title": "PlanThreadItemType",
+              "title": "OmittedToolThreadItemType",
               "type": "string"
             }
           },
           "required": [
             "id",
-            "text",
             "type"
           ],
-          "title": "PlanThreadItem",
+          "title": "OmittedToolThreadItem",
           "type": "object"
         },
         {
@@ -1356,16 +1304,6 @@
               "type": [
                 "integer",
                 "null"
-              ]
-            },
-            "environment": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/EnvironmentProvenance"
-                },
-                {
-                  "type": "null"
-                }
               ]
             },
             "executionId": {
@@ -1480,16 +1418,6 @@
               "anyOf": [
                 {
                   "$ref": "#/definitions/FileChangeEffects"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "environment": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/EnvironmentProvenance"
                 },
                 {
                   "type": "null"
@@ -1815,7 +1743,7 @@
               "type": "string"
             },
             "status": {
-              "description": "Absent on historical/hosted items whose terminal outcome was not recorded.",
+              "description": "Lifecycle status of the standalone search.",
               "type": [
                 "string",
                 "null"
@@ -1839,16 +1767,6 @@
         },
         {
           "properties": {
-            "environment": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/EnvironmentProvenance"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
             "id": {
               "type": "string"
             },
@@ -2051,6 +1969,9 @@
                 "null"
               ]
             },
+            "status": {
+              "$ref": "#/definitions/ContextCompactionStatus"
+            },
             "tokensAfter": {
               "description": "Active context tokens after the replacement.",
               "format": "int64",
@@ -2081,6 +2002,7 @@
           },
           "required": [
             "id",
+            "status",
             "type"
           ],
           "title": "ContextCompactionThreadItem",
@@ -3291,19 +3213,12 @@
     "TurnTimingAttemptKind": {
       "enum": [
         "primary",
-        "retry",
-        "fallback"
+        "retry"
       ],
       "type": "string"
     },
     "TurnTimingAttemptKindCounts": {
       "properties": {
-        "fallback": {
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
         "primary": {
           "format": "uint32",
           "maximum": 4294967295,
@@ -3318,7 +3233,6 @@
         }
       },
       "required": [
-        "fallback",
         "primary",
         "retry"
       ],
@@ -3436,7 +3350,6 @@
             }
           ],
           "default": {
-            "fallback": 0,
             "primary": 0,
             "retry": 0
           }
@@ -3464,7 +3377,7 @@
         },
         "continuationAfterTruncationCount": {
           "default": 0,
-          "description": "Tool-result generations immediately following provider-visible output that actually omitted or truncated canonical tool information. Temporal succession only: this does not establish an extra generation caused by truncation. Historical causal spelling is accepted on input.",
+          "description": "Tool-result generations immediately following provider-visible output that actually omitted or truncated canonical tool information. Temporal succession only: this does not establish an extra generation caused by truncation.",
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -3572,13 +3485,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "modelFallbackCount": {
-          "description": "Schema 37+: unique fallback entries. A subset of model_retry_count.",
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
         "modelRequestCount": {
           "format": "uint32",
           "maximum": 4294967295,
@@ -3594,7 +3500,7 @@
           "type": "integer"
         },
         "modelRetryCount": {
-          "description": "Schema 37+: unique physical retry/fallback transport entries, not plans.",
+          "description": "Unique physical same-transport retries, not plans.",
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -3923,7 +3829,6 @@
         "clockRegressionCount",
         "invalidTransitionCount",
         "mcpElicitationWaitCount",
-        "modelFallbackCount",
         "modelRequestCount",
         "modelRetryCount",
         "permissionWaitCount",
@@ -4637,7 +4542,6 @@
     "TurnTimingGenerationPurposeCounts": {
       "properties": {
         "artifactContinuation": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -4650,7 +4554,6 @@
           "type": "integer"
         },
         "coordination": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -4663,14 +4566,12 @@
           "type": "integer"
         },
         "implementationDecision": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
         "initialReasoning": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -4683,7 +4584,6 @@
           "type": "integer"
         },
         "terminalCompletionReasoning": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -4703,9 +4603,14 @@
         }
       },
       "required": [
+        "artifactContinuation",
         "compactionRecovery",
+        "coordination",
         "failureDiagnosis",
+        "implementationDecision",
+        "initialReasoning",
         "repair",
+        "terminalCompletionReasoning",
         "validationInterpretation",
         "wait"
       ],
@@ -4717,9 +4622,7 @@
         "tool_continuation",
         "compaction",
         "subagent",
-        "other",
-        "completion_review",
-        "completion_repair_rereview"
+        "other"
       ],
       "type": "string"
     },
@@ -5338,7 +5241,7 @@
           "type": "integer"
         },
         "physicalAttemptIds": {
-          "description": "Physical provider attempts observed for this logical request, including retries and transport fallbacks.",
+          "description": "Physical provider attempts observed for this logical request, including same-transport retries.",
           "items": {
             "type": "string"
           },
@@ -5674,13 +5577,7 @@
         "workspace_mutation",
         "validation_result",
         "failure_observation",
-        "new_source_evidence",
-        "new_input",
-        "plan_change",
-        "completion_state",
-        "structured_action_change",
-        "new_named_evidence",
-        "source_closure"
+        "new_source_evidence"
       ],
       "type": "string"
     },
@@ -6833,7 +6730,7 @@
           }
         }
       ],
-      "description": "Reconciliation summary for all accepted tool executions in a turn.\n\n`complete` is true for a turn with no accepted calls. Otherwise it requires every accepted execution to have a timing record, terminal outcome, and exactly-once persisted projection, with no orphan or duplicate lifecycle records and no ledger overflow.",
+      "description": "Reconciliation summary for all accepted tool executions in a turn.\n\n`complete` requires every accepted execution to have a timing record, terminal outcome, and exactly-once persisted projection. Even with no accepted calls, orphan or duplicate lifecycle records and ledger overflow prevent completeness.",
       "properties": {
         "acceptedCount": {
           "default": 0,

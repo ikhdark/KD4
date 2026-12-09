@@ -30,7 +30,6 @@ pub use model::ProjectsPage;
 /// Preferred entrypoint: owns configuration and metrics.
 pub use runtime::StateRuntime;
 pub use runtime::InputReceipt;
-pub use runtime::{ExternalAgentConfigImportFailureRecord, ExternalAgentConfigImportHistoryCursor, ExternalAgentConfigImportHistoryRecord, ExternalAgentConfigImportSuccessRecord};
 pub use runtime::connect_sqlite_pool_with_retry;
 
 pub use audit::ThreadStateAuditRow;
@@ -42,6 +41,7 @@ pub use bugs::BugCreateParams;
 pub use bugs::BugCreateResult;
 pub use bugs::BugFailureCategory;
 pub use bugs::BugStore;
+pub use extract::RolloutProviderAttribution;
 pub use extract::ThreadMetadataRolloutReducer;
 /// Low-level storage engine: useful for focused tests.
 ///
@@ -51,13 +51,6 @@ pub use extract::apply_rollout_items;
 pub use extract::latest_rollout_recency_at;
 pub use extract::rollout_item_affects_thread_metadata;
 pub use migrations::migrate_tolerating_concurrent_initializers;
-pub use model::AgentJob;
-pub use model::AgentJobCreateParams;
-pub use model::AgentJobItem;
-pub use model::AgentJobItemCreateParams;
-pub use model::AgentJobItemStatus;
-pub use model::AgentJobProgress;
-pub use model::AgentJobStatus;
 pub use model::Anchor;
 pub use model::BackfillState;
 pub use model::BackfillClaim;

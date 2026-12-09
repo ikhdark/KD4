@@ -6,7 +6,7 @@ use super::history::bind_omission_receipts_to_recovery;
 use super::history::build_task_input_checkpoint_with_details;
 use super::history::compaction_context_message;
 use super::history::compaction_output_call_id;
-use super::history::compaction_summary_items;
+use super::history::consumed_source_items;
 use super::history::new_omission_receipt_ids;
 use super::history::omission_receipt_envelope_tokens;
 use super::history::task_compaction_items;
@@ -32,10 +32,10 @@ pub(crate) async fn prepare_remote_task_input_checkpoint(
         .iter()
         .rposition(|item| matches!(
             item,
-            ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+            ResponseItem::Compaction { .. }
         ))
         .map_or(0, |index| index + 1);
-    let observations = compaction_summary_items(&untrimmed_items[window_start..])
+    let observations = consumed_source_items(&untrimmed_items[window_start..])
         .into_iter()
         .filter(|item| {
             matches!(item, ResponseItem::Message { role, .. } if role == "assistant")
@@ -131,7 +131,7 @@ Later update_plan results replace it. Original remaining requirements and pinned
 /// unbounded size. Unlike consumed-output retirement, this never asserts that
 /// the model observed the result or that uncertain effects were resolved.
 /// Archive the exact item before changing its body, keeping its call identity
-/// and success metadata. Both local and remote replacement paths use this.
+/// and success metadata.
 pub(crate) async fn bound_compaction_tool_outputs(
     sess: &Session,
     items: &mut [ResponseItem],
@@ -268,24 +268,6 @@ pub(super) async fn persist_compaction_recovery(
     // before replacement history can retire the exact source text.
     sess.flush_tool_history_persistence().await?;
     Ok(sidecar)
-}
-
-pub(super) fn local_compaction_source_recovery(
-    task_items: Vec<ResponseItem>,
-    summarized_items: &[ResponseItem],
-    needs_source_recovery: bool,
-    overflow_omissions: Vec<serde_json::Value>,
-) -> Option<tokio::task::JoinHandle<CanonicalToolResult>> {
-    needs_source_recovery.then(|| {
-        let summarized_items = summarized_items.to_vec();
-        // Serialization is measurable for large consumed sources. Keep it off
-        // the async executor and overlap it with the existing model request.
-        // Only pure serialization runs here: all durable writes remain awaited
-        // by compaction before it may publish replacement history.
-        tokio::task::spawn_blocking(move || {
-            compaction_text_recovery_with_source(task_items, &summarized_items, overflow_omissions)
-        })
-    })
 }
 
 fn compaction_text_recovery_with_source(

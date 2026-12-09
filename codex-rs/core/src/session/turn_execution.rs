@@ -743,10 +743,11 @@ impl SamplingRequestSignalCollector {
     }
 
     fn validation_semantics(&self, tool_name: &ToolName, arguments: &Value) -> bool {
-        let Some(format) = self.runtime_semantics(tool_name).command else {
-            return false;
-        };
-        validation_status_from_arguments(&format.canonical_name(), arguments)
+        self.runtime_semantics(tool_name).native_command
+            && validation_status_from_arguments(
+                &ToolName::plain(crate::tools::EXEC_COMMAND_TOOL_NAME),
+                arguments,
+            )
     }
 
     pub(crate) fn accumulate_qualification(&self, observed: &mut declarations::Observations) {
@@ -884,7 +885,7 @@ impl SamplingRequestSignalCollector {
         state.saw_validation |= validation;
         state.saw_mutation |= mutation;
         state.saw_coordination |= semantics.coordination;
-        if semantics.command.is_some() || live_process_poll {
+        if semantics.native_command || live_process_poll {
             state.record_validation_check(ordinal, tool_name, &canonical.value);
         }
         if validation {
@@ -1004,46 +1005,20 @@ impl SamplingRequestSignalCollector {
                 .agent_deliveries
                 .extend(deliveries);
         }
-        self.record_registered_owner_result(
+        if let Some(observation) = authoritative_wait_observation(
             "multi_agent_v2",
             tool_name,
             payload,
             signal,
             result.as_ref(),
-            false,
-        );
-    }
-
-    pub(crate) fn record_registered_owner_result(
-        &self,
-        adapter: &str,
-        tool_name: &ToolName,
-        payload: &ToolPayload,
-        signal: Option<&Value>,
-        result: Option<&Value>,
-        nested: bool,
-    ) {
-        // A nested export completes its own operation, not the enclosing
-        // cell's assignment. A worker's accepted `deliver: true` report is its
-        // declared final result: `authoritative_wait_observation` surfaces it
-        // only when that cell's other tool calls were plan updates and every
-        // outcome succeeded, the same proof the direct path requires.
-        if nested && adapter == "agent_job_csv_export" {
-            return;
-        }
-        let Some(observation) =
-            authoritative_wait_observation(adapter, tool_name, payload, signal, result)
-        else {
-            return;
-        };
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !nested {
+        ) {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.direct_wait_agent_count = state.direct_wait_agent_count.saturating_add(1);
+            state.authoritative_wait_observations.push(observation);
         }
-        state.authoritative_wait_observations.push(observation);
     }
 
     pub(crate) fn record_code_mode_parent(&self, cell_id: &str, parent_call_id: Option<&str>) {
@@ -1157,7 +1132,7 @@ impl SamplingRequestSignalCollector {
         state.saw_validation |= validation;
         state.saw_mutation |= mutation;
         state.saw_coordination |= semantics.coordination;
-        if semantics.command.is_some() || tool_name_matches(tool_name, "write_stdin") {
+        if semantics.native_command || tool_name_matches(tool_name, "write_stdin") {
             state.record_validation_check(ordinal, tool_name, &canonical.value);
         }
         state.observe_command_validation(ordinal, signal);
@@ -1256,7 +1231,7 @@ impl SamplingRequestSignalCollector {
         state.saw_validation |= validation;
         state.saw_mutation |= mutation;
         state.saw_coordination |= coordination;
-        if semantics.command.is_some()
+        if semantics.native_command
             && let Some(canonical) = canonical.as_ref()
         {
             state.record_validation_check(ordinal, tool_name, &canonical.value);
@@ -2170,12 +2145,7 @@ fn sampling_plan(signal: Option<&Value>) -> Option<UpdatePlanArgs> {
 
 fn sampling_source_evidence(signal: Option<&Value>) -> Option<Value> {
     signal
-        .and_then(|value| {
-            value
-                .get("semantic_evidence")
-                .or_else(|| value.get("source_evidence"))
-                .or_else(|| value.get("source_closure"))
-        })
+        .and_then(|value| value.get("semantic_evidence"))
         .filter(|value| !value.is_null())
         .cloned()
 }
@@ -2308,7 +2278,7 @@ fn structured_action_identity_from_canonical(
     .ok()?;
     let identity = hex::encode(Sha256::digest(action.as_bytes()));
     let mut evidence_arguments = normalized_read.unwrap_or_else(|| canonical.value.clone());
-    if ["exec_command", "shell_command", "write_stdin"]
+    if ["exec_command", "write_stdin"]
         .iter()
         .any(|name| tool_name_matches(tool_name, name))
         && let Some(arguments) = evidence_arguments.as_object_mut()
@@ -2547,7 +2517,7 @@ fn canonical_response_body(response: &ResponseInputItem) -> Option<Value> {
     Some(canonicalize_json(&value))
 }
 
-pub(crate) fn canonical_authoritative_result(response: &ResponseInputItem) -> Option<Value> {
+fn canonical_authoritative_result(response: &ResponseInputItem) -> Option<Value> {
     response_output_text(response)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .map(|value| canonicalize_json(&value))
@@ -2601,11 +2571,6 @@ fn authoritative_wait_observation(
         })
         .flatten();
     if owner.is_empty() || state_revision.is_empty() {
-        return None;
-    }
-    if !matches!(expected_adapter, "multi_agent_v2" | "code_mode_cell")
-        && (receipt_identity.is_empty() || surfaceable_message.is_none())
-    {
         return None;
     }
     let action = canonical_tool_action(payload);
@@ -2692,16 +2657,10 @@ fn canonical_tool_payload(action: &CanonicalToolAction) -> Value {
 }
 
 fn command_invocation(tool_name: &ToolName, arguments: &Value) -> Option<CommandInvocation> {
-    if tool_name.namespace.is_some() {
+    if !tool_name_matches(tool_name, crate::tools::EXEC_COMMAND_TOOL_NAME) {
         return None;
     }
-    // Decode native wire formats only. Scheduling and proof eligibility come
-    // from the registered runtime's CommandArgumentFormat, not its alias.
-    let script_field = match tool_name.name.as_str() {
-        "shell_command" => "command",
-        "exec_command" | "unified_exec" => "cmd",
-        _ => return None,
-    };
+    let script_field = "cmd";
     let args = match arguments.get("args") {
         Some(value) => Some(
             value
@@ -2754,10 +2713,7 @@ fn source_invocation_class_from_canonical(
     {
         return StructuredActionClass::BroadSource;
     }
-    if !["exec_command", "shell_command", "unified_exec"]
-        .iter()
-        .any(|candidate| tool_name_matches(tool_name, candidate))
-    {
+    if !tool_name_matches(tool_name, crate::tools::EXEC_COMMAND_TOOL_NAME) {
         return StructuredActionClass::Other;
     }
     if !matches!(payload, ToolPayload::Function { .. }) || canonical.identity_payload.is_none() {

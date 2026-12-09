@@ -10,7 +10,6 @@ use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::plan_spec::create_update_plan_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::plan_tool::UpdatePlanArgs;
@@ -226,12 +225,6 @@ impl PlanHandler {
             }
         };
 
-        if invocation.step_context.turn.collaboration_mode.mode == ModeKind::Plan {
-            return Err(no_effects(
-                "update_plan is a TODO/checklist tool and is not allowed in Plan mode".to_string(),
-            ));
-        }
-
         let mut arguments: JsonValue = serde_json::from_str(arguments).map_err(|error| {
             no_effects(format!("failed to parse function arguments: {error}"))
         })?;
@@ -287,8 +280,7 @@ impl PlanHandler {
                 ))
             })?;
         requested_args.sampling_revision = step_context.plan_sampling_revision.clone();
-        requested_args.anchor_work_input =
-            turn.config.features.enabled(codex_features::Feature::Kd4Runtime);
+        requested_args.anchor_work_input = true;
         requested_args.validate_operation().map_err(no_effects)?;
         if requested_args.inventory.as_ref().is_some_and(|inventory| inventory.has_worker_evidence())
             && turn.session_source.get_agent_path().is_some_and(|path| !path.is_root())
@@ -355,7 +347,7 @@ impl PlanHandler {
             let scope_guard = if needs_scope_inputs {
                 let (guard, inputs) = tokio::select! {
                     result = session.plan_scope_inputs_for_turn(
-                        requested_args.anchor_work_input.then_some(turn.sub_id.as_str()),
+                        Some(turn.sub_id.as_str()),
                     ) => result.map_err(|error|
                         no_effects(format!("scope authorization unavailable: {error}; no changes were made")))?,
                     _ = cancellation_token.cancelled() => return Err(no_effects(
@@ -433,7 +425,7 @@ impl PlanHandler {
                     }
                     let store = coordinator.store()
                         .ok_or_else(|| no_effects("worker proof requires initialized durable coordination".into()))?;
-                    let cwd = turn.environments.single_local_environment_cwd()
+                    let cwd = turn.environments.primary().map(|environment| environment.native_cwd())
                         .ok_or_else(|| no_effects("worker proof requires a local root workspace".into()))?;
                     let cwd = cwd.to_path_buf();
                     let repository = codex_git_utils::get_git_repo_root(&cwd).unwrap_or(cwd);
@@ -508,8 +500,8 @@ impl PlanHandler {
                 return Ok(boxed_tool_output(output));
             }
             let snapshot = staged.snapshot_item();
-            // Even a no-op may retry an earlier failed publication or migrate a
-            // legacy snapshot that had no requirement lineage.
+            // Even a no-op may retry earlier failed publication or replace a
+            // checkpoint with incomplete lineage.
             session
                 .persist_rollout_items_then_sync(&[
                     codex_protocol::protocol::RolloutItem::ResponseItem(snapshot),
@@ -524,9 +516,8 @@ impl PlanHandler {
                 turn.turn_timing_state.record_measurement_annotations(measurements);
             }
             drop(scope_guard);
-            if turn.config.features.enabled(codex_features::Feature::Kd4Runtime)
-                && (cites_native_validation
-                    || !update.lineage.obligation_summary(&update.current).unresolved.is_empty())
+            if cites_native_validation
+                || !update.lineage.obligation_summary(&update.current).unresolved.is_empty()
             {
                 // Reuse turn-local state; a later resolution must not discard an
                 // already finalized candidate before the terminal owner accepts it.

@@ -3,6 +3,82 @@
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::sandboxing::ToolCtx;
+use codex_tools::ToolOutputProjectionRange;
+
+const MAX_FAILURE_DIAGNOSTIC_BYTES: usize = 12 * 1024;
+const MAX_FAILURE_DIAGNOSTIC_LINES: usize = 200;
+
+struct DiagnosticWindow {
+    start: usize,
+    end: usize,
+    start_line: usize,
+    end_line: usize,
+}
+
+impl DiagnosticWindow {
+    fn range(&self, id: &str) -> Option<ToolOutputProjectionRange> {
+        (!id.is_empty() && self.end > self.start).then(|| ToolOutputProjectionRange {
+            id: id.to_string(),
+            start_line: self.start_line,
+            end_line: self.end_line,
+        })
+    }
+}
+
+fn diagnostic_window(text: &str) -> DiagnosticWindow {
+    use std::collections::VecDeque;
+    let mut tail = VecDeque::new();
+    let mut offset = 0;
+    let mut line_count = 0;
+    let mut found_critical = false;
+    let (mut start, mut end, mut start_line, mut end_line) = (0, 0, 1, 0);
+    for line in text.split_inclusive('\n') {
+        line_count += 1;
+        let next = offset + line.len();
+        if !found_critical {
+            tail.push_back((offset, line_count));
+            while tail.front().is_some_and(|&(first, number)| {
+                next - first > MAX_FAILURE_DIAGNOSTIC_BYTES
+                    || line_count - number >= MAX_FAILURE_DIAGNOSTIC_LINES
+            }) {
+                tail.pop_front();
+            }
+            if codex_command_analysis::shell_output_summary::is_critical_output_line(line) {
+                found_critical = true;
+                start = offset;
+                end = start;
+                start_line = line_count;
+                end_line = line_count - 1;
+            }
+        }
+        if found_critical
+            && end == offset
+            && next - start <= MAX_FAILURE_DIAGNOSTIC_BYTES
+            && line_count - start_line < MAX_FAILURE_DIAGNOSTIC_LINES
+        {
+            end = next;
+            end_line = line_count;
+        }
+        offset = next;
+    }
+    if text.len() <= MAX_FAILURE_DIAGNOSTIC_BYTES && line_count <= MAX_FAILURE_DIAGNOSTIC_LINES {
+        (start, end, start_line, end_line) = (0, text.len(), 1, line_count);
+    } else if !found_critical {
+        (start, start_line) = tail.front().copied().unwrap_or((text.len(), line_count + 1));
+        (end, end_line) = (text.len(), line_count);
+    }
+    DiagnosticWindow { start, end, start_line, end_line }
+}
+
+pub(crate) fn validation_diagnostic_range(
+    id: &str,
+    canonical_output: &[u8],
+) -> Option<ToolOutputProjectionRange> {
+    if id.is_empty() || canonical_output.is_empty() {
+        return None;
+    }
+    diagnostic_window(std::str::from_utf8(canonical_output).ok()?).range(id)
+}
 
 /// Historical proof supplied by the validation owner, not a command launch.
 pub(crate) fn is_compilation_evidence_reuse(receipt: &serde_json::Value) -> bool {
@@ -91,11 +167,9 @@ pub(crate) async fn reserve_policy(
     if !declared && !classification.is_validation() {
         return Ok(None);
     }
-    let sandbox = turn.file_system_sandbox_context(None, cwd);
+    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let before_observation = turn.full_suite_budget.compilation_edit_clock();
-    let receipt_inputs = if classification == Class::TargetedCompilation
-        && environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
-    {
+    let receipt_inputs = if classification == Class::TargetedCompilation {
         node_syntax_receipt_inputs(command, cwd, environment, fs, &sandbox).await
     } else { None };
     let revision = if let Some(named) = receipt_inputs {
@@ -132,27 +206,24 @@ pub(crate) async fn reserve_policy(
             ));
             serde_json::json!([environment_id, execution_scope, source_selection, context_hash])
         }.to_string();
-        let native_cwd = (environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID)
-            .then(|| cwd.to_abs_path().ok()).flatten();
+        let native_cwd = cwd.to_abs_path().map_err(|_| {
+            crate::tools::context::boxed_tool_output(policy_refusal(turn, "validation working directory is not a native absolute path"))
+        })?;
         let explicit_inputs = if !unambiguous { Some(Vec::new()) } else {
             codex_command_analysis::validation::explicit_compilation_inputs(&selection, command).map(|paths|
-                paths.into_iter().map(|path| match native_cwd.as_ref() {
-                    Some(base) => codex_utils_absolute_path::AbsolutePathBuf::resolve_literal_path_against_base(path, base)
-                        .to_path_buf(),
-                    None if path.has_root() => path,
-                    None => std::path::PathBuf::from(cwd.inferred_native_path_string()).join(path),
-                }).collect::<Vec<_>>())
+                paths.into_iter().map(|path|
+                    codex_utils_absolute_path::AbsolutePathBuf::resolve_literal_path_against_base(path, &native_cwd)
+                        .to_path_buf()
+                ).collect::<Vec<_>>())
         };
         let mut paths = explicit_inputs.clone().unwrap_or_default();
-        let mut fingerprints = if native_cwd.is_some() && !paths.is_empty() {
+        let mut fingerprints = if !paths.is_empty() {
             let paths = paths.clone();
             tokio::task::spawn_blocking(move || crate::git_workspace::compilation_input_fingerprints(paths))
                 .await.unwrap_or_default()
         } else { Default::default() };
-        if explicit_inputs.is_none() && unambiguous
-            && let Some(cwd) = native_cwd.as_ref()
-        {
-            let (selection, command, cwd) = (selection.clone(), command.to_vec(), cwd.to_path_buf());
+        if explicit_inputs.is_none() && unambiguous {
+            let (selection, command, cwd) = (selection.clone(), command.to_vec(), native_cwd.to_path_buf());
             let environment = environment.clone();
             if let Ok(Some((named, current))) = tokio::task::spawn_blocking(move || {
                 let cwd = codex_command_analysis::validation::compilation_cargo_cwd(&command, &cwd)?;
@@ -289,7 +360,6 @@ pub(crate) async fn retain_exec_compilation(
     call_id: &str,
     response: &mut crate::tools::context::ExecCommandToolOutput,
     environment: &crate::session::turn_context::TurnEnvironment,
-    cwd: &codex_utils_path_uri::PathUri,
     validation_targets: Option<Vec<NativeValidationTarget>>,
 ) {
     if response.exit_code != Some(0) || !response.process_exited || response.error.is_some()
@@ -299,7 +369,7 @@ pub(crate) async fn retain_exec_compilation(
     }
     let Some(output) = response.process_output.as_deref() else { return; };
     if let Some(proof) = retain_compilation_success(
-        session, turn, call_id, environment, cwd, output, &mut response.raw_output_artifact,
+        session, turn, call_id, environment, output, &mut response.raw_output_artifact,
         response.session_capabilities.as_ref().map(|caps| caps.incarnation),
         response.wall_time, validation_targets, || true,
     ).await {
@@ -316,7 +386,6 @@ pub(crate) async fn retain_compilation_success(
     turn: &TurnContext,
     call_id: &str,
     environment: &crate::session::turn_context::TurnEnvironment,
-    cwd: &codex_utils_path_uri::PathUri,
     output: &crate::unified_exec::ProcessOutputSnapshot,
     raw_output_artifact: &mut Option<crate::tools::command_output_artifact::RawOutputArtifact>,
     incarnation: Option<uuid::Uuid>,
@@ -342,7 +411,7 @@ pub(crate) async fn retain_compilation_success(
     if reference["capture_complete"] != true {
         return None;
     }
-    let sandbox = turn.file_system_sandbox_context(None, cwd);
+    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let current = compilation_reuse_fingerprints(
         environment.environment.get_filesystem().as_ref(), &sandbox, &paths,
     ).await;

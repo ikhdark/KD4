@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use codex_analytics::CompactionImplementation;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
 use codex_analytics::SkillInvocation;
@@ -10,8 +9,6 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::WarningEvent;
 use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -20,15 +17,8 @@ use tracing::trace;
 use tracing::warn;
 
 use crate::client::ModelClientSession;
-use crate::compact::InitialContextInjection;
-use crate::compact::InlineAutoCompactReuse;
-use crate::compact::run_inline_auto_compact_task;
-use crate::compact::should_use_remote_compact_task;
-use crate::compact::model_fallback::record_model_fallback;
-use crate::compact::model_fallback::should_retry_with_current_model;
-use crate::compact::remote::run_inline_remote_auto_compact_task as run_inline_remote_auto_compact_task_v2;
+use crate::compact::remote::run_inline_remote_auto_compact_task;
 use crate::context::world_state::WorldState;
-use crate::responses_retry::ResponsesRecoveryWait;
 use crate::session::PreviousTurnSettings;
 use crate::session::context_window;
 use crate::session::session::Session;
@@ -65,7 +55,7 @@ pub(super) fn can_defer_compaction_once(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PreSamplingCompactionReason {
-    PreviousModel,
+    ModelTransition,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,7 +75,7 @@ pub(super) async fn run_history_pre_sampling_compact(
     cancellation_token: &CancellationToken,
 ) -> CodexResult<Option<PreSamplingCompactionReason>> {
     if check_previous_model
-        && maybe_run_previous_model_inline_compact(
+        && maybe_run_model_transition_compact(
             sess,
             turn_context,
             client_session,
@@ -94,7 +84,7 @@ pub(super) async fn run_history_pre_sampling_compact(
         )
         .await?
     {
-        return Ok(Some(PreSamplingCompactionReason::PreviousModel));
+        return Ok(Some(PreSamplingCompactionReason::ModelTransition));
     }
     if check_previous_model && turn_context.config.completed_tool_history_projection {
         retire_consumed_tool_outputs_for_model_switch(sess, turn_context, cancellation_token).await;
@@ -224,7 +214,6 @@ pub(super) async fn run_pending_input_pre_sampling_compact(
     run_auto_compact(
         sess,
         step_context,
-        /*fallback_step_context*/ None,
         selected_skill_invocations,
         client_session,
         /*prefetched_world_state*/ None,
@@ -249,11 +238,8 @@ async fn remote_checkpoint_tail_below_reserve(sess: &Session, pending_tokens: i6
     let history = sess.state.lock().await.history.clone();
     let mut tokens = pending_tokens;
     for item in history.raw_items().iter().rev() {
-        if matches!(item, ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }) {
+        if matches!(item, ResponseItem::Compaction { .. }) {
             return Some(tokens);
-        }
-        if crate::compact::is_compaction_summary_item(item) {
-            return None;
         }
         tokens = tokens.saturating_add(crate::context_manager::estimate_item_token_count(item));
         if tokens >= FINAL_ANSWER_TOKEN_RESERVE {
@@ -271,35 +257,11 @@ fn comp_hash_changed(previous: Option<&str>, current: Option<&str>) -> bool {
         .is_some_and(|(previous, current)| previous != current)
 }
 
-/// Captures the current model's request-scoped state for retrying previous-model compaction.
+/// Compacts on the current model when changing compaction compatibility or switching
+/// to a smaller context window under pressure.
 ///
-/// Returns `None` when the active authentication does not use the Codex backend, the provider is
-/// not OpenAI, or the previous and current model are the same.
-async fn capture_current_model_fallback_step_context(
-    sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
-    previous_model: &str,
-) -> Option<Arc<StepContext>> {
-    let uses_codex_backend = turn_context
-        .auth_manager
-        .as_deref()
-        .is_some_and(codex_login::AuthManager::current_auth_uses_codex_backend);
-    if !uses_codex_backend
-        || !turn_context.provider.info().is_openai()
-        || previous_model == turn_context.model_info.slug
-    {
-        return None;
-    }
-    sess.capture_step_context(Arc::clone(turn_context))
-        .await
-        .ok()
-}
-
-/// Runs pre-sampling compaction against the previous model when its compaction compatibility
-/// hash changed or when switching to a smaller context-window model.
-///
-/// Returns `Err(_)` only when compaction was attempted and failed.
-async fn maybe_run_previous_model_inline_compact(
+/// Returns an error if required model metadata or compaction is unavailable.
+async fn maybe_run_model_transition_compact(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     client_session: &mut ModelClientSession,
@@ -337,28 +299,26 @@ async fn maybe_run_previous_model_inline_compact(
     if !should_compact_for_comp_hash_change && previous_model == turn_context.model_info.slug {
         return Ok(false);
     }
-    let previous_model_turn_context = Arc::new(
-        turn_context
-            .with_model(previous_model.clone(), &sess.services.models_manager)
-            .await,
-    );
-
-    let downshift_window = turn_context.model_context_window().filter(|new_window| {
-        previous_model_turn_context.model_info.slug != turn_context.model_info.slug
-            && previous_model_turn_context
-                .model_context_window()
+    let downshift_window = if previous_model != turn_context.model_info.slug {
+        let config = &turn_context.config;
+        let previous = sess.services.models_manager
+            .get_model_info(
+                &previous_model,
+                &config.to_models_manager_config(),
+                config.http_client_factory(),
+            )
+            .await?;
+        turn_context.model_context_window().filter(|new_window| {
+            previous.effective_context_window()
                 .is_some_and(|old_window| old_window > *new_window)
-    });
+        })
+    } else {
+        None
+    };
     if should_compact_for_comp_hash_change {
         let step_context = sess
-            .capture_step_context(Arc::clone(&previous_model_turn_context))
+            .capture_step_context(Arc::clone(turn_context))
             .await?;
-        let fallback_step_context = capture_current_model_fallback_step_context(
-            sess,
-            turn_context,
-            previous_model.as_str(),
-        )
-        .await;
         let diagnostic_started = tracing::enabled!(tracing::Level::DEBUG)
             .then(std::time::Instant::now);
         tracing::debug!(target: "codex_core::session::turn",
@@ -371,7 +331,6 @@ async fn maybe_run_previous_model_inline_compact(
         run_auto_compact(
             sess,
             step_context,
-            fallback_step_context,
             /*selected_skill_invocations*/ &[],
             client_session,
             /*prefetched_world_state*/ None,
@@ -404,7 +363,7 @@ async fn maybe_run_previous_model_inline_compact(
         return Ok(false);
     };
     let active_context_tokens = sess.get_total_token_usage().await;
-    let previous_model_limit_reached = match turn_context
+    let downshift_limit_reached = match turn_context
         .config
         .model_auto_compact_token_limit_scope
     {
@@ -418,16 +377,10 @@ async fn maybe_run_previous_model_inline_compact(
         }
         AutoCompactTokenLimitScope::BodyAfterPrefix => active_context_tokens >= new_context_window,
     };
-    if previous_model_limit_reached {
+    if downshift_limit_reached {
         let step_context = sess
-            .capture_step_context(Arc::clone(&previous_model_turn_context))
+            .capture_step_context(Arc::clone(turn_context))
             .await?;
-        let fallback_step_context = capture_current_model_fallback_step_context(
-            sess,
-            turn_context,
-            previous_model.as_str(),
-        )
-        .await;
         let diagnostic_started = tracing::enabled!(tracing::Level::DEBUG)
             .then(std::time::Instant::now);
         tracing::debug!(target: "codex_core::session::turn",
@@ -440,7 +393,6 @@ async fn maybe_run_previous_model_inline_compact(
         run_auto_compact(
             sess,
             step_context,
-            fallback_step_context,
             /*selected_skill_invocations*/ &[],
             client_session,
             /*prefetched_world_state*/ None,
@@ -467,9 +419,8 @@ async fn maybe_run_previous_model_inline_compact(
     Ok(false)
 }
 
-/// Check the committed history, which may have been produced by the previous
-/// model and augmented during installation. Pending planning and prepared
-/// admission still own the limits of the complete next request.
+/// Check the next request after the checkpoint commits. Pending planning and
+/// prepared admission still own the limits of the complete next request.
 async fn validate_downshift_compaction_budget(
     sess: &Session,
     turn_context: &TurnContext,
@@ -484,7 +435,7 @@ async fn validate_downshift_compaction_budget(
     }
     if status.token_limit_reached {
         return Err(CodexErr::Fatal(format!(
-            "Compaction did not bring the context below the token limit for {}. Reduce context or start a new task.",
+            "The remote checkpoint was saved, but continuation would exceed the token limit for {}. Reduce context or start a new task.",
             turn_context.model_info.slug,
         )));
     }
@@ -494,8 +445,6 @@ async fn validate_downshift_compaction_budget(
 /// Outputs first consumed by the newest generations stay inline as the active
 /// working set when consumed results are retired under context pressure.
 const CONTEXT_PRESSURE_KEPT_GENERATIONS: usize = 3;
-/// After the summary request failed, keep only the newest generation inline.
-const FAILED_COMPACTION_KEPT_GENERATIONS: usize = 1;
 /// Routine soft-limit retirement must reclaim at least this share of the band
 /// between the automatic-compaction limit and its two-thirds target (a
 /// twenty-fourth of the limit). In recorded sessions every smaller relief was
@@ -518,7 +467,6 @@ async fn retire_consumed_tool_outputs_for_model_switch(
     cancellation_token: &CancellationToken,
 ) {
     if cancellation_token.is_cancelled()
-        || !turn_context.provider.info().is_openai()
         || sess
             .previous_turn_settings()
             .await
@@ -834,7 +782,6 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
     let saved_tokens = {
         let state = sess.state.lock().await;
         let calibrate = |local| state.prompt_token_calibration.estimate(
-            &turn_context.config.model_provider_id,
             &turn_context.model_info.slug,
             local,
         );
@@ -904,7 +851,6 @@ pub(super) enum ContextPressureRelief {
     RoutineRetirement,
     /// Retired past the kept generations after a summary failed. This spends
     /// the worker's context budget but does not apply a summary or replacement.
-    FallbackRetirement,
     /// Summarized or replaced history.
     Compaction,
 }
@@ -1047,7 +993,7 @@ impl Drop for RetirementAttemptObservation<'_> {
 /// context under both its automatic-compaction and physical window limits,
 /// so the LLM summary is unnecessary. An insufficient candidate, including
 /// routine soft relief below `ROUTINE_SOFT_RETIREMENT_MIN_RECLAIM_DIVISOR`'s
-/// floor, is left for summarization; if new history arrives during
+/// floor, is left for remote compaction; if new history arrives during
 /// publication, valid pins remain and compaction follows.
 ///
 /// `projected_pressure` is the next prompt's absolute projection when the
@@ -1298,63 +1244,6 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
     true
 }
 
-/// Describes a compaction failure the turn recovers from. The overflow error's
-/// own text tells the user to start a new thread, which is wrong while local
-/// compaction or exact retirement continues the turn.
-fn recovered_compaction_failure(error: &CodexErr) -> String {
-    match error {
-        CodexErr::ContextWindowExceeded => {
-            "the compaction input exceeds the model's context window".to_string()
-        }
-        error => error.to_string().trim_end_matches('.').to_string(),
-    }
-}
-
-/// A failed local-only summary gets the exact retirement a failed remote
-/// summary already gets: only the newest generation stays inline, and the
-/// turn continues only when that alone clears the pressure its caller measured.
-async fn retire_after_failed_local_compaction(
-    sess: &Session,
-    turn_context: &TurnContext,
-    retire_consumed_outputs: ConsumedOutputRetirement,
-    local_error: CodexErr,
-    cancellation_token: &CancellationToken,
-) -> CodexResult<ContextPressureRelief> {
-    let ConsumedOutputRetirement::Eligible { projected_pressure } = retire_consumed_outputs else {
-        return Err(local_error);
-    };
-    if matches!(local_error, CodexErr::Interrupted | CodexErr::TurnAborted)
-        || crate::responses_retry::is_retry_wait_budget_exhausted(&local_error)
-    {
-        return Err(local_error);
-    }
-    let retired = retire_consumed_tool_outputs_for_context_pressure(
-            sess,
-            turn_context,
-            FAILED_COMPACTION_KEPT_GENERATIONS,
-            projected_pressure,
-            cancellation_token,
-        )
-        .await;
-    if cancellation_token.is_cancelled() {
-        return Err(CodexErr::TurnAborted);
-    }
-    if !retired {
-        return Err(local_error);
-    }
-    sess.send_event(
-        turn_context,
-        EventMsg::Warning(WarningEvent {
-            message: format!(
-                "Local compaction failed: {}. Retired consumed tool results to recovery pins instead; the turn continues.",
-                recovered_compaction_failure(&local_error)
-            ),
-        }),
-    )
-    .await;
-    Ok(ContextPressureRelief::FallbackRetirement)
-}
-
 #[instrument(target = "codex_core::session::turn", 
     level = "trace",
     skip_all,
@@ -1364,7 +1253,6 @@ async fn retire_after_failed_local_compaction(
 pub(super) fn run_auto_compact<'a>(
     sess: &'a Arc<Session>,
     step_context: Arc<StepContext>,
-    fallback_step_context: Option<Arc<StepContext>>,
     selected_skill_invocations: &'a [SkillInvocation],
     client_session: &'a mut ModelClientSession,
     prefetched_world_state: Option<Arc<WorldState>>,
@@ -1374,16 +1262,12 @@ pub(super) fn run_auto_compact<'a>(
     cancellation_token: &'a CancellationToken,
 ) -> BoxFuture<'a, CodexResult<ContextPressureRelief>> {
     // Bound the compaction future at the shared dispatch boundary. Otherwise
-    // each pre-sampling/planning frame embeds every compaction implementation.
+    // each pre-sampling/planning frame embeds the remote compaction future.
     Box::pin(async move {
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
         }
         let turn_context = &step_context.turn;
-        let budget_turn_context = Arc::clone(turn_context);
-        // Each caller reports a returned failure once, at its terminal boundary.
-        // Emit no Error event here: a remote failure may still be recovered
-        // below, and inner paths report only some failures inline.
         // Consumed results already have exact recovery pins. Retiring them
         // costs no model request; summarize only when that cannot bring the
         // window under its limit.
@@ -1424,200 +1308,27 @@ pub(super) fn run_auto_compact<'a>(
             Some(world_state) => world_state,
             None => Arc::new(sess.build_world_state_for_step(step_context.as_ref()).await),
         };
-        let initial_context_injection = InitialContextInjection::AtStart(world_state);
-        let remote_compaction = should_use_remote_compact_task(
-            turn_context.provider.info(),
-            turn_context.config.compact_prompt.as_deref(),
-        );
-        let mut compact_locally = !remote_compaction;
-        let mut recovery_wait = ResponsesRecoveryWait::default();
-        if remote_compaction {
-            emit_compact_metric(
-                &sess.services.session_telemetry,
-                "remote_v2",
-                /*manual*/ false,
-            );
-            let remote_result = run_inline_remote_auto_compact_task_v2(
-                Arc::clone(sess),
-                Arc::clone(&step_context),
-                fallback_step_context.clone(),
-                selected_skill_invocations,
-                client_session,
-                initial_context_injection.clone(),
-                reason,
-                phase,
-                /*emit_error_event*/ false,
-                &mut recovery_wait,
-                cancellation_token,
-            )
-            .await;
-            if let Err(remote_error) = remote_result {
-                if matches!(remote_error, CodexErr::Interrupted | CodexErr::TurnAborted)
-                    || crate::responses_retry::is_retry_wait_budget_exhausted(&remote_error)
-                {
-                    return Err(remote_error);
-                }
-                // A failed summary must not end a long turn: exact retirement
-                // or a streamed local summary can still continue it.
-                if let ConsumedOutputRetirement::Eligible { projected_pressure } =
-                    retire_consumed_outputs
-                    && retire_consumed_tool_outputs_for_context_pressure(
-                        sess,
-                        turn_context,
-                        FAILED_COMPACTION_KEPT_GENERATIONS,
-                        projected_pressure,
-                        cancellation_token,
-                    )
-                    .await
-                {
-                    if cancellation_token.is_cancelled() {
-                        return Err(CodexErr::TurnAborted);
-                    }
-                    sess.send_event(
-                        turn_context,
-                        EventMsg::Warning(WarningEvent {
-                            message: format!(
-                                "Remote compaction failed: {}. Retired consumed tool results to recovery pins instead; the turn continues.",
-                                recovered_compaction_failure(&remote_error)
-                            ),
-                        }),
-                    )
-                    .await;
-                    return Ok(ContextPressureRelief::FallbackRetirement);
-                }
-                if cancellation_token.is_cancelled() {
-                    return Err(CodexErr::TurnAborted);
-                }
-                if !crate::compact::model_fallback::should_retry_with_local_compaction(&remote_error)
-                {
-                    return Err(remote_error);
-                }
-                crate::responses_retry::wait_for_response_retry_after(
-                    &remote_error,
-                    sess.as_ref(),
-                    turn_context.as_ref(),
-                    &mut recovery_wait,
-                    cancellation_token,
-                )
-                .await?;
-                sess.send_event(
-                    turn_context,
-                    EventMsg::Warning(WarningEvent {
-                        message: format!(
-                            "Remote compaction failed: {}. Compacting locally instead.",
-                            recovered_compaction_failure(&remote_error)
-                        ),
-                    }),
-                )
-                .await;
-                compact_locally = true;
-            }
-        }
-        if compact_locally {
-            emit_compact_metric(
-                &sess.services.session_telemetry,
-                "local",
-                /*manual*/ false,
-            );
-            let previous_model = turn_context.model_info.slug.as_str();
-            let initial_attempt = run_inline_auto_compact_task(
-                Arc::clone(sess),
-                Arc::clone(turn_context),
-                InlineAutoCompactReuse {
-                    // Reuse the turn transport, matching the remote-compaction path above.
-                    client_session,
-                    selected_skill_invocations,
-                    prefetched_workspace_identity: None,
-                },
-                initial_context_injection.clone(),
-                reason,
-                phase,
-                /*emit_error_event*/ false,
-                /*run_pre_compact_hook*/ !remote_compaction,
-                &mut recovery_wait,
-                cancellation_token,
-            )
-            .await;
-
-            match initial_attempt {
-                Ok(()) => {}
-                Err(previous_error) => {
-                    let Some(fallback_step_context) = fallback_step_context else {
-                        // A remote failure already tried this retirement above.
-                        if remote_compaction {
-                            return Err(previous_error);
-                        }
-                        return retire_after_failed_local_compaction(
-                            sess,
-                            turn_context,
-                            retire_consumed_outputs,
-                            previous_error,
-                            cancellation_token,
-                        )
-                        .await;
-                    };
-                    if !should_retry_with_current_model(&previous_error) {
-                        return Err(previous_error);
-                    }
-                    crate::responses_retry::wait_for_response_retry_after(
-                        &previous_error,
-                        sess.as_ref(),
-                        turn_context.as_ref(),
-                        &mut recovery_wait,
-                        cancellation_token,
-                    )
-                    .await?;
-
-                    let fallback_turn_context = &fallback_step_context.turn;
-                    let fallback_result = run_inline_auto_compact_task(
-                        Arc::clone(sess),
-                        Arc::clone(fallback_turn_context),
-                        InlineAutoCompactReuse {
-                            client_session,
-                            selected_skill_invocations,
-                            prefetched_workspace_identity: None,
-                        },
-                        initial_context_injection,
-                        reason,
-                        phase,
-                        /*emit_error_event*/ false,
-                        /*run_pre_compact_hook*/ false,
-                        &mut recovery_wait,
-                        cancellation_token,
-                    )
-                    .await;
-                    record_model_fallback(
-                        &sess.services.session_telemetry,
-                        previous_model,
-                        fallback_turn_context.model_info.slug.as_str(),
-                        reason,
-                        CompactionImplementation::Responses,
-                        fallback_result.as_ref().err(),
-                    );
-                    if let Err(fallback_error) = &fallback_result {
-                        sess.send_event(
-                            fallback_turn_context,
-                            EventMsg::Warning(WarningEvent {
-                                message: format!(
-                                    "Compaction failed with the previous model: {previous_error}; retry with the current model also failed: {fallback_error}"
-                                ),
-                            }),
-                        )
-                        .await;
-                    }
-                    fallback_result?;
-                }
-            }
-        }
+        emit_compact_metric(&sess.services.session_telemetry, /*manual*/ false);
+        run_inline_remote_auto_compact_task(
+            sess,
+            &step_context,
+            selected_skill_invocations,
+            client_session,
+            &world_state,
+            reason,
+            phase,
+            cancellation_token,
+        )
+        .await?;
         if matches!(reason, CompactionReason::ContextLimit) {
             let token_status = context_window::context_window_token_status(
                 sess,
-                budget_turn_context.as_ref(),
+                turn_context.as_ref(),
             )
             .await;
             if token_status.token_limit_reached {
                 return Err(CodexErr::Fatal(
-                    "Compaction did not bring the context below its configured token limit. Stopped automatic continuation to prevent repeated compaction and usage drain; reduce context or start a new task.".to_string(),
+                    "The remote checkpoint was saved, but continuation would exceed the configured token limit. Stopped to avoid repeated compaction; reduce context or start a new task.".to_string(),
                 ));
             }
         }

@@ -41,7 +41,6 @@ from ._run import (
     _collect_async_turn_result,
     _collect_turn_result,
 )
-from ._sandbox import Sandbox as Sandbox, _sandbox_mode, _sandbox_policy
 from .async_client import AsyncCodexClient
 from .client import ApprovalHandler, CodexClient, CodexConfig, _Operation, _params_dict
 from .errors import InvalidRequestError, MethodNotFoundError, TransportClosedError
@@ -49,14 +48,10 @@ from .generated.v2_all import (
     AbsolutePathBuf,
     AdditionalContextEntry,
     AgentMessageThreadItem,
-    ApiKeyLoginAccountParams,
-    CollaborationMode,
     FsReadFileRangeParams,
     FsReadFileRangeResponse,
     GetAccountParams,
     GetAccountResponse,
-    InputPermissionProfile,
-    LoginAccountParams,
     MessagePhase,
     ModelListResponse,
     Personality,
@@ -68,7 +63,6 @@ from .generated.v2_all import (
     ThreadArchiveResponse,
     ThreadCompactStartResponse,
     ThreadForkParams,
-    ThreadHistoryMode,
     ThreadListCwdFilter,
     ThreadListParams,
     ThreadListResponse,
@@ -85,7 +79,6 @@ from .generated.v2_all import (
     ThreadTurnsListResponse,
     Turn,
     TurnCompletedNotification,
-    TurnEnvironmentParams,
     TurnInterruptResponse,
     TurnItemsView,
     TurnsPage,
@@ -257,17 +250,6 @@ class Codex:
         """
         return self._client.next_notification(timeout_s)
 
-    def login_api_key(self, api_key: str) -> None:
-        """Authenticate Codex with an API key."""
-        self._client.account_login_start(
-            LoginAccountParams(
-                root=ApiKeyLoginAccountParams(
-                    api_key=api_key,
-                    type="apiKey",
-                )
-            )
-        )
-
     def login_chatgpt(self) -> ChatgptLoginHandle:
         """Start browser-based ChatGPT login and return its live handle."""
         return start_chatgpt_login(self._client)
@@ -293,31 +275,24 @@ class Codex:
             "fs/readFileRange", params, response_model=FsReadFileRangeResponse
         )
 
-    def start_scoped_thread(self, cwd: str | Path, *, ephemeral: bool | None = None) -> Thread:
+    def start_scoped_thread(self, cwd: str | Path) -> Thread:
         """Start with directory-scoped instructions and no inherited conversation."""
-        return self.thread_start(cwd=_scoped_directory(cwd), ephemeral=ephemeral)
+        return self.thread_start(cwd=_scoped_directory(cwd))
 
     # BEGIN GENERATED: Codex.flat_methods
     def thread_start(
         self,
         *,
         approval_mode: ApprovalMode = ApprovalMode.deny_all,
-        allow_provider_model_fallback: bool | None = None,
         base_instructions: str | None = None,
         config: JsonObject | None = None,
         cwd: str | None = None,
         developer_instructions: str | None = None,
-        environments: list[TurnEnvironmentParams] | None = None,
-        ephemeral: bool | None = None,
         experimental_raw_events: bool | None = None,
-        history_mode: ThreadHistoryMode | None = None,
         model: str | None = None,
-        model_provider: str | None = None,
-        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
-        sandbox: Sandbox | None = None,
         selected_capability_roots: list[SelectedCapabilityRoot] | None = None,
         service_name: str | None = None,
         service_tier: str | None | Unset = UNSET,
@@ -328,22 +303,15 @@ class Codex:
         approval_policy = _approval_mode_settings(approval_mode)
         params = ThreadStartParams(
             approval_policy=approval_policy,
-            allow_provider_model_fallback=allow_provider_model_fallback,
             base_instructions=base_instructions,
             config=config,
             cwd=cwd,
             developer_instructions=developer_instructions,
-            environments=environments,
-            ephemeral=ephemeral,
             experimental_raw_events=experimental_raw_events,
-            history_mode=history_mode,
             model=model,
-            model_provider=model_provider,
-            permission_profile=permission_profile,
             permissions=permissions,
             personality=personality,
             runtime_workspace_roots=runtime_workspace_roots,
-            sandbox=_sandbox_mode(sandbox),
             selected_capability_roots=selected_capability_roots,
             service_name=service_name,
             **({"service_tier": service_tier} if service_tier is not UNSET else {}),
@@ -361,13 +329,11 @@ class Codex:
         cursor: str | None = None,
         cwd: ThreadListCwdFilter | None = None,
         limit: int | None = None,
-        model_providers: list[str] | None = None,
         parent_thread_id: str | None = None,
         search_term: str | None = None,
         sort_direction: SortDirection | None = None,
         sort_key: ThreadSortKey | None = None,
         source_kinds: list[ThreadSourceKind] | None = None,
-        use_state_db_only: bool | None = None,
     ) -> ThreadListResponse:
         """List saved conversation threads."""
         params = ThreadListParams(
@@ -376,13 +342,11 @@ class Codex:
             cursor=cursor,
             cwd=cwd,
             limit=limit,
-            model_providers=model_providers,
             parent_thread_id=parent_thread_id,
             search_term=search_term,
             sort_direction=sort_direction,
             sort_key=sort_key,
             source_kinds=source_kinds,
-            use_state_db_only=use_state_db_only,
         )
         return self._client.thread_list(params)
 
@@ -399,13 +363,10 @@ class Codex:
         history: list[ResponseItem] | None = None,
         initial_turns_page: ThreadResumeInitialTurnsPageParams | None = None,
         model: str | None = None,
-        model_provider: str | None = None,
         path: str | None = None,
-        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
-        sandbox: Sandbox | None = None,
         service_tier: str | None | Unset = UNSET,
     ) -> Thread:
         """Resume a thread and attach any requested page as ``initial_turns_page``."""
@@ -421,13 +382,10 @@ class Codex:
             history=history,
             initial_turns_page=initial_turns_page,
             model=model,
-            model_provider=model_provider,
             path=path,
-            permission_profile=permission_profile,
             permissions=permissions,
             personality=personality,
             runtime_workspace_roots=runtime_workspace_roots,
-            sandbox=_sandbox_mode(sandbox),
             **({"service_tier": service_tier} if service_tier is not UNSET else {}),
         )
         # Default to a lightweight resume without overriding explicit caller choices.
@@ -449,16 +407,12 @@ class Codex:
         config: JsonObject | None = None,
         cwd: str | None = None,
         developer_instructions: str | None = None,
-        ephemeral: bool | None = None,
         exclude_turns: bool | None = True,
         last_turn_id: str | None = None,
         model: str | None = None,
-        model_provider: str | None = None,
         path: str | None = None,
-        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
-        sandbox: Sandbox | None = None,
         service_tier: str | None | Unset = UNSET,
         thread_source: ThreadSource | None = None,
     ) -> Thread:
@@ -471,16 +425,12 @@ class Codex:
             config=config,
             cwd=cwd,
             developer_instructions=developer_instructions,
-            ephemeral=ephemeral,
             exclude_turns=exclude_turns,
             last_turn_id=last_turn_id,
             model=model,
-            model_provider=model_provider,
             path=path,
-            permission_profile=permission_profile,
             permissions=permissions,
             runtime_workspace_roots=runtime_workspace_roots,
-            sandbox=_sandbox_mode(sandbox),
             **({"service_tier": service_tier} if service_tier is not UNSET else {}),
             thread_source=thread_source,
         )
@@ -569,18 +519,6 @@ class AsyncCodex:
         await self._ensure_initialized()
         return await self._client.next_notification()
 
-    async def login_api_key(self, api_key: str) -> None:
-        """Authenticate Codex with an API key."""
-        await self._ensure_initialized()
-        await self._client.account_login_start(
-            LoginAccountParams(
-                root=ApiKeyLoginAccountParams(
-                    api_key=api_key,
-                    type="apiKey",
-                )
-            )
-        )
-
     async def login_chatgpt(self) -> AsyncChatgptLoginHandle:
         """Start browser-based ChatGPT login and return its live handle."""
         await self._ensure_initialized()
@@ -611,33 +549,24 @@ class AsyncCodex:
             "fs/readFileRange", params, response_model=FsReadFileRangeResponse
         )
 
-    async def start_scoped_thread(
-        self, cwd: str | Path, *, ephemeral: bool | None = None
-    ) -> AsyncThread:
+    async def start_scoped_thread(self, cwd: str | Path) -> AsyncThread:
         """Start with directory-scoped instructions and no inherited conversation."""
-        return await self.thread_start(cwd=_scoped_directory(cwd), ephemeral=ephemeral)
+        return await self.thread_start(cwd=_scoped_directory(cwd))
 
     # BEGIN GENERATED: AsyncCodex.flat_methods
     async def thread_start(
         self,
         *,
         approval_mode: ApprovalMode = ApprovalMode.deny_all,
-        allow_provider_model_fallback: bool | None = None,
         base_instructions: str | None = None,
         config: JsonObject | None = None,
         cwd: str | None = None,
         developer_instructions: str | None = None,
-        environments: list[TurnEnvironmentParams] | None = None,
-        ephemeral: bool | None = None,
         experimental_raw_events: bool | None = None,
-        history_mode: ThreadHistoryMode | None = None,
         model: str | None = None,
-        model_provider: str | None = None,
-        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
-        sandbox: Sandbox | None = None,
         selected_capability_roots: list[SelectedCapabilityRoot] | None = None,
         service_name: str | None = None,
         service_tier: str | None | Unset = UNSET,
@@ -649,22 +578,15 @@ class AsyncCodex:
         approval_policy = _approval_mode_settings(approval_mode)
         params = ThreadStartParams(
             approval_policy=approval_policy,
-            allow_provider_model_fallback=allow_provider_model_fallback,
             base_instructions=base_instructions,
             config=config,
             cwd=cwd,
             developer_instructions=developer_instructions,
-            environments=environments,
-            ephemeral=ephemeral,
             experimental_raw_events=experimental_raw_events,
-            history_mode=history_mode,
             model=model,
-            model_provider=model_provider,
-            permission_profile=permission_profile,
             permissions=permissions,
             personality=personality,
             runtime_workspace_roots=runtime_workspace_roots,
-            sandbox=_sandbox_mode(sandbox),
             selected_capability_roots=selected_capability_roots,
             service_name=service_name,
             **({"service_tier": service_tier} if service_tier is not UNSET else {}),
@@ -682,13 +604,11 @@ class AsyncCodex:
         cursor: str | None = None,
         cwd: ThreadListCwdFilter | None = None,
         limit: int | None = None,
-        model_providers: list[str] | None = None,
         parent_thread_id: str | None = None,
         search_term: str | None = None,
         sort_direction: SortDirection | None = None,
         sort_key: ThreadSortKey | None = None,
         source_kinds: list[ThreadSourceKind] | None = None,
-        use_state_db_only: bool | None = None,
     ) -> ThreadListResponse:
         """List saved conversation threads."""
         await self._ensure_initialized()
@@ -698,13 +618,11 @@ class AsyncCodex:
             cursor=cursor,
             cwd=cwd,
             limit=limit,
-            model_providers=model_providers,
             parent_thread_id=parent_thread_id,
             search_term=search_term,
             sort_direction=sort_direction,
             sort_key=sort_key,
             source_kinds=source_kinds,
-            use_state_db_only=use_state_db_only,
         )
         return await self._client.thread_list(params)
 
@@ -721,13 +639,10 @@ class AsyncCodex:
         history: list[ResponseItem] | None = None,
         initial_turns_page: ThreadResumeInitialTurnsPageParams | None = None,
         model: str | None = None,
-        model_provider: str | None = None,
         path: str | None = None,
-        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
-        sandbox: Sandbox | None = None,
         service_tier: str | None | Unset = UNSET,
     ) -> AsyncThread:
         """Resume a thread and attach any requested page as ``initial_turns_page``."""
@@ -744,13 +659,10 @@ class AsyncCodex:
             history=history,
             initial_turns_page=initial_turns_page,
             model=model,
-            model_provider=model_provider,
             path=path,
-            permission_profile=permission_profile,
             permissions=permissions,
             personality=personality,
             runtime_workspace_roots=runtime_workspace_roots,
-            sandbox=_sandbox_mode(sandbox),
             **({"service_tier": service_tier} if service_tier is not UNSET else {}),
         )
         # Match the sync facade without changing the low-level response API.
@@ -769,16 +681,12 @@ class AsyncCodex:
         config: JsonObject | None = None,
         cwd: str | None = None,
         developer_instructions: str | None = None,
-        ephemeral: bool | None = None,
         exclude_turns: bool | None = True,
         last_turn_id: str | None = None,
         model: str | None = None,
-        model_provider: str | None = None,
         path: str | None = None,
-        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
-        sandbox: Sandbox | None = None,
         service_tier: str | None | Unset = UNSET,
         thread_source: ThreadSource | None = None,
     ) -> AsyncThread:
@@ -792,16 +700,12 @@ class AsyncCodex:
             config=config,
             cwd=cwd,
             developer_instructions=developer_instructions,
-            ephemeral=ephemeral,
             exclude_turns=exclude_turns,
             last_turn_id=last_turn_id,
             model=model,
-            model_provider=model_provider,
             path=path,
-            permission_profile=permission_profile,
             permissions=permissions,
             runtime_workspace_roots=runtime_workspace_roots,
-            sandbox=_sandbox_mode(sandbox),
             **({"service_tier": service_tier} if service_tier is not UNSET else {}),
             thread_source=thread_source,
         )
@@ -840,8 +744,8 @@ class Thread:
         self,
         *,
         last_turn_id: str | None = None,
-        ephemeral: bool | None = None,
         exclude_turns: bool | None = True,
+        permissions: str | None = None,
     ) -> Thread:
         """Fork this history for isolated work, omitting turns from the response by default."""
         forked = self._client.thread_fork(
@@ -849,8 +753,8 @@ class Thread:
             ThreadForkParams(
                 thread_id=self.id,
                 last_turn_id=last_turn_id,
-                ephemeral=ephemeral,
                 exclude_turns=exclude_turns,
+                permissions=permissions,
             ),
         )
         return Thread(self._client, forked.thread.id)
@@ -865,8 +769,8 @@ class Thread:
         effort: ReasoningEffort | None = None,
         model: str | None = None,
         output_schema: JsonObject | None = None,
+        permissions: str | None = None,
         personality: Personality | None = None,
-        sandbox: Sandbox | None = None,
         service_tier: str | None | Unset = UNSET,
         summary: ReasoningSummary | None = None,
         cancel_on_close: bool = True,
@@ -880,8 +784,8 @@ class Thread:
             effort=effort,
             model=model,
             output_schema=output_schema,
+            permissions=permissions,
             personality=personality,
-            sandbox=sandbox,
             service_tier=service_tier,
             summary=summary,
         )
@@ -895,18 +799,14 @@ class Thread:
         approval_mode: ApprovalMode | None = None,
         additional_context: dict[str, AdditionalContextEntry] | None = None,
         allow_no_prose: bool | None = None,
-        collaboration_mode: CollaborationMode | None = None,
         cwd: str | None = None,
         effort: ReasoningEffort | None = None,
-        environments: list[TurnEnvironmentParams] | None = None,
         model: str | None = None,
         output_schema: JsonObject | None = None,
-        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
         responsesapi_client_metadata: dict[str, str] | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
-        sandbox: Sandbox | None = None,
         service_tier: str | None | Unset = UNSET,
         summary: ReasoningSummary | None = None,
     ) -> TurnHandle:
@@ -919,18 +819,14 @@ class Thread:
             approval_policy=approval_policy,
             additional_context=additional_context,
             allow_no_prose=allow_no_prose,
-            collaboration_mode=collaboration_mode,
             cwd=cwd,
             effort=effort,
-            environments=environments,
             model=model,
             output_schema=output_schema,
-            permission_profile=permission_profile,
             permissions=permissions,
             personality=personality,
             responsesapi_client_metadata=responsesapi_client_metadata,
             runtime_workspace_roots=runtime_workspace_roots,
-            sandbox_policy=_sandbox_policy(sandbox),
             **({"service_tier": service_tier} if service_tier is not UNSET else {}),
             summary=summary,
         )
@@ -972,12 +868,15 @@ class AsyncThread:
         self,
         *,
         last_turn_id: str | None = None,
-        ephemeral: bool | None = None,
         exclude_turns: bool | None = True,
+        permissions: str | None = None,
     ) -> AsyncThread:
         """Fork this history for isolated work, omitting turns from the response by default."""
         return await self._codex.thread_fork(
-            self.id, last_turn_id=last_turn_id, ephemeral=ephemeral, exclude_turns=exclude_turns
+            self.id,
+            last_turn_id=last_turn_id,
+            exclude_turns=exclude_turns,
+            permissions=permissions,
         )
 
     async def run(
@@ -990,8 +889,8 @@ class AsyncThread:
         effort: ReasoningEffort | None = None,
         model: str | None = None,
         output_schema: JsonObject | None = None,
+        permissions: str | None = None,
         personality: Personality | None = None,
-        sandbox: Sandbox | None = None,
         service_tier: str | None | Unset = UNSET,
         summary: ReasoningSummary | None = None,
         cancel_on_close: bool = True,
@@ -1005,8 +904,8 @@ class AsyncThread:
             effort=effort,
             model=model,
             output_schema=output_schema,
+            permissions=permissions,
             personality=personality,
-            sandbox=sandbox,
             service_tier=service_tier,
             summary=summary,
         )
@@ -1020,18 +919,14 @@ class AsyncThread:
         approval_mode: ApprovalMode | None = None,
         additional_context: dict[str, AdditionalContextEntry] | None = None,
         allow_no_prose: bool | None = None,
-        collaboration_mode: CollaborationMode | None = None,
         cwd: str | None = None,
         effort: ReasoningEffort | None = None,
-        environments: list[TurnEnvironmentParams] | None = None,
         model: str | None = None,
         output_schema: JsonObject | None = None,
-        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
         responsesapi_client_metadata: dict[str, str] | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
-        sandbox: Sandbox | None = None,
         service_tier: str | None | Unset = UNSET,
         summary: ReasoningSummary | None = None,
     ) -> AsyncTurnHandle:
@@ -1045,18 +940,14 @@ class AsyncThread:
             approval_policy=approval_policy,
             additional_context=additional_context,
             allow_no_prose=allow_no_prose,
-            collaboration_mode=collaboration_mode,
             cwd=cwd,
             effort=effort,
-            environments=environments,
             model=model,
             output_schema=output_schema,
-            permission_profile=permission_profile,
             permissions=permissions,
             personality=personality,
             responsesapi_client_metadata=responsesapi_client_metadata,
             runtime_workspace_roots=runtime_workspace_roots,
-            sandbox_policy=_sandbox_policy(sandbox),
             **({"service_tier": service_tier} if service_tier is not UNSET else {}),
             summary=summary,
         )

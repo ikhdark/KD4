@@ -23,13 +23,10 @@ const ADDITIONAL_CONTEXT_RESET: &str = "Additional context snapshot replaced. Al
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AdditionalContextStore {
     values: Arc<IndexMap<String, AdditionalContextEntry>>,
-    #[serde(default)]
     delivered_keys: IndexSet<String>,
     delivery_invalidated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history_reset: Option<AdditionalContextKind>,
-    #[serde(default)]
-    legacy: Arc<Vec<ResponseItem>>,
 }
 
 impl AdditionalContextStore {
@@ -37,32 +34,11 @@ impl AdditionalContextStore {
         self.values.iter().eq(values.iter())
             && !self.delivery_invalidated
             && self.history_reset.is_none()
-            && self.legacy.is_empty()
-    }
-
-    pub(crate) fn from_legacy_history(history: &[ResponseItem]) -> Self {
-        Self {
-            legacy: Arc::new(EffectiveContext::from_history(history).application_items(history)),
-            ..Self::default()
-        }
     }
 
     pub(crate) fn restore(value: &serde_json::Value, history: &[ResponseItem]) -> Option<Self> {
         let mut state = Self::deserialize(value).ok()?;
         Self::validate_application_context(&state.values).ok()?;
-        if let Some(delivered) = value.get("delivered") {
-            // Earlier version-1 records duplicated each acknowledged value.
-            let delivered =
-                IndexMap::<String, AdditionalContextEntry>::deserialize(delivered).ok()?;
-            for (key, entry) in delivered {
-                if state.values.get(&key) != Some(&entry) {
-                    return None;
-                }
-                state.delivered_keys.insert(key);
-            }
-            // Apply whole-snapshot admission once for an older checkpoint.
-            state.delivery_invalidated = true;
-        }
         if state
             .delivered_keys
             .iter()
@@ -70,30 +46,7 @@ impl AdditionalContextStore {
         {
             return None;
         }
-        let effective = EffectiveContext::from_history(history);
-        if !state.legacy.is_empty() {
-            state.legacy = Arc::new(
-                EffectiveContext::from_history(&state.legacy)
-                    .application_items(&state.legacy)
-                    .into_iter()
-                    .filter_map(|mut item| {
-                        let ResponseItem::Message { id, content, .. } = &mut item else {
-                            return None;
-                        };
-                        let before = content.len();
-                        content.retain(|part| {
-                            matches!(part, ContentItem::InputText { text }
-                                if effective.contains(AdditionalContextKind::Application, text))
-                        });
-                        if content.len() != before {
-                            *id = None;
-                        }
-                        (!content.is_empty()).then_some(item)
-                    })
-                    .collect(),
-            );
-        }
-        state.reconcile_effective(&effective);
+        state.reconcile_history(history);
         Some(state)
     }
 
@@ -166,31 +119,6 @@ impl AdditionalContextStore {
         history: &[ResponseItem],
     ) -> Vec<ResponseItem> {
         let effective = EffectiveContext::from_history(history);
-        if !self.legacy.is_empty() {
-            // Legacy snapshots did not declare an admission budget. Do not
-            // silently discard policy while narrowing replay to relevant parts.
-            return self
-                .legacy
-                .iter()
-                .cloned()
-                .filter_map(|mut item| {
-                    let ResponseItem::Message { id, content, .. } = &mut item else {
-                        return None;
-                    };
-                    let before = content.len();
-                    content.retain(|part| {
-                        matches!(part, ContentItem::InputText { text }
-                        if !effective.contains(AdditionalContextKind::Application, text))
-                    });
-                    if content.len() != before {
-                        // A partial copy may coexist with the original history ID.
-                        *id = None;
-                    }
-                    (!content.is_empty()).then_some(item)
-                })
-                .collect();
-        }
-
         let current: Vec<_> = application_entries(&self.values)
             .map(|(key, entry)| render_entry(key, entry))
             .collect();
@@ -235,17 +163,15 @@ impl AdditionalContextStore {
             input_text(&item).is_some_and(|text| effective.contains(entry.kind, text))
         });
         self.delivery_invalidated |= self.delivered_keys.len() != before;
-        self.history_reset = if self.legacy.is_empty()
-            && (!effective.application.is_empty() || !effective.untrusted.is_empty())
-        {
+        self.history_reset = if !effective.application.is_empty() || !effective.untrusted.is_empty() {
             let (desired, _) = plan_snapshot(&self.values, false);
             let desired = desired
                 .values()
                 .filter_map(input_text)
                 .collect::<std::collections::HashSet<_>>();
-            if effective.application.values().any(|(text, _, _)| !desired.contains(text)) {
+            if effective.application.values().any(|text| !desired.contains(text)) {
                 Some(AdditionalContextKind::Application)
-            } else if effective.untrusted.values().any(|(text, _, _)| !desired.contains(text)) {
+            } else if effective.untrusted.values().any(|text| !desired.contains(text)) {
                 Some(AdditionalContextKind::Untrusted)
             } else {
                 None
@@ -266,17 +192,6 @@ impl AdditionalContextStore {
         let mut batch = WireBudget::batch();
         let mut fragments = Vec::new();
         let mut overflowed = self.history_reset.is_some();
-        let needs_legacy_reset = !self.legacy.is_empty();
-        if needs_legacy_reset && !overflowed {
-            let reset = control_item(
-                ADDITIONAL_CONTEXT_RESET_SOURCE,
-                ADDITIONAL_CONTEXT_RESET,
-                AdditionalContextKind::Application,
-            );
-            if batch.add(&reset) {
-                fragments.push(reset);
-            }
-        }
         for key in self.delivered_keys.iter().take_while(|_| self.history_reset.is_none()) {
             let old = &self.values[key];
             if desired.contains_key(key.as_str()) && values[key].kind == old.kind {
@@ -305,8 +220,7 @@ impl AdditionalContextStore {
         if overflowed {
             // An overlarge delta or obsolete history whose sources are no
             // longer tracked needs a reset and bounded replay.
-            let kind = if needs_legacy_reset
-                || self.history_reset == Some(AdditionalContextKind::Application)
+            let kind = if self.history_reset == Some(AdditionalContextKind::Application)
                 || desired.keys().any(|key| values[*key].kind == AdditionalContextKind::Application)
                 || self
                     .delivered_keys
@@ -347,7 +261,6 @@ impl AdditionalContextStore {
                 ),
             );
         }
-        self.legacy = Arc::default();
         self.values = Arc::new(values);
         self.delivered_keys = delivered;
         self.delivery_invalidated = false;
@@ -435,14 +348,14 @@ fn input_text(item: &ResponseInputItem) -> Option<&str> {
 
 #[derive(Default)]
 struct EffectiveContext<'a> {
-    application: HashMap<&'a str, (&'a str, usize, usize)>,
-    untrusted: HashMap<&'a str, (&'a str, usize, usize)>,
+    application: HashMap<&'a str, &'a str>,
+    untrusted: HashMap<&'a str, &'a str>,
 }
 
 impl<'a> EffectiveContext<'a> {
     fn from_history(history: &'a [ResponseItem]) -> Self {
         let mut result = Self::default();
-        for (item_index, item) in history.iter().enumerate() {
+        for item in history {
             let ResponseItem::Message { role, content, .. } = item else {
                 continue;
             };
@@ -455,7 +368,7 @@ impl<'a> EffectiveContext<'a> {
             {
                 continue;
             }
-            for (part_index, part) in content.iter().enumerate() {
+            for part in content {
                 let ContentItem::InputText { text } = part else {
                     continue;
                 };
@@ -485,7 +398,7 @@ impl<'a> EffectiveContext<'a> {
                 if body == TOMBSTONE {
                     map.remove(source);
                 } else {
-                    map.insert(source, (text, item_index, part_index));
+                    map.insert(source, text);
                 }
             }
         }
@@ -500,44 +413,7 @@ impl<'a> EffectiveContext<'a> {
             AdditionalContextKind::Application => &self.application,
             AdditionalContextKind::Untrusted => &self.untrusted,
         };
-        map.get(source)
-            .is_some_and(|(latest, _, _)| *latest == text)
-    }
-
-    fn application_items(&self, history: &[ResponseItem]) -> Vec<ResponseItem> {
-        let mut positions: Vec<_> = self
-            .application
-            .values()
-            .map(|(_, item, part)| (*item, *part))
-            .collect();
-        positions.sort_unstable();
-        positions
-            .chunk_by(|left, right| left.0 == right.0)
-            .filter_map(|parts| {
-                let ResponseItem::Message {
-                    id,
-                    role,
-                    content,
-                    phase,
-                    internal_chat_message_metadata_passthrough,
-                } = &history[parts.first()?.0]
-                else {
-                    return None;
-                };
-                Some(ResponseItem::Message {
-                    // A narrowed copy may coexist with the original message.
-                    id: (parts.len() == content.len()).then(|| id.clone()).flatten(),
-                    role: role.clone(),
-                    content: parts
-                        .iter()
-                        .map(|(_, index)| content[*index].clone())
-                        .collect(),
-                    phase: phase.clone(),
-                    internal_chat_message_metadata_passthrough:
-                        internal_chat_message_metadata_passthrough.clone(),
-                })
-            })
-            .collect()
+        map.get(source).is_some_and(|latest| *latest == text)
     }
 }
 

@@ -19,7 +19,6 @@ codex-core-skills = { workspace = true }
 codex-extension-api = { workspace = true }
 codex-file-system = { workspace = true }
 codex-git-utils = { workspace = true }
-codex-mcp = { workspace = true }
 codex-otel = { workspace = true }
 codex-prompts = { workspace = true }
 codex-protocol = { workspace = true }

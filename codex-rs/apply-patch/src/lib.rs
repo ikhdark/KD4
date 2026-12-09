@@ -1,5 +1,4 @@
 mod counted_replace;
-mod invocation;
 mod json_edit;
 mod manifest;
 mod parser;
@@ -7,7 +6,6 @@ mod placeholder;
 mod provenance;
 mod seek_sequence;
 mod source_hash;
-mod standalone_executable;
 mod streaming_parser;
 mod transaction;
 mod unique_anchor;
@@ -35,40 +33,22 @@ use parser::ParseError::*;
 pub use parser::UpdateFileChunk;
 pub use parser::UpdateLineKind;
 pub use parser::parse_patch;
+pub use parser::verify_apply_patch_args;
 use serde::Serialize;
 pub use source_hash::SourceHashRef;
 use sha2::Digest;
 use sha2::Sha256;
 use similar::TextDiff;
-pub use streaming_parser::StreamingPatchParser;
 use thiserror::Error;
 use std::sync::Arc;
 
-pub use invocation::apply_patch_command_cwd;
 pub use provenance::change_ownership_hints;
 pub use provenance::compact_change_ownership_hints;
 pub use provenance::invalidate_change_ownership_hints;
 pub use provenance::record_change_provenance;
-pub use invocation::apply_patch_command_scope;
-pub use invocation::maybe_parse_apply_patch_verified;
-pub use invocation::maybe_parse_apply_patch_verified_for_environment;
-pub use invocation::verify_apply_patch_args;
-pub use standalone_executable::main;
-pub use standalone_executable::run_main_with_args;
-
-use crate::invocation::ExtractHeredocError;
 pub use manifest::PatchByteIdentity;
 pub use manifest::PatchFileOutcome;
 pub use manifest::PatchManifestEntry;
-
-/// Special argv[1] flag used when the Codex executable self-invokes to run the
-/// internal `apply_patch` path.
-///
-/// Although this constant lives in `codex-apply-patch` (to avoid forcing
-/// `codex-arg0` to depend on `codex-core`), it remains part of the "codex core"
-/// process-invocation contract for the standalone `apply_patch` command
-/// surface.
-pub const CODEX_CORE_APPLY_PATCH_ARG1: &str = "--codex-run-as-apply-patch";
 
 #[derive(Debug, Error, PartialEq)]
 pub enum ApplyPatchError {
@@ -109,18 +89,6 @@ pub enum ApplyPatchError {
     /// A patch path could not be resolved as a path URI.
     #[error(transparent)]
     PathUri(#[from] PathUriParseError),
-    /// A raw patch body was provided without an explicit `apply_patch` invocation.
-    #[error(
-        "patch detected without explicit call to apply_patch. Send the raw patch body to the apply_patch tool, or invoke the shell executable as [\"apply_patch\", \"<patch>\"]"
-    )]
-    ImplicitInvocation,
-    #[error(
-        "patch environment id `{patch_environment_id}` does not match selected shell environment `{selected_environment_id}`; use the intended environment id from <environment_context> for both"
-    )]
-    EnvironmentIdMismatch {
-        patch_environment_id: String,
-        selected_environment_id: String,
-    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -267,15 +235,12 @@ impl PartialEq for IoError {
     }
 }
 
-/// Both the raw PATCH argument to `apply_patch` as well as the PATCH argument
-/// parsed into hunks.
+/// A patch body and its parsed hunks, guards, and context.
 #[derive(Debug, PartialEq)]
 pub struct ApplyPatchArgs {
     pub patch: String,
     pub hunks: Vec<Hunk>,
     pub revision_guards: Vec<FileRevisionGuard>,
-    pub workdir: Option<String>,
-    pub environment_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -294,23 +259,7 @@ pub enum ApplyPatchFileChange {
     },
 }
 
-#[derive(Debug, PartialEq)]
-pub enum MaybeApplyPatchVerified {
-    /// `argv` corresponded to an `apply_patch` invocation, and these are the
-    /// resulting proposed file changes.
-    Body(ApplyPatchAction),
-    /// `argv` could not be parsed to determine whether it corresponds to an
-    /// `apply_patch` invocation.
-    ShellParseError(ExtractHeredocError),
-    /// `argv` corresponded to an `apply_patch` invocation, but it could not
-    /// be fulfilled due to the specified error.
-    CorrectnessError(ApplyPatchError),
-    /// `argv` decidedly did not correspond to an `apply_patch` invocation.
-    NotApplyPatch,
-}
-
-/// ApplyPatchAction is the result of parsing an `apply_patch` command. By
-/// construction, all paths should be absolute paths.
+/// A verified patch with prepared file changes and absolute paths.
 #[derive(Debug, PartialEq)]
 pub struct ApplyPatchAction {
     changes: HashMap<PathUri, ApplyPatchFileChange>,
@@ -320,9 +269,7 @@ pub struct ApplyPatchAction {
     prepared_guards: Vec<FileRevisionGuard>,
     prepared_request_sha256: [u8; 32],
 
-    /// The raw patch argument that can be used to apply the patch. i.e., if the
-    /// original arg was parsed in "lenient" mode with a
-    /// heredoc, this should be the value without the heredoc wrapper.
+    /// The canonical patch body bound to this verification.
     pub patch: String,
 
     /// The working directory that was used to resolve relative paths in the patch.
@@ -386,7 +333,7 @@ pub struct AppliedPatchDelta {
     exact: bool,
     // Captured before mutation, including deletes; never reconstructed later.
     // Continuity identities: prospective segments keep their requested spelling
-    // (see `invocation::mutation_continuity_identity`), not the guard's fold.
+    // (see `parser::mutation_continuity_identity`), not the guard's fold.
     endpoint_identities: HashMap<PathBuf, String>,
     preimage_modes: HashMap<PathBuf, String>,
     manifest: manifest::PatchManifest,
@@ -607,64 +554,6 @@ impl ApplyPatchFailure {
     }
 }
 
-/// Applies the patch and prints the result to stdout/stderr.
-pub async fn apply_patch(
-    patch: &str,
-    cwd: &PathUri,
-    stdout: &mut impl std::io::Write,
-    stderr: &mut impl std::io::Write,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
-) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
-    apply_patch_with_cancellation(patch, cwd, stdout, stderr, fs, sandbox, &|| false).await
-}
-
-/// Applies a patch, finishing each started hunk before observing cancellation.
-/// On failure, restore known originals and report any changes still installed.
-pub async fn apply_patch_with_cancellation(
-    patch: &str,
-    cwd: &PathUri,
-    stdout: &mut impl std::io::Write,
-    stderr: &mut impl std::io::Write,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
-    is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
-    check_patch_cancelled(is_cancelled).map_err(ApplyPatchFailure::without_delta)?;
-    let args = match parse_patch(patch) {
-        Ok(source) => source,
-        Err(e) => {
-            match &e {
-                InvalidPatchError(message) => {
-                    writeln!(stderr, "Invalid patch: {message}")
-                        .map_err(ApplyPatchError::from)
-                        .map_err(ApplyPatchFailure::without_delta)?;
-                }
-                InvalidHunkError {
-                    message,
-                    line_number,
-                } => {
-                    writeln!(
-                        stderr,
-                        "Invalid patch hunk on line {line_number}: {message}"
-                    )
-                    .map_err(ApplyPatchError::from)
-                    .map_err(ApplyPatchFailure::without_delta)?;
-                }
-            }
-            return Err(ApplyPatchFailure::without_delta(
-                ApplyPatchError::ParseError(e),
-            ));
-        }
-    };
-
-    apply_hunks_with_verified_action(
-        &args.hunks, &args.revision_guards, cwd, stdout, stderr, fs, sandbox, is_cancelled, None,
-    ).await
-}
-
-
-
 /// Execute the verified destructive preimages, rather than selecting a newer
 /// delete/destination baseline when approval or scheduling took time.
 pub async fn apply_verified_patch_with_cancellation(
@@ -676,16 +565,14 @@ pub async fn apply_verified_patch_with_cancellation(
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
     check_patch_cancelled(is_cancelled).map_err(ApplyPatchFailure::without_delta)?;
-    let parsed;
-    let (hunks, guards) = if action.prepared_request_sha256 == prepared_request_sha256(&action.patch, &action.cwd) {
-        (action.prepared_hunks.as_slice(), action.prepared_guards.as_slice())
-    } else {
-        parsed = parse_patch(&action.patch)
-            .map_err(|error| ApplyPatchFailure::without_delta(error.into()))?;
-        (parsed.hunks.as_slice(), parsed.revision_guards.as_slice())
-    };
+    if action.prepared_request_sha256 != prepared_request_sha256(&action.patch, &action.cwd) {
+        return Err(ApplyPatchFailure::without_delta(ApplyPatchError::ComputeReplacements(
+            "patch input or working directory changed after verification; verify a fresh patch".into(),
+        )));
+    }
     apply_hunks_with_verified_action(
-        hunks, guards, &action.cwd, stdout, stderr, fs, sandbox, is_cancelled, Some(action),
+        &action.prepared_hunks, &action.prepared_guards, &action.cwd,
+        stdout, stderr, fs, sandbox, is_cancelled, action,
     ).await
 }
 
@@ -702,7 +589,7 @@ async fn apply_hunks_with_verified_action(
     fs: &dyn ExecutorFileSystem,
     sandbox: Option<&FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-    verified: Option<&ApplyPatchAction>,
+    action: &ApplyPatchAction,
 ) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
     let mut delta = AppliedPatchDelta::unattempted(hunks, cwd);
     let mut retained_deletions = RetainedDeletions::new();
@@ -716,37 +603,28 @@ async fn apply_hunks_with_verified_action(
             anyhow::bail!("No files were modified.");
         }
         let (previous_updates, resolved) =
-            invocation::resolve_mutation_endpoints(hunks, cwd, fs, sandbox, is_cancelled).await?;
+            parser::resolve_mutation_endpoints(hunks, cwd, fs, sandbox, is_cancelled).await?;
         _transaction = transaction::acquire(hunks, revision_guards, cwd, fs, sandbox, Some(&resolved), is_cancelled).await?;
         validate_revision_guards_interruptible(revision_guards, cwd, fs, sandbox, is_cancelled).await?;
         let destinations = capture_destination_preimages_interruptible(hunks, cwd, fs, sandbox, is_cancelled).await?;
-        if let Some(action) = verified {
-            anyhow::ensure!(destinations == action.destination_preimages,
-                "patch destination changed after verification; no files were changed");
-        }
-        let verified_preparation = verified
-            .filter(|action| prepared_request_sha256(&action.patch, &action.cwd) == action.prepared_request_sha256)
-            .map(|action| action.prepared.as_slice());
+        anyhow::ensure!(destinations == action.destination_preimages,
+            "patch destination changed after verification; no files were changed");
         let prepared = preflight_hunks_interruptible(
-            hunks, &previous_updates, cwd, fs, sandbox, is_cancelled, verified_preparation,
+            hunks, &previous_updates, cwd, fs, sandbox, is_cancelled, Some(&action.prepared),
         ).await?;
-        if let Some(action) = verified {
-            for (path, change) in action.changes() {
-                check_patch_cancelled(is_cancelled)?;
-                if let ApplyPatchFileChange::Delete { content } = change {
-                    anyhow::ensure!(fs.read_file_text(path, sandbox).await? == *content,
-                        "delete source changed after verification; refusing to delete {path}");
-                    let index = hunks.iter().position(|hunk| hunk.resolve_path(cwd).ok().as_ref() == Some(path))
-                        .context("verified delete is missing from patch")?;
-                    anyhow::ensure!(prepared[index].as_ref().is_some_and(|source| source.original_contents.as_ref() == content),
-                        "delete source changed during preparation; refusing to delete {path}");
-                }
+        for (path, change) in action.changes() {
+            check_patch_cancelled(is_cancelled)?;
+            if let ApplyPatchFileChange::Delete { content } = change {
+                anyhow::ensure!(fs.read_file_text(path, sandbox).await? == *content,
+                    "delete source changed after verification; refusing to delete {path}");
+                let index = hunks.iter().position(|hunk| hunk.resolve_path(cwd).ok().as_ref() == Some(path))
+                    .context("verified delete is missing from patch")?;
+                anyhow::ensure!(prepared[index].as_ref().is_some_and(|source| source.original_contents.as_ref() == content),
+                    "delete source changed during preparation; refusing to delete {path}");
             }
-            ensure_rebased_updates_keep_their_sites(hunks, cwd, &previous_updates, &prepared, action)?;
         }
-        let verified_sites = verified.is_some() || !revision_guards.is_empty()
-            || hunks.iter().any(Hunk::has_exact_anchor);
-        apply_hunks_to_files(hunks, revision_guards, cwd, fs, sandbox, &mut delta, &mut retained_deletions, &mut created_parents, prepared, &destinations, is_cancelled, verified_sites).await
+        ensure_rebased_updates_keep_their_sites(hunks, cwd, &previous_updates, &prepared, action)?;
+        apply_hunks_to_files(hunks, revision_guards, cwd, fs, sandbox, &mut delta, &mut retained_deletions, &mut created_parents, prepared, &destinations, is_cancelled).await
     }
     .await;
     match result {
@@ -946,7 +824,7 @@ async fn rollback_committed_changes(
         } else {
             delta.endpoint_identities.get(&path.to_path_buf())
                 .is_none_or(|identity| recovering_endpoints.contains(identity))
-                || invocation::mutation_continuity_identity(fs, path, sandbox)
+                || parser::mutation_continuity_identity(fs, path, sandbox)
                     .await
                     .map_or(true, |identity| recovering_endpoints.contains(&identity))
         };
@@ -1163,11 +1041,10 @@ async fn apply_hunks_to_files(
     mut prepared: Vec<Option<AppliedPatch>>,
     destinations: &HashMap<PathUri, Option<String>>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-    verified_sites: bool,
 ) -> anyhow::Result<()> {
     check_patch_cancelled(is_cancelled)?;
     let (previous_updates, _) =
-        invocation::resolve_mutation_endpoints(hunks, cwd, fs, sandbox, is_cancelled).await?;
+        parser::resolve_mutation_endpoints(hunks, cwd, fs, sandbox, is_cancelled).await?;
 
     anyhow::ensure!(capture_destination_preimages_interruptible(hunks, cwd, fs, sandbox, is_cancelled).await? == *destinations,
         "patch destination changed during preparation; no files were changed");
@@ -1176,11 +1053,6 @@ async fn apply_hunks_to_files(
     // exclude participating patch processes through rollback. Per-file checks
     // detect observed external edits, not CAS against nonparticipating writers.
     // I/O failures still report the exact committed delta.
-    let final_updates = final_update_roots(hunks, &previous_updates);
-    let roots = update_roots(&previous_updates);
-    let chained_json_roots = final_updates.iter().enumerate().filter_map(|(index, root)| {
-        root.filter(|root| *root != index)
-    }).collect::<std::collections::HashSet<_>>();
     for (index, hunk) in hunks.iter().enumerate() {
         check_patch_cancelled(is_cancelled)?;
         let Some(previous) = &prepared[index] else {
@@ -1202,55 +1074,9 @@ async fn apply_hunks_to_files(
             }
             None => fs.read_file_text(&path, sandbox).await?.into(),
         };
-        if source == previous.original_contents {
-            continue;
-        }
-        anyhow::ensure!(!verified_sites,
+        anyhow::ensure!(source == previous.original_contents,
             "source changed after verified edit-site preparation; refusing to reselect an update in {}",
             path.inferred_native_path_string());
-        let Hunk::UpdateFile { chunks, .. } = hunk else {
-            anyhow::bail!(
-                "source changed during patch preparation: {}",
-                path.inferred_native_path_string()
-            );
-        };
-        let hunk_path = hunk.path().to_path_buf();
-        let json_first = final_updates[index];
-        let extra_source_bytes = prior_json_source(json_first, index, &prepared).map_or(0, str::len);
-        prepared = run_patch_text_work(
-            &path,
-            source,
-            chunks,
-            extra_source_bytes,
-            is_cancelled,
-            move |path, source, chunks, worker_cancel| {
-                let new_contents =
-                    new_contents_from_prepared(
-                        path, &PreparedSource::with_cancel(&source, worker_cancel), chunks, Some(index + 1),
-                    )
-                        .map_err(|mut error| {
-                            mark_chained_mismatch(&mut error, previous_update);
-                            error
-                        })?;
-                let update = AppliedPatch {
-                    new_contents: Arc::from(new_contents),
-                    original_contents: source,
-                };
-                // Rebuilding against a newer snapshot must enforce the same guard as
-                // preflight.
-                if let Some(error) =
-                    update_json_regression(&hunk_path, index, json_first, &prepared, &update)
-                {
-                    return Err(ApplyPatchError::ComputeReplacements(format!(
-                        "{} was valid JSON before this patch; candidate is invalid: {}",
-                        path.inferred_native_path_string(), json_edit::bounded_json_error(&error),
-                    )));
-                }
-                prepared[index] = Some(update);
-                Ok(prepared)
-            },
-        )
-        .await?;
     }
 
     // Recheck read-only dependencies and absence as well as mutation sources.
@@ -1293,7 +1119,7 @@ async fn apply_hunks_to_files(
         if let Some(mode) = preimage_mode(&path_uri, fs).await {
             delta.preimage_modes.entry(path_uri.to_path_buf()).or_insert(mode);
         }
-        let identity = invocation::mutation_continuity_identity(fs, &path_uri, sandbox).await?;
+        let identity = parser::mutation_continuity_identity(fs, &path_uri, sandbox).await?;
         delta.manifest.bind_endpoint(&path_uri, &identity);
         let previous = delta.endpoint_identities.insert(path_uri.to_path_buf(), identity);
         if previous.as_ref().is_some_and(|previous| delta.endpoint_identities.get(&path_uri.to_path_buf()) != Some(previous)) {
@@ -1380,42 +1206,19 @@ async fn apply_hunks_to_files(
                     },
                 });
             }
-            Hunk::UpdateFile {
-                move_path, chunks, ..
-            } => {
+            Hunk::UpdateFile { move_path, .. } => {
                 note_existing_path_delta_support(&path_uri, fs, sandbox, &mut delta.exact).await;
-                let Some(mut update) = prepared[hunk_index].take() else {
+                let Some(update) = prepared[hunk_index].take() else {
                     anyhow::bail!(
                         "update was not prepared before writes: {}",
                         path_uri.inferred_native_path_string()
                     );
                 };
-                // This comparison read is the pre-write source check. Only a
-                // re-derived update needs another read to confirm its snapshot.
-                if fs.read_file_text(&path_uri, sandbox).await? != update.original_contents.as_ref() {
-                    anyhow::ensure!(!verified_sites,
-                        "source changed after verified edit-site preparation; refusing to reselect an update in {}",
-                        path_uri.inferred_native_path_string());
-                    // A late rebase cannot infer the original strict-JSON
-                    // baseline from a possibly invalid intermediate file.
-                    anyhow::ensure!(!chained_json_roots.contains(&roots[hunk_index]),
-                        "source changed while publishing a chained JSON update in {}; refusing late rebase",
-                        path_uri.inferred_native_path_string());
-                    update = derive_new_contents_from_chunks(
-                        &path_uri,
-                        chunks,
-                        Some(hunk_index + 1),
-                        fs,
-                        sandbox,
-                        is_cancelled,
-                    )
-                    .await?;
-                    anyhow::ensure!(
-                        fs.read_file_text(&path_uri, sandbox).await? == update.original_contents.as_ref(),
-                        "source changed after patch preparation: {}",
-                        path_uri.inferred_native_path_string()
-                    );
-                }
+                anyhow::ensure!(
+                    fs.read_file_text(&path_uri, sandbox).await? == update.original_contents.as_ref(),
+                    "source changed after verified edit-site preparation; refusing to reselect an update in {}",
+                    path_uri.inferred_native_path_string()
+                );
                 let AppliedPatch {
                     original_contents,
                     new_contents,
@@ -1425,13 +1228,13 @@ async fn apply_hunks_to_files(
                     if let Some(mode) = preimage_mode(&dest_uri, fs).await {
                         delta.preimage_modes.entry(dest_uri.to_path_buf()).or_insert(mode);
                     }
-                    let destination_identity = invocation::mutation_continuity_identity(fs, &dest_uri, sandbox).await?;
+                    let destination_identity = parser::mutation_continuity_identity(fs, &dest_uri, sandbox).await?;
                     delta.manifest.bind_endpoint(&dest_uri, &destination_identity);
                     delta.endpoint_identities.insert(dest_uri.to_path_buf(), destination_identity);
                     let source_identity =
-                        invocation::mutation_endpoint_identity(fs, &path_uri, sandbox).await?;
+                        parser::mutation_endpoint_identity(fs, &path_uri, sandbox).await?;
                     if source_identity
-                        == invocation::mutation_endpoint_identity(fs, &dest_uri, sandbox).await?
+                        == parser::mutation_endpoint_identity(fs, &dest_uri, sandbox).await?
                     {
                         return Err(ApplyPatchError::ParseError(InvalidPatchError(format!(
                             "move source and destination identify the same path: {}",
@@ -1498,7 +1301,7 @@ async fn apply_hunks_to_files(
                             )
                         })?;
                     anyhow::ensure!(
-                        invocation::mutation_endpoint_identity(fs, &path_uri, sandbox).await?
+                        parser::mutation_endpoint_identity(fs, &path_uri, sandbox).await?
                             == source_identity
                             && fs.read_file_text(&path_uri, sandbox).await? == original_contents.as_ref(),
                         "move source changed during destination publication; refusing to remove {}",
@@ -2566,45 +2369,6 @@ fn invalid_json_candidate(
 }
 
 /// Read the file at `path` and derive its contents after applying the chunks.
-async fn derive_new_contents_from_chunks(
-    path: &PathUri,
-    chunks: &[UpdateFileChunk],
-    hunk_ordinal: Option<usize>,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
-    is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> std::result::Result<AppliedPatch, ApplyPatchError> {
-    let original_contents = Arc::from(read_update_source(path, fs, sandbox).await?);
-    run_patch_text_work(
-        path,
-        original_contents,
-        chunks,
-        0,
-        is_cancelled,
-        move |path, original_contents, chunks, worker_cancel| {
-            let new_contents =
-                new_contents_from_prepared(
-                    path, &PreparedSource::with_cancel(&original_contents, worker_cancel), chunks, hunk_ordinal,
-                )?;
-            if let Some(error) =
-                invalid_json_candidate(&path.to_path_buf(), &original_contents, &new_contents)
-            {
-                // Rebuilding against a newer snapshot must enforce the same guard as
-                // preflight. Earlier hunks may already be committed at this point.
-                return Err(ApplyPatchError::ComputeReplacements(format!(
-                    "{} was valid JSON before this patch; candidate is invalid: {}",
-                    path.inferred_native_path_string(), json_edit::bounded_json_error(&error),
-                )));
-            }
-            Ok(AppliedPatch {
-                original_contents,
-                new_contents: Arc::from(new_contents),
-            })
-        },
-    )
-    .await
-}
-
 async fn read_update_source(
     path: &PathUri,
     fs: &dyn ExecutorFileSystem,

@@ -16,10 +16,7 @@ use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_metadata::filter_extra_metadata;
 use crate::responses_metadata::subagent_header_value;
 use crate::responses_metadata::subagent_metadata_kind;
-use crate::sandbox_tags::permission_profile_sandbox_tag;
 use codex_protocol::ThreadId;
-use codex_protocol::config_types::WindowsSandboxLevel;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadSource;
@@ -63,22 +60,12 @@ impl TurnMetadataState {
         session_source: &SessionSource,
         thread_source: Option<ThreadSource>,
         turn_id: String,
-        permission_profile: &PermissionProfile,
-        windows_sandbox_level: WindowsSandboxLevel,
-        enforce_managed_network: bool,
         git_metadata_source: Option<GitWorkspaceMetadataSource>,
     ) -> Self {
         let repo_root = git_metadata_source
             .as_ref()
             .map(|source| source.repo_root().to_string_lossy().into_owned());
-        let sandbox = Some(
-            permission_profile_sandbox_tag(
-                permission_profile,
-                windows_sandbox_level,
-                enforce_managed_network,
-            )
-            .to_string(),
-        );
+        let sandbox = Some("none".to_string());
         Self {
             repo_root,
             git_metadata_source,

@@ -338,9 +338,7 @@ impl ResponseEvent {
     /// Logical queued payload, not allocation capacity or process memory.
     pub fn queued_payload_bytes(&self) -> usize {
         match self {
-            Self::OutputTextDelta(text) | Self::ServerModel(text) | Self::ModelsEtag(text) => {
-                text.len()
-            }
+            Self::OutputTextDelta(text) | Self::ServerModel(text) => text.len(),
             Self::ToolCallInputDelta {
                 item_id,
                 call_id,

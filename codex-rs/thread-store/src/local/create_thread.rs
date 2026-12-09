@@ -2,7 +2,6 @@ use super::LocalThreadStore;
 use crate::CreateThreadParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
-use crate::error::reject_paginated_history_mode;
 use codex_git_utils::RepositoryContext;
 use codex_rollout::RolloutConfig;
 use codex_rollout::RolloutRecorder;
@@ -28,7 +27,6 @@ async fn create_thread_inner(
     params: CreateThreadParams,
     known_repository_context: Option<Option<RepositoryContext>>,
 ) -> ThreadStoreResult<RolloutRecorder> {
-    reject_paginated_history_mode(params.history_mode)?;
     let lease = store.acquire_writer_lease(params.thread_id, false).await?;
     let cwd = params
         .metadata
@@ -41,7 +39,6 @@ async fn create_thread_inner(
         codex_home: store.config.codex_home.clone(),
         sqlite_home: store.config.sqlite_home.clone(),
         cwd,
-        model_provider_id: params.metadata.model_provider.clone(),
     };
     RolloutRecorder::new_with_writer_lease(
         &config,
@@ -57,8 +54,6 @@ async fn create_thread_inner(
         )
         .with_session_id(params.session_id)
         .with_selected_capability_roots(params.selected_capability_roots)
-        .with_multi_agent_version(params.multi_agent_version)
-        .with_history_mode(params.history_mode)
         .with_initial_window_id(params.initial_window_id),
         known_repository_context,
         lease,

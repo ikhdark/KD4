@@ -1,5 +1,5 @@
-use crate::context::CollaborationModeInstructions;
 use crate::context::ContextualUserFragment;
+use crate::context::MultiAgentModeInstructions;
 use crate::context::world_state::EnvironmentTimeState;
 use crate::context::PersonalitySpecInstructions;
 use crate::context::UserInstructions;
@@ -8,7 +8,6 @@ use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::APPS_INSTRUCTIONS_OPEN_TAG;
-use codex_protocol::protocol::COLLABORATION_MODE_OPEN_TAG;
 use codex_protocol::protocol::ENVIRONMENT_SKILLS_INSTRUCTIONS_CLOSE_TAG;
 use codex_protocol::protocol::ENVIRONMENT_SKILLS_INSTRUCTIONS_OPEN_TAG;
 use codex_protocol::protocol::EXTENSION_SKILLS_INSTRUCTIONS_CLOSE_TAG;
@@ -30,7 +29,6 @@ const SKILLS_USAGE_OPEN_TAG: &str = "<skills_usage_instructions>";
 pub const SKILL_CATALOG_REMOVED: &str = "<skills_instructions state=\"removed\" />";
 pub const SKILL_USAGE_REMOVED: &str = "<skills_usage_instructions state=\"removed\" />";
 pub(crate) const PERMISSIONS_REMOVED: &str = "<permissions instructions state=\"removed\" />";
-pub(crate) const COLLABORATION_REMOVED: &str = "<collaboration_mode state=\"removed\" />";
 pub(crate) const ENVIRONMENT_REMOVED: &str = "<environment_context state=\"removed\" />";
 pub(crate) const SUBAGENTS_REMOVED: &str = "<subagents_context state=\"removed\" />";
 const SKILL_OPEN_TAG: &str = "<skill>";
@@ -39,7 +37,6 @@ const REPOSITORY_CLOSE_TAG: &str = UserInstructions::CLOSE_MARKER;
 const REPOSITORY_REMOVAL_NOTICE: &str = AgentsMdState::REMOVAL_NOTICE;
 const LEGACY_REPOSITORY_OBSERVATION_BODY: &str =
     "<INSTRUCTIONS>\nThe previously provided instruction body is unchanged.\n</INSTRUCTIONS>";
-const COLLABORATION_RESET_NOTICE: &str = CollaborationModeInstructions::RESET_INSTRUCTIONS;
 const ROOT_COORDINATOR_PREFIX: &str =
     "You are `/root`, the primary agent in a team of agents collaborating";
 const ROOT_ORCHESTRATION_OPEN_TAG: &str = "<root_orchestration_instructions>";
@@ -104,7 +101,6 @@ pub fn provider_context_item_id_needs_normalization(item: &ResponseItem) -> bool
             || codex_context_fragments::is_code_mode_notification_id(id)
             || crate::event_mapping::is_user_input_item_id(id)
             || codex_rollout::is_rollout_reconstruction_notice_id(id)
-            || id.as_str().starts_with("msg_compaction_summary_")
             || id.as_str().starts_with("msg_turn_advice_")
             || id.as_str().starts_with("msg_provider_"))
     {
@@ -173,7 +169,6 @@ fn is_envelope_shared_context_item(item: &ResponseItem) -> bool {
 pub enum StableContextKind {
     BaseModel,
     Repository,
-    Collaboration,
     SkillUsage,
     SkillCatalog,
     SelectedSkill,
@@ -203,7 +198,6 @@ impl StableContextKind {
         match self {
             Self::BaseModel => "base_model",
             Self::Repository => "repository",
-            Self::Collaboration => "collaboration",
             Self::SkillUsage => "skill_usage",
             Self::SkillCatalog => "skill_catalog",
             Self::SelectedSkill => "selected_skill",
@@ -605,7 +599,6 @@ pub(crate) struct StableContextProjection {
 enum StableContextSlot {
     TurnContribution(usize),
     Repository,
-    Collaboration,
     SkillUsage,
     SkillCatalog,
     ExtensionSkillCatalog,
@@ -634,7 +627,6 @@ impl StableContextSlot {
         match self {
             Self::TurnContribution(_) => StableContextKind::TurnContribution,
             Self::Repository => StableContextKind::Repository,
-            Self::Collaboration => StableContextKind::Collaboration,
             Self::SkillUsage => StableContextKind::SkillUsage,
             Self::SkillCatalog | Self::ExtensionSkillCatalog | Self::EnvironmentSkillCatalog => {
                 StableContextKind::SkillCatalog
@@ -666,7 +658,6 @@ impl StableContextSlot {
         let key = match self {
             Self::TurnContribution(_) => unreachable!(),
             Self::Repository => "repository",
-            Self::Collaboration => "collaboration",
             Self::SkillUsage => "skill_usage",
             Self::SkillCatalog => "skill_catalog",
             Self::ExtensionSkillCatalog => "extension_skill_catalog",
@@ -700,7 +691,6 @@ impl StableContextSlot {
             Self::TurnContribution(_) => 22,
             Self::Repository => 0,
             Self::DeveloperInstructions => 1,
-            Self::Collaboration => 2,
             Self::RootCoordinator => 3,
             Self::MultiAgent => 4,
             Self::MultiAgentUsageHint => 5,
@@ -1146,6 +1136,46 @@ fn filter_unchanged_sections(
         .collect()
 }
 
+/// Only the canonical body is valid in the trusted delegation-policy slot.
+/// This is a model-input projection, not a rewrite of saved conversation data.
+pub(crate) fn retain_current_multi_agent_policy(items: &mut Vec<ResponseItem>) {
+    let mut retained_policy = false;
+    items.retain_mut(|item| {
+        if !is_trusted_stable_context_item(item) {
+            return true;
+        }
+        let ResponseItem::Message { role, content, .. } = item else {
+            return true;
+        };
+        if role != "developer" {
+            return true;
+        }
+        let had_content = !content.is_empty();
+        let mut following_payload = false;
+        content.retain(|part| {
+            if std::mem::take(&mut following_payload) {
+                return true;
+            }
+            let ContentItem::InputText { text } = part else {
+                return true;
+            };
+            following_payload = matches!(
+                text.trim(),
+                DEVELOPER_INSTRUCTIONS_PRESENT_MARKER | MULTI_AGENT_USAGE_HINT_PRESENT_MARKER
+            );
+            if !text.trim_start().starts_with(MULTI_AGENT_MODE_OPEN_TAG) {
+                return true;
+            }
+            if retained_policy || !MultiAgentModeInstructions::is_current_text(text) {
+                return false;
+            }
+            retained_policy = true;
+            true
+        });
+        !had_content || !content.is_empty()
+    });
+}
+
 enum StableContextEdits {
     Replacement(Vec<ResponseItem>),
     DropHistoryParts(HashMap<usize, HashSet<usize>>),
@@ -1338,7 +1368,6 @@ fn project_stable_context_inner(
         if role == "user"
             && contains_ordinary_user_content
             && !trusted_stable_context
-            && !crate::compact::is_compaction_summary_item(item)
         {
             latest_real_user = Some(item_index);
             if let Some(turn_id) = item.turn_id() {
@@ -1452,17 +1481,6 @@ fn project_items(
             });
     }
 
-    let collaboration_removed = latest_by_slot
-        .get(&StableContextSlot::Collaboration)
-        .map(|summary| &occurrences[summary.latest])
-        .is_some_and(|occurrence| {
-            marked_body_is(
-                occurrence.text(items),
-                COLLABORATION_MODE_OPEN_TAG,
-                "</collaboration_mode>",
-                COLLABORATION_RESET_NOTICE,
-            )
-        });
     let repository_removed = latest_by_slot
         .get(&StableContextSlot::Repository)
         .map(|summary| &occurrences[summary.latest])
@@ -1510,7 +1528,6 @@ fn project_items(
                 StableContextSlot::TurnContribution(_) => !occurrence.explicitly_removed,
                 StableContextSlot::Repository => !repository_removed,
                 StableContextSlot::RepositoryObservation => repository_observation_current,
-                StableContextSlot::Collaboration => !collaboration_removed,
                 StableContextSlot::DeveloperInstructions => !developer_instructions_removed,
                 StableContextSlot::MultiAgentUsageHint => !multi_agent_usage_hint_removed,
                 StableContextSlot::SkillUsage => !occurrence.explicitly_removed,
@@ -1700,7 +1717,6 @@ fn project_items(
         let occurrence = &occurrences[summary.latest];
         let removed = occurrence.explicitly_removed
             || (slot == StableContextSlot::Repository && repository_removed)
-            || (slot == StableContextSlot::Collaboration && collaboration_removed)
             || (slot == StableContextSlot::DeveloperInstructions && developer_instructions_removed)
             || (slot == StableContextSlot::MultiAgentUsageHint && multi_agent_usage_hint_removed);
         let gated = (slot == StableContextSlot::RecommendedPlugins && !recommended_plugins_current)
@@ -1967,11 +1983,6 @@ fn classify_stable_text(role: &str, text: &str) -> Option<StableTextClassificati
             PERMISSIONS_REMOVED,
             StableContextSlot::Permissions,
         ),
-        (
-            "developer",
-            COLLABORATION_REMOVED,
-            StableContextSlot::Collaboration,
-        ),
         ("user", ENVIRONMENT_REMOVED, StableContextSlot::Environment),
         (
             "user",
@@ -2128,11 +2139,6 @@ fn classify_stable_text(role: &str, text: &str) -> Option<StableTextClassificati
             StableContextSlot::RootCoordinator,
         ),
         (
-            COLLABORATION_MODE_OPEN_TAG,
-            "</collaboration_mode>",
-            StableContextSlot::Collaboration,
-        ),
-        (
             SKILLS_USAGE_OPEN_TAG,
             "</skills_usage_instructions>",
             StableContextSlot::SkillUsage,
@@ -2233,10 +2239,6 @@ fn known_open_marker_kind(text: &str) -> Option<StableContextKind> {
         (
             ROOT_ORCHESTRATION_OPEN_TAG,
             StableContextKind::RootCoordinator,
-        ),
-        (
-            COLLABORATION_MODE_OPEN_TAG,
-            StableContextKind::Collaboration,
         ),
         (SKILLS_USAGE_OPEN_TAG, StableContextKind::SkillUsage),
         (
@@ -2339,7 +2341,6 @@ pub fn retractable_markers(history: &[ResponseItem]) -> Vec<&'static str> {
 pub fn disabled_builtin_retractions(
     history: &[ResponseItem],
     permissions: bool,
-    collaboration: bool,
     environment: bool,
     personality: bool,
 ) -> Vec<ResponseItem> {
@@ -2363,12 +2364,6 @@ pub fn disabled_builtin_retractions(
             "developer",
             StableContextSlot::Permissions,
             PERMISSIONS_REMOVED,
-        ),
-        (
-            collaboration,
-            "developer",
-            StableContextSlot::Collaboration,
-            COLLABORATION_REMOVED,
         ),
         (
             environment,
@@ -2438,7 +2433,7 @@ pub fn multi_agent_usage_hint_sections(text: Option<&str>) -> Vec<String> {
     stable_identity_sections(
         text.map(|text| {
             format!(
-                "{text}\n\nTool availability does not authorize spawning agents. The active <multi_agent_mode> and its applicable instructions govern whether delegation is allowed."
+                "{text}\n\nTool availability does not authorize spawning agents. The scope-based delegation policy and applicable task restrictions govern whether delegation is allowed."
             )
         })
         .as_deref(),
@@ -2447,30 +2442,9 @@ pub fn multi_agent_usage_hint_sections(text: Option<&str>) -> Vec<String> {
     )
 }
 
-pub fn is_multi_agent_usage_hint_item(item: &ResponseItem) -> bool {
-    let ResponseItem::Message { role, content, .. } = item else {
-        return false;
-    };
-    let Some(ContentItem::InputText { text }) = content.first() else {
-        return false;
-    };
-    role == "developer"
-        && matches!(
-            text.trim(),
-            MULTI_AGENT_USAGE_HINT_PRESENT_MARKER | MULTI_AGENT_USAGE_HINT_REMOVED_MARKER
-        )
-}
-
 fn marked(text: &str, open: &str, close: &str) -> bool {
     let text = text.trim();
     text.starts_with(open) && text.ends_with(close)
-}
-
-fn marked_body_is(text: &str, open: &str, close: &str, expected: &str) -> bool {
-    text.trim()
-        .strip_prefix(open)
-        .and_then(|body| body.strip_suffix(close))
-        .is_some_and(|body| body.trim() == expected)
 }
 
 fn apply_repository_identity(

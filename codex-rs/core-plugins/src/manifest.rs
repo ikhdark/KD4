@@ -95,13 +95,13 @@ struct RawPluginManifestInterface {
     #[serde(default)]
     capabilities: Vec<String>,
     #[serde(default)]
-    #[serde(alias = "websiteURL")]
+    #[serde(rename = "websiteURL")]
     website_url: Option<String>,
     #[serde(default)]
-    #[serde(alias = "privacyPolicyURL")]
+    #[serde(rename = "privacyPolicyURL")]
     privacy_policy_url: Option<String>,
     #[serde(default)]
-    #[serde(alias = "termsOfServiceURL")]
+    #[serde(rename = "termsOfServiceURL")]
     terms_of_service_url: Option<String>,
     #[serde(default)]
     default_prompt: Option<RawPluginManifestDefaultPrompt>,

@@ -33,10 +33,8 @@ use clap::Parser;
 use codex_api::ApiError;
 use codex_api::RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE;
 use codex_api::ResponsesWebsocketClient;
-use codex_api::is_azure_responses_provider;
 use codex_arg0::Arg0DispatchPaths;
 use codex_config::types::McpServerConfig;
-use codex_config::types::McpServerTransportConfig;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
@@ -48,16 +46,16 @@ use codex_install_context::InstallContext;
 use codex_install_context::InstallMethod;
 use codex_login::AuthDotJson;
 use codex_login::AuthManager;
-use codex_login::CODEX_ACCESS_TOKEN_ENV_VAR;
-use codex_login::CODEX_API_KEY_ENV_VAR;
 use codex_login::CodexAuth;
-use codex_login::OPENAI_API_KEY_ENV_VAR;
-use codex_login::default_client::create_client_without_request_logging;
+use codex_http_client::ClientRouteClass;
+use codex_http_client::HttpClientFactory;
+use codex_login::default_client::create_client_pool_without_request_logging;
 use codex_login::default_client::default_headers;
 use codex_login::load_auth_dot_json;
 use codex_model_provider::create_model_provider;
+use codex_model_provider_info::CHATGPT_CODEX_BASE_URL;
+use codex_model_provider_info::WEBSOCKET_CONNECT_TIMEOUT;
 use codex_protocol::auth::AuthMode;
-use codex_protocol::protocol::AskForApproval;
 use codex_terminal_detection::TerminalInfo;
 use codex_terminal_detection::TerminalName;
 use codex_terminal_detection::terminal_info;
@@ -95,16 +93,6 @@ const WEBSOCKET_PROBE_REJECTION_DETAIL: &str = "provider error envelope received
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const SLOW_CHECK_PROGRESS_THRESHOLD: Duration = Duration::from_secs(2);
 const SLOW_CHECK_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
-const PROXY_ENV_VARS: &[&str] = &[
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-];
 const COLOR_ENV_VARS: &[&str] = &[
     "COLORTERM",
     "NO_COLOR",
@@ -385,58 +373,51 @@ async fn build_report(
     match &config_result {
         Ok(config) => {
             let auth_manager =
-                AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ true).await;
+                AuthManager::shared_from_config(config).await;
             let blocking_config = config.clone();
             let blocking_progress = progress.clone();
             let no_color = command.no_color;
             let blocking_checks = tokio::task::spawn_blocking(move || {
                 let config = &blocking_config;
                 let progress = blocking_progress;
-                let stored_auth = load_auth_dot_json(
-                    &config.codex_home,
-                    config.cli_auth_credentials_store_mode,
-                    config.auth_keyring_backend_kind(),
-                );
-                let reachability_plan = provider_reachability_plan(
-                    config,
-                    stored_auth.as_ref().ok().and_then(|auth| auth.as_ref()),
-                );
-                let checks = [
+                let stored_auth = load_auth_dot_json(&config.codex_home);
+                [
                     run_sync_check("config", progress.clone(), || config_check(config)),
                     run_sync_check("auth", progress.clone(), || {
                         auth_check(config, &stored_auth)
                     }),
-                    run_sync_check("updates", progress.clone(), || updates_check(config)),
                     run_sync_check("network", progress.clone(), network_check),
                     run_sync_check("sandbox", progress.clone(), || sandbox_check(config)),
                     run_sync_check("terminal", progress.clone(), || terminal_check(no_color)),
                     run_sync_check("terminal title", progress.clone(), || {
                         terminal_title_check(config)
                     }),
-                ];
-                (checks, reachability_plan)
+                ]
             });
-            let checks_and_reachability = async {
-                let (checks, plan) = blocking_checks
-                    .await
-                    .expect("doctor blocking checks task panicked");
-                let reachability = run_async_check(
-                    "provider reachability",
-                    progress.clone(),
-                    provider_reachability_check(plan),
-                )
-                .await;
-                (checks, reachability)
-            };
             let (
-                (sync_checks, reachability_check),
+                sync_checks,
+                updates_check,
+                reachability_check,
                 websocket_check,
                 mcp_check,
                 git_check,
                 state_check,
                 thread_inventory_check,
             ) = tokio::join!(
-                checks_and_reachability,
+                async {
+                    blocking_checks
+                        .await
+                        .expect("doctor blocking checks task panicked")
+                },
+                run_async_check("updates", progress.clone(), updates_check(config)),
+                run_async_check(
+                    "provider reachability",
+                    progress.clone(),
+                    provider_reachability_check(
+                        config.http_client_factory(),
+                        config.openai_base_url.as_deref(),
+                    ),
+                ),
                 run_async_check(
                     "websocket",
                     progress.clone(),
@@ -454,7 +435,6 @@ async fn build_report(
             let [
                 config_check,
                 auth_check,
-                updates_check,
                 network_check,
                 sandbox_check,
                 terminal_check,
@@ -477,7 +457,6 @@ async fn build_report(
             ]);
         }
         Err(err) => {
-            let reachability_plan = default_reachability_plan();
             let fallback_cwd = interactive
                 .cwd
                 .clone()
@@ -509,7 +488,7 @@ async fn build_report(
                 run_async_check(
                     "provider reachability",
                     progress.clone(),
-                    provider_reachability_check(reachability_plan),
+                    provider_reachability_check(HttpClientFactory::new(), None),
                 ),
             );
             let (network_check, terminal_check, state_check) =
@@ -557,46 +536,13 @@ async fn load_config_for_home(
     arg0_paths: &Arg0DispatchPaths,
     codex_home: PathBuf,
 ) -> anyhow::Result<Config> {
-    let mut cli_kv_overrides = root_config_overrides
+    let cli_kv_overrides = root_config_overrides
         .parse_overrides()
         .map_err(anyhow::Error::msg)?;
-    if interactive.web_search {
-        cli_kv_overrides.push((
-            "web_search".to_string(),
-            toml::Value::String("live".to_string()),
-        ));
-    }
 
-    let mut overrides = ConfigOverrides {
-        ephemeral: Some(true),
+    let overrides = ConfigOverrides {
         ..config_overrides_from_interactive(interactive, arg0_paths)
     };
-    if interactive.oss {
-        // Resolve the configured OSS default from the same layers/cwd as the
-        // final build, before provider-specific diagnostics select an endpoint.
-        let config_cwd = interactive
-            .cwd
-            .as_deref()
-            .map(codex_utils_absolute_path::AbsolutePathBuf::relative_to_current_dir)
-            .transpose()?;
-        let bootstrap = codex_core::config::load_config_toml_with_layer_stack(
-            &codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(&codex_home)?,
-            config_cwd.as_ref(),
-            cli_kv_overrides.clone(),
-            codex_config::ConfigLoadOptions {
-                strict_config: interactive.strict_config,
-                ..Default::default()
-            },
-        )
-        .await?;
-        let provider = codex_core::config::resolve_oss_provider(
-            interactive.oss_provider.as_deref(),
-            &bootstrap.config_toml,
-        );
-        (overrides.model, overrides.model_provider) =
-            super::debug_prompt_oss_overrides(true, interactive.model.clone(), provider)?;
-    }
-
     ConfigBuilder::default()
         .codex_home(codex_home)
         .cli_overrides(cli_kv_overrides)
@@ -611,23 +557,12 @@ fn config_overrides_from_interactive(
     interactive: &RootOptions,
     arg0_paths: &Arg0DispatchPaths,
 ) -> ConfigOverrides {
-    let approval_policy = if interactive.dangerously_bypass_approvals_and_sandbox {
-        Some(AskForApproval::Never)
-    } else {
-        interactive.approval_policy.map(Into::into)
-    };
-    let sandbox_mode = Some(codex_protocol::config_types::SandboxMode::DangerFullAccess);
     ConfigOverrides {
         model: interactive.model.clone(),
-        approval_policy,
-        sandbox_mode,
         cwd: interactive.cwd.clone(),
-        model_provider: interactive
-            .oss
-            .then(|| interactive.oss_provider.clone())
-            .flatten(),
+        approval_policy: interactive.approval_policy.map(Into::into),
+        default_permissions: interactive.permissions.clone(),
         codex_self_exe: arg0_paths.codex_self_exe.clone(),
-        show_raw_agent_reasoning: interactive.oss.then_some(true),
         additional_writable_roots: interactive.add_dir.clone(),
         ..Default::default()
     }
@@ -1240,7 +1175,6 @@ fn config_check(config: &Config) -> DoctorCheck {
         "model: {}",
         config.model.as_deref().unwrap_or("<default>")
     ));
-    details.push(format!("model provider: {}", config.model_provider_id));
     details.push(format!("log dir: {}", config.log_dir.display()));
     details.push(format!("sqlite home: {}", config.sqlite_home.display()));
     details.push(format!("mcp servers: {}", config.mcp_servers.get().len()));
@@ -1321,83 +1255,34 @@ fn config_toml_details(config: &Config, details: &mut Vec<String>) {
 fn auth_check(config: &Config, stored_auth: &std::io::Result<Option<AuthDotJson>>) -> DoctorCheck {
     let mut details = Vec::new();
     let auth_path = config.codex_home.join("auth.json");
-    details.push(format!(
-        "auth storage mode: {:?}",
-        config.cli_auth_credentials_store_mode
-    ));
     details.push(format!("auth file: {}", auth_path.display()));
-
-    let env_auth_vars = [
-        OPENAI_API_KEY_ENV_VAR,
-        CODEX_API_KEY_ENV_VAR,
-        CODEX_ACCESS_TOKEN_ENV_VAR,
-    ]
-    .into_iter()
-    .filter(|name| env_var_present(name))
-    .collect::<Vec<_>>();
-    if !env_auth_vars.is_empty() {
-        details.push(format!(
-            "auth env vars present: {}",
-            env_auth_vars.join(", ")
-        ));
-    }
-    if let Some(check) = provider_specific_auth_check(
-        config.model_provider.requires_openai_auth,
-        config.model_provider.env_key.as_deref(),
-        config.model_provider.env_key_instructions.as_deref(),
-        details.clone(),
-        env_var_present,
-    ) {
-        return check;
-    }
 
     match stored_auth {
         Ok(Some(auth)) => {
             details.push(format!("stored auth mode: {}", stored_auth_mode(auth)));
-            details.push(format!("stored API key: {}", auth.openai_api_key.is_some()));
             details.push(format!("stored ChatGPT tokens: {}", auth.tokens.is_some()));
-            details.push(format!(
-                "stored agent identity: {}",
-                auth.agent_identity.is_some()
-            ));
-            let auth_issues = stored_auth_issues(auth, env_var_present);
+            let auth_issues = stored_auth_issues(auth);
             details.extend(
                 auth_issues
                     .iter()
                     .map(|issue| format!("stored auth issue: {issue}")),
             );
-            let status = if !auth_issues.is_empty() && env_auth_vars.is_empty() {
+            let status = if !auth_issues.is_empty() {
                 CheckStatus::Fail
-            } else if !auth_issues.is_empty() || env_auth_vars.len() > 1 {
-                CheckStatus::Warning
             } else {
                 CheckStatus::Ok
             };
             let summary = match status {
                 CheckStatus::Ok => "auth is configured",
-                CheckStatus::Warning if !auth_issues.is_empty() => {
-                    "auth is provided by environment, but stored credentials are incomplete"
-                }
-                CheckStatus::Warning => {
-                    "auth is configured, but multiple auth env vars are present"
-                }
-                CheckStatus::Fail => "stored credentials are incomplete",
+                CheckStatus::Warning | CheckStatus::Fail => "stored credentials are incomplete",
             };
             let mut check =
                 DoctorCheck::new("auth.credentials", "auth", status, summary).details(details);
             if status == CheckStatus::Fail {
-                check =
-                    check.remediation("Run codex login again or provide a supported auth env var.");
+                check = check.remediation("Run codex login again.");
             }
             check
         }
-        Ok(None) if !env_auth_vars.is_empty() => DoctorCheck::new(
-            "auth.credentials",
-            "auth",
-            CheckStatus::Ok,
-            "auth is provided by environment",
-        )
-        .details(details),
         Ok(None) => DoctorCheck::new(
             "auth.credentials",
             "auth",
@@ -1405,7 +1290,7 @@ fn auth_check(config: &Config, stored_auth: &std::io::Result<Option<AuthDotJson>
             "no Codex credentials were found",
         )
         .details(details)
-        .remediation("Run codex login or provide an API key through a supported auth env var."),
+        .remediation("Run codex login."),
         Err(err) => DoctorCheck::new(
             "auth.credentials",
             "auth",
@@ -1417,155 +1302,32 @@ fn auth_check(config: &Config, stored_auth: &std::io::Result<Option<AuthDotJson>
     }
 }
 
-fn provider_specific_auth_check(
-    requires_openai_auth: bool,
-    provider_env_key: Option<&str>,
-    provider_env_key_instructions: Option<&str>,
-    mut details: Vec<String>,
-    env_var_present: impl Fn(&str) -> bool,
-) -> Option<DoctorCheck> {
-    details.push(format!(
-        "model provider requires OpenAI auth: {requires_openai_auth}"
-    ));
-    if requires_openai_auth {
-        return None;
-    }
-
-    match provider_env_key {
-        Some(env_key) if env_var_present(env_key) => {
-            details.push(format!("provider auth env var: {env_key} (present)"));
-            Some(
-                DoctorCheck::new(
-                    "auth.credentials",
-                    "auth",
-                    CheckStatus::Ok,
-                    "auth is provided by the active model provider",
-                )
-                .details(details),
-            )
-        }
-        Some(env_key) => {
-            details.push(format!("provider auth env var: {env_key} (missing)"));
-            let remediation = provider_env_key_instructions
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("Set {env_key} for the active model provider."));
-            Some(
-                DoctorCheck::new(
-                    "auth.credentials",
-                    "auth",
-                    CheckStatus::Fail,
-                    "active model provider auth env var is missing",
-                )
-                .details(details)
-                .remediation(remediation),
-            )
-        }
-        None => Some(
-            DoctorCheck::new(
-                "auth.credentials",
-                "auth",
-                CheckStatus::Ok,
-                "OpenAI auth is not required for the active model provider",
-            )
-            .details(details),
-        ),
-    }
-}
-
 fn stored_auth_mode(auth: &codex_login::AuthDotJson) -> &'static str {
-    match auth.resolved_mode() {
-        AuthMode::ApiKey => "api_key",
+    match auth.auth_mode.unwrap_or(AuthMode::Chatgpt) {
         AuthMode::Chatgpt => "chatgpt",
-        AuthMode::ChatgptAuthTokens => "chatgpt_auth_tokens",
-        AuthMode::Headers => "headers",
-        AuthMode::AgentIdentity => "agent_identity",
-        AuthMode::PersonalAccessToken => "personal_access_token",
-        AuthMode::BedrockApiKey => "bedrock_api_key",
     }
 }
 
-fn stored_auth_issues(
-    auth: &AuthDotJson,
-    env_var_present: impl Fn(&str) -> bool,
-) -> Vec<&'static str> {
+fn stored_auth_issues(auth: &AuthDotJson) -> Vec<&'static str> {
     let mut issues = Vec::new();
-    match auth.resolved_mode() {
-        AuthMode::ApiKey => {
-            let stored_key_present = auth
-                .openai_api_key
-                .as_deref()
-                .is_some_and(|key| !key.trim().is_empty());
-            let env_key_present =
-                env_var_present(OPENAI_API_KEY_ENV_VAR) || env_var_present(CODEX_API_KEY_ENV_VAR);
-            if !stored_key_present && !env_key_present {
-                issues.push("API key auth is missing an API key");
+    match auth.tokens.as_ref() {
+        Some(tokens) => {
+            if tokens.access_token.trim().is_empty() {
+                issues.push("ChatGPT auth is missing an access token");
+            }
+            if tokens.refresh_token.trim().is_empty() {
+                issues.push("ChatGPT auth is missing a refresh token");
             }
         }
-        AuthMode::Chatgpt => {
-            match auth.tokens.as_ref() {
-                Some(tokens) => {
-                    if tokens.access_token.trim().is_empty() {
-                        issues.push("ChatGPT auth is missing an access token");
-                    }
-                    if tokens.refresh_token.trim().is_empty() {
-                        issues.push("ChatGPT auth is missing a refresh token");
-                    }
-                }
-                None => issues.push("ChatGPT auth is missing token data"),
-            }
-            if auth.last_refresh.is_none() {
-                issues.push("ChatGPT auth is missing refresh metadata");
-            }
-        }
-        AuthMode::ChatgptAuthTokens => {
-            match auth.tokens.as_ref() {
-                Some(tokens) => {
-                    if tokens.access_token.trim().is_empty() {
-                        issues.push("external ChatGPT auth is missing an access token");
-                    }
-                    if tokens.account_id.is_none() && tokens.id_token.chatgpt_account_id.is_none() {
-                        issues.push("external ChatGPT auth is missing a ChatGPT account id");
-                    }
-                }
-                None => issues.push("external ChatGPT auth is missing token data"),
-            }
-            if auth.last_refresh.is_none() {
-                issues.push("external ChatGPT auth is missing refresh metadata");
-            }
-        }
-        AuthMode::Headers => {
-            issues.push("header auth cannot be loaded from auth storage");
-        }
-        AuthMode::AgentIdentity => {
-            if auth
-                .agent_identity
-                .as_ref()
-                .is_none_or(|agent_identity| !agent_identity.has_auth_material())
-            {
-                issues.push("agent identity auth is missing an agent identity token");
-            }
-        }
-        AuthMode::PersonalAccessToken => {
-            if auth
-                .personal_access_token
-                .as_deref()
-                .is_none_or(|token| token.trim().is_empty())
-            {
-                issues.push("personal access token auth is missing a personal access token");
-            }
-        }
-        AuthMode::BedrockApiKey => {
-            if auth.bedrock_api_key.is_none() {
-                issues.push("Bedrock API key auth is missing a Bedrock API key");
-            }
-        }
+        None => issues.push("ChatGPT auth is missing token data"),
+    }
+    if auth.last_refresh.is_none() {
+        issues.push("ChatGPT auth is missing refresh metadata");
     }
     issues
 }
-
 fn network_check() -> DoctorCheck {
     let mut details = Vec::new();
-    push_proxy_env_details(&mut details);
 
     let mut status = CheckStatus::Ok;
     let mut summary = "network-related environment looks readable".to_string();
@@ -1596,23 +1358,8 @@ fn network_check() -> DoctorCheck {
         }
     }
 
+    details.push("outbound routing: system proxy settings (not proxy environment variables)".to_string());
     DoctorCheck::new("network.env", "network", status, summary).details(details)
-}
-
-fn push_proxy_env_details(details: &mut Vec<String>) {
-    let present_proxy_vars = PROXY_ENV_VARS
-        .iter()
-        .copied()
-        .filter(|name| env_var_present(name))
-        .collect::<Vec<_>>();
-    if present_proxy_vars.is_empty() {
-        details.push("proxy env vars: none".to_string());
-    } else {
-        details.push(format!(
-            "proxy env vars present: {}",
-            present_proxy_vars.join(", ")
-        ));
-    }
 }
 
 fn read_probe_file(path: &Path) -> std::io::Result<()> {
@@ -1637,160 +1384,69 @@ async fn mcp_check_from_servers(servers: &HashMap<String, McpServerConfig>) -> D
     }
 
     let mut details = Vec::new();
-    let mut transport_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut disabled = 0usize;
     let mut input_issues = Vec::new();
     let mut has_configuration_issues = false;
     let mut has_missing_environment = false;
-    let mut unreachable_required_http = Vec::new();
-    let mut unreachable_optional_http = Vec::new();
-    let mut http_probes = tokio::task::JoinSet::new();
 
     for (name, server) in servers {
         let disabled_server = !server.enabled || server.disabled_reason.is_some();
         if disabled_server {
             disabled += 1;
         }
-        match &server.transport {
-            McpServerTransportConfig::Stdio {
-                command,
-                env,
-                env_vars,
-                cwd,
-                ..
-            } => {
-                *transport_counts.entry("stdio").or_default() += 1;
-                if disabled_server {
-                    continue;
-                }
-                let command_is_empty = command.trim().is_empty();
-                if command_is_empty {
-                    has_configuration_issues = true;
-                    input_issues.push(format!("{name}: stdio command is empty"));
-                }
-                if server.is_local_environment() {
-                    let cwd = cwd.as_ref().map(|cwd| PathBuf::from(cwd.as_str()));
-                    let command = command.clone();
-                    let env = env.clone();
-                    let issues = tokio::task::spawn_blocking(move || {
-                        local_stdio_path_issues(
-                            &command,
-                            command_is_empty,
-                            cwd.as_deref(),
-                            env.as_ref(),
-                        )
-                    })
-                    .await
-                    .unwrap_or_else(|err| {
-                        vec![format!("local stdio path inspection failed ({err})")]
-                    });
-                    has_configuration_issues |= !issues.is_empty();
-                    input_issues.extend(issues.into_iter().map(|issue| format!("{name}: {issue}")));
-                } else {
-                    match cwd {
-                        Some(cwd) if cwd.to_inferred_path_uri().is_none() => {
-                            has_configuration_issues = true;
-                            input_issues
-                                .push(format!("{name}: remote stdio cwd is not absolute ({cwd})"));
-                        }
-                        None => {
-                            has_configuration_issues = true;
-                            input_issues
-                                .push(format!("{name}: remote stdio requires an explicit cwd"));
-                        }
-                        Some(_) => {}
-                    }
-                }
-                if let Some(env) = env {
-                    for key in env.keys().filter(|key| key.trim().is_empty()) {
-                        has_configuration_issues = true;
-                        input_issues.push(format!("{name}: empty env key {key}"));
-                    }
-                }
-                for env_var in env_vars {
-                    if env_var.is_remote_source() {
-                        if server.is_local_environment() {
-                            has_configuration_issues = true;
-                            input_issues.push(format!(
-                                "{name}: env_vars entry `{}` uses source `remote`, which requires remote MCP stdio",
-                                env_var.name()
-                            ));
-                        }
-                    } else if !env_var_present(env_var.name()) {
-                        has_missing_environment = true;
-                        input_issues.push(format!("{name}: env var {} is not set", env_var.name()));
-                    }
-                }
+        if disabled_server {
+            continue;
+        }
+        let McpServerConfig {
+            command,
+            env,
+            env_vars,
+            cwd,
+            ..
+        } = server;
+        let command_is_empty = command.trim().is_empty();
+        if command_is_empty {
+            has_configuration_issues = true;
+            input_issues.push(format!("{name}: stdio command is empty"));
+        }
+        let cwd = cwd.as_ref().map(|cwd| PathBuf::from(cwd.as_str()));
+        let command = command.clone();
+        let path_env = env.clone();
+        let issues = tokio::task::spawn_blocking(move || {
+            local_stdio_path_issues(
+                &command,
+                command_is_empty,
+                cwd.as_deref(),
+                path_env.as_ref(),
+            )
+        })
+        .await
+        .unwrap_or_else(|err| {
+            vec![format!("local stdio path inspection failed ({err})")]
+        });
+        has_configuration_issues |= !issues.is_empty();
+        input_issues.extend(issues.into_iter().map(|issue| format!("{name}: {issue}")));
+        if let Some(env) = env {
+            for key in env.keys().filter(|key| key.trim().is_empty()) {
+                has_configuration_issues = true;
+                input_issues.push(format!("{name}: empty env key {key}"));
             }
-            McpServerTransportConfig::StreamableHttp {
-                url,
-                bearer_token_env_var,
-                env_http_headers,
-                ..
-            } => {
-                *transport_counts.entry("streamable_http").or_default() += 1;
-                if disabled_server {
-                    continue;
-                }
-                if let Some(env_var) = bearer_token_env_var
-                    && !env_var_present(env_var)
-                {
-                    has_missing_environment = true;
-                    input_issues.push(format!("{name}: bearer token env var {env_var} is not set"));
-                }
-                if let Some(headers) = env_http_headers {
-                    for env_var in headers.values() {
-                        if !env_var_present(env_var) {
-                            has_missing_environment = true;
-                            input_issues
-                                .push(format!("{name}: header env var {env_var} is not set"));
-                        }
-                    }
-                }
-                let name = name.clone();
-                let url = url.clone();
-                let required = server.required;
-                http_probes.spawn(async move {
-                    let result = mcp_http_probe_url(&url).await;
-                    (name, url, required, result)
-                });
-                if http_probes.len() >= 4 {
-                    record_mcp_probe(
-                        http_probes.join_next().await,
-                        &mut unreachable_required_http,
-                        &mut unreachable_optional_http,
-                    );
-                }
+        }
+        for env_var in env_vars {
+            if let Err(error) = env_var.validate_source() {
+                has_configuration_issues = true;
+                input_issues.push(format!("{name}: {error}"));
+            } else if !env_var_present(env_var.name()) {
+                has_missing_environment = true;
+                input_issues.push(format!("{name}: env var {} is not set", env_var.name()));
             }
         }
     }
 
-    while !http_probes.is_empty() {
-        record_mcp_probe(
-            http_probes.join_next().await,
-            &mut unreachable_required_http,
-            &mut unreachable_optional_http,
-        );
-    }
-    unreachable_required_http.sort();
-    unreachable_optional_http.sort();
-
     details.push(format!("configured servers: {}", servers.len()));
     details.push(format!("disabled servers: {disabled}"));
-    for (transport, count) in transport_counts {
-        details.push(format!("{transport} servers: {count}"));
-    }
+    details.push(format!("stdio servers: {}", servers.len()));
     details.extend(input_issues.iter().cloned());
-    details.extend(
-        unreachable_required_http
-            .iter()
-            .map(|detail| format!("required reachability failed: {detail}")),
-    );
-    details.extend(
-        unreachable_optional_http
-            .iter()
-            .map(|detail| format!("optional reachability failed: {detail}")),
-    );
 
     let required_input_issue = servers.iter().any(|(name, server)| {
         server.required
@@ -1798,9 +1454,9 @@ async fn mcp_check_from_servers(servers: &HashMap<String, McpServerConfig>) -> D
                 .iter()
                 .any(|missing| missing.starts_with(&format!("{name}:")))
     });
-    let status = if required_input_issue || !unreachable_required_http.is_empty() {
+    let status = if required_input_issue {
         CheckStatus::Fail
-    } else if !input_issues.is_empty() || !unreachable_optional_http.is_empty() {
+    } else if !input_issues.is_empty() {
         CheckStatus::Warning
     } else {
         CheckStatus::Ok
@@ -1808,7 +1464,7 @@ async fn mcp_check_from_servers(servers: &HashMap<String, McpServerConfig>) -> D
     let summary = match status {
         CheckStatus::Ok => "MCP configuration is locally consistent",
         CheckStatus::Warning => "MCP configuration has optional issues",
-        CheckStatus::Fail => "MCP configuration has failing required inputs or reachability",
+        CheckStatus::Fail => "MCP configuration has failing required inputs",
     };
 
     let mut check = DoctorCheck::new("mcp.config", "mcp", status, summary).details(details);
@@ -1822,37 +1478,10 @@ async fn mcp_check_from_servers(servers: &HashMap<String, McpServerConfig>) -> D
         if has_missing_environment {
             remediation.push("Set the missing MCP environment variables.");
         }
-        if !unreachable_required_http.is_empty() || !unreachable_optional_http.is_empty() {
-            remediation.push(
-                "Check the affected MCP HTTP URL, service availability, and network reachability.",
-            );
-        }
         remediation.push("Disable the affected server if it is no longer needed.");
         check = check.remediation(remediation.join(" "));
     }
     check
-}
-
-type McpProbeTaskResult =
-    Result<(String, String, bool, Result<String, String>), tokio::task::JoinError>;
-
-fn record_mcp_probe(
-    result: Option<McpProbeTaskResult>,
-    required_failures: &mut Vec<String>,
-    optional_failures: &mut Vec<String>,
-) {
-    match result {
-        Some(Ok((name, url, required, Err(err)))) => {
-            let failures = if required {
-                required_failures
-            } else {
-                optional_failures
-            };
-            failures.push(format!("{name}: {url} ({err})"));
-        }
-        Some(Err(err)) => required_failures.push(format!("MCP probe task failed: {err}")),
-        _ => {}
-    }
 }
 
 fn sandbox_check(config: &Config) -> DoctorCheck {
@@ -2513,45 +2142,27 @@ async fn websocket_reachability_check(
     config: &Config,
     auth_manager: Option<Arc<AuthManager>>,
 ) -> DoctorCheck {
-    let provider = &config.model_provider;
-    let mut details = vec![
-        format!("model provider: {}", config.model_provider_id),
-        format!("provider name: {}", provider.name),
-        format!("wire API: {}", provider.wire_api),
-        format!("supports websockets: {}", provider.supports_websockets),
-    ];
-    push_proxy_env_details(&mut details);
-
-    if !provider.supports_websockets {
-        return DoctorCheck::new(
-            "network.websocket_reachability",
-            "websocket",
-            CheckStatus::Ok,
-            "Responses WebSocket is not enabled for the active provider",
-        )
-        .details(details);
-    }
-
+    let mut details = Vec::new();
     details.push(format!(
         "connect timeout: {} ms",
-        provider.websocket_connect_timeout().as_millis()
+        WEBSOCKET_CONNECT_TIMEOUT.as_millis()
     ));
 
-    let runtime_provider = create_model_provider(provider.clone(), auth_manager);
+    let runtime_provider = create_model_provider(auth_manager);
     let auth = runtime_provider.auth().await;
     details.push(format!(
         "auth mode: {}",
         auth.as_ref().map(auth_mode_name).unwrap_or("none")
     ));
 
-    let api_provider = match runtime_provider.api_provider().await {
-        Ok(api_provider) => api_provider,
+    let (api_provider, api_auth) = match runtime_provider.resolve_unscoped_client_setup().await {
+        Ok(setup) => setup,
         Err(_) => {
             return websocket_probe_warning(
-                "Responses WebSocket provider setup failed",
+                "Responses WebSocket auth could not be resolved",
                 details,
-                "provider setup failed (details redacted)".to_string(),
-                "Inspect the provider setup error and correct the affected provider configuration.",
+                "auth resolution failed (details redacted)".to_string(),
+                "Resolve the authentication or credential configuration issue, then rerun codex doctor.",
             );
         }
     };
@@ -2569,22 +2180,10 @@ async fn websocket_reachability_check(
                 "Responses WebSocket endpoint could not be built",
                 details,
                 "endpoint build failed (details redacted)".to_string(),
-                "Correct the active provider base URL and WebSocket endpoint configuration described by the error.",
+                "Report the endpoint build failure; the ChatGPT Codex endpoint is fixed.",
             );
         }
     }
-
-    let api_auth = match runtime_provider.api_auth().await {
-        Ok(api_auth) => api_auth,
-        Err(_) => {
-            return websocket_probe_warning(
-                "Responses WebSocket auth could not be resolved",
-                details,
-                "auth resolution failed (details redacted)".to_string(),
-                "Resolve the reported authentication or credential configuration error, then rerun codex doctor.",
-            );
-        }
-    };
 
     let mut extra_headers = HeaderMap::new();
     extra_headers.insert(
@@ -2593,7 +2192,7 @@ async fn websocket_reachability_check(
     );
     let client = ResponsesWebsocketClient::new(api_provider, api_auth);
     let http_client_factory = config.http_client_factory();
-    let deadline = tokio::time::Instant::now() + provider.websocket_connect_timeout();
+    let deadline = tokio::time::Instant::now() + WEBSOCKET_CONNECT_TIMEOUT;
     match tokio::time::timeout_at(
         deadline,
         client.probe_handshake_with_deadline(
@@ -2676,14 +2275,14 @@ async fn websocket_reachability_check(
                 details.push(WEBSOCKET_PROBE_REJECTION_DETAIL.to_string());
             }
             websocket_probe_warning(
-                "Responses WebSocket failed; HTTPS fallback may still work",
+                "Responses WebSocket failed",
                 details,
                 websocket_error_detail(&err.error),
                 "Check proxy, VPN, firewall, DNS, custom CA, and WebSocket policy support.",
             )
         }
         Err(_) | Ok(Err(_)) => websocket_probe_warning(
-            "Responses WebSocket timed out; HTTPS fallback may still work",
+            "Responses WebSocket timed out",
             details,
             "handshake timed out".to_string(),
             "Check proxy, VPN, firewall, DNS, custom CA, and WebSocket policy support.",
@@ -2748,13 +2347,7 @@ fn websocket_error_detail(err: &ApiError) -> String {
 
 fn auth_mode_name(auth: &CodexAuth) -> &'static str {
     match auth.auth_mode() {
-        AuthMode::ApiKey => "api_key",
         AuthMode::Chatgpt => "chatgpt",
-        AuthMode::ChatgptAuthTokens => "chatgpt_auth_tokens",
-        AuthMode::Headers => "headers",
-        AuthMode::AgentIdentity => "agent_identity",
-        AuthMode::PersonalAccessToken => "personal_access_token",
-        AuthMode::BedrockApiKey => "bedrock_api_key",
     }
 }
 
@@ -2806,363 +2399,40 @@ fn fallback_state_check() -> DoctorCheck {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ReachabilityPlan {
-    description: String,
-    endpoints: Vec<ReachabilityEndpoint>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ReachabilityEndpoint {
-    label: String,
-    url: String,
-    route_probe_url: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProviderAuthReachabilityMode {
-    NotRequired,
-    ApiKey,
-    Chatgpt,
-}
-
-impl ProviderAuthReachabilityMode {
-    fn description(self) -> &'static str {
-        match self {
-            Self::NotRequired => "provider auth",
-            Self::ApiKey => "API key auth",
-            Self::Chatgpt => "ChatGPT auth",
-        }
-    }
-}
-
-fn provider_reachability_plan(
-    config: &Config,
-    stored_auth: Option<&AuthDotJson>,
-) -> ReachabilityPlan {
-    let mode = provider_auth_reachability_mode_from_auth(
-        config.model_provider.requires_openai_auth,
-        env_var_present,
-        stored_auth,
-    );
-    provider_reachability_plan_from_parts(
-        mode,
-        &config.model_provider_id,
-        &config.model_provider.name,
-        config.model_provider.base_url.as_deref(),
-        config.model_provider.query_params.as_ref(),
-        config.model_provider.is_amazon_bedrock(),
-        &config.chatgpt_base_url,
-    )
-}
-
-fn default_reachability_plan() -> ReachabilityPlan {
-    provider_reachability_plan_from_parts(
-        ProviderAuthReachabilityMode::Chatgpt,
-        "openai",
-        "OpenAI",
-        /*provider_base_url*/ None,
-        /*provider_query_params*/ None,
-        /*is_amazon_bedrock*/ false,
-        "https://chatgpt.com/backend-api/",
-    )
-}
-
-fn provider_auth_reachability_mode_from_auth(
-    requires_openai_auth: bool,
-    env_var_present: impl Fn(&str) -> bool,
-    stored_auth: Option<&AuthDotJson>,
-) -> ProviderAuthReachabilityMode {
-    if !requires_openai_auth {
-        return ProviderAuthReachabilityMode::NotRequired;
-    }
-    if env_var_present(OPENAI_API_KEY_ENV_VAR) || env_var_present(CODEX_API_KEY_ENV_VAR) {
-        return ProviderAuthReachabilityMode::ApiKey;
-    }
-    if env_var_present(CODEX_ACCESS_TOKEN_ENV_VAR) {
-        return ProviderAuthReachabilityMode::Chatgpt;
-    }
-    match stored_auth.map(AuthDotJson::resolved_mode) {
-        Some(AuthMode::ApiKey | AuthMode::BedrockApiKey) => ProviderAuthReachabilityMode::ApiKey,
-        Some(
-            AuthMode::Chatgpt
-            | AuthMode::ChatgptAuthTokens
-            | AuthMode::Headers
-            | AuthMode::AgentIdentity
-            | AuthMode::PersonalAccessToken,
-        )
-        | None => ProviderAuthReachabilityMode::Chatgpt,
-    }
-}
-
-fn provider_reachability_plan_from_parts(
-    mode: ProviderAuthReachabilityMode,
-    provider_id: &str,
-    provider_name: &str,
-    provider_base_url: Option<&str>,
-    provider_query_params: Option<&HashMap<String, String>>,
-    is_amazon_bedrock: bool,
-    chatgpt_base_url: &str,
-) -> ReachabilityPlan {
-    let provider_route_probe_url = provider_base_url
-        .or_else(|| {
-            (mode == ProviderAuthReachabilityMode::ApiKey).then_some("https://api.openai.com/v1")
-        })
-        .and_then(|url| {
-            should_probe_models_route(provider_id, provider_name, url, is_amazon_bedrock)
-                .then(|| provider_url_for_path(url, "models", provider_query_params))
-        });
-    let endpoints = match mode {
-        ProviderAuthReachabilityMode::ApiKey => vec![ReachabilityEndpoint {
-            label: format!("{provider_id} API"),
-            url: provider_base_url
-                .unwrap_or("https://api.openai.com/v1")
-                .to_string(),
-            route_probe_url: provider_route_probe_url,
-        }],
-        ProviderAuthReachabilityMode::Chatgpt => vec![ReachabilityEndpoint {
-            label: "ChatGPT".to_string(),
-            url: provider_base_url.unwrap_or(chatgpt_base_url).to_string(),
-            route_probe_url: None,
-        }],
-        ProviderAuthReachabilityMode::NotRequired => provider_base_url
-            .map(|url| {
-                vec![ReachabilityEndpoint {
-                    label: format!("{provider_id} API"),
-                    url: url.to_string(),
-                    route_probe_url: provider_route_probe_url,
-                }]
-            })
-            .unwrap_or_default(),
+async fn provider_reachability_check(
+    factory: HttpClientFactory,
+    openai_base_url: Option<&str>,
+) -> DoctorCheck {
+    // A configured loopback endpoint replaces the ChatGPT Codex service for model requests.
+    let (endpoint, label, base_url) = match openai_base_url {
+        Some(base_url) => ("Codex loopback endpoint (openai_base_url)", "Loopback base URL", base_url),
+        None => ("ChatGPT Codex endpoint", "ChatGPT Codex base URL", CHATGPT_CODEX_BASE_URL),
     };
-    ReachabilityPlan {
-        description: mode.description().to_string(),
-        endpoints,
-    }
-}
-
-fn should_probe_models_route(
-    provider_id: &str,
-    provider_name: &str,
-    base_url: &str,
-    is_amazon_bedrock: bool,
-) -> bool {
-    // Custom Responses providers need not implement the model catalog API.
-    provider_id == "openai"
-        && !is_amazon_bedrock
-        && !is_azure_responses_provider(provider_name, Some(base_url))
-}
-
-fn provider_url_for_path(
-    base_url: &str,
-    path: &str,
-    query_params: Option<&HashMap<String, String>>,
-) -> String {
-    let Ok(mut url) = url::Url::parse(base_url) else {
-        return base_url.to_string();
-    };
-    if let Ok(mut segments) = url.path_segments_mut() {
-        segments.pop_if_empty();
-        segments.extend(
-            path.trim_matches('/')
-                .split('/')
-                .filter(|part| !part.is_empty()),
-        );
-    }
-    if let Some(params) = query_params {
-        let mut params = params.iter().collect::<Vec<_>>();
-        params.sort_by_key(|(key, _)| *key);
-        url.query_pairs_mut().extend_pairs(params);
-    }
-    url.into()
-}
-
-async fn provider_reachability_check(plan: ReachabilityPlan) -> DoctorCheck {
-    let mut details = vec![format!("reachability mode: {}", plan.description)];
-    if plan.endpoints.is_empty() {
-        details.push("active provider endpoint: none configured".to_string());
-        return DoctorCheck::new(
-            "network.provider_reachability",
-            "reachability",
+    let (status, summary, detail) = match http_probe_url(factory, base_url).await {
+        Ok(response) => (
             CheckStatus::Ok,
-            "active provider has no HTTP endpoint to probe",
-        )
-        .details(details);
-    }
-
-    let mut failures = Vec::new();
-    let mut route_failures = Vec::new();
-    let mut route_warnings = Vec::new();
-    let mut issues = Vec::new();
-    for endpoint in plan.endpoints {
-        match http_probe_url(&endpoint.url).await {
-            Ok(status) => details.push(format!(
-                "{} base URL: {} reachable ({status})",
-                endpoint.label, endpoint.url
-            )),
-            Err(err) => {
-                details.push(format!(
-                    "{} base URL: {} {err} (required)",
-                    endpoint.label, endpoint.url
-                ));
-                failures.push(endpoint.url);
-                continue;
-            }
-        }
-
-        let Some(route_probe_url) = endpoint.route_probe_url.as_deref() else {
-            continue;
-        };
-        match provider_route_probe_url(route_probe_url).await {
-            RouteProbeOutcome::Ok(status) => {
-                details.push(format!(
-                    "{} route probe: {route_probe_url} route exists ({status})",
-                    endpoint.label,
-                ));
-            }
-            RouteProbeOutcome::Warning(status) => {
-                details.push(format!(
-                    "{} route probe: {route_probe_url} returned {status} (warning)",
-                    endpoint.label,
-                ));
-                route_warnings.push(route_probe_url.to_string());
-            }
-            RouteProbeOutcome::Fail(status) => {
-                details.push(format!(
-                    "{} route probe: {route_probe_url} returned {status} (required)",
-                    endpoint.label,
-                ));
-                route_failures.push(route_probe_url.to_string());
-                issues.push(
-                    DoctorIssue::new(
-                        CheckStatus::Fail,
-                        "provider base URL route returned 404 - verify the configured API prefix",
-                    )
-                    .measured(format!("{route_probe_url} returned {status}"))
-                    .expected("GET /models returns 2xx, 401, or 403")
-                    .remedy("Set base_url to the provider API root, for example https://api.openai.com/v1")
-                    .field("route probe"),
-                );
-            }
-            RouteProbeOutcome::TransportError(err) => {
-                details.push(format!(
-                    "{} route probe: {route_probe_url} {err} (required)",
-                    endpoint.label,
-                ));
-                route_failures.push(route_probe_url.to_string());
-                issues.push(
-                    DoctorIssue::new(
-                        CheckStatus::Fail,
-                        "provider route probe could not connect - verify network access to the provider API",
-                    )
-                    .measured(format!("{route_probe_url} {err}"))
-                    .expected("GET /models completes")
-                    .remedy("Check proxy, VPN, firewall, DNS, and custom CA configuration.")
-                    .field("route probe"),
-                );
-            }
-        }
-    }
-
-    let (status, summary) = provider_reachability_outcome(
-        failures.len() + route_failures.len(),
-        route_warnings.len(),
-    );
-    let mut check = DoctorCheck::new(
-        "network.provider_reachability",
-        "reachability",
-        status,
-        summary,
-    )
-    .details(details);
-    for issue in issues {
-        check = check.issue(issue);
-    }
+            format!("{endpoint} is reachable over HTTP"),
+            format!("{label}: {base_url} reachable ({response})"),
+        ),
+        Err(error) => (
+            CheckStatus::Fail,
+            format!("{endpoint} is unreachable over HTTP"),
+            format!("{label}: {base_url} {error} (required)"),
+        ),
+    };
+    let mut check =
+        DoctorCheck::new("network.provider_reachability", "reachability", status, summary)
+            .detail(detail);
     if status != CheckStatus::Ok {
         check = check.remediation("Check proxy, VPN, firewall, DNS, and custom CA configuration.");
     }
     check
 }
 
-enum RouteProbeOutcome {
-    Ok(String),
-    Warning(String),
-    Fail(String),
-    TransportError(String),
-}
-
-async fn provider_route_probe_url(url: &str) -> RouteProbeOutcome {
-    match http_get_probe_status_with_timeout(url, Duration::from_secs(3)).await {
-        Ok(status) if (200..300).contains(&status) || matches!(status, 401 | 403) => {
-            RouteProbeOutcome::Ok(format!("HTTP {status}"))
-        }
-        Ok(404) => RouteProbeOutcome::Fail("HTTP 404".to_string()),
-        Ok(status) => RouteProbeOutcome::Warning(format!("HTTP {status}")),
-        Err(err) => RouteProbeOutcome::TransportError(err),
-    }
-}
-
-fn provider_reachability_outcome(
-    required_failures: usize,
-    warnings: usize,
-) -> (CheckStatus, &'static str) {
-    match (required_failures, warnings) {
-        (0, 0) => (
-            CheckStatus::Ok,
-            "active provider endpoints are reachable over HTTP",
-        ),
-        (0, _) => (
-            CheckStatus::Warning,
-            "provider endpoint checks returned warnings",
-        ),
-        (_, _) => (
-            CheckStatus::Fail,
-            "one or more required provider endpoints are unreachable over HTTP",
-        ),
-    }
-}
-
-async fn http_probe_url(url: &str) -> Result<String, String> {
-    http_probe_url_with_timeout(url, Duration::from_secs(3)).await
-}
-
-async fn mcp_http_probe_url(url: &str) -> Result<String, String> {
-    mcp_http_probe_url_with_timeout(url, Duration::from_secs(3)).await
-}
-
-async fn mcp_http_probe_url_with_timeout(url: &str, timeout: Duration) -> Result<String, String> {
-    let client = tokio::task::spawn_blocking(create_client_without_request_logging)
-        .await
-        .map_err(|err| format!("HTTP client build task failed for {url}: {err}"))?
-        .map_err(|err| format!("failed to build HTTP client for {url}: {err}"))?;
-    let mut failures = Vec::new();
-    for (method, request) in [("HEAD", client.head(url)), ("GET", client.get(url))] {
-        match request.timeout(timeout).send().await {
-            Ok(response) => return Ok(format!("HTTP {}", response.status().as_u16())),
-            Err(err) => {
-                let detail = if err.is_timeout() {
-                    "request timed out".to_string()
-                } else if err.is_connect() {
-                    "connect failed".to_string()
-                } else if err.is_builder() {
-                    "request could not be built".to_string()
-                } else {
-                    err.to_string()
-                };
-                failures.push(format!("{method} {detail}"));
-            }
-        }
-    }
-    Err(failures.join("; "))
-}
-
-async fn http_probe_url_with_timeout(url: &str, timeout: Duration) -> Result<String, String> {
-    let response = tokio::task::spawn_blocking(create_client_without_request_logging)
-        .await
-        .map_err(|err| format!("HTTP client build task failed for {url}: {err}"))?
-        .map_err(|err| format!("failed to build HTTP client for {url}: {err}"))?
+async fn http_probe_url(factory: HttpClientFactory, url: &str) -> Result<String, String> {
+    let response = create_client_pool_without_request_logging(factory, ClientRouteClass::Api)
         .head(url)
-        .timeout(timeout)
+        .timeout(Duration::from_secs(3))
         .send()
         .await
         .map_err(|err| {
@@ -3177,29 +2447,6 @@ async fn http_probe_url_with_timeout(url: &str, timeout: Duration) -> Result<Str
             }
         })?;
     Ok(format!("HTTP {}", response.status().as_u16()))
-}
-
-async fn http_get_probe_status_with_timeout(url: &str, timeout: Duration) -> Result<u16, String> {
-    let response = tokio::task::spawn_blocking(create_client_without_request_logging)
-        .await
-        .map_err(|err| format!("HTTP client build task failed for {url}: {err}"))?
-        .map_err(|err| format!("failed to build HTTP client for {url}: {err}"))?
-        .get(url)
-        .timeout(timeout)
-        .send()
-        .await
-        .map_err(|err| {
-            if err.is_timeout() {
-                "request timed out".to_string()
-            } else if err.is_connect() {
-                "connect failed".to_string()
-            } else if err.is_builder() {
-                "request could not be built".to_string()
-            } else {
-                err.to_string()
-            }
-        })?;
-    Ok(response.status().as_u16())
 }
 
 fn local_stdio_path_issues(

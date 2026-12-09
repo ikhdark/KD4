@@ -1,6 +1,4 @@
 use crate::model_info::clear_instruction_messages;
-use crate::model_info::matches_model_slug;
-use crate::model_info::namespaced_model_suffix;
 use codex_protocol::models::default_base_instructions;
 use codex_protocol::openai_models::ModelInfo;
 use std::borrow::Cow;
@@ -61,17 +59,13 @@ pub(crate) struct ResolvedPrompt<'a> {
 ///
 /// Catalog acquisition, local model policy, and user configuration are deliberately
 /// separate phases. This resolver makes the winning authored prompt and its
-/// normalization visible in one place for bundled, remote, and fallback models.
+/// normalization visible without altering provider capabilities.
 fn resolve_prompt<'a>(
     slug: &str,
     catalog_prompt: Option<&'a str>,
     default_prompt: impl FnOnce() -> Cow<'a, str>,
 ) -> ResolvedPrompt<'a> {
-    let policy_slug = namespaced_model_suffix(slug).unwrap_or(slug);
-    if LOCAL_PROMPT_POLICY_SLUGS
-        .iter()
-        .any(|registered| matches_model_slug(policy_slug, registered))
-    {
+    if LOCAL_PROMPT_POLICY_SLUGS.contains(&slug) {
         return ResolvedPrompt {
             id: PromptId::LocalPolicy,
             source: PromptSource::LocalModelPolicy,
@@ -100,25 +94,8 @@ fn resolve_prompt<'a>(
     }
 }
 
-pub(crate) fn resolve_fallback_prompt(slug: &str) -> String {
-    resolve_prompt(slug, None, || Cow::Owned(default_base_instructions()))
-        .content
-        .into_owned()
-}
-
 pub(crate) fn apply_prompt_policy(models: &mut [ModelInfo]) {
     apply_prompt_policy_to_models(models);
-}
-
-/// Catalog snapshots with authoritative prompts opt in only for promptless records.
-pub(crate) fn apply_prompt_policy_to_promptless_models(models: &mut [ModelInfo]) {
-    apply_prompt_policy_to_models(models.iter_mut().filter(|model| {
-        model.base_instructions.is_empty()
-            && model
-                .model_messages
-                .as_ref()
-                .is_none_or(|messages| messages.instructions_template.is_none())
-    }));
 }
 
 fn apply_prompt_policy_to_models<'a>(models: impl IntoIterator<Item = &'a mut ModelInfo>) {

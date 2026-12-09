@@ -49,7 +49,6 @@ use codex_app_server_protocol_types::RemoteControlPairingStatusParams;
 use codex_app_server_protocol_types::RemoteControlPairingStatusResponse;
 use codex_app_server_protocol_types::RemoteControlStatusChangedNotification;
 use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClient;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthManager;
@@ -275,7 +274,7 @@ impl<'a> RemoteControlHttpClientSource<'a> {
         }
     }
 
-    async fn client_for_url(self, url: &str) -> io::Result<HttpClient> {
+    async fn client_for_url(self, url: &str) -> io::Result<RouteAwareClientPool> {
         match self {
             Self::Pool(http_clients, _) => http_clients
                 .client_for_url(url)

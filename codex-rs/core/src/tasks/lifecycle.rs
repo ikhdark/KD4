@@ -59,7 +59,6 @@ impl Session {
                 contributor
                     .on_turn_start(codex_extension_api::TurnStartInput {
                         turn_id: turn_context.sub_id.as_str(),
-                        collaboration_mode: &turn_context.collaboration_mode,
                         token_usage_at_turn_start,
                         session_store: &self.services.session_extension_data,
                         thread_store: &self.services.thread_extension_data,

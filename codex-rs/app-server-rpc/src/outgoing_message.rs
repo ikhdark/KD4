@@ -103,8 +103,17 @@ const ALL_AUTHORIZED_CONNECTIONS_DISCONNECTED_ERROR: &str =
     "client request canceled because all authorized connections disconnected";
 const ALL_AUTHORIZED_CONNECTION_SENDS_FAILED_ERROR: &str =
     "client request canceled because delivery failed for all authorized connections";
-const LEGACY_EXEC_COMMAND_APPROVAL_EMISSION_ERROR: &str =
-    "legacy execCommandApproval is decode-only; use item/commandExecution/requestApproval";
+/// The request owner could not deliver or lost all eligible connections.
+pub fn client_request_unavailable(error: &JSONRPCErrorError) -> bool {
+    error.code == crate::error_code::INTERNAL_ERROR_CODE
+        && matches!(
+            error.message.as_str(),
+            NO_ACTIVE_AUTHORIZED_CONNECTIONS_ERROR
+                | NO_INITIALIZED_CONNECTIONS_ERROR
+                | ALL_AUTHORIZED_CONNECTIONS_DISCONNECTED_ERROR
+                | ALL_AUTHORIZED_CONNECTION_SENDS_FAILED_ERROR
+        )
+}
 
 /// Stable identifier for a client request scoped to a transport connection.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1754,13 +1763,6 @@ impl OutgoingMessageSender {
         }
         let id = self.next_request_id()?;
         let outgoing_message_id = id.clone();
-        if matches!(&request, ServerRequestPayload::ExecCommandApproval(_)) {
-            let (tx_approve, rx_approve) = oneshot::channel();
-            let _ = tx_approve.send(Err(internal_error(
-                LEGACY_EXEC_COMMAND_APPROVAL_EMISSION_ERROR,
-            )));
-            return Ok((outgoing_message_id, PendingClientRequest::unregistered(rx_approve)));
-        }
         if self.request_publication_stopped.is_cancelled() {
             return Err(internal_error(ALL_AUTHORIZED_CONNECTION_SENDS_FAILED_ERROR));
         }

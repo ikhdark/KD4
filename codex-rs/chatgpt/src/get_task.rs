@@ -13,7 +13,7 @@ pub use codex_backend_client::CodeTaskDetailsResponse as GetTaskResponse;
 pub(crate) async fn get_task(config: &Config, task_id: String) -> anyhow::Result<GetTaskResponse> {
     let url = task_details_url(&config.chatgpt_base_url, &task_id)?;
     let auth_manager =
-        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await;
+        AuthManager::shared_from_config(config).await;
     let auth = auth_manager
         .auth()
         .await

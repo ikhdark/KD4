@@ -35,6 +35,7 @@ fn auxiliary_paths(id: codex_protocol::ThreadId) -> [PathBuf; 7] {
         PathBuf::from("tool-history").join(format!("{id}.journal.jsonl")),
         PathBuf::from("tool-history").join(format!("{id}.attempts")),
         PathBuf::from("tool-history").join(format!("{id}.attempts-migration")),
+        // Retire files from older versions even though command execution no longer writes them.
         PathBuf::from("command-execution-cache").join(format!("{id}.json")),
         PathBuf::from("code-mode-state").join(format!("{id}.json")),
         thread_mailbox_path(Path::new(""), id),

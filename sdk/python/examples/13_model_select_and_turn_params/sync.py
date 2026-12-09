@@ -11,7 +11,6 @@ ensure_local_sdk_src()
 
 from openai_codex import (
     Codex,
-    Sandbox,
 )
 from openai_codex.types import (
     Personality,
@@ -96,7 +95,7 @@ with Codex(config=runtime_config()) as codex:
         model=selected_model.model,
         output_schema=OUTPUT_SCHEMA,
         personality=Personality.pragmatic,
-        sandbox=Sandbox.read_only,
+        permissions=":read-only",
         summary=ReasoningSummary.model_validate("concise"),
     ).run()
 

@@ -78,45 +78,6 @@ pub use crate::thread_lifecycle::thread_fork_params_from_config;
 pub use crate::thread_lifecycle::thread_resume_params_from_config;
 pub use crate::thread_lifecycle::thread_start_params_from_config;
 
-/// Transitional access to core-only embedded app-server types.
-///
-/// New TUI behavior should prefer the app-server protocol methods. This
-/// module exists so clients can remove a direct `codex-core` dependency
-/// while legacy startup/config paths are migrated to RPCs.
-pub mod legacy_core {
-    pub mod config {
-        // Keep the remaining client dependencies explicit so new core APIs do
-        // not automatically become part of this migration bridge.
-        pub use codex_core::config::Config;
-        pub use codex_core::config::ConfigBuilder;
-        pub use codex_core::config::ConfigOverrides;
-        pub use codex_core::config::ConfigTomlLoadResult;
-        pub use codex_core::config::PermissionProfileCatalogEntry;
-        pub use codex_core::config::PermissionProfileSnapshot;
-        pub use codex_core::config::Permissions;
-        pub use codex_core::config::TerminalResizeReflowConfig;
-        pub use codex_core::config::TerminalResizeReflowMaxRows;
-        pub use codex_core::config::find_codex_home_async;
-        pub use codex_core::config::load_config_toml_with_layer_stack;
-        pub use codex_core::config::resolve_bootstrap_auth_keyring_backend_kind;
-        pub use codex_core::config::resolve_bootstrap_auth_route_config;
-        pub use codex_core::config::resolve_oss_provider;
-        pub use codex_core::config::resolve_profile_v2_config_path;
-
-        pub mod edit {
-            pub use codex_core::config::edit::ConfigEdit;
-            pub use codex_core::config::edit::ConfigEditsBuilder;
-            pub use codex_core::config::edit::keymap_binding_clear_edit;
-            pub use codex_core::config::edit::keymap_bindings_edit;
-            pub use codex_core::config::edit::status_line_items_edit;
-            pub use codex_core::config::edit::status_line_use_colors_edit;
-            pub use codex_core::config::edit::syntax_theme_edit;
-            pub use codex_core::config::edit::terminal_title_items_edit;
-            pub use codex_core::config::edit::tui_pet_edit;
-        }
-    }
-}
-
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 
@@ -558,8 +519,6 @@ pub struct InProcessClientStartArgs {
     pub config_warnings: Vec<ConfigWarningNotification>,
     /// Session source recorded in app-server thread metadata.
     pub session_source: SessionSource,
-    /// Whether auth loading should honor the `CODEX_API_KEY` environment variable.
-    pub enable_codex_api_key_env: bool,
     /// Client name reported during initialize.
     pub client_name: String,
     /// Client version reported during initialize.
@@ -654,7 +613,6 @@ impl InProcessClientStartArgs {
             environment_manager: self.environment_manager,
             config_warnings,
             session_source: self.session_source,
-            enable_codex_api_key_env: self.enable_codex_api_key_env,
             initialize,
             channel_capacity: self.channel_capacity,
         }
@@ -842,26 +800,6 @@ impl InProcessAppServerClient {
                         let Some(event) = event else {
                             break;
                         };
-                        if let InProcessServerEvent::ServerRequest(
-                            ServerRequest::ChatgptAuthTokensRefresh { request_id, .. }
-                        ) = &event
-                        {
-                            let send_result = request_sender.fail_server_request(
-                                request_id.clone(),
-                                JSONRPCErrorError {
-                                    code: -32000,
-                                    message: "chatgpt auth token refresh is not supported for in-process app-server clients".to_string(),
-                                    data: None,
-                                },
-                            );
-                            if let Err(err) = send_result {
-                                warn!(
-                                    "failed to reject unsupported chatgpt auth token refresh request: {err}"
-                                );
-                            }
-                            continue;
-                        }
-
                         match forward_in_process_event(
                             &event_tx,
                             &mut pending_delivery,

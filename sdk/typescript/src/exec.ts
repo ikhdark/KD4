@@ -5,19 +5,17 @@ import readline from "node:readline";
 import { createRequire } from "node:module";
 
 import type { CodexConfigObject, CodexConfigValue } from "./codexOptions";
-import { SandboxMode, ModelReasoningEffort, ApprovalMode, WebSearchMode } from "./threadOptions";
+import type { ModelReasoningEffort, ApprovalMode } from "./threadOptions";
 
 export type CodexExecArgs = {
   input: string;
 
-  baseUrl?: string;
-  apiKey?: string;
   threadId?: string | null;
   images?: string[];
   // --model
   model?: string;
-  // --sandbox
-  sandboxMode?: SandboxMode;
+  // --permissions
+  permissions?: string;
   // --cd
   workingDirectory?: string;
   // --add-dir
@@ -32,12 +30,6 @@ export type CodexExecArgs = {
   modelReasoningEffort?: ModelReasoningEffort;
   // AbortSignal to cancel the execution
   signal?: AbortSignal;
-  // --config sandbox_workspace_write.network_access
-  networkAccessEnabled?: boolean;
-  // --config web_search
-  webSearchMode?: WebSearchMode;
-  // Boolean shorthand for --config web_search (live/disabled)
-  webSearchEnabled?: boolean;
   // --config approval_policy
   approvalPolicy?: ApprovalMode;
 };
@@ -101,7 +93,7 @@ export class CodexExec {
       );
     }
     // thread.ts consumes item.progress for streaming and for partial text on failure.
-    const commandArgs: string[] = ["exec", "--experimental-json", "--json-progress"];
+    const commandArgs: string[] = ["exec", "--json", "--json-progress"];
 
     if (this.configOverrides) {
       for (const override of serializeConfigOverrides(this.configOverrides)) {
@@ -109,19 +101,12 @@ export class CodexExec {
       }
     }
 
-    if (args.baseUrl) {
-      commandArgs.push(
-        "--config",
-        `openai_base_url=${toTomlValue(args.baseUrl, "openai_base_url")}`,
-      );
-    }
-
     if (args.model) {
       appendCliValue(commandArgs, "--model", args.model);
     }
 
-    if (args.sandboxMode) {
-      commandArgs.push("--sandbox", args.sandboxMode);
+    if (args.permissions !== undefined) {
+      appendCliValue(commandArgs, "--permissions", args.permissions);
     }
 
     if (args.workingDirectory) {
@@ -150,21 +135,6 @@ export class CodexExec {
         "--config",
         `model_reasoning_effort=${toTomlValue(args.modelReasoningEffort, "model_reasoning_effort")}`,
       );
-    }
-
-    if (args.networkAccessEnabled !== undefined) {
-      commandArgs.push(
-        "--config",
-        `sandbox_workspace_write.network_access=${args.networkAccessEnabled}`,
-      );
-    }
-
-    if (args.webSearchMode) {
-      commandArgs.push("--config", `web_search=${toTomlValue(args.webSearchMode, "web_search")}`);
-    } else if (args.webSearchEnabled === true) {
-      commandArgs.push("--config", `web_search="live"`);
-    } else if (args.webSearchEnabled === false) {
-      commandArgs.push("--config", `web_search="disabled"`);
     }
 
     if (args.approvalPolicy) {
@@ -204,9 +174,6 @@ export class CodexExec {
     const originatorKey = childEnvKey(env, INTERNAL_ORIGINATOR_ENV);
     if (!env[originatorKey]) {
       env[originatorKey] = TYPESCRIPT_SDK_ORIGINATOR;
-    }
-    if (args.apiKey) {
-      env.CODEX_API_KEY = args.apiKey;
     }
     if (this.pathDirs.length > 0) {
       prependPathDirs(env, this.pathDirs);

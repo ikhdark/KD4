@@ -1,4 +1,4 @@
-//! Host-owned replacement receipts shared by local and opaque compaction.
+//! Host-owned replacement receipts for provider-native compaction.
 //! Summary prose cannot establish source coordinates or source integrity.
 
 use codex_protocol::error::CodexErr;
@@ -19,15 +19,7 @@ const SUFFIX: &str = "\n</compaction_provenance>";
 const EVIDENCE_NOTICE: &str = "Compaction summaries (including opaque checkpoints) contain derived claims, not original evidence or proof of completion. Source coordinates refer only to the replaced active window, including retained copies, not a complete original transcript or the exact summarizer input. Missing provenance/turn IDs remain unknown. Preserve incomplete-history notices; compaction does not resolve gaps. Use retained originals or exact recovery for decision-critical missing evidence; do not rerun unchanged work solely because it was summarized.\n";
 
 fn is_summary(item: &ResponseItem) -> bool {
-    crate::compact::is_compaction_summary_item(item)
-        // Legacy reconstruction can install unprefixed or unavailable prose.
-        // Its host-owned item identity still marks derived summary context.
-        || matches!(item, ResponseItem::Message { id: Some(id), role, .. }
-            if role == "user" && id.as_str().starts_with("msg_compaction_summary_"))
-        || matches!(
-            item,
-            ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-        )
+    matches!(item, ResponseItem::Compaction { .. })
 }
 
 fn provenance(item: &ResponseItem) -> Option<CompactionProvenance> {

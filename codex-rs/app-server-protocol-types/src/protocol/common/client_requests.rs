@@ -42,8 +42,7 @@ pub fn client_request_is_control(method: &str) -> bool {
         method,
         "turn/interrupt" | "turn/start/cancel" | "command/exec/terminate" | "process/kill"
             | "thread/backgroundTerminals/clean" | "thread/backgroundTerminals/terminate"
-            | "thread/incrementElicitation" | "thread/increment_elicitation"
-            | "thread/decrementElicitation" | "thread/decrement_elicitation"
+            | "thread/incrementElicitation" | "thread/decrementElicitation"
     )
 }
 
@@ -76,9 +75,6 @@ pub enum ClientRequestSerializationScope {
     },
     FsWatch {
         watch_id: String,
-    },
-    McpOauth {
-        server_name: String,
     },
 }
 
@@ -160,11 +156,6 @@ macro_rules! serialization_scope_expr {
             watch_id: $actual_params.$field.clone(),
         })
     };
-    ($actual_params:ident, mcp_oauth_server($params:ident . $field:ident)) => {
-        Some(ClientRequestSerializationScope::McpOauth {
-            server_name: $actual_params.$field.clone(),
-        })
-    };
 }
 
 /// Generates an `enum ClientRequest` where each variant is a request that the
@@ -209,7 +200,6 @@ macro_rules! client_request_definitions {
             $(#[experimental($reason:expr)])?
             $(#[doc = $variant_doc:literal])*
             $variant:ident => $wire:literal {
-                $(aliases: [$($alias:literal),* $(,)?],)?
                 params: $(#[$($params_meta:tt)*])* $params:ty,
                 $(inspect_params: $inspect_params:tt,)?
                 serialization: $serialization:ident $( ( $($serialization_args:tt)* ) )?,
@@ -225,9 +215,6 @@ macro_rules! client_request_definitions {
             $(
                 $(#[doc = $variant_doc])*
                 #[serde(rename = $wire)]
-                $($(
-                    #[serde(alias = $alias)]
-                )*)?
                 #[ts(rename = $wire)]
                 $variant {
                     #[serde(rename = "id")]
@@ -242,17 +229,17 @@ macro_rules! client_request_definitions {
             /// Return the registered canonical category without reading parameters.
             pub fn canonical_method_name(method: &str) -> Option<&'static str> {
                 match method {
-                    $($wire $( $(| $alias)* )? => Some($wire),)*
+                    $($wire => Some($wire),)*
                     _ => None,
                 }
             }
 
             /// Keep method membership separate from parameter decoding without
-            /// interpreting serde's diagnostic text. The legacy TryFrom API is unchanged.
+            /// interpreting serde's diagnostic text.
             pub fn decode_jsonrpc(request: JSONRPCRequest) -> Result<Self, ClientRequestDecodeError> {
                 match request.method.as_str() {
                     $(
-                        $wire $( $(| $alias)* )? => Self::try_from(request).map_err(|source| {
+                        $wire => Self::try_from(request).map_err(|source| {
                             ClientRequestDecodeError::InvalidParams { method: $wire, source }
                         }),
                     )*
@@ -307,7 +294,7 @@ macro_rules! client_request_definitions {
 
                 match method.as_str() {
                     $(
-                        $wire $( $(| $alias)* )? => Ok(Self::$variant {
+                        $wire => Ok(Self::$variant {
                             request_id,
                             params: decode_jsonrpc_params(params)?,
                         }),
@@ -611,7 +598,6 @@ client_request_definitions! {
     /// approval or other elicitation is pending outside the app-server request flow. The
     /// response token can only be released by this connection.
     ThreadIncrementElicitation => "thread/incrementElicitation" {
-        aliases: ["thread/increment_elicitation"],
         params: v2::ThreadIncrementElicitationParams,
         // The lease registry orders mutations; a dispatch-quiescence wait must
         // not occupy either the ordinary thread queue or the interrupt lane.
@@ -623,7 +609,6 @@ client_request_definitions! {
     /// The caller must provide the server-issued lease token. When the count reaches zero,
     /// timeout accounting resumes for the thread.
     ThreadDecrementElicitation => "thread/decrementElicitation" {
-        aliases: ["thread/decrement_elicitation"],
         params: v2::ThreadDecrementElicitationParams,
         serialization: None,
         response: v2::ThreadDecrementElicitationResponse,
@@ -796,7 +781,6 @@ client_request_definitions! {
     },
     /// Append raw Responses API items to the thread history without starting a user turn.
     ThreadInjectItems => "thread/injectItems" {
-        aliases: ["thread/inject_items"],
         params: v2::ThreadInjectItemsParams,
         serialization: thread_id(params.thread_id),
         response: v2::ThreadInjectItemsResponse,
@@ -875,11 +859,6 @@ client_request_definitions! {
         params: v2::PluginShareDeleteParams,
         serialization: global("config"),
         response: v2::PluginShareDeleteResponse,
-    },
-    AppsList => "app/list" {
-        params: v2::AppsListParams,
-        serialization: None,
-        response: v2::AppsListResponse,
     },
     AppsRead => "app/read" {
         params: v2::AppsReadParams,
@@ -993,16 +972,6 @@ client_request_definitions! {
         serialization: None,
         response: v2::ModelListResponse,
     },
-    GatewayOAuthRead => "account/gatewayOAuth/read" {
-        params: #[ts(optional, type = "null | Record<string, never>")] #[schemars(default, schema_with = "crate::schema_support::no_params_schema")] #[serde(skip_serializing_if = "Option::is_none")] Option<()>,
-        serialization: None,
-        response: v2::GatewayOAuthReadResponse,
-    },
-    ModelProviderCapabilitiesRead => "modelProvider/capabilities/read" {
-        params: v2::ModelProviderCapabilitiesReadParams,
-        serialization: None,
-        response: v2::ModelProviderCapabilitiesReadResponse,
-    },
     ExperimentalFeatureList => "experimentalFeature/list" {
         params: v2::ExperimentalFeatureListParams,
         serialization: global_shared_read("config"),
@@ -1060,25 +1029,6 @@ client_request_definitions! {
         serialization: global("remote-control-clients"),
         response: v2::RemoteControlClientsRevokeResponse,
     },
-    /// Lists collaboration mode presets.
-    CollaborationModeList => "collaborationMode/list" {
-        params: v2::CollaborationModeListParams,
-        serialization: None,
-        response: v2::CollaborationModeListResponse,
-    },
-    /// Reads information from a configured execution environment.
-    EnvironmentInfo => "environment/info" {
-        params: v2::EnvironmentInfoParams,
-        serialization: global_shared_read("environment"),
-        response: v2::EnvironmentInfoResponse,
-    },
-
-    McpServerOauthLogin => "mcpServer/oauth/login" {
-        params: v2::McpServerOauthLoginParams,
-        serialization: mcp_oauth_server(params.name),
-        response: v2::McpServerOauthLoginResponse,
-    },
-
     McpServerRefresh => "config/mcpServer/reload" {
         params: #[ts(optional, type = "null | Record<string, never>")] #[schemars(default, schema_with = "crate::schema_support::no_params_schema")] #[serde(skip_serializing_if = "Option::is_none")] Option<()>,
         serialization: global("mcp-registry"),
@@ -1101,22 +1051,6 @@ client_request_definitions! {
         params: v2::McpServerToolCallParams,
         serialization: thread_id(params.thread_id),
         response: v2::McpServerToolCallResponse,
-    },
-
-    WindowsSandboxSetupStart => "windowsSandbox/setupStart" {
-        params: v2::WindowsSandboxSetupStartParams,
-        serialization: global("windows-sandbox-setup"),
-        response: v2::WindowsSandboxSetupStartResponse,
-    },
-    WindowsSandboxReadiness => "windowsSandbox/readiness" {
-        params: #[ts(optional, type = "null | Record<string, never>")] #[schemars(default, schema_with = "crate::schema_support::no_params_schema")] #[serde(skip_serializing_if = "Option::is_none")] Option<()>,
-        serialization: global_shared_read("config"),
-        response: v2::WindowsSandboxReadinessResponse,
-    },
-    WindowsSandboxGrantReadRoot => "windowsSandbox/grantReadRoot" {
-        params: v2::WindowsSandboxGrantReadRootParams,
-        serialization: global("windows-sandbox-setup"),
-        response: v2::WindowsSandboxGrantReadRootResponse,
     },
 
     LoginAccount => "account/login/start" {
@@ -1232,31 +1166,6 @@ client_request_definitions! {
         params: v2::ConfigReadParams,
         serialization: global_shared_read("config"),
         response: v2::ConfigReadResponse,
-    },
-    ExternalAgentConfigDetect => "externalAgentConfig/detect" {
-        params: v2::ExternalAgentConfigDetectParams,
-        serialization: global_shared_read("config"),
-        response: v2::ExternalAgentConfigDetectResponse,
-    },
-    ExternalAgentConfigImport => "externalAgentConfig/import" {
-        params: v2::ExternalAgentConfigImportParams,
-        serialization: global("config"),
-        response: v2::ExternalAgentConfigImportResponse,
-    },
-    ExternalAgentConfigImportHistoriesRead => "externalAgentConfig/import/readHistories" {
-        params: #[ts(optional, type = "null | Record<string, never>")] #[schemars(default, schema_with = "crate::schema_support::no_params_schema")] #[serde(skip_serializing_if = "Option::is_none")] Option<()>,
-        serialization: global_shared_read("config"),
-        response: v2::ExternalAgentConfigImportHistoriesReadResponse,
-    },
-    ExternalAgentConfigImportHistoriesList => "externalAgentConfig/import/listHistories" {
-        params: v2::ExternalAgentConfigImportHistoriesListParams,
-        serialization: global_shared_read("config"),
-        response: v2::ExternalAgentConfigImportHistoriesListResponse,
-    },
-    ExternalAgentConfigImportHistoryRead => "externalAgentConfig/import/readHistory" {
-        params: v2::ExternalAgentConfigImportHistoryReadParams,
-        serialization: global_shared_read("config"),
-        response: v2::ExternalAgentConfigImportHistoryReadResponse,
     },
     ConfigValueWrite => "config/value/write" {
         params: v2::ConfigValueWriteParams,
@@ -1383,15 +1292,7 @@ impl ClientResponsePayload {
 
         match self {
             Self::ThreadStart(_) | Self::ThreadResume(_) | Self::ThreadFork(_) => {
-                remove(
-                    result,
-                    &[
-                        "activePermissionProfile",
-                        "permissionProfile",
-                        "runtimeWorkspaceRoots",
-                        "selectedEnvironment",
-                    ],
-                );
+                remove(result, &["runtimeWorkspaceRoots"]);
                 strip_thread(result);
             }
             Self::ThreadMetadataUpdate(_) | Self::ThreadRead(_) | Self::ThreadRollback(_)

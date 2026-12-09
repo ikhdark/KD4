@@ -130,18 +130,16 @@ fn config_lock_for_comparison(
 ) -> ConfigLockfileToml {
     let mut lockfile = lockfile.clone();
     clear_config_lock_debug_controls(&mut lockfile.config);
-    lockfile.config.include_apps_instructions = None;
-    lockfile.config.completed_tool_history_projection = None;
-    lockfile.config.pressure_reasoning_retirement = None;
-    if let Some(skills) = lockfile.config.skills.as_mut() {
-        skills.bundled = None;
-        skills.include_instructions = None;
-        if skills.config.is_empty() {
-            lockfile.config.skills = None;
-        }
+    if lockfile
+        .config
+        .skills
+        .as_ref()
+        .is_some_and(|skills| skills.config.is_empty())
+    {
+        lockfile.config.skills = None;
     }
     if let Some(features) = lockfile.config.features.as_mut() {
-        features.clear_removed_compatibility_entries();
+        features.retain_supported_entries();
     }
     if options.allow_codex_version_mismatch {
         lockfile.codex_version.clear();

@@ -36,6 +36,26 @@
       ],
       "type": "string"
     },
+    "ActivePermissionProfile": {
+      "properties": {
+        "extends": {
+          "default": null,
+          "description": "Parent profile identifier from the selected permissions profile's `extends` setting, when present.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Identifier from `default_permissions` or the implicit built-in default, such as `:workspace` or a user-defined `[permissions.<id>]` profile.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
     "AgentPath": {
       "type": "string"
     },
@@ -309,17 +329,6 @@
     },
     "CollabAgentState": {
       "properties": {
-        "completion": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/HistoricalTaskCompletionGate"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Recorded v1 gate result, independent of the execution lifecycle status."
-        },
         "lastAgentMessage": {
           "type": [
             "string",
@@ -590,6 +599,16 @@
       ],
       "type": "string"
     },
+    "ContextCompactionStatus": {
+      "enum": [
+        "inProgress",
+        "completed",
+        "failed",
+        "cancelled",
+        "unknown"
+      ],
+      "type": "string"
+    },
     "DeterministicContinuationClass": {
       "enum": [
         "unchanged_wait",
@@ -653,25 +672,11 @@
       "enum": [
         "inProgress",
         "completed",
-        "failed"
+        "failed",
+        "cancelled",
+        "unknown"
       ],
       "type": "string"
-    },
-    "EnvironmentProvenance": {
-      "properties": {
-        "environmentId": {
-          "type": "string"
-        },
-        "ownerId": {
-          "description": "Opaque registration/logical-session identity captured before dispatch.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "environmentId",
-        "ownerId"
-      ],
-      "type": "object"
     },
     "FileChangeEffect": {
       "properties": {
@@ -714,6 +719,230 @@
         "exact"
       ],
       "type": "object"
+    },
+    "FileSystemAccessMode": {
+      "description": "Access mode for a filesystem entry.\n\nWhen two equally specific entries target the same path, we compare these by conflict precedence rather than by capability breadth: `deny` beats `write`, and `write` beats `read`.",
+      "enum": [
+        "read",
+        "write",
+        "deny"
+      ],
+      "type": "string"
+    },
+    "FileSystemPath_for_AbsolutePathBuf": {
+      "oneOf": [
+        {
+          "properties": {
+            "path": {
+              "$ref": "#/definitions/AbsolutePathBuf"
+            },
+            "type": {
+              "enum": [
+                "path"
+              ],
+              "title": "PathFileSystemPath_for_AbsolutePathBufType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "type"
+          ],
+          "title": "PathFileSystemPath_for_AbsolutePathBuf",
+          "type": "object"
+        },
+        {
+          "description": "A git-style glob pattern. Pattern entries currently support FileSystemAccessMode::Deny only.",
+          "properties": {
+            "pattern": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "glob_pattern"
+              ],
+              "title": "GlobPatternFileSystemPath_for_AbsolutePathBufType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pattern",
+            "type"
+          ],
+          "title": "GlobPatternFileSystemPath_for_AbsolutePathBuf",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "special"
+              ],
+              "title": "SpecialFileSystemPath_for_AbsolutePathBufType",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/definitions/FileSystemSpecialPath"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "title": "SpecialFileSystemPath_for_AbsolutePathBuf",
+          "type": "object"
+        }
+      ]
+    },
+    "FileSystemSandboxEntry_for_AbsolutePathBuf": {
+      "if": {
+        "properties": {
+          "path": {
+            "properties": {
+              "type": {
+                "const": "glob_pattern"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "properties": {
+        "access": {
+          "$ref": "#/definitions/FileSystemAccessMode"
+        },
+        "path": {
+          "$ref": "#/definitions/FileSystemPath_for_AbsolutePathBuf"
+        }
+      },
+      "required": [
+        "access",
+        "path"
+      ],
+      "then": {
+        "properties": {
+          "access": {
+            "const": "deny"
+          }
+        }
+      },
+      "type": "object"
+    },
+    "FileSystemSpecialPath": {
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "root"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "title": "RootFileSystemSpecialPath",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "minimal"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "title": "MinimalFileSystemSpecialPath",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "project_roots"
+              ],
+              "type": "string"
+            },
+            "subpath": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "title": "KindFileSystemSpecialPath",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "tmpdir"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "title": "TmpdirFileSystemSpecialPath",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "slash_tmp"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "title": "SlashTmpFileSystemSpecialPath",
+          "type": "object"
+        },
+        {
+          "description": "WARNING: `:special_path` tokens are part of config compatibility. Do not make older runtimes reject newly introduced tokens. New parser support should be additive, while unknown values must stay representable so config from a newer Codex degrades to warn-and-ignore instead of failing to load. Codex 0.112.0 rejected unknown values here, which broke forward compatibility for newer config. Preserves future special-path tokens so older runtimes can ignore them without rejecting config authored by a newer release.",
+          "properties": {
+            "kind": {
+              "enum": [
+                "unknown"
+              ],
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "subpath": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "FileUpdateChange": {
       "properties": {
@@ -778,39 +1007,6 @@
         "delivery",
         "processCleanup",
         "readyToSample"
-      ],
-      "type": "string"
-    },
-    "HistoricalTaskCompletionGate": {
-      "description": "Historical diagnostics, not a live acceptance decision.",
-      "properties": {
-        "evidencePath": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "reasons": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "status": {
-          "$ref": "#/definitions/HistoricalTaskCompletionStatus"
-        }
-      },
-      "required": [
-        "status"
-      ],
-      "type": "object"
-    },
-    "HistoricalTaskCompletionStatus": {
-      "description": "Disposition of the retired v1 task completion gate.",
-      "enum": [
-        "passed",
-        "partial",
-        "blocked"
       ],
       "type": "string"
     },
@@ -930,6 +1126,61 @@
     "LegacyAppPathString": {
       "type": "string"
     },
+    "ManagedFileSystemPermissions_for_AbsolutePathBuf": {
+      "description": "Filesystem permissions for profiles where Codex owns sandbox construction.",
+      "oneOf": [
+        {
+          "description": "Apply a managed filesystem sandbox from the listed entries.",
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/definitions/FileSystemSandboxEntry_for_AbsolutePathBuf"
+              },
+              "type": "array"
+            },
+            "glob_scan_max_depth": {
+              "format": "uint",
+              "maximum": 18446744073709551615,
+              "minimum": 1.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "restricted"
+              ],
+              "title": "RestrictedManagedFileSystemPermissions_for_AbsolutePathBufType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entries",
+            "type"
+          ],
+          "title": "RestrictedManagedFileSystemPermissions_for_AbsolutePathBuf",
+          "type": "object"
+        },
+        {
+          "description": "Apply a managed sandbox that allows all filesystem access.",
+          "properties": {
+            "type": {
+              "enum": [
+                "unrestricted"
+              ],
+              "title": "UnrestrictedManagedFileSystemPermissions_for_AbsolutePathBufType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "UnrestrictedManagedFileSystemPermissions_for_AbsolutePathBuf",
+          "type": "object"
+        }
+      ]
+    },
     "McpToolCallAppContext": {
       "properties": {
         "actionName": {
@@ -1037,7 +1288,7 @@
         }
       ]
     },
-    "NetworkAccess": {
+    "NetworkSandboxPolicy": {
       "enum": [
         "restricted",
         "enabled"
@@ -1143,6 +1394,74 @@
     "PathUri": {
       "type": "string"
     },
+    "PermissionProfile_for_AbsolutePathBuf": {
+      "description": "Canonical active runtime permissions for a conversation, turn, or command.",
+      "oneOf": [
+        {
+          "description": "Codex owns sandbox construction for this profile.",
+          "properties": {
+            "file_system": {
+              "$ref": "#/definitions/ManagedFileSystemPermissions_for_AbsolutePathBuf"
+            },
+            "network": {
+              "$ref": "#/definitions/NetworkSandboxPolicy"
+            },
+            "type": {
+              "enum": [
+                "managed"
+              ],
+              "title": "ManagedPermissionProfile_for_AbsolutePathBufType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_system",
+            "network",
+            "type"
+          ],
+          "title": "ManagedPermissionProfile_for_AbsolutePathBuf",
+          "type": "object"
+        },
+        {
+          "description": "Do not apply an outer sandbox.",
+          "properties": {
+            "type": {
+              "enum": [
+                "disabled"
+              ],
+              "title": "DisabledPermissionProfile_for_AbsolutePathBufType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "DisabledPermissionProfile_for_AbsolutePathBuf",
+          "type": "object"
+        },
+        {
+          "description": "Filesystem isolation is enforced by an external caller.",
+          "properties": {
+            "network": {
+              "$ref": "#/definitions/NetworkSandboxPolicy"
+            },
+            "type": {
+              "enum": [
+                "external"
+              ],
+              "title": "ExternalPermissionProfile_for_AbsolutePathBufType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "network",
+            "type"
+          ],
+          "title": "ExternalPermissionProfile_for_AbsolutePathBuf",
+          "type": "object"
+        }
+      ]
+    },
     "ReasoningEffort": {
       "description": "A non-empty reasoning effort value advertised by the model.",
       "minLength": 1,
@@ -1201,105 +1520,6 @@
         "terminalReceived"
       ],
       "type": "object"
-    },
-    "SandboxPolicy": {
-      "oneOf": [
-        {
-          "properties": {
-            "type": {
-              "enum": [
-                "dangerFullAccess"
-              ],
-              "title": "DangerFullAccessSandboxPolicyType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "DangerFullAccessSandboxPolicy",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "networkAccess": {
-              "default": false,
-              "type": "boolean"
-            },
-            "type": {
-              "enum": [
-                "readOnly"
-              ],
-              "title": "ReadOnlySandboxPolicyType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "ReadOnlySandboxPolicy",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "networkAccess": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/NetworkAccess"
-                }
-              ],
-              "default": "restricted"
-            },
-            "type": {
-              "enum": [
-                "externalSandbox"
-              ],
-              "title": "ExternalSandboxSandboxPolicyType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "ExternalSandboxSandboxPolicy",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "excludeSlashTmp": {
-              "default": false,
-              "type": "boolean"
-            },
-            "excludeTmpdirEnvVar": {
-              "default": false,
-              "type": "boolean"
-            },
-            "networkAccess": {
-              "default": false,
-              "type": "boolean"
-            },
-            "type": {
-              "enum": [
-                "workspaceWrite"
-              ],
-              "title": "WorkspaceWriteSandboxPolicyType",
-              "type": "string"
-            },
-            "writableRoots": {
-              "default": [],
-              "items": {
-                "$ref": "#/definitions/AbsolutePathBuf"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "WorkspaceWriteSandboxPolicy",
-          "type": "object"
-        }
-      ]
     },
     "SessionSource": {
       "oneOf": [
@@ -1511,10 +1731,6 @@
           ],
           "description": "Working directory captured for the thread."
         },
-        "ephemeral": {
-          "description": "Whether the thread is ephemeral and should not be materialized on disk.",
-          "type": "boolean"
-        },
         "forkedFromId": {
           "description": "Source thread id when this thread was created by forking another thread.",
           "type": [
@@ -1533,21 +1749,12 @@
           ],
           "description": "Optional Git metadata captured when the thread was created."
         },
-        "historyMode": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/ThreadHistoryMode"
-            }
-          ],
-          "default": "legacy",
-          "description": "Persisted thread history contract selected when this thread was created. Older servers may omit this field; the compatibility default is `legacy`."
-        },
         "id": {
           "description": "Identifier for this thread. Codex-generated thread IDs are UUIDv7.",
           "type": "string"
         },
         "modelProvider": {
-          "description": "Model provider used for this thread (for example, 'openai').",
+          "description": "Recorded provider provenance for this thread; not a provider selector.",
           "type": "string"
         },
         "name": {
@@ -1642,7 +1849,6 @@
         "cliVersion",
         "createdAt",
         "cwd",
-        "ephemeral",
         "id",
         "modelProvider",
         "preview",
@@ -1659,13 +1865,6 @@
       "enum": [
         "waitingOnApproval",
         "waitingOnUserInput"
-      ],
-      "type": "string"
-    },
-    "ThreadHistoryMode": {
-      "enum": [
-        "legacy",
-        "paginated"
       ],
       "type": "string"
     },
@@ -1776,28 +1975,24 @@
           "type": "object"
         },
         {
-          "description": "Proposed plan item content. The completed plan item is authoritative and may not match the concatenation of `PlanDelta` text.",
+          "description": "A historical tool item whose payload was intentionally omitted.",
           "properties": {
             "id": {
               "type": "string"
             },
-            "text": {
-              "type": "string"
-            },
             "type": {
               "enum": [
-                "plan"
+                "omittedTool"
               ],
-              "title": "PlanThreadItemType",
+              "title": "OmittedToolThreadItemType",
               "type": "string"
             }
           },
           "required": [
             "id",
-            "text",
             "type"
           ],
-          "title": "PlanThreadItem",
+          "title": "OmittedToolThreadItem",
           "type": "object"
         },
         {
@@ -1870,16 +2065,6 @@
               "type": [
                 "integer",
                 "null"
-              ]
-            },
-            "environment": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/EnvironmentProvenance"
-                },
-                {
-                  "type": "null"
-                }
               ]
             },
             "executionId": {
@@ -1994,16 +2179,6 @@
               "anyOf": [
                 {
                   "$ref": "#/definitions/FileChangeEffects"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "environment": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/EnvironmentProvenance"
                 },
                 {
                   "type": "null"
@@ -2329,7 +2504,7 @@
               "type": "string"
             },
             "status": {
-              "description": "Absent on historical/hosted items whose terminal outcome was not recorded.",
+              "description": "Lifecycle status of the standalone search.",
               "type": [
                 "string",
                 "null"
@@ -2353,16 +2528,6 @@
         },
         {
           "properties": {
-            "environment": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/EnvironmentProvenance"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
             "id": {
               "type": "string"
             },
@@ -2565,6 +2730,9 @@
                 "null"
               ]
             },
+            "status": {
+              "$ref": "#/definitions/ContextCompactionStatus"
+            },
             "tokensAfter": {
               "description": "Active context tokens after the replacement.",
               "format": "int64",
@@ -2595,6 +2763,7 @@
           },
           "required": [
             "id",
+            "status",
             "type"
           ],
           "title": "ContextCompactionThreadItem",
@@ -3893,19 +4062,12 @@
     "TurnTimingAttemptKind": {
       "enum": [
         "primary",
-        "retry",
-        "fallback"
+        "retry"
       ],
       "type": "string"
     },
     "TurnTimingAttemptKindCounts": {
       "properties": {
-        "fallback": {
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
         "primary": {
           "format": "uint32",
           "maximum": 4294967295,
@@ -3920,7 +4082,6 @@
         }
       },
       "required": [
-        "fallback",
         "primary",
         "retry"
       ],
@@ -4038,7 +4199,6 @@
             }
           ],
           "default": {
-            "fallback": 0,
             "primary": 0,
             "retry": 0
           }
@@ -4066,7 +4226,7 @@
         },
         "continuationAfterTruncationCount": {
           "default": 0,
-          "description": "Tool-result generations immediately following provider-visible output that actually omitted or truncated canonical tool information. Temporal succession only: this does not establish an extra generation caused by truncation. Historical causal spelling is accepted on input.",
+          "description": "Tool-result generations immediately following provider-visible output that actually omitted or truncated canonical tool information. Temporal succession only: this does not establish an extra generation caused by truncation.",
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -4174,13 +4334,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "modelFallbackCount": {
-          "description": "Schema 37+: unique fallback entries. A subset of model_retry_count.",
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
         "modelRequestCount": {
           "format": "uint32",
           "maximum": 4294967295,
@@ -4196,7 +4349,7 @@
           "type": "integer"
         },
         "modelRetryCount": {
-          "description": "Schema 37+: unique physical retry/fallback transport entries, not plans.",
+          "description": "Unique physical same-transport retries, not plans.",
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -4525,7 +4678,6 @@
         "clockRegressionCount",
         "invalidTransitionCount",
         "mcpElicitationWaitCount",
-        "modelFallbackCount",
         "modelRequestCount",
         "modelRetryCount",
         "permissionWaitCount",
@@ -5239,7 +5391,6 @@
     "TurnTimingGenerationPurposeCounts": {
       "properties": {
         "artifactContinuation": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -5252,7 +5403,6 @@
           "type": "integer"
         },
         "coordination": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -5265,14 +5415,12 @@
           "type": "integer"
         },
         "implementationDecision": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
         "initialReasoning": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -5285,7 +5433,6 @@
           "type": "integer"
         },
         "terminalCompletionReasoning": {
-          "default": 0,
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -5305,9 +5452,14 @@
         }
       },
       "required": [
+        "artifactContinuation",
         "compactionRecovery",
+        "coordination",
         "failureDiagnosis",
+        "implementationDecision",
+        "initialReasoning",
         "repair",
+        "terminalCompletionReasoning",
         "validationInterpretation",
         "wait"
       ],
@@ -5319,9 +5471,7 @@
         "tool_continuation",
         "compaction",
         "subagent",
-        "other",
-        "completion_review",
-        "completion_repair_rereview"
+        "other"
       ],
       "type": "string"
     },
@@ -5940,7 +6090,7 @@
           "type": "integer"
         },
         "physicalAttemptIds": {
-          "description": "Physical provider attempts observed for this logical request, including retries and transport fallbacks.",
+          "description": "Physical provider attempts observed for this logical request, including same-transport retries.",
           "items": {
             "type": "string"
           },
@@ -6276,13 +6426,7 @@
         "workspace_mutation",
         "validation_result",
         "failure_observation",
-        "new_source_evidence",
-        "new_input",
-        "plan_change",
-        "completion_state",
-        "structured_action_change",
-        "new_named_evidence",
-        "source_closure"
+        "new_source_evidence"
       ],
       "type": "string"
     },
@@ -7435,7 +7579,7 @@
           }
         }
       ],
-      "description": "Reconciliation summary for all accepted tool executions in a turn.\n\n`complete` is true for a turn with no accepted calls. Otherwise it requires every accepted execution to have a timing record, terminal outcome, and exactly-once persisted projection, with no orphan or duplicate lifecycle records and no ledger overflow.",
+      "description": "Reconciliation summary for all accepted tool executions in a turn.\n\n`complete` requires every accepted execution to have a timing record, terminal outcome, and exactly-once persisted projection. Even with no accepted calls, orphan or duplicate lifecycle records and ledger overflow prevent completeness.",
       "properties": {
         "acceptedCount": {
           "default": 0,
@@ -8111,6 +8255,18 @@
     }
   },
   "properties": {
+    "activePermissionProfile": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ActivePermissionProfile"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Named or implicit built-in profile that produced the active permissions, when known."
+    },
     "approvalPolicy": {
       "$ref": "#/definitions/AskForApproval"
     },
@@ -8140,6 +8296,14 @@
     "modelProvider": {
       "type": "string"
     },
+    "permissionProfile": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
+        }
+      ],
+      "description": "Exact permission profile enforced for this thread."
+    },
     "reasoningEffort": {
       "anyOf": [
         {
@@ -8149,14 +8313,6 @@
           "type": "null"
         }
       ]
-    },
-    "sandbox": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/SandboxPolicy"
-        }
-      ],
-      "description": "Legacy sandbox policy retained for compatibility. Exact permission information is exposed by the experimental protocol export."
     },
     "serviceTier": {
       "type": [
@@ -8184,7 +8340,7 @@
     "cwd",
     "model",
     "modelProvider",
-    "sandbox",
+    "permissionProfile",
     "thread"
   ],
   "title": "ThreadStartResponse",

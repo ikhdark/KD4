@@ -6,14 +6,12 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::RolloutLine;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_rollout::DurableRolloutAppendOutcome;
 use codex_rollout::RolloutAppendCheckpoint;
 use codex_rollout::StateDbHandle;
 use codex_rollout::append_checkpointed_session_meta;
-use codex_rollout::append_thread_name;
 use codex_rollout::read_session_meta_line;
 use codex_rollout::replay_checkpointed_session_meta;
 use codex_state::ExplicitThreadGitFields;
@@ -39,7 +37,6 @@ use crate::ThreadStore;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::UpdateThreadMetadataParams;
-use crate::error::reject_paginated_history_mode;
 use crate::local::read_thread;
 use crate::types::ThreadGitInfoOrigin;
 
@@ -105,43 +102,6 @@ pub(super) async fn update_thread_metadata(
     .await
 }
 
-pub(super) async fn commit_imported_session_metadata(
-    store: &LocalThreadStore,
-    params: UpdateThreadMetadataParams,
-    content_sha256: &str,
-) -> ThreadStoreResult<()> {
-    // This path is for the import patch, not updates with an additional
-    // compatibility publication or recency side effect.
-    if params.patch.is_empty()
-        || needs_rollout_compatibility_update(&params.patch)
-        || params.patch.advance_recency_at.is_some()
-    {
-        return Err(ThreadStoreError::InvalidRequest {
-            message: "invalid imported session metadata patch".into(),
-        });
-    }
-    let thread_id = params.thread_id;
-    let content_sha256 = content_sha256.to_owned();
-    run_owned_metadata_update(store, thread_id, move |store| async move {
-        let _lease = store.acquire_writer_lease(thread_id, true).await?;
-        apply_metadata_update_with_compatibility(
-            &store,
-            thread_id,
-            params.patch,
-            params.include_archived,
-            /*require_sqlite_write*/ true,
-            None,
-            Some(&content_sha256),
-        )
-        .await?
-        .ok_or(ThreadStoreError::Unsupported {
-            operation: "durable_session_import",
-        })?;
-        Ok(())
-    })
-    .await
-}
-
 async fn run_owned_metadata_update<T, F>(
     store: &LocalThreadStore,
     thread_id: ThreadId,
@@ -202,11 +162,8 @@ async fn update_thread_metadata_owned(
     let needs_rollout_compat = needs_rollout_compatibility_update(&patch);
     let _lease = store.acquire_writer_lease(thread_id, true).await?;
     if needs_rollout_compat {
-        // Reject unsupported history before persistence, the metadata patch,
-        // or any compatibility append.
-        let history_mode =
-            read_thread::read_thread_history_mode(store, thread_id, params.include_archived).await?;
-        reject_paginated_history_mode(history_mode)?;
+        read_thread::validate_metadata_update_target(store, thread_id, params.include_archived)
+            .await?;
     }
     let require_sqlite_write = needs_rollout_compat || patch.project_id.is_some();
     if !needs_rollout_compat {
@@ -219,12 +176,17 @@ async fn update_thread_metadata_owned(
         )
         .await?;
         if let Some(metadata) = updated {
-            return read_thread::stored_thread_from_sqlite_metadata(store, metadata).await;
+            return Ok(read_thread::stored_thread_from_index(metadata));
         }
         return read_metadata_summary(store, thread_id, params.include_archived).await;
     }
 
     let state_db_ctx = store.state_db().await;
+    if patch.name.is_some() && state_db_ctx.is_none() {
+        return Err(ThreadStoreError::Internal {
+            message: format!("sqlite state db unavailable for thread {thread_id}"),
+        });
+    }
     let live_rollout_path = live_writer::rollout_path(store, thread_id).await.ok();
     let explicit_git = explicit_git_fields(&patch);
     if live_rollout_path.is_some() {
@@ -276,21 +238,15 @@ async fn update_thread_metadata_owned(
     // over an existing explicit SQLite patch.
     if existing.is_none() && let Some(state_db) = state_db_ctx.as_ref() {
         codex_rollout::state_integration::reconcile_rollout(
-            Some(state_db.as_ref()),
+            state_db.as_ref(),
             &resolved_rollout_path.path,
-            store.config.default_model_provider_id.as_str(),
-            None,
-            &[],
-            resolved_rollout_path.archived.then_some(true),
+            Some(resolved_rollout_path.archived),
         )
         .await;
     }
 
-    let name = patch.name.clone();
     let updated = if let Some(explicit_fields) = explicit_git {
         let Some(state_db) = state_db_ctx.as_ref() else {
-            // Explicit partial Git updates have always required SQLite's
-            // authoritative base. Name-only updates work without it.
             return Err(ThreadStoreError::Internal {
                 message: format!("sqlite state db unavailable for thread {thread_id}"),
             });
@@ -320,7 +276,6 @@ async fn update_thread_metadata_owned(
             params.include_archived,
             require_sqlite_write,
             Some((explicit_fields, preflight)),
-            None,
         )
         .await?
         .ok_or_else(|| ThreadStoreError::Internal {
@@ -363,19 +318,6 @@ async fn update_thread_metadata_owned(
             }
             return Err(lineage_error);
         }
-        if let Some(name) = name {
-            let name_result = apply_thread_name(
-                store, thread_id, name.unwrap_or_default(), applied.metadata.title_is_explicit,
-            )
-            .await;
-            if let Err(error) = name_result {
-                if let Some(pending) = pending {
-                    warn!(%thread_id, %error, "committed Git patch also failed name publication");
-                    return Err(pending);
-                }
-                return Err(error);
-            }
-        }
         if let Some(pending) = pending {
             return Err(pending);
         }
@@ -389,22 +331,13 @@ async fn update_thread_metadata_owned(
             require_sqlite_write,
         )
         .await?;
-        if let Some(name) = name {
-            apply_thread_name(
-                store,
-                thread_id,
-                name.unwrap_or_default(),
-                updated.as_ref().is_some_and(|metadata| metadata.title_is_explicit),
-            )
-            .await?;
-        }
         updated
     };
 
     // Prefer the committed row; compatibility reads must not reapply older
     // rollout snapshots after the explicit patch.
     if let Some(metadata) = updated {
-        return read_thread::stored_thread_from_sqlite_metadata(store, metadata).await;
+        return Ok(read_thread::stored_thread_from_index(metadata));
     }
     match read_metadata_summary(store, thread_id, params.include_archived).await {
         Ok(thread) => Ok(thread),
@@ -459,7 +392,7 @@ async fn apply_metadata_update(
     require_sqlite_write: bool,
 ) -> ThreadStoreResult<Option<ThreadMetadata>> {
     apply_metadata_update_with_compatibility(
-        store, thread_id, patch, include_archived, require_sqlite_write, None, None,
+        store, thread_id, patch, include_archived, require_sqlite_write, None,
     )
     .await
     .map(|updated| updated.map(|applied| applied.metadata))
@@ -472,7 +405,6 @@ async fn apply_metadata_update_with_compatibility(
     include_archived: bool,
     require_sqlite_write: bool,
     git_compatibility: Option<(ExplicitThreadGitFields, std::io::Result<GitCompatibilityPreflight>)>,
-    import_content_sha256: Option<&str>,
 ) -> ThreadStoreResult<Option<AppliedMetadata>> {
     let live_rollout_path = live_writer::rollout_path(store, thread_id).await.ok();
     let mut rollout_path = patch.rollout_path.clone().or(live_rollout_path);
@@ -523,7 +455,20 @@ async fn apply_metadata_update_with_compatibility(
                     .await?
                 }
             };
-            read_thread::resolve_sqlite_rollout_location(store, &mut metadata).await?;
+            // The mutation owner may need to locate an existing rollout before
+            // settlement. This never supplies a catalog or metadata response.
+            let foreign = codex_rollout::verified_rollout_thread_id(&metadata.rollout_path)
+                .await
+                .is_ok_and(|id| id != metadata.id);
+            if (foreign
+                || codex_rollout::existing_rollout_path(&metadata.rollout_path).await.is_none())
+                && let Some(resolved) = resolve_rollout_path(store, metadata.id, true, true).await?
+            {
+                metadata.rollout_path = resolved.path;
+                metadata.archived_at = resolved.archived.then_some(
+                    metadata.archived_at.unwrap_or(metadata.updated_at)
+                );
+            }
             if !include_archived
                 && (metadata.archived_at.is_some()
                     || rollout_path_is_archived(&store.config.codex_home, &metadata.rollout_path)
@@ -535,13 +480,9 @@ async fn apply_metadata_update_with_compatibility(
             }
             let fallback = metadata;
             let name_update = patch.name.is_some();
-            let compatibility_required = git_compatibility.is_some();
             let git_origins = patch.git_info_origin;
             let has_existing = existing.is_some();
             let apply_patch = |metadata: &mut ThreadMetadata| {
-                if compatibility_required && metadata.history_mode == ThreadHistoryMode::Paginated {
-                    return Err("paginated_threads".to_owned());
-                }
                 if !include_archived && metadata.archived_at.is_some() {
                     return Err(format!("thread {thread_id} is archived"));
                 }
@@ -627,9 +568,7 @@ async fn apply_metadata_update_with_compatibility(
             };
             let recency = advance_recency_at.filter(|_| has_existing);
             let map_sqlite_error = |message: String| {
-                if message == "paginated_threads" {
-                    ThreadStoreError::Unsupported { operation: "paginated_threads" }
-                } else if message.contains("project not found") || message.contains("is archived") {
+                if message.contains("project not found") || message.contains("is archived") {
                     ThreadStoreError::InvalidRequest { message }
                 } else if name_update {
                     ThreadStoreError::Internal {
@@ -652,9 +591,6 @@ async fn apply_metadata_update_with_compatibility(
                                 || before.session_id.is_some_and(|id| id != session_meta.meta.session_id)
                             {
                                 return Err(std::io::Error::other("rollout session metadata identity mismatch").into());
-                            }
-                            if session_meta.meta.history_mode == ThreadHistoryMode::Paginated {
-                                return Err(std::io::Error::other("paginated_threads").into());
                             }
                             session_meta.git = Some(GitInfo {
                                 commit_hash: after.git_sha.as_deref().map(codex_git_utils::GitSha::new),
@@ -682,16 +618,10 @@ async fn apply_metadata_update_with_compatibility(
                     lineage_error: committed.lineage_result.err().map(|err| map_sqlite_error(err.to_string())),
                 }))
             } else {
-                let metadata = if let Some(content_sha256) = import_content_sha256 {
-                    state_db
-                        .patch_imported_thread_metadata(&fallback, content_sha256, apply_patch)
-                        .await
-                } else {
-                    state_db
-                        .patch_thread_metadata_with_recency(&fallback, recency, apply_patch)
-                        .await
-                }
-                .map_err(|error| map_sqlite_error(error.to_string()))?;
+                let metadata = state_db
+                    .patch_thread_metadata_with_recency(&fallback, recency, apply_patch)
+                    .await
+                    .map_err(|error| map_sqlite_error(error.to_string()))?;
                 Ok(Some(AppliedMetadata {
                     metadata,
                     git_intent_id: None,
@@ -725,13 +655,11 @@ async fn metadata_for_missing_sqlite_row(
 ) -> ThreadStoreResult<codex_state::ThreadMetadata> {
     if codex_rollout::try_existing_rollout_path(rollout_path)
         .await.map_err(crate::error::thread_store_io_error)?.is_some() {
-        let mut metadata = codex_rollout::state_integration::extract_rollout_metadata(
-            rollout_path, &store.config.default_model_provider_id,
-        )
-        .await
-        .map_err(|error| ThreadStoreError::Internal {
-            message: format!("failed to rebuild thread metadata for {thread_id}: {error}"),
-        })?;
+        let mut metadata = codex_rollout::state_integration::extract_rollout_metadata(rollout_path)
+            .await
+            .map_err(|error| ThreadStoreError::Internal {
+                message: format!("failed to rebuild thread metadata for {thread_id}: {error}"),
+            })?;
         if metadata.id != thread_id {
             return Err(ThreadStoreError::InvalidRequest {
                 message: format!("rollout identity mismatch: expected {thread_id}, found {}", metadata.id),
@@ -754,41 +682,35 @@ async fn metadata_for_missing_sqlite_row(
         patch.source.clone().unwrap_or(SessionSource::Unknown),
     );
     builder.model_provider = patch.model_provider.clone();
-    builder.history_mode = canonical_history_mode(store, thread_id, rollout_path).await?;
+    validate_rollout_identity_for_new_row(store, thread_id, rollout_path).await?;
     builder.thread_source = patch.thread_source.clone().flatten();
     builder.agent_nickname = patch.agent_nickname.clone().flatten();
     builder.agent_role = patch.agent_role.clone().flatten();
     builder.agent_path = patch.agent_path.clone().flatten();
     builder.cwd = patch.cwd.clone().map(normalize_cwd).unwrap_or_default();
     builder.cli_version = patch.cli_version.clone();
-    let mut metadata = builder.build(store.config.default_model_provider_id.as_str());
+    let mut metadata = builder.build();
     if rollout_path_archived {
         metadata.archived_at = Some(metadata.updated_at);
     }
     Ok(metadata)
 }
 
-async fn canonical_history_mode(
+async fn validate_rollout_identity_for_new_row(
     store: &LocalThreadStore,
     thread_id: ThreadId,
     rollout_path: &Path,
-) -> ThreadStoreResult<ThreadHistoryMode> {
+) -> ThreadStoreResult<()> {
     let session_meta = match read_session_meta_line(rollout_path).await {
         Ok(session_meta) => session_meta,
         Err(err) => {
             if codex_rollout::existing_rollout_path(rollout_path)
                 .await
                 .is_none()
-                && let Some(history_mode) = store
-                    .live_recorders
-                    .lock()
-                    .await
-                    .get(&thread_id)
-                    .map(|entry| entry.history_mode)
+                && store.live_recorders.lock().await.contains_key(&thread_id)
             {
-                // The live writer retains the canonical mode selected before its deferred
-                // SessionMeta reaches JSONL.
-                return Ok(history_mode);
+                // A live writer may not have written its deferred SessionMeta yet.
+                return Ok(());
             }
             return Err(ThreadStoreError::Internal {
                 message: format!(
@@ -805,7 +727,7 @@ async fn canonical_history_mode(
             ),
         });
     }
-    Ok(session_meta.meta.history_mode)
+    Ok(())
 }
 
 fn needs_rollout_compatibility_update(patch: &ThreadMetadataPatch) -> bool {
@@ -1006,10 +928,7 @@ fn validate_git_compatibility_record(
     let RolloutItem::SessionMeta(session_meta) = line.item else {
         return Err(Error::other("Git compatibility record is not SessionMeta"));
     };
-    if session_meta.meta.id != intent.thread_id
-        || session_meta.meta.session_id != intent.session_id
-        || session_meta.meta.history_mode != ThreadHistoryMode::Legacy
-    {
+    if session_meta.meta.id != intent.thread_id || session_meta.meta.session_id != intent.session_id {
         return Err(Error::other("Git compatibility record has unexpected rollout provenance"));
     }
 
@@ -1036,10 +955,8 @@ async fn publish_git_compatibility(
         .await
         .map_err(Error::other)?
         .ok_or_else(|| Error::other("Git compatibility thread no longer exists"))?;
-    if metadata.session_id.is_some_and(|id| id != intent.session_id)
-        || metadata.history_mode != ThreadHistoryMode::Legacy
-    {
-        return Err(Error::other("Git compatibility thread has changed identity or history mode"));
+    if metadata.session_id.is_some_and(|id| id != intent.session_id) {
+        return Err(Error::other("Git compatibility thread has changed identity"));
     }
     let path = resolve_git_compatibility_rollout_path(
         &store.config.codex_home,
@@ -1070,23 +987,5 @@ async fn publish_git_compatibility(
             }
         }
     }).await)
-}
-
-async fn apply_thread_name(
-    store: &LocalThreadStore,
-    thread_id: ThreadId,
-    name: String,
-    committed: bool,
-) -> ThreadStoreResult<()> {
-    match append_thread_name(store.config.codex_home.as_path(), thread_id, &name).await {
-        Ok(()) => Ok(()),
-        Err(err) if committed => {
-            warn!(%thread_id, %err, "thread name committed; compatibility name index update failed; no retry required");
-            Ok(())
-        }
-        Err(err) => Err(ThreadStoreError::Internal {
-            message: format!("failed to index thread name: {err}"),
-        }),
-    }
 }
 

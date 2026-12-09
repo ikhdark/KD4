@@ -11,12 +11,9 @@ use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::request_user_input_spec::REQUEST_USER_INPUT_TOOL_NAME;
 use crate::tools::handlers::request_user_input_spec::create_request_user_input_tool;
 use crate::tools::handlers::request_user_input_spec::normalize_request_user_input_args;
-use crate::tools::handlers::request_user_input_spec::request_user_input_tool_description;
-use crate::tools::handlers::request_user_input_spec::request_user_input_unavailable_message;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputDisposition;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
@@ -27,9 +24,7 @@ use codex_tools::ToolSpec;
 
 const ARTIFACT_PICKER_TIMEOUT_MS: u64 = 5 * 60 * 1_000;
 
-pub struct RequestUserInputHandler {
-    pub available_modes: Vec<ModeKind>,
-}
+pub struct RequestUserInputHandler;
 
 impl ToolExecutor<ToolInvocation> for RequestUserInputHandler {
     fn tool_name(&self) -> ToolName {
@@ -37,7 +32,7 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputHandler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_request_user_input_tool(request_user_input_tool_description(&self.available_modes))
+        create_request_user_input_tool()
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
@@ -52,6 +47,11 @@ impl RequestUserInputHandler {
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let session = &invocation.session;
         let turn = &invocation.step_context.turn;
+        if !turn.supports_interactive_user_input() {
+            return Err(FunctionCallError::RespondToModel(
+                "request_user_input is unavailable in this noninteractive session".into(),
+            ));
+        }
         let arguments = match &invocation.payload {
             ToolPayload::Function { arguments } => arguments,
             _ => {
@@ -60,11 +60,6 @@ impl RequestUserInputHandler {
                 )));
             }
         };
-
-        let mode = session.collaboration_mode().await.mode;
-        if let Some(message) = request_user_input_unavailable_message(mode, &self.available_modes) {
-            return Err(FunctionCallError::RespondToModel(message));
-        }
 
         let (args, handoff, scope_reduction) = parse_tool_args(arguments)?;
         let mut args =
@@ -75,10 +70,9 @@ impl RequestUserInputHandler {
         let reduction_question = if let Some(reduction) = scope_reduction {
             if handoff.is_some() || args.questions.len() != 1
                 || turn.session_source.is_non_root_agent()
-                || !turn.config.features.enabled(codex_features::Feature::Kd4Runtime)
                 || invocation.source != ToolCallSource::Direct
             {
-                return Err(scope_reduction_error("requires one declared question in a direct root KD4 tool call and cannot be combined with artifact handoff"));
+                return Err(scope_reduction_error("requires one declared question in a direct root tool call and cannot be combined with artifact handoff"));
             }
             Some(session.services.plan_store.scope_reduction_question(
                 &reduction.expected_revision, reduction.target_ids,
@@ -87,7 +81,7 @@ impl RequestUserInputHandler {
             None
         };
         let offered = if let Some(artifacts) = handoff.as_ref() {
-            if mode != ModeKind::Default || turn.session_source.is_non_root_agent()
+            if turn.session_source.is_non_root_agent()
                 || invocation.source != ToolCallSource::Direct
             {
                 return Err(handoff_error("artifact handoff requires the ordinary root turn"));
@@ -310,7 +304,7 @@ async fn observe_artifacts(
     artifacts: &ArtifactBindings,
 ) -> Option<[FileChecksum; 2]> {
     async fn observe(invocation: &ToolInvocation, artifact: &ArtifactBinding) -> Option<FileChecksum> {
-        let current = checksum_source(invocation, &artifact.path, None).await.ok()?;
+        let current = checksum_source(invocation, &artifact.path).await.ok()?;
         current.sha256.eq_ignore_ascii_case(&artifact.sha256).then_some(current)
     }
     // Use the same cancellable, sandboxed owner as the ordinary checksum tool.

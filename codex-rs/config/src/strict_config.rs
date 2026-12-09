@@ -47,8 +47,8 @@ pub(crate) fn config_error_from_ignored_config_layer_toml_value_fields(
     ignored_fields_in_config_layer(ConfigDiagnosticSource::Path(path.as_ref()), contents, value)
 }
 
-/// A fragment can inherit its MCP transport from another layer. Validate the
-/// raw input here; effective ConfigToml validation still requires a transport.
+/// A fragment can inherit its MCP command from another layer. Validate the
+/// raw input here; effective ConfigToml validation still requires a command.
 fn ignored_fields_in_config_layer(
     source: ConfigDiagnosticSource<'_>,
     contents: &str,
@@ -144,9 +144,6 @@ fn unknown_flattened_toml_value_path<T>(value: &TomlValue) -> Option<Vec<String>
     // Route those through the same validator without adding a Serialize/Schema
     // bound to the existing generic deserialization API.
     let owner = std::any::type_name::<T>();
-    if owner == std::any::type_name::<crate::config_toml::ThreadStoreToml>() {
-        return unknown_thread_store_field(value, &[], &|_| true);
-    }
     if owner == std::any::type_name::<AgentsToml>() {
         return value
             .as_table()
@@ -195,15 +192,6 @@ fn unknown_flattened_config_path(
     {
         return Some(path);
     }
-    if let Some(store) = value.get("experimental_thread_store")
-        && let Some(path) = unknown_thread_store_field(
-            store,
-            &["experimental_thread_store".to_string()],
-            matches,
-        )
-    {
-        return Some(path);
-    }
     if let Some(tui) = value.get("tui").and_then(TomlValue::as_table) {
         // Tui serializes every fixed field, including flattened notifications
         // and optional fields, so this stays aligned with its public contract.
@@ -216,23 +204,6 @@ fn unknown_flattened_config_path(
             .find(|path| matches(path));
     }
     None
-}
-
-// Internally tagged enums replay buffered fields outside serde_ignored.
-fn unknown_thread_store_field(
-    value: &TomlValue,
-    prefix: &[String],
-    matches: &impl Fn(&[String]) -> bool,
-) -> Option<Vec<String>> {
-    let table = value.as_table()?;
-    let store = crate::config_toml::ThreadStoreToml::deserialize(value.clone()).ok()?;
-    let fields = serde_json::to_value(store).ok()?;
-    let fields = fields.as_object()?;
-    table
-        .keys()
-        .filter(|key| !fields.contains_key(*key))
-        .map(|key| [prefix, std::slice::from_ref(key)].concat())
-        .find(|path| matches(path))
 }
 
 fn ignored_under<T: DeserializeOwned>(
@@ -330,7 +301,9 @@ fn first_unknown_feature_path(
         .keys()
         .map(String::as_str)
         .find(|key| {
-            !is_known_feature_key(key) && codex_features::feature_requirement_for_key(key).is_none()
+            *key != codex_features::MULTI_AGENT_V2_CONFIG_KEY
+                && !is_known_feature_key(key)
+                && codex_features::feature_requirement_for_key(key).is_none()
         })?;
     let mut path = prefix
         .iter()

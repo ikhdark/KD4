@@ -18,20 +18,17 @@ use codex_app_server_protocol_types::ConfigWriteErrorCode;
 use codex_app_server_protocol_types::ConfigWriteResponse;
 use codex_app_server_protocol_types::ExperimentalFeatureEnablementSetParams;
 use codex_app_server_protocol_types::ExperimentalFeatureEnablementSetResponse;
-use codex_app_server_protocol_types::GatewayOAuthReadResponse;
 use codex_app_server_protocol_types::JSONRPCErrorError;
-use codex_app_server_protocol_types::ModelProviderCapabilitiesReadResponse;
 use codex_core::ThreadManager;
 use codex_features::Feature;
 use codex_features::feature_for_key;
 use codex_features::user_settable_feature_for_key;
-use codex_model_provider::create_model_provider;
 use codex_plugin::PluginId;
 use futures::StreamExt;
 use serde_json::json;
 use std::path::PathBuf;
 
-const SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT: &[&str] = &["auth_elicitation", "remote_plugin"];
+const SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT: &[&str] = &["auth_elicitation"];
 
 fn runtime_refreshable_features<'a>(key_paths: impl IntoIterator<Item = &'a str>) -> Vec<Feature> {
     let paths = key_paths
@@ -51,7 +48,6 @@ fn runtime_refreshable_features<'a>(key_paths: impl IntoIterator<Item = &'a str>
         .collect()
 }
 
-#[derive(Clone)]
 pub(crate) struct ConfigRequestProcessor {
     outgoing: Arc<OutgoingMessageSender>,
     config_manager: ConfigManager,
@@ -156,34 +152,7 @@ impl ConfigRequestProcessor {
         Ok(None)
     }
 
-    pub(crate) async fn model_provider_capabilities_read(
-        &self,
-    ) -> Result<ModelProviderCapabilitiesReadResponse, JSONRPCErrorError> {
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        let provider = create_model_provider(config.model_provider, /*auth_manager*/ None);
-        let capabilities = provider.capabilities();
-        Ok(ModelProviderCapabilitiesReadResponse {
-            namespace_tools: capabilities.namespace_tools,
-            image_generation: capabilities.image_generation,
-            web_search: capabilities.web_search,
-        })
-    }
-
-    /// This fork has no gateway-OAuth providers, so the effective provider never requires it.
-    pub(crate) async fn gateway_oauth_read(
-        &self,
-    ) -> Result<GatewayOAuthReadResponse, JSONRPCErrorError> {
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        Ok(GatewayOAuthReadResponse {
-            provider_id: config.model_provider_id,
-            provider_name: config.model_provider.name,
-            required: false,
-            status: None,
-            error: None,
-        })
-    }
-
-    pub(crate) fn handle_config_mutation(&self) {
+    fn handle_config_mutation(&self) {
         // Mutations may bypass ConfigManager writes; publish them to the next read.
         self.config_manager.invalidate_load_cache();
         self.refresh_policy_consumers();

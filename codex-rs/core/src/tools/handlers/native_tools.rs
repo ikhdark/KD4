@@ -18,6 +18,7 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::registry::CoreToolRuntime;
+use crate::tools::registry::NativeOperationRoute;
 use crate::tools::registry::RegisteredTool;
 use crate::tools::registry::ToolExposure;
 
@@ -106,7 +107,7 @@ const GROUPS: &[Group] = &[
     ),
     (
         "agent_task",
-        "Read task/evidence state, publish results, report batch-job items, submit receipts, set gates and declare edit intentions.",
+        "Read task/evidence state, publish results, submit receipts, set gates and declare edit intentions.",
         TypedToolClass::OwnTask,
         &[
             ("get", "get_agent_task"),
@@ -115,17 +116,15 @@ const GROUPS: &[Group] = &[
             ("set_gate", "set_agent_gate"),
             ("publish", "publish_agent_partial_result"),
             ("submit_receipt", "submit_agent_receipt"),
-            ("job_result", "report_agent_job_result"),
             ("edit_intents", "declare_edit_intents"),
         ],
     ),
     (
         "agent_control",
-        "Spawn individual or CSV batch agents, interrupt, amend or abandon agent tasks and waive soft gates.",
+        "Spawn agents, interrupt, amend or abandon agent tasks and waive soft gates.",
         TypedToolClass::RootTaskControl,
         &[
             ("spawn", "spawn_agent"),
-            ("spawn_csv", "spawn_agents_on_csv"),
             ("interrupt", "interrupt_agent"),
             ("amend", "amend_agent_task"),
             ("waive_gate", "waive_agent_gate"),
@@ -134,26 +133,15 @@ const GROUPS: &[Group] = &[
     ),
 ];
 
-/// Grouped front door and operation that carry a legacy native tool name, so
-/// a lookup by that name can point at its current callable.
-pub(crate) fn grouped_operation_for(legacy_name: &str) -> Option<(&'static str, &'static str)> {
-    GROUPS.iter().find_map(|&(group, _, _, operations)| {
-        operations
-            .iter()
-            .find(|(_, old)| *old == legacy_name)
-            .map(|&(operation, _)| (group, operation))
-    })
-}
-
-pub(crate) fn consolidate_native_tools(runtimes: &mut Vec<RegisteredTool>, deferred: bool) {
+pub(crate) fn consolidate_native_tools(
+    runtimes: &mut Vec<RegisteredTool>,
+    deferred: bool,
+) -> Result<(), String> {
     for &(name, description, class, operations) in GROUPS {
         let mut namespaces = BTreeMap::<Option<String>, Vec<(Operation, usize)>>::new();
         for (index, tool) in runtimes.iter().enumerate() {
             if tool.authorization_class() != class
-                || matches!(
-                    tool.exposure(),
-                    ToolExposure::Hidden | ToolExposure::Compatibility
-                )
+                || tool.exposure() == ToolExposure::Hidden
             {
                 continue;
             }
@@ -168,12 +156,9 @@ pub(crate) fn consolidate_native_tools(runtimes: &mut Vec<RegisteredTool>, defer
             }
         }
         for (namespace, mut members) in namespaces {
-            if members.len() < 2 {
-                continue;
-            }
             let identity = ToolName::new(namespace, name.to_string());
             if runtimes.iter().any(|tool| tool.tool_name() == &identity) {
-                continue;
+                return Err(format!("native group identity {identity} is already registered"));
             }
             let direct_only = members
                 .iter()
@@ -183,7 +168,7 @@ pub(crate) fn consolidate_native_tools(runtimes: &mut Vec<RegisteredTool>, defer
                     .iter()
                     .any(|(_, i)| runtimes[*i].exposure() == ToolExposure::DirectModelOnly)
             {
-                continue;
+                return Err(format!("native group {identity} has incompatible exposures"));
             }
             // Both input and output schemas use positional references. Keep
             // their indices stable for equivalent registry memberships.
@@ -192,11 +177,8 @@ pub(crate) fn consolidate_native_tools(runtimes: &mut Vec<RegisteredTool>, defer
                 .iter()
                 .map(|((operation, _), i)| (*operation, &runtimes[*i]))
                 .collect::<Vec<_>>();
-            // Unsupported schema identities keep their original API instead of
-            // weakening a contract or silently dropping an operation.
-            let Some(group) = NativeToolGroup::new(identity, description, &selected) else {
-                continue;
-            };
+            let group = NativeToolGroup::new(identity.clone(), description, &selected)
+                .ok_or_else(|| format!("cannot construct the current native schema for {identity}"))?;
             let exposure = if direct_only {
                 ToolExposure::DirectModelOnly
             } else if deferred && class != TypedToolClass::Shell {
@@ -205,11 +187,7 @@ pub(crate) fn consolidate_native_tools(runtimes: &mut Vec<RegisteredTool>, defer
                 ToolExposure::Direct
             };
             for (_, index) in members {
-                runtimes[index].set_exposure(if direct_only {
-                    ToolExposure::Hidden
-                } else {
-                    ToolExposure::Compatibility
-                });
+                runtimes[index].set_exposure(ToolExposure::Hidden);
             }
             runtimes.push(RegisteredTool::with_exposure(
                 Arc::new(group),
@@ -218,6 +196,7 @@ pub(crate) fn consolidate_native_tools(runtimes: &mut Vec<RegisteredTool>, defer
             ));
         }
     }
+    Ok(())
 }
 
 struct NativeToolGroup {
@@ -278,16 +257,17 @@ impl NativeToolGroup {
             if let Some(schema) = &function.output_schema {
                 outputs.push(schema.to_value());
             }
-            operations.insert(
-                operation.to_string(),
-                (tool.tool_name().clone(), Arc::clone(tool.runtime())),
-            );
+            if operations.insert(operation.to_string(), (
+                tool.tool_name().clone(), Arc::clone(tool.runtime()),
+            )).is_some() {
+                return None;
+            }
             parallel &= tool.runtime().supports_parallel_tool_calls();
         }
         let function = ResponsesApiTool {
             name: name.name.clone(),
             description: format!(
-                "{description} Select operation and pass its unchanged input object as arguments. Only operations available in this session are listed. Each operation retains its own permission, backend, limits, cancellation, persistence and result contract; grouping grants no authority. Legacy exact tool calls remain compatible."
+                "{description} Select operation and pass its unchanged input object as arguments. Only operations available in this session are listed. Each operation retains its own permission, backend, limits, cancellation, persistence and result contract; grouping grants no authority."
             ),
             strict: false,
             defer_loading: None,
@@ -454,8 +434,7 @@ impl ToolExecutor<ToolInvocation> for NativeToolGroup {
 
 impl CoreToolRuntime for NativeToolGroup {
     fn operation_routes(&self) -> BTreeMap<String, ToolName> {
-        self.operations
-            .iter()
+        self.operations.iter()
             .map(|(operation, (name, _))| (operation.clone(), name.clone()))
             .collect()
     }
@@ -467,14 +446,14 @@ impl CoreToolRuntime for NativeToolGroup {
     fn resolve_call(
         &self,
         payload: &ToolPayload,
-    ) -> Result<Option<(ToolName, ToolPayload)>, FunctionCallError> {
+    ) -> Result<Option<NativeOperationRoute>, FunctionCallError> {
         let ToolPayload::Function { arguments } = payload else {
             return Err(FunctionCallError::RespondToModel(
                 "native tool groups require JSON function arguments".into(),
             ));
         };
         let args: Arguments = parse_arguments(arguments)?;
-        let (name, _) = self.operations.get(&args.operation).ok_or_else(|| {
+        let (name, runtime) = self.operations.get(&args.operation).ok_or_else(|| {
             FunctionCallError::RespondToModel(format!(
                 "operation {:?} is unavailable for {}; available operations: {}",
                 args.operation,
@@ -486,32 +465,12 @@ impl CoreToolRuntime for NativeToolGroup {
                     .join(", ")
             ))
         })?;
-        Ok(Some((
-            name.clone(),
-            ToolPayload::Function {
+        Ok(Some(NativeOperationRoute {
+            name: name.clone(),
+            runtime: Arc::clone(runtime),
+            payload: ToolPayload::Function {
                 arguments: Value::Object(args.arguments).to_string(),
             },
-        )))
-    }
-
-    fn prepare_invocation<'a>(
-        &'a self,
-        mut invocation: ToolInvocation,
-    ) -> futures::future::BoxFuture<'a, Result<ToolInvocation, FunctionCallError>> {
-        Box::pin(async move {
-            if let Some((name, payload)) = self.resolve_call(&invocation.payload)? {
-                invocation.tool_name = name;
-                invocation.payload = payload;
-            }
-            let runtime = self
-                .operations
-                .values()
-                .find(|(name, _)| name == &invocation.tool_name)
-                .map(|(_, runtime)| runtime)
-                .ok_or_else(|| {
-                    FunctionCallError::RespondToModel("native operation is unavailable".into())
-                })?;
-            runtime.prepare_invocation(invocation).await
-        })
+        }))
     }
 }

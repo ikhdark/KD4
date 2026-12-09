@@ -9,11 +9,7 @@ use codex_arg0::arg0_dispatch_or_else_with_pre_runtime;
 use codex_arg0::exit_on_runtime_retirement_failure;
 use codex_chatgpt::apply_command::ApplyCommand;
 use codex_chatgpt::apply_command::run_apply_command;
-use codex_cli::read_access_token_from_stdin;
-use codex_cli::read_api_key_from_stdin;
 use codex_cli::run_login_status;
-use codex_cli::run_login_with_access_token;
-use codex_cli::run_login_with_api_key;
 use codex_cli::run_login_with_chatgpt;
 use codex_cli::run_login_with_device_code;
 use codex_cli::run_logout;
@@ -67,7 +63,6 @@ fn write_stdout_with(
 mod app_cmd;
 mod desktop_app;
 mod doctor;
-mod exec_server_telemetry;
 mod marketplace_cmd;
 mod mcp_cmd;
 mod plugin_cmd;
@@ -84,8 +79,6 @@ use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
 use codex_core::config::edit::ConfigEditsBuilder;
 use codex_core::config::find_codex_home_async;
-use codex_core::config::load_config_toml_with_layer_stack;
-use codex_core::config::resolve_oss_provider;
 use codex_core::config::resolve_profile_v2_config_path;
 use codex_features::Stage;
 use codex_features::feature_for_key;
@@ -93,14 +86,8 @@ use codex_features::user_settable_feature_for_key;
 use codex_features::user_settable_features;
 use codex_home::CodexHomeUserInstructionsProvider;
 use codex_login::AuthManager;
-use codex_login::CodexAuth;
-use codex_login::read_codex_access_token_from_env;
 
-use codex_models_manager::bundled_models_response;
-use codex_models_manager::manager::RefreshStrategy;
-use codex_protocol::protocol::AskForApproval;
 use codex_protocol::user_input::UserInput;
-use codex_utils_oss::get_default_model_for_oss_provider;
 
 /// Codex CLI
 #[derive(Debug, Parser)]
@@ -149,16 +136,8 @@ struct RootOptions {
     image_paths: Vec<PathBuf>,
 
     /// Configure when the model requires human approval before executing a command.
-    #[arg(
-        long = "ask-for-approval",
-        short = 'a',
-        conflicts_with = "dangerously_bypass_approvals_and_sandbox"
-    )]
+    #[arg(long = "ask-for-approval", short = 'a')]
     approval_policy: Option<ApprovalModeCliArg>,
-
-    /// Enable live web search. When enabled, the native Responses `web_search` tool is available to the model (no per-call approval).
-    #[arg(long = "search", default_value_t = false)]
-    web_search: bool,
 }
 
 impl std::ops::Deref for RootOptions {
@@ -172,7 +151,6 @@ impl std::ops::Deref for RootOptions {
 #[derive(Debug, clap::Subcommand)]
 enum Subcommand {
     /// Run Codex non-interactively.
-    #[clap(visible_alias = "e")]
     Exec(ExecCli),
 
     /// Unavailable: review is not supported by the exec app-server protocol.
@@ -185,7 +163,7 @@ enum Subcommand {
     /// Remove stored authentication credentials.
     Logout(LogoutCommand),
 
-    /// Manage external MCP servers for Codex.
+    /// Manage stdio MCP subprocesses for Codex.
     Mcp(McpCli),
 
     /// Manage Codex plugins.
@@ -214,15 +192,11 @@ enum Subcommand {
     Execpolicy(ExecpolicyCommand),
 
     /// Apply the latest diff produced by Codex agent as a `git apply` to your local working tree.
-    #[clap(visible_alias = "a")]
     Apply(ApplyCommand),
 
     /// Internal: relay stdio to a Unix domain socket.
     #[clap(hide = true, name = "stdio-to-uds")]
     StdioToUds(StdioToUdsCommand),
-
-    /// [EXPERIMENTAL] Run the standalone exec-server service.
-    ExecServer(ExecServerCommand),
 
     /// Inspect feature flags.
     Features(FeaturesCli),
@@ -274,7 +248,7 @@ impl Subcommand {
             Self::Sandbox(_) => SubcommandRoutingPolicy::new("sandbox", true, false),
             Self::Debug(DebugCommand { subcommand }) => {
                 let (name, supports_profile) = match subcommand {
-                    DebugSubcommand::Models(_) => ("debug models", false),
+                    DebugSubcommand::Models => ("debug models", false),
                     DebugSubcommand::PromptInput(_) => ("debug prompt-input", true),
                 };
                 SubcommandRoutingPolicy::new(name, supports_profile, false)
@@ -289,7 +263,6 @@ impl Subcommand {
             }
             Self::Apply(_) => SubcommandRoutingPolicy::new("apply", false, false),
             Self::StdioToUds(_) => SubcommandRoutingPolicy::new("stdio-to-uds", false, false),
-            Self::ExecServer(_) => SubcommandRoutingPolicy::new("exec-server", false, true),
             Self::Features(FeaturesCli { sub }) => {
                 let name = match sub {
                     FeaturesSubcommand::List => "features list",
@@ -321,8 +294,8 @@ struct DebugCommand {
 
 #[derive(Debug, clap::Subcommand)]
 enum DebugSubcommand {
-    /// Render the raw model catalog as JSON.
-    Models(DebugModelsCommand),
+    /// Render the authenticated model catalog as JSON.
+    Models,
 
     /// Render the model-visible prompt input list as JSON.
     PromptInput(DebugPromptInputCommand),
@@ -349,13 +322,6 @@ struct DebugPromptInputCommand {
     /// Attach one literal image path per occurrence, without comma splitting.
     #[arg(long = "image-path", value_name = "FILE", num_args = 1)]
     image_paths: Vec<PathBuf>,
-}
-
-#[derive(Debug, Parser)]
-struct DebugModelsCommand {
-    /// Skip refresh and dump only the bundled catalog shipped with this binary.
-    #[arg(long = "bundled", default_value_t = false)]
-    bundled: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -403,20 +369,6 @@ struct LoginCommand {
     #[clap(skip)]
     config_overrides: CliConfigOverrides,
 
-    #[arg(
-        long = "with-api-key",
-        help = "Read the API key from stdin (e.g. `printenv OPENAI_API_KEY | codex login --with-api-key`)",
-        conflicts_with_all = ["with_access_token", "use_device_code"]
-    )]
-    with_api_key: bool,
-
-    #[arg(
-        long = "with-access-token",
-        help = "Read the access token from stdin (e.g. `printenv CODEX_ACCESS_TOKEN | codex login --with-access-token`)",
-        conflicts_with = "use_device_code"
-    )]
-    with_access_token: bool,
-
     #[arg(long = "device-auth")]
     use_device_code: bool,
 
@@ -429,15 +381,6 @@ struct LoginCommand {
         requires = "use_device_code"
     )]
     issuer_base_url: Option<String>,
-
-    /// EXPERIMENTAL: Use custom OAuth client ID (advanced)
-    #[arg(
-        long = "experimental_client-id",
-        value_name = "CLIENT_ID",
-        hide = true,
-        requires = "use_device_code"
-    )]
-    client_id: Option<String>,
 
     #[command(subcommand)]
     action: Option<LoginSubcommand>,
@@ -498,36 +441,6 @@ struct AppServerCommand {
 
     #[command(flatten)]
     auth: codex_app_server::AppServerWebsocketAuthArgs,
-}
-
-#[derive(Debug, Parser)]
-struct ExecServerCommand {
-    /// Error out when config.toml contains fields that are not recognized by this version of Codex.
-    #[arg(long = "strict-config", default_value_t = false)]
-    strict_config: bool,
-
-    /// Prefer `stdio` (also `stdio://`) for a private parent-child channel without a token.
-    /// The default `ws://127.0.0.1:0` requires a loopback IP and a private per-launch
-    /// CODEX_EXEC_SERVER_AUTH_TOKEN. Generate at least 256 random bits and pass the
-    /// URL-safe token in the environment of only the server and authorized clients.
-    #[arg(long = "listen", value_name = "URL", conflicts_with = "remote")]
-    listen: Option<String>,
-
-    /// Register this exec-server as a remote environment using the given base URL.
-    #[arg(long = "remote", value_name = "URL", requires = "environment_id")]
-    remote: Option<String>,
-
-    /// Environment id to attach to when registering remotely.
-    #[arg(long = "environment-id", value_name = "ID", requires = "remote")]
-    environment_id: Option<String>,
-
-    /// Human-readable environment name.
-    #[arg(long = "name", value_name = "NAME", requires = "remote")]
-    name: Option<String>,
-
-    /// Use Agent Identity auth from CODEX_ACCESS_TOKEN for remote registration.
-    #[arg(long = "use-agent-identity-auth", requires = "remote")]
-    use_agent_identity_auth: bool,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -703,8 +616,8 @@ fn stage_str(stage: Stage) -> &'static str {
     }
 }
 
-/// Parses the command line, keeping config overrides and sandbox selections
-/// at their original command levels before applying precedence.
+/// Parses the command line, keeping config overrides at their original command
+/// levels before applying precedence.
 ///
 /// Raw config and feature spellings share last-occurrence precedence, and are
 /// handed to consumers exactly once instead of replaying propagated child copies.
@@ -720,22 +633,7 @@ fn try_parse_multitool_cli(
         .iter()
         .position(|arg| arg == "--")
         .is_some_and(|index| args.get(index + 1).is_some_and(|arg| arg == "setup"));
-    // Validate after parsing: integrated exec inherits its root provider and
-    // enables --oss if present at either level. Other commands still require
-    // the root options to be valid on their own.
-    let command = SharedCliOptions::scope_sandbox_selection(MultitoolCli::command())
-        .mut_arg("oss_provider", |arg| {
-            arg.requires(clap::builder::Resettable::Reset)
-        })
-        .mut_subcommands(|command| {
-            if command.get_name() == "exec" {
-                command.mut_arg("oss_provider", |arg| {
-                    arg.requires(clap::builder::Resettable::Reset)
-                })
-            } else {
-                command
-            }
-        });
+    let command = MultitoolCli::command();
     let matches = command.clone().try_get_matches_from(&args)?;
     let has_overrides = matches.get_many::<String>("raw_overrides").is_some()
         || matches.get_many::<String>("enable").is_some()
@@ -757,27 +655,8 @@ fn try_parse_multitool_cli(
     };
     let mut cli = MultitoolCli::from_arg_matches(&matches)?;
     cli.config_overrides = config_overrides;
-    let (oss, has_provider) = match &cli.subcommand {
-        Some(Subcommand::Exec(exec)) => (
-            cli.root.oss || exec.oss,
-            cli.root.oss_provider.is_some() || exec.oss_provider.is_some(),
-        ),
-        _ => (cli.root.oss, cli.root.oss_provider.is_some()),
-    };
-    if has_provider && !oss {
-        let mut command = if matches!(&cli.subcommand, Some(Subcommand::Exec(_))) {
-            ExecCli::command()
-        } else {
-            MultitoolCli::command()
-        };
-        return Err(command.error(
-            clap::error::ErrorKind::MissingRequiredArgument,
-            "--local-provider requires --oss",
-        ));
-    }
     match &mut cli.subcommand {
         Some(Subcommand::Exec(exec)) => {
-            exec.shared.apply_sandbox_selection(&matches);
             let (_, exec_matches) = matches.subcommand().expect("parsed exec subcommand");
             exec.apply_cli_image_order(exec_matches);
         }
@@ -807,6 +686,24 @@ fn try_parse_multitool_cli(
         &mut cli.root.shared.images,
         &mut cli.root.image_paths,
     );
+    if cli.root.permissions.is_some()
+        && !matches!(
+            cli.subcommand.as_ref(),
+            Some(
+                Subcommand::Exec(_)
+                    | Subcommand::Review(_)
+                    | Subcommand::Doctor(_)
+                    | Subcommand::Debug(DebugCommand {
+                        subcommand: DebugSubcommand::PromptInput(_),
+                    })
+            )
+        )
+    {
+        return Err(MultitoolCli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "root --permissions is supported with exec, review, doctor, and debug prompt-input; for sandbox pass --permissions after the subcommand",
+        ));
+    }
     // Clap intentionally permits inherited global args on subcommands, so
     // args_conflicts_with_subcommands does not enforce this setup-only boundary.
     if let Some(Subcommand::Sandbox(sandbox)) = &cli.subcommand
@@ -1075,24 +972,12 @@ async fn cli_main(
                     run_login_status(login_cli.config_overrides).await;
                 }
                 None => {
-                    if login_cli.with_api_key && login_cli.with_access_token {
-                        eprintln!(
-                            "Choose one login credential source: --with-api-key or --with-access-token."
-                        );
-                        std::process::exit(1);
-                    } else if login_cli.use_device_code {
+                    if login_cli.use_device_code {
                         run_login_with_device_code(
                             login_cli.config_overrides,
                             login_cli.issuer_base_url,
-                            login_cli.client_id,
                         )
                         .await;
-                    } else if login_cli.with_api_key {
-                        let api_key = read_api_key_from_stdin();
-                        run_login_with_api_key(login_cli.config_overrides, api_key).await;
-                    } else if login_cli.with_access_token {
-                        let access_token = read_access_token_from_stdin();
-                        run_login_with_access_token(login_cli.config_overrides, access_token).await;
                     } else {
                         run_login_with_chatgpt(login_cli.config_overrides).await;
                     }
@@ -1131,7 +1016,7 @@ async fn cli_main(
             // sign that the root-level directory was dropped.
             anyhow::ensure!(
                 root.cwd.is_none(),
-                "`--cd` before `sandbox` is not supported; pass `-C DIR` after `sandbox` together with `--permission-profile`, or launch from the intended directory"
+                "`--cd` before `sandbox` is not supported; pass `-C DIR` after `sandbox` or launch from the intended directory"
             );
             let mut sandbox_cli = sandbox_cli.execution;
             let config_profile = sandbox_cli
@@ -1146,8 +1031,8 @@ async fn cli_main(
             codex_cli::run_command_under_windows_sandbox(sandbox_cli, loader_overrides).await?;
         }
         Some(Subcommand::Debug(DebugCommand { subcommand })) => match subcommand {
-            DebugSubcommand::Models(cmd) => {
-                run_debug_models_command(cmd, root_config_overrides).await?;
+            DebugSubcommand::Models => {
+                run_debug_models_command(root_config_overrides).await?;
             }
             DebugSubcommand::PromptInput(cmd) => {
                 run_debug_prompt_input_command(
@@ -1173,24 +1058,11 @@ async fn cli_main(
             let socket_path = cmd.socket_path;
             codex_stdio_to_uds::run(socket_path.as_path()).await?;
         }
-        Some(Subcommand::ExecServer(cmd)) => {
-            let strict_config = cmd.strict_config || root_strict_config;
-            run_exec_server_command(cmd, &arg0_paths, &root_config_overrides, strict_config)
-                .await?;
-        }
         Some(Subcommand::Features(FeaturesCli { sub })) => match sub {
             FeaturesSubcommand::List => {
-                let mut cli_kv_overrides = root_config_overrides
+                let cli_kv_overrides = root_config_overrides
                     .parse_overrides()
                     .map_err(anyhow::Error::msg)?;
-
-                // Honor `--search` via the canonical web_search mode.
-                if root.web_search {
-                    cli_kv_overrides.push((
-                        "web_search".to_string(),
-                        toml::Value::String("live".to_string()),
-                    ));
-                }
 
                 let config = ConfigBuilder::default()
                     .cli_overrides(cli_kv_overrides)
@@ -1240,191 +1112,6 @@ fn profile_v2_for_subcommand<'a>(
             "--profile only applies to runtime commands and `codex mcp`: `codex exec`, `codex review`, `codex mcp`, `codex sandbox`, and `codex debug prompt-input`."
         )
     }
-}
-
-async fn run_exec_server_command(
-    cmd: ExecServerCommand,
-    arg0_paths: &Arg0DispatchPaths,
-    root_config_overrides: &CliConfigOverrides,
-    strict_config: bool,
-) -> anyhow::Result<()> {
-    let codex_self_exe = arg0_paths
-        .codex_self_exe
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("Codex executable path is not configured"))?;
-    let runtime_paths = codex_exec_server::ExecServerRuntimePaths::new(codex_self_exe)?;
-    if let Some(base_url) = cmd.remote {
-        let environment_id = cmd
-            .environment_id
-            .ok_or_else(|| anyhow::anyhow!("--environment-id is required when --remote is set"))?;
-        let config = load_exec_server_config(root_config_overrides, strict_config).await?;
-        let (_otel, telemetry) = exec_server_telemetry::init(Some(&config)).await;
-        let auth_provider =
-            load_exec_server_remote_auth_provider(&config, &base_url, cmd.use_agent_identity_auth)
-                .await?;
-        let mut remote_config = codex_exec_server::RemoteEnvironmentConfig::new(
-            base_url,
-            environment_id,
-            auth_provider,
-        )?;
-        if let Some(name) = cmd.name {
-            remote_config.name = name;
-        }
-        let remote_config = remote_config.with_telemetry(telemetry)
-            .with_http_client_factory(config.http_client_factory());
-        exec_server_telemetry::run_until_shutdown(move |shutdown| async move {
-            codex_exec_server::run_remote_environment_with_shutdown(
-                remote_config,
-                runtime_paths,
-                shutdown,
-            )
-            .await
-            .map_err(anyhow::Error::from)
-        })
-        .await?;
-        Ok(())
-    } else {
-        let config_result = load_exec_server_config(root_config_overrides, strict_config).await;
-        let config = if strict_config {
-            Some(config_result?)
-        } else {
-            match config_result {
-                Ok(config) => Some(config),
-                Err(err) => {
-                    eprintln!(
-                        "Could not load exec-server telemetry configuration; continuing with default logging and no configured telemetry: {err:#}"
-                    );
-                    None
-                }
-            }
-        };
-        let (_otel, telemetry) = exec_server_telemetry::init(config.as_ref()).await;
-        let listen_url = cmd
-            .listen
-            .unwrap_or_else(|| codex_exec_server::DEFAULT_LISTEN_URL.to_string());
-        exec_server_telemetry::run_until_shutdown(move |shutdown| async move {
-            codex_exec_server::run_main_with_shutdown(
-                &listen_url,
-                runtime_paths,
-                telemetry,
-                shutdown,
-            )
-            .await
-        })
-        .await
-        .map_err(anyhow::Error::from_boxed)
-    }
-}
-
-async fn load_exec_server_remote_auth_provider(
-    config: &codex_core::config::Config,
-    base_url: &str,
-    use_agent_identity_auth: bool,
-) -> anyhow::Result<codex_api::SharedAuthProvider> {
-    if use_agent_identity_auth {
-        let agent_identity_jwt = read_codex_access_token_from_env().ok_or_else(|| {
-            anyhow::anyhow!("CODEX_ACCESS_TOKEN is required when --use-agent-identity-auth is set")
-        })?;
-        let auth_route_config = config.auth_route_config();
-        let auth = CodexAuth::from_agent_identity_jwt(
-            &agent_identity_jwt,
-            Some(&config.chatgpt_base_url),
-            &auth_route_config,
-        )
-        .await?;
-        return Ok(codex_model_provider::auth_provider_from_auth(&auth));
-    }
-
-    let auth = load_exec_server_remote_auth(
-        config,
-        "remote exec-server registration requires ChatGPT authentication or API key authentication; run `codex login` or set CODEX_API_KEY",
-    )
-    .await?;
-
-    if !is_supported_exec_server_remote_auth(&auth) {
-        anyhow::bail!(
-            "remote exec-server registration requires ChatGPT authentication or API key authentication; Agent Identity auth requires --use-agent-identity-auth"
-        );
-    }
-
-    if auth.is_api_key_auth() {
-        validate_api_key_remote_host(base_url)?;
-    }
-
-    Ok(codex_model_provider::auth_provider_from_auth(&auth))
-}
-
-fn is_supported_exec_server_remote_auth(auth: &CodexAuth) -> bool {
-    auth.is_chatgpt_auth() || auth.is_api_key_auth()
-}
-
-fn validate_api_key_remote_host(base_url: &str) -> anyhow::Result<()> {
-    let url = url::Url::parse(base_url)
-        .map_err(|err| anyhow::anyhow!("invalid remote exec-server registration URL: {err}"))?;
-    let host = url.host().ok_or_else(|| {
-        anyhow::anyhow!("remote exec-server registration URL must include a host")
-    })?;
-
-    let is_loopback = match &host {
-        url::Host::Domain(host) => host.eq_ignore_ascii_case("localhost"),
-        url::Host::Ipv4(ip) => ip.is_loopback(),
-        url::Host::Ipv6(ip) => ip.is_loopback(),
-    };
-    let is_openai_host = match &host {
-        url::Host::Domain(host) => ["openai.com", "openai.org"].into_iter().any(|domain| {
-            host.eq_ignore_ascii_case(domain)
-                || host.to_ascii_lowercase().ends_with(&format!(".{domain}"))
-        }),
-        _ => false,
-    };
-    let is_allowed = match url.scheme() {
-        "https" => is_loopback || is_openai_host,
-        "http" => is_loopback,
-        _ => false,
-    };
-
-    if !is_allowed {
-        anyhow::bail!(
-            "remote exec-server API-key authentication is restricted to HTTPS openai.com and openai.org hosts and subdomains or loopback hosts"
-        );
-    }
-
-    Ok(())
-}
-
-async fn load_exec_server_config(
-    root_config_overrides: &CliConfigOverrides,
-    strict_config: bool,
-) -> anyhow::Result<codex_core::config::Config> {
-    let cli_kv_overrides = root_config_overrides
-        .parse_overrides()
-        .map_err(anyhow::Error::msg)?;
-    Ok(ConfigBuilder::default()
-        .cli_overrides(cli_kv_overrides)
-        .strict_config(strict_config)
-        .build()
-        .await?)
-}
-
-async fn load_exec_server_remote_auth(
-    config: &codex_core::config::Config,
-    missing_auth_error: &'static str,
-) -> anyhow::Result<codex_login::CodexAuth> {
-    let auth_manager =
-        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ true).await;
-
-    let auth = match auth_manager.auth().await {
-        Some(auth) => auth,
-        None => {
-            auth_manager.reload().await;
-            auth_manager
-                .auth()
-                .await
-                .ok_or_else(|| anyhow::anyhow!(missing_auth_error))?
-        }
-    };
-
-    Ok(auth)
 }
 
 async fn enable_feature_in_config(
@@ -1520,59 +1207,16 @@ async fn run_debug_prompt_input_command(
     let loader_overrides =
         loader_overrides_for_profile(root.shared.config_profile_v2.as_ref()).await?;
     let shared = root.shared;
-    let mut cli_kv_overrides = root_config_overrides
+    let cli_kv_overrides = root_config_overrides
         .parse_overrides()
         .map_err(anyhow::Error::msg)?;
-    if root.web_search {
-        cli_kv_overrides.push((
-            "web_search".to_string(),
-            toml::Value::String("live".to_string()),
-        ));
-    }
 
-    let resolved_provider = if shared.oss {
-        let codex_home = find_codex_home_async().await?;
-        let config_cwd = shared
-            .cwd
-            .as_deref()
-            .map(AbsolutePathBuf::relative_to_current_dir)
-            .transpose()?;
-        let bootstrap_config = load_config_toml_with_layer_stack(
-            &codex_home,
-            config_cwd.as_ref(),
-            cli_kv_overrides.clone(),
-            codex_config::ConfigLoadOptions {
-                loader_overrides: loader_overrides.clone(),
-                strict_config: root.strict_config,
-                cloud_config_bundle: codex_config::CloudConfigBundleLoader::default(),
-            },
-        )
-        .await?;
-        resolve_oss_provider(
-            shared.oss_provider.as_deref(),
-            &bootstrap_config.config_toml,
-        )
-    } else {
-        None
-    };
-    let (model, model_provider) =
-        debug_prompt_oss_overrides(shared.oss, shared.model, resolved_provider)?;
-
-    let approval_policy = if shared.dangerously_bypass_approvals_and_sandbox {
-        Some(AskForApproval::Never)
-    } else {
-        root.approval_policy.map(Into::into)
-    };
-    let sandbox_mode = Some(codex_protocol::config_types::SandboxMode::DangerFullAccess);
     let overrides = ConfigOverrides {
-        model,
-        approval_policy,
-        sandbox_mode,
+        model: shared.model,
+        approval_policy: root.approval_policy.map(Into::into),
+        default_permissions: shared.permissions,
         cwd: shared.cwd,
-        model_provider,
         codex_self_exe: arg0_paths.codex_self_exe,
-        show_raw_agent_reasoning: shared.oss.then_some(true),
-        ephemeral: Some(true),
         bypass_hook_trust: shared.bypass_hook_trust.then_some(true),
         additional_writable_roots: shared.add_dir,
         ..Default::default()
@@ -1612,50 +1256,21 @@ async fn run_debug_prompt_input_command(
     Ok(())
 }
 
-fn debug_prompt_oss_overrides(
-    oss: bool,
-    model: Option<String>,
-    resolved_provider: Option<String>,
-) -> anyhow::Result<(Option<String>, Option<String>)> {
-    if !oss {
-        return Ok((model, None));
-    }
-
-    let model_provider = resolved_provider.ok_or_else(|| {
-        anyhow::anyhow!(
-            "No default OSS provider configured. Use --local-provider=provider or set oss_provider in config.toml"
-        )
-    })?;
-    let model = model.or_else(|| {
-        get_default_model_for_oss_provider(&model_provider).map(std::borrow::ToOwned::to_owned)
-    });
-    Ok((model, Some(model_provider)))
-}
-
 async fn run_debug_models_command(
-    cmd: DebugModelsCommand,
     root_config_overrides: CliConfigOverrides,
 ) -> anyhow::Result<()> {
-    let catalog = if cmd.bundled {
-        bundled_models_response()?
-    } else {
-        let cli_overrides = root_config_overrides
-            .parse_overrides()
-            .map_err(anyhow::Error::msg)?;
-        let config = ConfigBuilder::default()
-            .cli_overrides(cli_overrides)
-            .build()
-            .await?;
-        let auth_manager =
-            AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ true).await;
-        let models_manager = build_models_manager(&config, auth_manager);
-        models_manager
-            .raw_model_catalog(
-                RefreshStrategy::OnlineIfUncached,
-                config.http_client_factory(),
-            )
-            .await?
-    };
+    let cli_overrides = root_config_overrides
+        .parse_overrides()
+        .map_err(anyhow::Error::msg)?;
+    let config = ConfigBuilder::default()
+        .cli_overrides(cli_overrides)
+        .build()
+        .await?;
+    let auth_manager = AuthManager::shared_from_config(&config).await;
+    let models_manager = build_models_manager(&config, auth_manager);
+    let catalog = models_manager
+        .raw_model_catalog(config.http_client_factory())
+        .await?;
 
     use std::io::Write as _;
     write_stdout_with(|stdout| {
@@ -1671,13 +1286,6 @@ fn inherit_exec_root_options(exec: &mut ExecCli, root: &RootOptions) -> anyhow::
         "--ask-for-approval is not supported with exec; headless execution never prompts"
     );
     exec.shared.inherit_exec_root_options(&root.shared);
-    // The explicit --search switch selects live search, taking precedence over
-    // config-file and -c web_search settings.
-    if root.web_search {
-        exec.config_overrides
-            .raw_overrides
-            .push("web_search=\"live\"".to_string());
-    }
     Ok(())
 }
 
@@ -1744,11 +1352,6 @@ fn validate_app_server_options(root: &RootOptions, command: &AppServerCommand) -
         Some((
             "--cd",
             "launch from the intended directory or specify `cwd` in the client request",
-        ))
-    } else if root.oss {
-        Some((
-            "--oss",
-            "use `-c model_provider=...` to set the server-wide default provider",
         ))
     } else {
         None
@@ -1822,7 +1425,7 @@ fn app_server_subcommand_name(subcommand: Option<&AppServerSubcommand>) -> &'sta
 fn print_completion(cmd: CompletionCommand) -> std::io::Result<()> {
     use std::io::Write as _;
     if let Some(path) = cmd.describe {
-        let mut app = SharedCliOptions::scope_sandbox_selection(MultitoolCli::command());
+        let mut app = MultitoolCli::command();
         app.build();
         let mut target = &app;
         if path != "." {

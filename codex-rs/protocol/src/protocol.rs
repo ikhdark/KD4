@@ -13,7 +13,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use strum_macros::EnumIter;
 
@@ -23,34 +22,23 @@ use crate::SessionId;
 use crate::ThreadId;
 use crate::approvals::ElicitationRequestEvent;
 use crate::capabilities::SelectedCapabilityRoot;
-use crate::config_types::CollaborationMode;
-use crate::config_types::ModeKind;
-use crate::config_types::MultiAgentMode;
 use crate::config_types::Personality;
 use crate::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use crate::config_types::WindowsSandboxLevel;
-use crate::dynamic_tools::DynamicToolCallOutputContentItem;
-use crate::dynamic_tools::DynamicToolCallRequest;
-use crate::dynamic_tools::DynamicToolResponse;
+use crate::dynamic_tools::DynamicToolOutcome;
 use crate::dynamic_tools::DynamicToolSpec;
-use crate::items::HistoricalAgentCompletion;
 use crate::items::TurnItem;
-use crate::mcp::CallToolResult;
 use crate::mcp::RequestId;
 use crate::models::ActivePermissionProfile;
 use crate::models::AgentMessageInputContent;
 use crate::models::BaseInstructions;
 use crate::models::ContentItem;
-use crate::models::ImageDetail;
 use crate::models::InternalChatMessageMetadataPassthrough;
 use crate::models::MessagePhase;
 use crate::models::PermissionProfile;
 use crate::models::ResponseItem;
-use crate::models::SandboxEnforcement;
-use crate::models::WebSearchAction;
 use crate::num_format::format_with_separators;
 use crate::openai_models::ReasoningEffort as ReasoningEffortConfig;
-use crate::parse_command::ParsedCommand;
 use crate::plan_tool::UpdatePlanArgs;
 use crate::request_permissions::RequestPermissionsEvent;
 use crate::request_permissions::RequestPermissionsResponse;
@@ -76,6 +64,15 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_native_cwd<'de, D>(deserializer: D) -> Result<AbsolutePathBuf, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let path = PathBuf::deserialize(deserializer)?;
+    // Persisted cwd is never relative to a reader's config or working directory.
+    AbsolutePathBuf::from_absolute_path(path).map_err(serde::de::Error::custom)
+}
+
 pub use crate::approvals::ApplyPatchApprovalRequestEvent;
 pub use crate::approvals::ElicitationAction;
 pub use crate::approvals::ExecApprovalRequestEvent;
@@ -84,7 +81,6 @@ pub use crate::approvals::NetworkApprovalContext;
 pub use crate::approvals::NetworkApprovalProtocol;
 pub use crate::approvals::NetworkPolicyAmendment;
 pub use crate::approvals::NetworkPolicyRuleAction;
-pub use crate::legacy_events::HasLegacyEvent;
 pub use crate::permissions::FileSystemAccessMode;
 pub use crate::permissions::FileSystemPath;
 pub use crate::permissions::FileSystemSandboxEntry;
@@ -108,8 +104,6 @@ pub const ENVIRONMENT_SKILLS_INSTRUCTIONS_OPEN_TAG: &str = "<environment_skills_
 pub const ENVIRONMENT_SKILLS_INSTRUCTIONS_CLOSE_TAG: &str = "</environment_skills_instructions>";
 pub const PLUGINS_INSTRUCTIONS_OPEN_TAG: &str = "<plugins_instructions>";
 pub const PLUGINS_INSTRUCTIONS_CLOSE_TAG: &str = "</plugins_instructions>";
-pub const COLLABORATION_MODE_OPEN_TAG: &str = "<collaboration_mode>";
-pub const COLLABORATION_MODE_CLOSE_TAG: &str = "</collaboration_mode>";
 pub const MULTI_AGENT_MODE_OPEN_TAG: &str = "<multi_agent_mode>";
 pub const MULTI_AGENT_MODE_CLOSE_TAG: &str = "</multi_agent_mode>";
 pub const USER_MESSAGE_BEGIN: &str = "## My request for Codex:";
@@ -134,32 +128,6 @@ pub fn strip_user_message_prefix(text: &str) -> &str {
         }
     }
     text
-}
-
-// TODO(anp): Replace `TurnEnvironmentSelection` with `PathUri` once path URIs carry environment
-// identifiers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-pub struct TurnEnvironmentSelection {
-    pub environment_id: String,
-    pub cwd: PathUri,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-pub struct TurnEnvironmentSelections {
-    pub legacy_fallback_cwd: AbsolutePathBuf,
-    pub environments: Vec<TurnEnvironmentSelection>,
-}
-
-impl TurnEnvironmentSelections {
-    pub fn new(
-        legacy_fallback_cwd: AbsolutePathBuf,
-        environments: Vec<TurnEnvironmentSelection>,
-    ) -> Self {
-        Self {
-            legacy_fallback_cwd,
-            environments,
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema, TS)]
@@ -203,17 +171,14 @@ pub struct McpServerRefreshConfig {
     pub refresh_id: Option<String>,
     /// Complete runtime server map after source and thread-scoped resolution.
     pub mcp_servers: Value,
-    /// OAuth credential store mode to use with this server snapshot.
-    pub mcp_oauth_credentials_store_mode: Value,
-    pub auth_keyring_backend_kind: Value,
 }
 
 /// Persistent thread-settings overrides that can be applied before user input or
 /// on their own.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ThreadSettingsOverrides {
-    /// Updated fallback `cwd` and environments supplied together as a complete pair.
-    pub environments: Option<TurnEnvironmentSelections>,
+    /// Updated host-native working directory for this thread.
+    pub cwd: Option<AbsolutePathBuf>,
 
     /// Updated runtime workspace roots used to materialize symbolic
     /// `:workspace_roots` filesystem permissions.
@@ -225,9 +190,6 @@ pub struct ThreadSettingsOverrides {
 
     /// Updated command approval policy.
     pub approval_policy: Option<AskForApproval>,
-
-    /// Updated sandbox policy for tool calls.
-    pub sandbox_policy: Option<SandboxPolicy>,
 
     /// Updated permissions profile for tool calls.
     pub permission_profile: Option<PermissionProfile>,
@@ -256,10 +218,6 @@ pub struct ThreadSettingsOverrides {
     /// Use `Some(Some(_))` to set a specific tier, `Some(None)` to clear the
     /// preference, or `None` to leave the existing value unchanged.
     pub service_tier: Option<Option<String>>,
-
-    /// EXPERIMENTAL - set a pre-set collaboration mode.
-    /// Takes precedence over model, effort, and developer instructions if set.
-    pub collaboration_mode: Option<CollaborationMode>,
 
     /// Updated personality preference.
     pub personality: Option<Personality>,
@@ -356,6 +314,8 @@ pub enum Op {
         content: Option<Value>,
         /// Optional client metadata associated with the elicitation response.
         meta: Option<Value>,
+        /// Failed delivery or response validation, not a user decision.
+        failure: Option<crate::approvals::ElicitationReplyFailure>,
     },
 
     /// Resolve a request_user_input tool call.
@@ -385,7 +345,7 @@ pub enum Op {
         /// Call id for the in-flight request.
         id: String,
         /// Tool output payload.
-        response: DynamicToolResponse,
+        response: DynamicToolOutcome,
     },
 
     /// Request MCP servers to reinitialize and refresh cached tool lists.
@@ -423,36 +383,6 @@ pub enum Op {
         /// The raw command string after '!'
         command: String,
     },
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-#[ts(rename_all = "lowercase", export_to = "v2/")]
-pub enum ThreadHistoryMode {
-    #[default]
-    Legacy,
-    Paginated,
-}
-
-impl ThreadHistoryMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Legacy => "legacy",
-            Self::Paginated => "paginated",
-        }
-    }
-}
-
-impl FromStr for ThreadHistoryMode {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "legacy" => Ok(Self::Legacy),
-            "paginated" => Ok(Self::Paginated),
-            _ => Err(format!("unknown thread history mode `{value}`")),
-        }
-    }
 }
 
 /// The timestamp used to order thread listings.
@@ -1059,15 +989,11 @@ pub enum EventMsg {
     /// Backend indicates that response output is waiting on a safety review.
     SafetyBuffering(SafetyBufferingEvent),
 
-    /// Conversation history was compacted (either automatically or manually).
-    ContextCompacted(ContextCompactedEvent),
-
     /// Conversation history was rolled back by dropping the last N user turns.
     ThreadRolledBack(ThreadRolledBackEvent),
 
     /// Agent has started a turn.
-    /// v1 wire format uses `task_started`; accept `turn_started` for v2 interop.
-    #[serde(rename = "task_started", alias = "turn_started")]
+    #[serde(rename = "task_started")]
     TurnStarted(TurnStartedEvent),
 
     /// Current owner-authored harness waits; transient, never reconstructed from timing.
@@ -1078,8 +1004,7 @@ pub enum EventMsg {
     ThreadSettingsApplied(ThreadSettingsAppliedEvent),
 
     /// Agent has completed all actions.
-    /// v1 wire format uses `task_complete`; accept `turn_complete` for v2 interop.
-    #[serde(rename = "task_complete", alias = "turn_complete")]
+    #[serde(rename = "task_complete")]
     TurnComplete(TurnCompleteEvent),
 
     /// Closes imported historical context without asserting source completion.
@@ -1089,18 +1014,6 @@ pub enum EventMsg {
     /// Usage update for the current session, including totals and last turn.
     /// Optional means unknown — UIs should not display when `None`.
     TokenCount(TokenCountEvent),
-
-    /// Agent text output message
-    AgentMessage(AgentMessageEvent),
-
-    /// User/system input message (what was sent to the model)
-    UserMessage(UserMessageEvent),
-
-    /// Reasoning event from agent.
-    AgentReasoning(AgentReasoningEvent),
-
-    /// Raw chain-of-thought from agent.
-    AgentReasoningRawContent(AgentReasoningRawContentEvent),
 
     /// Signaled when the model begins a new reasoning summary section (e.g., a new titled block).
     AgentReasoningSectionBreak(AgentReasoningSectionBreakEvent),
@@ -1117,22 +1030,7 @@ pub enum EventMsg {
     /// Aggregate MCP startup completion summary.
     McpStartupComplete(McpStartupCompleteEvent),
 
-    McpToolCallBegin(McpToolCallBeginEvent),
-
-    McpToolCallEnd(McpToolCallEndEvent),
-
     McpToolCallProgress(McpToolCallProgressEvent),
-
-    WebSearchBegin(WebSearchBeginEvent),
-
-    WebSearchEnd(WebSearchEndEvent),
-
-    ImageGenerationBegin(ImageGenerationBeginEvent),
-
-    ImageGenerationEnd(ImageGenerationEndEvent),
-
-    /// Notification that the server is about to execute a command.
-    ExecCommandBegin(ExecCommandBeginEvent),
 
     /// Incremental chunk of output from a running command.
     ExecCommandOutputDelta(ExecCommandOutputDeltaEvent),
@@ -1140,20 +1038,11 @@ pub enum EventMsg {
     /// Terminal interaction for an in-progress command (stdin sent and stdout observed).
     TerminalInteraction(TerminalInteractionEvent),
 
-    ExecCommandEnd(ExecCommandEndEvent),
-
-    /// Notification that the agent attached a local image via the view_image tool.
-    ViewImageToolCall(ViewImageToolCallEvent),
-
     ExecApprovalRequest(ExecApprovalRequestEvent),
 
     RequestPermissions(RequestPermissionsEvent),
 
     RequestUserInput(RequestUserInputEvent),
-
-    DynamicToolCallRequest(DynamicToolCallRequest),
-
-    DynamicToolCallResponse(DynamicToolCallResponseEvent),
 
     ElicitationRequest(ElicitationRequestEvent),
 
@@ -1167,15 +1056,8 @@ pub enum EventMsg {
     /// and the system is handling it (e.g., retrying with backoff).
     StreamError(StreamErrorEvent),
 
-    /// Notification that the agent is about to apply a code patch. Mirrors
-    /// `ExecCommandBegin` so front‑ends can show progress indicators.
-    PatchApplyBegin(PatchApplyBeginEvent),
-
     /// Latest model-generated structured changes for an `apply_patch` call.
     PatchApplyUpdated(PatchApplyUpdatedEvent),
-
-    /// Notification that a patch application has finished.
-    PatchApplyEnd(PatchApplyEndEvent),
 
     TurnDiff(TurnDiffEvent),
 
@@ -1186,12 +1068,6 @@ pub enum EventMsg {
     /// Notification that the agent is shutting down.
     ShutdownComplete,
 
-    /// Entered review mode.
-    EnteredReviewMode(EnteredReviewModeEvent),
-
-    /// Exited review mode with an optional final result to apply.
-    ExitedReviewMode(ExitedReviewModeEvent),
-
     RawResponseItem(RawResponseItemEvent),
 
     ItemStarted(ItemStartedEvent),
@@ -1200,33 +1076,8 @@ pub enum EventMsg {
     HookCompleted(HookCompletedEvent),
 
     AgentMessageContentDelta(AgentMessageContentDeltaEvent),
-    PlanDelta(PlanDeltaEvent),
     ReasoningContentDelta(ReasoningContentDeltaEvent),
     ReasoningRawContentDelta(ReasoningRawContentDeltaEvent),
-
-    /// Collab interaction: agent spawn begin.
-    CollabAgentSpawnBegin(CollabAgentSpawnBeginEvent),
-    /// Collab interaction: agent spawn end.
-    CollabAgentSpawnEnd(CollabAgentSpawnEndEvent),
-    /// Collab interaction: agent interaction begin.
-    CollabAgentInteractionBegin(CollabAgentInteractionBeginEvent),
-    /// Collab interaction: agent interaction end.
-    CollabAgentInteractionEnd(CollabAgentInteractionEndEvent),
-    /// Collab interaction: waiting begin.
-    CollabWaitingBegin(CollabWaitingBeginEvent),
-    /// Collab interaction: waiting end.
-    CollabWaitingEnd(CollabWaitingEndEvent),
-    /// Collab interaction: close begin.
-    CollabCloseBegin(CollabCloseBeginEvent),
-    /// Collab interaction: close end.
-    CollabCloseEnd(CollabCloseEndEvent),
-    /// Collab interaction: resume begin.
-    CollabResumeBegin(CollabResumeBeginEvent),
-    /// Collab interaction: resume end.
-    CollabResumeEnd(CollabResumeEndEvent),
-
-    /// Path-based v2 sub-agent activity.
-    SubAgentActivity(SubAgentActivityEvent),
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS, EnumIter)]
@@ -1409,72 +1260,6 @@ pub struct HookCompletedEvent {
     pub run: HookRunSummary,
 }
 
-impl From<CollabAgentSpawnBeginEvent> for EventMsg {
-    fn from(event: CollabAgentSpawnBeginEvent) -> Self {
-        EventMsg::CollabAgentSpawnBegin(event)
-    }
-}
-
-impl From<CollabAgentSpawnEndEvent> for EventMsg {
-    fn from(event: CollabAgentSpawnEndEvent) -> Self {
-        EventMsg::CollabAgentSpawnEnd(event)
-    }
-}
-
-impl From<CollabAgentInteractionBeginEvent> for EventMsg {
-    fn from(event: CollabAgentInteractionBeginEvent) -> Self {
-        EventMsg::CollabAgentInteractionBegin(event)
-    }
-}
-
-impl From<CollabAgentInteractionEndEvent> for EventMsg {
-    fn from(event: CollabAgentInteractionEndEvent) -> Self {
-        EventMsg::CollabAgentInteractionEnd(event)
-    }
-}
-
-impl From<CollabWaitingBeginEvent> for EventMsg {
-    fn from(event: CollabWaitingBeginEvent) -> Self {
-        EventMsg::CollabWaitingBegin(event)
-    }
-}
-
-impl From<CollabWaitingEndEvent> for EventMsg {
-    fn from(event: CollabWaitingEndEvent) -> Self {
-        EventMsg::CollabWaitingEnd(event)
-    }
-}
-
-impl From<CollabCloseBeginEvent> for EventMsg {
-    fn from(event: CollabCloseBeginEvent) -> Self {
-        EventMsg::CollabCloseBegin(event)
-    }
-}
-
-impl From<CollabCloseEndEvent> for EventMsg {
-    fn from(event: CollabCloseEndEvent) -> Self {
-        EventMsg::CollabCloseEnd(event)
-    }
-}
-
-impl From<CollabResumeBeginEvent> for EventMsg {
-    fn from(event: CollabResumeBeginEvent) -> Self {
-        EventMsg::CollabResumeBegin(event)
-    }
-}
-
-impl From<CollabResumeEndEvent> for EventMsg {
-    fn from(event: CollabResumeEndEvent) -> Self {
-        EventMsg::CollabResumeEnd(event)
-    }
-}
-
-impl From<SubAgentActivityEvent> for EventMsg {
-    fn from(event: SubAgentActivityEvent) -> Self {
-        EventMsg::SubAgentActivity(event)
-    }
-}
-
 /// Agent lifecycle status, derived from emitted events.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1551,7 +1336,6 @@ pub enum CodexErrorInfo {
         turn_kind: NonSteerableTurnKind,
     },
     ThreadRollbackFailed,
-    #[serde(alias = "session_budget_exceeded")]
     Other,
 }
 
@@ -1595,27 +1379,11 @@ pub struct ItemCompletedEvent {
     pub thread_id: ThreadId,
     pub turn_id: String,
     pub item: TurnItem,
-    // Old rollout files may contain ItemCompleted events for PlanItem without
-    // this field. Default to 0 so those persisted rollouts still deserialize
-    // after tightening the core event contract.
-    #[serde(default = "default_item_completed_at_ms")]
     pub completed_at_ms: i64,
-}
-
-const fn default_item_completed_at_ms() -> i64 {
-    0
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
 pub struct AgentMessageContentDeltaEvent {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub item_id: String,
-    pub delta: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
-pub struct PlanDeltaEvent {
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,
@@ -1628,8 +1396,6 @@ pub struct ReasoningContentDeltaEvent {
     pub turn_id: String,
     pub item_id: String,
     pub delta: String,
-    // load with default value so it's backward compatible with the old format.
-    #[serde(default)]
     pub summary_index: i64,
 }
 
@@ -1639,34 +1405,7 @@ pub struct ReasoningRawContentDeltaEvent {
     pub turn_id: String,
     pub item_id: String,
     pub delta: String,
-    // load with default value so it's backward compatible with the old format.
-    #[serde(default)]
     pub content_index: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct EnteredReviewModeEvent {
-    pub target: ReviewTarget,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub user_facing_hint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub turn_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub item_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct ExitedReviewModeEvent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub turn_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub item_id: Option<String>,
-    pub review_output: Option<ReviewOutputEvent>,
 }
 
 // Individual event payload types matching each `EventMsg` variant.
@@ -1731,9 +1470,6 @@ pub struct SafetyBufferingEvent {
     pub show_buffering_ui: bool,
     pub faster_model: Option<String>,
 }
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct ContextCompactedEvent;
 
 /// Accepted user-facing answer from one completion attempt. Kept separately
 /// from last-visible-message evidence, which may include commentary or errors.
@@ -3004,7 +2740,7 @@ pub struct TurnTimingModelRequest {
     #[ts(optional)]
     pub sampling_request_id: Option<String>,
     /// Physical provider attempts observed for this logical request, including
-    /// retries and transport fallbacks.
+    /// same-transport retries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub physical_attempt_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3105,14 +2841,8 @@ pub struct TurnTimingModelRequest {
 #[ts(rename_all = "snake_case", export_to = "v2/")]
 pub enum TurnTimingGenerationDisposition {
     #[default]
-    #[serde(alias = "model_required")]
     Unknown,
     DecisionBearing,
-    #[serde(
-        alias = "owner_drained",
-        alias = "owner_proved_deterministic",
-        alias = "suppressed"
-    )]
     Deterministic,
 }
 
@@ -3121,32 +2851,24 @@ pub enum TurnTimingGenerationDisposition {
 #[ts(rename_all = "snake_case", export_to = "v2/")]
 pub enum TurnTimingGenerationPurpose {
     #[default]
-    #[serde(rename = "initial", alias = "initial_reasoning")]
+    #[serde(rename = "initial")]
     #[ts(rename = "initial")]
     InitialReasoning,
-    #[serde(rename = "implementation", alias = "implementation_decision")]
+    #[serde(rename = "implementation")]
     #[ts(rename = "implementation")]
     ImplementationDecision,
     Wait,
     FailureDiagnosis,
-    #[serde(alias = "validation_launch", alias = "validation_selection")]
     ValidationInterpretation,
     Repair,
-    #[serde(rename = "agent_coordination", alias = "coordination")]
+    #[serde(rename = "agent_coordination")]
     #[ts(rename = "agent_coordination")]
     Coordination,
-    #[serde(
-        rename = "tool_result_interpretation",
-        alias = "deterministic_tool_continuation",
-        alias = "artifact_continuation",
-        alias = "source_interpretation",
-        alias = "source_evidence_interpretation",
-        alias = "source_discovery"
-    )]
+    #[serde(rename = "tool_result_interpretation")]
     #[ts(rename = "tool_result_interpretation")]
     ArtifactContinuation,
     CompactionRecovery,
-    #[serde(rename = "terminal", alias = "terminal_completion_reasoning")]
+    #[serde(rename = "terminal")]
     #[ts(rename = "terminal")]
     TerminalCompletionReasoning,
 }
@@ -3157,7 +2879,6 @@ pub enum TurnTimingGenerationPurpose {
 pub enum DeterministicContinuationClass {
     #[default]
     UnchangedWait,
-    #[serde(alias = "source_bundle", alias = "source_coverage")]
     ArtifactRange,
     AgentEventWait,
 }
@@ -3168,11 +2889,6 @@ pub enum DeterministicContinuationClass {
 pub enum DeterministicContinuationHostAction {
     #[default]
     AwaitStateChange,
-    #[serde(
-        alias = "batch_source_bundle",
-        alias = "reuse_covered_span",
-        alias = "read_missing_ranges"
-    )]
     DrainArtifactRanges,
 }
 
@@ -3277,42 +2993,6 @@ fn derive_continuation_wire_identity(
     )
 }
 
-fn legacy_continuation_wire_identity_matches(
-    serialized: &str,
-    class: DeterministicContinuationClass,
-    resource_identity_hash: &str,
-    state_revision: &str,
-    host_action: DeterministicContinuationHostAction,
-) -> bool {
-    let class_names: &[&str] = match class {
-        DeterministicContinuationClass::ArtifactRange => {
-            &["artifact_range", "source_bundle", "source_coverage"]
-        }
-        _ => return false,
-    };
-    let action_names: &[&str] = match host_action {
-        DeterministicContinuationHostAction::DrainArtifactRanges => &[
-            "drain_artifact_ranges",
-            "batch_source_bundle",
-            "reuse_covered_span",
-            "read_missing_ranges",
-        ],
-        _ => return false,
-    };
-    class_names.iter().any(|class_name| {
-        action_names.iter().any(|action_name| {
-            serialized
-                == format!(
-                    "v1|{class_name}|{}:{}|{}:{}|{action_name}",
-                    resource_identity_hash.len(),
-                    resource_identity_hash,
-                    state_revision.len(),
-                    state_revision,
-                )
-        })
-    })
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DeterministicContinuationReceiptRef<'a> {
@@ -3368,13 +3048,6 @@ impl<'de> Deserialize<'de> for TurnTimingDeterministicContinuationReceipt {
         );
         if let Some(serialized) = wire.wire_identity
             && serialized != expected
-            && !legacy_continuation_wire_identity_matches(
-                &serialized,
-                wire.class,
-                &wire.resource_identity_hash,
-                &wire.state_revision,
-                wire.host_action,
-            )
         {
             return Err(serde::de::Error::custom(
                 "deterministic continuation wireIdentity does not match its canonical public fields",
@@ -3484,13 +3157,6 @@ pub enum TurnTimingProgressKind {
     ValidationResult,
     FailureObservation,
     NewSourceEvidence,
-    // Historical wire values are distinct evidence, not aliases for live progress.
-    NewInput,
-    PlanChange,
-    CompletionState,
-    StructuredActionChange,
-    NewNamedEvidence,
-    SourceClosure,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -3503,9 +3169,6 @@ pub enum TurnTimingGenerationReason {
     Subagent,
     #[default]
     Other,
-    // Historical wire values; neither was a subagent generation.
-    CompletionReview,
-    CompletionRepairRereview,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -3515,7 +3178,6 @@ pub enum TurnTimingAttemptKind {
     #[default]
     Primary,
     Retry,
-    Fallback,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -3545,20 +3207,15 @@ pub struct TurnTimingGenerationDispositionCounts {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct TurnTimingGenerationPurposeCounts {
-    #[serde(default, alias = "initial")]
     pub initial_reasoning: u32,
-    #[serde(default, alias = "implementation")]
     pub implementation_decision: u32,
     pub wait: u32,
     pub failure_diagnosis: u32,
     pub validation_interpretation: u32,
     pub repair: u32,
-    #[serde(default, alias = "agentCoordination")]
     pub coordination: u32,
-    #[serde(default, alias = "deterministicToolContinuation")]
     pub artifact_continuation: u32,
     pub compaction_recovery: u32,
-    #[serde(default, alias = "terminal")]
     pub terminal_completion_reasoning: u32,
 }
 
@@ -3617,7 +3274,6 @@ pub struct TurnTimingGenerationPurposeAggregate {
 pub struct TurnTimingAttemptKindCounts {
     pub primary: u32,
     pub retry: u32,
-    pub fallback: u32,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -3836,7 +3492,6 @@ pub struct TurnTimingCounters {
     #[serde(default)]
     /// Wait generations sharing coarse revisions; this does not establish that
     /// the wait action, cursor, or owner state repeated.
-    #[serde(alias = "exactRepeatedWaitCount")]
     pub wait_generations_with_same_revision_count: u32,
     #[serde(default)]
     pub planning_generation_count: u32,
@@ -3863,10 +3518,8 @@ pub struct TurnTimingCounters {
     #[serde(default)]
     pub physical_attempt_detail_eviction_count: u32,
     pub model_request_count: u32,
-    /// Schema 37+: unique physical retry/fallback transport entries, not plans.
+    /// Unique physical same-transport retries, not plans.
     pub model_retry_count: u32,
-    /// Schema 37+: unique fallback entries. A subset of model_retry_count.
-    pub model_fallback_count: u32,
     pub tool_call_count: u32,
     pub approval_wait_count: u32,
     pub permission_wait_count: u32,
@@ -3936,8 +3589,8 @@ pub struct TurnTimingCounters {
     /// Tool-result generations immediately following provider-visible output
     /// that actually omitted or truncated canonical tool information.
     /// Temporal succession only: this does not establish an extra generation
-    /// caused by truncation. Historical causal spelling is accepted on input.
-    #[serde(default, rename = "continuationAfterTruncationCount", alias = "truncationInducedContinuationCount")]
+    /// caused by truncation.
+    #[serde(default, rename = "continuationAfterTruncationCount")]
     pub truncation_induced_continuation_count: u32,
     pub invalid_transition_count: u32,
     pub clock_regression_count: u32,
@@ -3960,27 +3613,6 @@ pub struct SurfacedToolResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub canonical_message: Option<String>,
-}
-
-/// Disposition recorded by the retired task completion gate, independent of
-/// whether execution finished successfully.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum LegacyTaskCompletionStatus {
-    Passed,
-    Partial,
-    Blocked,
-}
-
-/// Historical diagnostics only. These fields do not drive live completion.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-pub struct LegacyTaskCompletionGate {
-    pub status: LegacyTaskCompletionStatus,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reasons: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub evidence_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
@@ -4028,8 +3660,6 @@ pub struct TurnStartedEvent {
     pub started_at: Option<i64>,
     // TODO(aibrahim): make this not optional
     pub model_context_window: Option<i64>,
-    #[serde(default)]
-    pub collaboration_mode_kind: ModeKind,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
@@ -4038,6 +3668,7 @@ pub struct ThreadSettingsAppliedEvent {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadSettingsSnapshot {
     pub model: String,
     pub model_provider_id: String,
@@ -4068,11 +3699,6 @@ pub struct ThreadSettingsSnapshot {
     )]
     #[ts(optional)]
     pub active_permission_profile: Option<Option<ActivePermissionProfile>>,
-    /// Complete sticky thread environment selection, including the legacy cwd.
-    /// Missing on rollouts written before environment persistence was added.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub environments: Option<TurnEnvironmentSelections>,
     /// Runtime workspace roots used to materialize symbolic workspace permissions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -4081,14 +3707,12 @@ pub struct ThreadSettingsSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub profile_workspace_roots: Option<Vec<AbsolutePathBuf>>,
-    /// Legacy sandbox projection retained alongside the canonical permission profile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub sandbox_policy: Option<SandboxPolicy>,
     /// Effective Windows sandbox implementation for future tool execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub windows_sandbox_level: Option<WindowsSandboxLevel>,
+    /// Host-native working directory used for future turns.
+    #[serde(deserialize_with = "deserialize_native_cwd")]
     pub cwd: AbsolutePathBuf,
     #[serde(
         default,
@@ -4111,7 +3735,6 @@ pub struct ThreadSettingsSnapshot {
     )]
     #[ts(optional)]
     pub personality: Option<Option<Personality>>,
-    pub collaboration_mode: CollaborationMode,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq, JsonSchema, TS)]
@@ -4830,74 +4453,8 @@ impl fmt::Display for FinalOutput {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct AgentMessageEvent {
-    pub message: String,
-    #[serde(default)]
-    pub phase: Option<MessagePhase>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, TS)]
-pub struct UserMessageEvent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_id: Option<String>,
-    pub message: String,
-    /// Image URLs sourced from `UserInput::Image`. These are safe
-    /// to replay in legacy UI history events and correspond to images sent to
-    /// the model.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub images: Option<Vec<String>>,
-    /// Detail hints for `images`, indexed in parallel. Missing entries imply
-    /// default image detail behavior.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub image_details: Vec<Option<ImageDetail>>,
-    /// Local file paths sourced from `UserInput::LocalImage`. These are kept so
-    /// the UI can reattach images when editing history. Local image prompts may
-    /// include a display form of the path, but these should not be treated as
-    /// API-ready URLs.
-    #[serde(default)]
-    pub local_images: Vec<std::path::PathBuf>,
-    /// Detail hints for `local_images`, indexed in parallel. Missing entries
-    /// imply default image detail behavior.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub local_image_details: Vec<Option<ImageDetail>>,
-    /// UI-defined spans within `message` used to render or persist special elements.
-    #[serde(default)]
-    pub text_elements: Vec<crate::user_input::TextElement>,
-}
-
-/// Returns the user-facing preview text for a user message.
-pub fn user_message_preview(user: &UserMessageEvent) -> Option<String> {
-    let message = strip_user_message_prefix(user.message.as_str());
-    if !message.is_empty() {
-        return Some(message.to_string());
-    }
-    if user
-        .images
-        .as_ref()
-        .is_some_and(|images| !images.is_empty())
-        || !user.local_images.is_empty()
-    {
-        return Some("[Image]".to_string());
-    }
-    None
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct AgentReasoningEvent {
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct AgentReasoningRawContentEvent {
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct AgentReasoningSectionBreakEvent {
-    // load with default value so it's backward compatible with the old format.
-    #[serde(default)]
     pub item_id: String,
-    #[serde(default)]
     pub summary_index: i64,
 }
 
@@ -4912,34 +4469,6 @@ pub struct McpInvocation {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, PartialEq)]
-pub struct McpToolCallBeginEvent {
-    /// Identifier so this can be paired with the McpToolCallEnd event.
-    pub call_id: String,
-    pub invocation: McpInvocation,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub connector_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub mcp_app_resource_uri: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub link_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub app_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub template_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub action_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub plugin_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, PartialEq)]
 pub struct McpToolCallProgressEvent {
     /// Identifier of the in-progress MCP tool-call item.
     pub call_id: String,
@@ -4950,106 +4479,6 @@ pub struct McpToolCallProgressEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub total: Option<f64>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, PartialEq)]
-pub struct McpToolCallEndEvent {
-    /// Identifier for the corresponding McpToolCallBegin that finished.
-    pub call_id: String,
-    pub invocation: McpInvocation,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub connector_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub mcp_app_resource_uri: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub link_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub app_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub template_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub action_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub plugin_id: Option<String>,
-    #[ts(type = "{ secs: number, nanos: number }")]
-    pub duration: Duration,
-    /// Result of the tool call. Note this could be an error.
-    pub result: Result<CallToolResult, String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, PartialEq)]
-pub struct DynamicToolCallResponseEvent {
-    /// Identifier for the corresponding DynamicToolCallRequest.
-    pub call_id: String,
-    /// Turn ID that this dynamic tool call belongs to.
-    pub turn_id: String,
-    #[serde(default)]
-    pub completed_at_ms: i64,
-    /// Dynamic tool namespace, when one was provided.
-    #[serde(default)]
-    pub namespace: Option<String>,
-    /// Dynamic tool name.
-    pub tool: String,
-    /// Dynamic tool call arguments.
-    pub arguments: serde_json::Value,
-    /// Dynamic tool response content items.
-    pub content_items: Vec<DynamicToolCallOutputContentItem>,
-    /// Whether the tool call succeeded.
-    pub success: bool,
-    /// Optional error text when the tool call failed before producing a response.
-    pub error: Option<String>,
-    /// The duration of the dynamic tool call.
-    #[ts(type = "{ secs: number, nanos: number }")]
-    pub duration: Duration,
-}
-
-impl McpToolCallEndEvent {
-    pub fn is_success(&self) -> bool {
-        match &self.result {
-            Ok(result) => !result.is_error.unwrap_or(false),
-            Err(_) => false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct WebSearchBeginEvent {
-    pub call_id: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct WebSearchEndEvent {
-    pub call_id: String,
-    pub query: String,
-    pub action: WebSearchAction,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct ImageGenerationBeginEvent {
-    pub call_id: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct ImageGenerationEndEvent {
-    pub call_id: String,
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub revised_prompt: Option<String>,
-    pub result: Option<Arc<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub error: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub saved_path: Option<AbsolutePathBuf>,
 }
 
 /// Identity and capture time of a diagnostic observation. Physical record
@@ -5164,30 +4593,6 @@ impl InitialHistory {
             .unwrap_or_default()
     }
 
-    pub fn get_multi_agent_version(&self) -> Option<MultiAgentVersion> {
-        match self {
-            InitialHistory::New | InitialHistory::Cleared => None,
-            InitialHistory::Resumed(resumed) => {
-                multi_agent_version_from_items(&resumed.history, Some(resumed.conversation_id))
-            }
-            InitialHistory::Forked(items) => {
-                multi_agent_version_from_items(items, /*thread_id*/ None)
-            }
-        }.map(MultiAgentVersion::runtime_version)
-    }
-
-    pub fn get_history_mode(&self, default_history_mode: ThreadHistoryMode) -> ThreadHistoryMode {
-        match self {
-            InitialHistory::New | InitialHistory::Cleared => default_history_mode,
-            // Forks copy their source rollout items as-is, so they must keep
-            // the source format instead of converting to the destination default.
-            InitialHistory::Resumed(_) | InitialHistory::Forked(_) => self
-                .get_session_meta()
-                .map(|meta| meta.history_mode)
-                .unwrap_or(default_history_mode),
-        }
-    }
-
 
     pub fn get_resumed_session_sources(&self) -> Option<(SessionSource, Option<ThreadSource>)> {
         let meta = self.get_resumed_session_meta()?;
@@ -5254,8 +4659,6 @@ pub enum ThreadSource {
     User,
     Subagent,
     Feature(String),
-    // Legacy rollout origin only; no memory worker is registered.
-    MemoryConsolidation,
 }
 
 impl JsonSchema for ThreadSource {
@@ -5274,7 +4677,6 @@ impl ThreadSource {
             ThreadSource::User => "user",
             ThreadSource::Subagent => "subagent",
             ThreadSource::Feature(feature) => feature,
-            ThreadSource::MemoryConsolidation => "memory_consolidation",
         }
     }
 }
@@ -5306,7 +4708,6 @@ impl FromStr for ThreadSource {
         match value {
             "user" => Ok(ThreadSource::User),
             "subagent" => Ok(ThreadSource::Subagent),
-            "memory_consolidation" => Ok(ThreadSource::MemoryConsolidation),
             other => Ok(ThreadSource::Feature(other.to_string())),
         }
     }
@@ -5333,7 +4734,7 @@ pub enum SubAgentSource {
         agent_path: Option<AgentPath>,
         #[serde(default)]
         agent_nickname: Option<String>,
-        #[serde(default, alias = "agent_type")]
+        #[serde(default)]
         agent_role: Option<String>,
     },
     // Legacy rollout origin only; no memory worker is registered.
@@ -5357,10 +4758,9 @@ impl fmt::Display for SessionSource {
 }
 
 impl SessionSource {
-    /// Shared continuation eligibility; V2 workers receive work from their parent.
-    pub fn accepts_direct_user_input(&self, version: Option<MultiAgentVersion>) -> bool {
-        !(version == Some(MultiAgentVersion::V2)
-            && matches!(self, Self::SubAgent(SubAgentSource::ThreadSpawn { .. })))
+    /// Spawned workers receive work from their parent, not direct user input.
+    pub fn accepts_direct_user_input(&self) -> bool {
+        !matches!(self, Self::SubAgent(SubAgentSource::ThreadSpawn { .. }))
     }
 
     pub fn from_startup_arg(value: &str) -> Result<Self, &'static str> {
@@ -5374,7 +4774,7 @@ impl SessionSource {
             "cli" => SessionSource::Cli,
             "vscode" => SessionSource::VSCode,
             "exec" => SessionSource::Exec,
-            "mcp" | "appserver" | "app-server" | "app_server" => SessionSource::Mcp,
+            "mcp" => SessionSource::Mcp,
             "unknown" => SessionSource::Unknown,
             _ => SessionSource::Custom(normalized),
         })
@@ -5501,60 +4901,6 @@ impl fmt::Display for InternalSessionSource {
     }
 }
 
-fn multi_agent_version_from_items(
-    items: &[RolloutItem],
-    thread_id: Option<ThreadId>,
-) -> Option<MultiAgentVersion> {
-    let session_meta_version = items.iter().rev().find_map(|item| match item {
-        RolloutItem::SessionMeta(meta_line)
-            if thread_id.is_none_or(|thread_id| meta_line.meta.id == thread_id) =>
-        {
-            meta_line.meta.multi_agent_version
-        }
-        _ => None,
-    });
-
-    session_meta_version.or_else(|| {
-        items.iter().rev().find_map(|item| match item {
-            RolloutItem::TurnContext(turn_context) => turn_context.multi_agent_version,
-            RolloutItem::SessionMeta(_)
-            | RolloutItem::ToolManifest(_)
-            | RolloutItem::ContextReplay { .. }
-            | RolloutItem::SamplingBoundary(_)
-            | RolloutItem::ReasoningGeneration(_)
-            | RolloutItem::SessionDiagnostics(_)
-            | RolloutItem::ResponseItem(_)
-            | RolloutItem::InterAgentCommunication(_)
-            | RolloutItem::InterAgentCommunicationMetadata { .. }
-            | RolloutItem::Compacted(_)
-            | RolloutItem::WorldState(_)
-            | RolloutItem::AdditionalContextState { .. }
-            | RolloutItem::EventMsg(_) => None,
-        })
-    })
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum MultiAgentVersion {
-    Disabled,
-    /// Historical wire value only; live sessions use V2.
-    V1,
-    V2,
-}
-
-impl MultiAgentVersion {
-    /// Preserve old rollout decoding without restoring the retired V1 runtime.
-    pub fn runtime_version(self) -> Self {
-        match self {
-            Self::V1 => Self::V2,
-            version => version,
-        }
-    }
-}
-
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema, TS)]
 pub struct SessionContextWindow {
     /// UUIDv7 identity of this context window.
@@ -5613,7 +4959,6 @@ pub struct SessionMeta {
     pub cli_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_build: Option<SessionBuildInfo>,
-    #[serde(default = "legacy_session_source")]
     pub source: SessionSource,
     /// Optional analytics source classification for this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5641,18 +4986,9 @@ pub struct SessionMeta {
     /// Capability roots selected for this thread by the hosting platform.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_capability_roots: Vec<SelectedCapabilityRoot>,
-    #[serde(default)]
-    pub history_mode: ThreadHistoryMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub multi_agent_version: Option<MultiAgentVersion>,
     /// Initial context-window identity for consumers that tail rollout JSONL before compaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<SessionContextWindow>,
-}
-
-// Older rollouts without provenance do not imply any particular client.
-fn legacy_session_source() -> SessionSource {
-    SessionSource::Unknown
 }
 
 impl Default for SessionMeta {
@@ -5677,9 +5013,6 @@ impl Default for SessionMeta {
             base_instructions: None,
             dynamic_tools: None,
             selected_capability_roots: Vec::new(),
-
-            history_mode: ThreadHistoryMode::default(),
-            multi_agent_version: None,
             context_window: None,
         }
     }
@@ -5719,8 +5052,6 @@ pub enum RolloutItem {
         capture: Arc<serde_json::Value>,
     },
     ResponseItem(ResponseItem),
-    /// Legacy delivery item reconstructed as a model-visible `agent_message`.
-    InterAgentCommunication(InterAgentCommunication),
     /// Local delivery metadata that is not part of the Responses API item.
     InterAgentCommunicationMetadata {
         trigger_turn: bool,
@@ -5947,20 +5278,9 @@ pub struct CompactionTurnRange {
     pub turn_id: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum CompactionMode {
-    Full,
-    Incremental,
-    Rebase,
-    Reuse,
-    Custom,
-    Remote,
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
 pub struct CompactionOperation {
-    pub mode: CompactionMode,
     /// The actual dispatch trigger, reason, implementation, phase and strategy.
     pub request: Value,
 }
@@ -5997,11 +5317,12 @@ pub struct CompactionProvenance {
     pub summary_item_ids: Vec<String>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
 pub struct CompactedItem {
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replacement_history: Option<Vec<ResponseItem>>,
+    /// Replacement history carrying exactly one provider-native checkpoint.
+    #[serde(deserialize_with = "deserialize_compaction_replacement")]
+    pub replacement_history: Vec<ResponseItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<CompactionProvenance>,
     /// Monotonic position of this context window within the thread.
@@ -6018,17 +5339,27 @@ pub struct CompactedItem {
     pub window_id: Option<String>,
 }
 
-impl From<CompactedItem> for ResponseItem {
-    fn from(value: CompactedItem) -> Self {
-        ResponseItem::Message {
-            id: None,
-            role: "assistant".to_string(),
-            content: vec![ContentItem::OutputText {
-                text: value.message,
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        }
+fn deserialize_compaction_replacement<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ResponseItem>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let history = Vec::<ResponseItem>::deserialize(deserializer)?;
+    if history.iter().any(|item| matches!(item, ResponseItem::Other)) {
+        return Err(serde::de::Error::custom(
+            "replacement history contains an unknown response item type",
+        ));
+    }
+    let mut checkpoints = history.iter().filter_map(|item| match item {
+        ResponseItem::Compaction { encrypted_content, .. } => Some(encrypted_content),
+        _ => None,
+    });
+    match (checkpoints.next(), checkpoints.next()) {
+        (Some(content), None) if !content.trim().is_empty() => Ok(history),
+        _ => Err(serde::de::Error::custom(
+            "replacement history must contain exactly one nonblank native compaction checkpoint",
+        )),
     }
 }
 
@@ -6048,9 +5379,11 @@ pub type ValidationAttempt = (String, Arc<String>);
 /// history re-establishes full context, so resume/fork replay can recover the
 /// latest durable baseline.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
 pub struct TurnContextItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_native_cwd")]
     pub cwd: AbsolutePathBuf,
     /// Effective workspace roots used to materialize symbolic
     /// `:workspace_roots` filesystem permissions in `permission_profile`.
@@ -6061,13 +5394,10 @@ pub struct TurnContextItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
     pub approval_policy: AskForApproval,
-    pub sandbox_policy: SandboxPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_profile: Option<PermissionProfile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<TurnContextNetworkItem>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_system_sandbox_policy: Option<FileSystemSandboxPolicy>,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comp_hash: Option<String>,
@@ -6079,13 +5409,6 @@ pub struct TurnContextItem {
     )]
     #[ts(optional)]
     pub personality: Option<Option<Personality>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collaboration_mode: Option<CollaborationMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multi_agent_version: Option<MultiAgentVersion>,
-    /// Effective model-visible mode used as the durable context-diff baseline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multi_agent_mode: Option<MultiAgentMode>,
     /// Authoritative validation policy. Legacy contexts inherit configured defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_mode: Option<crate::validation::ValidationMode>,
@@ -6108,25 +5431,6 @@ pub struct TurnContextItem {
     /// reconstructed as an unknown baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_provenance: Option<TurnContextProvenance>,
-}
-
-impl TurnContextItem {
-    pub fn permission_profile(&self) -> PermissionProfile {
-        self.permission_profile.clone().unwrap_or_else(|| {
-            let file_system_sandbox_policy =
-                self.file_system_sandbox_policy.clone().unwrap_or_else(|| {
-                    FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(
-                        &self.sandbox_policy,
-                        self.cwd.as_path(),
-                    )
-                });
-            PermissionProfile::from_runtime_permissions_with_enforcement(
-                SandboxEnforcement::from_legacy_sandbox_policy(&self.sandbox_policy),
-                &file_system_sandbox_policy,
-                NetworkSandboxPolicy::from(&self.sandbox_policy),
-            )
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -6222,45 +5526,6 @@ impl RolloutItem {
 }
 
 pub const CURRENT_ROLLOUT_FORMAT_VERSION: u32 = 1;
-/// Disk-only typed format. Legacy records and detached references still use v1.
-pub const TYPED_ROLLOUT_FORMAT_VERSION: u32 = 2;
-
-mod rollout_v2;
-
-/// Project a validated typed disk record into the v1 logical JSON shape.
-/// Source readers retain the physical bytes and version separately.
-pub fn normalize_rollout_v2(mut value: Value) -> serde_json::Result<Value> {
-    use serde::de::Error as _;
-    rollout_v2::read_value(value.clone())?;
-    value["format_version"] = CURRENT_ROLLOUT_FORMAT_VERSION.into();
-    if value.get("type").and_then(Value::as_str) == Some("session_meta") {
-        return Ok(value);
-    }
-    // Work on the wire object after validation. A typed serialize roundtrip
-    // could omit valid persisted fields or expand the stdout alias.
-    let root = value.as_object_mut().ok_or_else(|| serde_json::Error::custom("typed rollout envelope is not an object"))?;
-    let frame = root.remove("typed").and_then(|value| match value {
-        Value::Object(fields) => fields.into_iter().next(),
-        _ => None,
-    }).ok_or_else(|| serde_json::Error::custom("typed rollout body is missing"))?;
-    let (tag, mut payload) = frame;
-    if tag == "command_completed" {
-        let event = payload.as_object_mut().ok_or_else(|| serde_json::Error::custom("typed command event is not an object"))?;
-        let alias = event.remove("stdout_from_aggregate").and_then(|value| value.as_bool()) == Some(true);
-        let command = event.get_mut("item").and_then(Value::as_object_mut)
-            .ok_or_else(|| serde_json::Error::custom("typed rollout command projection missing item"))?;
-        command.insert("type".into(), "CommandExecution".into());
-        if alias {
-            command.insert("stdout_from_aggregated_output".into(), true.into());
-        }
-        event.entry("completed_at_ms".to_owned()).or_insert_with(|| 0.into());
-        event.insert("type".into(), "item_completed".into());
-    } else {
-        payload["type"] = tag.into();
-    }
-    root.insert("payload".into(), payload);
-    Ok(value)
-}
 
 #[derive(Clone)]
 pub struct RolloutLine {
@@ -6319,34 +5584,7 @@ impl RolloutLine {
         Self::decode_json_value(value)
     }
 
-    /// Bounded classifier for the native typed envelope. A match still
-    /// requires full validation and an admitted v2 session marker.
-    pub fn is_typed_json_prefix(line: &str) -> bool {
-        rollout_v2::has_typed_prefix(line)
-    }
-
-    /// Try streaming the writer's typed disk envelope without a JSON value tree.
-    /// Other lines still use the compatibility decoder.
-    pub fn try_decode_typed_json(line: &str) -> Option<serde_json::Result<Self>> {
-        rollout_v2::has_typed_prefix(line).then(|| rollout_v2::read_str(line))
-    }
-
-    /// Write an inline response in the typed disk format, if it has a typed
-    /// representation. Does not write a record terminator.
-    pub fn write_typed_response_json(
-        writer: impl std::io::Write,
-        timestamp: &str,
-        item: &ResponseItem,
-    ) -> serde_json::Result<bool> {
-        rollout_v2::write_response(writer, timestamp, item)
-    }
-
     fn decode_json_value<E: serde::de::Error>(mut value: Value) -> Result<Self, E> {
-        if value.get("format_version").and_then(Value::as_u64)
-            == Some(u64::from(TYPED_ROLLOUT_FORMAT_VERSION))
-        {
-            return rollout_v2::read_value(value).map_err(E::custom);
-        }
         let fields = value
             .as_object_mut()
             .ok_or_else(|| E::custom("rollout line must be an object"))?;
@@ -6356,39 +5594,33 @@ impl RolloutLine {
         let timestamp = serde_json::from_value(timestamp).map_err(E::custom)?;
         let version = fields
             .remove("format_version")
-            .map(serde_json::from_value::<u32>)
-            .transpose()
-            .map_err(E::custom)?
-            .unwrap_or(0);
+            .ok_or_else(|| E::missing_field("format_version"))?;
+        let version = serde_json::from_value::<u32>(version).map_err(E::custom)?;
+        if version != CURRENT_ROLLOUT_FORMAT_VERSION {
+            return Err(E::custom(format!(
+                "unsupported rollout format version {version}; this build supports version {CURRENT_ROLLOUT_FORMAT_VERSION}"
+            )));
+        }
 
-        match version {
-            0 => migrate_rollout_v0(fields).map_err(E::custom)?,
-            CURRENT_ROLLOUT_FORMAT_VERSION => {
-                reject_v0_fields_in_current_rollout(fields).map_err(E::custom)?;
-                if let Some(item) = fields.get_mut("payload")
-                    .and_then(Value::as_object_mut)
-                    .filter(|payload| payload.get("type").and_then(Value::as_str) == Some("item_completed"))
-                    .and_then(|payload| payload.get_mut("item"))
-                    .and_then(Value::as_object_mut)
-                    && let Some(alias) = item.remove("stdout_from_aggregated_output")
-                {
-                    if alias != Value::Bool(true)
-                        || item.get("type").and_then(Value::as_str) != Some("CommandExecution")
-                        || item.contains_key("stdout")
-                    {
-                        return Err(E::custom("invalid command stdout alias"));
-                    }
-                    let output = item.get("aggregated_output").and_then(Value::as_str)
-                        .ok_or_else(|| E::custom("missing command stdout alias target"))?;
-                    item.insert("stdout".into(), Value::String(output.to_owned()));
-                }
-                migrate_v1_collab_agent_completion(fields).map_err(E::custom)?;
+        if let Some(item) = fields
+            .get_mut("payload")
+            .and_then(Value::as_object_mut)
+            .filter(|payload| payload.get("type").and_then(Value::as_str) == Some("item_completed"))
+            .and_then(|payload| payload.get_mut("item"))
+            .and_then(Value::as_object_mut)
+            && let Some(alias) = item.remove("stdout_from_aggregated_output")
+        {
+            if alias != Value::Bool(true)
+                || item.get("type").and_then(Value::as_str) != Some("CommandExecution")
+                || item.contains_key("stdout")
+            {
+                return Err(E::custom("invalid command stdout alias"));
             }
-            _ => {
-                return Err(E::custom(format!(
-                    "unsupported rollout format version {version}; this build supports version {CURRENT_ROLLOUT_FORMAT_VERSION}"
-                )));
-            }
+            let output = item
+                .get("aggregated_output")
+                .and_then(Value::as_str)
+                .ok_or_else(|| E::custom("missing command stdout alias target"))?;
+            item.insert("stdout".into(), Value::String(output.to_owned()));
         }
 
         let item = serde_json::from_value(Value::Object(std::mem::take(fields)))
@@ -6396,179 +5628,6 @@ impl RolloutLine {
         Ok(Self { timestamp, item })
     }
 }
-
-// Paginated v1 rollouts stored the retired terminal wrapper in
-// item_completed. Normalize its lifecycle status, but carry the archived
-// payload on the item so forks and snapshots can serialize it independently.
-fn migrate_v1_collab_agent_completion(
-    fields: &mut serde_json::Map<String, Value>,
-) -> Result<(), String> {
-    if fields.get("type").and_then(Value::as_str) != Some("event_msg") {
-        return Ok(());
-    }
-    let Some(item) = fields
-        .get_mut("payload")
-        .and_then(Value::as_object_mut)
-        .filter(|payload| payload.get("type").and_then(Value::as_str) == Some("item_completed"))
-        .and_then(|payload| payload.get_mut("item"))
-        .and_then(Value::as_object_mut)
-        .filter(|item| item.get("type").and_then(Value::as_str) == Some("CollabAgentToolCall"))
-    else {
-        return Ok(());
-    };
-    let Some(states) = item.get_mut("agents_states").and_then(Value::as_object_mut) else {
-        return Ok(());
-    };
-
-    let mut historical_completions = serde_json::Map::new();
-    for (thread_id, state) in states {
-        let Some(historical) = state
-            .as_object()
-            .filter(|fields| fields.len() == 1)
-            .and_then(|fields| fields.get("terminal_with_completion"))
-        else {
-            continue;
-        };
-        let Ok(completion) = HistoricalAgentCompletion::deserialize(historical) else {
-            // Keep the original unknown-variant error for unsupported wrapper
-            // contents; the rollout reader treats it as fatal, not a skipped row.
-            continue;
-        };
-        let status = serde_json::to_value(completion.execution_status())
-            .map_err(|error| error.to_string())?;
-        historical_completions.insert(thread_id.clone(), historical.clone());
-        *state = status;
-    }
-
-    if !historical_completions.is_empty() {
-        if item.contains_key("historical_agent_completions") {
-            return Err("v1 collaboration item mixes original and normalized completion data".into());
-        }
-        item.insert(
-            "historical_agent_completions".into(),
-            Value::Object(historical_completions),
-        );
-    }
-    Ok(())
-}
-
-fn migrate_rollout_v0(fields: &mut serde_json::Map<String, Value>) -> Result<(), String> {
-    let item_type = fields
-        .get("type")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let Some(payload) = fields.get_mut("payload").and_then(Value::as_object_mut) else {
-        return Ok(());
-    };
-    match item_type.as_deref() {
-        Some("session_meta") => {
-            if !payload.contains_key("session_id") {
-                let thread_id = payload
-                    .get("id")
-                    .cloned()
-                    .ok_or_else(|| "v0 session metadata is missing id".to_string())?;
-                payload.insert("session_id".to_string(), thread_id);
-            }
-            if let Some(agent_type) = payload.remove("agent_type") {
-                payload
-                    .entry("agent_role".to_string())
-                    .or_insert(agent_type);
-            }
-        }
-        Some("turn_context") => {
-            payload.remove("summary");
-            if let Some(policy) = payload.get_mut("approval_policy").and_then(Value::as_object_mut)
-                && policy.len() == 1
-                && let Some(reject) = policy.get("reject")
-            {
-                // The historical policy encoded what to reject. Granular
-                // encodes what to allow, including the old optional fields.
-                #[derive(Deserialize)]
-                struct V0RejectPolicy {
-                    sandbox_approval: bool,
-                    rules: bool,
-                    #[serde(default)]
-                    skill_approval: bool,
-                    #[serde(default)]
-                    request_permissions: bool,
-                    mcp_elicitations: bool,
-                }
-                let reject: V0RejectPolicy = serde_json::from_value(reject.clone())
-                    .map_err(|err| format!("invalid v0 reject approval policy: {err}"))?;
-                let granular = GranularApprovalConfig {
-                    sandbox_approval: !reject.sandbox_approval,
-                    rules: !reject.rules,
-                    skill_approval: !reject.skill_approval,
-                    request_permissions: !reject.request_permissions,
-                    mcp_elicitations: !reject.mcp_elicitations,
-                };
-                let granular = serde_json::to_value(granular).map_err(|err| err.to_string())?;
-                policy.remove("reject");
-                policy.insert("granular".to_string(), granular);
-            }
-        }
-        Some("event_msg")
-            if payload.get("type").and_then(Value::as_str) == Some("entered_review_mode") =>
-        {
-            // The original review event stored an already-resolved prompt,
-            // not a branch/commit target. Preserve it as recorded instructions.
-            if !payload.contains_key("target")
-                && let Some(instructions) = payload.get("prompt").and_then(Value::as_str)
-            {
-                let target = serde_json::to_value(ReviewTarget::Custom {
-                    instructions: instructions.to_owned(),
-                })
-                .map_err(|err| err.to_string())?;
-                payload.insert("target".to_string(), target);
-                payload.remove("prompt");
-            }
-        }
-        Some("event_msg")
-            if payload.get("type").and_then(Value::as_str) == Some("collab_agent_spawn_end") =>
-        {
-            // Missing historical evidence is unavailable, not a model/effort
-            // selection. Keep recorded values, including custom effort names.
-            payload.entry("model".to_string()).or_insert(Value::Null);
-            payload
-                .entry("reasoning_effort".to_string())
-                .or_insert(Value::Null);
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn reject_v0_fields_in_current_rollout(
-    fields: &serde_json::Map<String, Value>,
-) -> Result<(), String> {
-    let item_type = fields.get("type").and_then(Value::as_str);
-    let payload = fields.get("payload").and_then(Value::as_object);
-    if item_type == Some("event_msg")
-        && let Some(payload) = payload
-        && matches!(
-            payload.get("type").and_then(Value::as_str),
-            Some("collab_agent_spawn_begin" | "collab_agent_spawn_end")
-        )
-    {
-        for field in ["model", "reasoning_effort"] {
-            if !payload.contains_key(field) {
-                return Err(format!("missing field `{field}`"));
-            }
-        }
-    }
-    if item_type == Some("turn_context")
-        && payload.is_some_and(|value| value.contains_key("summary"))
-    {
-        return Err("rollout format version 1 does not accept turn_context.summary".to_string());
-    }
-    if item_type == Some("session_meta")
-        && payload.is_some_and(|value| value.contains_key("agent_type"))
-    {
-        return Err("rollout format version 1 does not accept session_meta.agent_type".to_string());
-    }
-    Ok(())
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, JsonSchema, TS)]
 pub struct GitInfo {
     /// Current commit hash (SHA)
@@ -6683,98 +5742,6 @@ pub enum ExecCommandStatus {
     Declined,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct ExecCommandBeginEvent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub environment: Option<crate::items::EnvironmentProvenance>,
-    /// Identifier so this can be paired with the ExecCommandEnd event.
-    pub call_id: String,
-    /// Identifier for the underlying PTY process (when available).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub process_id: Option<String>,
-    /// Turn ID that this command belongs to.
-    pub turn_id: String,
-    #[serde(default)]
-    pub started_at_ms: i64,
-    /// The command to be executed.
-    pub command: Vec<String>,
-    /// The command's working directory if not the default cwd for the agent.
-    pub cwd: PathUri,
-    pub parsed_cmd: Vec<ParsedCommand>,
-    /// Where the command originated. Defaults to Agent for backward compatibility.
-    #[serde(default)]
-    pub source: ExecCommandSource,
-    /// Raw input sent to a unified exec session (if this is an interaction event).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub interaction_input: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct ExecCommandEndEvent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub environment: Option<crate::items::EnvironmentProvenance>,
-    /// Identifier for the ExecCommandBegin that finished.
-    pub call_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub output_metadata: Option<crate::items::CommandExecutionOutputMetadata>,
-    /// Identifier for the underlying PTY process (when available).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub process_id: Option<String>,
-    /// Turn ID that this command belongs to.
-    pub turn_id: String,
-    #[serde(default)]
-    pub completed_at_ms: i64,
-    /// The command that was executed.
-    pub command: Vec<String>,
-    /// The command's working directory if not the default cwd for the agent.
-    pub cwd: PathUri,
-    pub parsed_cmd: Vec<ParsedCommand>,
-    /// Where the command originated. Defaults to Agent for backward compatibility.
-    #[serde(default)]
-    pub source: ExecCommandSource,
-    /// Raw input sent to a unified exec session (if this is an interaction event).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub interaction_input: Option<String>,
-
-    /// Captured stdout
-    pub stdout: String,
-    /// Captured stderr
-    pub stderr: String,
-    /// Captured aggregated output
-    #[serde(default)]
-    pub aggregated_output: String,
-    /// The observed command exit code; null when the platform did not supply one.
-    pub exit_code: Option<i32>,
-    /// The duration of the command execution.
-    #[ts(type = "{ secs: number, nanos: number }")]
-    pub duration: Duration,
-    /// Formatted output from the command, as seen by the model.
-    pub formatted_output: String,
-    /// Completion status for this command execution.
-    pub status: ExecCommandStatus,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct ViewImageToolCallEvent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub environment: Option<crate::items::EnvironmentProvenance>,
-    /// Identifier for the originating tool call.
-    pub call_id: String,
-    /// Filesystem path resolved for the selected environment.
-    ///
-    /// This core event is not exposed directly in the app-server API. App-server
-    /// converts the path to `LegacyAppPathString` when building its public item.
-    pub path: PathUri,
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecOutputStream {
@@ -6835,52 +5802,11 @@ pub struct StreamErrorEvent {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct PatchApplyBeginEvent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub environment: Option<crate::items::EnvironmentProvenance>,
-    /// Identifier so this can be paired with the PatchApplyEnd event.
-    pub call_id: String,
-    /// Turn ID that this patch belongs to.
-    /// Uses `#[serde(default)]` for backwards compatibility.
-    #[serde(default)]
-    pub turn_id: String,
-    /// If true, there was no ApplyPatchApprovalRequest for this patch.
-    pub auto_approved: bool,
-    /// The changes to be applied.
-    pub changes: HashMap<PathBuf, FileChange>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct PatchApplyUpdatedEvent {
     /// Identifier for the originating `apply_patch` tool call.
     pub call_id: String,
-    /// Structured file changes parsed from the model-generated patch input so far.
+    /// Preview of the parsed patch input, not a report of committed changes.
     pub changes: HashMap<PathBuf, FileChange>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct PatchApplyEndEvent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub environment: Option<crate::items::EnvironmentProvenance>,
-    /// Identifier for the PatchApplyBegin that finished.
-    pub call_id: String,
-    /// Turn ID that this patch belongs to.
-    /// Uses `#[serde(default)]` for backwards compatibility.
-    #[serde(default)]
-    pub turn_id: String,
-    /// Captured stdout (summary printed by apply_patch).
-    pub stdout: String,
-    /// Captured stderr (parser errors, IO failures, etc.).
-    pub stderr: String,
-    /// Whether the patch was applied successfully.
-    pub success: bool,
-    /// The changes that were applied (mirrors PatchApplyBeginEvent::changes).
-    #[serde(default)]
-    pub changes: HashMap<PathBuf, FileChange>,
-    /// Completion status for this patch application.
-    pub status: PatchApplyStatus,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -6923,21 +5849,10 @@ pub struct McpStartupUpdateEvent {
 pub enum McpStartupStatus {
     Starting,
     Ready,
-    Failed {
-        error: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional = nullable)]
-        reason: Option<McpStartupFailureReason>,
-    },
+    Failed { error: String },
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum McpStartupFailureReason {
-    ReauthenticationRequired,
-}
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, Default)]
 pub struct McpStartupCompleteEvent {
@@ -6960,32 +5875,8 @@ pub struct McpStartupFailure {
     /// Original diagnostic for this failed attempt. Its status update may use
     /// a user-facing rendering of the same error.
     pub error: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub reason: Option<McpStartupFailureReason>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum McpAuthStatus {
-    Unsupported,
-    NotLoggedIn,
-    BearerToken,
-    OAuth,
-}
-
-impl fmt::Display for McpAuthStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self {
-            McpAuthStatus::Unsupported => "Unsupported",
-            McpAuthStatus::NotLoggedIn => "Not logged in",
-            McpAuthStatus::BearerToken => "Bearer token",
-            McpAuthStatus::OAuth => "OAuth",
-        };
-        f.write_str(text)
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
@@ -7137,7 +6028,7 @@ pub struct SessionConfiguredEvent {
     pub initial_messages: Option<Vec<EventMsg>>,
 
 
-    /// Path in which the rollout is stored. Can be `None` for ephemeral threads
+    /// Path of the local rollout, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rollout_path: Option<PathBuf>,
 }
@@ -7162,11 +6053,7 @@ impl<'de> Deserialize<'de> for SessionConfiguredEvent {
             model_provider_id: String,
             service_tier: Option<String>,
             approval_policy: AskForApproval,
-            // `SessionConfiguredEvent` is persisted into rollout history. Older
-            // rollouts only have `sandbox_policy`, so accept it on deserialize
-            // and immediately project it into the canonical `permission_profile`.
-            sandbox_policy: Option<SandboxPolicy>,
-            permission_profile: Option<PermissionProfile>,
+            permission_profile: PermissionProfile,
             #[serde(default)]
             active_permission_profile: Option<ActivePermissionProfile>,
             cwd: AbsolutePathBuf,
@@ -7176,16 +6063,7 @@ impl<'de> Deserialize<'de> for SessionConfiguredEvent {
         }
 
         let wire = Wire::deserialize(deserializer)?;
-        let permission_profile = match (wire.permission_profile, wire.sandbox_policy) {
-            (Some(permission_profile), _) => permission_profile,
-            (None, Some(sandbox_policy)) => PermissionProfile::from_legacy_sandbox_policy_for_cwd(
-                &sandbox_policy,
-                wire.cwd.as_path(),
-            ),
-            (None, None) => {
-                return Err(serde::de::Error::missing_field("permission_profile"));
-            }
-        };
+        let permission_profile = wire.permission_profile;
 
         Ok(Self {
             session_id: wire.session_id,
@@ -7365,21 +6243,6 @@ pub enum TurnAbortReason {
     SessionShutdown,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct CollabAgentSpawnBeginEvent {
-    /// Identifier for the collab tool call.
-    pub call_id: String,
-    #[serde(default)]
-    pub started_at_ms: i64,
-    /// Thread ID of the sender.
-    pub sender_thread_id: ThreadId,
-    /// Initial prompt sent to the agent. Can be empty to prevent CoT leaking at the
-    /// beginning.
-    pub prompt: String,
-    pub model: Option<String>,
-    pub reasoning_effort: Option<ReasoningEffortConfig>,
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 pub struct CollabAgentRef {
     /// Thread ID of the receiver/new agent.
@@ -7388,7 +6251,7 @@ pub struct CollabAgentRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_nickname: Option<String>,
     /// Optional role (agent_role) assigned to an AgentControl-spawned sub-agent.
-    #[serde(default, alias = "agent_type", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_role: Option<String>,
 }
 
@@ -7400,74 +6263,9 @@ pub struct CollabAgentStatusEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_nickname: Option<String>,
     /// Optional role (agent_role) assigned to an AgentControl-spawned sub-agent.
-    #[serde(default, alias = "agent_type", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_role: Option<String>,
     /// Last known status of the agent.
-    pub status: AgentStatus,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct CollabAgentSpawnEndEvent {
-    /// Identifier for the collab tool call.
-    pub call_id: String,
-    #[serde(default)]
-    pub completed_at_ms: i64,
-    /// Thread ID of the sender.
-    pub sender_thread_id: ThreadId,
-    /// Thread ID of the newly spawned agent, if it was created.
-    pub new_thread_id: Option<ThreadId>,
-    /// Optional nickname assigned to the new agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_agent_nickname: Option<String>,
-    /// Optional role assigned to the new agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_agent_role: Option<String>,
-    /// Initial prompt sent to the agent. Can be empty to prevent CoT leaking at the
-    /// beginning.
-    pub prompt: String,
-    /// Effective model used by the spawned agent after inheritance and role overrides.
-    pub model: Option<String>,
-    /// Effective reasoning effort used by the spawned agent after inheritance and role overrides.
-    pub reasoning_effort: Option<ReasoningEffortConfig>,
-    /// Last known status of the new agent reported to the sender agent.
-    pub status: AgentStatus,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct CollabAgentInteractionBeginEvent {
-    /// Identifier for the collab tool call.
-    pub call_id: String,
-    #[serde(default)]
-    pub started_at_ms: i64,
-    /// Thread ID of the sender.
-    pub sender_thread_id: ThreadId,
-    /// Thread ID of the receiver.
-    pub receiver_thread_id: ThreadId,
-    /// Prompt sent from the sender to the receiver. Can be empty to prevent CoT
-    /// leaking at the beginning.
-    pub prompt: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct CollabAgentInteractionEndEvent {
-    /// Identifier for the collab tool call.
-    pub call_id: String,
-    #[serde(default)]
-    pub completed_at_ms: i64,
-    /// Thread ID of the sender.
-    pub sender_thread_id: ThreadId,
-    /// Thread ID of the receiver.
-    pub receiver_thread_id: ThreadId,
-    /// Optional nickname assigned to the receiver agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receiver_agent_nickname: Option<String>,
-    /// Optional role assigned to the receiver agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receiver_agent_role: Option<String>,
-    /// Prompt sent from the sender to the receiver. Can be empty to prevent CoT
-    /// leaking at the beginning.
-    pub prompt: String,
-    /// Last known status of the receiver agent reported to the sender agent.
     pub status: AgentStatus,
 }
 
@@ -7478,119 +6276,5 @@ pub enum SubAgentActivityKind {
     Started,
     Interacted,
     Interrupted,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-pub struct SubAgentActivityEvent {
-    pub event_id: String,
-    #[serde(default)]
-    pub occurred_at_ms: i64,
-    /// Thread ID of the affected sub-agent.
-    pub agent_thread_id: ThreadId,
-    /// Canonical v2 path of the affected sub-agent.
-    pub agent_path: AgentPath,
-    pub kind: SubAgentActivityKind,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct CollabWaitingBeginEvent {
-    #[serde(default)]
-    pub started_at_ms: i64,
-    /// Thread ID of the sender.
-    pub sender_thread_id: ThreadId,
-    /// Thread ID of the receivers.
-    pub receiver_thread_ids: Vec<ThreadId>,
-    /// Optional nicknames/roles for receivers.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub receiver_agents: Vec<CollabAgentRef>,
-    /// ID of the waiting call.
-    pub call_id: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct CollabWaitingEndEvent {
-    /// Thread ID of the sender.
-    pub sender_thread_id: ThreadId,
-    /// ID of the waiting call.
-    pub call_id: String,
-    #[serde(default)]
-    pub completed_at_ms: i64,
-    /// Optional receiver metadata paired with final statuses.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub agent_statuses: Vec<CollabAgentStatusEntry>,
-    /// Last known status of the receiver agents reported to the sender agent.
-    pub statuses: HashMap<ThreadId, AgentStatus>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct CollabCloseBeginEvent {
-    /// Identifier for the collab tool call.
-    pub call_id: String,
-    #[serde(default)]
-    pub started_at_ms: i64,
-    /// Thread ID of the sender.
-    pub sender_thread_id: ThreadId,
-    /// Thread ID of the receiver.
-    pub receiver_thread_id: ThreadId,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct CollabCloseEndEvent {
-    /// Identifier for the collab tool call.
-    pub call_id: String,
-    #[serde(default)]
-    pub completed_at_ms: i64,
-    /// Thread ID of the sender.
-    pub sender_thread_id: ThreadId,
-    /// Thread ID of the receiver.
-    pub receiver_thread_id: ThreadId,
-    /// Optional nickname assigned to the receiver agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receiver_agent_nickname: Option<String>,
-    /// Optional role assigned to the receiver agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receiver_agent_role: Option<String>,
-    /// Last known status of the receiver agent reported to the sender agent before
-    /// the close.
-    pub status: AgentStatus,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct CollabResumeBeginEvent {
-    /// Identifier for the collab tool call.
-    pub call_id: String,
-    #[serde(default)]
-    pub started_at_ms: i64,
-    /// Thread ID of the sender.
-    pub sender_thread_id: ThreadId,
-    /// Thread ID of the receiver.
-    pub receiver_thread_id: ThreadId,
-    /// Optional nickname assigned to the receiver agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receiver_agent_nickname: Option<String>,
-    /// Optional role assigned to the receiver agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receiver_agent_role: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct CollabResumeEndEvent {
-    /// Identifier for the collab tool call.
-    pub call_id: String,
-    #[serde(default)]
-    pub completed_at_ms: i64,
-    /// Thread ID of the sender.
-    pub sender_thread_id: ThreadId,
-    /// Thread ID of the receiver.
-    pub receiver_thread_id: ThreadId,
-    /// Optional nickname assigned to the receiver agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receiver_agent_nickname: Option<String>,
-    /// Optional role assigned to the receiver agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receiver_agent_role: Option<String>,
-    /// Last known status of the receiver agent reported to the sender agent after
-    /// resume.
-    pub status: AgentStatus,
 }
 

@@ -1,55 +1,42 @@
-use codex_exec_server::ShellInfo;
-use codex_shell_command::shell_detect::DetectedShell;
+use codex_shell_command::shell_detect::PWSH_NAME;
+use codex_shell_command::shell_detect::resolve_pwsh;
 use serde::Deserialize;
 use serde::Serialize;
 use std::path::PathBuf;
-
-pub use codex_shell_command::shell_detect::ShellType;
+use tokio_util::task::TaskTracker;
 
 type LocalShellResolution = futures::future::Shared<
     futures::future::BoxFuture<'static, Result<std::sync::Arc<Shell>, std::sync::Arc<String>>>,
 >;
 
-/// Session-owned, demand-driven host discovery. Remote metadata does not need
-/// this resolver, and concurrent local consumers share the same resolution.
+/// Session-owned, demand-driven PowerShell discovery shared by local consumers.
 #[derive(Clone, Default)]
 pub(crate) struct LocalShell {
     resolution: std::sync::Arc<std::sync::OnceLock<LocalShellResolution>>,
-    explicit: Option<Shell>,
 }
 
 impl LocalShell {
-    pub(crate) fn new(explicit: Option<Shell>) -> Self {
-        Self {
-            explicit,
-            ..Self::default()
-        }
-    }
-
-    pub(crate) async fn resolve(&self) -> anyhow::Result<std::sync::Arc<Shell>> {
+    pub(crate) async fn resolve(&self, tasks: &TaskTracker) -> anyhow::Result<std::sync::Arc<Shell>> {
         use futures::FutureExt;
         self.resolution
             .get_or_init(|| {
-                let explicit = self.explicit.clone();
                 // Keep the initializing future, not just its result: abandoning one
                 // waiter must not restart a still-running blocking discovery job.
+                // Track blocking work separately so cancelling the async
+                // resolution cannot let it outlive the owner's shutdown drain.
+                let tasks = tasks.clone();
                 async move {
-                    let shell = match explicit {
-                        Some(shell) => shell,
-                        None => tokio::task::spawn_blocking(default_user_shell)
-                            .await
-                            .map_err(|error| {
-                                std::sync::Arc::new(format!(
-                                    "default shell discovery task failed: {error}"
-                                ))
-                            })?,
-                    };
-                    if shell.shell_type == ShellType::PowerShell {
-                        let executable = shell.shell_path.to_string_lossy().into_owned();
-                        drop(tokio::task::spawn_blocking(move || {
-                            codex_shell_command::prewarm_powershell_parser(&executable);
-                        }));
-                    }
+                    let shell_path = tasks.spawn_blocking(resolve_pwsh)
+                        .await
+                        .map_err(|error| {
+                            std::sync::Arc::new(format!("PowerShell 7 discovery task failed: {error}"))
+                        })?
+                        .map_err(|error| std::sync::Arc::new(error.to_string()))?;
+                    let executable = shell_path.to_string_lossy().into_owned();
+                    drop(tasks.spawn_blocking(move || {
+                        codex_shell_command::prewarm_powershell_parser(&executable);
+                    }));
+                    let shell = Shell { shell_path };
                     Ok(std::sync::Arc::new(shell))
                 }
                 .boxed()
@@ -60,32 +47,10 @@ impl LocalShell {
             .map_err(|error| anyhow::anyhow!("{error}"))
     }
 
-    pub(crate) fn explicit(&self) -> Option<&Shell> {
-        self.explicit.as_ref()
-    }
-}
-
-impl From<Shell> for LocalShell {
-    fn from(shell: Shell) -> Self {
-        std::sync::Arc::new(shell).into()
-    }
-}
-
-impl From<std::sync::Arc<Shell>> for LocalShell {
-    fn from(shell: std::sync::Arc<Shell>) -> Self {
-        use futures::FutureExt;
-        Self {
-            resolution: std::sync::Arc::new(std::sync::OnceLock::from(
-                futures::future::ready(Ok(shell)).boxed().shared(),
-            )),
-            explicit: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Shell {
-    pub(crate) shell_type: ShellType,
     pub(crate) shell_path: PathBuf,
 }
 
@@ -104,7 +69,7 @@ pub(crate) fn resolve_use_login_shell(
 
 impl Shell {
     pub fn name(&self) -> &'static str {
-        self.shell_type.name()
+        PWSH_NAME
     }
 
     /// Takes a string of shell and returns the full list of command args to
@@ -114,86 +79,14 @@ impl Shell {
         command: &str,
         use_login_shell: bool,
     ) -> anyhow::Result<Vec<String>> {
-        match self.shell_type {
-            ShellType::Zsh | ShellType::Bash | ShellType::Sh => {
-                let arg = if use_login_shell { "-lc" } else { "-c" };
-                Ok(vec![
-                    self.shell_path.to_string_lossy().into_owned(),
-                    arg.to_string(),
-                    command.to_string(),
-                ])
-            }
-            ShellType::PowerShell => {
-                let mut args = vec![self.shell_path.to_string_lossy().into_owned()];
-                if !use_login_shell {
-                    args.push("-NoProfile".to_string());
-                }
-
-                args.push("-NonInteractive".to_string());
-                args.push("-Command".to_string());
-                args.push(command.to_string());
-                Ok(args)
-            }
-            ShellType::Cmd => {
-                let mut args = vec![self.shell_path.to_string_lossy().into_owned()];
-                args.push("/d".to_string());
-                args.push("/c".to_string());
-                args.push(command.to_string());
-                Ok(args)
-            }
+        let mut args = vec![self.shell_path.to_string_lossy().into_owned()];
+        if !use_login_shell {
+            args.push("-NoProfile".to_string());
         }
+        args.push("-NonInteractive".to_string());
+        args.push("-Command".to_string());
+        args.push(command.to_string());
+        Ok(args)
     }
+
 }
-
-impl From<DetectedShell> for Shell {
-    fn from(detected: DetectedShell) -> Self {
-        Self {
-            shell_type: detected.shell_type,
-            shell_path: detected.shell_path,
-        }
-    }
-}
-
-impl Shell {
-    pub(crate) fn from_environment_shell_info(shell_info: ShellInfo) -> anyhow::Result<Self> {
-        let shell_type = ShellType::from_name(&shell_info.name)
-            .ok_or_else(|| anyhow::anyhow!("unknown environment shell `{}`", shell_info.name))?;
-
-        Ok(Self {
-            shell_type,
-            shell_path: PathBuf::from(shell_info.path),
-        })
-    }
-}
-
-pub fn get_shell_by_model_provided_path(shell_path: &PathBuf) -> anyhow::Result<Shell> {
-    // An explicit local path is not permission to silently choose another
-    // shell. Remote overrides are consumed by the environment owner before
-    // this local resolver is called.
-    if shell_path.is_absolute() || shell_path.components().count() > 1 {
-        let metadata = std::fs::metadata(shell_path).map_err(|error| {
-            anyhow::anyhow!(
-                "process not started: stage=shell_metadata shell={}: {error}",
-                shell_path.display()
-            )
-        })?;
-        if !metadata.is_file() {
-            anyhow::bail!(
-                "process not started: stage=shell_metadata shell={} is not a file",
-                shell_path.display()
-            );
-        }
-    }
-    codex_shell_command::shell_detect::get_shell_by_model_provided_path(shell_path)
-        .map(Into::into)
-        .ok_or_else(|| anyhow::anyhow!("unsupported Windows shell `{}`", shell_path.display()))
-}
-
-pub fn get_shell(shell_type: ShellType, path: Option<&PathBuf>) -> Option<Shell> {
-    codex_shell_command::shell_detect::get_shell(shell_type, path).map(Into::into)
-}
-
-pub fn default_user_shell() -> Shell {
-    codex_shell_command::shell_detect::default_user_shell().into()
-}
-

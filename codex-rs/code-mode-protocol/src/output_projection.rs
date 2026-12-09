@@ -61,7 +61,6 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
             tool.name.as_str(),
             "mcp_resources"
                 | "list_mcp_resources"
-                | "list_mcp_resource_templates"
                 | "read_mcp_resource"
         )
         && let Some(preview) = raw.get("mcp_resource_preview").and_then(Value::as_object)
@@ -96,9 +95,7 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
         // namespaced ones; other plain tools stay unprojected.
         let mut projected = capsule.or_else(|| {
             // Do not introduce a new recipe for arbitrary flattened tool names.
-            (matches!(tool.name.as_str(),
-                "get_agent_task" | "agents__get_agent_task" | "agent_tasks__get_agent_task")
-                && first_attempt_history_is_redundant(raw.as_object()?))
+            (task_read && first_attempt_history_is_redundant(raw.as_object()?))
                 .then(|| raw.clone())
         })?;
         if let Some(object) = projected.as_object_mut() {
@@ -2286,13 +2283,12 @@ fn compact_completion_proof_references(
 /// report or occurrence is removed, and the native JavaScript result is unchanged.
 fn grouped_findings_without_repeated_evidence(tool: &ToolName, raw: &Value) -> Option<Value> {
     let tool_matches = match tool.namespace.as_deref() {
-        Some("agents" | "agent_communication" | "agent_tasks") => {
+        Some("agents") => {
             matches!(tool.name.as_str(), "group_agent_findings" | "agent_task")
         }
         None => matches!(
             tool.name.as_str(),
             "group_agent_findings" | "agent_task" | "agents__agent_task" | "agents__group_agent_findings"
-                | "agent_tasks__agent_task" | "agent_tasks__group_agent_findings"
         ),
         _ => false,
     };

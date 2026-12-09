@@ -290,17 +290,6 @@ pub(crate) fn push_xml_escaped_text(rendered: &mut String, value: &str) {
     }
 }
 
-pub(crate) fn push_xml_escaped_attribute(rendered: &mut String, value: &str) {
-    for part in value.split_inclusive('"') {
-        if let Some(text) = part.strip_suffix('"') {
-            push_xml_escaped_text(rendered, text);
-            rendered.push_str("&quot;");
-        } else {
-            push_xml_escaped_text(rendered, part);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

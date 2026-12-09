@@ -6,11 +6,9 @@ use crate::elicitation::OutOfBandElicitationLeases;
 use crate::session::Codex;
 use crate::session::SessionSettingsUpdate;
 use crate::session::SteerInputError;
-use codex_exec_server::SelectedCapabilityRootsStatus;
 use codex_features::Feature;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ThreadId;
-use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::WindowsSandboxLevel;
@@ -18,7 +16,6 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::ActivePermissionProfile;
-use codex_protocol::models::ContentItem;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
@@ -26,24 +23,18 @@ use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::InterAgentCommunication;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::Submission;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TokenUsageInfo;
-use codex_protocol::protocol::TurnEnvironmentSelection;
-use codex_protocol::protocol::TurnEnvironmentSelections;
 use codex_protocol::protocol::W3cTraceContext;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::StoredThread;
 use codex_thread_store::StoredThreadHistory;
 use codex_thread_store::ThreadMetadataPatch;
-use codex_thread_store::ThreadStoreError;
 use codex_thread_store::ThreadStoreResult;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::LegacyAppPathString;
@@ -60,23 +51,19 @@ use codex_rollout::state_integration::StateDbHandle;
 #[derive(Clone, Debug)]
 pub struct ThreadConfigSnapshot {
     pub model: String,
-    pub model_provider_id: String,
     pub service_tier: Option<String>,
     pub developer_instructions: Option<String>,
     pub approval_policy: AskForApproval,
     pub permission_profile: PermissionProfile,
     pub active_permission_profile: Option<ActivePermissionProfile>,
     pub windows_sandbox_level: WindowsSandboxLevel,
-    pub environments: TurnEnvironmentSelections,
+    pub cwd: AbsolutePathBuf,
     pub workspace_roots: Vec<AbsolutePathBuf>,
     pub profile_workspace_roots: Vec<AbsolutePathBuf>,
-    pub ephemeral: bool,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub reasoning_summary: Option<ReasoningSummary>,
     pub personality: Option<Personality>,
-    pub collaboration_mode: CollaborationMode,
     pub session_source: SessionSource,
-    pub history_mode: ThreadHistoryMode,
     pub forked_from_thread_id: Option<ThreadId>,
     pub parent_thread_id: Option<ThreadId>,
     pub thread_source: Option<ThreadSource>,
@@ -90,14 +77,13 @@ pub enum TryStartTurnIfIdleRejectionReason {
     /// Recovered user input or trigger-enabled mailbox work must take
     /// priority over extension-initiated idle work.
     PendingTurnStartWork,
-    /// The thread is in Plan mode, where automatic idle work must not start a
-    /// new model turn.
-    PlanMode,
     /// Another turn or task is active, or the idle reservation was lost before
     /// the automatic turn could start.
     Busy,
     /// The session already holds the maximum pending input item or byte budget.
     PendingInputLimitExceeded,
+    /// Verified model metadata was unavailable before dispatch.
+    ModelCatalogUnavailable,
 }
 
 /// A start observer timed out without settling or cancelling the terminal owner.
@@ -162,29 +148,17 @@ impl TryStartTurnIfIdleError {
 
 impl ThreadConfigSnapshot {
     pub fn cwd(&self) -> &AbsolutePathBuf {
-        &self.environments.legacy_fallback_cwd
-    }
-
-    pub fn environment_selections(&self) -> &[TurnEnvironmentSelection] {
-        &self.environments.environments
-    }
-
-    pub fn sandbox_policy(&self) -> SandboxPolicy {
-        codex_sandboxing::compatibility_sandbox_policy_for_permission_profile(
-            &self.permission_profile,
-            self.cwd().as_path(),
-        )
+        &self.cwd
     }
 }
 
 /// Thread settings overrides that app-server validates before starting a turn.
 #[derive(Clone, Default)]
 pub struct CodexThreadSettingsOverrides {
-    pub environments: Option<TurnEnvironmentSelections>,
+    pub cwd: Option<AbsolutePathBuf>,
     pub workspace_roots: Option<Vec<AbsolutePathBuf>>,
     pub profile_workspace_roots: Option<Vec<AbsolutePathBuf>>,
     pub approval_policy: Option<AskForApproval>,
-    pub sandbox_policy: Option<SandboxPolicy>,
     pub permission_profile: Option<PermissionProfile>,
     pub active_permission_profile: Option<ActivePermissionProfile>,
     pub windows_sandbox_level: Option<WindowsSandboxLevel>,
@@ -192,7 +166,6 @@ pub struct CodexThreadSettingsOverrides {
     pub effort: Option<Option<ReasoningEffort>>,
     pub summary: Option<ReasoningSummary>,
     pub service_tier: Option<Option<String>>,
-    pub collaboration_mode: Option<CollaborationMode>,
     pub personality: Option<Personality>,
 }
 
@@ -417,19 +390,8 @@ impl CodexThread {
     /// A live writer can prove queued input custody after its persistence
     /// barrier. Unknown/ambiguous history requires the caller's replay fallback.
     pub async fn durable_input_recorded(&self, turn_id: &str) -> ThreadStoreResult<Option<bool>> {
-        let Some(live_thread) = self.codex.session.live_thread() else {
-            return Ok(None);
-        };
+        let live_thread = self.codex.session.live_thread();
         live_thread.durable_input_recorded(turn_id).await
-    }
-
-    pub(crate) async fn fork_history_snapshot(
-        &self,
-    ) -> ThreadStoreResult<Option<Arc<StoredThreadHistory>>> {
-        let Some(live_thread) = self.codex.session.live_thread() else {
-            return Ok(None);
-        };
-        live_thread.fork_history_snapshot().await.map(Some)
     }
 
     /// Terminate the background terminals owned at dispatch, in submission order.
@@ -509,10 +471,10 @@ impl CodexThread {
     }
 
     pub async fn turn_terminal_event(&self, turn_id: &str) -> CodexResult<Option<codex_protocol::protocol::EventMsg>> {
-        match self.codex.session.live_thread() {
-            Some(thread) => thread.terminal_event(turn_id, false).await.map_err(|error| CodexErr::Fatal(error.to_string())),
-            None => Ok(None),
-        }
+        self.codex.session.live_thread()
+            .terminal_event(turn_id, false)
+            .await
+            .map_err(|error| CodexErr::Fatal(error.to_string()))
     }
 
     pub async fn cancel_start_input_receipts(&self, turn_id: &str) -> CodexResult<()> {
@@ -640,8 +602,8 @@ impl CodexThread {
     /// This is the required entry point for extensions that want to launch
     /// model-visible work from `ThreadLifecycleContributor::on_thread_idle`.
     /// Admission requires that no user/client-triggered turn is queued, no
-    /// task is currently active, and the thread is not in Plan mode. Active
-    /// Review tasks are rejected by the active-task check because Review turns
+    /// task is currently active. Active Review tasks are rejected by the
+    /// active-task check because Review turns
     /// are not steerable.
     ///
     /// On rejection, the returned error includes a stable reason and carries
@@ -696,20 +658,18 @@ impl CodexThread {
         &self,
         overrides: CodexThreadSettingsOverrides,
     ) -> ConstraintResult<ThreadConfigSnapshot> {
-        let updates = self.thread_settings_update(overrides).await;
+        let updates = Self::thread_settings_update(overrides);
         self.codex.session.preview_settings(&updates).await
     }
 
-    async fn thread_settings_update(
-        &self,
+    fn thread_settings_update(
         overrides: CodexThreadSettingsOverrides,
     ) -> SessionSettingsUpdate {
         let CodexThreadSettingsOverrides {
-            environments,
+            cwd,
             workspace_roots,
             profile_workspace_roots,
             approval_policy,
-            sandbox_policy,
             permission_profile,
             active_permission_profile,
             windows_sandbox_level,
@@ -717,29 +677,18 @@ impl CodexThread {
             effort,
             summary,
             service_tier,
-            collaboration_mode,
             personality,
         } = overrides;
-        let collaboration_mode = if let Some(collaboration_mode) = collaboration_mode {
-            collaboration_mode
-        } else {
-            self.codex
-                .session
-                .collaboration_mode()
-                .await
-                .with_updates(model, effort, /*developer_instructions*/ None)
-        };
-
         SessionSettingsUpdate {
-            environments,
+            cwd,
             workspace_roots,
             profile_workspace_roots,
             approval_policy,
-            sandbox_policy,
             permission_profile,
             active_permission_profile,
             windows_sandbox_level,
-            collaboration_mode: Some(collaboration_mode),
+            model,
+            reasoning_effort: effort,
             reasoning_summary: summary,
             service_tier,
             personality,
@@ -950,37 +899,6 @@ impl CodexThread {
         self.codex.session.token_usage_info().await
     }
 
-    /// Records a runtime notification with its legacy user-role wire format.
-    /// The role is not authority to steer or supersede pending user input.
-    pub(crate) async fn inject_user_message_without_turn(&self, message: String) {
-        let item = ResponseItem::Message {
-            id: None,
-            role: "user".to_string(),
-            content: vec![ContentItem::InputText { text: message }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        };
-        if let Err(error) = self
-            .codex
-            .session
-            .inject_internal_no_new_turn(vec![item], /*current_turn_context*/ None)
-            .await
-        {
-            tracing::warn!(%error, "failed to deliver session-prefix message");
-            self.codex
-                .session
-                .send_event_raw(codex_protocol::protocol::Event {
-                    id: String::new(),
-                    msg: codex_protocol::protocol::EventMsg::Warning(
-                        codex_protocol::protocol::WarningEvent {
-                            message: format!("Session-prefix message was not delivered: {error}"),
-                        },
-                    ),
-                })
-                .await;
-        }
-    }
-
     /// Record raw Responses API items without starting a new turn.
     pub async fn inject_response_items(&self, mut items: Vec<ResponseItem>) -> CodexResult<()> {
         if items.is_empty() {
@@ -1004,7 +922,7 @@ impl CodexThread {
                 max_items = limit.max_items,
                 max_bytes = limit.max_bytes,
             )))?;
-        let turn_context = self.codex.session.new_default_turn().await;
+        let turn_context = self.codex.session.new_default_turn().await?;
         if self.codex.session.reference_context_item().await.is_none() {
             // This history-only API runs without run_turn, so it owns its initial step.
             let step_context = self
@@ -1076,13 +994,7 @@ impl CodexThread {
         &self,
         include_archived: bool,
     ) -> ThreadStoreResult<StoredThreadHistory> {
-        let live_thread = self
-            .codex
-            .session
-            .live_thread_for_persistence("load history")
-            .map_err(|err| ThreadStoreError::Internal {
-                message: err.to_string(),
-            })?;
+        let live_thread = self.codex.session.live_thread();
         live_thread.load_history(include_archived).await
     }
 
@@ -1091,13 +1003,7 @@ impl CodexThread {
         include_archived: bool,
         include_history: bool,
     ) -> ThreadStoreResult<StoredThread> {
-        let live_thread = self
-            .codex
-            .session
-            .live_thread_for_persistence("read thread")
-            .map_err(|err| ThreadStoreError::Internal {
-                message: err.to_string(),
-            })?;
+        let live_thread = self.codex.session.live_thread();
         live_thread
             .read_thread(include_archived, include_history)
             .await
@@ -1108,25 +1014,13 @@ impl CodexThread {
         patch: ThreadMetadataPatch,
         include_archived: bool,
     ) -> ThreadStoreResult<StoredThread> {
-        let live_thread = self
-            .codex
-            .session
-            .live_thread_for_persistence("update thread metadata")
-            .map_err(|err| ThreadStoreError::Internal {
-                message: err.to_string(),
-            })?;
+        let live_thread = self.codex.session.live_thread();
         live_thread.update_metadata(patch, include_archived).await
     }
 
     /// Appends rollout items through the live thread so derived metadata stays in sync.
     pub async fn append_rollout_items(&self, items: &[RolloutItem]) -> ThreadStoreResult<()> {
-        let live_thread = self
-            .codex
-            .session
-            .live_thread_for_persistence("append rollout items")
-            .map_err(|err| ThreadStoreError::Internal {
-                message: err.to_string(),
-            })?;
+        let live_thread = self.codex.session.live_thread();
         live_thread.append_items(items).await
     }
 
@@ -1201,10 +1095,6 @@ impl CodexThread {
         })
     }
 
-    pub fn multi_agent_version(&self) -> Option<MultiAgentVersion> {
-        self.codex.session.multi_agent_version()
-    }
-
     /// Refresh the thread's layer-backed user config from a caller-supplied snapshot.
     /// Thread-scoped layers and session-static settings remain unchanged.
     pub async fn refresh_runtime_config(&self, next_config: crate::config::Config) {
@@ -1252,26 +1142,10 @@ impl CodexThread {
             .await
     }
 
-    pub async fn environment_selections(&self) -> Vec<TurnEnvironmentSelection> {
-        self.codex.thread_environment_selections().await
-    }
-
-    /// Reports whether the selected primary environment exposes a shell.
-    /// `None` means that the thread has no selected environment.
+    /// Reports whether the local shell is ready for this thread.
+    /// `None` means local environment resolution is not ready.
     pub async fn primary_environment_has_shell(&self) -> Option<bool> {
         self.codex.thread_primary_environment_has_shell().await
-    }
-
-    /// Passively inspects the selected capability roots whose environments are ready now.
-    pub fn inspect_selected_capability_roots(&self) -> SelectedCapabilityRootsStatus {
-        self.codex
-            .session
-            .services
-            .turn_environments
-            .environment_manager()
-            .inspect_selected_capability_roots(
-                &self.codex.session.services.selected_capability_roots,
-            )
     }
 
     pub async fn read_mcp_resource(

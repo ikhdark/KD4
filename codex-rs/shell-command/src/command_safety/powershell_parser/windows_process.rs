@@ -198,9 +198,8 @@ impl Drop for Attributes {
 }
 
 pub(super) fn spawn(executable: &Path, cwd: &Path) -> io::Result<Child> {
-    // Match std's native path normalization. Legacy Windows PowerShell's .NET
-    // bootstrap cannot initialize from a verbatim drive path, even though
-    // CreateProcessW itself accepts it. Simplify only semantically safe prefixes.
+    // Match std's native path normalization before passing the executable and
+    // working directory to CreateProcessW. Simplify only semantically safe prefixes.
     let executable = codex_utils_absolute_path::normalize_for_native_workdir(executable);
     let cwd = codex_utils_absolute_path::normalize_for_native_workdir(cwd);
     let application = wide(executable.as_os_str())?;

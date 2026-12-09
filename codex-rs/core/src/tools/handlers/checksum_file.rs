@@ -28,7 +28,6 @@ pub(crate) struct ChecksumFileHandler;
 #[serde(deny_unknown_fields)]
 struct Arguments {
     path: String,
-    environment_id: Option<String>,
     if_sha256: Option<String>,
 }
 
@@ -49,7 +48,6 @@ impl ToolExecutor<ToolInvocation> for ChecksumFileHandler {
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("path".into(), JsonSchema::string(Some("Regular file path, absolute or relative to the selected environment cwd; symlinks resolve to their file target.".into()))),
-                ("environment_id".into(), JsonSchema::string(Some("Execution environment; omit for the selected default.".into()))),
                 ("if_sha256".into(), JsonSchema::string(Some("Optional 64-hex SHA-256 to compare with the freshly streamed digest. Never a metadata-cache shortcut.".into()))),
             ]), Some(vec!["path".into()]), Some(false.into())),
             output_schema: Some(json!({
@@ -92,7 +90,7 @@ impl ToolExecutor<ToolInvocation> for ChecksumFileHandler {
                     Ok(hash.to_ascii_lowercase())
                 })
                 .transpose()?;
-            let checksum = checksum_source(&invocation, &args.path, args.environment_id.as_deref())
+            let checksum = checksum_source(&invocation, &args.path)
                 .await
                 .map_err(ChecksumFailure::into_tool_error)?;
             let sha256 = &checksum.sha256;
@@ -153,15 +151,6 @@ impl ChecksumFailure {
                     self.message,
                 );
             }
-            "unknown_environment" => {
-                return checksum_input_failure(
-                    self.reason,
-                    "/environment_id",
-                    "an execution environment selected for this turn",
-                    "Supply a selected environment ID or omit environment_id for the default.",
-                    self.message,
-                );
-            }
             _ => {}
         }
         let code = match self.reason {
@@ -181,28 +170,17 @@ impl ChecksumFailure {
 pub(super) async fn checksum_source(
     invocation: &ToolInvocation,
     path: &str,
-    environment_id: Option<&str>,
 ) -> Result<FileChecksum, ChecksumFailure> {
-    stream_source(invocation, path, environment_id, false).await
+    stream_source(invocation, path, false).await
 }
 
 pub(super) async fn stream_source(
     invocation: &ToolInvocation,
     path: &str,
-    environment_id: Option<&str>,
     include_text_diagnostics: bool,
 ) -> Result<FileChecksum, ChecksumFailure> {
     let environments = &invocation.step_context.environments;
-    if let Some(id) = environment_id
-        && !environments.turn_environments.iter().any(|entry| entry.environment_id == id)
-        && !environments.starting.iter().any(|entry| entry.selection.environment_id == id)
-    {
-        return Err(ChecksumFailure {
-            reason: "unknown_environment",
-            message: "checksum_file requires an environment selected for this turn".into(),
-        });
-    }
-    let environment = wait_for_tool_environment(environments, environment_id, &invocation.cancellation_token)
+    let environment = wait_for_tool_environment(environments, &invocation.cancellation_token)
         .await
         .map_err(|failure| ChecksumFailure {
             reason: "environment_unavailable",
@@ -226,10 +204,7 @@ pub(super) async fn stream_source(
             }
         }
     })?;
-    let sandbox = invocation
-        .step_context
-        .turn
-        .file_system_sandbox_context(None, environment.cwd());
+    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let filesystem = environment.environment.get_filesystem();
     let cancelled = || ChecksumFailure {
         reason: "cancelled",

@@ -2,7 +2,7 @@
 //!
 //! This module owns the lower-level byte translation after
 //! `stdio_server_launcher` has already started a process through
-//! `ExecBackend::start`. It does not choose where the MCP server runs and it
+//! `ExecBackend::start_before`. It does not choose where the MCP server runs and it
 //! does not implement MCP lifecycle behavior. MCP protocol ownership stays in
 //! `RmcpClient` and rmcp:
 //!
@@ -16,11 +16,12 @@
 //!    that line, and returns the rmcp message from [`Transport::receive`].
 //!
 //! Stderr is deliberately not part of the MCP byte stream. It is logged for
-//! diagnostics only, matching the local stdio implementation.
+//! diagnostics only.
 
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -30,9 +31,11 @@ use codex_exec_server::ExecOutputStream;
 use codex_exec_server::ExecProcess;
 use codex_exec_server::ExecProcessEvent;
 use codex_exec_server::ExecProcessEventReceiver;
+use codex_exec_server::MAX_STDIN_CHUNK_BYTES;
 use codex_exec_server::ProcessId;
 use codex_exec_server::ProcessOutputChunk;
 use codex_exec_server::WriteStatus;
+use codex_utils_pty::WINDOWS_PROCESS_OPERATION_TIMEOUT;
 use memchr::memchr;
 use rmcp::service::RoleClient;
 use rmcp::service::RxJsonRpcMessage;
@@ -40,8 +43,8 @@ use rmcp::service::TxJsonRpcMessage;
 use rmcp::transport::Transport;
 use serde_json::from_slice;
 use serde_json::to_vec;
-use tokio::io::AsyncRead;
-use tokio::io::AsyncReadExt;
+use tokio::sync::Mutex;
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -56,8 +59,8 @@ const MCP_STDERR_LOG_QUEUE_CAPACITY: usize = 16;
 /// Longest stdout JSON-RPC message accepted before the transport closes.
 ///
 /// Tool results routinely carry multi-megabyte base64 payloads such as
-/// screenshots, and local stdio accepts them without a limit. This bound only
-/// stops an unterminated stream from growing forever, so it matches the
+/// screenshots. Bound an unterminated stream without applying the diagnostic
+/// line limit to protocol data. This matches the
 /// exec-server's own 64 MiB JSON-RPC message limit rather than the diagnostic
 /// line limit.
 const MCP_STDOUT_MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -152,10 +155,9 @@ enum OutputRecovery {
 enum StderrDiagnostic {
     Line(Vec<u8>),
     Oversized,
-    ReadError(io::Error),
 }
 
-pub(super) struct StderrDiagnostics {
+struct StderrDiagnostics {
     line: Vec<u8>,
     discarding: bool,
     sender: mpsc::Sender<StderrDiagnostic>,
@@ -172,29 +174,6 @@ impl StderrDiagnostics {
             discarding: false,
             sender,
             dropped,
-        }
-    }
-
-    pub(super) async fn drain(mut reader: impl AsyncRead + Unpin, program_name: Arc<str>) {
-        let mut diagnostics = Self::new(program_name);
-        let mut buffer = [0; 8192];
-        loop {
-            match reader.read(&mut buffer).await {
-                Ok(0) => {
-                    diagnostics.finish();
-                    return;
-                }
-                Ok(len) => diagnostics.push(&buffer[..len]),
-                Err(error) => {
-                    if matches!(
-                        diagnostics.sender.try_send(StderrDiagnostic::ReadError(error)),
-                        Err(mpsc::error::TrySendError::Full(_))
-                    ) {
-                        diagnostics.dropped.fetch_add(1, Ordering::Relaxed);
-                    }
-                    return;
-                }
-            }
         }
     }
 
@@ -274,9 +253,6 @@ impl StderrDiagnostics {
                         StderrDiagnostic::Oversized => warn!(
                             "MCP server stderr line exceeded the {MCP_STDERR_MAX_LINE_BYTES}-byte limit ({program_name}); discarding diagnostic"
                         ),
-                        StderrDiagnostic::ReadError(error) => {
-                            warn!("Failed to read MCP server stderr ({program_name}): {error}");
-                        }
                     }
                 }
                 if dropped_count != 0 {
@@ -298,20 +274,10 @@ impl StderrDiagnostics {
     }
 }
 
-// Remote public implementation.
-
 /// A client-side rmcp transport backed by an executor-managed process.
-///
-/// The orchestrator owns this value and calls rmcp on it. The process it wraps
-/// may be local or remote depending on the `ExecBackend` used to create it, but
-/// for remote MCP stdio the process lives on the executor and all interaction
-/// crosses the executor process RPC boundary.
 pub(super) struct ExecutorProcessTransport {
-    /// Logical process handle returned by the executor process API.
-    ///
-    /// `write` forwards stdin bytes. The wrapping `StdioServerProcessHandle`
-    /// owns process termination.
-    process: Arc<dyn ExecProcess>,
+    process: StdioServerProcessHandle,
+    stdin_at_frame_boundary: Arc<Mutex<bool>>,
 
     /// Pushed output/lifecycle stream for the process.
     ///
@@ -353,7 +319,8 @@ impl ExecutorProcessTransport {
         let program_name: Arc<str> = program_name.into();
         let stderr = Some(StderrDiagnostics::new(Arc::clone(&program_name)));
         Self {
-            process,
+            process: StdioServerProcessHandle::new(Arc::clone(&program_name), process),
+            stdin_at_frame_boundary: Arc::new(Mutex::new(true)),
             events,
             program_name,
             stdout: LineBuffer::default(),
@@ -363,6 +330,10 @@ impl ExecutorProcessTransport {
             exit_known: false,
             output_recovery: None,
         }
+    }
+
+    pub(super) fn process_handle(&self) -> StdioServerProcessHandle {
+        self.process.clone()
     }
 
     pub(super) fn next_process_id() -> ProcessId {
@@ -381,26 +352,40 @@ impl Transport<RoleClient> for ExecutorProcessTransport {
         &mut self,
         item: TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send + 'static {
-        let process = Arc::clone(&self.process);
+        let process = Arc::clone(&self.process.inner.process);
+        let frame_boundary = Arc::clone(&self.stdin_at_frame_boundary);
         async move {
-            // rmcp hands us a structured JSON-RPC message. Stdio transport on
-            // the wire is JSON plus one newline delimiter.
             let mut bytes = to_vec(&item).map_err(io::Error::other)?;
             bytes.push(b'\n');
-            let response = process.write(bytes).await.map_err(io::Error::other)?;
-            match response.status {
-                WriteStatus::Accepted => Ok(()),
-                WriteStatus::UnknownProcess => {
-                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "unknown process"))
-                }
-                WriteStatus::StdinClosed => {
-                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin closed"))
-                }
-                WriteStatus::Starting => Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "process is starting",
-                )),
+
+            // The backend admits bounded writes, not JSON-RPC messages.
+            // Serialize whole frames and never send another after ambiguous
+            // admission or a cancelled partial write.
+            let mut at_boundary = frame_boundary.lock().await;
+            if !*at_boundary {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "MCP stdin is not at a confirmed frame boundary",
+                ));
             }
+            *at_boundary = false;
+            for chunk in bytes.chunks(MAX_STDIN_CHUNK_BYTES) {
+                let response = process.write(chunk.to_vec()).await.map_err(io::Error::other)?;
+                match response.status {
+                    WriteStatus::Accepted => {}
+                    WriteStatus::UnknownProcess => {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "unknown process"));
+                    }
+                    WriteStatus::StdinClosed => {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin closed"));
+                    }
+                    WriteStatus::Starting => {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, "process is starting"));
+                    }
+                }
+            }
+            *at_boundary = true;
+            Ok(())
         }
     }
 
@@ -409,8 +394,7 @@ impl Transport<RoleClient> for ExecutorProcessTransport {
     }
 
     async fn close(&mut self) -> std::result::Result<(), Self::Error> {
-        // `StdioServerTransport` terminates through its shared process handle
-        // before closing this byte adapter.
+        self.process.terminate().await?;
         self.stderr = None;
         Ok(())
     }
@@ -439,9 +423,9 @@ impl ExecutorProcessTransport {
                 Some(OutputRecovery::Pending { deadline, trigger }) => {
                     let deadline = *deadline;
                     let failure_context = if trigger.is_some() {
-                        "Failed to recover remote MCP output sequence"
+                        "Failed to recover MCP output sequence"
                     } else {
-                        "Failed to recover remote MCP server output stream"
+                        "Failed to recover MCP server output stream"
                     };
                     if let Err(error) = self.recover_events(deadline).await {
                         warn!("{failure_context} ({}): {error}", self.program_name);
@@ -472,14 +456,14 @@ impl ExecutorProcessTransport {
                 Ok(event) => self.handle_process_event(event),
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     warn!(
-                        "Remote MCP server output stream lagged ({}): skipped {skipped} events",
+                        "MCP server output stream lagged ({}): skipped {skipped} events",
                         self.program_name
                     );
                     self.begin_output_recovery(None);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     warn!(
-                        "Remote MCP server output receiver closed before process closure ({})",
+                        "MCP server output receiver closed before process closure ({})",
                         self.program_name
                     );
                     self.receive_state = ReceiveState::Interrupted;
@@ -490,6 +474,15 @@ impl ExecutorProcessTransport {
 
     fn handle_process_event(&mut self, event: ExecProcessEvent) {
         match event {
+            ExecProcessEvent::OutputGap {
+                through_seq,
+                capture_incomplete: Some(ExecOutputStream::Stderr),
+            } => {
+                if self.should_accept_seq(through_seq) {
+                    self.stderr = None;
+                    warn!("MCP stderr capture failed ({})", self.program_name);
+                }
+            }
             ExecProcessEvent::OutputGap { through_seq, .. } => {
                 if through_seq <= self.last_seq {
                     return;
@@ -497,7 +490,7 @@ impl ExecutorProcessTransport {
                 // A JSON-RPC byte stream cannot safely resume through a
                 // missing frame. Report transport loss, not process death.
                 warn!(
-                    "Remote MCP output lost through sequence {through_seq} ({})",
+                    "MCP output lost through sequence {through_seq} ({})",
                     self.program_name
                 );
                 self.receive_state = ReceiveState::Interrupted;
@@ -514,7 +507,7 @@ impl ExecutorProcessTransport {
             }
             ExecProcessEvent::Failed(message) => {
                 warn!(
-                    "Remote MCP server process failed ({}): {message}",
+                    "MCP server process failed ({}): {message}",
                     self.program_name
                 );
                 self.receive_state = ReceiveState::Interrupted;
@@ -567,7 +560,7 @@ impl ExecutorProcessTransport {
         // not the output prefix named by next_seq.
         let response = timeout_at(
             deadline,
-            self.process.read(
+            self.process.inner.process.read(
                 Some(self.last_seq),
                 /*max_bytes*/ None,
                 /*wait_ms*/ Some(0),
@@ -607,7 +600,7 @@ impl ExecutorProcessTransport {
     fn output_recovery_timeout() -> io::Error {
         io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("remote MCP output recovery timed out after {OUTPUT_RECOVERY_TIMEOUT:?}"),
+            format!("MCP output recovery timed out after {OUTPUT_RECOVERY_TIMEOUT:?}"),
         )
     }
 
@@ -621,21 +614,22 @@ impl ExecutorProcessTransport {
     fn push_process_output(&mut self, chunk: ProcessOutputChunk) {
         let bytes = chunk.chunk.into_inner();
         match chunk.stream {
-            // MCP stdio uses stdout as the protocol stream. PTY output is
-            // accepted defensively because the executor process API has a
-            // unified stream enum, but remote MCP starts with `tty=false`.
-            ExecOutputStream::Stdout | ExecOutputStream::Pty => {
+            ExecOutputStream::Stdout => {
                 if self
                     .stdout
                     .extend_from_slice(&bytes, MCP_STDOUT_MAX_MESSAGE_BYTES)
                     .is_err()
                 {
                     warn!(
-                        "Remote MCP server stdout message exceeded the {MCP_STDOUT_MAX_MESSAGE_BYTES}-byte limit ({}); closing transport",
+                        "MCP server stdout message exceeded the {MCP_STDOUT_MAX_MESSAGE_BYTES}-byte limit ({}); closing transport",
                         self.program_name
                     );
                     self.receive_state = ReceiveState::Interrupted;
                 }
+            }
+            ExecOutputStream::Pty => {
+                warn!("Unexpected PTY output from MCP stdio server ({})", self.program_name);
+                self.receive_state = ReceiveState::Interrupted;
             }
             // Stderr is intentionally out-of-band. It should help debug server
             // startup failures without entering rmcp framing.
@@ -649,7 +643,7 @@ impl ExecutorProcessTransport {
 
     fn take_stdout_message(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
         // A normal MCP stdio server emits one JSON-RPC message per newline.
-        // At an ordered clean EOF, preserve the remote adapter's acceptance
+        // At an ordered clean EOF, preserve acceptance
         // of a final unterminated message.
         loop {
             let line = match self.stdout.take_line() {
@@ -674,7 +668,7 @@ impl ExecutorProcessTransport {
                     // request. End the receive stream instead of inventing a
                     // response or retrying an operation that might have run.
                     warn!(
-                        "Malformed remote MCP server message ({}): {error}; closing transport",
+                        "Malformed MCP server message ({}): {error}; closing transport",
                         self.program_name
                     );
                     self.receive_state = ReceiveState::Interrupted;
@@ -692,3 +686,99 @@ impl ExecutorProcessTransport {
     }
 }
 
+
+// This handle coordinates MCP close, retirement, and drop. All native process
+// control and reaping remain with the same executor process identity.
+#[derive(Clone)]
+pub(super) struct StdioServerProcessHandle {
+    inner: Arc<StdioServerProcessHandleInner>,
+}
+
+struct StdioServerProcessHandleInner {
+    program_name: Arc<str>,
+    process: Arc<dyn ExecProcess>,
+    terminated: AtomicBool,
+    termination_gate: Arc<Semaphore>,
+}
+
+impl StdioServerProcessHandle {
+    fn new(program_name: Arc<str>, process: Arc<dyn ExecProcess>) -> Self {
+        Self {
+            inner: Arc::new(StdioServerProcessHandleInner {
+                program_name,
+                process,
+                terminated: AtomicBool::new(false),
+                termination_gate: Arc::new(Semaphore::new(1)),
+            }),
+        }
+    }
+
+    pub(super) async fn terminate(&self) -> io::Result<()> {
+        let inner = &self.inner;
+        if inner.terminated.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let deadline = Instant::now() + WINDOWS_PROCESS_OPERATION_TIMEOUT;
+        let permit = timeout_at(deadline, Arc::clone(&inner.termination_gate).acquire_owned())
+            .await
+            .map_err(|_| termination_timeout())?
+            .map_err(io::Error::other)?;
+        if inner.terminated.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(termination_timeout());
+        }
+
+        // Caller cancellation or deadline does not release termination custody.
+        let inner = Arc::clone(inner);
+        let termination = tokio::spawn(async move {
+            let _permit = permit;
+            match inner.process.terminate().await {
+                Ok(()) => {
+                    inner.terminated.store(true, Ordering::Release);
+                    Ok(())
+                }
+                Err(error) => {
+                    // The original waiter may no longer be observing this task.
+                    warn!(program_name = %inner.program_name, %error,
+                        "MCP stdio process termination was not confirmed");
+                    Err(io::Error::other(error))
+                }
+            }
+        });
+
+        timeout_at(deadline, termination)
+            .await
+            .map_err(|_| termination_timeout())?
+            .map_err(io::Error::other)?
+    }
+}
+
+fn termination_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "MCP stdio process termination was not confirmed before the deadline",
+    )
+}
+
+impl Drop for StdioServerProcessHandleInner {
+    fn drop(&mut self) {
+        if self.terminated.load(Ordering::Acquire) {
+            return;
+        }
+
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            warn!(program_name = %self.program_name, "Could not schedule MCP stdio process termination on drop");
+            return;
+        };
+        let process = Arc::clone(&self.process);
+        let program_name = Arc::clone(&self.program_name);
+        drop(runtime.spawn(async move {
+            if let Err(error) = process.terminate().await {
+                warn!(%program_name, %error, "MCP stdio process termination on drop was not confirmed");
+            }
+        }));
+    }
+}

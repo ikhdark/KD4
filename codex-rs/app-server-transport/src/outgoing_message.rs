@@ -41,7 +41,6 @@ impl OutgoingMessage {
             self,
             Self::AppServerNotification(
                 ServerNotification::AgentMessageDelta(_)
-                    | ServerNotification::PlanDelta(_)
                     | ServerNotification::ReasoningSummaryTextDelta(_)
                     | ServerNotification::ReasoningTextDelta(_)
                     | ServerNotification::CommandExecutionOutputDelta(_)

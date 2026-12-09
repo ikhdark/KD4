@@ -1,7 +1,7 @@
 //! Aggregates MCP server connections for Codex.
 //!
 //! [`McpConnectionManager`] owns the set of running async RMCP clients keyed by
-//! MCP server name. It coordinates startup status events, keeps server origin
+//! MCP server name. It coordinates startup status events, keeps server
 //! metadata, aggregates tools/resources/templates across servers, routes tool
 //! calls to the right client, and exposes the public manager API used by
 //! `codex-core`.
@@ -20,47 +20,26 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use std::time::Instant;
 use std::time::SystemTime;
 
-use crate::McpAuthStatusEntry;
-use crate::codex_apps_cache::CodexAppsToolsCache;
-use crate::codex_apps_cache::CodexAppsToolsCacheKey;
-use crate::codex_apps_cache::CodexAppsToolsFetchSource;
 use crate::elicitation::ElicitationRequestManager;
 use crate::elicitation::ElicitationRequestRouter;
-use crate::mcp::CODEX_APPS_MCP_SERVER_NAME;
 use crate::mcp::ToolPluginProvenance;
-use crate::mcp::auth::McpStatusAuthCheck;
-use crate::mcp::codex_apps_transport_uses_account_cache;
 use crate::rmcp_client::AsyncManagedClient;
-use crate::rmcp_client::CODEX_APPS_REFRESH_DURATION_METRIC;
-use crate::rmcp_client::MCP_TOOLS_LIST_DURATION_METRIC;
-use crate::rmcp_client::McpDuration;
 use crate::rmcp_client::ManagedClient;
 use crate::rmcp_client::NegotiatedCatalog;
 use crate::rmcp_client::StartupOutcomeError;
-use crate::rmcp_client::list_tools_for_client_uncached;
 use crate::runtime::McpRuntimeContext;
-use crate::server::EffectiveMcpServer;
 use crate::server::McpServerMetadata;
 use crate::tools::ToolInfo;
-use crate::tools::filter_tools;
 use crate::tools::normalize_tools_for_model_with_prefix;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use arc_swap::ArcSwap;
 use async_channel::Sender;
-use codex_api::SharedAuthProvider;
 use codex_config::Constrained;
-use codex_config::McpServerAuth;
 use codex_config::McpServerConfig;
-use codex_config::McpServerTransportConfig;
-use codex_config::types::AuthKeyringBackendKind;
-use codex_config::types::OAuthCredentialsStoreMode;
-use codex_login::AuthManager;
-use codex_login::CodexAuth;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::mcp::McpServerInfo;
 use codex_protocol::models::PermissionProfile;
@@ -69,13 +48,10 @@ use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::McpStartupCompleteEvent;
 use codex_protocol::protocol::McpStartupFailure;
-use codex_protocol::protocol::McpStartupFailureReason;
 use codex_protocol::protocol::McpStartupStatus;
 use codex_protocol::protocol::McpStartupUpdateEvent;
 use codex_protocol::protocol::new_mcp_startup_attempt_id;
 use codex_rmcp_client::ElicitationResponse;
-use codex_rmcp_client::McpAuthState;
-use codex_rmcp_client::McpLoginRequirement;
 use codex_rmcp_client::RmcpClient;
 use codex_rmcp_client::ToolCallObservation;
 use futures::FutureExt;
@@ -140,12 +116,9 @@ impl LiveDeferredCatalog {
         {
             return None;
         }
-        let client = self.client.upgrade()?;
+        let _client = self.client.upgrade()?;
         let catalog = self.catalog.load_full();
-        (catalog.generation == client.session_generation()
-            && client.managed_auth_scope_is_current()
-            && self.registration.revision() == revision
-            && !self.cancel_token.is_cancelled())
+        (self.registration.revision() == revision && !self.cancel_token.is_cancelled())
             .then_some(catalog)
     }
 
@@ -214,24 +187,17 @@ fn find_deferred_catalog(key: &DeferredCatalogKey) -> Option<Arc<BorrowedDeferre
 
 fn deferred_catalog_key(
     server_name: &str,
-    server: &EffectiveMcpServer,
+    server: &McpServerConfig,
     runtime_context: &McpRuntimeContext,
     elicitation_capability: &ElicitationCapability,
     supports_openai_form_elicitation: bool,
 ) -> Option<DeferredCatalogKey> {
-    let config = server.configured_config()?;
-    if !config.is_local_environment() {
-        return None;
-    }
-    let McpServerTransportConfig::Stdio { cwd, .. } = &config.transport else {
-        return None;
-    };
-    // Startup must still be possible in this session's selected environment.
-    runtime_context.resolve_server_environment(server_name, config).ok()?;
+        let config = server;
+    runtime_context.local_stdio_environment()?;
     Some(DeferredCatalogKey {
         server_name: server_name.to_owned(),
         config: config.clone(),
-        fallback_cwd: cwd.is_none().then(|| runtime_context.local_fallback_cwd()),
+        fallback_cwd: config.cwd.is_none().then(|| runtime_context.local_fallback_cwd()),
         elicitation_capability: elicitation_capability.clone(),
         supports_openai_form_elicitation,
     })
@@ -447,14 +413,12 @@ pub fn tool_is_model_visible(tool: &ToolInfo) -> bool {
 /// A thin wrapper around a set of running [`RmcpClient`] instances.
 pub struct McpConnectionManager {
     clients: HashMap<String, AsyncManagedClient>,
-    server_definitions: HashMap<String, EffectiveMcpServer>,
+    server_definitions: HashMap<String, McpServerConfig>,
     server_metadata: HashMap<String, McpServerMetadata>,
     required_servers: Vec<String>,
     tool_plugin_provenance: Arc<ToolPluginProvenance>,
     tool_catalog_revision: Arc<AtomicU64>,
     tool_catalog_cache: StdMutex<Option<CachedToolCatalog>>,
-    resource_cache_generation: Arc<AtomicU64>,
-    managed_auth_scope: Option<SharedAuthProvider>,
     prefix_mcp_tool_names: bool,
     elicitation_requests: ElicitationRequestManager,
     client_reuse_context: ClientReuseContext,
@@ -465,11 +429,7 @@ pub struct McpConnectionManager {
 
 #[derive(Clone)]
 struct ClientReuseContext {
-    store_mode: OAuthCredentialsStoreMode,
-    keyring_backend_kind: AuthKeyringBackendKind,
     runtime_context: McpRuntimeContext,
-    codex_home: PathBuf,
-    codex_apps_tools_cache_key: CodexAppsToolsCacheKey,
     client_elicitation_capability: ElicitationCapability,
     supports_openai_form_elicitation: bool,
     discover_tools: bool,
@@ -477,13 +437,8 @@ struct ClientReuseContext {
 
 impl ClientReuseContext {
     fn is_compatible_with(&self, other: &Self) -> bool {
-        self.store_mode == other.store_mode
-            && self.keyring_backend_kind == other.keyring_backend_kind
-            && self
-                .runtime_context
+        self.runtime_context
                 .is_compatible_with(&other.runtime_context)
-            && self.codex_home == other.codex_home
-            && self.codex_apps_tools_cache_key == other.codex_apps_tools_cache_key
             && self.client_elicitation_capability == other.client_elicitation_capability
             && self.supports_openai_form_elicitation == other.supports_openai_form_elicitation
             && self.discover_tools == other.discover_tools
@@ -584,7 +539,6 @@ enum StartupTerminalStatus {
     Failed {
         status_error: String,
         summary_error: String,
-        reason: Option<McpStartupFailureReason>,
     },
     Cancelled,
 }
@@ -593,14 +547,7 @@ impl StartupTerminalStatus {
     fn as_update(&self) -> McpStartupStatus {
         match self {
             Self::Ready => McpStartupStatus::Ready,
-            Self::Failed {
-                status_error,
-                reason,
-                ..
-            } => McpStartupStatus::Failed {
-                error: status_error.clone(),
-                reason: *reason,
-            },
+            Self::Failed { status_error, .. } => McpStartupStatus::Failed { error: status_error.clone() },
             Self::Cancelled => McpStartupStatus::Cancelled,
         }
     }
@@ -649,25 +596,21 @@ impl McpConnectionManager {
     async fn reusable_client(
         &self,
         server_name: &str,
-        server: &EffectiveMcpServer,
+        server: &McpServerConfig,
     ) -> Option<&AsyncManagedClient> {
         let previous_server = self.server_definitions.get(server_name)?;
         let client = self.clients.get(server_name)?;
-        let uses_chatgpt_auth = server
-            .configured_config()
-            .is_some_and(|config| matches!(&config.auth, McpServerAuth::ChatGpt));
-        if previous_server == server && !uses_chatgpt_auth && client.is_deferred_unstarted() {
+        if previous_server == server && client.is_deferred_unstarted() {
             // Reuse the unstarted deferred owner; a health check would start it.
             return Some(client);
         }
         if previous_server != server
-            || uses_chatgpt_auth
             || !client.startup_complete.load(Ordering::Acquire)
         {
             return None;
         }
         let ready = client.client().await.ok()?;
-        if !ready.client.is_healthy().await || !ready.client.has_current_auth_authority().await {
+        if !ready.client.is_healthy().await {
             return None;
         }
         Some(client)
@@ -683,10 +626,6 @@ impl McpConnectionManager {
                 // Its identical catalog is already advertised; nothing is pending.
                 continue;
             }
-            // Background reconnect retries after a failed startup or unhealthy
-            // client stay reported as failed until recovery actually succeeds;
-            // treating in-flight retries as pending causes repeated
-            // Pending/Failed notice churn in conversation history.
             if !client.startup_complete.load(Ordering::Acquire) {
                 pending.push(name.clone());
             } else {
@@ -709,7 +648,6 @@ impl McpConnectionManager {
     pub async fn has_ready_server_with_resources(&self) -> bool {
         for client in self.clients.values() {
             if client.is_deferred_unstarted()
-                && client.managed_auth_scope_is_current()
                 && client
                     .deferred_snapshot()
                     .is_some_and(|catalog| catalog.server_supports_resources_capability)
@@ -733,90 +671,66 @@ impl McpConnectionManager {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
-        mcp_servers: &HashMap<String, EffectiveMcpServer>,
-        store_mode: OAuthCredentialsStoreMode,
-        keyring_backend_kind: AuthKeyringBackendKind,
-        auth_entries: HashMap<String, McpAuthStatusEntry>,
+        mcp_servers: &HashMap<String, McpServerConfig>,
         approval_policy: &Constrained<AskForApproval>,
         startup_origin: impl Into<McpStartupOrigin>,
         tx_event: Sender<Event>,
         startup_cancellation_token: CancellationToken,
         initial_permission_profile: PermissionProfile,
         runtime_context: McpRuntimeContext,
-        codex_home: PathBuf,
-        codex_apps_tools_cache: CodexAppsToolsCache,
-        codex_apps_tools_cache_key: CodexAppsToolsCacheKey,
         prefix_mcp_tool_names: bool,
         client_elicitation_capability: ElicitationCapability,
         supports_openai_form_elicitation: bool,
         tool_plugin_provenance: ToolPluginProvenance,
-        auth: Option<&CodexAuth>,
-        codex_apps_auth_manager: Option<Arc<AuthManager>>,
         elicitation_lifecycle: Option<crate::ElicitationLifecycle>,
         elicitation_router: ElicitationRequestRouter,
         previous_manager: Option<&McpConnectionManager>,
     ) -> Self {
         Self::new_with_tool_discovery(
             mcp_servers,
-            store_mode,
-            keyring_backend_kind,
-            auth_entries,
             approval_policy,
             startup_origin,
             tx_event,
             startup_cancellation_token,
             initial_permission_profile,
             runtime_context,
-            codex_home,
-            codex_apps_tools_cache,
-            codex_apps_tools_cache_key,
             prefix_mcp_tool_names,
             client_elicitation_capability,
             supports_openai_form_elicitation,
             tool_plugin_provenance,
-            auth,
-            codex_apps_auth_manager,
             elicitation_lifecycle,
             elicitation_router,
             previous_manager,
             /*discover_tools*/ true,
-            /*status_auth_checks*/ None,
+            /*defer_optional_servers*/ true,
         )
         .await
     }
 
-    /// Resource-only helpers negotiate the same transport/auth/elicitation
+    /// Resource-only helpers negotiate the same process and elicitation
     /// lifecycle without depending on an unrelated tools catalog.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn new_with_tool_discovery(
-        mcp_servers: &HashMap<String, EffectiveMcpServer>,
-        store_mode: OAuthCredentialsStoreMode,
-        keyring_backend_kind: AuthKeyringBackendKind,
-        auth_entries: HashMap<String, McpAuthStatusEntry>,
+        mcp_servers: &HashMap<String, McpServerConfig>,
         approval_policy: &Constrained<AskForApproval>,
         startup_origin: impl Into<McpStartupOrigin>,
         tx_event: Sender<Event>,
         startup_cancellation_token: CancellationToken,
         initial_permission_profile: PermissionProfile,
         runtime_context: McpRuntimeContext,
-        codex_home: PathBuf,
-        codex_apps_tools_cache: CodexAppsToolsCache,
-        codex_apps_tools_cache_key: CodexAppsToolsCacheKey,
         prefix_mcp_tool_names: bool,
         client_elicitation_capability: ElicitationCapability,
         supports_openai_form_elicitation: bool,
         tool_plugin_provenance: ToolPluginProvenance,
-        auth: Option<&CodexAuth>,
-        codex_apps_auth_manager: Option<Arc<AuthManager>>,
         elicitation_lifecycle: Option<crate::ElicitationLifecycle>,
         elicitation_router: ElicitationRequestRouter,
         previous_manager: Option<&McpConnectionManager>,
         discover_tools: bool,
-        status_auth_checks: Option<&HashMap<String, McpStatusAuthCheck>>,
+        defer_optional_servers: bool,
     ) -> Self {
         let mut required_servers = mcp_servers
             .iter()
-            .filter(|(_, server)| server.enabled() && server.required())
+            .filter(|(_, server)| server.enabled && server.required)
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
         required_servers.sort();
@@ -824,11 +738,7 @@ impl McpConnectionManager {
         let mut join_set = JoinSet::new();
         let tool_plugin_provenance = Arc::new(tool_plugin_provenance);
         let client_reuse_context = ClientReuseContext {
-            store_mode,
-            keyring_backend_kind,
             runtime_context: runtime_context.clone(),
-            codex_home: codex_home.clone(),
-            codex_apps_tools_cache_key: codex_apps_tools_cache_key.clone(),
             client_elicitation_capability: client_elicitation_capability.clone(),
             supports_openai_form_elicitation,
             discover_tools,
@@ -868,19 +778,10 @@ impl McpConnectionManager {
         let startup_attempt_id = new_mcp_startup_attempt_id();
         let explicit_refresh = refresh_id.is_some();
         let mut terminal_observations = Vec::new();
-        let static_chatgpt_auth_provider = auth
-            .filter(|auth| auth.uses_codex_backend())
-            .map(codex_model_provider::auth_provider_from_auth);
-        let managed_auth_scope = codex_apps_auth_manager.map(|auth_manager| {
-            codex_model_provider::auth_scope_from_auth_manager(auth_manager, auth)
-        });
-        let codex_apps_auth_provider = auth
-            .filter(|auth| auth.uses_codex_backend())
-            .and_then(|_| managed_auth_scope.clone());
         let mcp_servers = mcp_servers.clone();
         let server_definitions = mcp_servers
             .iter()
-            .filter(|(_, server)| server.enabled())
+            .filter(|(_, server)| server.enabled)
             .map(|(name, server)| (name.clone(), server.clone()))
             .collect();
         // Own each manager lease before any later constructor await. If construction
@@ -893,11 +794,6 @@ impl McpConnectionManager {
             tool_plugin_provenance: Arc::clone(&tool_plugin_provenance),
             tool_catalog_revision: Arc::clone(&tool_catalog_revision),
             tool_catalog_cache: StdMutex::new(None),
-            managed_auth_scope,
-            resource_cache_generation: previous_manager.map_or_else(
-                || Arc::new(AtomicU64::new(0)),
-                |previous| Arc::clone(&previous.resource_cache_generation),
-            ),
             prefix_mcp_tool_names,
             elicitation_requests: elicitation_requests.clone(),
             client_reuse_context,
@@ -905,26 +801,18 @@ impl McpConnectionManager {
             shutdown_complete: tokio::sync::watch::channel(false).0,
             startup_diagnostics_complete: tokio::sync::watch::channel(diagnostics.is_none()).0,
         };
-        for (server_name, server) in mcp_servers
-            .into_iter()
-            .filter(|(_, server)| server.enabled())
+        for (server_name, server) in mcp_servers.iter().filter(|(_, server)| server.enabled)
         {
             manager
                 .server_metadata
-                .insert(server_name.clone(), McpServerMetadata::from(&server));
+                .insert(server_name.clone(), McpServerMetadata::from(server));
             let reusable_client = match reusable_previous_manager {
                 Some(previous)
-                    if server.configured_config().is_none_or(|config| {
-                        previous
-                            .client_reuse_context
-                            .runtime_context
-                            .server_scope_matches(
-                                &manager.client_reuse_context.runtime_context,
-                                config,
-                            )
-                    }) =>
+                    if previous.client_reuse_context.runtime_context.server_scope_matches(
+                        &manager.client_reuse_context.runtime_context, server,
+                    ) =>
                 {
-                    previous.reusable_client(&server_name, &server).await
+                    previous.reusable_client(server_name, server).await
                 }
                 Some(_) => None,
                 None => None,
@@ -932,13 +820,13 @@ impl McpConnectionManager {
             if let Some(mut client) = reusable_client.and_then(AsyncManagedClient::retain_for_manager) {
                 client.tool_plugin_provenance = Arc::clone(&tool_plugin_provenance);
                 manager.clients.insert(server_name.clone(), client);
-                reused_server_names.push(server_name);
+                reused_server_names.push(server_name.clone());
                 continue;
             }
             let cancel_token = startup_cancellation_token.child_token();
             // Ad hoc status clients are never catalog donors for a thread or
             // another peer, even when an eligible status transport stays idle.
-            let deferred_key = (discover_tools && !server.required() && status_auth_checks.is_none())
+            let deferred_key = (discover_tools && !server.required && defer_optional_servers)
                 .then(|| deferred_catalog_key(
                     &server_name,
                     &server,
@@ -976,81 +864,22 @@ impl McpConnectionManager {
                 },
             )
             .await;
-            let configured_config = server.configured_config();
-            // For built-in Codex Apps, `CODEX_CONNECTORS_TOKEN` is a debug
-            // override: it supplies runtime auth but bypasses the shared tools
-            // cache.
-            let uses_env_bearer_token =
-                configured_config.is_some_and(|config| match &config.transport {
-                    McpServerTransportConfig::StreamableHttp {
-                        bearer_token_env_var,
-                        ..
-                    } => bearer_token_env_var.is_some(),
-                    McpServerTransportConfig::Stdio { .. } => false,
-                });
-            // Every explicitly opted-in ChatGPT server follows refreshes while
-            // remaining bound to its startup account and policy epoch.
-            let chatgpt_auth_provider = codex_apps_auth_provider
-                .clone()
-                .or_else(|| static_chatgpt_auth_provider.clone());
-            // If Codex Apps has an env bearer token, that is its auth path. Do
-            // not also attach the ambient CodexAuth provider.
-            let runtime_auth_provider =
-                if server.is_host_owned_apps() && uses_env_bearer_token {
-                    None
-                } else {
-                    chatgpt_auth_provider_for_server(&server, chatgpt_auth_provider)
-                };
-            let shares_codex_apps_tools_cache =
-                discover_tools
-                    && server.is_host_owned_apps()
-                    && !uses_env_bearer_token
-                    && runtime_auth_provider.is_some()
-                    && codex_apps_tools_cache_key.cacheable
-                    && configured_config.is_some_and(codex_apps_transport_uses_account_cache);
-            let codex_apps_tools_cache_context = if shares_codex_apps_tools_cache
-                && let Some(configured_config) = configured_config
-            {
-                Some(
-                    codex_apps_tools_cache
-                        .start_context(
-                            codex_home.clone(),
-                            codex_apps_tools_cache_key
-                                .clone()
-                                .for_server(configured_config),
-                        ),
-                )
-            } else {
-                None
-            };
-            let auth_server = server.clone();
-            let status_auth_check = status_auth_checks.and_then(|checks| checks.get(&server_name));
-            let (initial_live_update, live_update_complete) = tokio::sync::watch::channel(false);
-            let initial_live_update = ShutdownCompletion(initial_live_update);
             let async_managed_client = AsyncManagedClient::new(
                 server_name.clone(),
-                codex_home.clone(),
-                startup_submit_id.clone(),
-                startup_attempt_id.clone(),
-                live_update_complete,
-                server,
-                store_mode,
-                keyring_backend_kind,
+                server.clone(),
                 cancel_token.clone(),
                 tx_event.clone(),
                 diagnostics.clone(),
                 elicitation_requests.clone(),
-                codex_apps_tools_cache_context,
                 Arc::clone(&tool_plugin_provenance),
                 runtime_context.clone(),
-                runtime_auth_provider,
                 client_elicitation_capability.clone(),
                 supports_openai_form_elicitation,
                 Arc::clone(&tool_catalog_revision),
                 discover_tools,
-                status_auth_check.cloned(),
                 deferred_registration,
             );
+            let server_name = server_name.clone();
             if let Some(catalog) = deferred_catalog {
                 // The startup future stays unpolled until an operation needs it.
                 manager
@@ -1067,57 +896,18 @@ impl McpConnectionManager {
             let submit_id = startup_submit_id.clone();
             let server_attempt_id = startup_attempt_id.clone();
             let server_refresh_id = refresh_id.clone();
-            let auth_entry = auth_entries.get(&server_name).cloned();
-            let status_auth_check = status_auth_check.cloned();
-            let auth = auth.cloned();
-            let auth_codex_home = codex_home.clone();
-            let auth_runtime_context = runtime_context.clone();
             let (terminal, observation) = tokio::sync::oneshot::channel();
             terminal_observations.push(observation);
             join_set.spawn(async move {
                 let mut outcome = async_managed_client.initial_startup_result().await;
-                // Discovery is diagnostic only: the transport performs actual
-                // authentication. Healthy servers need no extra OAuth request,
-                // and a slow provider must not block session initialization.
-                let auth_entry = if let Some(check) = status_auth_check {
-                    tokio::select! {
-                        _ = cancel_token.cancelled() => None,
-                        entry = check => entry,
-                    }
-                } else if auth_entry.is_none()
-                    && outcome
-                        .as_ref()
-                        .err()
-                        .is_some_and(StartupOutcomeError::is_authentication_required)
-                {
-                    tokio::select! {
-                        _ = cancel_token.cancelled() => None,
-                        mut entries = crate::compute_auth_statuses(
-                            std::iter::once((&server_name, &auth_server)),
-                            &auth_codex_home,
-                            store_mode,
-                            keyring_backend_kind,
-                            auth.as_ref(),
-                            &auth_runtime_context,
-                        ) => entries.remove(&server_name),
-                    }
-                } else {
-                    auth_entry
-                };
                 if cancel_token.is_cancelled() {
                     outcome = Err(StartupOutcomeError::Cancelled);
                 }
-                let should_reconnect = matches!(&outcome, Err(StartupOutcomeError::Failed { .. }));
                 let status = match outcome {
                     Ok(()) => StartupTerminalStatus::Ready,
                     Err(StartupOutcomeError::Cancelled) => StartupTerminalStatus::Cancelled,
                     Err(error) => StartupTerminalStatus::Failed {
-                        reason: mcp_startup_failure_reason(auth_entry.as_ref(), &error),
-                        status_error: mcp_init_error_display(
-                            server_name.as_str(),
-                            auth_entry.as_ref(),
-                            &error,
-                        ),
+                        status_error: mcp_init_error_display(server_name.as_str(), &error),
                         summary_error: startup_outcome_error_message(error),
                     },
                 };
@@ -1133,20 +923,7 @@ impl McpConnectionManager {
                 };
                 record_mcp_diagnostic(diagnostics.as_ref(), &event, None, SystemTime::now()).await;
                 let _ = terminal.send((server_name, status));
-                // Recover even when the live consumer is stalled. The live Ready
-                // update still waits for the initial terminal update to be offered.
-                tokio::join!(
-                    async {
-                        crate::event_queue::send_startup_event(&tx_event, event, explicit_refresh)
-                            .await;
-                        drop(initial_live_update);
-                    },
-                    async {
-                        if should_reconnect {
-                            async_managed_client.reconnect_failed_startup().await;
-                        }
-                    },
-                );
+                crate::event_queue::send_startup_event(&tx_event, event, explicit_refresh).await;
             });
         }
         let startup_diagnostics_complete =
@@ -1170,13 +947,11 @@ impl McpConnectionManager {
                     StartupTerminalStatus::Cancelled => summary.cancelled.push(server_name),
                     StartupTerminalStatus::Failed {
                         summary_error,
-                        reason,
                         ..
                     } => {
                         summary.failed.push(McpStartupFailure {
                             server: server_name,
                             error: summary_error,
-                            reason,
                         });
                     }
                 }
@@ -1218,10 +993,7 @@ impl McpConnectionManager {
                 .iter()
                 .filter(|(name, _)| server_names.contains(name))
                 .map(|(name, client)| {
-                    let config = self
-                        .server_definitions
-                        .get(name)
-                        .and_then(|server| server.configured_config());
+                    let config = self.server_definitions.get(name);
                     let startup = config
                         .and_then(|config| config.startup_timeout_sec)
                         .unwrap_or(crate::rmcp_client::DEFAULT_STARTUP_TIMEOUT);
@@ -1248,7 +1020,6 @@ impl McpConnectionManager {
                     failures.push(McpStartupFailure {
                         server: server_name.clone(),
                         error: format!("required MCP server `{server_name}` was not initialized"),
-                        reason: None,
                     });
                     continue;
                 };
@@ -1258,7 +1029,6 @@ impl McpConnectionManager {
                     Err(error) => failures.push(McpStartupFailure {
                         server: server_name.clone(),
                         error: startup_outcome_error_message(error),
-                        reason: None,
                     }),
                 }
             }
@@ -1297,8 +1067,6 @@ impl McpConnectionManager {
             tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
             tool_catalog_revision: Arc::new(AtomicU64::new(0)),
             tool_catalog_cache: StdMutex::new(None),
-            resource_cache_generation: Arc::new(AtomicU64::new(0)),
-            managed_auth_scope: None,
             prefix_mcp_tool_names,
             elicitation_requests: ElicitationRequestManager::new(
                 approval_policy.value(),
@@ -1307,22 +1075,7 @@ impl McpConnectionManager {
                 ElicitationRequestRouter::default(),
             ),
             client_reuse_context: ClientReuseContext {
-                store_mode: OAuthCredentialsStoreMode::default(),
-                keyring_backend_kind: AuthKeyringBackendKind::default(),
-                runtime_context: McpRuntimeContext::new(
-                    Arc::new(codex_exec_server::EnvironmentManager::without_environments()),
-                    PathBuf::new(),
-                ),
-                codex_home: PathBuf::new(),
-                codex_apps_tools_cache_key: CodexAppsToolsCacheKey {
-                    cacheable: false,
-                    account_id: None,
-                    chatgpt_user_id: None,
-                    is_workspace_account: false,
-                    chatgpt_base_url: String::new(),
-                    mcp_endpoint: String::new(),
-                    product_sku: String::new(),
-                },
+                runtime_context: McpRuntimeContext::uninitialized(),
                 client_elicitation_capability: ElicitationCapability::default(),
                 supports_openai_form_elicitation: false,
                 discover_tools: true,
@@ -1337,45 +1090,14 @@ impl McpConnectionManager {
         !self.clients.is_empty()
     }
 
-    /// The same bound account/lifecycle owner used by managed MCP requests.
-    pub fn managed_auth_scope_is_current(&self) -> bool {
-        self.managed_auth_scope.as_ref().is_none_or(|scope| scope.validate_auth_scope().is_ok())
-            && self.clients.values().all(AsyncManagedClient::managed_auth_scope_is_current)
-    }
-
     /// Invalidates resource contents even when a runtime update reuses live connections.
-    pub fn invalidate_resource_caches(&self) {
-        self.resource_cache_generation
-            .fetch_add(1, Ordering::AcqRel);
-    }
-
     /// Refreshes discovery through each connection's existing catalog owner,
     /// including connections retained by a runtime configuration refresh.
     pub fn invalidate_caches(&self) {
-        self.invalidate_resource_caches();
         for client in self.clients.values() {
             client.invalidate_tool_catalog();
         }
         self.tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
-    }
-
-    pub(crate) fn resource_cache_key(
-        &self,
-        server: &str,
-    ) -> Option<crate::resource_client::McpResourceServerCacheKey> {
-        if !self.managed_auth_scope_is_current()
-            || !self.clients.get(server)?.managed_auth_scope_is_current()
-        {
-            return None;
-        }
-        self.clients.get(server).map(|client| {
-            crate::resource_client::McpResourceServerCacheKey {
-                // This shared ownership token identifies the connection across manager reuse.
-                connection: Arc::downgrade(&client.manager_owners),
-                generation: self.resource_cache_generation.load(Ordering::Acquire),
-                session_generation: client.connection_generation.load(Ordering::Acquire),
-            }
-        })
     }
 
     /// Monotonic identity for in-place changes to this manager's model-facing
@@ -1395,22 +1117,10 @@ impl McpConnectionManager {
                 .values()
                 .filter(|client| client.startup_complete.load(Ordering::Acquire))
                 .count() as u64
-            + self
-                .clients
-                .get(CODEX_APPS_MCP_SERVER_NAME)
-                .and_then(|client| client.codex_apps_tools_cache_context.as_ref())
-                .map_or(
-                    0,
-                    crate::codex_apps_cache::CodexAppsToolsCacheContext::content_revision,
-                )
     }
 
     pub fn shutdown_started(&self) -> bool {
         self.shutdown_started.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn contains_server(&self, server_name: &str) -> bool {
-        self.clients.contains_key(server_name)
     }
 
     /// Stop all MCP clients with one manager-wide grace period before forcing process trees.
@@ -1434,12 +1144,6 @@ impl McpConnectionManager {
             )
             .await;
             let _ = startup_diagnostics.wait_for(|recorded| *recorded).await;
-            futures::future::join_all(
-                clients
-                    .iter()
-                    .map(AsyncManagedClient::wait_for_reconnect_diagnostics),
-            )
-            .await;
         });
         if let Err(error) = shutdown_task.await {
             warn!("MCP client shutdown task failed: {error}");
@@ -1451,57 +1155,21 @@ impl McpConnectionManager {
         *self.shutdown_complete.borrow()
     }
 
-    pub fn server_origin(&self, server_name: &str) -> Option<&str> {
-        self.server_metadata
-            .get(server_name)
-            .and_then(|metadata| metadata.origin.as_ref())
-            .map(super::server::McpServerOrigin::as_str)
-    }
-
-    /// Private authority inputs for approval hashing; never surface or log this
-    /// value because a configured transport can contain credentials. Unknown
-    /// account identities are scoped to the existing client incarnation.
-    pub fn approval_authority(&self, server: &str) -> Option<(serde_json::Value, bool)> {
-        let config = self.server_definitions.get(server)?.configured_config()?;
+    /// Private authority inputs for approval hashing. Never surface or log
+    /// configured environment values. Each stdio process is incarnation-scoped.
+    pub fn approval_authority(&self, server: &str) -> Option<serde_json::Value> {
+        let config = self.server_definitions.get(server)?;
         let client = self.clients.get(server)?;
-        let stable_account = matches!(config.auth, McpServerAuth::ChatGpt)
-            && self
-                .client_reuse_context
-                .codex_apps_tools_cache_key
-                .account_id
-                .is_some()
-            && matches!(&config.transport, McpServerTransportConfig::StreamableHttp {
-                bearer_token_env_var: None, env_http_headers: None, http_headers, ..
-            } if http_headers.as_ref().is_none_or(|headers|
-                headers.keys().all(|name| !name.eq_ignore_ascii_case("authorization"))))
-            && config.is_local_environment();
-        Some((
-            serde_json::json!({
-                "transport": config.transport,
-                "environment": config.environment_id,
-                "auth": config.auth,
-                "oauth": config.oauth,
-                "oauth_resource": config.oauth_resource,
-                "account": self.client_reuse_context.codex_apps_tools_cache_key,
-                "connection": (!stable_account).then_some(client.approval_incarnation),
-            }),
-            stable_account,
-        ))
-    }
-
-    pub fn has_scoped_tool_approval(&self, server: &str, policy_key: &str) -> bool {
-        self.server_definitions
-            .get(server)
-            .and_then(EffectiveMcpServer::configured_config)
-            .and_then(|config| config.tools.get(policy_key))
-            .and_then(|tool| tool.approval_mode)
-            == Some(codex_config::AppToolApproval::Approve)
-    }
-
-    pub fn server_environment_id(&self, server_name: &str) -> Option<&str> {
-        self.server_metadata
-            .get(server_name)
-            .map(|metadata| metadata.environment_id.as_str())
+        Some(serde_json::json!({
+            "command": config.command,
+            "args": config.args,
+            "env": config.env,
+            "env_vars": config.env_vars,
+            "cwd": config.cwd,
+            // Keep the host-local approval authority stable across config upgrades.
+            "environment": codex_exec_server::LOCAL_ENVIRONMENT_ID,
+            "connection": client.approval_incarnation,
+        }))
     }
 
     pub fn plugin_id_for_mcp_server_name(&self, server_name: &str) -> Option<&str> {
@@ -1523,14 +1191,6 @@ impl McpConnectionManager {
             .get(server_name)
             .map(|metadata| metadata.tool_approval_mode(tool_name))
             .unwrap_or_default()
-    }
-
-    pub fn is_host_owned_codex_apps_server(&self, server_name: &str) -> bool {
-        server_name == CODEX_APPS_MCP_SERVER_NAME
-            && self
-                .server_definitions
-                .get(server_name)
-                .is_some_and(EffectiveMcpServer::is_host_owned_apps)
     }
 
     pub fn set_approval_policy(&self, approval_policy: &Constrained<AskForApproval>) {
@@ -1610,11 +1270,7 @@ impl McpConnectionManager {
         let scope = &self.client_reuse_context;
         self.server_definitions.get(name).is_some_and(|definition| {
             scope.runtime_context.is_compatible_with(runtime)
-                && scope.runtime_context.server_scope_matches(runtime, definition.config())
-                && scope.store_mode == config.mcp_oauth_credentials_store_mode
-                && scope.keyring_backend_kind == config.auth_keyring_backend_kind
-                && scope.codex_home == config.codex_home
-                && scope.codex_apps_tools_cache_key == config.codex_apps_tools_cache_key(None)
+                && scope.runtime_context.server_scope_matches(runtime, definition)
                 && scope.client_elicitation_capability == config.client_elicitation_capability
                 && self.prefix_mcp_tool_names == config.prefix_mcp_tool_names
                 && self.elicitation_requests.approval_policy.lock()
@@ -1650,7 +1306,7 @@ impl McpConnectionManager {
                 Vec::new()
             };
             client
-                .commit_tools(catalog.generation, tools, &self.tool_catalog_revision)
+                .commit_tools(tools, &self.tool_catalog_revision)
                 .map_err(|_| failure())
         })
         .await
@@ -1667,8 +1323,7 @@ impl McpConnectionManager {
         let diagnostic = |message| McpServerCollectionError::new(server_name.to_owned(), message);
         let client = self.clients.get(server_name)
             .ok_or_else(|| diagnostic("MCP tool startup is unavailable"))?;
-        let config = self.server_definitions.get(server_name)
-            .and_then(EffectiveMcpServer::configured_config);
+        let config = self.server_definitions.get(server_name);
         let startup = config.and_then(|config| config.startup_timeout_sec)
             .unwrap_or(crate::rmcp_client::DEFAULT_STARTUP_TIMEOUT);
         let discovery = config.and_then(|config| config.tool_timeout_sec)
@@ -1677,7 +1332,6 @@ impl McpConnectionManager {
             let client = client.client().await.map_err(|err| diagnostic(match err {
                 StartupOutcomeError::Cancelled => "MCP tool startup was cancelled",
                 StartupOutcomeError::InvalidConfiguration { .. } => "MCP tool startup rejected invalid configuration",
-                err if err.is_authentication_required() => "MCP tool startup requires authentication",
                 err if err.is_timeout() => "MCP initialization or tool discovery timed out",
                 _ => "MCP initialization or tool discovery failed",
             }))?;
@@ -1715,29 +1369,14 @@ impl McpConnectionManager {
     /// Returns an immutable tool view, cached only when one revision covered the build.
     #[instrument(level = "trace", skip_all, fields(mcp_server_count = self.clients.len()))]
     pub async fn list_all_tools_snapshot(&self) -> Arc<Vec<ToolInfo>> {
-        for managed_client in self.clients.values() {
-            managed_client.reconnect_failed_startup().await;
-        }
-
         // Retry one raced build, but never wait indefinitely for a quiet interval.
         for retry in [true, false] {
             let revision = self.tool_catalog_revision();
-            if self.managed_auth_scope_is_current()
-                && let Some(tools) = self.cached_tool_catalog(revision)
-            {
+            if let Some(tools) = self.cached_tool_catalog(revision) {
                 return tools;
             }
 
-            let mut tools = self.build_tool_catalog().await;
-            let invalid = self.clients.iter()
-                .filter(|(_, client)| !client.managed_auth_scope_is_current())
-                .map(|(name, _)| name.as_str())
-                .collect::<HashSet<_>>();
-            if !invalid.is_empty() || !self.managed_auth_scope_is_current() {
-                tools.retain(|tool| !invalid.contains(tool.server_name.as_str()));
-                // Never replace a valid aggregate cache with an auth outage.
-                return Arc::new(tools);
-            }
+            let tools = self.build_tool_catalog().await;
             if revision != self.tool_catalog_revision() {
                 if retry {
                     tokio::task::yield_now().await;
@@ -1783,7 +1422,7 @@ impl McpConnectionManager {
         let mut listings = JoinSet::new();
         for (server_name, managed_client) in &self.clients {
             if !managed_client.startup_complete.load(Ordering::Acquire)
-                && !managed_client.has_cached_tools()
+                && !managed_client.has_deferred_tools()
             {
                 unavailable_server_count += 1;
                 continue;
@@ -1791,7 +1430,7 @@ impl McpConnectionManager {
             let server_name = server_name.clone();
             let managed_client = managed_client.clone();
             listings.spawn(async move {
-                let has_cached_tools = managed_client.has_cached_tools();
+                let has_deferred_tools = managed_client.has_deferred_tools();
                 let startup_complete = managed_client
                     .startup_complete
                     .load(std::sync::atomic::Ordering::Acquire);
@@ -1800,20 +1439,20 @@ impl McpConnectionManager {
                     .instrument(trace_span!(
                         "list_tools_for_server",
                         server_name = %server_name,
-                        has_cached_tools,
+                        has_deferred_tools,
                         startup_complete
                     ))
                     .await;
                 (
                     server_name,
-                    has_cached_tools,
+                    has_deferred_tools,
                     startup_complete,
                     server_tools,
                 )
             });
         }
         while let Some(result) = listings.join_next().await {
-            let Ok((server_name, has_cached_tools, startup_complete, server_tools)) = result else {
+            let Ok((server_name, has_deferred_tools, startup_complete, server_tools)) = result else {
                 unavailable_server_count += 1;
                 warn!("MCP server tool listing task failed");
                 continue;
@@ -1822,7 +1461,7 @@ impl McpConnectionManager {
                 unavailable_server_count += 1;
                 trace!(
                     server_name = %server_name,
-                    has_cached_tools,
+                    has_deferred_tools,
                     startup_complete,
                     "MCP server tools unavailable while building tool list"
                 );
@@ -1849,111 +1488,12 @@ impl McpConnectionManager {
     /// the aggregate catalog for every configured server.
     pub async fn tool_info(&self, server_name: &str, tool_name: &str) -> Option<ToolInfo> {
         let managed_client = self.clients.get(server_name)?;
-        managed_client.reconnect_failed_startup().await;
         managed_client
             .tool_info(tool_name)
             .await
             .map(|tool| self.with_server_metadata(tool))
     }
 
-    /// Force-refresh codex apps tools by bypassing the in-process cache.
-    ///
-    /// On success, the refreshed tools replace shared cache contents when the
-    /// cache is enabled and the latest filtered tools are returned directly to
-    /// the caller. On failure, existing shared cache contents remain unchanged.
-    pub async fn hard_refresh_codex_apps_tools_cache(&self) -> Result<Vec<ToolInfo>> {
-        let duration = McpDuration::new(
-            CODEX_APPS_REFRESH_DURATION_METRIC,
-            [("path", "legacy"), ("trigger", "explicit")],
-        );
-        let result = self.hard_refresh_codex_apps_tools().await;
-        duration.finish(&result);
-        result
-    }
-
-    async fn hard_refresh_codex_apps_tools(&self) -> Result<Vec<ToolInfo>> {
-        if !self.is_host_owned_codex_apps_server(CODEX_APPS_MCP_SERVER_NAME) {
-            return Err(anyhow!("host-owned MCP server '{CODEX_APPS_MCP_SERVER_NAME}' is unavailable"));
-        }
-        let managed_client = self
-            .clients
-            .get(CODEX_APPS_MCP_SERVER_NAME)
-            .ok_or_else(|| anyhow!("unknown MCP server '{CODEX_APPS_MCP_SERVER_NAME}'"))?
-            .client_for_operation()
-            .await
-            .context("failed to get client")?;
-
-        let catalog_refresh = managed_client.catalog_refresh_lock.lock().await;
-        let list_duration = McpDuration::new(
-            MCP_TOOLS_LIST_DURATION_METRIC,
-            [("cache", "miss"), ("trigger", "explicit")],
-        );
-        let listed: Result<_> = async {
-            let catalog = managed_client
-                .current_catalog()
-                .ok_or_else(|| anyhow!("MCP catalog is refreshing after session reinitialization"))?;
-            let fetch_ticket = managed_client
-                .codex_apps_tools_cache_context
-                .as_ref()
-                .map(|cache_context| cache_context.begin_fetch(CodexAppsToolsFetchSource::HardRefresh));
-            let tools = list_tools_for_client_uncached(
-                CODEX_APPS_MCP_SERVER_NAME,
-                /*is_codex_apps_mcp_server*/ true,
-                /*codex_apps_refresh_trigger*/ "explicit",
-                &managed_client.client,
-                managed_client.tool_timeout,
-                catalog.server_instructions.as_deref(),
-            )
-            .await
-            .with_context(|| {
-                format!("failed to refresh tools for MCP server '{CODEX_APPS_MCP_SERVER_NAME}'")
-            })?;
-
-            if managed_client.client.session_generation() != catalog.generation
-                || !managed_client.client.managed_auth_scope_is_current()
-            {
-                return Err(anyhow!("MCP session changed during tool discovery"));
-            }
-
-            let tools = match (
-                managed_client.codex_apps_tools_cache_context.as_ref(),
-                fetch_ticket,
-            ) {
-                (Some(cache_context), Some(fetch_ticket)) => {
-                    // Recheck inside the publication queue. Its return remains
-                    // the transport-owned list even when a different fetch wins.
-                    let publication_client = Arc::clone(&managed_client.client);
-                    let generation = catalog.generation;
-                    cache_context
-                        .publish_if_newest_accepted(fetch_ticket, &catalog.server_info, tools, move || {
-                            publication_client.session_generation() == generation
-                                && publication_client.managed_auth_scope_is_current()
-                        })
-                        .await
-                }
-                (None, None) => tools,
-                _ => unreachable!("Codex Apps fetch ticket requires cache context"),
-            };
-            Ok((catalog.generation, tools))
-        }
-        .await;
-        list_duration.finish(&listed);
-        let (generation, tools) = listed?;
-        let tools = filter_tools(tools, &managed_client.tool_filter);
-        managed_client.commit_tools(generation, tools, &self.tool_catalog_revision)?;
-        drop(catalog_refresh);
-        let tools = self
-            .list_all_tools_snapshot()
-            .await
-            .iter()
-            .filter(|tool| tool.server_name == CODEX_APPS_MCP_SERVER_NAME)
-            .cloned()
-            .collect();
-        Ok(tools)
-    }
-
-    /// Returns resources and sanitized per-server failures from servers
-    /// selected by `include_server`.
     pub async fn list_all_resources(
         &self,
         include_server: impl Fn(&str) -> bool,
@@ -1992,17 +1532,9 @@ impl McpConnectionManager {
             let task_server = server_name.clone();
             let uri_prefix = uri_prefix.map(str::to_owned);
             let abort_handle = join_set.spawn(async move {
-                async_managed_client.reconnect_failed_startup().await;
                 let managed_client = match async_managed_client.client_for_operation().await {
                     Ok(client) => client,
-                    Err(err) => {
-                        let message = if err.is_authentication_required() {
-                            "server requires authentication".to_string()
-                        } else {
-                            format!("server unavailable: {err}")
-                        };
-                        return (server_name, Err(anyhow!(message)));
-                    }
+                    Err(err) => return (server_name, Err(anyhow!("server unavailable: {err}"))),
                 };
                 let Some(catalog) = managed_client.current_catalog() else {
                     return (server_name, Err(anyhow!("MCP negotiated catalog is refreshing")));
@@ -2019,13 +1551,12 @@ impl McpConnectionManager {
                         })
                     },
                     |cursor, remaining| {
-                        let generation = catalog.generation;
                         async move {
                             let params = cursor.map(|cursor| {
                                 PaginatedRequestParams::default().with_cursor(Some(cursor))
                             });
                             let page = client
-                                .list_resources_bound(params, Some(remaining), Some(generation))
+                                .list_resources(params, Some(remaining))
                                 .await?;
                             Ok((page.resources, page.next_cursor))
                         }
@@ -2110,17 +1641,9 @@ impl McpConnectionManager {
             let async_managed_client = async_managed_client.clone();
             let task_server = server_name.clone();
             let abort_handle = join_set.spawn(async move {
-                async_managed_client.reconnect_failed_startup().await;
                 let managed_client = match async_managed_client.client_for_operation().await {
                     Ok(client) => client,
-                    Err(err) => {
-                        let message = if err.is_authentication_required() {
-                            "server requires authentication".to_string()
-                        } else {
-                            format!("server unavailable: {err}")
-                        };
-                        return (server_name, Err(anyhow!(message)));
-                    }
+                    Err(err) => return (server_name, Err(anyhow!("server unavailable: {err}"))),
                 };
                 let Some(catalog) = managed_client.current_catalog() else {
                     return (server_name, Err(anyhow!("MCP negotiated catalog is refreshing")));
@@ -2188,25 +1711,15 @@ impl McpConnectionManager {
 
         for (server_name, async_managed_client) in clients_snapshot
             .iter()
-            .filter(|(server_name, _)| {
-                include_server(server_name) && !self.is_host_owned_codex_apps_server(server_name)
-            })
+            .filter(|(server_name, _)| include_server(server_name))
         {
             let server_name = server_name.clone();
             let async_managed_client = async_managed_client.clone();
             let task_server = server_name.clone();
             let abort_handle = join_set.spawn(async move {
-                async_managed_client.reconnect_failed_startup().await;
                 let managed_client = match async_managed_client.client_for_operation().await {
                     Ok(client) => client,
-                    Err(err) => {
-                        let message = if err.is_authentication_required() {
-                            "server requires authentication".to_string()
-                        } else {
-                            format!("server unavailable: {err}")
-                        };
-                        return (server_name, Err(anyhow!(message)));
-                    }
+                    Err(err) => return (server_name, Err(anyhow!("server unavailable: {err}"))),
                 };
                 let Some(catalog) = managed_client.current_catalog() else {
                     return (server_name, Err(anyhow!("MCP negotiated catalog is refreshing")));
@@ -2219,13 +1732,12 @@ impl McpConnectionManager {
                     managed_client.tool_timeout,
                     |_| false,
                     |cursor, remaining| {
-                        let generation = catalog.generation;
                         async move {
                             let params = cursor.map(|cursor| {
                                 PaginatedRequestParams::default().with_cursor(Some(cursor))
                             });
                             let page = client
-                                .list_resource_templates_bound(params, Some(remaining), Some(generation))
+                                .list_resource_templates(params, Some(remaining))
                                 .await?;
                             Ok((page.resource_templates, page.next_cursor))
                         }
@@ -2306,25 +1818,15 @@ impl McpConnectionManager {
         for (server_name, async_managed_client) in self
             .clients
             .iter()
-            .filter(|(server_name, _)| {
-                include_server(server_name) && !self.is_host_owned_codex_apps_server(server_name)
-            })
+            .filter(|(server_name, _)| include_server(server_name))
         {
             let server_name = server_name.clone();
             let async_managed_client = async_managed_client.clone();
             let task_server = server_name.clone();
             let abort_handle = join_set.spawn(async move {
-                async_managed_client.reconnect_failed_startup().await;
                 let managed_client = match async_managed_client.client_for_operation().await {
                     Ok(client) => client,
-                    Err(err) => {
-                        let message = if err.is_authentication_required() {
-                            "server requires authentication".to_string()
-                        } else {
-                            format!("server unavailable: {err}")
-                        };
-                        return (server_name, Err(anyhow!(message)));
-                    }
+                    Err(err) => return (server_name, Err(anyhow!("server unavailable: {err}"))),
                 };
                 let Some(catalog) = managed_client.current_catalog() else {
                     return (server_name, Err(anyhow!("MCP negotiated catalog is refreshing")));
@@ -2512,9 +2014,7 @@ impl McpConnectionManager {
             .ok_or_else(|| anyhow!("MCP tool `{server}/{tool}` is absent from the current catalog; no call was sent"))?;
         if let Some(expected) = expected {
             let wrapper = &self.clients[server];
-            let live = wrapper.prepare_tool_for_model(contract.clone())
-                .map(|tool| self.with_server_metadata(tool))
-                .ok_or_else(|| anyhow!("MCP tool `{server}/{tool}` cannot be safely projected; no call was sent"))?;
+            let live = self.with_server_metadata(wrapper.prepare_tool_for_model(contract.clone()));
             if !mcp_tool_contract_matches(expected, &live) {
                 return Err(anyhow!("MCP tool contract for `{server}/{tool}` changed since authorization; no call was sent. Refresh discovery before retrying"));
             }
@@ -2541,20 +2041,18 @@ impl McpConnectionManager {
         // under an approval checked against a catalog that has since changed.
         if !client.current_catalog().is_some_and(|current| {
             Arc::ptr_eq(&current, &catalog)
-                || (current.generation == catalog.generation
-                    && current.tools.iter().find(|entry| entry.tool.name == tool)
-                        .is_some_and(|entry| mcp_tool_contract_matches(contract, entry)))
+                || current.tools.iter().find(|entry| entry.tool.name == tool)
+                    .is_some_and(|entry| mcp_tool_contract_matches(contract, entry))
         }) {
             return Err(anyhow!("MCP tool catalog for `{server}` changed before dispatch; no call was sent"));
         }
         let result: rmcp::model::CallToolResult = client
             .client
-            .call_tool_for_generation_observed(
+            .call_tool_observed(
                 tool.to_string(),
                 arguments,
                 meta,
                 Some(client.tool_timeout),
-                catalog.generation,
                 observation,
             )
             .await
@@ -2629,11 +2127,6 @@ impl McpConnectionManager {
         server: &str,
         params: Option<PaginatedRequestParams>,
     ) -> Result<ListResourceTemplatesResult> {
-        // Hosted Apps has no templates. Same-name extension/config registrations
-        // retain discovery because their effective registration is not host-owned.
-        if self.is_host_owned_codex_apps_server(server) {
-            return Ok(ListResourceTemplatesResult::with_all_items(Vec::new()));
-        }
         let managed = self.client_by_name(server).await?;
         let client = managed.client.clone();
         let timeout = Some(managed.tool_timeout);
@@ -2661,32 +2154,17 @@ impl McpConnectionManager {
             .with_context(|| format!("resources/read failed for `{server}` ({uri})"))
     }
 
-    /// Returns presentation metadata without waiting for uncached clients still initializing.
-    /// Cached values will be used if available and the server is still starting up.
+    /// Returns initialized stdio server presentation metadata.
     pub(crate) async fn list_available_server_infos(&self) -> HashMap<String, McpServerInfo> {
         let mut server_infos = HashMap::new();
         for (server_name, client) in &self.clients {
-            if !client.managed_auth_scope_is_current() {
-                continue;
-            }
             if !client.startup_complete.load(Ordering::Acquire) {
-                if let Some(server_info) = client.cached_server_info() {
-                    server_infos.insert(server_name.clone(), server_info);
-                }
                 continue;
             }
-            match client.client().await {
-                Ok(managed_client) => {
-                    if let Some(catalog) = managed_client.current_catalog() {
-                        server_infos
-                            .insert(server_name.clone(), catalog.server_info.as_ref().clone());
-                    }
-                }
-                Err(_) => {
-                    if let Some(server_info) = client.cached_server_info() {
-                        server_infos.insert(server_name.clone(), server_info);
-                    }
-                }
+            if let Ok(managed_client) = client.client().await
+                && let Some(catalog) = managed_client.current_catalog()
+            {
+                server_infos.insert(server_name.clone(), catalog.server_info.as_ref().clone());
             }
         }
         server_infos
@@ -2695,15 +2173,10 @@ impl McpConnectionManager {
     fn with_server_metadata(&self, mut tool: ToolInfo) -> ToolInfo {
         let Some(metadata) = self.server_metadata.get(&tool.server_name) else {
             tool.supports_parallel_tool_calls = false;
-            tool.server_origin = None;
             return tool;
         };
 
         tool.supports_parallel_tool_calls = metadata.supports_parallel_tool_calls;
-        tool.server_origin = metadata
-            .origin
-            .as_ref()
-            .map(|origin| origin.as_str().to_string());
         tool
     }
 
@@ -2722,8 +2195,6 @@ impl McpConnectionManager {
 /// determine the provider contract or carry authority across a catalog change.
 pub fn mcp_tool_contract_matches(sampled: &ToolInfo, live: &ToolInfo) -> bool {
     sampled.server_name == live.server_name
-        && sampled.server_origin == live.server_origin
-        && sampled.connector_id == live.connector_id
         && sampled.supports_parallel_tool_calls == live.supports_parallel_tool_calls
         && sampled.tool == live.tool
 }
@@ -2737,21 +2208,6 @@ impl Drop for McpConnectionManager {
         }
         self.clients.clear();
     }
-}
-
-/// Makes ChatGPT authentication available to servers that explicitly opt in.
-/// The HTTP transport applies it only when no configured authorization resolves.
-fn chatgpt_auth_provider_for_server(
-    server: &EffectiveMcpServer,
-    chatgpt_auth_provider: Option<SharedAuthProvider>,
-) -> Option<SharedAuthProvider> {
-    if !server
-        .configured_config()
-        .is_some_and(|config| matches!(&config.auth, McpServerAuth::ChatGpt))
-    {
-        return None;
-    }
-    chatgpt_auth_provider
 }
 
 async fn emit_update(
@@ -2799,9 +2255,8 @@ pub fn redacted_mcp_diagnostic(event: &EventMsg) -> Option<EventMsg> {
             let status = match &update.status {
                 McpStartupStatus::Starting => McpStartupStatus::Starting,
                 McpStartupStatus::Ready => McpStartupStatus::Ready,
-                McpStartupStatus::Failed { reason, .. } => McpStartupStatus::Failed {
+                McpStartupStatus::Failed { .. } => McpStartupStatus::Failed {
                     error: REDACTED_FAILURE.to_owned(),
-                    reason: *reason,
                 },
                 McpStartupStatus::Cancelled => McpStartupStatus::Cancelled,
             };
@@ -2824,7 +2279,6 @@ pub fn redacted_mcp_diagnostic(event: &EventMsg) -> Option<EventMsg> {
                     .map(|failure| McpStartupFailure {
                         server: failure.server.clone(),
                         error: REDACTED_FAILURE.to_owned(),
-                        reason: failure.reason,
                     })
                     .collect(),
             }))
@@ -2841,53 +2295,8 @@ pub fn redacted_mcp_diagnostic(event: &EventMsg) -> Option<EventMsg> {
     }
 }
 
-fn mcp_startup_failure_reason(
-    entry: Option<&McpAuthStatusEntry>,
-    error: &StartupOutcomeError,
-) -> Option<McpStartupFailureReason> {
-    if !error.is_authentication_required() {
-        return None;
-    }
-
-    match entry.map(|entry| entry.auth_state) {
-        Some(McpAuthState::LoggedOut(McpLoginRequirement::Reauthentication)) => {
-            Some(McpStartupFailureReason::ReauthenticationRequired)
-        }
-        Some(
-            McpAuthState::Unsupported
-            | McpAuthState::Unknown
-            | McpAuthState::LoggedOut(McpLoginRequirement::Login)
-            | McpAuthState::BearerToken
-            | McpAuthState::OAuth,
-        )
-        | None => None,
-    }
-}
-
-fn mcp_init_error_display(
-    server_name: &str,
-    entry: Option<&McpAuthStatusEntry>,
-    err: &StartupOutcomeError,
-) -> String {
-    if let Some(McpServerTransportConfig::StreamableHttp {
-        url,
-        bearer_token_env_var,
-        http_headers,
-        ..
-    }) = entry.and_then(|entry| entry.config.as_ref().map(|config| &config.transport))
-        && url == "https://api.githubcopilot.com/mcp/"
-        && bearer_token_env_var.is_none()
-        && http_headers.as_ref().map(HashMap::is_empty).unwrap_or(true)
-        && err.is_authentication_required()
-    {
-        format!(
-            "GitHub MCP does not support OAuth. Log in by adding a personal access token (https://github.com/settings/personal-access-tokens) to your environment and config.toml:\n[mcp_servers.{server_name}]\nbearer_token_env_var = CODEX_GITHUB_PERSONAL_ACCESS_TOKEN"
-        )
-    } else if is_mcp_client_auth_required_error(err) {
-        format!(
-            "The {server_name} MCP server is not logged in. Run `codex mcp login {server_name}`."
-        )
-    } else if is_mcp_client_startup_timeout_error(err) {
+fn mcp_init_error_display(server_name: &str, err: &StartupOutcomeError) -> String {
+    if err.is_timeout() {
         format!(
             "MCP client for `{server_name}` timed out during startup: {err}. Check `startup_timeout_sec` for initialization and `tool_timeout_sec` for tool discovery."
         )
@@ -2902,13 +2311,5 @@ fn startup_outcome_error_message(error: StartupOutcomeError) -> String {
         StartupOutcomeError::Failed { error, .. }
         | StartupOutcomeError::InvalidConfiguration { error } => error,
     }
-}
-
-fn is_mcp_client_auth_required_error(error: &StartupOutcomeError) -> bool {
-    error.is_authentication_required()
-}
-
-fn is_mcp_client_startup_timeout_error(error: &StartupOutcomeError) -> bool {
-    error.is_timeout()
 }
 
