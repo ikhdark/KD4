@@ -36,6 +36,7 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::items::ContextCompactionItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::CompactedItem;
 use codex_protocol::protocol::CompactionMode;
 use codex_protocol::protocol::CompactionOperation;
@@ -60,6 +61,16 @@ const MAX_REMOTE_COMPACTION_V2_STREAM_RETRIES: u64 = 2;
 // generation is silence to the progress deadline. Long tasks grow the summary; at
 // about 14K tokens it needed ~300 s and the default 300 s deadline failed every attempt.
 const REMOTE_COMPACTION_V2_PROGRESS_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+// A provider can finish building the checkpoint before sending HTTP headers.
+// Preserve the previous compaction allowance explicitly, not as a side effect
+// of configuring the response-progress watchdog.
+const REMOTE_COMPACTION_V2_HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+fn remote_compaction_http_header_timeout(provider: &ModelProviderInfo) -> Duration {
+    provider
+        .stream_idle_timeout()
+        .max(REMOTE_COMPACTION_V2_HTTP_HEADER_TIMEOUT)
+}
 
 fn remote_compaction_progress_timeout(provider: &ModelProviderInfo) -> Duration {
     provider
@@ -460,9 +471,11 @@ struct RemoteCompactionV2Output {
 }
 
 
+#[allow(clippy::too_many_arguments)]
 async fn run_remote_compaction_request_v2(
     sess: &Session,
     turn_context: &TurnContext,
+    request_effort: Option<ReasoningEffortConfig>,
     client_session: &mut ModelClientSession,
     prompt: &Prompt,
     responses_metadata: &CodexResponsesMetadata,
@@ -478,11 +491,8 @@ async fn run_remote_compaction_request_v2(
         .min(MAX_REMOTE_COMPACTION_V2_STREAM_RETRIES);
     let mut retry_state = ResponsesStreamRetryState::new(max_retries, recovery_wait);
     turn_context.turn_timing_state.begin_compaction_generation();
-    // Send the sampling requests' request-level effort baseline. The retained
-    // positional updates, plus any appended before the trigger, select the
-    // effective effort, so the compaction prompt is the turn prompt plus its
-    // suffix and keeps the cached prefix.
-    let request_effort = sess.compaction_request_reasoning_effort(turn_context).await;
+    // Reuse the wire effort paired with the prompt's positional updates, even
+    // if a late selection arrives during preparation or a transport retry.
     loop {
         retry_state.check_retry_budget(cancellation_token)?;
         retry_state.begin_attempt(turn_context, ResponsesStreamRequest::RemoteCompactionV2);

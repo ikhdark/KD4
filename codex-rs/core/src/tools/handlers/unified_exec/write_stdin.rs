@@ -26,6 +26,7 @@ use super::super::shell_spec::create_write_stdin_tool_with_max_timeout;
 use super::post_unified_exec_tool_use_payload;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WriteStdinArgs {
     // The model is trained on `session_id`.
     session_id: u32,

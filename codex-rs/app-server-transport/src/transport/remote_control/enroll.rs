@@ -1,3 +1,4 @@
+use super::RemoteControlEnrollmentLease;
 use super::RemoteControlServiceDeferred;
 use super::diagnostic_remote_control_url;
 use super::protocol::RemoteControlPairingStatusRequest;
@@ -472,6 +473,43 @@ pub(super) async fn load_persisted_remote_control_enrollment(
             Ok(None)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn persist_remote_control_enrollment<G: Send + 'static>(
+    lease: &RemoteControlEnrollmentLease<'_>,
+    state_db: &StateRuntime,
+    remote_control_target: &RemoteControlTarget,
+    account_id: &str,
+    app_server_client_name: Option<&str>,
+    enrollment: &RemoteControlEnrollment,
+    remote_control_enabled: Option<bool>,
+    guards: G,
+) -> io::Result<G> {
+    let state_db = state_db.clone();
+    let remote_control_target = remote_control_target.clone();
+    let account_id = account_id.to_string();
+    let app_server_client_name = app_server_client_name.map(str::to_string);
+    let enrollment = enrollment.clone();
+    let ((guards, _), ()) = lease
+        .state
+        .run_persistence(
+            Some(&lease.lifecycle),
+            (guards, lease.permit.clone()),
+            async move {
+                update_persisted_remote_control_enrollment(
+                    Some(&state_db),
+                    &remote_control_target,
+                    &account_id,
+                    app_server_client_name.as_deref(),
+                    Some(&enrollment),
+                    remote_control_enabled,
+                )
+                .await
+            },
+        )
+        .await?;
+    Ok(guards)
 }
 
 pub(super) async fn update_persisted_remote_control_enrollment(

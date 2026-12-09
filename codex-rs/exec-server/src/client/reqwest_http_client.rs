@@ -12,10 +12,14 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use codex_exec_server_protocol::JSONRPCErrorError;
+use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClient as SharedHttpClient;
 use codex_http_client::HttpClientBuilder;
+use codex_http_client::HttpClientFactory;
 use codex_http_client::HttpError;
 use codex_http_client::HttpResponse;
+use codex_http_client::OutboundProxyPolicy;
+use codex_http_client::RouteAwareClientPool;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -45,6 +49,43 @@ use crate::rpc::invalid_params;
 /// the repository-owned HTTP transport.
 #[derive(Clone, Default)]
 pub struct ReqwestHttpClient;
+
+/// The orchestrator's local HTTP capability. Unconfigured callers and remote
+/// executors still use the transport-default runner under their own authority.
+#[derive(Debug)]
+pub(crate) struct ConfiguredReqwestHttpClient {
+    routed: Option<RoutedHttpClients>,
+}
+
+#[derive(Debug)]
+struct RoutedHttpClients {
+    follow: RouteAwareClientPool,
+    stop: RouteAwareClientPool,
+}
+
+impl ConfiguredReqwestHttpClient {
+    pub(crate) fn new(factory: HttpClientFactory) -> Self {
+        let routed = (factory.outbound_proxy_policy() == OutboundProxyPolicy::RespectSystemProxy)
+            .then(|| RoutedHttpClients {
+                follow: RouteAwareClientPool::with_chatgpt_cloudflare_cookies_without_request_logging(
+                    factory.clone(),
+                    ClientRouteClass::Other,
+                ),
+                stop: RouteAwareClientPool::with_chatgpt_cloudflare_cookies_without_redirects_or_request_logging(
+                    factory,
+                    ClientRouteClass::Other,
+                ),
+            });
+        Self { routed }
+    }
+
+    fn pool(&self, policy: HttpRedirectPolicy) -> Option<&RouteAwareClientPool> {
+        self.routed.as_ref().map(|clients| match policy {
+            HttpRedirectPolicy::Follow => &clients.follow,
+            HttpRedirectPolicy::Stop => &clients.stop,
+        })
+    }
+}
 
 /// Streaming response state held between the initial HTTP response and
 /// downstream body-delta forwarding.
@@ -150,52 +191,78 @@ impl HttpClient for ReqwestHttpClient {
         &self,
         params: HttpRequestParams,
     ) -> BoxFuture<'_, Result<HttpRequestResponse, ExecServerError>> {
-        async move {
-            let runner = ReqwestHttpRequestRunner::new(params.timeout_ms, params.redirect_policy);
-            let (response, _) = runner
-                .run(HttpRequestParams {
-                    stream_response: false,
-                    ..params
-                })
-                .await
-                .map_err(|error| ExecServerError::Server {
-                    code: error.code,
-                    message: error.message,
-                    data: error.data,
-                })?;
-            Ok(response)
-        }
-        .boxed()
+        local_request(params, None).boxed()
     }
 
     fn http_request_stream(
         &self,
         params: HttpRequestParams,
     ) -> BoxFuture<'_, Result<(HttpRequestResponse, HttpResponseBodyStream), ExecServerError>> {
-        async move {
-            let runner = ReqwestHttpRequestRunner::new(params.timeout_ms, params.redirect_policy);
-            let (response, pending_stream) = runner
-                .run(HttpRequestParams {
-                    stream_response: true,
-                    ..params
-                })
-                .await
-                .map_err(|error| ExecServerError::Server {
-                    code: error.code,
-                    message: error.message,
-                    data: error.data,
-                })?;
-            let pending_stream = pending_stream.ok_or_else(|| {
-                ExecServerError::Protocol(
-                    "http request stream did not return a response body stream".to_string(),
-                )
-            })?;
-            Ok((
-                response,
-                HttpResponseBodyStream::local(pending_stream.response),
-            ))
-        }
-        .boxed()
+        local_request_stream(params, None).boxed()
+    }
+}
+
+impl HttpClient for ConfiguredReqwestHttpClient {
+    fn http_request(
+        &self,
+        params: HttpRequestParams,
+    ) -> BoxFuture<'_, Result<HttpRequestResponse, ExecServerError>> {
+        let pool = self.pool(params.redirect_policy);
+        local_request(params, pool).boxed()
+    }
+
+    fn http_request_stream(
+        &self,
+        params: HttpRequestParams,
+    ) -> BoxFuture<'_, Result<(HttpRequestResponse, HttpResponseBodyStream), ExecServerError>> {
+        let pool = self.pool(params.redirect_policy);
+        local_request_stream(params, pool).boxed()
+    }
+}
+
+async fn local_request(
+    params: HttpRequestParams,
+    pool: Option<&RouteAwareClientPool>,
+) -> Result<HttpRequestResponse, ExecServerError> {
+    let runner = ReqwestHttpRequestRunner::new(params.timeout_ms, params.redirect_policy);
+    let (response, _) = runner
+        .run_with_pool(
+            HttpRequestParams { stream_response: false, ..params },
+            pool,
+        )
+        .await
+        .map_err(local_request_error)?;
+    Ok(response)
+}
+
+async fn local_request_stream(
+    params: HttpRequestParams,
+    pool: Option<&RouteAwareClientPool>,
+) -> Result<(HttpRequestResponse, HttpResponseBodyStream), ExecServerError> {
+    let runner = ReqwestHttpRequestRunner::new(params.timeout_ms, params.redirect_policy);
+    let (response, pending_stream) = runner
+        .run_with_pool(
+            HttpRequestParams { stream_response: true, ..params },
+            pool,
+        )
+        .await
+        .map_err(local_request_error)?;
+    let pending_stream = pending_stream.ok_or_else(|| {
+        ExecServerError::Protocol(
+            "http request stream did not return a response body stream".to_string(),
+        )
+    })?;
+    Ok((
+        response,
+        HttpResponseBodyStream::local(pending_stream.response),
+    ))
+}
+
+fn local_request_error(error: JSONRPCErrorError) -> ExecServerError {
+    ExecServerError::Server {
+        code: error.code,
+        message: error.message,
+        data: error.data,
     }
 }
 
@@ -210,8 +277,15 @@ impl ReqwestHttpRequestRunner {
     pub(crate) async fn run(
         &self,
         params: HttpRequestParams,
-    ) -> Result<(HttpRequestResponse, Option<PendingReqwestHttpBodyStream>), JSONRPCErrorError>
-    {
+    ) -> Result<(HttpRequestResponse, Option<PendingReqwestHttpBodyStream>), JSONRPCErrorError> {
+        self.run_with_pool(params, None).await
+    }
+
+    async fn run_with_pool(
+        &self,
+        params: HttpRequestParams,
+        pool: Option<&RouteAwareClientPool>,
+    ) -> Result<(HttpRequestResponse, Option<PendingReqwestHttpBodyStream>), JSONRPCErrorError> {
         let deadline = self
             .timeout
             .map(|timeout| {
@@ -247,44 +321,69 @@ impl ReqwestHttpRequestRunner {
         );
         let mut headers = Self::build_headers(params.headers)?;
         codex_otel::inject_span_w3c_trace_headers(&request_span, &mut headers);
-        // Client construction can read custom certificates and platform roots. Keep it off the
-        // async worker and inside the same deadline as the request; this worker never sends HTTP.
-        let prepare = ReqwestHttpClientSlot::for_policy(self.redirect_policy)
-            .get_or_prepare(self.redirect_policy);
-        let client = match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, prepare)
+        let response = if let Some(pool) = pool {
+            let mut request = pool
+                .request(method.clone(), params.url.clone())
+                .headers(headers);
+            if let Some(deadline) = deadline {
+                request = request.deadline(deadline);
+            }
+            if let Some(body) = params.body {
+                request = request.body(body.into_inner());
+            }
+            request
+                .send()
+                .instrument(request_span.clone())
                 .await
-                .map_err(|_| {
-                    internal_error("http/request timed out preparing HTTP client".into())
-                })?,
-            None => prepare.await,
-        }
-        .map_err(internal_error)?;
-        let mut request = client
-            .request(method.clone(), params.url.clone())
-            .headers(headers);
-        if let Some(deadline) = deadline {
-            let timeout = deadline
-                .checked_duration_since(tokio::time::Instant::now())
-                .filter(|timeout| !timeout.is_zero())
-                .ok_or_else(|| {
-                    internal_error("http/request timed out preparing HTTP client".into())
-                })?;
-            request = request.timeout(timeout);
-        }
-        if let Some(body) = params.body {
-            request = request.body(body.into_inner());
-        }
+                .map_err(|error| {
+                    let category = error.safe_category();
+                    request_span.record("error.type", category);
+                    if error.is_timeout() {
+                        internal_error("http/request timed out".into())
+                    } else {
+                        internal_error(format!("http/request failed ({category})"))
+                    }
+                })?
+        } else {
+            // Client construction can read custom certificates and platform roots. Keep it off the
+            // async worker and inside the same deadline as the request; this worker never sends HTTP.
+            let prepare = ReqwestHttpClientSlot::for_policy(self.redirect_policy)
+                .get_or_prepare(self.redirect_policy);
+            let client = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, prepare)
+                    .await
+                    .map_err(|_| {
+                        internal_error("http/request timed out preparing HTTP client".into())
+                    })?,
+                None => prepare.await,
+            }
+            .map_err(internal_error)?;
+            let mut request = client
+                .request(method.clone(), params.url.clone())
+                .headers(headers);
+            if let Some(deadline) = deadline {
+                let timeout = deadline
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .filter(|timeout| !timeout.is_zero())
+                    .ok_or_else(|| {
+                        internal_error("http/request timed out preparing HTTP client".into())
+                    })?;
+                request = request.timeout(timeout);
+            }
+            if let Some(body) = params.body {
+                request = request.body(body.into_inner());
+            }
 
-        let response = match request.send().instrument(request_span.clone()).await {
-            Ok(response) => response,
-            Err(error) => {
-                request_span.record("error.type", "request");
-                let error_message = error.to_string();
-                log_send_error(&method, error);
-                return Err(internal_error(format!(
-                    "http/request failed: {error_message}"
-                )));
+            match request.send().instrument(request_span.clone()).await {
+                Ok(response) => response,
+                Err(error) => {
+                    request_span.record("error.type", "request");
+                    let error_message = error.to_string();
+                    log_send_error(&method, error);
+                    return Err(internal_error(format!(
+                        "http/request failed: {error_message}"
+                    )));
+                }
             }
         };
         let status = response.status().as_u16();

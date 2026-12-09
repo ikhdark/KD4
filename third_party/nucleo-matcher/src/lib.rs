@@ -103,6 +103,7 @@ pub use crate::utf32_str::{Utf32Str, Utf32String};
 
 use crate::chars::{AsciiChar, Char};
 use crate::matrix::MatrixSlab;
+use crate::score::{narrow_score, WideScore};
 
 /// A matcher engine that can execute (fuzzy) matches.
 ///
@@ -149,6 +150,9 @@ use crate::matrix::MatrixSlab;
 /// Matching is limited to 2^32-1 codepoints, if the haystack is longer than
 /// that the matcher **will panic**. The caller must decide whether it wants to
 /// filter out long haystacks or truncate them.
+///
+/// Scores from the matching and index methods are capped at `u16::MAX`.
+/// [`pattern::Pattern`] retains wider scores for ranking.
 pub struct Matcher {
     #[allow(missing_docs)]
     pub config: Config,
@@ -202,8 +206,8 @@ impl Matcher {
     ///
     /// See the [matcher documentation](crate::Matcher) for more details.
     pub fn fuzzy_match(&mut self, haystack: Utf32Str<'_>, needle: Utf32Str<'_>) -> Option<u16> {
-        assert!(haystack.len() <= u32::MAX as usize);
         self.fuzzy_matcher_impl::<false>(haystack, needle, &mut Vec::new())
+            .map(narrow_score)
     }
 
     /// Find the fuzzy match with the highest score in the `haystack` and
@@ -221,8 +225,8 @@ impl Matcher {
         needle: Utf32Str<'_>,
         indices: &mut Vec<u32>,
     ) -> Option<u16> {
-        assert!(haystack.len() <= u32::MAX as usize);
         self.fuzzy_matcher_impl::<true>(haystack, needle, indices)
+            .map(narrow_score)
     }
 
     fn fuzzy_matcher_impl<const INDICES: bool>(
@@ -230,7 +234,8 @@ impl Matcher {
         haystack_: Utf32Str<'_>,
         needle_: Utf32Str<'_>,
         indices: &mut Vec<u32>,
-    ) -> Option<u16> {
+    ) -> Option<WideScore> {
+        assert!(haystack_.len() <= u32::MAX as usize);
         if needle_.len() > haystack_.len() {
             return None;
         }
@@ -246,14 +251,12 @@ impl Matcher {
                 indices,
             );
         }
-        assert!(
-            haystack_.len() <= u32::MAX as usize,
-            "fuzzy matching is only support for up to 2^32-1 codepoints"
-        );
         match (haystack_, needle_) {
             (Utf32Str::Ascii(haystack), Utf32Str::Ascii(needle)) => {
                 if let &[needle] = needle {
-                    return self.substring_match_1_ascii::<INDICES>(haystack, needle, indices);
+                    return self
+                        .substring_match_1_ascii::<INDICES>(haystack, needle, indices)
+                        .map(WideScore::from);
                 }
                 let (start, greedy_end, end) = self.prefilter_ascii(haystack, needle, false)?;
                 if needle_.len() == end - start {
@@ -288,7 +291,7 @@ impl Matcher {
                         start,
                         indices,
                     );
-                    return Some(res);
+                    return Some(WideScore::from(res));
                 }
                 let (start, end) = self.prefilter_non_ascii(haystack, needle_, false)?;
                 if needle_.len() == end - start {
@@ -309,7 +312,7 @@ impl Matcher {
                     let (start, _) = self.prefilter_non_ascii(haystack, needle_, true)?;
                     let res = self
                         .substring_match_1_non_ascii::<INDICES>(haystack, needle, start, indices);
-                    return Some(res);
+                    return Some(WideScore::from(res));
                 }
                 let (start, end) = self.prefilter_non_ascii(haystack, needle_, false)?;
                 if needle_.len() == end - start {
@@ -342,6 +345,7 @@ impl Matcher {
     ) -> Option<u16> {
         assert!(haystack.len() <= u32::MAX as usize);
         self.fuzzy_match_greedy_impl::<false>(haystack, needle, &mut Vec::new())
+            .map(narrow_score)
     }
 
     /// Greedly find a fuzzy match in the `haystack` and compute its indices.
@@ -359,6 +363,7 @@ impl Matcher {
     ) -> Option<u16> {
         assert!(haystack.len() <= u32::MAX as usize);
         self.fuzzy_match_greedy_impl::<true>(haystack, needle, indices)
+            .map(narrow_score)
     }
 
     fn fuzzy_match_greedy_impl<const INDICES: bool>(
@@ -366,7 +371,7 @@ impl Matcher {
         haystack: Utf32Str<'_>,
         needle_: Utf32Str<'_>,
         indices: &mut Vec<u32>,
-    ) -> Option<u16> {
+    ) -> Option<WideScore> {
         if needle_.len() > haystack.len() {
             return None;
         }
@@ -441,6 +446,7 @@ impl Matcher {
         needle_: Utf32Str<'_>,
     ) -> Option<u16> {
         self.substring_match_impl::<false>(haystack, needle_, &mut Vec::new())
+            .map(narrow_score)
     }
 
     /// Finds the substring match with the highest score in the `haystack` and
@@ -458,6 +464,7 @@ impl Matcher {
         indices: &mut Vec<u32>,
     ) -> Option<u16> {
         self.substring_match_impl::<true>(haystack, needle_, indices)
+            .map(narrow_score)
     }
 
     fn substring_match_impl<const INDICES: bool>(
@@ -465,7 +472,7 @@ impl Matcher {
         haystack: Utf32Str<'_>,
         needle_: Utf32Str<'_>,
         indices: &mut Vec<u32>,
-    ) -> Option<u16> {
+    ) -> Option<WideScore> {
         if needle_.len() > haystack.len() {
             return None;
         }
@@ -482,7 +489,9 @@ impl Matcher {
         match (haystack, needle_) {
             (Utf32Str::Ascii(haystack), Utf32Str::Ascii(needle)) => {
                 if let &[needle] = needle {
-                    return self.substring_match_1_ascii::<INDICES>(haystack, needle, indices);
+                    return self
+                        .substring_match_1_ascii::<INDICES>(haystack, needle, indices)
+                        .map(WideScore::from);
                 }
                 self.substring_match_ascii::<INDICES>(haystack, needle, indices)
             }
@@ -500,7 +509,7 @@ impl Matcher {
                         start,
                         indices,
                     );
-                    return Some(res);
+                    return Some(WideScore::from(res));
                 }
                 let (start, _) = self.prefilter_non_ascii(haystack, needle_, false)?;
                 self.substring_match_non_ascii::<INDICES, _>(
@@ -515,7 +524,7 @@ impl Matcher {
                     let (start, _) = self.prefilter_non_ascii(haystack, needle_, true)?;
                     let res = self
                         .substring_match_1_non_ascii::<INDICES>(haystack, needle, start, indices);
-                    return Some(res);
+                    return Some(WideScore::from(res));
                 }
                 let (start, _) = self.prefilter_non_ascii(haystack, needle_, false)?;
                 self.substring_match_non_ascii::<INDICES, _>(haystack, needle, start, indices)
@@ -529,28 +538,8 @@ impl Matcher {
     ///
     /// See the [matcher documentation](crate::Matcher) for more details.
     pub fn exact_match(&mut self, haystack: Utf32Str<'_>, needle: Utf32Str<'_>) -> Option<u16> {
-        if needle.is_empty() {
-            return Some(0);
-        }
-        let mut leading_space = 0;
-        let mut trailing_space = 0;
-        if !needle.first().is_whitespace() {
-            leading_space = haystack.leading_white_space()
-        }
-        if !needle.last().is_whitespace() {
-            trailing_space = haystack.trailing_white_space()
-        }
-        // An all-whitespace haystack can be trimmed from both ends.
-        if leading_space >= haystack.len() - trailing_space {
-            return None;
-        }
-        self.exact_match_impl::<false>(
-            haystack,
-            needle,
-            leading_space,
-            haystack.len() - trailing_space,
-            &mut Vec::new(),
-        )
+        self.exact_with_score::<false>(haystack, needle, &mut Vec::new())
+            .map(narrow_score)
     }
 
     /// Checks whether needle and haystack match exactly and compute the matches indices.
@@ -564,6 +553,16 @@ impl Matcher {
         needle: Utf32Str<'_>,
         indices: &mut Vec<u32>,
     ) -> Option<u16> {
+        self.exact_with_score::<true>(haystack, needle, indices)
+            .map(narrow_score)
+    }
+
+    fn exact_with_score<const INDICES: bool>(
+        &mut self,
+        haystack: Utf32Str<'_>,
+        needle: Utf32Str<'_>,
+        indices: &mut Vec<u32>,
+    ) -> Option<WideScore> {
         if needle.is_empty() {
             return Some(0);
         }
@@ -579,7 +578,7 @@ impl Matcher {
         if leading_space >= haystack.len() - trailing_space {
             return None;
         }
-        self.exact_match_impl::<true>(
+        self.exact_match_impl::<INDICES>(
             haystack,
             needle,
             leading_space,
@@ -594,24 +593,8 @@ impl Matcher {
     ///
     /// See the [matcher documentation](crate::Matcher) for more details.
     pub fn prefix_match(&mut self, haystack: Utf32Str<'_>, needle: Utf32Str<'_>) -> Option<u16> {
-        if needle.is_empty() {
-            return Some(0);
-        }
-        let mut leading_space = 0;
-        if !needle.first().is_whitespace() {
-            leading_space = haystack.leading_white_space()
-        }
-        if haystack.len() - leading_space < needle.len() {
-            None
-        } else {
-            self.exact_match_impl::<false>(
-                haystack,
-                needle,
-                leading_space,
-                needle.len() + leading_space,
-                &mut Vec::new(),
-            )
-        }
+        self.prefix_with_score::<false>(haystack, needle, &mut Vec::new())
+            .map(narrow_score)
     }
 
     /// Checks whether needle is a prefix of the haystack and compute the matches indices.
@@ -625,6 +608,16 @@ impl Matcher {
         needle: Utf32Str<'_>,
         indices: &mut Vec<u32>,
     ) -> Option<u16> {
+        self.prefix_with_score::<true>(haystack, needle, indices)
+            .map(narrow_score)
+    }
+
+    fn prefix_with_score<const INDICES: bool>(
+        &mut self,
+        haystack: Utf32Str<'_>,
+        needle: Utf32Str<'_>,
+        indices: &mut Vec<u32>,
+    ) -> Option<WideScore> {
         if needle.is_empty() {
             return Some(0);
         }
@@ -635,7 +628,7 @@ impl Matcher {
         if haystack.len() - leading_space < needle.len() {
             None
         } else {
-            self.exact_match_impl::<true>(
+            self.exact_match_impl::<INDICES>(
                 haystack,
                 needle,
                 leading_space,
@@ -651,24 +644,8 @@ impl Matcher {
     ///
     /// See the [matcher documentation](crate::Matcher) for more details.
     pub fn postfix_match(&mut self, haystack: Utf32Str<'_>, needle: Utf32Str<'_>) -> Option<u16> {
-        if needle.is_empty() {
-            return Some(0);
-        }
-        let mut trailing_spaces = 0;
-        if !needle.last().is_whitespace() {
-            trailing_spaces = haystack.trailing_white_space()
-        }
-        if haystack.len() - trailing_spaces < needle.len() {
-            None
-        } else {
-            self.exact_match_impl::<false>(
-                haystack,
-                needle,
-                haystack.len() - needle.len() - trailing_spaces,
-                haystack.len() - trailing_spaces,
-                &mut Vec::new(),
-            )
-        }
+        self.postfix_with_score::<false>(haystack, needle, &mut Vec::new())
+            .map(narrow_score)
     }
 
     /// Checks whether needle is a postfix of the haystack and compute the matches indices.
@@ -682,6 +659,16 @@ impl Matcher {
         needle: Utf32Str<'_>,
         indices: &mut Vec<u32>,
     ) -> Option<u16> {
+        self.postfix_with_score::<true>(haystack, needle, indices)
+            .map(narrow_score)
+    }
+
+    fn postfix_with_score<const INDICES: bool>(
+        &mut self,
+        haystack: Utf32Str<'_>,
+        needle: Utf32Str<'_>,
+        indices: &mut Vec<u32>,
+    ) -> Option<WideScore> {
         if needle.is_empty() {
             return Some(0);
         }
@@ -692,7 +679,7 @@ impl Matcher {
         if haystack.len() - trailing_spaces < needle.len() {
             None
         } else {
-            self.exact_match_impl::<true>(
+            self.exact_match_impl::<INDICES>(
                 haystack,
                 needle,
                 haystack.len() - needle.len() - trailing_spaces,
@@ -709,7 +696,7 @@ impl Matcher {
         start: usize,
         end: usize,
         indices: &mut Vec<u32>,
-    ) -> Option<u16> {
+    ) -> Option<WideScore> {
         if needle_.len() != end - start {
             return None;
         }

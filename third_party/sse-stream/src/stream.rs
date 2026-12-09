@@ -23,6 +23,9 @@ struct ParserState {
     first_line: bool,
     // A parse error found after complete events in the same body frame.
     pending_error: Option<Error>,
+    failed: bool,
+    #[cfg(feature = "tracing")]
+    parsed_bytes: u64,
 }
 
 impl Default for ParserState {
@@ -34,11 +37,19 @@ impl Default for ParserState {
             skip_leading_lf: false,
             first_line: true,
             pending_error: None,
+            failed: false,
+            #[cfg(feature = "tracing")]
+            parsed_bytes: 0,
         }
     }
 }
 
 pin_project_lite::pin_project! {
+    /// Parses server-sent events from an HTTP body.
+    ///
+    /// A structural parse error is terminal: complete events preceding it are
+    /// delivered first, then the error, then the stream ends. Body errors are
+    /// forwarded without imposing this terminal parser state.
     pub struct SseStream<B: Body> {
         #[pin]
         body: BodyDataStream<B>,
@@ -194,7 +205,7 @@ impl ParserState {
                 // the entire field MUST be ignored.
                 if field_value.contains(&0_u8) {
                     #[cfg(feature = "tracing")]
-                    tracing::warn!(?line, "id field contains NULL byte, ignoring per spec");
+                    tracing::warn!("id field contains NULL byte, ignoring per spec");
                     return Ok(());
                 }
                 let id_value = std::str::from_utf8(field_value).map_err(Error::Utf8Parse)?;
@@ -211,18 +222,14 @@ impl ParserState {
                 }
             }
             b"" => {
+                // Comments are ignored without decoding their contents.
                 #[cfg(feature = "tracing")]
-                {
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        let comment = std::str::from_utf8(field_value).map_err(Error::Utf8Parse)?;
-                        tracing::debug!(?comment, "sse comment line");
-                    }
-                }
+                tracing::debug!("sse comment line");
             }
             _ => {
                 // Unknown fields are ignored.
                 #[cfg(feature = "tracing")]
-                tracing::debug!(line = ?field_name, "ignoring unknown sse field");
+                tracing::debug!("ignoring unknown sse field");
             }
         }
 
@@ -245,6 +252,8 @@ impl ParserState {
     }
 
     fn parse_chunk(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
+        #[cfg(feature = "tracing")]
+        let chunk_len = bytes.len();
         if self.skip_leading_lf {
             self.skip_leading_lf = false;
             if bytes[0] == b'\n' {
@@ -259,7 +268,20 @@ impl ParserState {
                 return Ok(());
             };
 
-            self.parse_complete_line(&bytes[..line_end])?;
+            #[cfg(feature = "tracing")]
+            let buffered_len = self.unfinished_line.len();
+            if let Err(error) = self.parse_complete_line(&bytes[..line_end]) {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    parser_policy = "ignore-comments/terminal-structural-error-v1",
+                    error = %error,
+                    line_byte_offset = self.parsed_bytes.saturating_sub(buffered_len as u64)
+                        .saturating_add((chunk_len - bytes.len()) as u64),
+                    completion = "terminal_parse_error",
+                    "malformed SSE line"
+                );
+                return Err(error);
+            }
 
             let delimiter = bytes[line_end];
             bytes = &bytes[line_end + 1..];
@@ -297,12 +319,21 @@ impl ParserState {
             let size = bytes.len().min(*budget);
             if let Err(error) = self.parse_chunk(&bytes[..size]) {
                 // Events completed before the malformed line come first.
-                // The rest of the frame is dropped.
+                // Discard the corrupt event and rest of the frame. Never
+                // parse another frame on this logical stream.
+                self.failed = true;
+                self.current = None;
+                self.unfinished_line = Vec::new();
+                self.skip_leading_lf = false;
                 let Some(sse) = self.parsed.pop_front() else {
                     return Some(Poll::Ready(Err(error)));
                 };
                 self.pending_error = Some(error);
                 return Some(Poll::Ready(Ok(sse)));
+            }
+            #[cfg(feature = "tracing")]
+            {
+                self.parsed_bytes = self.parsed_bytes.saturating_add(size as u64);
             }
             data.advance(size);
             *budget -= size;
@@ -333,6 +364,9 @@ where
         }
         if let Some(error) = this.parser.pending_error.take() {
             return Poll::Ready(Some(Err(error)));
+        }
+        if this.parser.failed {
+            return Poll::Ready(None);
         }
         // Comment-only, empty or partial-line chunks may produce no SSE item.
         // Do not monopolize a caller's poll when such a body is always ready,

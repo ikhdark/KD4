@@ -115,7 +115,7 @@ impl ThreadMetadataSync {
     }
 
     pub(crate) fn for_resume(params: &ResumeThreadParams) -> Self {
-        let mut sync = Self {
+        Self {
             thread_id: params.thread_id,
             history_observation_uncertain: false,
             append_ordering_uncertain: false,
@@ -130,11 +130,7 @@ impl ThreadMetadataSync {
             last_touch_persisted_at: None,
             defer_create_update_until_history_exists: false,
             defer_resume_update_until_append: false,
-        };
-        if let Some(history) = params.history.as_deref() {
-            sync.record_resume_history(history);
         }
-        sync
     }
 
     pub(crate) fn record_resume_history(&mut self, history: &[RolloutItem]) {

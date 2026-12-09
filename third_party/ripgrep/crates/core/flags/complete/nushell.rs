@@ -65,6 +65,7 @@ pub(crate) fn generate() -> String {
         flags.push_str(&completion);
 
         if let Some(negated) = flag.name_negated() {
+            let doc = super::negation_doc(long);
             flags.push_str(&format!("  --{negated} # {doc}\n"));
         }
     }

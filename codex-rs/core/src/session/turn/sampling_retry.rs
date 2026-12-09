@@ -146,6 +146,7 @@ pub(super) fn run_sampling_request<'a>(
         .await?;
         let prepared_input = prepare_input.await?;
         let mut prepared_history = prepared_input.history_extent();
+        let mut omitted_restored_user_images = prepared_input.omitted_restored_user_images();
         let scaffold_guard = turn_context
             .turn_timing_state
             .begin_local_phase(TurnLocalPhase::RequestTransformation);
@@ -265,6 +266,7 @@ pub(super) fn run_sampling_request<'a>(
                 &prompt,
                 &generation_id,
                 prepared_history,
+                omitted_restored_user_images,
                 preparation_timing_guard,
                 Arc::clone(&pending_tool_manifest),
                 step_context.user_intent_epoch,
@@ -448,6 +450,7 @@ pub(super) fn run_sampling_request<'a>(
                 };
                 accepted_attempt_input = retry_input.shared_items();
                 prepared_history = retry_input.history_extent();
+                omitted_restored_user_images = retry_input.omitted_restored_user_images();
                 let soft_limit_waiver = prompt.soft_limit_waiver;
                 prompt = build_projected_prompt_from_scaffold(
                     &retry_input,

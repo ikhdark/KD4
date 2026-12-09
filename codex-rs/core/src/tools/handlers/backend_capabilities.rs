@@ -188,12 +188,20 @@ impl ToolExecutor<ToolInvocation> for BackendCapabilitiesHandler {
             let mut configuration = turn_configuration(turn)?;
             // The configured preference can change after turn creation. Use
             // the sampling and transport rules without emitting their warnings.
+            let configured_tier = invocation.session.configured_service_tier().await;
             let service_tier = crate::session::get_service_tier(
-                invocation.session.configured_service_tier().await,
+                configured_tier.clone(),
                 turn.config.features.enabled(codex_features::Feature::FastMode),
                 &turn.model_info,
             );
-            configuration["service_tier"] = json!(turn.model_info.service_tier_for_request(service_tier));
+            let provider_info = turn.provider.info();
+            configuration["configured_service_tier"] = json!(configured_tier);
+            configuration["catalog_default_service_tier"] = json!(turn.model_info.default_service_tier);
+            configuration["service_tier"] = json!(provider_info.responses_service_tier(
+                provider_info.effective_base_url(invocation.session.services.auth_manager.auth_mode()),
+                &turn.model_info,
+                service_tier,
+            ));
             let value = effective_snapshot(
                 &environment, environment.cwd(),
                 turn.file_system_sandbox_context(None, environment.cwd()),

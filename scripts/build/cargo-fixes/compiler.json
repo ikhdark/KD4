@@ -1,0 +1,256 @@
+[
+  {
+    "path": "src/compiler/build_runner/mod.rs",
+    "sha256": "c16822f3a09cfc769a4e1543a18a7b57712dc0c23a8a975867f85d15acccf05e",
+    "edits": [
+      {
+        "old": "use std::path::{Path, PathBuf};",
+        "new": "use std::cell::OnceCell;\nuse std::path::{Path, PathBuf};"
+      },
+      {
+        "old": "    pub lock_manager: Arc<LockManager>,\n",
+        "new": "    pub lock_manager: Arc<LockManager>,\n\n    /// File identity of the selected rustdoc, computed only for documentation work.\n    pub(crate) rustdoc_tool_identity: OnceCell<u64>,\n"
+      },
+      {
+        "old": "            lock_manager: Arc::new(LockManager::new()),\n",
+        "new": "            lock_manager: Arc::new(LockManager::new()),\n            rustdoc_tool_identity: OnceCell::new(),\n"
+      },
+      {
+        "old": "        // they were compiled with the same Rustc version that we're currently using.\n",
+        "new": "        // they were compiled with the same tools that we're currently using.\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/custom_build.rs",
+    "sha256": "559c1a20e9ee0d1b17d72b4e99febe47a70e254b1c509925d79a276cf57a5bba",
+    "edits": [
+      {
+        "old": "        if unit.mode.is_run_custom_build() {\n            parse_previous_explicit_deps(build_runner, unit);\n        }\n",
+        "new": "        if unit.mode.is_run_custom_build() {\n            let _guard = if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {\n                Some(super::locking::LockManager::lock_shared_for_read(build_runner, unit)?)\n            } else {\n                None\n            };\n            parse_previous_explicit_deps(build_runner, unit);\n        }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/fingerprint/mod.rs",
+    "sha256": "b39e599363799615bccd9581e7c5c8f7257f104b5346873b3186f101347fb298",
+    "edits": [
+      {
+        "old": "    if unit.mode.is_doc() && build_runner.bcx.gctx.cli_unstable().rustdoc_map {\n",
+        "new": "    if unit.mode.is_doc() || unit.mode.is_doc_scrape() {\n        RustdocFingerprint::tool_identity(build_runner).hash(&mut config);\n    }\n    if unit.mode.is_doc() && build_runner.bcx.gctx.cli_unstable().rustdoc_map {\n"
+      },
+      {
+        "old": "    // Clear out the old fingerprint file if it exists. This protects when\n    // compilation is interrupted leaving a corrupt file. For example, a\n    // project with a lib.rs and integration test (two units):\n    //\n    // 1. Build the library and integration test.\n    // 2. Make a change to lib.rs (NOT the integration test).\n    // 3. Build the integration test, hit Ctrl-C while linking. With gcc, this\n    //    will leave behind an incomplete executable (zero size, or partially\n    //    written). NOTE: The library builds successfully, it is the linking\n    //    of the integration test that we are interrupting.\n    // 4. Build the integration test again.\n    //\n    // Without the following line, then step 3 will leave a valid fingerprint\n    // on the disk. Then step 4 will think the integration test is \"fresh\"\n    // because:\n    //\n    // - There is a valid fingerprint hash on disk (written in step 1).\n    // - The mtime of the output file (the corrupt integration executable\n    //   written in step 3) is newer than all of its dependencies.\n    // - The mtime of the integration test fingerprint dep-info file (written\n    //   in step 1) is newer than the integration test's source files, because\n    //   we haven't modified any of its source files.\n    //\n    // But the executable is corrupt and needs to be rebuilt. Clearing the\n    // fingerprint at step 3 ensures that Cargo never mistakes a partially\n    // written output as up-to-date.\n    if loc.exists() {\n        // Truncate instead of delete so that compare_old_fingerprint will\n        // still log the reason for the fingerprint failure instead of just\n        // reporting \"failed to read fingerprint\" during the next build if\n        // this build fails.\n        paths::write(&loc, b\"\")?;\n    }\n\n",
+        "new": "    // With fine-grained locking the worker invalidates only after acquiring\n    // the exclusive unit lock. Other builds already hold the outer write lock.\n    if !bcx.gctx.cli_unstable().fine_grain_locking {\n        invalidate_fingerprint(&loc)?;\n    }\n\n"
+      },
+      {
+        "old": "/// Dependency edge information for fingerprints. This is generated for each\n",
+        "new": "/// Invalidates an old fingerprint before producing any new output.\npub(super) fn invalidate_fingerprint(loc: &Path) -> CargoResult<()> {\n    // Clear out the old fingerprint file if it exists. This protects when\n    // compilation is interrupted leaving a corrupt file. For example, a\n    // project with a lib.rs and integration test (two units):\n    //\n    // 1. Build the library and integration test.\n    // 2. Make a change to lib.rs (NOT the integration test).\n    // 3. Build the integration test, hit Ctrl-C while linking. With gcc, this\n    //    will leave behind an incomplete executable (zero size, or partially\n    //    written). NOTE: The library builds successfully, it is the linking\n    //    of the integration test that we are interrupting.\n    // 4. Build the integration test again.\n    //\n    // Without the following line, then step 3 will leave a valid fingerprint\n    // on the disk. Then step 4 will think the integration test is \"fresh\"\n    // because:\n    //\n    // - There is a valid fingerprint hash on disk (written in step 1).\n    // - The mtime of the output file (the corrupt integration executable\n    //   written in step 3) is newer than all of its dependencies.\n    // - The mtime of the integration test fingerprint dep-info file (written\n    //   in step 1) is newer than the integration test's source files, because\n    //   we haven't modified any of its source files.\n    //\n    // But the executable is corrupt and needs to be rebuilt. Clearing the\n    // fingerprint at step 3 ensures that Cargo never mistakes a partially\n    // written output as up-to-date.\n    if loc.exists() {\n        // Truncate instead of delete so that compare_old_fingerprint will\n        // still log the reason for the fingerprint failure instead of just\n        // reporting \"failed to read fingerprint\" during the next build if\n        // this build fails.\n        paths::write(loc, b\"\")?;\n    }\n\n    Ok(())\n}\n\n/// Dependency edge information for fingerprints. This is generated for each\n"
+      },
+      {
+        "old": "// Fingerprint can be empty after a failed rebuild (see comment in prepare_target).",
+        "new": "// Fingerprint can be empty after a failed rebuild (see invalidate_fingerprint)."
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/fingerprint/rustdoc.rs",
+    "sha256": "e4ed986a92691f759780f861f72a379d7170b392b7af05beee7a5d59759e1eb2",
+    "edits": [
+      {
+        "old": "use std::path::Path;\n",
+        "new": "use std::hash::{Hash, Hasher};\nuse std::path::Path;\n"
+      },
+      {
+        "old": "use cargo_util::paths;\n",
+        "new": "use cargo_util::paths;\nuse filetime::FileTime;\n"
+      },
+      {
+        "old": "use crate::compiler::CompileKind;\n",
+        "new": "use crate::compiler::CompileKind;\nuse crate::util::StableHasher;\n"
+      },
+      {
+        "old": "    pub rustc_vv: String,\n",
+        "new": "    pub rustc_vv: String,\n\n    /// File identity of the selected rustdoc executable.\n    #[serde(default)]\n    rustdoc_tool: Option<u64>,\n"
+      },
+      {
+        "old": "    rustc_vv: String,\n",
+        "new": "    rustc_vv: String,\n    rustdoc_tool: Option<u64>,\n"
+      },
+      {
+        "old": "impl RustdocFingerprint {\n    /// Checks whether the latest version of rustc used to compile this workspace's docs\n    /// was the same as the one is currently being used in this `cargo doc` call.\n",
+        "new": "impl RustdocFingerprint {\n    /// Identify the executable without running a new probe on wrappers, which\n    /// may not support version queries.\n    pub(super) fn tool_identity(build_runner: &BuildRunner<'_, '_>) -> u64 {\n        *build_runner.rustdoc_tool_identity.get_or_init(|| {\n            let gctx = build_runner.bcx.gctx;\n            let mut hasher = StableHasher::new();\n            if let Ok(tool) = gctx.rustdoc() {\n                tool.hash(&mut hasher);\n                if let Ok(resolved) = paths::resolve_executable(tool) {\n                    resolved.hash(&mut hasher);\n                    if let Ok(meta) = resolved.metadata() {\n                        meta.len().hash(&mut hasher);\n                        FileTime::from_creation_time(&meta).hash(&mut hasher);\n                        FileTime::from_last_modification_time(&meta).hash(&mut hasher);\n                    }\n                }\n            }\n            Hasher::finish(&hasher)\n        })\n    }\n\n    /// Checks whether the tools used to compile this workspace's docs\n    /// match the ones selected for this `cargo doc` call.\n"
+      },
+      {
+        "old": "            rustc_vv: build_runner.bcx.rustc().verbose_version.clone(),\n",
+        "new": "            rustc_vv: build_runner.bcx.rustc().verbose_version.clone(),\n            rustdoc_tool: Some(Self::tool_identity(build_runner)),\n"
+      },
+      {
+        "old": "            rustc_vv,\n            doc_parts,\n",
+        "new": "            rustc_vv,\n            rustdoc_tool: Some(Self::tool_identity(build_runner)),\n            doc_parts,\n"
+      },
+      {
+        "old": "            rustc_vv: self.rustc_vv.clone(),\n",
+        "new": "            rustc_vv: self.rustc_vv.clone(),\n            rustdoc_tool: self.rustdoc_tool,\n"
+      },
+      {
+        "old": "        if self.rustc_vv != on_disk.rustc_vv {\n",
+        "new": "        if self.rustc_vv != on_disk.rustc_vv || self.rustdoc_tool != on_disk.rustdoc_tool {\n"
+      },
+      {
+        "old": "            if on_disk_fingerprint.rustc_vv == new_fingerprint.rustc_vv {\n",
+        "new": "            if on_disk_fingerprint.rustc_vv == new_fingerprint.rustc_vv\n                && on_disk_fingerprint.rustdoc_tool == new_fingerprint.rustdoc_tool\n            {\n"
+      },
+      {
+        "old": "                    \"doc fingerprint changed:\\noriginal:\\n{}\\nnew:\\n{}\",\n                    on_disk_fingerprint.rustc_vv,\n                    new_fingerprint.rustc_vv\n",
+        "new": "                    \"doc fingerprint changed:\\noriginal ({:?}):\\n{}\\nnew ({:?}):\\n{}\",\n                    on_disk_fingerprint.rustdoc_tool,\n                    on_disk_fingerprint.rustc_vv,\n                    new_fingerprint.rustdoc_tool,\n                    new_fingerprint.rustc_vv\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/future_incompat.rs",
+    "sha256": "8d865547727c0a22e48826d842ce1a45b013787ac76b8e450c140aaae737e088",
+    "edits": [
+      {
+        "old": "use std::io::{Read, Write};",
+        "new": "use std::io::{Read, Seek, SeekFrom, Write};"
+      },
+      {
+        "old": "const MAX_REPORTS: usize = 5;",
+        "new": "const MAX_REPORTS: usize = 5;\nconst SUGGESTION_HEADER: &str = \"to solve this problem, you can try the following approaches:\";\nconst UPDATE_SUGGESTION: &str = \"update to a newer version to see if the issue has been fixed\";\nconst MAINTAINER_SUGGESTION: &str =\n    \"ensure the maintainers know of this problem (e.g. creating a bug report if needed)\";"
+      },
+      {
+        "old": "    suggestion_message: String,\n    /// Report, suitable for printing to the console.",
+        "new": "    suggestion_message: String,\n    /// Cached version information so an unchanged report does not query the registry again.\n    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n    updated_versions: Option<String>,\n    /// Report, suitable for printing to the console."
+      },
+      {
+        "old": "impl Default for OnDiskReports {",
+        "new": "impl OnDiskReport {\n    fn updated_versions(&self) -> &str {\n        if let Some(versions) = &self.updated_versions {\n            return versions;\n        }\n\n        // Older reports stored the advisory only in the rendered suggestion.\n        self.suggestion_message\n            .strip_prefix(SUGGESTION_HEADER)\n            .and_then(|body| body.strip_prefix(\"\\n\\n- \"))\n            .and_then(|body| body.strip_prefix(UPDATE_SUGGESTION))\n            .and_then(|body| body.split_once(\"\\n\\n- \"))\n            .map_or(\"\", |(versions, _)| versions)\n    }\n}\n\nimpl Default for OnDiskReports {"
+      },
+      {
+        "old": "    /// Saves a new report returning its id\n    pub fn save_report(\n        mut self,\n        ws: &Workspace<'_>,\n        suggestion_message: String,\n        per_package: BTreeMap<String, String>,\n    ) -> u32 {\n        if let Some(existing_id) = self.has_report(&per_package) {\n            return existing_id;\n        }\n\n        let report = OnDiskReport {\n            id: self.next_id,\n            suggestion_message,\n            per_package,\n        };\n\n        let saved_id = report.id;\n        self.next_id += 1;\n        self.reports.push(report);\n        if self.reports.len() > MAX_REPORTS {\n            self.reports.remove(0);\n        }\n        let on_disk = serde_json::to_vec(&self).unwrap();\n        if let Err(e) = ws\n            .build_dir()\n            .open_rw_exclusive_create(\n                FUTURE_INCOMPAT_FILE,\n                ws.gctx(),\n                \"Future incompatibility report\",\n            )\n            .and_then(|file| {\n                let mut file = file.file();\n                file.set_len(0)?;\n                file.write_all(&on_disk)?;\n                Ok(())\n            })\n        {\n            crate::display_warning_with_error(\n                \"failed to write on-disk future incompatible report\",\n                &e,\n                &mut ws.gctx().shell(),\n            );\n        }\n\n        saved_id\n    }\n\n    /// Returns the ID of a report if it is already on disk.\n    fn has_report(&self, rendered_per_package: &BTreeMap<String, String>) -> Option<u32> {\n        self.reports\n            .iter()\n            .find(|existing| &existing.per_package == rendered_per_package)\n            .map(|report| report.id)\n    }\n\n",
+        "new": "    /// Deduplicates and allocates IDs while holding a single exclusive report\n    /// lock. The caller must do optional registry queries before entering here.\n    fn save_report(\n        ws: &Workspace<'_>,\n        per_package: BTreeMap<String, String>,\n        updated_versions: &str,\n        render_suggestion: impl FnOnce(u32) -> String,\n    ) -> CargoResult<(u32, String)> {\n        let report_file = ws.build_dir().open_rw_exclusive_create(\n            FUTURE_INCOMPAT_FILE,\n            ws.gctx(),\n            \"Future incompatibility report\",\n        )?;\n        let mut file = report_file.file();\n        let mut contents = String::new();\n        file.read_to_string(&mut contents)\n            .context(\"failed to read report\")?;\n        let mut current = if contents.is_empty() {\n            Self::default()\n        } else {\n            Self::parse(&contents).unwrap_or_else(|error| {\n                tracing::debug!(?error, \"failed to load current future-incompatibility reports\");\n                Self::default()\n            })\n        };\n\n        if let Some(existing) = current.find_report(&per_package) {\n            return Ok((existing.id, existing.updated_versions().to_owned()));\n        }\n\n        let id = current.next_id;\n        current.next_id += 1;\n        current.reports.push(OnDiskReport {\n            id,\n            suggestion_message: render_suggestion(id),\n            updated_versions: Some(updated_versions.to_owned()),\n            per_package,\n        });\n        if current.reports.len() > MAX_REPORTS {\n            current.reports.remove(0);\n        }\n        let on_disk = serde_json::to_vec(&current)?;\n        file.seek(SeekFrom::Start(0))?;\n        file.write_all(&on_disk)?;\n        file.set_len(on_disk.len() as u64)?;\n        Ok((id, updated_versions.to_owned()))\n    }\n\n    fn find_report(&self, per_package: &BTreeMap<String, String>) -> Option<&OnDiskReport> {\n        self.reports\n            .iter()\n            .find(|existing| &existing.per_package == per_package)\n    }\n\n"
+      },
+      {
+        "old": "        let on_disk_reports: OnDiskReports =\n            serde_json::from_str(&file_contents).context(\"failed to load report\")?;",
+        "new": "        Self::parse(&file_contents)\n    }\n\n    fn parse(contents: &str) -> CargoResult<Self> {\n        let on_disk_reports: OnDiskReports =\n            serde_json::from_str(contents).context(\"failed to load report\")?;"
+      },
+      {
+        "old": "    // This in general ignores all errors since this is opportunistic.\n    let _lock = ws\n        .gctx()\n        .acquire_package_cache_lock(CacheLockMode::DownloadExclusive)\n        .ok()?;\n    // Create a set of updated registry sources.\n    let map = SourceConfigMap::new(ws.gctx()).ok()?;\n    let package_ids: BTreeSet<_> = package_ids\n        .iter()\n        .filter(|pkg_id| pkg_id.source_id().is_registry())\n        .collect();",
+        "new": "    let package_ids: BTreeSet<_> = package_ids\n        .iter()\n        .filter(|pkg_id| pkg_id.source_id().is_registry())\n        .collect();\n    if package_ids.is_empty() {\n        return None;\n    }\n\n    // Advice is opportunistic: don't wait behind a concurrent download.\n    let _lock = ws\n        .gctx()\n        .try_acquire_package_cache_lock(CacheLockMode::DownloadExclusive)\n        .ok()??;\n    let map = SourceConfigMap::new(ws.gctx()).ok()?;"
+      },
+      {
+        "old": "    let current_reports = match OnDiskReports::load(bcx.ws) {\n        Ok(r) => r,\n        Err(e) => {\n            tracing::debug!(\n                \"saving future-incompatible reports failed to load current reports: {:?}\",\n                e\n            );\n            OnDiskReports::default()\n        }\n    };\n\n    let rendered_report = render_report(per_package_future_incompat_reports);\n\n    // If the report is already on disk, then it will reuse the same ID,\n    // otherwise prepare for the next ID.\n    let report_id = current_reports\n        .has_report(&rendered_report)\n        .unwrap_or(current_reports.next_id);\n\n    // Get a list of unique and sorted package name/versions.\n    let package_ids: BTreeSet<_> = per_package_future_incompat_reports\n        .iter()\n        .map(|r| r.package_id)\n        .collect();\n    let package_vers: Vec<_> = package_ids.iter().map(|pid| pid.to_string()).collect();\n\n    let updated_versions = get_updates(bcx.ws, &package_ids).unwrap_or(String::new());\n\n    let update_message = if !updated_versions.is_empty() {\n        format!(\n            \"\\\nupdate to a newer version to see if the issue has been fixed{updated_versions}\",\n            updated_versions = updated_versions\n        )\n    } else {\n        String::new()\n    };\n\n    let upstream_info = package_ids\n        .iter()\n        .map(|package_id| {\n            let manifest = bcx.packages.get_one(*package_id).unwrap().manifest();\n            format!(\n                \"  - {package_spec}\n  - repository: {url}\n  - detailed warning command: `cargo report future-incompatibilities --id {id} --package {package_spec}`\",\n                package_spec = format!(\"{}@{}\", package_id.name(), package_id.version()),\n                url = manifest\n                    .metadata()\n                    .repository\n                    .as_deref()\n                    .unwrap_or(\"<not found>\"),\n                id = report_id,\n            )\n        })\n        .collect::<Vec<_>>()\n        .join(\"\\n\\n\");\n\n    let all_is_local = per_package_future_incompat_reports\n        .iter()\n        .all(|report| report.is_local);\n\n    let suggestion_header = \"to solve this problem, you can try the following approaches:\";\n    let mut suggestions = Vec::new();\n    if !all_is_local {\n        if !update_message.is_empty() {\n            suggestions.push(update_message);\n        }\n        suggestions.push(format!(\n            \"\\\nensure the maintainers know of this problem (e.g. creating a bug report if needed)\nor even helping with a fix (e.g. by creating a pull request)\n{upstream_info}\"\n        ));\n        suggestions.push(\n            \"\\\nuse your own version of the dependency with the `[patch]` section in `Cargo.toml`\nFor more information, see:\nhttps://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section\"\n                .to_owned(),\n        );\n    }\n\n    let suggestion_message = if suggestions.is_empty() {\n        String::new()\n    } else {\n        let mut suggestion_message = String::new();\n        writeln!(&mut suggestion_message, \"{suggestion_header}\").unwrap();\n        for suggestion in &suggestions {\n            writeln!(\n                &mut suggestion_message,\n                \"\n- {suggestion}\"\n            )\n            .unwrap();\n        }\n        suggestion_message\n    };\n    let saved_report_id =\n        current_reports.save_report(bcx.ws, suggestion_message.clone(), rendered_report);\n\n",
+        "new": "    let rendered_report = render_report(per_package_future_incompat_reports);\n    let all_is_local = per_package_future_incompat_reports\n        .iter()\n        .all(|report| report.is_local);\n    let package_ids: BTreeSet<_> = per_package_future_incompat_reports\n        .iter()\n        .map(|report| report.package_id)\n        .collect();\n    let package_vers: Vec<_> = package_ids.iter().map(|pid| pid.to_string()).collect();\n\n    let updated_versions = if all_is_local {\n        String::new()\n    } else {\n        OnDiskReports::load(bcx.ws)\n            .ok()\n            .and_then(|current| {\n                current\n                    .find_report(&rendered_report)\n                    .map(|report| report.updated_versions().to_owned())\n            })\n            .or_else(|| get_updates(bcx.ws, &package_ids))\n            .unwrap_or_default()\n    };\n\n    let build_suggestions = |report_id: Option<u32>, updated_versions: &str| {\n        let mut suggestions = Vec::new();\n        if all_is_local {\n            return suggestions;\n        }\n        if !updated_versions.is_empty() {\n            suggestions.push(format!(\"{UPDATE_SUGGESTION}{updated_versions}\"));\n        }\n\n        let upstream_info = package_ids\n            .iter()\n            .map(|package_id| {\n                let manifest = bcx.packages.get_one(*package_id).unwrap().manifest();\n                let package_spec = format!(\"{}@{}\", package_id.name(), package_id.version());\n                let url = manifest\n                    .metadata()\n                    .repository\n                    .as_deref()\n                    .unwrap_or(\"<not found>\");\n                let mut info = format!(\"  - {package_spec}\\n  - repository: {url}\");\n                if let Some(id) = report_id {\n                    write!(\n                        info,\n                        \"\\n  - detailed warning command: `cargo report future-incompatibilities --id {id} --package {package_spec}`\"\n                    )\n                    .unwrap();\n                }\n                info\n            })\n            .collect::<Vec<_>>()\n            .join(\"\\n\\n\");\n\n        suggestions.push(format!(\n            \"\\\n{MAINTAINER_SUGGESTION}\nor even helping with a fix (e.g. by creating a pull request)\n{upstream_info}\"\n        ));\n        suggestions.push(\n            \"\\\nuse your own version of the dependency with the `[patch]` section in `Cargo.toml`\nFor more information, see:\nhttps://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section\"\n                .to_owned(),\n        );\n        suggestions\n    };\n\n    let (saved_report_id, updated_versions) =\n        match OnDiskReports::save_report(bcx.ws, rendered_report, &updated_versions, |id| {\n            let suggestions = build_suggestions(Some(id), &updated_versions);\n            let mut message = String::new();\n            if !suggestions.is_empty() {\n                writeln!(message, \"{SUGGESTION_HEADER}\").unwrap();\n                for suggestion in suggestions {\n                    writeln!(message, \"\\n- {suggestion}\").unwrap();\n                }\n            }\n            message\n        }) {\n            Ok((id, versions)) => (Some(id), versions),\n            Err(error) => {\n                crate::display_warning_with_error(\n                    \"failed to write on-disk future incompatible report\",\n                    &error,\n                    &mut bcx.gctx.shell(),\n                );\n                (None, updated_versions)\n            }\n        };\n\n"
+      },
+      {
+        "old": "            for suggestion in &suggestions {\n                report.push(Group::with_title(Level::HELP.secondary_title(suggestion)));\n            }\n            report.push(Group::with_title(Level::NOTE.secondary_title(format!(\n                \"this report can be shown with `cargo report \\\n             future-incompatibilities --id {}`\",\n                saved_report_id\n            ))));\n        } else if should_display_message {\n            report.push(Group::with_title(Level::NOTE.secondary_title(format!(\n                \"to see what the problems were, use the option \\\n             `--future-incompat-report`, or run `cargo report \\\n             future-incompatibilities --id {}`\",\n                saved_report_id",
+        "new": "            for suggestion in build_suggestions(saved_report_id, &updated_versions) {\n                report.push(Group::with_title(Level::HELP.secondary_title(suggestion)));\n            }\n            if let Some(id) = saved_report_id {\n                report.push(Group::with_title(Level::NOTE.secondary_title(format!(\n                    \"this report can be shown with `cargo report \\\n                 future-incompatibilities --id {id}`\"\n                ))));\n            }\n        } else if let Some(id) = saved_report_id {\n            report.push(Group::with_title(Level::NOTE.secondary_title(format!(\n                \"to see what the problems were, use the option \\\n             `--future-incompat-report`, or run `cargo report \\\n             future-incompatibilities --id {id}`\""
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/locking.rs",
+    "sha256": "2724cedd05ffee7d17f0ba0c0b2acb97fc5362226ad09730e2fc5273856a36a3",
+    "edits": [
+      {
+        "old": "    /// Upgrades an existing exclusive lock into a shared lock.\n",
+        "new": "    /// Downgrades an existing exclusive lock into a shared lock.\n"
+      },
+      {
+        "old": "        let Some(lock) = locks.get(key) else {\n            bail!(\"lock was not found in lock manager: {key}\");\n        };\n        flock::lock_shared(lock.file())?;\n        Ok(())\n",
+        "new": "        let Some(lock) = locks.get(key) else {\n            bail!(\"lock was not found in lock manager: {key}\");\n        };\n        flock::lock_shared(lock.file())?;\n        // LockFileEx overlaps these locks instead of converting the exclusive\n        // lock to shared. The first unlock removes the exclusive component.\n        #[cfg(windows)]\n        flock::unlock(lock.file())?;\n        Ok(())\n"
+      },
+      {
+        "old": "        } else {\n            let fs = Filesystem::new(key.0.clone());\n            let lock_msg = format!(\n                \"{} ({})\",\n                unit.pkg.name(),\n                build_runner.files().unit_hash(unit)\n            );\n            let lock = fs.open_ro_shared_create(&key.0, build_runner.bcx.gctx, &lock_msg)?;\n            locks.insert(key.clone(), lock);\n        }\n",
+        "new": "        } else {\n            locks.insert(key.clone(), Self::open_shared(build_runner, unit, &key)?);\n        }\n"
+      },
+      {
+        "old": "    #[instrument(skip(self))]\n    pub fn lock(&self, key: &LockKey) -> CargoResult<()> {\n",
+        "new": "    /// Reads preliminary build-script outputs before the per-unit jobs are prepared.\n    /// This guard must be dropped before acquiring other unit locks.\n    pub(super) fn lock_shared_for_read(\n        build_runner: &BuildRunner<'_, '_>,\n        unit: &Unit,\n    ) -> CargoResult<FileLock> {\n        Self::open_shared(build_runner, unit, &LockKey::from_unit(build_runner, unit))\n    }\n\n    fn open_shared(\n        build_runner: &BuildRunner<'_, '_>,\n        unit: &Unit,\n        key: &LockKey,\n    ) -> CargoResult<FileLock> {\n        let fs = Filesystem::new(key.0.clone());\n        let lock_msg = format!(\n            \"{} ({})\",\n            unit.pkg.name(),\n            build_runner.files().unit_hash(unit)\n        );\n        fs.open_ro_shared_create(&key.0, build_runner.bcx.gctx, &lock_msg)\n    }\n\n    #[instrument(skip(self))]\n    pub fn lock(&self, key: &LockKey) -> CargoResult<()> {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/mod.rs",
+    "sha256": "6cb4eeb6519ae51e2ba895496a8715ce49c3dfe661da2152858ff7e67776f253",
+    "edits": [
+      {
+        "old": "        let job = if unit.mode.is_run_custom_build() {\n",
+        "new": "        let mut job = if unit.mode.is_run_custom_build() {\n"
+      },
+      {
+        "old": "            // If -Zfine-grain-locking is enabled, we wrap the job with an upgrade to exclusive\n            // lock before starting, then downgrade to a shared lock after the job is finished.\n            if build_runner.bcx.gctx.cli_unstable().fine_grain_locking && job.freshness().is_dirty()\n            {\n                if let Some(lock) = lock {\n                    // Here we unlock the current shared lock to avoid deadlocking with other cargo\n                    // processes. Then we configure our compile job to take an exclusive lock\n                    // before starting. Once we are done compiling (including both rmeta and rlib)\n                    // we downgrade to a shared lock to allow other cargo's to read the build unit.\n                    // We will hold this shared lock for the remainder of compilation to prevent\n                    // other cargo from re-compiling while we are still using the unit.\n                    build_runner.lock_manager.unlock(&lock)?;\n                    job.before(prebuild_lock_exclusive(lock.clone()));\n                    job.after(downgrade_lock_to_shared(lock));\n                }\n            }\n\n            job\n        };\n",
+        "new": "            job\n        };\n        // Apply the same transition to all dirty units, including build scripts\n        // that write generated files and cached output to workspace-shared paths.\n        if job.freshness().is_dirty()\n            && let Some(lock) = lock\n        {\n            // Do not wait for an exclusive lock while still holding a shared one.\n            build_runner.lock_manager.unlock(&lock)?;\n            let fingerprint = build_runner.files().fingerprint_file_path(unit, \"\");\n            job.before(prebuild_lock_exclusive(lock.clone(), fingerprint));\n            // Hold a shared guard for consumers until the end of this build.\n            job.after(downgrade_lock_to_shared(lock));\n        }\n"
+      },
+      {
+        "old": "fn prebuild_lock_exclusive(lock: LockKey) -> Work {\n    Work::new(move |state| {\n        state.lock_exclusive(&lock)?;\n        Ok(())\n    })\n}\n",
+        "new": "fn prebuild_lock_exclusive(lock: LockKey, fingerprint: PathBuf) -> Work {\n    Work::new(move |state| {\n        state.lock_exclusive(&lock)?;\n        fingerprint::invalidate_fingerprint(&fingerprint)\n    })\n}\n"
+      },
+      {
+        "old": "    jobs: &mut JobQueue<'gctx>,",
+        "new": "    jobs: &mut JobQueue,"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/output_depinfo.rs",
+    "sha256": "ca0c1686c71ddb84ae177c21eeac282cf681f61c8bbc4006902475bd550b7177",
+    "edits": [
+      {
+        "old": "use std::io::{BufWriter, Write};\n",
+        "new": ""
+      },
+      {
+        "old": "                // If nothing changed don't recreate the file which could alter\n                // its mtime\n                if let Ok(previous) = fingerprint::parse_rustc_dep_info(&output_path) {\n                    if previous\n                        .files\n                        .iter()\n                        .map(|(path, _checksum)| path)\n                        .eq(deps.iter().map(Path::new))\n                    {\n                        continue;\n                    }\n                }\n\n                // Otherwise write it all out\n                let mut outfile = BufWriter::new(paths::create(output_path)?);\n                write!(outfile, \"{}:\", target_fn)?;\n                for dep in &deps {\n                    write!(outfile, \" {}\", dep)?;\n                }\n                writeln!(outfile)?;\n",
+        "new": "                // Compare the entire canonical rule, including the target and escaping,\n                // so unchanged dep-info keeps its mtime.\n                let mut rule = target_fn;\n                rule.push(':');\n                for dep in &deps {\n                    rule.push(' ');\n                    rule.push_str(dep);\n                }\n                rule.push('\\n');\n                if std::fs::read(&output_path).is_ok_and(|previous| previous.as_slice() == rule.as_bytes()) {\n                    continue;\n                }\n                paths::write(&output_path, rule.as_bytes())?;\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/output_sbom.rs",
+    "sha256": "23ab8319212d9388dcf5ca1a9d01663178b0a02c224edae90272d16cfd00182c",
+    "edits": [
+      {
+        "old": "            if visited.insert(dep) {\n",
+        "new": "            // A contracted build-script node must project its edges onto each parent.\n            if visited.insert((dep, next_parent)) {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/util/job.rs",
+    "sha256": "59077a738104087aaeff5fc8dfd96ce54bfd95629980141d3a9ee910631ad44b",
+    "edits": [
+      {
+        "old": "    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;\n",
+        "new": ""
+      },
+      {
+        "old": "        if job == INVALID_HANDLE_VALUE {\n",
+        "new": "        if job.is_null() {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/util/rustc.rs",
+    "sha256": "1da8abc4b212ee7dbe944c427cbd3f06a2a20d71391ff604eef9428800112e4b",
+    "edits": [
+      {
+        "old": "                            dirty = false;\n                            data\n",
+        "new": "                            let mut data = data;\n                            let old_len = data.outputs.len();\n                            data.outputs.retain(|_, output| output.success);\n                            dirty = data.outputs.len() != old_len;\n                            data\n"
+      },
+      {
+        "old": "            let stdout = String::from_utf8(output.stdout)\n                .map_err(|e| anyhow::anyhow!(\"{}: {:?}\", e, e.as_bytes()))\n                .with_context(|| format!(\"`{}` didn't return utf8 output\", cmd))?;\n            let stderr = String::from_utf8(output.stderr)\n                .map_err(|e| anyhow::anyhow!(\"{}: {:?}\", e, e.as_bytes()))\n                .with_context(|| format!(\"`{}` didn't return utf8 output\", cmd))?;\n            e.insert(Output {\n                success: output.status.success(),\n                status: if output.status.success() {\n                    String::new()\n                } else {\n                    cargo_util::exit_status_to_string(output.status)\n                },\n                code: output.status.code(),\n                stdout,\n                stderr,\n            });\n",
+        "new": "            if !output.status.success() {\n                return Err(ProcessError::new_raw(\n                    &format!(\"process didn't exit successfully: {}\", cmd),\n                    output.status.code(),\n                    &cargo_util::exit_status_to_string(output.status),\n                    Some(&output.stdout),\n                    Some(&output.stderr),\n                )\n                .into());\n            }\n            let stdout = String::from_utf8(output.stdout)\n                .map_err(|e| anyhow::anyhow!(\"{}: {:?}\", e, e.as_bytes()))\n                .with_context(|| format!(\"`{}` didn't return utf8 output\", cmd))?;\n            let stderr = String::from_utf8(output.stderr)\n                .map_err(|e| anyhow::anyhow!(\"{}: {:?}\", e, e.as_bytes()))\n                .with_context(|| format!(\"`{}` didn't return utf8 output\", cmd))?;\n            e.insert(Output {\n                success: true,\n                status: String::new(),\n                code: output.status.code(),\n                stdout,\n                stderr,\n            });\n"
+      },
+      {
+        "old": "        if output.success {\n            Ok((output.stdout.clone(), output.stderr.clone()))\n        } else {\n            Err(ProcessError::new_raw(\n                &format!(\"process didn't exit successfully: {}\", cmd),\n                output.code,\n                &output.status,\n                Some(output.stdout.as_ref()),\n                Some(output.stderr.as_ref()),\n            )\n            .into())\n        }\n",
+        "new": "        Ok((output.stdout.clone(), output.stderr.clone()))\n"
+      },
+      {
+        "old": "    env.hash(&mut hasher);\n    Hasher::finish(&hasher)\n",
+        "new": "    env.hash(&mut hasher);\n    // These rustc controls can change effective probe output without changing\n    // the compiler executable or the probe arguments.\n    for key in [\"RUSTC_BOOTSTRAP\", \"RUSTC_FORCE_UNSTABLE\", \"RUST_TARGET_PATH\"] {\n        cmd.get_env(key).hash(&mut hasher);\n    }\n    Hasher::finish(&hasher)\n"
+      }
+    ]
+  }
+]

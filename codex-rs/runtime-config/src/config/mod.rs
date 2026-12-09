@@ -116,6 +116,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::ErrorKind;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1702,7 +1703,26 @@ pub fn validate_feature_requirements_for_config_toml(
 }
 
 fn load_catalog_json(path: &AbsolutePathBuf) -> std::io::Result<ModelsResponse> {
-    let file_contents = std::fs::read_to_string(path)?;
+    const MAX_CATALOG_BYTES: u64 = 32 * 1024 * 1024;
+    let too_large = || {
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "model_catalog_json path `{}` exceeds {MAX_CATALOG_BYTES} bytes",
+                path.display()
+            ),
+        )
+    };
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_CATALOG_BYTES {
+        return Err(too_large());
+    }
+    let mut file_contents = String::new();
+    file.take(MAX_CATALOG_BYTES + 1)
+        .read_to_string(&mut file_contents)?;
+    if file_contents.len() as u64 > MAX_CATALOG_BYTES {
+        return Err(too_large());
+    }
     let catalog = serde_json::from_str::<ModelsResponse>(&file_contents).map_err(|err| {
         std::io::Error::new(
             ErrorKind::InvalidData,

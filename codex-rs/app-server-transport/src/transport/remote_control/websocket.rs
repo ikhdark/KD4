@@ -6,6 +6,7 @@ use super::client_tracker::OpeningReservations;
 use super::client_tracker::PendingClientOpen;
 use super::client_tracker::Stopped;
 use super::REMOTE_CONTROL_INSTALLATION_ID_HEADER;
+use super::RemoteControlEnrollmentLease;
 use super::RemoteControlEnrollmentSelection;
 use super::RemoteControlLifecycle;
 use super::RemoteControlPairingPersistenceKey;
@@ -43,8 +44,8 @@ use crate::transport::remote_control::enroll::format_headers;
 use crate::transport::remote_control::enroll::is_missing_remote_app_server;
 use crate::transport::remote_control::enroll::load_persisted_remote_control_enrollment;
 use crate::transport::remote_control::enroll::describe_remote_control_error_body;
+use crate::transport::remote_control::enroll::persist_remote_control_enrollment;
 use crate::transport::remote_control::enroll::response_reports_missing_remote_app_server;
-use crate::transport::remote_control::enroll::update_persisted_remote_control_enrollment;
 use crate::transport::remote_control::server_api::enroll_remote_control_server_with_client;
 use crate::transport::remote_control::server_api::refresh_remote_control_server_with_client;
 use axum::http::HeaderValue;
@@ -1377,7 +1378,7 @@ pub(super) struct RemoteControlConnectOptions<'a> {
     subscribe_cursor: Option<(&'a RemoteControlEnrollment, &'a str)>,
     app_server_client_name: Option<&'a str>,
     desired_state_tx: &'a watch::Sender<RemoteControlDesiredState>,
-    desired_state_persistence_lock: &'a Semaphore,
+    desired_state_persistence_lock: &'a Arc<Semaphore>,
     http_clients: &'a RouteAwareClientPool,
     connector_preparation: &'a Mutex<ConnectorPreparation>,
     request_state: &'a super::RemoteControlEnrollmentState,
@@ -3351,12 +3352,12 @@ async fn prepare_remote_control_enrollment(
     remote_control_target: &RemoteControlTarget,
     state_db: Option<&StateRuntime>,
     auth_context: &mut RemoteControlAuthContext<'_>,
-    enrollment: &mut Option<RemoteControlEnrollment>,
+    enrollment: &mut RemoteControlEnrollmentLease<'_>,
     connect_options: RemoteControlConnectOptions<'_>,
     status_publisher: &RemoteControlStatusPublisher,
 ) -> io::Result<RemoteControlConnectionAuth> {
     let Some(state_db) = state_db else {
-        *enrollment = None;
+        **enrollment = None;
         return Err(io::Error::new(
             ErrorKind::NotFound,
             "remote control requires sqlite state db",
@@ -3403,7 +3404,7 @@ async fn prepare_remote_control_enrollment(
                 .map(|enrollment| enrollment.account_id.as_str()),
             auth.account_id
         );
-        *enrollment = None;
+        **enrollment = None;
         status_publisher.publish_environment_id(/*environment_id*/ None);
         if !connect_options.desired_state_tx.borrow().is_enabled() {
             return Err(io::Error::new(
@@ -3432,7 +3433,7 @@ async fn prepare_remote_control_enrollment(
         if let Some(loaded_enrollment) = loaded_enrollment.as_ref() {
             status_publisher.publish_environment_id(Some(loaded_enrollment.environment_id.clone()));
         }
-        *enrollment = loaded_enrollment.map(|mut enrollment| {
+        **enrollment = loaded_enrollment.map(|mut enrollment| {
             enrollment.server_name = connect_options.server_name.to_string();
             enrollment
         });
@@ -3651,7 +3652,7 @@ async fn enroll_and_persist_remote_control_server(
     remote_control_target: &RemoteControlTarget,
     state_db: &StateRuntime,
     auth_context: RemoteControlEnrollmentAuthContext<'_, '_>,
-    enrollment: &mut Option<RemoteControlEnrollment>,
+    enrollment: &mut RemoteControlEnrollmentLease<'_>,
     connect_options: RemoteControlConnectOptions<'_>,
     status_publisher: &RemoteControlStatusPublisher,
     selection: RemoteControlEnrollmentSelection,
@@ -3708,7 +3709,7 @@ async fn enroll_and_persist_remote_control_server(
         }
         Err(err) => return Err(err),
     };
-    let _persistence =
+    let persistence =
         acquire_persistence_lock(connect_options.desired_state_persistence_lock).await;
     let persistence_preference = match *connect_options.desired_state_tx.borrow() {
         RemoteControlDesiredState::Enabled {
@@ -3722,20 +3723,20 @@ async fn enroll_and_persist_remote_control_server(
             ));
         }
     };
-    if let Err(err) = update_persisted_remote_control_enrollment(
-        Some(state_db),
+    let _persistence = persist_remote_control_enrollment(
+        enrollment,
+        state_db,
         remote_control_target,
         &auth_context.auth.account_id,
         connect_options.app_server_client_name,
-        Some(&new_enrollment),
+        &new_enrollment,
         persistence_preference,
+        persistence,
     )
     .await
-    {
-        return Err(io::Error::other(format!(
-            "failed to persist remote control enrollment in sqlite state db: {err}"
-        )));
-    }
+    .map_err(|err| io::Error::other(format!(
+        "failed to persist remote control enrollment in sqlite state db: {err}"
+    )))?;
     info!(
         "created new remote control enrollment: websocket_url={}, account_id={}, server_id={}, environment_id={}",
         diagnostic_remote_control_url(&remote_control_target.websocket_url),
@@ -3744,7 +3745,7 @@ async fn enroll_and_persist_remote_control_server(
         new_enrollment.environment_id
     );
     status_publisher.publish_environment_id(Some(new_enrollment.environment_id.clone()));
-    *enrollment = Some(new_enrollment);
+    **enrollment = Some(new_enrollment);
     Ok(())
 }
 

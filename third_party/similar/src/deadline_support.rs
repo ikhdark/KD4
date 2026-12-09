@@ -35,11 +35,15 @@ pub fn deadline_exceeded(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| now().is_some_and(|now| now > deadline))
 }
 
-/// Converts a duration into a deadline.
+/// Converts a duration into a deadline. An overflowing duration is treated as
+/// zero rather than removing the deadline. Returns `None` without a clock.
 #[allow(unused)]
 pub fn duration_to_deadline(add: Duration) -> Option<Instant> {
     #[cfg(any(feature = "std", feature = "wasm32_web_time"))]
-    return now()?.checked_add(add);
+    {
+        let now = now()?;
+        Some(now.checked_add(add).unwrap_or(now))
+    }
 
     #[cfg(not(any(feature = "std", feature = "wasm32_web_time")))]
     None

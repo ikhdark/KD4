@@ -358,6 +358,8 @@ function Invoke-WithSharedActivationLock {
     # Windows sessions. Retain the home lock; always acquire it first.
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try {
+        # The local publisher also takes this mutex for User PATH transactions.
+        # Keep the name and SID format in sync with publish-local-codex.ps1.
         $name = 'Global\OpenAI.Codex.StandaloneInstaller.' + $identity.User.Value
     } finally {
         $identity.Dispose()
@@ -831,7 +833,7 @@ function Move-OldStandaloneBinIfApproved {
 }
 
 function Add-JunctionSupportType {
-    if (([System.Management.Automation.PSTypeName]'CodexInstaller.JunctionV2').Type) {
+    if (([System.Management.Automation.PSTypeName]'CodexInstaller.JunctionV3').Type) {
         return
     }
 
@@ -845,7 +847,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace CodexInstaller
 {
-    public static class JunctionV2
+    public static class JunctionV3
     {
         private const uint GENERIC_WRITE = 0x40000000;
         private const uint FILE_SHARE_READ = 0x00000001;
@@ -856,6 +858,7 @@ namespace CodexInstaller
         private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
         private const uint FSCTL_SET_REPARSE_POINT = 0x000900A4;
         private const uint IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003;
+        private const uint MOVEFILE_WRITE_THROUGH = 0x00000008;
         private const int HeaderLength = 20;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -877,6 +880,16 @@ namespace CodexInstaller
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation info);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool MoveFileExW(string source, string destination, uint flags);
+
+        public static void MoveWithWriteThrough(string source, string destination)
+        {
+            // Never replace a destination or fall back to copying across volumes.
+            if (!MoveFileExW(source, destination, MOVEFILE_WRITE_THROUGH))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
 
         public static string GetIdentity(string path)
         {
@@ -970,7 +983,29 @@ function Get-InstallDirectoryIdentity {
 
     Add-JunctionSupportType
     $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
-    return [CodexInstaller.JunctionV2]::GetIdentity($fullPath)
+    return [CodexInstaller.JunctionV3]::GetIdentity($fullPath)
+}
+
+function Get-PlainInstallDirectoryIdentity {
+    param([string]$Path)
+
+    try {
+        $attributes = [IO.File]::GetAttributes($Path)
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        return $null
+    }
+    if (($attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        -not ($attributes -band [IO.FileAttributes]::Directory)) {
+        throw "Refusing to use a file or reparse point as a Codex release directory: $Path"
+    }
+    return Get-InstallDirectoryIdentity -Path $Path
+}
+
+function Move-InstallArtifact {
+    param([string]$Source, [string]$Destination)
+
+    Add-JunctionSupportType
+    [CodexInstaller.JunctionV3]::MoveWithWriteThrough($Source, $Destination)
 }
 
 function Set-JunctionTarget {
@@ -981,7 +1016,7 @@ function Set-JunctionTarget {
 
     Add-JunctionSupportType
     $fullLinkPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LinkPath)
-    [CodexInstaller.JunctionV2]::SetTarget($fullLinkPath, $TargetPath)
+    [CodexInstaller.JunctionV3]::SetTarget($fullLinkPath, $TargetPath)
 }
 
 function Test-IsJunction {
@@ -1134,6 +1169,35 @@ function Get-PeMachine {
     }
 }
 
+function ConvertTo-BundleIdentityJsonString {
+    param([string]$Value)
+
+    # Match the package producer's json.dumps(..., ensure_ascii=True), not
+    # PowerShell's version-dependent Unicode/HTML escaping. UTF-16 surrogate
+    # pairs deliberately become two \u escapes, as Python serializes them.
+    $encoded = [Text.StringBuilder]::new()
+    [void]$encoded.Append('"')
+    foreach ($character in $Value.ToCharArray()) {
+        $code = [int]$character
+        $escaped = switch ($code) {
+            8 { '\b' }
+            9 { '\t' }
+            10 { '\n' }
+            12 { '\f' }
+            13 { '\r' }
+            34 { '\"' }
+            92 { '\\' }
+            default {
+                if ($code -lt 32 -or $code -gt 126) { '\u' + $code.ToString('x4') }
+                else { [string]$character }
+            }
+        }
+        [void]$encoded.Append($escaped)
+    }
+    [void]$encoded.Append('"')
+    return $encoded.ToString()
+}
+
 function Test-PackageContentsAreComplete {
     param(
         [string]$PackageDir,
@@ -1159,14 +1223,17 @@ function Test-PackageContentsAreComplete {
     }
 
     try {
-        $metadata = Get-Content -LiteralPath (Join-Path $PackageDir "codex-package.json") -Raw | ConvertFrom-Json
+        $metadata = Get-Content -LiteralPath (Join-Path $PackageDir "codex-package.json") -Raw -Encoding UTF8 | ConvertFrom-Json
     } catch {
         return $false
     }
     if ($metadata -isnot [pscustomobject]) { return $false }
-    if (($metadata.layoutVersion -isnot [int] -and $metadata.layoutVersion -isnot [long]) -or
-        $metadata.layoutVersion -notin @(2, 3)) { return $false }
-    $aliasSuffix = if ($metadata.layoutVersion -eq 2) { "bat" } else { "exe" }
+    $layoutProperty = $metadata.PSObject.Properties['layoutVersion']
+    if ($null -eq $layoutProperty) { return $false }
+    $layoutVersion = $layoutProperty.Value
+    if (($layoutVersion -isnot [int] -and $layoutVersion -isnot [long]) -or
+        $layoutVersion -notin @(2, 3)) { return $false }
+    $aliasSuffix = if ($layoutVersion -eq 2) { "bat" } else { "exe" }
     $aliasPaths = @("codex-path/apply_patch.$aliasSuffix", "codex-path/applypatch.$aliasSuffix")
     foreach ($aliasPath in $aliasPaths) {
         if (-not (Test-Path -LiteralPath (Join-Path $PackageDir $aliasPath) -PathType Leaf)) {
@@ -1200,7 +1267,7 @@ function Test-PackageContentsAreComplete {
     }
 
     $declared = @{}
-    $canonicalInventory = @()
+    $canonicalInventory = [Collections.Generic.List[string]]::new()
     $aliasDigest = $null
     $aliasCount = 0
     $expectedMachine = switch ($ExpectedTarget) {
@@ -1245,26 +1312,24 @@ function Test-PackageContentsAreComplete {
                 return $false
             }
         }
-        if ($metadata.layoutVersion -eq 3 -and $relative -cin $aliasPaths) {
+        if ($layoutVersion -eq 3 -and $relative -cin $aliasPaths) {
             if ($file.role -cne "apply-patch-alias" -or $size -le 0 -or $size -gt 4MB -or
                 ($null -ne $aliasDigest -and $aliasDigest -cne $digest)) { return $false }
             $aliasDigest = $digest
             $aliasCount += 1
         }
         $declared[$relative] = $true
-        $canonicalInventory += [ordered]@{
-            path = $relative
-            role = [string]$file.role
-            sha256 = [string]$file.sha256
-            size = $size
-        }
+        $canonicalEntry = '{{"path":{0},"role":{1},"sha256":"{2}","size":{3}}}' -f
+            (ConvertTo-BundleIdentityJsonString $relative), (ConvertTo-BundleIdentityJsonString $file.role),
+            $file.sha256, $size.ToString([Globalization.CultureInfo]::InvariantCulture)
+        $canonicalInventory.Add($canonicalEntry)
     }
 
-    if ($metadata.layoutVersion -eq 3 -and
+    if ($layoutVersion -eq 3 -and
         ($aliasCount -ne $aliasPaths.Count -or
          $declared.ContainsKey("codex-path/apply_patch.bat") -or
          $declared.ContainsKey("codex-path/applypatch.bat"))) { return $false }
-    $canonicalJson = ConvertTo-Json -InputObject @($canonicalInventory) -Compress -Depth 4
+    $canonicalJson = '[' + ($canonicalInventory -join ',') + ']'
     $sha256 = [Security.Cryptography.SHA256]::Create()
     try {
         $bundleBytes = [Text.Encoding]::UTF8.GetBytes($canonicalJson)
@@ -1297,6 +1362,65 @@ function Test-PackageContentsAreComplete {
     return $true
 }
 
+function Remove-ManagedRetiredRelease {
+    param([string]$Path, [string]$Identity)
+
+    $images = [Collections.Generic.List[IO.FileStream]]::new()
+    $pending = [Collections.Generic.Stack[string]]::new()
+    try {
+        $pending.Push($Path)
+        while ($pending.Count -gt 0) {
+            foreach ($item in Get-ChildItem -LiteralPath ($pending.Pop()) -Force) {
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Ambiguous release contents at $($item.FullName)"
+                }
+                if ($item.PSIsContainer) {
+                    $pending.Push($item.FullName)
+                } elseif ($item.Extension -in @('.exe', '.dll')) {
+                    # Windows denies write access to a mapped executable image.
+                    # Keep all handles through executable-name removal, so
+                    # a new launch cannot race the use check.
+                    $images.Add([IO.File]::Open($item.FullName, [IO.FileMode]::Open,
+                        [IO.FileAccess]::ReadWrite, [IO.FileShare]::Delete))
+                }
+            }
+        }
+        if ((Get-PlainInstallDirectoryIdentity -Path $Path) -cne $Identity) {
+            throw "Release directory changed while checking for use: $Path"
+        }
+        # Check the entire generation before deleting anything. Remove the
+        # executable names while the gate is held, then close the handles
+        # before attempting recursive directory removal on Windows.
+        foreach ($image in $images) { [IO.File]::Delete($image.Name) }
+    } catch {
+        Write-Warning "Keeping old Codex release at $($Path): $_" -WarningAction Continue
+        return
+    } finally {
+        foreach ($image in $images) { $image.Dispose() }
+    }
+
+    Remove-Item -LiteralPath $Path -Recurse -Force
+}
+
+function Remove-RetiredInstallArtifacts {
+    param([string]$ReleasesDir)
+
+    if (-not (Test-Path -LiteralPath $ReleasesDir -PathType Container)) { return }
+    foreach ($item in Get-ChildItem -LiteralPath $ReleasesDir -Directory -Force) {
+        # Bind cleanup to the retired directory's identity after a crash.
+        # Older repair backups have no identity proof; leave them alone.
+        if ($item.Name -cnotmatch '\A\.repair-backup\.([0-9A-F]{8})-([0-9A-F]{16})\.[0-9a-f]{32}\z') { continue }
+        $expected = $Matches[1] + ':' + $Matches[2]
+        try {
+            if ((Get-PlainInstallDirectoryIdentity -Path $item.FullName) -ceq $expected) {
+                Remove-ManagedRetiredRelease -Path $item.FullName -Identity $expected
+            }
+        } catch {
+            Write-Warning "Could not clean up old Codex release at $($item.FullName): $_" -WarningAction Continue
+        }
+    }
+}
+
 function Remove-OldCompletedReleases {
     param(
         [string]$ReleasesDir,
@@ -1316,8 +1440,165 @@ function Remove-OldCompletedReleases {
         } |
         Sort-Object LastWriteTimeUtc -Descending)
     foreach ($release in @($previous | Select-Object -Skip $RetainPrevious)) {
-        Remove-Item -LiteralPath $release.FullName -Recurse -Force
+        $identity = Get-PlainInstallDirectoryIdentity -Path $release.FullName
+        if ($null -ne $identity) {
+            Remove-ManagedRetiredRelease -Path $release.FullName -Identity $identity
+        }
     }
+}
+
+function Complete-ReleaseRepair {
+    param([string]$ReleasesDir, [pscustomobject]$PreparedReceipt)
+
+    $receiptPath = Join-Path $ReleasesDir '.repair-transaction.json'
+    $resuming = $null -eq $PreparedReceipt
+    if ($resuming) {
+        if ($null -eq (Get-PlainInstallDirectoryIdentity -Path $ReleasesDir)) { return }
+        try {
+            $attributes = [IO.File]::GetAttributes($receiptPath)
+        } catch [IO.FileNotFoundException] {
+            return
+        }
+        if (($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -or
+            ([IO.FileInfo]::new($receiptPath)).Length -gt 16KB) {
+            throw "Refusing to recover an invalid Codex release repair receipt: $receiptPath"
+        }
+        $repair = Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } else {
+        $repair = $PreparedReceipt
+    }
+
+    # Never construct a path from unvalidated receipt components.
+    if ($repair -isnot [pscustomobject]) { throw "Invalid Codex release repair receipt: $receiptPath" }
+    foreach ($field in @('Version', 'Target', 'Artifact', 'StageName', 'Nonce', 'OldId', 'StagedId', 'PackageHash', 'InstallHash')) {
+        $property = $repair.PSObject.Properties[$field]
+        if ($null -eq $property -or $property.Value -isnot [string]) {
+            throw "Invalid Codex release repair field $field at $receiptPath"
+        }
+    }
+    $releaseName = "$($repair.Version)-$($repair.Target)-$($repair.Artifact)"
+    if ($repair.Version -cnotmatch $ReleaseVersionPattern -or
+        $repair.Target -cnotin @('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc') -or
+        $repair.Artifact -cnotmatch '\A[0-9a-f]{64}\z' -or $repair.Nonce -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $repair.StageName -cnotmatch ('\A\.staging\.' + [regex]::Escape($releaseName) + '\.[0-9]+\z') -or
+        $repair.OldId -cnotmatch '\A[0-9A-F]{8}:[0-9A-F]{16}\z' -or
+        $repair.StagedId -cnotmatch '\A[0-9A-F]{8}:[0-9A-F]{16}\z' -or $repair.StagedId -ceq $repair.OldId -or
+        $repair.PackageHash -cnotmatch '\A[0-9a-f]{64}\z' -or $repair.InstallHash -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw "Invalid Codex release repair receipt: $receiptPath"
+    }
+
+    $release = Join-Path $ReleasesDir $releaseName
+    $stage = Join-Path $ReleasesDir $repair.StageName
+    $backup = Join-Path $ReleasesDir ".repair-backup.$($repair.OldId.Replace(':', '-')).$($repair.Nonce)"
+    $releaseId = Get-PlainInstallDirectoryIdentity -Path $release
+    $stageId = Get-PlainInstallDirectoryIdentity -Path $stage
+    $backupId = Get-PlainInstallDirectoryIdentity -Path $backup
+    $beforeSwap = $releaseId -ceq $repair.OldId -and $stageId -ceq $repair.StagedId -and $null -eq $backupId
+    $interruptedSwap = $null -eq $releaseId -and $stageId -ceq $repair.StagedId -and $backupId -ceq $repair.OldId
+    $published = $releaseId -ceq $repair.StagedId -and $null -eq $stageId -and $backupId -ceq $repair.OldId
+    if ($resuming -and $null -eq $stageId) {
+        # The staging write need not have survived a power loss. If no stage
+        # remains, a proven old generation is safe to restore and retry.
+        if ($null -eq $releaseId -and $backupId -ceq $repair.OldId) {
+            Move-InstallArtifact -Source $backup -Destination $release
+            Remove-Item -LiteralPath $receiptPath -Force
+            return
+        }
+        if ($releaseId -ceq $repair.OldId -and $null -eq $backupId) {
+            Remove-Item -LiteralPath $receiptPath -Force
+            return
+        }
+    }
+    if (-not ($beforeSwap -or $interruptedSwap -or $published)) {
+        throw "Codex release repair has changed or ambiguous directories; preserving them and $receiptPath."
+    }
+
+    if ($resuming) {
+        $candidate = if ($published) { $release } else { $stage }
+        try {
+            if ((Get-FileSha256 -Path (Join-Path $candidate 'codex-package.json')) -cne $repair.PackageHash -or
+                (Get-FileSha256 -Path (Join-Path $candidate $InstallMetadataFile)) -cne $repair.InstallHash -or
+                -not (Test-PackageContentsAreComplete -PackageDir $candidate -ExpectedVersion $repair.Version -ExpectedTarget $repair.Target)) {
+                throw "Codex release repair candidate changed; preserving it and $receiptPath."
+            }
+        } catch {
+            # If the replacement is damaged, restore the exact old directory
+            # at the vacant release name, but retain the changed stage/receipt.
+            $validationError = $_
+            if ($interruptedSwap -and $null -eq (Get-PlainInstallDirectoryIdentity -Path $release) -and
+                (Get-PlainInstallDirectoryIdentity -Path $backup) -ceq $repair.OldId) {
+                Move-InstallArtifact -Source $backup -Destination $release
+            }
+            throw $validationError
+        }
+    }
+
+    if ($beforeSwap) { Move-InstallArtifact -Source $release -Destination $backup }
+    if (-not $published) {
+        try {
+            Move-InstallArtifact -Source $stage -Destination $release
+        } catch {
+            # Roll back ordinary promotion failures only when all names still
+            # have the identities owned by this receipt. Keep it for restart.
+            $promotionError = $_
+            try {
+                if ($null -eq (Get-PlainInstallDirectoryIdentity -Path $release) -and
+                    (Get-PlainInstallDirectoryIdentity -Path $backup) -ceq $repair.OldId -and
+                    (Get-PlainInstallDirectoryIdentity -Path $stage) -ceq $repair.StagedId) {
+                    Move-InstallArtifact -Source $backup -Destination $release
+                }
+            } catch {
+                Write-Warning "Could not restore the old Codex release; retained $($receiptPath) for recovery: $_" -WarningAction Continue
+            }
+            throw $promotionError
+        }
+    }
+    Remove-Item -LiteralPath $receiptPath -Force
+}
+
+function Repair-InstalledRelease {
+    param(
+        [string]$ReleasesDir, [string]$ReleaseDir, [string]$StagingDir,
+        [string]$Version, [string]$Target, [string]$Artifact
+    )
+
+    $stagedId = Get-PlainInstallDirectoryIdentity -Path $StagingDir
+    if ($null -eq $stagedId) { throw "The validated Codex staging directory disappeared: $StagingDir" }
+    $oldId = Get-PlainInstallDirectoryIdentity -Path $ReleaseDir
+    if ($null -eq $oldId) {
+        Move-InstallArtifact -Source $StagingDir -Destination $ReleaseDir
+        return
+    }
+    if ($oldId -ceq $stagedId) { throw "Could not distinguish the old and staged Codex release directories." }
+    $nonce = [guid]::NewGuid().ToString('N')
+    $receipt = [pscustomobject]@{
+        Version = $Version; Target = $Target; Artifact = $Artifact; Nonce = $nonce
+        StageName = Split-Path -Leaf $StagingDir
+        OldId = $oldId; StagedId = $stagedId
+        PackageHash = Get-FileSha256 -Path (Join-Path $StagingDir 'codex-package.json')
+        InstallHash = Get-FileSha256 -Path (Join-Path $StagingDir $InstallMetadataFile)
+    }
+
+    # Publish a flushed receipt before either directory move. Same-volume
+    # write-through moves never replace an occupied destination.
+    $tmpPath = Join-Path $ReleasesDir ".repair-receipt.$nonce.tmp"
+    $receiptPath = Join-Path $ReleasesDir '.repair-transaction.json'
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($receipt | ConvertTo-Json -Compress))
+    $stream = [IO.File]::Open($tmpPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally {
+            $stream.Dispose()
+        }
+        Move-InstallArtifact -Source $tmpPath -Destination $receiptPath
+    } finally {
+        if (Test-Path -LiteralPath $tmpPath -PathType Leaf) {
+            Remove-Item -LiteralPath $tmpPath -Force
+        }
+    }
+    Complete-ReleaseRepair -ReleasesDir $ReleasesDir -PreparedReceipt $receipt
 }
 
 function Write-InstallMetadata {
@@ -1493,12 +1774,23 @@ function Maybe-HandleConflictingInstall {
     if (Prompt-YesNo "Uninstall the existing $manager-managed Codex now?") {
         Write-Step "Running: $uninstallCommand $($uninstallArgs -join ' ')"
         try {
-            & $uninstallCommand @uninstallArgs
-            if ($LASTEXITCODE -ne 0) {
-                throw "$uninstallCommand exited with code $LASTEXITCODE."
+            $application = Get-Command -Name $uninstallCommand -CommandType Application | Select-Object -First 1
+            $executable = $application.Source
+            if ([IO.Path]::GetExtension($executable) -in @('.cmd', '.bat')) {
+                # npm commonly uses a batch shim. Launch it from a native
+                # PowerShell child in the same job, not via cmd /c quoting.
+                $quoted = @($executable) + $uninstallArgs | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }
+                $wrapper = '& ' + ($quoted -join ' ') + '; exit $LASTEXITCODE'
+                $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
+                $hostExecutable = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+                $executable = Join-Path $PSHOME $hostExecutable
+                $uninstallArgs = @('-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
             }
+            $exitCode = Invoke-BoundedInstallerProcess -Executable $executable -Arguments $uninstallArgs -TimeoutSeconds 120 -IncludeStderr
+            Get-Content -LiteralPath $nativeOutputPath -Tail 20 | ForEach-Object { Write-Host $_ }
+            if ($exitCode -ne 0) { throw "$uninstallCommand exited with code $exitCode." }
         } catch {
-            Write-WarningStep "Failed to uninstall the existing $manager-managed Codex: $_ Continuing with the standalone install."
+            Write-WarningStep "Optional $manager cleanup did not complete: $_ The standalone installation is already committed."
         }
     } else {
         Write-WarningStep "Leaving the existing $manager-managed Codex installed. PATH order will determine which codex runs."
@@ -1550,6 +1842,7 @@ $codexHome = if ([string]::IsNullOrWhiteSpace($env:CODEX_HOME)) {
 } else {
     $env:CODEX_HOME
 }
+$codexHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($codexHome)
 $standaloneRoot = Join-Path $codexHome "packages\standalone"
 $releasesDir = Join-Path $standaloneRoot "releases"
 $currentDir = Join-Path $standaloneRoot "current"
@@ -1564,6 +1857,7 @@ if ([string]::IsNullOrWhiteSpace($env:CODEX_INSTALL_DIR)) {
 
 if ($Uninstall) {
     Invoke-WithInstallLock -LockPath $lockPath -Script {
+        Complete-ReleaseRepair -ReleasesDir $releasesDir
         Invoke-WithSharedActivationLock -Script {
             if (Test-IsJunction -Path $visibleBinDir) {
                 $visibleTarget = [string](Get-Item -LiteralPath $visibleBinDir -Force).Target
@@ -1608,6 +1902,9 @@ try {
     # the exact directory again under the shared lock before moving it.
     $approvedOldDirectory = Confirm-OldStandaloneReplacement -VisibleBinDir $visibleBinDir -DefaultVisibleBinDir $defaultVisibleBinDir
     Invoke-WithInstallLock -LockPath $lockPath -Script {
+        # Resume a journaled repair before probing current, requesting release
+        # metadata, or sweeping staging directories.
+        Complete-ReleaseRepair -ReleasesDir $releasesDir
         $currentVersion = Get-CurrentInstalledVersion -StandaloneCurrentDir $currentDir
         $tarCommand = Get-NativeTarCommand
         $releaseMetadata = $null
@@ -1683,25 +1980,7 @@ try {
 
             Write-InstallMetadata -ReleaseDir $stagingDir -ResolvedVersion $resolvedVersion -Target $target -ArtifactIdentity $artifactIdentity -PackageMetadata $packageMetadata -ChecksumMetadata $checksumMetadata
 
-            $repairBackup = $null
-            if (Test-Path -LiteralPath $releaseDir) {
-                $repairBackup = Join-Path $releasesDir ".repair-backup.$releaseName.$PID"
-                if (Test-Path -LiteralPath $repairBackup) {
-                    Remove-Item -LiteralPath $repairBackup -Recurse -Force
-                }
-                Move-Item -LiteralPath $releaseDir -Destination $repairBackup
-            }
-            try {
-                Move-Item -LiteralPath $stagingDir -Destination $releaseDir
-            } catch {
-                if ($null -ne $repairBackup -and (Test-Path -LiteralPath $repairBackup) -and -not (Test-Path -LiteralPath $releaseDir)) {
-                    Move-Item -LiteralPath $repairBackup -Destination $releaseDir
-                }
-                throw
-            }
-            if ($null -ne $repairBackup -and (Test-Path -LiteralPath $repairBackup)) {
-                Remove-Item -LiteralPath $repairBackup -Recurse -Force
-            }
+            Repair-InstalledRelease -ReleasesDir $releasesDir -ReleaseDir $releaseDir -StagingDir $stagingDir -Version $resolvedVersion -Target $target -Artifact $artifactIdentity
         }
 
         Invoke-WithSharedActivationLock -Script {
@@ -1747,6 +2026,7 @@ try {
                 }
             }
             try {
+                Remove-RetiredInstallArtifacts -ReleasesDir $releasesDir
                 Remove-OldCompletedReleases -ReleasesDir $releasesDir -ActiveReleaseDir $releaseDir
             } catch {
                 Write-Warning "Could not prune old completed Codex releases: $_" -WarningAction Continue
@@ -1778,13 +2058,13 @@ try {
             }
         }
     }
+
+    Write-Host "Codex CLI $($installResult.Version) installed successfully."
+    # Optional external cleanup starts after commit and holds neither lock.
+    Maybe-HandleConflictingInstall -Conflict $conflictingInstall
 } finally {
     Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
-
-# Optional external package managers can block or prompt. They must not hold
-# either lock now that the standalone command and PATH are committed.
-Maybe-HandleConflictingInstall -Conflict $conflictingInstall
 
 $prioritizeVisibleBin = $null -ne $conflictingInstall
 
@@ -1800,8 +2080,6 @@ if ($prioritizeVisibleBin) {
 
 Write-Step "Current PowerShell session: codex"
 Write-Step "Future PowerShell windows: open a new PowerShell window and run: codex"
-Write-Host "Codex CLI $($installResult.Version) installed successfully."
-
 $codexCommand = Join-Path $visibleBinDir "codex.exe"
 if (Prompt-YesNo "Start Codex now?") {
     Write-Step "Launching Codex"

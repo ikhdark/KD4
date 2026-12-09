@@ -1403,7 +1403,7 @@ impl Session {
         exec_policy: Arc<ExecPolicyManager>,
         tx_event: Sender<Event>,
         agent_status: watch::Sender<AgentStatus>,
-        initial_history: InitialHistory,
+        mut initial_history: InitialHistory,
         fork_origins: DiagnosticOrigins,
         session_source: SessionSource,
         skills_service: Arc<SkillsService>,
@@ -1519,9 +1519,9 @@ impl Session {
         // - load history metadata (skipped for subagents)
         let thread_persistence_fut = async {
             if config.ephemeral {
-                Ok::<_, anyhow::Error>(LiveThreadInitGuard::new(None))
+                Ok::<_, anyhow::Error>((LiveThreadInitGuard::new(None), None))
             } else {
-                let live_thread = match &initial_history {
+                let (live_thread, resume_snapshot) = match &initial_history {
                     InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => {
                         let params = CreateThreadParams {
                             session_id,
@@ -1547,7 +1547,7 @@ impl Session {
                                 model_provider: config.model_provider_id.clone(),
                             },
                         };
-                        LiveThread::create(Arc::clone(&thread_store), params).await?
+                        (LiveThread::create(Arc::clone(&thread_store), params).await?, None)
                     }
                     InitialHistory::Resumed(resumed_history) => {
                         let params = ResumeThreadParams {
@@ -1560,18 +1560,19 @@ impl Session {
                                 model_provider: config.model_provider_id.clone(),
                             },
                         };
-                        LiveThread::resume(
+                        let (thread, history) = LiveThread::resume_with_history(
                             Arc::clone(&thread_store),
                             session_configuration.history_mode,
                             params,
                         )
-                        .await?
+                        .await?;
+                        (thread, Some(history))
                     }
                 };
                 // The other joined branches may still be pending when this one
                 // completes. Keep persistence guarded while join! owns its result.
                 let guarded = LiveThreadInitGuard::new(Some(live_thread));
-                Ok(guarded)
+                Ok((guarded, resume_snapshot))
             }
         }
         .instrument(info_span!(
@@ -1737,10 +1738,28 @@ impl Session {
         );
         phases.mark("persistence_state_auth_mcp");
 
-        let mut live_thread_init = thread_persistence_result.map_err(|e| {
+        let (mut live_thread_init, resume_snapshot) = thread_persistence_result.map_err(|e| {
             error!("failed to initialize thread persistence: {e:#}");
             e
         })?;
+        if let (InitialHistory::Resumed(resumed), Some(history)) =
+            (&mut initial_history, resume_snapshot)
+        {
+            // The first SessionMeta supplies identity/configuration before the
+            // parallel setup. A changed metadata owner requires a fresh open,
+            // not a mixture of old configuration and new history.
+            fn initial_metadata(items: &[RolloutItem]) -> serde_json::Result<Option<serde_json::Value>> {
+                items.iter().find_map(|item| match item {
+                    RolloutItem::SessionMeta(line) => Some(serde_json::to_value(&line.meta)),
+                    _ => None,
+                }).transpose()
+            }
+            anyhow::ensure!(
+                initial_metadata(&resumed.history)? == initial_metadata(&history)?,
+                "session metadata changed while opening the resumed history; retry resume"
+            );
+            resumed.history = history;
+        }
         if let Some(state_runtime) = state_db_ctx.as_ref() {
             // One shared owner performs historical recovery/export off session
             // startup. New jobs are fenced by their current runner identity.

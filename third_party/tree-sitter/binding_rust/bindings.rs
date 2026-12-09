@@ -692,7 +692,7 @@ unsafe extern "C" {
     );
 }
 unsafe extern "C" {
-    #[doc = " Manage the maximum number of in-progress matches allowed by this query\n cursor.\n\n Query cursors have an optional maximum capacity for storing lists of\n in-progress captures. If this capacity is exceeded, then the\n earliest-starting match will silently be dropped to make room for further\n matches. This maximum capacity is optional — by default, query cursors allow\n any number of pending matches, dynamically allocating new space for them as\n needed as the query is executed."]
+    #[doc = " Manage the maximum number of pending capture lists this query cursor can use.\n The default does not impose a smaller concurrency limit. Results may be\n incomplete because a pending match was discarded at this limit or a match\n exceeded the TSQueryMatch capture count. This flag is reset on execution."]
     pub fn ts_query_cursor_did_exceed_match_limit(self_: *const TSQueryCursor) -> bool;
 }
 unsafe extern "C" {

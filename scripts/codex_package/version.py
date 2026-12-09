@@ -2,9 +2,28 @@
 
 from functools import cache
 from pathlib import Path
+import re
 import tomllib
 
 from .targets import REPO_ROOT
+
+
+SEMANTIC_VERSION = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
+
+
+def parse_entrypoint_version(stdout: str) -> str | None:
+    """Read the first nonblank version record, not trailing build metadata."""
+    record = next((line.split() for line in stdout.splitlines() if line.strip()), [])
+    if len(record) == 2 and record[0] in {"codex", "codex-cli", "codex-app-server"}:
+        record = record[1:]
+    if len(record) == 1 and SEMANTIC_VERSION.fullmatch(record[0]):
+        return record[0]
+    return None
 
 
 @cache

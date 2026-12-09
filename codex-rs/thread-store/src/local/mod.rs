@@ -562,6 +562,20 @@ impl LocalThreadStore {
     }
 }
 
+impl LocalThreadStore {
+    /// Return the same writer-owned prefix as the pagination projection, not
+    /// a separate read or the caller's pre-admission history hint.
+    pub(crate) async fn resume_thread_with_history(
+        &self,
+        params: ResumeThreadParams,
+    ) -> ThreadStoreResult<Option<Arc<Vec<RolloutItem>>>> {
+        live_writer::initialize(self.clone(), params.thread_id, |store| async move {
+            live_writer::resume_thread(&store, params).await
+        })
+        .await
+    }
+}
+
 impl ThreadStore for LocalThreadStore {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -574,6 +588,7 @@ impl ThreadStore for LocalThreadStore {
                 live_writer::create_thread(&store, params).await
             })
             .await
+            .map(drop)
         })
     }
 
@@ -593,17 +608,12 @@ impl ThreadStore for LocalThreadStore {
                 .await
             })
             .await
+            .map(drop)
         })
     }
 
     fn resume_thread(&self, params: ResumeThreadParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(async move {
-            let thread_id = params.thread_id;
-            live_writer::initialize(self.clone(), thread_id, |store| async move {
-                live_writer::resume_thread(&store, params).await
-            })
-            .await
-        })
+        Box::pin(async move { self.resume_thread_with_history(params).await.map(drop) })
     }
 
     fn append_items(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()> {

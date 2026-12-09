@@ -2752,7 +2752,7 @@ impl PluginsManager {
             // its owned transaction. Release source leases before config locking.
             drop(snapshot);
             drop(marketplace_snapshot);
-            pending_install.prepare_config_enable()?;
+            pending_install.prepare_config_enable(codex_home.as_path())?;
             let enabled_restore = set_user_plugin_enabled_blocking_with_restore(
                 codex_home.as_path(),
                 pending_install.result().plugin_id.as_key(),
@@ -2847,7 +2847,7 @@ impl PluginsManager {
         // Keep rollback ownership with the config write even if the request ends.
         let retired = tokio::task::spawn_blocking(move || -> Result<_, PluginUninstallError> {
             let mut pending_uninstall = store.begin_uninstall(&uninstall_id)?;
-            pending_uninstall.prepare_config_clear(&uninstall_id)?;
+            pending_uninstall.prepare_config_clear(codex_home.as_path(), &uninstall_id)?;
             let clear_result = apply_user_plugin_config_edits_blocking(
                 codex_home.as_path(),
                 vec![PluginConfigEdit::Clear {

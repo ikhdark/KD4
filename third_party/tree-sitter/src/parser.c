@@ -2,9 +2,15 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <inttypes.h>
+#ifdef _WIN32
+#include <io.h>
+#elif !defined(__wasm__)
+#include <unistd.h>
+#endif
 #include "tree_sitter/api.h"
 #include "./alloc.h"
 #include "./array.h"
+#include "./atomic.h"
 #include "./error_costs.h"
 #include "./get_changed_ranges.h"
 #include "./language.h"
@@ -24,38 +30,9 @@
     ts_parser__log(self);                                                                   \
   }
 
-#define LOG_LOOKAHEAD(symbol_name, size)                      \
+#define LOG_LOOKAHEAD(symbol_name, size)                    \
   if (self->lexer.logger.log || self->dot_graph_file) {       \
-    char *buf = self->lexer.debug_buffer;                     \
-    const char *symbol = symbol_name;                         \
-    int off = snprintf(                                       \
-      buf,                                                    \
-      TREE_SITTER_SERIALIZATION_BUFFER_SIZE,                  \
-      "lexed_lookahead sym:"                                  \
-    );                                                        \
-    for (                                                     \
-      int i = 0;                                              \
-      symbol[i] != '\0'                                       \
-      && off < TREE_SITTER_SERIALIZATION_BUFFER_SIZE;         \
-      i++                                                     \
-    ) {                                                       \
-      switch (symbol[i]) {                                    \
-      case '\t': buf[off++] = '\\'; buf[off++] = 't'; break;  \
-      case '\n': buf[off++] = '\\'; buf[off++] = 'n'; break;  \
-      case '\v': buf[off++] = '\\'; buf[off++] = 'v'; break;  \
-      case '\f': buf[off++] = '\\'; buf[off++] = 'f'; break;  \
-      case '\r': buf[off++] = '\\'; buf[off++] = 'r'; break;  \
-      case '\\': buf[off++] = '\\'; buf[off++] = '\\'; break; \
-      default:   buf[off++] = symbol[i]; break;               \
-      }                                                       \
-    }                                                         \
-    snprintf(                                                 \
-      buf + off,                                              \
-      TREE_SITTER_SERIALIZATION_BUFFER_SIZE - off,            \
-      ", size:%u",                                            \
-      size                                                    \
-    );                                                        \
-    ts_parser__log(self);                                     \
+    ts_parser__log_lookahead(self, symbol_name, size);         \
   }
 
 #define LOG_STACK()                                                              \
@@ -109,6 +86,7 @@ struct TSParser {
   TSParseState parse_state;
   unsigned included_range_difference_index;
   bool has_scanner_error;
+  bool parse_in_progress;
   bool canceled_balancing;
   bool has_error;
 };
@@ -171,6 +149,40 @@ static void ts_parser__log(TSParser *self) {
     }
     fprintf(self->dot_graph_file, "\"\n}\n\n");
   }
+}
+
+static void ts_parser__log_wasm_error(TSParser *self) {
+  const char *detail = self->wasm_store ? ts_wasm_store_error(self->wasm_store) : NULL;
+  if (detail) {
+    LOG("wasm_error: %s", detail);
+  }
+}
+
+static void ts_parser__log_lookahead(TSParser *self, const char *symbol, uint32_t size) {
+  static const char prefix[] = "lexed_lookahead sym:";
+  // Reserve the entire suffix, including its terminator, before copying the name.
+  static const size_t name_end =
+    TREE_SITTER_SERIALIZATION_BUFFER_SIZE - sizeof(", size:4294967295");
+  char *buf = self->lexer.debug_buffer;
+  size_t off = sizeof(prefix) - 1;
+  memcpy(buf, prefix, off);
+  for (; *symbol && off < name_end; symbol++) {
+    char escaped;
+    switch (*symbol) {
+      case '\t': escaped = 't'; break;
+      case '\n': escaped = 'n'; break;
+      case '\v': escaped = 'v'; break;
+      case '\f': escaped = 'f'; break;
+      case '\r': escaped = 'r'; break;
+      case '\\': escaped = '\\'; break;
+      default: buf[off++] = *symbol; continue;
+    }
+    if (name_end - off < 2) break;
+    buf[off++] = '\\';
+    buf[off++] = escaped;
+  }
+  snprintf(buf + off, TREE_SITTER_SERIALIZATION_BUFFER_SIZE - off, ", size:%u", size);
+  ts_parser__log(self);
 }
 
 static bool ts_parser__breakdown_top_of_stack(
@@ -266,7 +278,7 @@ static ErrorComparison ts_parser__compare_versions(
   }
 
   if (a.cost < b.cost) {
-    if ((b.cost - a.cost) * (1 + a.node_count) > MAX_COST_DIFFERENCE) {
+    if ((uint64_t)(b.cost - a.cost) * (1 + (uint64_t)a.node_count) > MAX_COST_DIFFERENCE) {
       return ErrorComparisonTakeLeft;
     } else {
       return ErrorComparisonPreferLeft;
@@ -274,7 +286,7 @@ static ErrorComparison ts_parser__compare_versions(
   }
 
   if (b.cost < a.cost) {
-    if ((a.cost - b.cost) * (1 + b.node_count) > MAX_COST_DIFFERENCE) {
+    if ((uint64_t)(a.cost - b.cost) * (1 + (uint64_t)b.node_count) > MAX_COST_DIFFERENCE) {
       return ErrorComparisonTakeRight;
     } else {
       return ErrorComparisonPreferRight;
@@ -340,7 +352,9 @@ static bool ts_parser__better_version_exists(
 
 static bool ts_parser__call_main_lex_fn(TSParser *self, TSLexerMode lex_mode) {
   if (ts_language_is_wasm(self->language)) {
-    return ts_wasm_store_call_lex_main(self->wasm_store, lex_mode.lex_state);
+    bool result = ts_wasm_store_call_lex_main(self->wasm_store, lex_mode.lex_state);
+    self->has_scanner_error |= ts_wasm_store_has_error(self->wasm_store);
+    return result;
   } else {
     return self->language->lex_fn(&self->lexer.data, lex_mode.lex_state);
   }
@@ -348,7 +362,9 @@ static bool ts_parser__call_main_lex_fn(TSParser *self, TSLexerMode lex_mode) {
 
 static bool ts_parser__call_keyword_lex_fn(TSParser *self) {
   if (ts_language_is_wasm(self->language)) {
-    return ts_wasm_store_call_lex_keyword(self->wasm_store, 0);
+    bool result = ts_wasm_store_call_lex_keyword(self->wasm_store, 0);
+    self->has_scanner_error |= ts_wasm_store_has_error(self->wasm_store);
+    return result;
   } else {
     return self->language->keyword_lex_fn(&self->lexer.data, 0);
   }
@@ -542,6 +558,7 @@ static Subtree ts_parser__lex(
       );
       ts_lexer_start(&self->lexer);
       ts_parser__external_scanner_deserialize(self, external_token);
+      if (self->has_scanner_error) return NULL_SUBTREE;
       found_token = ts_parser__external_scanner_scan(self, lex_mode.external_lex_state);
       called_get_column |= self->lexer.did_get_column;
       if (self->has_scanner_error) return NULL_SUBTREE;
@@ -549,6 +566,7 @@ static Subtree ts_parser__lex(
 
       if (found_token) {
         external_scanner_state_len = ts_parser__external_scanner_serialize(self);
+        if (self->has_scanner_error) return NULL_SUBTREE;
         external_scanner_state_changed = !ts_external_scanner_state_eq(
           ts_subtree_external_scanner_state(external_token),
           self->lexer.debug_buffer,
@@ -598,6 +616,7 @@ static Subtree ts_parser__lex(
     );
     ts_lexer_start(&self->lexer);
     found_token = ts_parser__call_main_lex_fn(self, lex_mode);
+    if (self->has_scanner_error) return NULL_SUBTREE;
     ts_lexer_finish(&self->lexer, &lookahead_end_byte);
     if (found_token) break;
 
@@ -656,6 +675,7 @@ static Subtree ts_parser__lex(
       ts_lexer_start(&self->lexer);
 
       is_keyword = ts_parser__call_keyword_lex_fn(self);
+      if (self->has_scanner_error) return NULL_SUBTREE;
 
       if (
         is_keyword &&
@@ -1027,7 +1047,7 @@ static StackVersion ts_parser__reduce(
     } else {
       parent.ptr->parse_state = state;
     }
-    parent.ptr->dynamic_precedence += dynamic_precedence;
+    parent.ptr->dynamic_precedence = ts_dynamic_precedence_add(parent.ptr->dynamic_precedence, dynamic_precedence);
 
     // Push the parent node onto the stack, along with any extra tokens that
     // were previously on top of the stack.
@@ -1335,11 +1355,12 @@ static void ts_parser__recover(
       if (would_merge) continue;
 
       // Do not recover if the result would clearly be worse than some existing stack version.
-      unsigned new_cost =
-        current_error_cost +
-        entry.depth * ERROR_COST_PER_SKIPPED_TREE +
-        (position.bytes - entry.position.bytes) * ERROR_COST_PER_SKIPPED_CHAR +
-        (position.extent.row - entry.position.extent.row) * ERROR_COST_PER_SKIPPED_LINE;
+      unsigned new_cost = ts_error_cost_add(current_error_cost,
+        ts_error_cost_multiply(entry.depth, ERROR_COST_PER_SKIPPED_TREE));
+      new_cost = ts_error_cost_add(new_cost,
+        ts_error_cost_multiply(position.bytes - entry.position.bytes, ERROR_COST_PER_SKIPPED_CHAR));
+      new_cost = ts_error_cost_add(new_cost,
+        ts_error_cost_multiply(position.extent.row - entry.position.extent.row, ERROR_COST_PER_SKIPPED_LINE));
       if (ts_parser__better_version_exists(self, version, false, new_cost)) break;
 
       // If the current lookahead token is valid in some previous state, recover to that state.
@@ -1397,10 +1418,11 @@ static void ts_parser__recover(
   }
 
   // Do not recover if the result would clearly be worse than some existing stack version.
-  unsigned new_cost =
-    current_error_cost + ERROR_COST_PER_SKIPPED_TREE +
-    ts_subtree_total_bytes(lookahead) * ERROR_COST_PER_SKIPPED_CHAR +
-    ts_subtree_total_size(lookahead).extent.row * ERROR_COST_PER_SKIPPED_LINE;
+  unsigned new_cost = ts_error_cost_add(current_error_cost, ERROR_COST_PER_SKIPPED_TREE);
+  new_cost = ts_error_cost_add(new_cost,
+    ts_error_cost_multiply(ts_subtree_total_bytes(lookahead), ERROR_COST_PER_SKIPPED_CHAR));
+  new_cost = ts_error_cost_add(new_cost,
+    ts_error_cost_multiply(ts_subtree_total_size(lookahead).extent.row, ERROR_COST_PER_SKIPPED_LINE));
   if (ts_parser__better_version_exists(self, version, false, new_cost)) {
     ts_stack_halt(self->stack, version);
     ts_subtree_release(&self->tree_pool, lookahead);
@@ -1575,16 +1597,14 @@ static void ts_parser__handle_error(
 }
 
 static bool ts_parser__check_progress(TSParser *self, Subtree *lookahead, const uint32_t *position, unsigned operations) {
-  self->operation_count += operations;
-  if (self->operation_count >= OP_COUNT_PER_PARSER_CALLBACK_CHECK) {
-    self->operation_count = 0;
-  }
+  bool should_poll = operations >= OP_COUNT_PER_PARSER_CALLBACK_CHECK - self->operation_count;
+  self->operation_count = should_poll ? 0 : self->operation_count + operations;
   if (position != NULL) {
     self->parse_state.current_byte_offset = *position;
     self->parse_state.has_error = self->has_error;
   }
   if (
-    self->operation_count == 0 &&
+    should_poll &&
     (self->parse_options.progress_callback && self->parse_options.progress_callback(&self->parse_state))
   ) {
     if (lookahead && lookahead->ptr) {
@@ -1630,7 +1650,10 @@ static bool ts_parser__advance(
     if (needs_lex) {
       needs_lex = false;
       lookahead = ts_parser__lex(self, version, state);
-      if (self->has_scanner_error) return false;
+      if (self->has_scanner_error) {
+        if (lookahead.ptr) ts_subtree_release(&self->tree_pool, lookahead);
+        return false;
+      }
 
       if (lookahead.ptr) {
         ts_parser__set_cached_token(self, position, last_external_token, lookahead);
@@ -1920,7 +1943,7 @@ static bool ts_parser__balance_subtree(TSParser *self) {
   // cancellation, we don't want to clear the tree stack.
   if (!self->canceled_balancing) {
     array_clear(&self->tree_pool.tree_stack);
-    if (ts_subtree_child_count(finished_tree) > 0 && finished_tree.ptr->ref_count == 1) {
+    if (ts_subtree_child_count(finished_tree) > 0 && atomic_load_u32(&finished_tree.ptr->ref_count) == 1) {
       array_push(&self->tree_pool.tree_stack, ts_subtree_to_mut_unsafe(finished_tree));
     }
   }
@@ -1948,7 +1971,7 @@ static bool ts_parser__balance_subtree(TSParser *self) {
           // We scale the operation count increment in `ts_parser__check_progress` proportionately to the compression
           // size since larger values of i take longer to process. Shifting by 4 empirically provides good check
           // intervals (e.g. 193 operations when i=3100) to prevent blocking during large compressions.
-          uint8_t operations = i >> 4 > 0 ? i >> 4 : 1;
+          unsigned operations = i >> 4 > 0 ? i >> 4 : 1;
           if (!ts_parser__check_progress(self, NULL, NULL, operations)) {
             return false;
           }
@@ -1960,22 +1983,13 @@ static bool ts_parser__balance_subtree(TSParser *self) {
 
     for (uint32_t i = 0; i < tree.ptr->child_count; i++) {
       Subtree child = ts_subtree_children(tree)[i];
-      if (ts_subtree_child_count(child) > 0 && child.ptr->ref_count == 1) {
+      if (ts_subtree_child_count(child) > 0 && atomic_load_u32(&child.ptr->ref_count) == 1) {
         array_push(&self->tree_pool.tree_stack, ts_subtree_to_mut_unsafe(child));
       }
     }
   }
 
   return true;
-}
-
-static bool ts_parser_has_outstanding_parse(TSParser *self) {
-  return (
-    self->canceled_balancing ||
-    self->external_scanner_payload ||
-    ts_stack_state(self->stack, 0) != 1 ||
-    ts_stack_node_count_since_error(self->stack, 0) != 0
-  );
 }
 
 // Parser - Public
@@ -2006,6 +2020,7 @@ TSParser *ts_parser_new(void) {
 void ts_parser_delete(TSParser *self) {
   if (!self) return;
 
+  ts_parser_print_dot_graphs(self, -1);
   ts_parser_set_language(self, NULL);
   ts_stack_delete(self->stack);
   if (self->reduce_actions.contents) {
@@ -2050,7 +2065,10 @@ bool ts_parser_set_language(TSParser *self, const TSLanguage *language) {
       if (
         !self->wasm_store ||
         !ts_wasm_store_start(self->wasm_store, &self->lexer.data, language)
-      ) return false;
+      ) {
+        ts_parser__log_wasm_error(self);
+        return false;
+      }
     }
   }
 
@@ -2074,8 +2092,12 @@ void ts_parser_print_dot_graphs(TSParser *self, int fd) {
   if (fd >= 0) {
     #ifdef _WIN32
     self->dot_graph_file = _fdopen(fd, "a");
+    if (!self->dot_graph_file) _close(fd);
     #else
     self->dot_graph_file = fdopen(fd, "a");
+    #if !defined(__wasm__)
+    if (!self->dot_graph_file) close(fd);
+    #endif
     #endif
   } else {
     self->dot_graph_file = NULL;
@@ -2114,6 +2136,7 @@ void ts_parser_reset(TSParser *self) {
     self->finished_tree = NULL_SUBTREE;
   }
   self->accept_count = 0;
+  self->parse_in_progress = false;
   self->has_scanner_error = false;
   self->has_error = false;
   self->canceled_balancing = false;
@@ -2132,21 +2155,22 @@ TSTree *ts_parser_parse(
     (old_tree && old_tree->language != self->language)
   ) return NULL;
 
-  if (ts_language_is_wasm(self->language)) {
-    if (!self->wasm_store) return NULL;
-    ts_wasm_store_start(self->wasm_store, &self->lexer.data, self->language);
-  }
+  // Honor an already-canceled request before setting up or resuming the job.
+  self->operation_count = 0;
+  if (!ts_parser__check_progress(self, NULL, NULL, OP_COUNT_PER_PARSER_CALLBACK_CHECK)) return NULL;
 
   ts_lexer_set_input(&self->lexer, input);
-  array_clear(&self->included_range_differences);
-  self->included_range_difference_index = 0;
-
-  self->operation_count = 0;
-
-  if (ts_parser_has_outstanding_parse(self)) {
+  if (self->parse_in_progress) {
     LOG("resume_parsing");
-    if (self->canceled_balancing) goto balance;
   } else {
+    array_clear(&self->included_range_differences);
+    self->included_range_difference_index = 0;
+
+    if (ts_language_is_wasm(self->language) &&
+        (!self->wasm_store || !ts_wasm_store_start(self->wasm_store, &self->lexer.data, self->language))) {
+      goto exit;
+    }
+    self->parse_in_progress = true;
     ts_parser__external_scanner_create(self);
     if (self->has_scanner_error) goto exit;
 
@@ -2170,6 +2194,8 @@ TSTree *ts_parser_parse(
       LOG("new_parse");
     }
   }
+
+  if (self->canceled_balancing) goto balance;
 
   uint32_t position = 0, last_position = 0, version_count = 0;
   do {
@@ -2247,6 +2273,7 @@ balance:
   self->finished_tree = NULL_SUBTREE;
 
 exit:
+  if (!result) ts_parser__log_wasm_error(self);
   ts_parser_reset(self);
   return result;
 }
@@ -2291,11 +2318,10 @@ TSTree *ts_parser_parse_string_encoding(
 }
 
 void ts_parser_set_wasm_store(TSParser *self, TSWasmStore *store) {
+  if (self->wasm_store == store) return;
   if (self->language && ts_language_is_wasm(self->language)) {
-    // Copy the assigned language into the new store.
-    const TSLanguage *copy = ts_language_copy(self->language);
-    ts_parser_set_language(self, copy);
-    ts_language_delete(copy);
+    // Discard suspended scanner state while the original store is still attached.
+    ts_parser_reset(self);
   }
 
   ts_wasm_store_delete(self->wasm_store);

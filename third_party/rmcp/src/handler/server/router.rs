@@ -75,7 +75,7 @@ where
     /// Adds the capabilities the router serves to `initialize` and `get_info`.
     ///
     /// `tools.listChanged` is forced on because the notifier installed by
-    /// `Router::new` announces every tool route that is enabled or disabled.
+    /// `Router::new` announces changes to the visible tool list.
     fn add_router_capabilities(&self, capabilities: &mut ServerCapabilities) {
         self.add_router_discover_capabilities(capabilities);
         capabilities

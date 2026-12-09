@@ -2,6 +2,7 @@ use codex_runtime_config::config::Config;
 use codex_http_client::HttpClient;
 use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpResponse;
+use codex_model_provider_info::DEFAULT_LMSTUDIO_PORT;
 use codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID;
 use codex_model_provider_info::local::local_endpoint_url;
 use std::io;
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 pub struct LMStudioClient {
     client: HttpClient,
     base_url: String,
+    listed_on_local_cli_endpoint: bool,
 }
 
 const LMSTUDIO_CONNECTION_ERROR: &str = "LM Studio is not responding. Install from https://lmstudio.ai/download and run 'lms server start'.";
@@ -34,16 +36,18 @@ fn error_with_sources(err: &dyn std::error::Error) -> String {
 
 impl LMStudioClient {
     pub async fn try_from_provider(config: &Config) -> std::io::Result<Self> {
-        let client = Self::from_provider(config).await?;
-        client.check_server().await?;
+        let mut client = Self::from_provider(config).await?;
+        let response = client.check_server().await?;
+        client.record_listing_endpoint(&response)?;
         Ok(client)
     }
 
     pub(crate) async fn try_from_provider_with_models(
         config: &Config,
     ) -> io::Result<(Self, Vec<String>)> {
-        let client = Self::from_provider(config).await?;
+        let mut client = Self::from_provider(config).await?;
         let response = client.check_server().await?;
+        client.record_listing_endpoint(&response)?;
         let models = Self::models_from_response(response).await?;
         Ok((client, models))
     }
@@ -74,8 +78,29 @@ impl LMStudioClient {
         let client = LMStudioClient {
             client,
             base_url: base_url.to_string(),
+            listed_on_local_cli_endpoint: false,
         };
         Ok(client)
+    }
+
+    fn record_listing_endpoint(&mut self, response: &HttpResponse) -> io::Result<()> {
+        let requested = local_endpoint_url(&self.base_url, "/models", /*strip_ollama_v1*/ false)?;
+        let endpoint = response.url();
+        // `lms get` uses the current user's local LM Studio, not the configured
+        // HTTP route. Require the standard local API and an observed loopback
+        // peer at that port; a loopback base URL alone can proxy or redirect elsewhere.
+        self.listed_on_local_cli_endpoint = endpoint.as_str() == requested
+            && endpoint.scheme() == "http"
+            && matches!(endpoint.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            && endpoint.port() == Some(DEFAULT_LMSTUDIO_PORT)
+            && endpoint.path() == "/v1/models"
+            && endpoint.username().is_empty()
+            && endpoint.password().is_none()
+            && endpoint.query().is_none()
+            && response.remote_addr().is_some_and(|peer| {
+                peer.ip().is_loopback() && peer.port() == DEFAULT_LMSTUDIO_PORT
+            });
+        Ok(())
     }
 
     async fn check_server(&self) -> io::Result<HttpResponse> {
@@ -178,9 +203,13 @@ impl LMStudioClient {
     }
 
     async fn models_from_response(response: HttpResponse) -> io::Result<Vec<String>> {
-        let value = response
-            .json()
-            .await
+        let bytes = codex_http_client::collect_response_body(
+            response.bytes_stream(),
+            codex_model_provider_info::local::MAX_LOCAL_CATALOG_BYTES,
+        )
+        .await
+        .map_err(io::Error::other)?;
+        let value = serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         codex_model_provider_info::local::parse_model_ids(
             codex_model_provider_info::ProviderKind::LmStudio,
@@ -213,6 +242,14 @@ impl LMStudioClient {
     }
 
     pub async fn download_model(&self, model: &str) -> std::io::Result<()> {
+        if !self.listed_on_local_cli_endpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Model '{model}' is not listed by the configured LM Studio endpoint. Install it on the machine serving that endpoint, then select the exact model ID returned by /models. Local lms was not run."
+                ),
+            ));
+        }
         let lms = tokio::task::spawn_blocking(Self::find_lms)
             .await
             .map_err(io::Error::other)??;

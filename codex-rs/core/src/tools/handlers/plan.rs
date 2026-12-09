@@ -401,15 +401,16 @@ impl PlanHandler {
                 let turn = turn.as_ref();
                 let receipts = futures::stream::iter(receipt_ids.into_iter().enumerate())
                     .map(|(index, call_id)| async move {
-                        let proof = load_plan_validation_receipt(session, turn, &call_id).await?;
-                        let result = verify_plan_validation_receipt(turn, &proof, &proof.argv)
-                            .await
-                            .map(|()| proof.argv)
-                            .map_err(str::to_owned);
-                        Some((index, (call_id, result)))
+                        let result = match load_plan_validation_receipt(session, turn, &call_id).await {
+                            Ok(proof) => verify_plan_validation_receipt(turn, &proof, &proof.argv)
+                                .await
+                                .map(|()| proof.argv)
+                                .map_err(str::to_owned),
+                            Err(error) => Err(error.model_reason().to_owned()),
+                        };
+                        (index, (call_id, result))
                     })
                     .buffer_unordered(VALIDATION_RECEIPT_CONCURRENCY)
-                    .filter_map(futures::future::ready)
                     .collect::<Vec<_>>();
                 let mut receipts = cancellation_token
                     .run_until_cancelled(receipts)
@@ -468,12 +469,11 @@ impl PlanHandler {
                     "stale plan revision; user intent changed; no changes were made".into(),
                 ));
             }
-            crate::session::turn_execution::check_exact_read_plan_closure(
-                turn.as_ref(),
-                &staged,
-                step_context.user_intent_epoch,
-                mutation_revision,
-            ).map_err(no_effects)?;
+            cancellation_token.run_until_cancelled(
+                crate::session::turn_execution::check_exact_read_plan_closure(
+                    &step_context, &staged, mutation_revision,
+                ),
+            ).await.ok_or_else(cancelled)?.map_err(no_effects)?;
             let status_receipt = (status_v1
                 && (staged.update.effect == PlanUpdateEffect::StatusOnly
                     || staged.update.effect.is_no_progress()))

@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Write as _;
+use std::hash::BuildHasher;
 use std::io;
 use std::path::PathBuf;
 
@@ -1621,18 +1622,30 @@ impl ConflictReport {
 #[derive(Default)]
 struct PreflightConflicts {
     errors: Vec<ApplyPatchError>,
-    seen: HashSet<String>,
+    // Index the first occurrence, not a second copy of every rendered message.
+    first_by_fingerprint: HashMap<u64, usize>,
     report: ConflictReport,
 }
 
 impl PreflightConflicts {
     fn push(&mut self, error: ApplyPatchError, independent: bool) {
         let message = error.to_string();
-        if independent && self.seen.contains(&message) {
-            return;
+        let fingerprint = self.first_by_fingerprint.hasher().hash_one(&message);
+        if let Some(&first) = self.first_by_fingerprint.get(&fingerprint) {
+            // Fingerprints only select where to check; a collision must not
+            // suppress distinct recovery evidence. Equal messages have the
+            // same fingerprint and cannot occur before this index.
+            if independent
+                && self.errors[first..]
+                    .iter()
+                    .any(|prior| prior.to_string() == message)
+            {
+                return;
+            }
+        } else {
+            self.first_by_fingerprint.insert(fingerprint, self.errors.len());
         }
         self.report.push(&message);
-        self.seen.insert(message);
         self.errors.push(error);
     }
 }

@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 
+use crate::score::{narrow_score, WideScore};
 use crate::{chars, Matcher, Utf32Str};
 
 #[cfg(test)]
@@ -302,23 +303,8 @@ impl Atom {
     /// *Note:*  The `ignore_case` setting is overwritten to match the casing of
     /// each pattern atom.
     pub fn score(&self, haystack: Utf32Str<'_>, matcher: &mut Matcher) -> Option<u16> {
-        matcher.config.ignore_case = self.ignore_case;
-        matcher.config.normalize = self.normalize;
-        let pattern_score = match self.kind {
-            AtomKind::Exact => matcher.exact_match(haystack, self.needle.slice(..)),
-            AtomKind::Fuzzy => matcher.fuzzy_match(haystack, self.needle.slice(..)),
-            AtomKind::Substring => matcher.substring_match(haystack, self.needle.slice(..)),
-            AtomKind::Prefix => matcher.prefix_match(haystack, self.needle.slice(..)),
-            AtomKind::Postfix => matcher.postfix_match(haystack, self.needle.slice(..)),
-        };
-        if self.negative {
-            if pattern_score.is_some() {
-                return None;
-            }
-            Some(0)
-        } else {
-            pattern_score
-        }
+        self.score_wide::<false>(haystack, matcher, &mut Vec::new())
+            .map(narrow_score)
     }
 
     /// Matches this pattern against `haystack` (using the allocation and
@@ -336,31 +322,42 @@ impl Atom {
         matcher: &mut Matcher,
         indices: &mut Vec<u32>,
     ) -> Option<u16> {
+        self.score_wide::<true>(haystack, matcher, indices)
+            .map(narrow_score)
+    }
+
+    fn score_wide<const INDICES: bool>(
+        &self,
+        haystack: Utf32Str<'_>,
+        matcher: &mut Matcher,
+        indices: &mut Vec<u32>,
+    ) -> Option<WideScore> {
         matcher.config.ignore_case = self.ignore_case;
         matcher.config.normalize = self.normalize;
         if self.negative {
-            let pattern_score = match self.kind {
-                AtomKind::Exact => matcher.exact_match(haystack, self.needle.slice(..)),
-                AtomKind::Fuzzy => matcher.fuzzy_match(haystack, self.needle.slice(..)),
-                AtomKind::Substring => matcher.substring_match(haystack, self.needle.slice(..)),
-                AtomKind::Prefix => matcher.prefix_match(haystack, self.needle.slice(..)),
-                AtomKind::Postfix => matcher.postfix_match(haystack, self.needle.slice(..)),
-            };
-            pattern_score.is_none().then_some(0)
+            self.match_wide::<false>(haystack, matcher, indices)
+                .is_none()
+                .then_some(0)
         } else {
-            match self.kind {
-                AtomKind::Exact => matcher.exact_indices(haystack, self.needle.slice(..), indices),
-                AtomKind::Fuzzy => matcher.fuzzy_indices(haystack, self.needle.slice(..), indices),
-                AtomKind::Substring => {
-                    matcher.substring_indices(haystack, self.needle.slice(..), indices)
-                }
-                AtomKind::Prefix => {
-                    matcher.prefix_indices(haystack, self.needle.slice(..), indices)
-                }
-                AtomKind::Postfix => {
-                    matcher.postfix_indices(haystack, self.needle.slice(..), indices)
-                }
+            self.match_wide::<INDICES>(haystack, matcher, indices)
+        }
+    }
+
+    fn match_wide<const INDICES: bool>(
+        &self,
+        haystack: Utf32Str<'_>,
+        matcher: &mut Matcher,
+        indices: &mut Vec<u32>,
+    ) -> Option<WideScore> {
+        let needle = self.needle.slice(..);
+        match self.kind {
+            AtomKind::Exact => matcher.exact_with_score::<INDICES>(haystack, needle, indices),
+            AtomKind::Fuzzy => matcher.fuzzy_matcher_impl::<INDICES>(haystack, needle, indices),
+            AtomKind::Substring => {
+                matcher.substring_match_impl::<INDICES>(haystack, needle, indices)
             }
+            AtomKind::Prefix => matcher.prefix_with_score::<INDICES>(haystack, needle, indices),
+            AtomKind::Postfix => matcher.postfix_with_score::<INDICES>(haystack, needle, indices),
         }
     }
 
@@ -390,12 +387,19 @@ impl Atom {
         let mut items: Vec<_> = items
             .into_iter()
             .filter_map(|item| {
-                self.score(Utf32Str::new(item.as_ref(), &mut buf), matcher)
-                    .map(|score| (item, score))
+                self.score_wide::<false>(
+                    Utf32Str::new(item.as_ref(), &mut buf),
+                    matcher,
+                    &mut Vec::new(),
+                )
+                .map(|score| (item, score))
             })
             .collect();
         items.sort_by_key(|(_, score)| Reverse(*score));
         items
+            .into_iter()
+            .map(|(item, score)| (item, narrow_score(score)))
+            .collect()
     }
 }
 
@@ -486,15 +490,18 @@ impl Pattern {
     ///
     /// *Note:*  The `ignore_case` setting is overwritten to match the casing of
     /// each pattern atom.
+    ///
+    /// Atom scores are summed before capping the result at `u32::MAX`.
     pub fn score(&self, haystack: Utf32Str<'_>, matcher: &mut Matcher) -> Option<u32> {
         if self.atoms.is_empty() {
             return Some(0);
         }
-        let mut score = 0;
+        let mut score: WideScore = 0;
         for pattern in &self.atoms {
-            score += pattern.score(haystack, matcher)? as u32;
+            let atom_score = pattern.score_wide::<false>(haystack, matcher, &mut Vec::new())?;
+            score = score.saturating_add(atom_score);
         }
-        Some(score)
+        Some(u32::try_from(score).unwrap_or(u32::MAX))
     }
 
     /// Matches this pattern against `haystack` (using the allocation and
@@ -516,6 +523,8 @@ impl Pattern {
     /// indices.sort_unstable();
     /// indices.dedup();
     /// ```
+    ///
+    /// Atom scores are summed before capping the result at `u32::MAX`.
     pub fn indices(
         &self,
         haystack: Utf32Str<'_>,
@@ -525,11 +534,11 @@ impl Pattern {
         if self.atoms.is_empty() {
             return Some(0);
         }
-        let mut score = 0;
+        let mut score: WideScore = 0;
         for pattern in &self.atoms {
-            score += pattern.indices(haystack, matcher, indices)? as u32;
+            score = score.saturating_add(pattern.score_wide::<true>(haystack, matcher, indices)?);
         }
-        Some(score)
+        Some(u32::try_from(score).unwrap_or(u32::MAX))
     }
 
     /// Refreshes this pattern by reparsing it from a string. This is mostly

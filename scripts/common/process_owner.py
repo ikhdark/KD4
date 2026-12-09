@@ -115,6 +115,28 @@ class CleanupFailed(RuntimeError):
     pass
 
 
+def _cleanup_failure(message, primary=None, *, returncode=None):
+    failure = CleanupFailed(message)
+    failure.primary_error = primary
+    failure.returncode = returncode
+    if primary is not None:
+        failure.add_note(f"primary failure: {type(primary).__name__}: {primary}")
+    if returncode is not None:
+        failure.add_note(f"primary process exit before cleanup: {returncode}")
+    return failure
+
+
+@contextlib.contextmanager
+def retain_primary_failure(primary, label):
+    """Report a secondary observation or publication error without replacing the primary."""
+    try:
+        yield
+    except Exception as error:
+        if primary is None:
+            raise
+        primary.add_note(f"{label} also failed: {type(error).__name__}: {error}")
+
+
 class WindowsJob:
     def __init__(self, name=None, *, below_normal=False):
         from ctypes import wintypes as w
@@ -247,6 +269,19 @@ class WindowsJob:
             raise ctypes.WinError(ctypes.get_last_error())
 
 
+def _no_window_flag():
+    """CREATE_NO_WINDOW only for an owner without a console of its own.
+
+    The flag gives the child a separate hidden console, and Windows drops the
+    child's writes to an inherited console handle, so Cargo progress and
+    diagnostics vanished from the caller's terminal. A child that shares the
+    owner's console creates no window either.
+    """
+    console_window = ctypes.WinDLL("kernel32", use_last_error=True).GetConsoleWindow
+    console_window.argtypes, console_window.restype = [], ctypes.c_void_p
+    return 0 if console_window() else subprocess.CREATE_NO_WINDOW
+
+
 @contextlib.contextmanager
 def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None, on_spawn_error=None,
                   job_name=None, on_job_ready=None, on_job_stopped=None,
@@ -265,20 +300,26 @@ def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None,
         try:
             process = subprocess.Popen(
                 args,
-                creationflags=flags | 0x4 | subprocess.CREATE_NO_WINDOW,
+                creationflags=flags | 0x4 | _no_window_flag(),
                 **kwargs,
             )
-        except OSError:
+        except OSError as primary:
             if on_spawn_error is not None:
-                on_spawn_error()
+                with retain_primary_failure(primary, "spawn-error callback"):
+                    on_spawn_error()
             raise
         try:
             job.assign_and_resume(process, before_resume=(
                 (lambda: on_job_ready(job)) if on_job_ready is not None else None
             ))
-        except BaseException:
-            process.kill()
-            process.wait(timeout=5)
+        except BaseException as primary:
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError) as error:
+                raise _cleanup_failure(
+                    f"cleanup_failed after assignment/setup for process {process.pid}", primary
+                ) from error
             raise
         process._codex_owned_job = job
         # Callback errors still pass through process-tree cleanup. A failed Job
@@ -290,22 +331,34 @@ def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None,
         # successful command may leave descendants; exceptions still clean up.
         preserve = preserve_descendants_on_success and process.poll() == 0
     finally:
+        primary = sys.exception()
         deadline = time.monotonic() + 15
+        child_exit = None
         try:
             if process is not None:
+                if not isinstance(primary, CleanupFailed):
+                    with contextlib.suppress(OSError):
+                        child_exit = process.poll()
                 if preserve:
                     job.release()
                 else:
                     job.stop(deadline)
                 process.wait(timeout=max(0.01, deadline - time.monotonic()))
-        except (OSError, subprocess.SubprocessError) as error:
-            raise CleanupFailed(
-                f"cleanup_failed for process {process.pid if process else 'unstarted'}"
+        except (CleanupFailed, OSError, subprocess.SubprocessError) as error:
+            raise _cleanup_failure(
+                f"cleanup_failed for process {process.pid if process else 'unstarted'}",
+                primary, returncode=child_exit,
             ) from error
         finally:
             try:
                 if on_job_stopped is not None:
-                    on_job_stopped(job)
+                    try:
+                        with retain_primary_failure(sys.exception() or primary, "terminal Job observation"):
+                            on_job_stopped(job)
+                    except Exception as error:
+                        if child_exit is not None:
+                            error.returncode = child_exit
+                        raise
             finally:
                 job.close()
 
@@ -337,6 +390,7 @@ def run_owned(
     drain_after_cleanup = False
     failure = None
     process = None
+    child_exit = None
     try:
         with owned_process(args, **kwargs) as process:
             deadline = time.monotonic() + timeout if timeout else None
@@ -353,7 +407,8 @@ def run_owned(
                     )
                     break
                 except subprocess.TimeoutExpired:
-                    if process.poll() is not None:
+                    child_exit = process.poll()
+                    if child_exit is not None:
                         # communicate waits for pipe EOF, not just primary exit.
                         # Finish owned cleanup before draining inherited pipes.
                         drain_after_cleanup = True
@@ -374,8 +429,8 @@ def run_owned(
         try:
             stdout, stderr = process.communicate(timeout=5)
         except subprocess.TimeoutExpired as error:
-            raise CleanupFailed(
-                "owned output pipes did not close after process cleanup"
+            raise _cleanup_failure(
+                "owned output pipes did not close after process cleanup", failure, returncode=child_exit,
             ) from error
     if failure is not None:
         failure.output, failure.stderr = stdout, stderr
@@ -660,12 +715,13 @@ def main(argv=None):
                 prepare_sccache=args.prepare_sccache,
                 **resource_options,
             ).returncode
-        except CleanupFailed:
+        except CleanupFailed as primary:
             if args.cleanup_failed_marker is not None:
-                args.cleanup_failed_marker.write_text(
-                    "Process cleanup was not confirmed; inspect descendants "
-                    "before removing this quarantine.\n"
-                )
+                with retain_primary_failure(primary, "cleanup-failure marker publication"):
+                    args.cleanup_failed_marker.write_text(
+                        "Process cleanup was not confirmed; inspect descendants "
+                        "before removing this quarantine.\n"
+                    )
             raise
         except CancelledError:
             # The parent is gone and run_owned has already stopped the tree.

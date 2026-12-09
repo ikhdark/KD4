@@ -991,7 +991,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6bb31b46c14244e20ee9984b11bf5c992b91fb6939fea616e3512c8baecdbe5f"
 dependencies = [
  "memchr",
- "regex-automata",
  "serde_core",
 ]
 
@@ -8238,6 +8237,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "httpdate",
  "indexmap 2.14.2",
  "jiff 1.1.0",
  "libc",
@@ -9840,7 +9840,6 @@ version = "0.12.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "bstr",
  "fancy-regex 0.19.2",
  "regex",
  "rustc-hash",

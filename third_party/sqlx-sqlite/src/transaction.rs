@@ -31,7 +31,7 @@ impl TransactionManager for SqliteTransactionManager {
     }
 
     fn start_rollback(conn: &mut SqliteConnection) {
-        conn.worker.start_rollback().ok();
+        conn.worker.start_rollback();
     }
 
     fn get_transaction_depth(conn: &SqliteConnection) -> usize {

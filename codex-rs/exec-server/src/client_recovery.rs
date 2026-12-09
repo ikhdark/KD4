@@ -619,26 +619,30 @@ impl Inner {
             if Instant::now() >= deadline {
                 break timeout_error();
             }
-            match result {
+            let retry_after = match result {
                 Ok(Ok(candidate)) if !candidate.is_disconnected() => {
                     match self.install_recovered_client(candidate, deadline) {
                         RecoveryInstall::Installed | RecoveryInstall::Superseded => return,
                         RecoveryInstall::Retry => {}
                         RecoveryInstall::Expired => break timeout_error(),
                     }
+                    None
                 }
-                Ok(Ok(_)) => {}
+                Ok(Ok(_)) => None,
                 Ok(Err(error)) if !is_retryable_recovery_error(&error) => {
                     break error.to_string();
                 }
-                Ok(Err(_)) => {}
+                Ok(Err(error)) => match unwrapped_recovery_error(&error) {
+                    ExecServerError::EnvironmentRegistryHttp { retry_after, .. } => *retry_after,
+                    _ => None,
+                },
                 Err(_) => break timeout_error(),
-            }
+            };
 
             let retry_delay = if uses_registry_backoff {
                 let delay = registry_recovery_retry_delay(&session_id, registry_retry_attempt);
                 registry_retry_attempt = registry_retry_attempt.saturating_add(1);
-                delay
+                delay.max(retry_after.unwrap_or_default())
             } else {
                 SESSION_RECOVERY_RETRY_INTERVAL
             };
@@ -849,11 +853,15 @@ impl ExecServerClient {
     }
 }
 
-pub(super) fn is_retryable_recovery_error(error: &ExecServerError) -> bool {
-    let mut error = error;
+fn unwrapped_recovery_error(mut error: &ExecServerError) -> &ExecServerError {
     while let ExecServerError::ConnectionAttempt(source) = error {
         error = source;
     }
+    error
+}
+
+pub(super) fn is_retryable_recovery_error(error: &ExecServerError) -> bool {
+    let error = unwrapped_recovery_error(error);
     is_transport_closed_error(error)
         || error.is_retryable_preparation_error()
         || matches!(error, ExecServerError::EnvironmentInfoTimedOut { .. })

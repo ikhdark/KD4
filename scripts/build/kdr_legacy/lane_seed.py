@@ -61,6 +61,8 @@ SKIP_NAMES = frozenset({
 })
 SKIP_DIRS = frozenset({"test-runner-logs"})
 _CARGO_ARTIFACT_TREES = frozenset({".fingerprint", "build", "deps", "examples", "incremental"})
+_UNIT_HASH = re.compile(r"-[0-9a-f]{16}$")
+_BUILD_SCRIPT = re.compile(r"(?:build-script-build|build_script_build-[0-9a-f]{16})")
 TEXT_MAX_BYTES = 16 * 1024 * 1024
 DEP_INFO_HEADER = b"\x01\x00\x00\x00\xff\x01"
 
@@ -1200,7 +1202,7 @@ def seed_recovery(env: Mapping[str, str], cwd: Path, lane: Path):
                 lane, state = str(lane), str(state)
                 lane_len = len(lane.encode("utf-16-le", errors="surrogatepass")) // 2
                 state_len = len(state.encode("utf-16-le", errors="surrogatepass")) // 2
-                code = dispatch({"recover": 0, "begin": 1, "commit": 2}[action],
+                code = dispatch({"recover": 0, "begin": 1, "commit": 2, "clear-child": 3}[action],
                                 lane, lane_len, state, state_len)
                 if code:
                     error = ctypes.WinError(code)
@@ -1228,9 +1230,7 @@ def seed_lane(*, template: Path, lane: Path, mirror: Path, mirror_state_path: Pa
     gate("begin", lane, mirror_state_path)
     for child in list(lane.iterdir()) if lane.exists() else []:
         check_operation()
-        if child.name in SKIP_NAMES:
-            continue
-        _remove_seed_entry(child)
+        gate("clear-child", child, mirror_state_path)
     stats = _materialize(template / "target", lane, rewrites,
                          source_mirror=template / "mirror", destination_mirror=mirror)
     check_operation()

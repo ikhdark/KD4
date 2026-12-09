@@ -636,6 +636,7 @@ pub struct RequestHandle<R: ServiceRole> {
     pub id: RequestId,
     pub progress_token: ProgressToken,
     progress_reset_rx: Option<mpsc::Receiver<()>>,
+    submitted_at: tokio::time::Instant,
     _registrations: RequestRegistrations<R>,
 }
 
@@ -649,7 +650,11 @@ impl<R: ServiceRole> RequestHandle<R> {
         let reset_timeout_on_progress = self.options.reset_timeout_on_progress;
 
         match (timeout, max_total_timeout, reset_timeout_on_progress) {
-            (Some(timeout), None, false) => match tokio::time::timeout(timeout, &mut self.rx).await
+            (Some(timeout), None, false) => match tokio::time::timeout(
+                timeout.saturating_sub(self.submitted_at.elapsed()),
+                &mut self.rx,
+            )
+            .await
             {
                 Ok(response) => response.map_err(|_| ServiceError::TransportClosed)?,
                 Err(_) => {
@@ -682,10 +687,15 @@ impl<R: ServiceRole> RequestHandle<R> {
         max_total_timeout: Option<Duration>,
         reset_timeout_on_progress: bool,
     ) -> Result<R::PeerResp, ServiceError> {
-        let mut idle_sleep =
-            timeout.map(|timeout| (timeout, Box::pin(tokio::time::sleep(timeout))));
-        let mut max_total_sleep =
-            max_total_timeout.map(|timeout| (timeout, Box::pin(tokio::time::sleep(timeout))));
+        let elapsed = self.submitted_at.elapsed();
+        let remaining = |timeout: Duration| {
+            (
+                timeout,
+                Box::pin(tokio::time::sleep(timeout.saturating_sub(elapsed))),
+            )
+        };
+        let mut idle_sleep = timeout.map(remaining);
+        let mut max_total_sleep = max_total_timeout.map(remaining);
 
         loop {
             tokio::select! {
@@ -769,6 +779,28 @@ pub(crate) struct ClientRequestMetadata {
     pub client_capabilities: ClientCapabilities,
 }
 
+/// Per-peer totals for nonblocking request cancellation attempts.
+///
+/// These counters are collected even without tracing. They are read independently,
+/// so an attempt concurrent with the snapshot may or may not be included.
+/// A queued notification does not confirm that it was sent or that the peer stopped.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CancellationEnqueueCounts {
+    pub queued: u64,
+    pub control_capacity: u64,
+    pub queue_full: u64,
+    pub transport_closed: u64,
+}
+
+#[derive(Default)]
+struct CancellationEnqueueCounters {
+    queued: AtomicU64,
+    control_capacity: AtomicU64,
+    queue_full: AtomicU64,
+    transport_closed: AtomicU64,
+}
+
 /// An interface to fetch the remote client or server
 ///
 /// For general purpose, call [`Peer::send_request`] or [`Peer::send_notification`] to send message to remote peer.
@@ -783,6 +815,8 @@ pub struct Peer<R: ServiceRole> {
     response_slots: Arc<Semaphore>,
     send_slots: Arc<Semaphore>,
     control_slots: Arc<Semaphore>,
+    cancellation_enqueue_counts: Arc<CancellationEnqueueCounters>,
+    handler_slots: Arc<Semaphore>,
     info: Arc<std::sync::RwLock<Option<Arc<R::PeerInfo>>>>,
     client_request_metadata: Arc<OnceLock<ClientRequestMetadata>>,
     inline_protocol_version: Arc<OnceLock<ProtocolVersion>>,
@@ -805,6 +839,8 @@ where
             response_slots: self.response_slots.clone(),
             send_slots: self.send_slots.clone(),
             control_slots: self.control_slots.clone(),
+            cancellation_enqueue_counts: self.cancellation_enqueue_counts.clone(),
+            handler_slots: self.handler_slots.clone(),
             info: self.info.clone(),
             client_request_metadata: self.client_request_metadata.clone(),
             inline_protocol_version: self.inline_protocol_version.clone(),
@@ -829,11 +865,12 @@ type ProxyOutbound<R> = mpsc::Receiver<PeerSinkMessage<R>>;
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct PeerRequestOptions {
+    /// Time from submission to response, reset only by matching progress if configured.
     pub timeout: Option<Duration>,
     pub meta: Option<RequestMetaObject>,
     /// Reset the request timeout when a matching progress notification is received.
     pub reset_timeout_on_progress: bool,
-    /// Maximum total time to wait for the request, regardless of progress notifications.
+    /// Maximum time from submission to response, including admission and regardless of progress.
     pub max_total_timeout: Option<Duration>,
 }
 
@@ -873,6 +910,7 @@ impl<R: ServiceRole> Peer<R> {
     const MAX_PENDING_RESPONSES: usize = 1024;
     const MAX_OUTBOUND_SENDS: usize = 64;
     const MAX_CANCELLATION_SENDS: usize = 16;
+    const MAX_HANDLERS: usize = 128;
     pub(crate) fn new(
         request_id_provider: Arc<dyn RequestIdProvider>,
         peer_info: Option<R::PeerInfo>,
@@ -888,6 +926,8 @@ impl<R: ServiceRole> Peer<R> {
                 response_slots: Arc::new(Semaphore::new(Self::MAX_PENDING_RESPONSES)),
                 send_slots: Arc::new(Semaphore::new(Self::MAX_OUTBOUND_SENDS)),
                 control_slots: Arc::new(Semaphore::new(Self::MAX_CANCELLATION_SENDS)),
+                cancellation_enqueue_counts: Default::default(),
+                handler_slots: Arc::new(Semaphore::new(Self::MAX_HANDLERS)),
                 info: Arc::new(std::sync::RwLock::new(peer_info.map(Arc::new))),
                 client_request_metadata: Default::default(),
                 inline_protocol_version: Default::default(),
@@ -960,9 +1000,36 @@ impl<R: ServiceRole> Peer<R> {
         options: PeerRequestOptions,
         subscription_sender: Option<SubscriptionChannel<R::PeerNot>>,
     ) -> Result<RequestHandle<R>, ServiceError> {
+        let submitted_at = tokio::time::Instant::now();
         R::enforce_outbound_request(self)?;
-        let response_permit = self.reserve(&self.response_slots).await?;
-        let send_permit = self.reserve(&self.send_slots).await?;
+        let admission = async {
+            let response_permit = self.reserve(&self.response_slots).await?;
+            let send_permit = self.reserve(&self.send_slots).await?;
+            let queue_slot = self
+                .tx
+                .reserve()
+                .await
+                .map_err(|_| ServiceError::TransportClosed)?;
+            Ok::<_, ServiceError>((response_permit, send_permit, queue_slot))
+        };
+        let admission_timeout = options
+            .timeout
+            .into_iter()
+            .chain(options.max_total_timeout)
+            .min();
+        let (response_permit, send_permit, queue_slot) = match admission_timeout {
+            Some(timeout) => {
+                tokio::time::timeout(timeout.saturating_sub(submitted_at.elapsed()), admission)
+                    .await
+                    .map_err(|_| ServiceError::Timeout { timeout })??
+            }
+            None => admission.await?,
+        };
+        if let Some(timeout) = admission_timeout
+            && submitted_at.elapsed() >= timeout
+        {
+            return Err(ServiceError::Timeout { timeout });
+        }
         if let Ok(originating) = ORIGINATING_REQUEST.try_with(|id| id.clone()) {
             request
                 .extensions_mut()
@@ -1005,17 +1072,14 @@ impl<R: ServiceRole> Peer<R> {
             self.subscription_channels_write()
                 .insert(id.clone(), channel);
         }
-        self.tx
-            .send(PeerSinkMessage::Request {
-                request,
-                id: id.clone(),
-                responder,
-                abandoned,
-                response_permit,
-                send_permit,
-            })
-            .await
-            .map_err(|_| ServiceError::TransportClosed)?;
+        queue_slot.send(PeerSinkMessage::Request {
+            request,
+            id: id.clone(),
+            responder,
+            abandoned,
+            response_permit,
+            send_permit,
+        });
         Ok(RequestHandle {
             id,
             rx: receiver,
@@ -1023,6 +1087,7 @@ impl<R: ServiceRole> Peer<R> {
             options,
             peer: self.clone(),
             progress_reset_rx,
+            submitted_at,
             _registrations: registrations,
         })
     }
@@ -1071,25 +1136,56 @@ impl<R: ServiceRole> Peer<R> {
         }
     }
 
+    /// Snapshot the enqueue outcomes shared by all clones of this peer.
+    pub fn cancellation_enqueue_counts(&self) -> CancellationEnqueueCounts {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let counters = &self.cancellation_enqueue_counts;
+        CancellationEnqueueCounts {
+            queued: counters.queued.load(Relaxed),
+            control_capacity: counters.control_capacity.load(Relaxed),
+            queue_full: counters.queue_full.load(Relaxed),
+            transport_closed: counters.transport_closed.load(Relaxed),
+        }
+    }
+
     pub(crate) fn try_cancel_request(&self, id: RequestId, reason: Option<String>) {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let counters = &self.cancellation_enqueue_counts;
+        let Ok(send_permit) = self.control_slots.clone().try_acquire_owned() else {
+            counters.control_capacity.fetch_add(1, Relaxed);
+            tracing::warn!(%id, disposition = "control_capacity", "MCP cancellation not queued");
+            return;
+        };
         let notification = CancelledNotification {
             params: CancelledNotificationParam {
-                request_id: Some(id),
+                request_id: Some(id.clone()),
                 reason,
                 meta: None,
             },
             method: crate::model::CancelledNotificationMethod,
             extensions: Default::default(),
         };
-        let Ok(send_permit) = self.control_slots.clone().try_acquire_owned() else {
-            return;
-        };
         let (responder, _receiver) = tokio::sync::oneshot::channel();
-        let _ = self.tx.try_send(PeerSinkMessage::Notification {
+        match self.tx.try_send(PeerSinkMessage::Notification {
             notification: notification.into(),
             responder,
             send_permit,
-        });
+        }) {
+            Ok(()) => {
+                counters.queued.fetch_add(1, Relaxed);
+                tracing::debug!(%id, disposition = "queued", "MCP cancellation queued; remote outcome unknown");
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                counters.queue_full.fetch_add(1, Relaxed);
+                tracing::warn!(%id, disposition = "queue_full", "MCP cancellation not queued");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                counters.transport_closed.fetch_add(1, Relaxed);
+                tracing::warn!(%id, disposition = "transport_closed", "MCP cancellation not queued");
+            }
+        }
     }
 
     fn notify_progress_timeout_watcher(&self, progress_token: &ProgressToken) {
@@ -1149,6 +1245,8 @@ pub struct RunningService<R: ServiceRole, S: Service<R>> {
     peer: Peer<R>,
     handle: Option<tokio::task::JoinHandle<QuitReason>>,
     cancellation_token: CancellationToken,
+    #[cfg(feature = "client")]
+    serve_loop_ct: CancellationToken,
     dg: DropGuard,
 }
 impl<R: ServiceRole, S: Service<R>> Deref for RunningService<R, S> {
@@ -1453,7 +1551,6 @@ where
     S: Service<R>,
     T: Transport<R> + 'static,
 {
-    const MAX_HANDLERS: usize = 128;
     const MAX_RESPONSE_SENDS: usize = 64;
     let peer_info = peer.peer_info();
     if R::IS_CLIENT {
@@ -1470,9 +1567,12 @@ where
     // let message_sink = tokio::sync::
     // let mut stream = std::pin::pin!(stream);
     let serve_loop_ct = ct.child_token();
+    #[cfg(feature = "client")]
+    let running_service_ct = serve_loop_ct.clone();
     let peer_return: Peer<R> = peer.clone();
     let current_span = tracing::Span::current();
     let handle = spawn_service_task(async move {
+        let _cancel_on_exit = serve_loop_ct.clone().drop_guard();
         let mut transport = transport.into_transport();
         let mut batch_messages = initial_messages;
         let mut send_task_set = tokio::task::JoinSet::<SendTaskResult>::new();
@@ -1679,7 +1779,8 @@ where
                 })) => {
                     tracing::debug!(%id, ?request, "received request");
                     let association = peer_request_association(&request, &peer.pending_responses());
-                    let rejection = if handler_tasks.len() >= MAX_HANDLERS {
+                    let handler_permit = peer.handler_slots.clone().try_acquire_owned().ok();
+                    let rejection = if handler_tasks.len() >= Peer::<R>::MAX_HANDLERS || handler_permit.is_none() {
                         Some(McpError::internal_error("Too many active MCP handlers", None))
                     } else {
                         R::enforce_peer_request_association(
@@ -1722,6 +1823,7 @@ where
                         let handler_id = id.clone();
                         let handler_version = context.meta.protocol_version();
                         let task = async move {
+                            let _handler_permit = handler_permit;
                             let handled = std::panic::AssertUnwindSafe(async move {
                                 ORIGINATING_REQUEST.scope(
                                     handler_id,
@@ -1824,7 +1926,8 @@ where
                     if let Some(progress_token) = notification.progress_token() {
                         peer.notify_progress_timeout_watcher(progress_token);
                     }
-                    if handler_tasks.len() >= MAX_HANDLERS {
+                    let handler_permit = peer.handler_slots.clone().try_acquire_owned().ok();
+                    if handler_tasks.len() >= Peer::<R>::MAX_HANDLERS || handler_permit.is_none() {
                         // The internal control state above still progresses.
                         if notification.progress_token().is_some() || R::peer_cancelled_params(&notification).is_some() {
                             tracing::debug!("skipping control callback at MCP handler capacity");
@@ -1846,6 +1949,7 @@ where
                         };
                         let current_span = tracing::Span::current();
                         let task = async move {
+                            let _handler_permit = handler_permit;
                             match std::panic::AssertUnwindSafe(async move {
                                 service.handle_notification(notification, context).await
                             }).catch_unwind().await {
@@ -1930,6 +2034,8 @@ where
         peer: peer_return,
         handle: Some(handle),
         cancellation_token: ct.clone(),
+        #[cfg(feature = "client")]
+        serve_loop_ct: running_service_ct,
         dg: ct.drop_guard(),
     }
 }

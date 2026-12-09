@@ -12,7 +12,7 @@ use super::registry::{AdmissionPolicy, PartitionRegistry, PartitionRegistryError
 use super::{ConnectionPool, ConnectionReuseScope, Partition, PoolConfig, PoolInner};
 use crate::client::connect::HttpProxyConnector;
 use crate::client::dns::HyperUtilResolver;
-use crate::client::{TlsProviderSelected, TlsUnset};
+use crate::client::{ConnectorElapsedTimeSource, TlsProviderSelected, TlsUnset};
 use crate::proxy::ProxyConfig;
 use crate::sync::Arc;
 use crate::tls::{self, TlsContext};
@@ -627,6 +627,12 @@ impl<Tls> Builder<Tls> {
             None => None,
         };
         let idle_timeout = self.idle_timeout.resolve(Some(DEFAULT_IDLE_TIMEOUT));
+        // Keep maintenance and explicit injection semantics unchanged; only the
+        // default establishment observations use the monotonic coordinate clock.
+        let event_time_source = self
+            .time_source
+            .clone()
+            .unwrap_or_else(ConnectorElapsedTimeSource::shared);
         let time_source = self.time_source.unwrap_or_default();
         let sleep_impl = self.sleep_impl.or_else(default_async_sleep);
         if idle_timeout.is_some() && sleep_impl.is_none() {
@@ -658,7 +664,7 @@ impl<Tls> Builder<Tls> {
                 config,
                 registry,
                 transport,
-                connection_events: ConnectionEvents::new(self.event_listener, time_source),
+                connection_events: ConnectionEvents::new(self.event_listener, event_time_source),
                 next_connection_id: AtomicU64::new(0),
             }),
         })

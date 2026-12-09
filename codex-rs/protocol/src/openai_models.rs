@@ -3,6 +3,7 @@
 //! These types are serialized across core, TUI, app-server, and SDK boundaries, so field defaults
 //! are used to preserve compatibility when older payloads omit newly introduced attributes.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -300,15 +301,32 @@ pub enum TruncationMode {
     Tokens,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, TS, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolMode {
-    Direct,
-    CodeMode,
-    CodeModeOnly,
+/// Code Mode is the only tool execution policy, so a catalog cannot select one.
+/// A retired `tool_mode` hint is decoded only to diagnose a conflicting value;
+/// nothing is stored, forwarded or serialized.
+fn deserialize_retired_tool_mode<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(), D::Error> {
+    let hint = Option::<serde_json::Value>::deserialize(deserializer)?;
+    if hint.is_some_and(|hint| hint.as_str() != Some("code_mode_only")) {
+        warn!(
+            field = "tool_mode",
+            "ignoring unsupported model selector; Code Mode is the only tool execution policy"
+        );
+    }
+    Ok(())
 }
 
-fn deserialize_optional_model_selector<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+fn deserialize_multi_agent_version<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<MultiAgentVersion>, D::Error> {
+    deserialize_optional_model_selector(deserializer, "multi_agent_version")
+}
+
+fn deserialize_optional_model_selector<'de, D, T>(
+    deserializer: D,
+    field: &'static str,
+) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: DeserializeOwned,
@@ -316,7 +334,13 @@ where
     let Some(value) = Option::<String>::deserialize(deserializer)? else {
         return Ok(None);
     };
-    Ok(serde_json::from_value(serde_json::Value::String(value)).ok())
+    match serde_json::from_value(serde_json::Value::String(value)) {
+        Ok(selector) => Ok(Some(selector)),
+        Err(_) => {
+            warn!(field, "ignoring unsupported model selector");
+            Ok(None)
+        }
+    }
 }
 
 fn deserialize_input_modalities<'de, D>(deserializer: D) -> Result<Vec<InputModality>, D::Error>
@@ -327,10 +351,16 @@ where
     // supported capabilities without rejecting the entire model catalog or
     // claiming support for the unknown ones. Non-string entries remain invalid.
     let values = Vec::<String>::deserialize(deserializer)?;
-    Ok(values
+    let advertised = values.len();
+    let supported: Vec<_> = values
         .into_iter()
         .filter_map(|value| serde_json::from_value(serde_json::Value::String(value)).ok())
-        .collect())
+        .collect();
+    let unsupported = advertised - supported.len();
+    if unsupported != 0 {
+        warn!(unsupported, "ignoring unsupported model input modalities");
+    }
+    Ok(supported)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, TS, JsonSchema)]
@@ -362,6 +392,10 @@ const fn default_effective_context_window_percent() -> i64 {
 
 const fn default_true() -> bool {
     true
+}
+
+fn invalid_catalog_identifier(id: &str) -> bool {
+    id.is_empty() || id.trim() != id || id.chars().any(char::is_control)
 }
 
 /// Model metadata returned by the Codex backend `/models` endpoint.
@@ -450,16 +484,20 @@ pub struct ModelInfo {
     pub supports_search_tool: bool,
     #[serde(default)]
     pub use_responses_lite: bool,
+    /// Boundary sink for the retired `tool_mode` catalog hint; holds no value.
     #[serde(
         default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_model_selector"
+        rename = "tool_mode",
+        skip_serializing,
+        deserialize_with = "deserialize_retired_tool_mode"
     )]
-    pub tool_mode: Option<ToolMode>,
+    #[schemars(skip)]
+    #[ts(skip)]
+    pub retired_tool_mode: (),
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_model_selector"
+        deserialize_with = "deserialize_multi_agent_version"
     )]
     pub multi_agent_version: Option<MultiAgentVersion>,
 }
@@ -528,7 +566,7 @@ impl ModelInfo {
             used_fallback_model_metadata: true,
             supports_search_tool: false,
             use_responses_lite: false,
-            tool_mode: None,
+            retired_tool_mode: (),
             multi_agent_version: None,
         }
     }
@@ -536,6 +574,18 @@ impl ModelInfo {
     /// Validate model-owned capabilities before activating a descriptor.
     /// Tool-output truncation has a different, intentionally zero-clamping policy.
     pub fn validate_capabilities(&self) -> Result<(), String> {
+        if invalid_catalog_identifier(&self.slug) {
+            return Err(format!("invalid model slug {:?}", self.slug));
+        }
+        // Modern and legacy tiers can intentionally overlap (e.g. Fast).
+        self.validate_tier_ids(
+            "service_tiers",
+            self.service_tiers.iter().map(|tier| tier.id.as_str()),
+        )?;
+        self.validate_tier_ids(
+            "additional_speed_tiers",
+            self.additional_speed_tiers.iter().map(String::as_str),
+        )?;
         for (field, value) in [
             ("context_window", self.context_window),
             ("max_context_window", self.max_context_window),
@@ -550,10 +600,24 @@ impl ModelInfo {
                 ));
             }
         }
+        if let (Some(window), Some(max)) = (self.context_window, self.max_context_window)
+            && window > max
+        {
+            return Err(format!(
+                "model `{}`: context_window {window} exceeds max_context_window {max}",
+                self.slug
+            ));
+        }
         if !(1..=100).contains(&self.effective_context_window_percent) {
             return Err(format!(
                 "model `{}`: effective_context_window_percent must be in 1..=100, got {}",
                 self.slug, self.effective_context_window_percent,
+            ));
+        }
+        if self.auto_compact_token_limit() == Some(0) {
+            return Err(format!(
+                "model `{}`: context window and headroom yield a zero automatic compaction budget",
+                self.slug
             ));
         }
         // An empty list need not describe all provider capabilities. A nonempty
@@ -584,6 +648,23 @@ impl ModelInfo {
                 "model `{}`: default service tier `{tier}` is not supported",
                 self.slug
             ));
+        }
+        Ok(())
+    }
+
+    fn validate_tier_ids<'a>(
+        &self,
+        field: &str,
+        tiers: impl Iterator<Item = &'a str>,
+    ) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        for tier in tiers {
+            if invalid_catalog_identifier(tier) || !seen.insert(tier) {
+                return Err(format!(
+                    "model `{}`: {field} has an invalid or duplicate id {tier:?}",
+                    self.slug
+                ));
+            }
         }
         Ok(())
     }
@@ -823,12 +904,25 @@ fn supports_service_tier(
 }
 
 impl ModelInfo {
-    /// Configured routing accepts the default sentinel and explicit Flex even
-    /// when the catalog does not advertise them as selectable tiers.
+    /// Standard is a routing preference; named tiers require catalog support.
     pub fn accepts_configured_service_tier(&self, service_tier: &str) -> bool {
-        service_tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE
-            || service_tier == ServiceTier::Flex.request_value()
-            || self.supports_service_tier(service_tier)
+        service_tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE || self.supports_service_tier(service_tier)
+    }
+
+    pub fn validate_explicit_flex(&self, service_tier: Option<&str>) -> Result<(), String> {
+        if service_tier != Some(ServiceTier::Flex.request_value())
+            || self.supports_service_tier(ServiceTier::Flex.request_value())
+        {
+            return Ok(());
+        }
+        let alternatives = std::iter::once(SERVICE_TIER_DEFAULT_REQUEST_VALUE)
+            .chain(self.service_tiers.iter().map(|tier| tier.id.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(format!(
+            "Flex routing is not advertised for model `{}`. Choose one of: {alternatives}.",
+            self.slug
+        ))
     }
 
     pub fn supports_service_tier(&self, service_tier: &str) -> bool {
@@ -841,11 +935,6 @@ impl ModelInfo {
 
     pub fn service_tier_for_request(&self, service_tier: Option<String>) -> Option<String> {
         service_tier.filter(|service_tier| {
-            // Explicit standard routing is a local sentinel, not a rejected
-            // tier. Flex is an explicit routing choice independent of metadata.
-            if service_tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE {
-                return false;
-            }
             if self.accepts_configured_service_tier(service_tier) {
                 return true;
             }

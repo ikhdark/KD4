@@ -2,13 +2,19 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 
 use codex_features::Feature;
+use codex_file_system::ExecutorFileSystem;
+use codex_file_system::FileSystemSandboxContext;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
+use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -31,7 +37,7 @@ enum Handoff {
     Message,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UserDecision {
     id: String,
@@ -40,7 +46,7 @@ struct UserDecision {
     handoff: Handoff,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TurnDeclaration {
     case_scope: Vec<String>,
@@ -59,7 +65,7 @@ pub(crate) struct Observations {
 #[derive(Default)]
 struct State {
     declaration: Option<(u64, TurnDeclaration)>,
-    cases_read: BTreeSet<String>,
+    cases_read: BTreeMap<String, PathUri>,
     asked: BTreeMap<String, u64>,
     settled: BTreeSet<(String, String)>,
 }
@@ -84,10 +90,9 @@ pub(crate) fn submit(invocation: &ToolInvocation, declaration: TurnDeclaration) 
         return Err("declare_turn_scope is unavailable for this turn".into());
     }
     let invalid = |detail: &str| format!("Turn declaration rejected: {detail}. Correct and resubmit declare_turn_scope; do not ask the user to fill it in.");
-    if declaration.case_scope.iter().any(|id| !valid_text(id, 256)
-        || id.contains(['/', '\\']) || matches!(id.as_str(), "." | ".."))
-    {
-        return Err(invalid("case_scope must contain case directory IDs, not paths or empty placeholders"));
+    let workspace = turn.cwd_uri();
+    if declaration.case_scope.iter().any(|entry| !valid_case_entry(entry, &workspace)) {
+        return Err(invalid("case_scope must contain case directory IDs or absolute open-cases case directory paths"));
     }
     if declaration.affected_dependencies.iter().any(|path| !valid_text(path, 4096)
         || matches!(path.as_str(), "." | ".." | "/" | "\\"))
@@ -180,35 +185,144 @@ impl Drop for QuestionAdmission {
 
 pub(crate) fn observe_case_read(turn: &TurnContext, canonical_uri: &str, requested_path: &str) {
     if !required(turn) { return; }
-    let locator = codex_utils_path_uri::PathUri::parse(canonical_uri).ok();
-    let path = locator.as_ref().map(|uri| uri.to_path_buf());
-    let path = path.as_deref().unwrap_or_else(|| Path::new(requested_path));
-    let Some(case) = operation_case(path, turn.cwd().as_path()) else { return; };
+    let Some(path) = PathUri::parse(canonical_uri)
+        .or_else(|_| turn.cwd_uri().join(requested_path)).ok() else { return; };
+    if !path.ancestors().any(|path| case_open_directory(&path).is_some()) { return; }
     let owner = turn.extension_data.get_or_init(DeclarationState::default);
-    owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cases_read.insert(case);
+    owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .cases_read.insert(path.to_string(), path);
 }
 
-fn operation_case(path: &Path, workspace: &Path) -> Option<String> {
-    // A replay, child workspace, or checkout can live under another case's
-    // storage. Its ancestors do not make every local operation about that case.
-    let root = dependency_key(workspace, workspace);
-    let path = dependency_key(workspace, path);
-    let tree = format!("{}/", root.trim_end_matches('/'));
-    let relative = path.strip_prefix(&tree).or_else(|| (path == root).then_some(""));
-    if let Some(relative) = relative {
-        return case_id(relative, false).or_else(|| case_id(&root, true));
+fn case_open_directory(path: &PathUri) -> Option<PathUri> {
+    let category = path.parent()?;
+    let open_cases = category.parent()?;
+    open_cases.basename()?.eq_ignore_ascii_case("open-cases")
+        .then_some(())?;
+    let name = category.basename()?;
+    ["backend", "frontend", "mobile"].iter().any(|part| name.eq_ignore_ascii_case(part))
+        .then_some(open_cases)
+}
+
+fn absolute_case_path(value: &str, workspace: &PathUri) -> Option<PathUri> {
+    let path = LegacyAppPathString::from_path(Path::new(value))
+        .to_path_uri(workspace.infer_path_convention()?).ok()?;
+    case_open_directory(&path)?;
+    Some(path)
+}
+
+fn valid_case_entry(value: &str, workspace: &PathUri) -> bool {
+    if value.contains(['/', '\\']) {
+        valid_text(value, 4096) && absolute_case_path(value, workspace).is_some()
+    } else {
+        valid_text(value, 256) && !matches!(value, "." | "..")
     }
-    // Operations explicitly outside the workspace may target a case by its
-    // absolute path; use the closest case directory if they are nested.
-    case_id(&path, false)
 }
 
-fn case_id(path: &str, require_case_root: bool) -> Option<String> {
-    let parts = path.split('/').collect::<Vec<_>>();
-    parts.windows(3).rev().enumerate().find_map(|(distance, parts)| {
-        let ["open-cases", "backend" | "frontend", id] = parts else { return None; };
-        (!id.is_empty() && (!require_case_root || distance == 0)).then(|| (*id).to_owned())
-    })
+struct PathComparison {
+    filesystem: Option<(Arc<dyn ExecutorFileSystem>, FileSystemSandboxContext)>,
+    case_insensitive: HashMap<PathUri, bool>,
+}
+
+impl PathComparison {
+    fn new(turn: &TurnContext) -> Self {
+        // The declaration input and patch projection have no environment tag.
+        // Never pick the primary as their owner if more than one could own them.
+        let snapshot = &turn.environments;
+        let filesystem = match snapshot.turn_environments.as_slice() {
+            [environment] if snapshot.starting.is_empty() => Some((
+                environment.environment.get_filesystem(),
+                turn.file_system_sandbox_context(None, environment.cwd()),
+            )),
+            _ => None,
+        };
+        Self { filesystem, case_insensitive: HashMap::new() }
+    }
+
+    async fn ignores_case(&mut self, directory: &PathUri) -> bool {
+        if let Some(value) = self.case_insensitive.get(directory) {
+            return *value;
+        }
+        let ignores_case = match &self.filesystem {
+            Some((fs, sandbox)) => matches!(
+                fs.directory_case_sensitive(directory, Some(sandbox)).await,
+                Ok(Some(false))
+            ),
+            None => false,
+        };
+        self.case_insensitive.insert(directory.clone(), ignores_case);
+        ignores_case
+    }
+
+    async fn key(&mut self, path: &PathUri) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut leaf = path.clone();
+        while let Some(parent) = leaf.parent() {
+            // Use URI spelling, not lossy native text: legal names can contain
+            // literal separators on foreign executors or non-UTF-8 bytes.
+            let component = leaf.encoded_path().trim_end_matches('/')
+                .rsplit('/').next().unwrap_or_default();
+            let folded = component.to_ascii_lowercase();
+            // An opaque URI's last segment can encode the whole path, not
+            // just this name. Case folding that payload would change identity.
+            let plain_component = leaf.encoded_path().trim_end_matches('/')
+                .rsplit_once('/').is_some_and(|(prefix, _)| {
+                    prefix == parent.encoded_path().trim_end_matches('/')
+                });
+            parts.push(if plain_component && folded != component && self.ignores_case(&parent).await {
+                folded
+            } else {
+                component.to_owned()
+            });
+            leaf = parent;
+        }
+        let mut root = leaf.as_str().trim_end_matches('/').to_owned();
+        if matches!(root.as_bytes(), [b'f', b'i', b'l', b'e', b':', b'/', b'/', b'/', drive, b':']
+            if drive.is_ascii_alphabetic())
+        {
+            // Windows drive letters identify the same namespace in either case.
+            root.make_ascii_lowercase();
+        }
+        parts.push(root);
+        parts.reverse();
+        parts
+    }
+
+    async fn operation_case(
+        &mut self,
+        path: &PathUri,
+        workspace: &[String],
+    ) -> Option<(Vec<String>, PathUri)> {
+        let mut inside_workspace = None;
+        for case in path.ancestors() {
+            let Some(open_cases) = case_open_directory(&case) else { continue; };
+            let open_key = self.key(&open_cases).await;
+            let case_key = self.key(&case).await;
+            // The workspace may live under another case, or may itself be a
+            // case root. Only an exact workspace case or a case below it counts
+            // for local operations; an explicit outside path can still count.
+            if case_key != workspace && workspace.starts_with(&open_key) {
+                let inside = match inside_workspace {
+                    Some(inside) => inside,
+                    None => {
+                        let inside = self.key(path).await.starts_with(workspace);
+                        inside_workspace = Some(inside);
+                        inside
+                    }
+                };
+                if inside { continue; }
+            }
+            return Some((case_key, case));
+        }
+        None
+    }
+}
+
+fn operation_path(cwd: &PathUri, path: &Path) -> Option<PathUri> {
+    if let Some(path) = path.to_str() {
+        cwd.join(path).ok()
+    } else {
+        PathUri::from_host_native_path(path).ok()
+    }
 }
 
 impl Observations {
@@ -256,42 +370,79 @@ fn direct_kdr_qualification(program: &str, args: &[&str]) -> Option<bool> {
     }
 }
 
-fn dependency_key(cwd: &Path, path: &Path) -> String {
-    let path = cwd.join(path);
-    let mut parts = std::path::PathBuf::new();
-    for component in dunce::simplified(&path).components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => { parts.pop(); }
-            other => parts.push(other.as_os_str()),
-        }
-    }
-    parts.to_string_lossy().replace('\\', "/").to_ascii_lowercase()
-}
-
-pub(crate) fn completion_diagnostic(
+pub(crate) async fn completion_diagnostic(
     turn: &TurnContext,
     epoch: u64,
     observations: &Observations,
-    changed: &BTreeSet<std::path::PathBuf>,
+    changed: &BTreeSet<PathBuf>,
     final_answer: Option<&str>,
 ) -> Option<String> {
     if !required(turn) { return None; }
     let owner = turn.extension_data.get_or_init(DeclarationState::default);
-    let state = owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let declaration = state.declaration.as_ref()
-        .filter(|(revision, _)| *revision == epoch)
-        .map(|(_, declaration)| declaration);
+    let (declaration, cases_read) = {
+        let state = owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let declaration = state.declaration.as_ref()
+            .filter(|(revision, _)| *revision == epoch)
+            .map(|(_, declaration)| declaration.clone());
+        (declaration, state.cases_read.clone())
+    };
+    let declaration = declaration.as_ref();
     let mut problems = Vec::new();
     if declaration.is_none() {
         problems.push("no declaration was submitted for the current user input".into());
     }
-    let cwd = turn.cwd().as_path();
-    let operated_cases = changed.iter().chain(&observations.command_dirs)
-        .filter_map(|path| operation_case(path, cwd)).collect::<BTreeSet<_>>();
-    let missing_cases = state.cases_read.iter().chain(&operated_cases).map(String::as_str)
-        .filter(|case| declaration.is_none_or(|d| !d.case_scope.iter().any(|id| id.eq_ignore_ascii_case(case))))
-        .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+    let cwd = turn.cwd_uri();
+    let mut comparison = PathComparison::new(turn);
+    let workspace = comparison.key(&cwd).await;
+    let paths = changed.iter().chain(&observations.command_dirs)
+        .filter_map(|path| operation_path(&cwd, path));
+    let mut operated_cases = BTreeMap::new();
+    for path in cases_read.into_values().chain(paths) {
+        if let Some((key, case)) = comparison.operation_case(&path, &workspace).await {
+            operated_cases.entry(key).or_insert(case);
+        }
+    }
+
+    let mut covered_cases = BTreeSet::new();
+    for entry in declaration.into_iter().flat_map(|d| &d.case_scope) {
+        if let Some(path) = absolute_case_path(entry, &cwd) {
+            covered_cases.insert(comparison.key(&path).await);
+            continue;
+        }
+        let mut matches = Vec::new();
+        for (key, location) in &operated_cases {
+            if let Some(candidate) = location.parent().and_then(|parent| parent.join(entry).ok())
+                && comparison.key(&candidate).await == *key
+            {
+                matches.push((key, location));
+            }
+        }
+        match matches.as_slice() {
+            [(key, _)] => { covered_cases.insert((*key).clone()); }
+            [] => {}
+            _ => {
+                let locations = matches.iter().map(|(_, location)| location.inferred_native_path_string())
+                    .collect::<Vec<_>>();
+                problems.push(format!(
+                    "case_scope basename {entry:?} is ambiguous; use exact case directory paths {locations:?}"
+                ));
+            }
+        }
+    }
+    let mut basename_counts = BTreeMap::new();
+    for location in operated_cases.values() {
+        if let Some(id) = location.basename() {
+            *basename_counts.entry(id.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+    }
+    let mut missing_cases = Vec::new();
+    for (key, location) in &operated_cases {
+        if !covered_cases.contains(key) {
+            let id = location.basename().unwrap_or_default();
+            let same_name = basename_counts.get(&id.to_ascii_lowercase()).is_some_and(|&count| count > 1);
+            missing_cases.push(if same_name { location.inferred_native_path_string() } else { id });
+        }
+    }
     if !missing_cases.is_empty() { problems.push(format!("case_scope omitted observed cases {missing_cases:?}")); }
 
     let intent = declaration.map_or(QualificationIntent::None, |d| d.qualification_intent);
@@ -306,10 +457,21 @@ pub(crate) fn completion_diagnostic(
         problems.push("qualification_intent omitted observed benchmarking".into());
     }
 
-    let declared = declaration.into_iter().flat_map(|d| &d.affected_dependencies)
-        .map(|path| dependency_key(cwd, Path::new(path))).collect::<BTreeSet<_>>();
-    let missing = changed.iter().filter(|path| !declared.contains(&dependency_key(cwd, path)))
-        .map(|path| path.to_string_lossy()).collect::<Vec<_>>();
+    let mut declared = BTreeSet::new();
+    for path in declaration.into_iter().flat_map(|d| &d.affected_dependencies) {
+        if let Ok(uri) = cwd.join(path) {
+            declared.insert(comparison.key(&uri).await);
+        }
+    }
+    let mut missing = Vec::new();
+    for path in changed {
+        if let Some(uri) = operation_path(&cwd, path)
+            && declared.contains(&comparison.key(&uri).await)
+        {
+            continue;
+        }
+        missing.push(path.to_string_lossy());
+    }
     if !missing.is_empty() {
         problems.push(format!("affected_dependencies omitted changed paths ({}): {:?}", missing.len(),
             missing.iter().take(64).collect::<Vec<_>>()));

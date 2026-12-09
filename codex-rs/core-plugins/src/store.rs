@@ -188,9 +188,17 @@ impl<G> PendingPluginInstall<G> {
 
     /// Record that the staged payload and its provenance are complete before
     /// the manager starts persisting user configuration.
-    pub(crate) fn prepare_config_enable(&mut self) -> Result<(), PluginStoreError> {
-        self.recovery.set_phase(TransactionPhase::Enabling(self.result.plugin_id.as_key()))
-            .map_err(|err| PluginStoreError::io("failed to record plugin config enable intent", err))
+    pub(crate) fn prepare_config_enable(&mut self, codex_home: &Path) -> Result<(), PluginStoreError> {
+        let key = self.result.plugin_id.as_key();
+        let (_, enabled) = config_plugin_state(codex_home, &self.target_root, &key)
+            .map_err(|err| PluginStoreError::io("failed to inspect plugin config before enabling", err))?;
+        // An already-enabled key proves nothing about this replacement. Keep
+        // the original rollback phase until removing the publication marker.
+        if !enabled {
+            self.recovery.set_phase(TransactionPhase::Enabling(key))
+                .map_err(|err| PluginStoreError::io("failed to record plugin config enable intent", err))?;
+        }
+        Ok(())
     }
 
     /// Commit like [`Self::commit`]. If the commit boundary fails, run
@@ -203,10 +211,13 @@ impl<G> PendingPluginInstall<G> {
         // Removing the pending marker is the durable commit boundary. On failure,
         // retain rollback ownership instead of reporting an unreadable install as success.
         if let Err(err) = fs::remove_file(self.target_root.join(INSTALL_OWNER_FILE)) {
+            // Keep recovery coupled to config until the restore attempt
+            // finishes. If interrupted inside it, recovery must observe
+            // whether config still needs the provisional publication.
+            before_rollback();
             if let Err(error) = self.recovery.set_phase(TransactionPhase::Installing) {
                 warn!("failed to record plugin install rollback intent: {error}");
             }
-            before_rollback();
             return Err(PluginStoreError::io(
                 "failed to commit plugin publication",
                 err,
@@ -279,10 +290,21 @@ pub(crate) struct PendingPluginUninstall {
 }
 
 impl PendingPluginUninstall {
-    pub(crate) fn prepare_config_clear(&mut self, plugin_id: &PluginId) -> Result<(), PluginStoreError> {
+    pub(crate) fn prepare_config_clear(
+        &mut self,
+        codex_home: &Path,
+        plugin_id: &PluginId,
+    ) -> Result<(), PluginStoreError> {
         if let Some(recovery) = self.recovery.as_mut() {
-            recovery.set_phase(TransactionPhase::Clearing(plugin_id.as_key()))
-                .map_err(|err| PluginStoreError::io("failed to record plugin config clear intent", err))?;
+            let key = plugin_id.as_key();
+            let (present, _) = config_plugin_state(codex_home, &self.target_root, &key)
+                .map_err(|err| PluginStoreError::io("failed to inspect plugin config before clearing", err))?;
+            // A missing key cannot attest to this removal. Keep the backup
+            // recoverable until the normal cache-only commit removes its record.
+            if present {
+                recovery.set_phase(TransactionPhase::Clearing(key))
+                    .map_err(|err| PluginStoreError::io("failed to record plugin config clear intent", err))?;
+            }
         }
         Ok(())
     }
@@ -418,6 +440,14 @@ impl TransactionRecovery {
             warn!(path = %self.path.display(), "failed to release plugin transaction record: {err}");
         }
     }
+}
+
+/// Resolve a transaction record's candidate cache entry even while its public
+/// root is absent. Recovery still validates the record under the entry lock.
+pub(crate) fn plugin_cache_entry_from_transaction_record(file_name: &str) -> Option<&str> {
+    let name = file_name.strip_prefix(TRANSACTION_RECORD_PREFIX)?;
+    validate_plugin_segment(name, "plugin name").ok()?;
+    Some(name)
 }
 
 fn transaction_record_path(target: &Path) -> io::Result<PathBuf> {

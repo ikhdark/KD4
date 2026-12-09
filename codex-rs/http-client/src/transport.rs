@@ -49,6 +49,55 @@ pub type TransportIntervalObserver = std::sync::Arc<
     dyn Fn(TransportIntervalObservation) + Send + Sync,
 >;
 
+/// Delivery health is separate from the interval observer and may be retained
+/// by request diagnostics without extending the observer's lifetime.
+pub use reqwest::kd4_timing::ObserverHealth as TransportObserverHealth;
+
+/// Content-free coverage of callbacks only; this does not attest to all
+/// transport operations, request delivery, or provider execution.
+pub fn transport_observer_health_diagnostics(health: &TransportObserverHealth) -> serde_json::Value {
+    fn scope(counts: reqwest::kd4_timing::DeliveryCounts, closed: bool) -> serde_json::Value {
+        let saturated = [counts.expected, counts.delivered, counts.panicked,
+            counts.unwind_suppressed, counts.expired, counts.pending_intervals]
+            .contains(&u32::MAX);
+        let coverage = if saturated {
+            "counter_saturated"
+        } else if counts.panicked != 0 || counts.unwind_suppressed != 0 || counts.expired != 0 {
+            "delivery_lost"
+        } else if !closed || counts.pending_intervals != 0 || counts.expected != counts.delivered {
+            "unsettled"
+        } else if counts.expected == 0 {
+            "not_observed"
+        } else {
+            "observed_deliveries_complete"
+        };
+        serde_json::json!({
+            "coverage": coverage,
+            "expected": counts.expected, "delivered": counts.delivered,
+            "panicked": counts.panicked, "unwindSuppressed": counts.unwind_suppressed,
+            "expired": counts.expired, "pendingIntervals": counts.pending_intervals,
+        })
+    }
+
+    let snapshot = health.snapshot();
+    let closed = snapshot.closed_at.is_some();
+    serde_json::json!({
+        "windowClosed": closed,
+        "windowDurationUs": snapshot.closed_at.and_then(|end| end.checked_duration_since(snapshot.started_at))
+            .and_then(|duration| u64::try_from(duration.as_micros()).ok()),
+        "request": scope(snapshot.request, closed),
+        "connection": scope(snapshot.connection, closed),
+    })
+}
+
+struct ConnectorObservationWindow(Arc<TransportObserverHealth>);
+
+impl Drop for ConnectorObservationWindow {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 struct TransportTimingContext {
     timing: std::cell::Cell<TransportTiming>,
     preparation: Arc<Mutex<[Option<Duration>; 2]>>,
@@ -57,10 +106,16 @@ struct TransportTimingContext {
 }
 
 impl TransportTimingContext {
-    fn new(interval_observer: Option<TransportIntervalObserver>) -> Self {
+    fn new(
+        interval_observer: Option<TransportIntervalObserver>,
+        window: Option<ConnectorObservationWindow>,
+    ) -> Self {
         let connector_observer = interval_observer.as_ref().map(|observer| {
             let observer = observer.clone();
             std::sync::Arc::new(move |event: reqwest::kd4_timing::Event| {
+                // Close only when the last callback owner (including a
+                // returned body or timing handoff) actually releases it.
+                let _window = &window;
                 observer(TransportIntervalObservation { phase: event.phase,
                     started_at: event.started_at, completed_at: event.completed_at,
                     wire_bytes: event.wire_bytes, provenance: "kd4_transport_fork_v1",
@@ -208,8 +263,25 @@ pub async fn capture_transport_timing<F: std::future::Future>(
 pub async fn capture_transport_timing_observed<F: std::future::Future>(
     future: F, observer: Option<TransportIntervalObserver>,
 ) -> (F::Output, TransportTiming) {
-    let context = TransportTimingContext::new(observer);
-    let connector = context.connector_observer.as_ref().map(reqwest::kd4_timing::request);
+    capture_transport_timing_with_health(future, observer, None).await
+}
+
+/// Captures the existing transport observation scope with a caller-owned
+/// delivery health window. The returned timing and transport result are
+/// independent of that window's delivery status.
+pub async fn capture_transport_timing_with_health<F: std::future::Future>(
+    future: F,
+    observer: Option<TransportIntervalObserver>,
+    health: Option<Arc<TransportObserverHealth>>,
+) -> (F::Output, TransportTiming) {
+    let window = health.as_ref().map(|health| ConnectorObservationWindow(Arc::clone(health)));
+    let context = TransportTimingContext::new(observer, window);
+    let connector = context.connector_observer.as_ref().map(|observer| {
+        match health.as_ref() {
+            Some(health) => reqwest::kd4_timing::request_with_health(observer, health),
+            None => reqwest::kd4_timing::request(observer),
+        }
+    });
     reqwest::kd4_timing::scope(connector, TRANSPORT_TIMING
         .scope(
             context,
@@ -282,7 +354,7 @@ impl TransportTimingHandoff {
         Self(
             TRANSPORT_TIMING
                 .try_with(TransportTimingContext::snapshot_for_handoff)
-                .unwrap_or_else(|_| TransportTimingContext::new(None)),
+                .unwrap_or_else(|_| TransportTimingContext::new(None, None)),
         )
     }
 
@@ -395,6 +467,20 @@ pub trait HttpTransport: Send + Sync {
         timeout: std::time::Duration,
     ) -> impl std::future::Future<Output = Result<Result<StreamResponse, TransportError>, tokio::time::error::Elapsed>> + Send {
         tokio::time::timeout(timeout, self.stream(req))
+    }
+
+    /// Observe whether a timeout could have happened after dispatch began.
+    /// Transports without a narrower boundary must conservatively mark entry.
+    fn stream_with_header_timeout_and_dispatch_observation(
+        &self,
+        req: Request,
+        timeout: Duration,
+        observed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> impl std::future::Future<Output = Result<Result<StreamResponse, TransportError>, tokio::time::error::Elapsed>> + Send {
+        async move {
+            observed.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.stream_with_header_timeout(req, timeout).await
+        }
     }
 }
 
@@ -539,10 +625,18 @@ impl ReqwestTransport {
                     builder = builder.body(body);
                 }
                 let mut initial_request_not_sent = false;
-                builder
-                    .send_tracking_initial_connect(&mut initial_request_not_sent)
-                    .await
-                    .map_err(|error| match error {
+                let response = builder
+                    .send_tracking_initial_connect(header_deadline, &mut initial_request_not_sent)
+                    .await;
+                // Route preparation observes this cutoff too. Keep expiry of
+                // the header budget distinct from a shorter request timeout.
+                if matches!(&response, Err(crate::RouteAwareRequestError::Timeout))
+                    && request_preparation_deadline.is_none()
+                    && expired()
+                {
+                    return std::future::pending().await;
+                }
+                response.map_err(|error| match error {
                         crate::RouteAwareRequestError::Request(error) => {
                             Self::map_error_with_initial_connect(error, initial_request_not_sent)
                         }
@@ -692,6 +786,17 @@ impl HttpTransport for ReqwestTransport {
             headers,
             body: bytes,
         })
+    }
+
+    async fn stream_with_header_timeout_and_dispatch_observation(
+        &self,
+        req: Request,
+        timeout: Duration,
+        observed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Result<StreamResponse, TransportError>, tokio::time::error::Elapsed> {
+        crate::dispatch::DISPATCH_ATTEMPT
+            .scope(observed, self.stream_with_header_timeout(req, timeout))
+            .await
     }
 
     async fn stream(&self, req: Request) -> Result<StreamResponse, TransportError> {

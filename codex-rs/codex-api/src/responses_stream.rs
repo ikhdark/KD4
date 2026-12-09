@@ -23,6 +23,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
+use tokio::time::Instant;
 use tracing::debug;
 use tracing::trace;
 
@@ -357,6 +358,7 @@ impl ResponsesEventInterpreter {
     ) -> Result<std::vec::Drain<'_, ResponseEvent>, ResponsesEventError> {
         self.process_payload_with_error_mapper(
             payload,
+            Instant::now(),
             |_, _| None,
             observe.map(|observe| move |observation, _| observe(observation)),
             |_| {},
@@ -372,6 +374,7 @@ impl ResponsesEventInterpreter {
     pub(crate) fn process_payload_with_error_mapper(
         &mut self,
         payload: &str,
+        received_at: Instant,
         map_error: impl FnOnce(&Value, &Self) -> Option<ApiError>,
         observe: Option<impl FnOnce(crate::telemetry::ProviderObservation, bool)>,
         observe_frame_kind: impl FnOnce(Option<&str>),
@@ -405,7 +408,8 @@ impl ResponsesEventInterpreter {
             let error = value.get("error").unwrap_or(&value);
             return Err(ResponsesEventError::Api(provider_error(
                 error,
-                retry_after_from_json_headers(value.get("headers")),
+                retry_after_from_json_headers(value.get("headers"), received_at),
+                received_at,
             )));
         }
         // Unknown extensions may reuse field names with new types. Known events
@@ -555,7 +559,7 @@ impl ResponsesEventInterpreter {
         let compaction_progress = self.lifecycle.owns_compaction_progress(&event);
         let interpreted = self
             .lifecycle
-            .process(event, payload.len(), completion_usage, &mut ownership_admitted);
+            .process(event, payload.len(), completion_usage, received_at, &mut ownership_admitted);
         let rejected_completion_usage =
             (ownership_admitted && rejected_completion_diagnostics_owned)
                 .then_some(rejected_completion_usage)
@@ -943,20 +947,24 @@ fn parse_usage(value: Option<Value>) -> Option<TokenUsage> {
 /// Stable error fields are independent of optional provider metadata. HTTP
 /// adapters keep their status-based fallback when both code and type are unknown.
 pub(crate) fn classify_provider_error(value: &Value, allow_generic: bool) -> Option<ApiError> {
-    classify_provider_error_with_retry_after(value, None, allow_generic)
+    classify_provider_error_with_retry_after(value, None, Instant::now(), allow_generic)
 }
 
-fn retry_after_from_json_headers(value: Option<&Value>) -> Option<codex_http_client::RetryAfter> {
-    value.and_then(Value::as_object).and_then(|headers| {
-        codex_http_client::RetryAfter::from_headers(&json_headers_to_http_headers(
-            headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("retry-after")),
-        ))
-    })
+fn retry_after_from_json_headers(
+    value: Option<&Value>,
+    received_at: Instant,
+) -> Option<codex_http_client::RetryAfter> {
+    let headers = value?.as_object()?;
+    let headers = json_headers_to_http_headers(headers.iter().filter(|(name, _)| {
+        name.eq_ignore_ascii_case("retry-after") || name.eq_ignore_ascii_case("retry-after-ms")
+    }));
+    codex_http_client::RetryAfter::from_headers_at(&headers, received_at)
 }
 
 fn classify_provider_error_with_retry_after(
     value: &Value,
     envelope_advice: Option<codex_http_client::RetryAfter>,
+    received_at: Instant,
     allow_generic: bool,
 ) -> Option<ApiError> {
     let message = value
@@ -964,7 +972,8 @@ fn classify_provider_error_with_retry_after(
         .and_then(Value::as_str)
         .unwrap_or_default();
     // Most specific valid headers win: error > response > event > message.
-    let retry_after = retry_after_from_json_headers(value.get("headers")).or(envelope_advice);
+    let retry_after =
+        retry_after_from_json_headers(value.get("headers"), received_at).or(envelope_advice);
     // A provider-specific code can refine a stable type without being known to
     // this client. Prefer recognized codes, but do not let an unknown one hide
     // a recognized type (for example server_error).
@@ -991,7 +1000,9 @@ fn classify_provider_error_with_retry_after(
                     });
                     ApiError::ServerOverloaded {
                         retry_after: retry_after.or_else(|| {
-                            delay.and_then(codex_http_client::RetryAfter::from_delay)
+                            delay.map(|delay| {
+                                codex_http_client::RetryAfter::from_delay_at(delay, received_at)
+                            })
                         }),
                     }
                 }
@@ -1003,7 +1014,9 @@ fn classify_provider_error_with_retry_after(
                     ApiError::Retryable {
                         message: message.to_owned(),
                         delay: retry_after.or_else(|| {
-                            delay.and_then(codex_http_client::RetryAfter::from_delay)
+                            delay.map(|delay| {
+                                codex_http_client::RetryAfter::from_delay_at(delay, received_at)
+                            })
                         }),
                     }
                 }
@@ -1032,8 +1045,12 @@ fn classify_provider_error_with_retry_after(
         })
 }
 
-fn provider_error(value: &Value, envelope_advice: Option<codex_http_client::RetryAfter>) -> ApiError {
-    classify_provider_error_with_retry_after(value, envelope_advice, /*allow_generic*/ true).unwrap_or_else(|| ApiError::ProviderFailure {
+fn provider_error(
+    value: &Value,
+    envelope_advice: Option<codex_http_client::RetryAfter>,
+    received_at: Instant,
+) -> ApiError {
+    classify_provider_error_with_retry_after(value, envelope_advice, received_at, /*allow_generic*/ true).unwrap_or_else(|| ApiError::ProviderFailure {
         code: value.get("code").and_then(Value::as_str).map(str::to_owned),
         message: value
             .get("message")
@@ -1328,6 +1345,7 @@ fn json_value_as_string(value: &Value) -> Option<&str> {
 fn process_responses_event(
     event: ResponsesStreamEvent<'_>,
     completion_usage: Option<TokenUsage>,
+    received_at: Instant,
 ) -> Result<Option<ResponseEvent>, ResponsesEventError> {
     match event.kind.as_ref() {
         "response.output_item.done" => {
@@ -1385,7 +1403,8 @@ fn process_responses_event(
         "response.failed" => {
             let envelope_advice = retry_after_from_json_headers(
                 event.response.as_ref().and_then(|response| response.headers.as_ref()),
-            ).or_else(|| retry_after_from_json_headers(event.headers.as_ref()));
+                received_at,
+            ).or_else(|| retry_after_from_json_headers(event.headers.as_ref(), received_at));
             let response = event.response;
             let response_id = response
                 .as_ref()
@@ -1398,6 +1417,7 @@ fn process_responses_event(
                     .and_then(|response| response.error.as_ref())
                     .unwrap_or(&Value::Null),
                 envelope_advice,
+                received_at,
             );
             let token_usage = parse_usage(response.and_then(|response| response.usage));
             return Err(ResponsesEventError::Api(

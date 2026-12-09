@@ -1814,6 +1814,79 @@ impl ToolCallRuntime {
 
 
 
+    fn reject_unresolved_model_tool_call(
+        &self,
+        call: ToolCall,
+        error: FunctionCallError,
+        timing: Arc<ToolDispatchTiming>,
+    ) -> ToolCallCompletion {
+        use codex_protocol::tool_failure::ToolDispatchState as FailureDispatchState;
+        use codex_protocol::tool_failure::ToolFailure;
+        use codex_protocol::tool_failure::ToolFailureCode;
+
+        let _timing_guard = ToolCallTimingGuard::capture_for_turn(
+            Arc::clone(&timing),
+            Arc::clone(&self.step_context.turn.turn_timing_state),
+            &self.session.thread_id,
+            &self.step_context.turn.sub_id,
+            &call,
+            &ToolCallSource::Direct,
+        );
+        timing.mark_first_poll();
+
+        let mut failure = match error {
+            FunctionCallError::RespondToModel(message) => {
+                ToolFailure::no_effects(ToolFailureCode::InvalidInput, message)
+            }
+            error => error.failure(),
+        };
+        failure.dispatch_state = Some(FailureDispatchState::NotAdmitted);
+        if let Some(details) = failure
+            .details
+            .get_or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+        {
+            details.insert("phase".into(), serde_json::json!("native_group_resolution"));
+        }
+        if let Some(collector) = &self.sampling_request_signals {
+            // Key the rejected envelope separately from executable arguments.
+            // An invalid top-level field (including `force_fresh`) is part of
+            // the rejection, not a dispatch instruction. Preserve raw syntax
+            // errors while canonically comparing JSON envelopes.
+            let rejected_payload = match &call.payload {
+                ToolPayload::Function { arguments } => {
+                    let identity = match serde_json::from_str::<serde_json::Value>(arguments) {
+                        Ok(envelope) => serde_json::json!(["native_group_resolution", envelope]),
+                        Err(_) => serde_json::json!(["native_group_resolution_invalid_json", arguments]),
+                    };
+                    ToolPayload::Function {
+                        arguments: identity.to_string(),
+                    }
+                }
+                payload => payload.clone(),
+            };
+            // Record unchanged repeats without suppressing routing.
+            let registration = collector.register_deterministic_tool_call_with_reuse(
+                &call.tool_name,
+                &rejected_payload,
+                &call.call_id,
+                crate::tools::registry::TerminalFailureReuse::Never,
+            );
+            collector.record_failure(
+                registration.ordinal,
+                &failure.message,
+                false,
+                None,
+                Some(&failure),
+            );
+        }
+
+        let response = Self::failure_response_for_message(&call, failure.model_message());
+        timing.record_outcome("failure");
+        timing.mark_output_collected();
+        ToolCallCompletion::nonterminal(response)
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "hold the revision stable until its captured identity is published; baseline writers never acquire the tracker lock"
@@ -1832,15 +1905,9 @@ impl ToolCallRuntime {
         let resolved = match resolved {
             Ok(resolved) => resolved,
             Err(error) => {
-                timing.mark_first_poll();
-                timing.record_outcome("failure");
-                timing.mark_output_collected();
-                return Either::Left(std::future::ready(Ok(ToolCallCompletion {
-                    response: Self::failure_response(call, error),
-                    failure_detail: None,
-                    required_terminal: None,
-                    pending_continuation_ack: None,
-                })));
+                return Either::Left(std::future::ready(Ok(
+                    self.reject_unresolved_model_tool_call(call, error, timing),
+                )));
             }
         };
         // An eager classification of the group envelope is not evidence for

@@ -78,6 +78,46 @@ fn path_json(path: &std::path::Path) -> serde_json::Value {
     }
 }
 
+/// The native process collector validates the incarnation before returning
+/// a terminal receipt. A waiter subscription, live poll, stdin write, or
+/// retired handle on its own is not that proof.
+pub(crate) fn record_process_collection(attempt: &mut OperationAttempt, output: &AnyToolResult) {
+    let crate::tools::context::ToolPayload::Function { arguments } = &output.payload else {
+        return;
+    };
+    let Ok(arguments) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return;
+    };
+    if !arguments["chars"].as_str().unwrap_or_default().is_empty()
+        || ["terminate", "close_stdin", "status_only", "__codex_record_build_wait_timeout"]
+            .iter().any(|key| arguments[*key].as_bool() == Some(true))
+        || !arguments["event_filter"].is_null()
+    {
+        return;
+    }
+    let (Some(session_id), Some(incarnation)) = (
+        arguments["session_id"].as_u64().and_then(|id| u32::try_from(id).ok()),
+        arguments["incarnation"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()),
+    ) else {
+        return;
+    };
+    if !matches!(output.outcome_for_logging(),
+        codex_tools::ToolOutputOutcome::Success | codex_tools::ToolOutputOutcome::Failure)
+    {
+        return;
+    }
+    let receipt = output.result.code_mode_result_with_budget(&output.payload, 0);
+    if receipt["process_exited"] == true && receipt["session_id"].is_null()
+        && receipt["output_drained"] == true && receipt["error"].is_null()
+        && receipt["tool_failure"].is_null()
+        && let Some(exit_code) = receipt["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok())
+    {
+        attempt.record_process_collection(digest(serde_json::json!({
+            "session_id": session_id, "incarnation": incarnation, "chars": "",
+        })), exit_code);
+    }
+}
+
 pub(crate) fn settle(attempt: &mut OperationAttempt, result: &Result<AnyToolResult, FunctionCallError>) {
     match result {
         Ok(result) => settle_output(attempt, result),

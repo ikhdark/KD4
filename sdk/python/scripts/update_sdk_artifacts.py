@@ -1720,13 +1720,16 @@ def _load_generated_v2_all_module() -> Iterator[types.ModuleType]:
                 sys.modules.pop(name, None)
 
 
-def _kw_signature_lines(fields: list[PublicFieldSpec]) -> list[str]:
+def _kw_signature_lines(
+    fields: list[PublicFieldSpec], *, optional_defaults: dict[str, str] | None = None
+) -> list[str]:
+    optional_defaults = optional_defaults or {}
     lines: list[str] = []
     for field in fields:
         if field.wire_name == "service_tier":
             lines.append(f"        {field.py_name}: {field.annotation} | Unset = UNSET,")
             continue
-        default = "" if field.required else " = None"
+        default = "" if field.required else f" = {optional_defaults.get(field.wire_name, 'None')}"
         lines.append(f"        {field.py_name}: {field.annotation}{default},")
     return lines
 
@@ -1869,9 +1872,9 @@ def _render_codex_block(
         "        thread_id: str,",
         "        *,",
         *_approval_mode_override_signature_lines(),
-        *_kw_signature_lines(fork_fields),
+        *_kw_signature_lines(fork_fields, optional_defaults={"exclude_turns": "True"}),
         "    ) -> Thread:",
-        '        """Create a new thread from an existing thread."""',
+        '        """Fork a thread without projecting turns by default. None omits the wire field."""',
         _approval_mode_assignment_line("_approval_mode_override_settings"),
         "        params = ThreadForkParams(",
         "            thread_id=thread_id,",
@@ -1957,9 +1960,9 @@ def _render_async_codex_block(
         "        thread_id: str,",
         "        *,",
         *_approval_mode_override_signature_lines(),
-        *_kw_signature_lines(fork_fields),
+        *_kw_signature_lines(fork_fields, optional_defaults={"exclude_turns": "True"}),
         "    ) -> AsyncThread:",
-        '        """Create a new thread from an existing thread."""',
+        '        """Fork a thread without projecting turns by default. None omits the wire field."""',
         "        await self._ensure_initialized()",
         _approval_mode_assignment_line("_approval_mode_override_settings"),
         "        params = ThreadForkParams(",

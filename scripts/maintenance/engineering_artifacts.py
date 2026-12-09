@@ -4,8 +4,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import ntpath
+import os
 import re
+import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -34,7 +37,16 @@ def read_json(path):
     def invalid_constant(value):
         raise ValueError(f"invalid JSON number: {value}")
 
-    return json.loads(read_bytes(path), object_pairs_hook=unique, parse_constant=invalid_constant)
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("JSON number is outside the finite float range")
+        return number
+
+    return json.loads(
+        read_bytes(path), object_pairs_hook=unique,
+        parse_constant=invalid_constant, parse_float=finite_float,
+    )
 
 
 def object_value(value):
@@ -170,10 +182,25 @@ def assemble(entries, output):
         data[name] = content
         manifest[name] = {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
     result = {"schema_version": 1, "files": manifest}
-    with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("manifest.json", json.dumps(result, indent=2, sort_keys=True) + "\n")
-        for name, content in data.items():
-            archive.writestr(name, content)
+    output = Path(output)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".diagnostic-",
+                                         suffix=".zip", delete=False) as stream:
+            temporary = Path(stream.name)
+            with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("manifest.json", json.dumps(result, indent=2, sort_keys=True) + "\n")
+                for name, content in data.items():
+                    archive.writestr(name, content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # On Windows a same-directory rename refuses an existing destination,
+        # including one created by another process while this ZIP was written.
+        temporary.rename(output)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return result
 
 
@@ -198,9 +225,10 @@ def main():
             result = migrate(read_json(args.input), read_json(args.recipe))
         else:
             result = assemble(read_json(args.entries), args.output)
+        rendered = json.dumps(result, sort_keys=True, allow_nan=False)
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
-    print(json.dumps(result, sort_keys=True, allow_nan=False))
+    print(rendered)
 
 
 if __name__ == "__main__":

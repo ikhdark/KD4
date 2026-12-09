@@ -30,7 +30,7 @@ fn set_windows_exe_options() {
 
 /// This source is vendored. Git would report KD4's commit instead of ripgrep's.
 fn set_git_revision_hash() {
-    // From the checksummed release crate's .cargo_vcs_info.json (see SOURCE.md).
+    // From .cargo_vcs_info.json in the published ripgrep 16.0.0 crate.
     const UPSTREAM_REV: &str = "669cb4c755db20b26c3af3d923c042ae224c7496";
     println!("cargo:rustc-env=RIPGREP_BUILD_GIT_HASH={}", &UPSTREAM_REV[..10]);
 }

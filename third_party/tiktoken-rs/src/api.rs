@@ -261,6 +261,9 @@ fn bpe_singleton(tokenizer: Tokenizer) -> &'static CoreBPE {
 ///
 /// Returns an error if no tokenizer is found for the given model name.
 ///
+/// # Panics
+/// Panics if the embedded data for a recognized tokenizer cannot be initialized.
+///
 /// # Examples
 ///
 /// ```
@@ -285,6 +288,9 @@ pub fn get_bpe_from_model(model: &str) -> Result<&'static CoreBPE> {
 ///
 /// Returns a `&'static CoreBPE` singleton. The singleton is initialized once and reused
 /// for all subsequent calls.
+///
+/// # Panics
+/// Panics if the embedded data for a recognized tokenizer cannot be initialized.
 ///
 /// # Arguments
 ///

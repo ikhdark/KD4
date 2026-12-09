@@ -530,6 +530,7 @@ pub struct ToolInvocation {
 pub struct McpToolOutput {
     result: CallToolResult,
     tool_input: JsonValue,
+    failure: Option<ToolFailure>,
     wall_time: Duration,
     supports_image_input: bool,
     original_image_detail_supported: bool,
@@ -546,6 +547,10 @@ struct McpToolOutputProjections {
 }
 
 impl ToolOutput for McpToolOutput {
+    fn tool_failure(&self) -> Option<ToolFailure> {
+        self.failure.clone()
+    }
+
     fn log_preview(&self) -> String {
         let payload = self.provider_payload();
         telemetry_preview_body(&payload.body).unwrap_or_else(|| {
@@ -591,10 +596,18 @@ impl ToolOutput for McpToolOutput {
     }
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        self.raw_json_projection().map_or_else(
+        let mut value = self.raw_json_projection().map_or_else(
             |err| JsonValue::String(format!("failed to serialize mcp result: {err}")),
             Clone::clone,
-        )
+        );
+        if let Some(failure) = &self.failure {
+            if let Some(fields) = value.as_object_mut() {
+                fields.insert("tool_failure".into(), serde_json::json!(failure));
+            } else {
+                return serde_json::json!({"output": value, "tool_failure": failure});
+            }
+        }
+        value
     }
 
     fn post_tool_use_input(&self, _payload: &ToolPayload) -> Option<JsonValue> {
@@ -733,9 +746,15 @@ impl McpToolOutput {
             supports_image_input,
             original_image_detail_supported,
             truncation_policy,
+            failure: None,
             projections: Arc::new(McpToolOutputProjections::default()),
             retained_payload: None,
         }
+    }
+
+    pub(crate) fn with_owner_failure(mut self, failure: Option<ToolFailure>) -> Self {
+        self.failure = failure;
+        self
     }
 
     fn raw_json_projection(&self) -> Result<&JsonValue, &str> {
@@ -1139,6 +1158,70 @@ impl ToolOutput for FunctionToolOutput {
 
     fn post_tool_use_response(&self, _call_id: &str, _payload: &ToolPayload) -> Option<JsonValue> {
         self.post_tool_use_response.clone()
+    }
+}
+
+/// Adds host-owned provenance without changing the produced content, model
+/// response, or canonical artifact for a failed function tool.
+pub(crate) struct FunctionToolFailureOutput {
+    pub(crate) output: FunctionToolOutput,
+    pub(crate) failure: ToolFailure,
+}
+
+impl ToolOutput for FunctionToolFailureOutput {
+    fn tool_failure(&self) -> Option<ToolFailure> {
+        Some(self.failure.clone())
+    }
+
+    fn log_preview(&self) -> String {
+        self.output.log_preview()
+    }
+
+    fn success_for_logging(&self) -> bool {
+        self.output.success_for_logging()
+    }
+
+    fn outcome_for_logging(&self) -> ToolOutputOutcome {
+        self.output.outcome_for_logging()
+    }
+
+    fn outcome_context(&self) -> ToolOutputOutcomeContext {
+        self.output.outcome_context()
+    }
+
+    fn sampling_request_signal(&self) -> Option<JsonValue> {
+        self.output.sampling_request_signal()
+    }
+
+    fn deterministic_continuation_receipts(&self) -> Vec<TurnTimingDeterministicContinuationReceipt> {
+        self.output.deterministic_continuation_receipts()
+    }
+
+    fn deterministic_continuation_owner_key(&self) -> Option<String> {
+        self.output.deterministic_continuation_owner_key()
+    }
+
+    fn projection_metadata(&self) -> Option<ToolOutputProjectionMetadata> {
+        self.output.projection_metadata()
+    }
+
+    fn canonical_result(&self, payload: &ToolPayload) -> Option<CanonicalToolResult> {
+        self.output.canonical_result(payload)
+    }
+
+    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
+        self.output.to_response_item(call_id, payload)
+    }
+
+    fn post_tool_use_response(&self, call_id: &str, payload: &ToolPayload) -> Option<JsonValue> {
+        self.output.post_tool_use_response(call_id, payload)
+    }
+
+    fn code_mode_result(&self, payload: &ToolPayload) -> JsonValue {
+        serde_json::json!({
+            "output": self.output.code_mode_result(payload),
+            "tool_failure": self.failure,
+        })
     }
 }
 

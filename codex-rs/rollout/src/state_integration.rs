@@ -798,10 +798,10 @@ async fn reconcile_rollout_from_file(
         // check the catalog again after extraction. Any uncertainty uses the
         // normal writer-fenced reconciliation, not a cached page result.
         already_current = source_version.2.is_some()
+            && ctx.get_thread(metadata.id).await.is_ok_and(|current| current.as_ref() == Some(expected))
             && metadata::rollout_source_version(rollout_path)
                 .await
-                .is_ok_and(|latest| latest == source_version)
-            && ctx.get_thread(metadata.id).await.is_ok_and(|current| current.as_ref() == Some(expected));
+                .is_ok_and(|latest| latest == source_version);
     }
     if let Some(observation) = observation.as_mut() {
         observation.already_current = already_current;
@@ -825,10 +825,13 @@ async fn reconcile_rollout_from_file(
             Some(true) | None => {}
         }
         SearchReconciliationObservation::advance(observation);
-        if let Err(err) = ctx
-            .reconcile_thread_metadata(&metadata, expected.as_ref(), &source_version)
-            .await
-        {
+        let reconciled = match metadata::prepare_request_source_fence(source_version).await {
+            Ok(source_fence) => ctx
+                .reconcile_thread_metadata(&metadata, expected.as_ref(), source_fence)
+                .await,
+            Err(error) => Err(error),
+        };
+        if let Err(err) = reconciled {
             warn!(
                 "state db reconcile_rollout upsert failed {}: {err}",
                 rollout_path.display()

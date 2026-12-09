@@ -7,6 +7,7 @@ extern "C" {
 
 #include <limits.h>
 #include <stdint.h>
+#include <string.h>
 
 #define U_EXPORT
 #define U_EXPORT2
@@ -14,11 +15,18 @@ extern "C" {
 #include "unicode/utf16.h"
 #include "portable/endian.h"
 
+// TSInput supplies byte buffers; their addresses need not be uint16_t-aligned.
+static inline uint16_t ts_utf16_load(const uint8_t *s, uint32_t i) {
+  uint16_t unit;
+  memcpy(&unit, s + i * 2, sizeof(unit));
+  return unit;
+}
+
 #define U16_NEXT_LE(s, i, length, c) UPRV_BLOCK_MACRO_BEGIN { \
-    (c)=le16toh((s)[(i)++]); \
+    (c)=le16toh(ts_utf16_load((s), (i)++)); \
     if(U16_IS_LEAD(c)) { \
         uint16_t __c2; \
-        if((i)!=(length) && U16_IS_TRAIL(__c2=le16toh((s)[(i)]))) { \
+        if((i)!=(length) && U16_IS_TRAIL(__c2=le16toh(ts_utf16_load((s), (i))))) { \
             ++(i); \
             (c)=U16_GET_SUPPLEMENTARY((c), __c2); \
         } \
@@ -26,10 +34,10 @@ extern "C" {
 } UPRV_BLOCK_MACRO_END
 
 #define U16_NEXT_BE(s, i, length, c) UPRV_BLOCK_MACRO_BEGIN { \
-    (c)=be16toh((s)[(i)++]); \
+    (c)=be16toh(ts_utf16_load((s), (i)++)); \
     if(U16_IS_LEAD(c)) { \
         uint16_t __c2; \
-        if((i)!=(length) && U16_IS_TRAIL(__c2=be16toh((s)[(i)]))) { \
+        if((i)!=(length) && U16_IS_TRAIL(__c2=be16toh(ts_utf16_load((s), (i))))) { \
             ++(i); \
             (c)=U16_GET_SUPPLEMENTARY((c), __c2); \
         } \
@@ -58,9 +66,8 @@ static inline uint32_t ts_decode_utf16_le(
     return length;
   }
   uint32_t i = 0;
-  // length is in bytes; U16_NEXT indexes into uint16_t*, so its length
-  // parameter must be in code units (length / 2), not bytes.
-  U16_NEXT_LE(((uint16_t *)string), i, length / 2, *code_point);
+  // U16_NEXT takes a count of UTF-16 code units, not bytes.
+  U16_NEXT_LE(string, i, length / 2, *code_point);
   return i * 2;
 }
 
@@ -74,9 +81,8 @@ static inline uint32_t ts_decode_utf16_be(
     return length;
   }
   uint32_t i = 0;
-  // length is in bytes; U16_NEXT indexes into uint16_t*, so its length
-  // parameter must be in code units (length / 2), not bytes.
-  U16_NEXT_BE(((uint16_t *)string), i, length / 2, *code_point);
+  // U16_NEXT takes a count of UTF-16 code units, not bytes.
+  U16_NEXT_BE(string, i, length / 2, *code_point);
   return i * 2;
 }
 

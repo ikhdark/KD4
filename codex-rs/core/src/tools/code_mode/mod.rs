@@ -413,17 +413,40 @@ impl CodeModeService {
         }
     }
 
+    fn packet_admission_refusal(
+        kind: &'static str,
+        message: &'static str,
+        budget: Option<(usize, usize, usize)>,
+    ) -> codex_protocol::tool_failure::ToolFailure {
+        use codex_protocol::tool_failure::{ToolDispatchState, ToolFailure, ToolFailureCode};
+        let mut failure = ToolFailure::no_effects(ToolFailureCode::Failed, message);
+        failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
+        failure.safe_next_actions = vec![message.to_string()];
+        failure.details = Some(match budget {
+            Some((used, requested, limit)) => serde_json::json!({
+                "kind": kind, "used": used, "requested": requested, "limit": limit,
+            }),
+            None => serde_json::json!({ "kind": kind }),
+        });
+        failure
+    }
+
     fn admit_packet_call(
         &self,
         cell_id: &CellId,
         identity_bytes: usize,
         recovery_arguments: Option<&JsonValue>,
-    ) -> Result<(usize, bool), &'static str> {
+    ) -> Result<(usize, bool), codex_protocol::tool_failure::ToolFailure> {
+        let cell_closed = || Self::packet_admission_refusal(
+            "cell_closed",
+            "Code Mode cell is closed; recover earlier operations through their owners. Do not replay the cell.",
+            None,
+        );
         let mut admission = self
             .packet_admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let packet = admission.cells.get(cell_id.as_str()).ok_or("code mode cell is closed")?;
+        let packet = admission.cells.get(cell_id.as_str()).ok_or_else(cell_closed)?;
         let mut recovery_only = false;
         if let Some(turn_id) = packet.turn_id.as_deref() {
             let same_turn = || admission.cells.values()
@@ -443,18 +466,27 @@ impl CodeModeService {
                     coverage.into_iter().any(|coverage| coverage.contains_byte_recovery(selectors))
                 });
                 if !recovery_only {
-                    return Err("Code Mode turn recovery capacity reached; this nested tool did not run. Use read_tool_output with the exact pending byte-recovery selectors before starting new work.");
+                    return Err(Self::packet_admission_refusal(
+                        "turn_recovery_capacity",
+                        "Code Mode turn recovery capacity reached; use read_tool_output with the exact pending byte-recovery selectors before starting new work.",
+                        Some((charges, 2, MAX_TURN_DELIVERY_OBLIGATIONS)),
+                    ));
                 }
             }
         }
-        let metrics = admission.cells.get_mut(cell_id.as_str()).ok_or("code mode cell is closed")?;
+        let metrics = admission.cells.get_mut(cell_id.as_str()).ok_or_else(cell_closed)?;
         // Each in-flight callback can produce at most one owner-drained
         // continuation, including arrivals that finish before the next yield.
         // Reserve headroom before dispatch; a recorded receipt is never dropped.
-        if metrics.pending_recovery_metadata.len().saturating_add(
+        let pending = metrics.pending_recovery_metadata.len().saturating_add(
             self.dispatch_broker.pending_continuation_count(cell_id),
-        ) >= delegate::MAX_PENDING_CONTINUATIONS_PER_CELL {
-            return Err("Code Mode continuation capacity reached; this nested tool did not run. Await started work and use yield_control() to deliver receipts before continuing unexecuted work.");
+        );
+        if pending >= delegate::MAX_PENDING_CONTINUATIONS_PER_CELL {
+            return Err(Self::packet_admission_refusal(
+                "cell_continuation_capacity",
+                "Code Mode continuation capacity reached; await started work and use yield_control() to deliver receipts before continuing unexecuted work.",
+                Some((pending, 1, delegate::MAX_PENDING_CONTINUATIONS_PER_CELL)),
+            ));
         }
         // Worst-case JSON escaping of identities plus the bounded preview or
         // artifact descriptor. Reservations include failed calls and pending
@@ -465,9 +497,11 @@ impl CodeModeService {
         let total = metrics.recovery_metadata_bytes.saturating_add(bytes);
         if total > MAX_PACKET_RECOVERY_METADATA_BYTES {
             metrics.delivery_blocked = true;
-            return Err(
-                "code mode recovery metadata capacity reached; this nested tool did not run. Await started work and use yield_control() to deliver retained receipts before continuing only unexecuted work; do not replay the cell",
-            );
+            return Err(Self::packet_admission_refusal(
+                "packet_recovery_metadata_capacity",
+                "Code Mode recovery metadata capacity reached; await started work and use yield_control() to deliver retained receipts before continuing only unexecuted work; do not replay the cell.",
+                Some((metrics.recovery_metadata_bytes, bytes, MAX_PACKET_RECOVERY_METADATA_BYTES)),
+            ));
         }
         let ordinal = metrics.next_nested_ordinal;
         metrics.next_nested_ordinal = metrics.next_nested_ordinal.saturating_add(1);
@@ -758,11 +792,14 @@ async fn call_nested_tool(
                 .saturating_add(runtime_tool_call_id.len()),
             recovery_arguments,
         )
-        .map_err(|message| FunctionCallError::structured(
-            codex_protocol::tool_failure::ToolFailure::no_effects(
-                codex_protocol::tool_failure::ToolFailureCode::Failed, message,
-            ),
-        ))?;
+        .map_err(|mut failure| {
+            if let Some(JsonValue::Object(details)) = failure.details.as_mut() {
+                details.insert("call_id".to_string(), serde_json::json!(&nested_call_id));
+                details.insert("cell_id".to_string(), serde_json::json!(cell_id.as_str()));
+                details.insert("runtime_tool_call_id".to_string(), serde_json::json!(&runtime_tool_call_id));
+            }
+            FunctionCallError::structured(failure)
+        })?;
     let dispatch_state = Arc::new(crate::tools::context::ToolDispatchState::new());
     exec.session
         .services

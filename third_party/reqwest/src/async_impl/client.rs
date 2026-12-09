@@ -179,19 +179,28 @@ where
     fn call(&mut self, req: http::Request<Body>) -> Self::Future {
         let cutoff = self
             .timeout
-            .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
-        ResponseHeadFuture {
-            inner: self.inner.call(req),
-            timeout: cutoff.map(tokio::time::sleep_until).map(Box::pin),
-        }
+            .map(|timeout| {
+                tokio::time::Instant::now()
+                    .checked_add(timeout)
+                    .ok_or(crate::error::ReadDeadlineUnrepresentable(timeout))
+            })
+            .transpose();
+        let (inner, timeout) = match cutoff {
+            Ok(cutoff) => (
+                Some(self.inner.call(req)),
+                Ok(cutoff.map(tokio::time::sleep_until).map(Box::pin)),
+            ),
+            Err(err) => (None, Err(err)),
+        };
+        ResponseHeadFuture { inner, timeout }
     }
 }
 
 pin_project! {
     struct ResponseHeadFuture<F> {
         #[pin]
-        inner: F,
-        timeout: Option<Pin<Box<Sleep>>>,
+        inner: Option<F>,
+        timeout: Result<Option<Pin<Box<Sleep>>>, crate::error::ReadDeadlineUnrepresentable>,
     }
 }
 
@@ -203,10 +212,20 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        if this.timeout.as_mut().is_some_and(|timer| timer.as_mut().poll(cx).is_ready()) {
-            return Poll::Ready(Err(crate::error::Error::request_timeout()));
+        match this.timeout {
+            Err(err) => {
+                return Poll::Ready(Err(crate::error::request(
+                    crate::error::ReadDeadlineUnrepresentable(err.0),
+                )));
+            }
+            Ok(Some(timer)) => {
+                if timer.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(crate::error::Error::request_timeout()));
+                }
+            }
+            Ok(None) => {}
         }
-        this.inner.poll(cx)
+        this.inner.as_pin_mut().expect("request was dispatched").poll(cx)
     }
 }
 
@@ -481,6 +500,13 @@ impl ClientBuilder {
         if let Some(err) = config.error {
             return Err(err);
         }
+        if let Some(timeout) = config.read_timeout {
+            if std::time::Instant::now().checked_add(timeout).is_none() {
+                return Err(crate::error::builder(crate::error::ReadDeadlineUnrepresentable(
+                    timeout,
+                )));
+            }
+        }
 
         #[cfg(feature = "http2")]
         if config.http2_max_frame_size.is_some_and(|size| !(16_384..=16_777_215).contains(&size)) {
@@ -619,6 +645,16 @@ impl ClientBuilder {
                         || !matches!(http_version_pref, HttpVersionPref::All | HttpVersionPref::Http3)
                     {
                         return Ok(None);
+                    }
+
+                    if config.pool_max_idle_per_host != 0 && config.pool_max_idle_origins != 0 {
+                        if let Some(timeout) = config.pool_idle_timeout {
+                            if std::time::Instant::now().checked_add(timeout).is_none() {
+                                return Err(error::builder(format!(
+                                    "HTTP/3 pool idle timeout {timeout:?} has no representable deadline"
+                                )));
+                            }
+                        }
                     }
 
                     let mut transport_config = TransportConfig::default();
@@ -1653,7 +1689,8 @@ impl ClientBuilder {
     /// each transport attempt, including connecting and uploading. After the
     /// headers arrive it limits the time spent waiting for the next body frame,
     /// not time spent consuming it. Use [`ClientBuilder::timeout`] to limit the
-    /// total duration, including redirects and retries.
+    /// total duration, including redirects and retries. Client construction
+    /// rejects values that cannot form a deadline.
     ///
     /// Default is no timeout.
     pub fn read_timeout(mut self, timeout: Duration) -> ClientBuilder {
@@ -1695,7 +1732,8 @@ impl ClientBuilder {
     /// For HTTP/2 over TCP, age is measured from the last pool checkout, not
     /// from when all streams finish. Expiration prevents future reuse without
     /// interrupting existing streams. HTTP/3 tracks active requests and responses
-    /// separately.
+    /// separately. For an enabled HTTP/3 pool, construction rejects values
+    /// that cannot form an idle deadline.
     ///
     /// Pass `None` to disable timeout.
     ///

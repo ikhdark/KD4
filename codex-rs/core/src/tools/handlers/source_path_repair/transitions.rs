@@ -188,6 +188,33 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
     Ok(impact)
 }
 
+/// A restored operation must also preserve the fallback lexical census and
+/// default declarations. Strict binding comparison is required for files
+/// that originally incurred a native Rust interface obligation.
+pub(super) fn no_net_declaration_change(
+    root: &Path,
+    path: &str,
+    before: &str,
+    current: &str,
+    deadline: Instant,
+    rust_consumer: bool,
+) -> bool {
+    if before == current {
+        return true;
+    }
+    if rust_consumer && !super::rust_interfaces::restored(before, current, deadline) {
+        return false;
+    }
+    let mut impact = Impact {
+        transitions: Vec::new(),
+        projected: BTreeMap::new(),
+        diagnostics: Vec::new(),
+        rust_consumers: BTreeSet::new(),
+    };
+    declaration_changes(root, path, before, current, deadline, false, &mut impact);
+    impact.diagnostics.is_empty() && impact.transitions.is_empty()
+}
+
 fn declaration_changes(
     root: &Path,
     path: &str,

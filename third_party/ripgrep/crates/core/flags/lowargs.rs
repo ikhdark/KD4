@@ -34,6 +34,8 @@ pub(crate) struct LowArgs {
     // Essential arguments.
     pub(crate) special: Option<SpecialMode>,
     pub(crate) mode: Mode,
+    pub(crate) json: bool,
+    json_conflict: Option<&'static str>,
     pub(crate) inputs: Vec<InputSource>,
     pub(crate) patterns: Vec<PatternSource>,
     // Everything else, sorted lexicographically.
@@ -56,12 +58,12 @@ pub(crate) struct LowArgs {
     pub(crate) fixed_strings: bool,
     pub(crate) follow: bool,
     pub(crate) glob_case_insensitive: bool,
-    pub(crate) globs: Vec<String>,
+    pub(crate) globs: Vec<GlobPattern>,
     pub(crate) heading: Option<bool>,
     pub(crate) hidden: bool,
     pub(crate) hostname_bin: Option<PathBuf>,
     pub(crate) hyperlink_format: HyperlinkFormat,
-    pub(crate) iglobs: Vec<String>,
+    pub(crate) hyperlink_host: bool,
     pub(crate) ignore_file: Vec<PathBuf>,
     pub(crate) ignore_file_case_insensitive: bool,
     pub(crate) include_zero: bool,
@@ -102,12 +104,44 @@ pub(crate) struct LowArgs {
     pub(crate) sort: Option<SortMode>,
     pub(crate) stats: bool,
     pub(crate) stop_on_nonmatch: bool,
+    // None is unspecified; Some(0) explicitly requests automatic sizing.
     pub(crate) threads: Option<usize>,
     pub(crate) trim: bool,
     pub(crate) type_changes: Vec<TypeChange>,
     pub(crate) unrestricted: usize,
     pub(crate) vimgrep: bool,
     pub(crate) with_filename: Option<bool>,
+}
+
+impl LowArgs {
+    /// Record documented JSON conflicts independently of mode precedence.
+    pub(crate) fn update_mode(&mut self, mode: Mode) {
+        self.mode.update(mode);
+        let flag = match mode {
+            Mode::Files => "--files",
+            Mode::Search(SearchMode::FilesWithMatches) => "--files-with-matches",
+            Mode::Search(SearchMode::FilesWithoutMatch) => "--files-without-match",
+            Mode::Search(SearchMode::Count) => "--count",
+            Mode::Search(SearchMode::CountMatches) => "--count-matches",
+            _ => return,
+        };
+        self.json_conflict = Some(flag);
+    }
+
+    /// Check conflicts only after CLI/config parsing and special-mode exits.
+    pub(crate) fn validate_mode(&self) -> anyhow::Result<()> {
+        if let (true, Some(flag)) = (self.json, self.json_conflict) {
+            anyhow::bail!("--json cannot be used with {flag}");
+        }
+        Ok(())
+    }
+}
+
+/// A glob, with the case sensitivity requested at its position in the CLI.
+#[derive(Debug)]
+pub(crate) struct GlobPattern {
+    pub(crate) pattern: String,
+    pub(crate) case_insensitive: bool,
 }
 
 /// A "special" mode that supersedes everything else.
@@ -182,7 +216,7 @@ impl Mode {
                 // Once we're in a non-search mode, other non-search modes
                 // can override it. But search modes cannot. So for example,
                 // `--files -l` will still be Mode::Files.
-                if !matches!(*self, Mode::Search(_)) {
+                if !matches!(new, Mode::Search(_)) {
                     *self = new;
                 }
             }
@@ -678,13 +712,15 @@ impl std::fmt::Display for InputSource {
         } else {
             match self {
                 InputSource::PositionalArgument(osarg) => {
-                    write!(f, "{}", osarg.to_string_lossy())
+                    write!(
+                        f,
+                        "{}",
+                        crate::messages::stderr_path(Path::new(osarg)).display()
+                    )
                 }
-                InputSource::LineTerminated(path) => {
-                    write!(f, "{}", path.display())
-                }
-                InputSource::NulTerminated(path) => {
-                    write!(f, "{}", path.display())
+                InputSource::LineTerminated(path)
+                | InputSource::NulTerminated(path) => {
+                    write!(f, "{}", crate::messages::stderr_path(path).display())
                 }
             }
         }
@@ -723,43 +759,6 @@ pub(crate) enum SortModeKind {
     LastAccessed,
     /// Sort by creation time.
     Created,
-}
-
-impl SortMode {
-    /// Checks whether the selected sort mode is supported. If it isn't, an
-    /// error (hopefully explaining why) is returned.
-    pub(crate) fn supported(&self) -> anyhow::Result<()> {
-        match self.kind {
-            SortModeKind::Path => Ok(()),
-            SortModeKind::LastModified => {
-                let md = std::env::current_exe()
-                    .and_then(|p| p.metadata())
-                    .and_then(|md| md.modified());
-                let Err(err) = md else { return Ok(()) };
-                anyhow::bail!(
-                    "sorting by last modified isn't supported: {err}"
-                );
-            }
-            SortModeKind::LastAccessed => {
-                let md = std::env::current_exe()
-                    .and_then(|p| p.metadata())
-                    .and_then(|md| md.accessed());
-                let Err(err) = md else { return Ok(()) };
-                anyhow::bail!(
-                    "sorting by last accessed isn't supported: {err}"
-                );
-            }
-            SortModeKind::Created => {
-                let md = std::env::current_exe()
-                    .and_then(|p| p.metadata())
-                    .and_then(|md| md.created());
-                let Err(err) = md else { return Ok(()) };
-                anyhow::bail!(
-                    "sorting by creation time isn't supported: {err}"
-                );
-            }
-        }
-    }
 }
 
 /// A single instance of either a change or a selection of one ripgrep's

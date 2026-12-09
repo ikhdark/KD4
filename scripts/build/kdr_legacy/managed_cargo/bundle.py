@@ -1247,6 +1247,10 @@ def find_reusable_bundle(
         newest, recovered_scans = _recover_managed_bundle(wanted, legacy, decisions)
         scanned += recovered_scans
     if newest is not None:
+        if source_tree_manifest(repo_root, materialize_internal_file_links=True) != source.summary():
+            _reuse_decision(decisions, "source_handoff", "mismatch", candidate=newest[0],
+                            expected=source.summary()["sha256"], observed="checkout changed during lookup")
+            return None, scanned
         _require_same_cargo_configuration(
             repo_root, command, env, config_snapshot, phase="during frozen-bundle lookup; reuse refused",
         )

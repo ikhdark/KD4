@@ -118,13 +118,7 @@ impl HiArgs {
         // Callers should not be trying to convert low-level arguments when
         // a short-circuiting special mode is present.
         assert_eq!(None, low.special, "special mode demands short-circuiting");
-        // If the sorting mode isn't supported, then we bail loudly. I'm not
-        // sure if this is the right thing to do. We could silently "not sort"
-        // as well. If we wanted to go that route, then we could just set
-        // `low.sort = None` if `supported()` returns an error.
-        if let Some(ref sort) = low.sort {
-            sort.supported()?;
-        }
+        low.validate_mode()?;
 
         // We modify the mode in-place on `low` so that subsequent conversions
         // see the correct mode.
@@ -149,7 +143,6 @@ impl HiArgs {
 
         let binary = BinaryDetection::from_low_args(&state, &low);
         let colors = take_color_specs(&mut state, &mut low);
-        let hyperlink_config = take_hyperlink_config(&mut state, &mut low)?;
         let stats = stats(&low);
         let types = types(&low)?;
         let globs = globs(&state, &low)?;
@@ -159,7 +152,7 @@ impl HiArgs {
             ColorChoice::Auto if !state.is_terminal_stdout => {
                 ColorChoice::Never
             }
-            _ => low.color,
+            _ => std::mem::take(&mut low.color),
         };
         let column = low.column.unwrap_or(low.vimgrep);
         let heading = match low.heading {
@@ -169,14 +162,24 @@ impl HiArgs {
         };
         let path_terminator = if low.null { Some(b'\x00') } else { None };
         let quit_after_match = stats.is_none() && low.quiet;
-        let env_threads =
-            if low.threads.is_none() { threads_from_env()? } else { None };
-        let threads = if low.sort.is_some() || paths.is_one_file {
+        let force_one_thread = low.sort.is_some()
+            || paths.is_one_file
+            || (matches!(low.mode, Mode::Search(_))
+                && matches!(low.buffer, BufferMode::Line));
+        let threads = if force_one_thread {
             1
         } else if let Some(threads) = low.threads {
-            log::trace!("using thread count {threads} from CLI");
-            threads
-        } else if let Some(threads) = env_threads {
+            if threads == 0 {
+                let threads = default_thread_count();
+                log::trace!(
+                    "using automatic thread count {threads} from CLI/config",
+                );
+                threads
+            } else {
+                log::trace!("using thread count {threads} from CLI/config");
+                threads
+            }
+        } else if let Some(threads) = threads_from_env()? {
             log::trace!(
                 "using thread count {threads} from \
                  RIPGREP_THREADS environment variable",
@@ -193,6 +196,8 @@ impl HiArgs {
         let with_filename = low
             .with_filename
             .unwrap_or_else(|| low.vimgrep || !paths.is_one_file);
+        let hyperlink_config =
+            take_hyperlink_config(&mut low, &color, with_filename);
 
         let file_separator = match low.mode {
             Mode::Search(SearchMode::Standard) => {
@@ -522,6 +527,12 @@ impl HiArgs {
         if !self.binary.is_none() {
             builder.ban_byte(Some(b'\x00'));
         }
+        if self.patterns.patterns.is_empty() {
+            // grep-regex's case-folding path parses the joined patterns, so
+            // an empty list would become a regex that matches the empty
+            // string. The case-sensitive path builds a no-match HIR instead.
+            builder.case_insensitive(false).case_smart(false);
+        }
         let m = match builder.build_many(&self.patterns.patterns) {
             Ok(m) => m,
             Err(err) => {
@@ -531,19 +542,23 @@ impl HiArgs {
         Ok(PatternMatcher::RustRegex(m))
     }
 
-    /// Returns true if some non-zero number of matches is believed to be
-    /// possible.
-    ///
-    /// When this returns false, it is impossible for ripgrep to ever report
-    /// a match.
+    /// Returns true if searching can produce a match or required output.
     pub(crate) fn matches_possible(&self) -> bool {
-        if self.patterns.patterns.is_empty() && !self.invert_match {
-            return false;
-        }
         if self.max_count == Some(0) {
             return false;
         }
-        true
+        if !self.patterns.patterns.is_empty() || self.invert_match {
+            return true;
+        }
+        match self.mode {
+            Mode::Search(SearchMode::FilesWithoutMatch | SearchMode::JSON) => {
+                true
+            }
+            Mode::Search(SearchMode::Count | SearchMode::CountMatches) => {
+                self.include_zero && !self.quiet
+            }
+            _ => false,
+        }
     }
 
     /// Returns the "mode" that ripgrep should operate in.
@@ -795,7 +810,19 @@ impl HiArgs {
             get: impl Fn(&Metadata) -> io::Result<SystemTime>,
         ) -> impl Iterator<Item = (Haystack, Option<SystemTime>)> {
             haystacks.map(move |s| {
-                let time = s.path().metadata().and_then(|m| get(&m)).ok();
+                if s.is_stdin() {
+                    return (s, None);
+                }
+                let time = match s.path().metadata().and_then(|m| get(&m)) {
+                    Ok(time) => Some(time),
+                    Err(err) => {
+                        err_message!(
+                            "{}: could not read timestamp: {err}",
+                            crate::messages::stderr_path(s.path()).display(),
+                        );
+                        None
+                    }
+                };
                 (s, time)
             })
         }
@@ -895,6 +922,9 @@ impl HiArgs {
     /// the unnecessary overhead of synchronization.
     pub(crate) fn walk_builder(&self) -> anyhow::Result<ignore::WalkBuilder> {
         let mut builder = ignore::WalkBuilder::new(&self.paths.paths[0]);
+        builder
+            .current_dir(&self.cwd)
+            .ignore_case_insensitive(self.ignore_file_case_insensitive);
         for path in self.paths.paths.iter().skip(1) {
             builder.add(path);
         }
@@ -920,9 +950,7 @@ impl HiArgs {
             .git_global(!self.no_ignore_vcs && !self.no_ignore_global)
             .git_ignore(!self.no_ignore_vcs)
             .git_exclude(!self.no_ignore_vcs && !self.no_ignore_exclude)
-            .require_git(!self.no_require_git)
-            .ignore_case_insensitive(self.ignore_file_case_insensitive)
-            .current_dir(&self.cwd);
+            .require_git(!self.no_require_git);
         if !self.no_ignore_dot {
             builder.add_custom_ignore_filename(".rgignore");
         }
@@ -973,7 +1001,10 @@ impl State {
         use std::io::IsTerminal;
 
         let cwd = current_dir()?;
-        log::debug!("read CWD from environment: {}", cwd.display());
+        log::debug!(
+            "read CWD from environment: {}",
+            crate::messages::stderr_path(&cwd).display(),
+        );
         Ok(State {
             is_terminal_stdout: std::io::stdout().is_terminal(),
             stdin_consumed: false,
@@ -1067,7 +1098,23 @@ impl Patterns {
                         }
                         state.stdin_consumed = true;
                     } else {
-                        for pat in grep::cli::patterns_from_path(&path)? {
+                        // Keep error paths separate from opening the file so
+                        // only diagnostics receive the terminal-safe spelling.
+                        let diagnostic_path = crate::messages::stderr_path(&path);
+                        let file = std::fs::File::open(&path).map_err(|err| {
+                            std::io::Error::other(format!(
+                                "{}: {err}",
+                                diagnostic_path.display(),
+                            ))
+                        })?;
+                        let patterns = grep::cli::patterns_from_reader(file)
+                            .map_err(|err| {
+                                std::io::Error::other(format!(
+                                    "{}:{err}",
+                                    diagnostic_path.display(),
+                                ))
+                            })?;
+                        for pat in patterns {
                             add(pat);
                         }
                     }
@@ -1389,21 +1436,17 @@ fn globs(
     state: &State,
     low: &LowArgs,
 ) -> anyhow::Result<ignore::overrides::Override> {
-    if low.globs.is_empty() && low.iglobs.is_empty() {
+    if low.globs.is_empty() {
         return Ok(ignore::overrides::Override::empty());
     }
     let mut builder = ignore::overrides::OverrideBuilder::new(&state.cwd);
-    // Make all globs case insensitive with --glob-case-insensitive.
-    if low.glob_case_insensitive {
-        builder.case_insensitive(true).unwrap();
-    }
+    // Case sensitivity applies to each subsequent rule, not to the whole
+    // matcher. Feed rules in their original config/CLI order.
     for glob in low.globs.iter() {
-        builder.add(glob)?;
-    }
-    // This only enables case insensitivity for subsequent globs.
-    builder.case_insensitive(true).unwrap();
-    for glob in low.iglobs.iter() {
-        builder.add(&glob)?;
+        builder.case_insensitive(
+            low.glob_case_insensitive || glob.case_insensitive,
+        )?;
+        builder.add(&glob.pattern)?;
     }
     Ok(builder.build()?)
 }
@@ -1426,7 +1469,11 @@ fn preprocessor_globs(
 /// Determines whether stats should be tracked for this search. If so, a stats
 /// object is returned.
 fn stats(low: &LowArgs) -> Option<grep::printer::Stats> {
-    if !matches!(low.mode, Mode::Search(_)) {
+    if !matches!(
+        low.mode,
+        Mode::Search(SearchMode::Standard | SearchMode::Count
+            | SearchMode::CountMatches | SearchMode::JSON)
+    ) {
         return None;
     }
     if low.stats || matches!(low.mode, Mode::Search(SearchMode::JSON)) {
@@ -1448,13 +1495,37 @@ fn take_color_specs(_: &mut State, low: &mut LowArgs) -> ColorSpecs {
 /// Pulls out the necessary info from the low arguments to build a full
 /// hyperlink configuration.
 fn take_hyperlink_config(
-    _: &mut State,
     low: &mut LowArgs,
-) -> anyhow::Result<grep::printer::HyperlinkConfig> {
+    color: &ColorChoice,
+    with_filename: bool,
+) -> grep::printer::HyperlinkConfig {
+    let fmt = std::mem::take(&mut low.hyperlink_format);
+    let active_mode = match low.mode {
+        Mode::Files
+        | Mode::Search(
+            SearchMode::Standard | SearchMode::FilesWithMatches
+            | SearchMode::FilesWithoutMatch,
+        ) => true,
+        Mode::Search(SearchMode::Count | SearchMode::CountMatches) => {
+            with_filename
+        }
+        _ => false,
+    };
     let mut env = grep::printer::HyperlinkEnvironment::new();
-    if let Some(hostname) = hostname(low.hostname_bin.as_deref()) {
-        log::debug!("found hostname for hyperlink configuration: {hostname}");
-        env.host(Some(hostname));
+    if fmt.is_empty()
+        || low.quiet
+        || !active_mode
+        || *color == ColorChoice::Never
+    {
+        return grep::printer::HyperlinkConfig::new(env, fmt);
+    }
+    if low.hyperlink_host {
+        if let Some(hostname) = hostname(low.hostname_bin.as_deref()) {
+            log::debug!(
+                "found hostname for hyperlink configuration: {hostname:?}",
+            );
+            env.host(Some(hostname));
+        }
     }
     if let Some(wsl_prefix) = wsl_prefix() {
         log::debug!(
@@ -1462,9 +1533,8 @@ fn take_hyperlink_config(
         );
         env.wsl_prefix(Some(wsl_prefix));
     }
-    let fmt = std::mem::take(&mut low.hyperlink_format);
     log::debug!("hyperlink format: {:?}", fmt.to_string());
-    Ok(grep::printer::HyperlinkConfig::new(env, fmt))
+    grep::printer::HyperlinkConfig::new(env, fmt)
 }
 
 /// Attempts to discover the current working directory.
@@ -1506,8 +1576,9 @@ fn hostname(bin: Option<&Path>) -> Option<String> {
         Ok(bin) => bin,
         Err(err) => {
             log::debug!(
-                "failed to run command '{bin:?}' to get hostname \
+                "failed to run command '{:?}' to get hostname \
                  (falling back to platform hostname): {err}",
+                crate::messages::stderr_path(bin),
             );
             return platform_hostname();
         }
@@ -1518,8 +1589,9 @@ fn hostname(bin: Option<&Path>) -> Option<String> {
         Ok(rdr) => rdr,
         Err(err) => {
             log::debug!(
-                "failed to spawn command '{bin:?}' to get \
+                "failed to spawn command '{:?}' to get \
                  hostname (falling back to platform hostname): {err}",
+                crate::messages::stderr_path(&bin),
             );
             return platform_hostname();
         }
@@ -1528,8 +1600,9 @@ fn hostname(bin: Option<&Path>) -> Option<String> {
         Ok(out) => out,
         Err(err) => {
             log::debug!(
-                "failed to read output from command '{bin:?}' to get \
+                "failed to read output from command '{:?}' to get \
                  hostname (falling back to platform hostname): {err}",
+                crate::messages::stderr_path(&bin),
             );
             return platform_hostname();
         }
@@ -1537,9 +1610,10 @@ fn hostname(bin: Option<&Path>) -> Option<String> {
     let hostname = out.trim();
     if hostname.is_empty() {
         log::debug!(
-            "output from command '{bin:?}' is empty after trimming \
+            "output from command '{:?}' is empty after trimming \
              leading and trailing whitespace (falling back to \
              platform hostname)",
+            crate::messages::stderr_path(&bin),
         );
         return platform_hostname();
     }

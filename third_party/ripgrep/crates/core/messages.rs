@@ -48,25 +48,9 @@ macro_rules! eprintln_locked {
             // which accesses the same stdout lock when writing lines.
             let stdout = std::io::stdout().lock();
             let mut stderr = std::io::stderr().lock();
-            // We specifically ignore any errors here. One plausible error we
-            // can get in some cases is a broken pipe error. And when that
-            // occurs, we should exit gracefully. Otherwise, just abort with
-            // an error code because there isn't much else we can do.
-            //
-            // See: https://github.com/BurntSushi/ripgrep/issues/1966
-            if let Err(err) = write!(stderr, "rg: ") {
-                if err.kind() == std::io::ErrorKind::BrokenPipe {
-                    std::process::exit(0);
-                } else {
-                    std::process::exit(2);
-                }
-            }
-            if let Err(err) = writeln!(stderr, $($tt)*) {
-                if err.kind() == std::io::ErrorKind::BrokenPipe {
-                    std::process::exit(0);
-                } else {
-                    std::process::exit(2);
-                }
+            // Losing the diagnostic sink must not change search status.
+            if write!(stderr, "rg: ").is_ok() {
+                let _ = writeln!(stderr, $($tt)*);
             }
             drop(stdout);
         }

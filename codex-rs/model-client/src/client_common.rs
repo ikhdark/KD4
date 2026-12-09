@@ -183,8 +183,13 @@ pub struct Prompt {
     pub output_schema_strict: bool,
 
     /// Longest provider silence tolerated while waiting for response progress.
+    /// Does not change HTTP header or WebSocket send timeouts.
     /// `None` keeps the provider's stream idle timeout. Never serialized.
     pub stream_progress_timeout: Option<Duration>,
+
+    /// HTTP Responses header allowance, independent of response progress silence.
+    /// `None` keeps the provider default. Never serialized.
+    pub http_response_header_timeout: Option<Duration>,
 }
 
 impl Default for Prompt {
@@ -211,6 +216,7 @@ impl Default for Prompt {
             output_schema: None,
             output_schema_strict: true,
             stream_progress_timeout: None,
+            http_response_header_timeout: None,
         }
     }
 }
@@ -317,6 +323,14 @@ impl Prompt {
         self.calibration_basis_for_view(input.into(), input_start)
     }
 
+    pub(crate) fn responses_tool_choice(&self) -> &'static str {
+        if self.tool_calls_disabled && !self.tool_ban_local_only {
+            "none"
+        } else {
+            "auto"
+        }
+    }
+
     fn calibration_basis_for_view(
         &self,
         input: ResponsesInput,
@@ -343,6 +357,7 @@ impl Prompt {
             tools: self.tools.digest(),
             base_instructions: Arc::clone(&self.base_instructions),
             output_schema_wire,
+            tool_choice: self.responses_tool_choice(),
             strict: self.output_schema_strict,
         }
     }
@@ -646,6 +661,7 @@ pub struct PromptCalibrationBasis {
     tools: [u8; 32],
     base_instructions: Arc<str>,
     output_schema_wire: CalibrationSchemaWire,
+    tool_choice: &'static str,
     strict: bool,
 }
 
@@ -661,7 +677,12 @@ impl PromptCalibrationBasis {
         let schema_matches = (observe || (tools_match && instructions_match))
             && self.output_schema_wire.matches(&previous.output_schema_wire);
         let strict_matches = self.strict == previous.strict;
-        let settings_match = tools_match && instructions_match && schema_matches && strict_matches;
+        let tool_choice_matches = self.tool_choice == previous.tool_choice;
+        let settings_match = tools_match
+            && instructions_match
+            && schema_matches
+            && strict_matches
+            && tool_choice_matches;
         let previous_len = previous.input.len() - previous.input_start;
         let prefix_matches = (observe || settings_match)
             && self.input.len() - self.input_start >= previous_len
@@ -674,6 +695,7 @@ impl PromptCalibrationBasis {
                 "phase": "calibration_extension", "tools": tools_match,
                 "instructions": instructions_match,
                 "schema": schema_matches, "strict": strict_matches,
+                "tool_choice": tool_choice_matches,
                 "prefix": prefix_matches,
                 "input_items": self.input.len() - self.input_start,
                 "previous_items": previous.input.len() - previous.input_start,

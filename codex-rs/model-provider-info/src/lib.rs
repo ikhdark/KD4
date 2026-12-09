@@ -9,6 +9,8 @@ use codex_api::Provider as ApiProvider;
 use codex_api::RetryConfig as ApiRetryConfig;
 use codex_api::is_azure_responses_provider;
 use codex_protocol::auth::AuthMode;
+use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
+use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::config_types::ModelProviderAuthInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::EnvVarError;
@@ -493,6 +495,28 @@ impl ModelProviderInfo {
 
     pub fn is_openai(&self) -> bool {
         self.kind == ProviderKind::OpenAi
+    }
+
+    pub fn is_public_openai_responses(&self, base_url: &str) -> bool {
+        self.is_openai() && base_url.trim_end_matches('/') == "https://api.openai.com/v1"
+    }
+
+    /// Project the selected preference without promoting the catalog default.
+    pub fn responses_service_tier(
+        &self,
+        base_url: &str,
+        model: &ModelInfo,
+        selected: Option<String>,
+    ) -> Option<String> {
+        // Other Responses implementations may not implement explicit Standard.
+        // A named capability in their own catalog can establish that support.
+        let selected = selected.filter(|tier| {
+            tier != SERVICE_TIER_DEFAULT_REQUEST_VALUE
+                || self.is_public_openai_responses(base_url)
+                || (self.is_openai() && base_url.trim_end_matches('/') == CHATGPT_CODEX_BASE_URL)
+                || model.supports_service_tier(tier)
+        });
+        model.service_tier_for_request(selected)
     }
 
     pub fn uses_openai_actor_authorization(&self) -> bool {

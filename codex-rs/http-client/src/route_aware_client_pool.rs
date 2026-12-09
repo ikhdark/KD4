@@ -492,7 +492,7 @@ impl RouteAwareRequestBuilder {
     }
 
     pub async fn send(self) -> Result<reqwest::Response, RouteAwareRequestError> {
-        let result = self.send_tracking_initial_connect(&mut false).await;
+        let result = self.send_tracking_initial_connect(None, &mut false).await;
         if result.is_ok() {
             crate::transport::record_headers_received();
         }
@@ -501,6 +501,7 @@ impl RouteAwareRequestBuilder {
 
     pub(crate) async fn send_tracking_initial_connect(
         self,
+        header_deadline: Option<Instant>,
         initial_request_not_sent: &mut bool,
     ) -> Result<reqwest::Response, RouteAwareRequestError> {
         self.pool
@@ -508,6 +509,7 @@ impl RouteAwareRequestBuilder {
                 self.request?,
                 self.redirect_filter,
                 self.deadline,
+                header_deadline,
                 initial_request_not_sent,
             )
             .await
@@ -726,6 +728,7 @@ impl RouteAwareClientPool {
         mut request: reqwest::Request,
         redirect_filter: Option<RedirectFilter>,
         absolute_deadline: Option<Instant>,
+        header_deadline: Option<Instant>,
         initial_request_not_sent: &mut bool,
     ) -> Result<reqwest::Response, RouteAwareRequestError> {
         let request_method = request.method().clone();
@@ -741,19 +744,22 @@ impl RouteAwareClientPool {
             .into_iter()
             .chain(absolute_deadline)
             .min();
+        // The header budget bounds route preparation without shortening the
+        // request/body deadline set on the concrete reqwest operation.
+        let preparation_deadline = timeout_deadline.into_iter().chain(header_deadline).min();
         let mut redirects = 0;
         let mut refreshed_failed_route = false;
         let mut refreshed_route = None;
         let mut previous_route = None;
         loop {
-            check_deadline(timeout_deadline)?;
+            check_deadline(preparation_deadline)?;
             let current_url = request.url().clone();
             validate_request_url(&current_url)?;
             let (current_route, decision) = match refreshed_route.take() {
                 Some(fresh) => fresh,
-                None => self.resolve_route(current_url.as_str(), timeout_deadline, None).await?,
+                None => self.resolve_route(current_url.as_str(), preparation_deadline, None).await?,
             };
-            let client = self.client_for_route(&current_route, timeout_deadline).await?;
+            let client = self.client_for_route(&current_route, preparation_deadline).await?;
             if previous_route
                 .as_ref()
                 .is_some_and(|previous_route| previous_route != &current_route)
@@ -766,6 +772,7 @@ impl RouteAwareClientPool {
             let route_replay = (!refreshed_failed_route).then(|| request.try_clone()).flatten();
             // Only final headers are recorded by the owning transport boundary.
             // Every concrete physical attempt is admitted after preparation.
+            check_deadline(preparation_deadline)?;
             let response = client.execute_without_request_logging(request, timeout_deadline)
                 .await;
             let response = match response {
@@ -786,7 +793,7 @@ impl RouteAwareClientPool {
                         if let Some(replay) = route_replay {
                             let fresh = self.resolve_route(
                                 current_url.as_str(),
-                                timeout_deadline,
+                                preparation_deadline,
                                 decision,
                             ).await?;
                             if fresh.0 != current_route {

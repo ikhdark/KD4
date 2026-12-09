@@ -286,29 +286,43 @@ impl CodeModeService {
             return Err(refusal);
         }
         let retained_answers = &mut admission.retained_answers;
-        let Some(retained) = retained_answers.remove(&turn.sub_id).filter(|_| {
-            delivery
-                .as_ref()
-                .is_err_and(|refusal| refusal["category"] == "empty_output")
-        }) else {
-            return delivery.map(Some);
+        let mut refusal = match delivery {
+            Ok(delivery) => {
+                retained_answers.remove(&turn.sub_id);
+                return Ok(Some(delivery));
+            }
+            Err(refusal) => refusal,
         };
-        // The retry printed nothing: deliver the answer kept at the refusal,
-        // unless new input or a new output schema may have outdated it.
+        let Some(retained) = retained_answers.get(&turn.sub_id) else {
+            return Err(refusal);
+        };
+
+        let empty_retry = refusal["category"] == "empty_output";
+        // A retained answer is usable only while the input and schema it
+        // was validated against are still current, regardless of retry output.
         if retained.schema != intent.schema || retained.input_activity.has_changed().unwrap_or(true)
         {
-            return Err(serde_json::json!({"category":"retained_answer_stale",
-                "reason":"input or the output schema changed after the refusal; print the answer"}));
+            retained_answers.remove(&turn.sub_id);
+            return if empty_retry {
+                Err(serde_json::json!({"category":"retained_answer_stale",
+                    "reason":"input or the output schema changed after the refusal; print the answer"}))
+            } else {
+                Err(refusal)
+            };
+        }
+        if !empty_retry {
+            // Refuse invalid replacement output without consuming the prior answer.
+            refusal["retained_answer"] = "kept".into();
+            return Err(refusal);
         }
         let required_tokens = retained.delivery.text_tokens;
         if required_tokens > limit {
             // A smaller retry budget does not invalidate an otherwise fresh
             // answer. Keep it for another empty retry with an adequate budget.
-            retained_answers.insert(turn.sub_id.clone(), retained);
             return Err(serde_json::json!({"category":"output_budget", "limit":limit,
                 "required_tokens":required_tokens, "retained_answer":"kept"}));
         }
-        Ok(Some(retained.delivery))
+        Ok(retained_answers.remove(&turn.sub_id).map(|retained| retained.delivery))
     }
 
     pub(super) fn record_delivery_evidence(

@@ -217,10 +217,15 @@ struct PreparedHistoryProjection {
     stable_context_manifest: StableContextManifest,
     prompt_provenance: PromptProvenanceSidecar,
     fingerprint: Option<PreparedHistoryFingerprint>,
+    omitted_restored_user_images: bool,
     policy: PreparedHistoryPolicy,
 }
 
 impl PreparedPromptInput {
+    pub fn omitted_restored_user_images(&self) -> bool {
+        self.projection.omitted_restored_user_images
+    }
+
     pub fn history_extent(&self) -> SamplingHistoryExtent {
         self.history_extent
     }
@@ -779,9 +784,9 @@ impl ContextManager {
     }
 
     /// Returns the history prepared for sending to the model. This applies a proper
-    /// normalization and drops un-suited items. Images are not stripped here:
-    /// when `input_modalities` lacks `InputModality::Image`, turn admission and
-    /// request build reject a prompt that still carries required images.
+    /// normalization and drops un-suited items. A text-only projection replaces
+    /// optional restored user images with notices; required images still reach
+    /// modality admission unchanged.
     pub fn for_prompt(self, input_modalities: &[InputModality]) -> Vec<ResponseItem> {
         self.prepare_for_prompt(input_modalities).items().to_vec()
     }
@@ -881,6 +886,8 @@ impl ContextManager {
         }
         let repaired_pairing = self.normalize_history();
         let mut normalized_items = Arc::unwrap_or_clone(self.items);
+        let omitted_restored_user_images = !policy.supports_images
+            && project_restored_user_images(&mut normalized_items);
         if stable_context_target == StableContextTarget::Sampling {
             append_turn_advice_expiry_notices(&mut normalized_items);
         } else {
@@ -936,6 +943,7 @@ impl ContextManager {
             stable_context_manifest: projection.manifest,
             prompt_provenance,
             fingerprint,
+            omitted_restored_user_images,
             policy,
         };
         if prepared.fingerprint.is_some() {
@@ -1066,6 +1074,9 @@ impl ContextManager {
         let mut items = Arc::unwrap_or_clone(self.items);
         retire_expired_turn_advice(&mut items);
         project_mcp_catalog_notices(&mut items, /*reset*/ true);
+        if !policy.supports_images {
+            project_restored_user_images(&mut items);
+        }
         let items: Arc<[ResponseItem]> = items.into();
         *self.local_compaction_items.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LocalCompactionItemsCacheEntry {
@@ -1729,12 +1740,39 @@ impl ContextManager {
         items: &[ResponseItem],
         base_instructions: &BaseInstructions,
     ) -> Option<i64> {
+        Self::estimate_prefix_tokens(items, base_instructions, /*supports_images*/ true)
+    }
+
+    pub fn estimate_prefix_tokens_for_modalities(
+        items: &[ResponseItem],
+        base_instructions: &BaseInstructions,
+        input_modalities: &[InputModality],
+    ) -> Option<i64> {
+        Self::estimate_prefix_tokens(
+            items,
+            base_instructions,
+            input_modalities.contains(&InputModality::Image),
+        )
+    }
+
+    fn estimate_prefix_tokens(
+        items: &[ResponseItem],
+        base_instructions: &BaseInstructions,
+        supports_images: bool,
+    ) -> Option<i64> {
         let base_tokens =
             i64::try_from(approx_token_count(&base_instructions.text)).unwrap_or(i64::MAX);
 
         let items_tokens = items
             .iter()
-            .map(estimate_item_token_count)
+            .map(|item| {
+                if !supports_images
+                    && let Some(projected) = restored_user_image_projection(item)
+                {
+                    return estimate_item_token_count(&projected);
+                }
+                estimate_item_token_count(item)
+            })
             .fold(0i64, i64::saturating_add);
 
         Some(base_tokens.saturating_add(items_tokens))
@@ -2228,6 +2266,53 @@ fn project_update_plan_history(items: &mut Vec<ResponseItem>) {
     );
 }
 
+fn project_restored_user_images(items: &mut [ResponseItem]) -> bool {
+    let mut omitted = false;
+    for item in items {
+        if let Some(projected) = restored_user_image_projection(item) {
+            *item = projected;
+            omitted = true;
+        }
+    }
+    omitted
+}
+
+// Live user images are marked required before history admission. Only the
+// optional user-message form restored from history may be replaced; tool and
+// generated images have no such omission contract.
+fn restored_user_image_projection(item: &ResponseItem) -> Option<ResponseItem> {
+    let ResponseItem::Message {
+        id,
+        role,
+        content,
+        phase,
+        internal_chat_message_metadata_passthrough,
+    } = item else {
+        return None;
+    };
+    let optional_image = |part: &ContentItem| {
+        matches!(part, ContentItem::InputImage { required: false, .. })
+    };
+    if role != "user" || !content.iter().any(optional_image) {
+        return None;
+    }
+    Some(ResponseItem::Message {
+        id: id.clone(),
+        role: role.clone(),
+        content: content.iter().map(|part| {
+            if optional_image(part) {
+                ContentItem::InputText {
+                    text: "[This restored image is not available to the current text-only model. Switch to an image-capable model if the image is needed.]".to_string(),
+                }
+            } else {
+                part.clone()
+            }
+        }).collect(),
+        phase: phase.clone(),
+        internal_chat_message_metadata_passthrough: internal_chat_message_metadata_passthrough.clone(),
+    })
+}
+
 /// Tracks only pairing identities while outputs arrive. Raw history already
 /// owns the suffix payloads; materialize the suffix once it is complete.
 #[derive(Clone, Debug)]
@@ -2458,6 +2543,8 @@ impl ContextManager {
                 stable_context_manifest: entry.prepared.stable_context_manifest,
                 prompt_provenance,
                 fingerprint: Some(fingerprint),
+                // The append fast path never accepts a user message.
+                omitted_restored_user_images: entry.prepared.omitted_restored_user_images,
                 policy: entry.prepared.policy,
             },
             append_safe: true,

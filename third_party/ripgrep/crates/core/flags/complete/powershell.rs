@@ -2,37 +2,91 @@
 Provides completions for ripgrep's CLI for PowerShell.
 */
 
-use crate::flags::defs::FLAGS;
+use crate::flags::{CompletionType, defs::FLAGS};
 
-const TEMPLATE: &'static str = "
+const TEMPLATE: &'static str = r#"
 using namespace System.Management.Automation
 using namespace System.Management.Automation.Language
 
 Register-ArgumentCompleter -Native -CommandName 'rg' -ScriptBlock {
-  param($wordToComplete, $commandAst, $cursorPosition)
-  $commandElements = $commandAst.CommandElements
-  $command = @(
-    'rg'
-    for ($i = 1; $i -lt $commandElements.Count; $i++) {
-        $element = $commandElements[$i]
-        if ($element -isnot [StringConstantExpressionAst] -or
-            $element.StringConstantType -ne [StringConstantType]::BareWord -or
-            $element.Value.StartsWith('-')) {
-            break
-    }
-    $element.Value
-  }) -join ';'
+  param([string]$wordToComplete, $commandAst, $cursorPosition)
+  # Ripgrep distinguishes options like -t and -T; not all options take values.
+  $valueOptions = [hashtable]::new([StringComparer]::Ordinal)
+!VALUE_OPTIONS!
 
-  $completions = @(switch ($command) {
-    'rg' {
+  $valueSpec = $null
+  $hasPositional = $false
+  for ($i = 1; $i -lt $commandAst.CommandElements.Count; $i++) {
+    $element = $commandAst.CommandElements[$i]
+    if ($element.Extent.EndOffset -ge $cursorPosition) { break }
+    if ($null -ne $valueSpec) {
+      $valueSpec = $null
+      continue
+    }
+    $token = $element.Extent.Text
+    if ($element -is [StringConstantExpressionAst]) { $token = $element.Value }
+    if ($token -ceq '--' -or $token -ceq '--%') {
+      [CompletionCompleters]::CompleteFilename($wordToComplete)
+      return
+    }
+    $valueSpec = $valueOptions[$token]
+    if (!$token.StartsWith('-')) { $hasPositional = $true }
+  }
+
+  $value = $wordToComplete
+  $prefix = ''
+  if ($null -eq $valueSpec -and $wordToComplete.StartsWith('--')) {
+    $equals = $wordToComplete.IndexOf('=')
+    if ($equals -ge 0) {
+      $valueSpec = $valueOptions[$wordToComplete.Substring(0, $equals)]
+      $prefix = $wordToComplete.Substring(0, $equals + 1)
+      $value = $wordToComplete.Substring($equals + 1)
+    }
+  }
+
+  if ($null -ne $valueSpec) {
+    if ($valueSpec -is [string] -and $valueSpec -eq 'filename') {
+      foreach ($match in [CompletionCompleters]::CompleteFilename($value)) {
+        [CompletionResult]::new(($prefix + $match.CompletionText),
+          $match.ListItemText, $match.ResultType, $match.ToolTip)
+      }
+      return
+    }
+
+    $value = $value.Trim([char[]]@(34, 39))
+    $choices = @()
+    if ($valueSpec -is [array]) {
+      $choices = $valueSpec
+    } elseif ($valueSpec -eq 'filetype') {
+      $choices = @('all'; (& ($commandAst.GetCommandName()) --type-list) -replace ':.*$', '')
+    } elseif ($valueSpec -eq 'executable') {
+      $choices = Get-Command -Name ([WildcardPattern]::Escape($value) + '*') `
+        -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty Name
+    }
+    foreach ($choice in ($choices | Sort-Object -Unique)) {
+      if ($choice.StartsWith($value, [StringComparison]::OrdinalIgnoreCase)) {
+        $text = $choice
+        if ($text -match '[^A-Za-z0-9_.:-]') { $text = "'" + $text.Replace("'", "''") + "'" }
+        [CompletionResult]::new(($prefix + $text), $choice, [CompletionResultType]::ParameterValue, $choice)
+      }
+    }
+    return
+  }
+
+  if (($wordToComplete -or $hasPositional) -and !$wordToComplete.StartsWith('-')) {
+    [CompletionCompleters]::CompleteFilename($wordToComplete)
+    return
+  }
+
+  $completions = @(
 !FLAGS!
-    }
-  })
-
-  $completions.Where{ $_.CompletionText -like \"$wordToComplete*\" } |
-    Sort-Object -Property ListItemText
+  )
+  $completions.Where{
+    $_.CompletionText.StartsWith($wordToComplete, [StringComparison]::OrdinalIgnoreCase)
+  } | Sort-Object -Property ListItemText
 }
-";
+"#;
 
 const TEMPLATE_FLAG: &'static str = "[CompletionResult]::new('!DASH_NAME!', '!NAME!', [CompletionResultType]::ParameterName, '!DOC!')";
 
@@ -42,6 +96,7 @@ const TEMPLATE_FLAG: &'static str = "[CompletionResult]::new('!DASH_NAME!', '!NA
 /// using Clap 2.x. Improvements on this are welcome.
 pub(crate) fn generate() -> String {
     let mut flags = String::new();
+    let mut value_options = String::new();
     for (i, flag) in FLAGS.iter().enumerate() {
         let doc = flag.doc_short().replace("'", "''");
 
@@ -77,9 +132,48 @@ pub(crate) fn generate() -> String {
                 &TEMPLATE_FLAG
                     .replace("!DASH_NAME!", &dash_name)
                     .replace("!NAME!", &negated)
-                    .replace("!DOC!", &doc),
+                    .replace("!DOC!", &super::negation_doc(name)),
             );
         }
+
+        if !flag.is_switch() {
+            let spec = match flag.completion_type() {
+                CompletionType::Filename => "'filename'".to_string(),
+                CompletionType::Executable => "'executable'".to_string(),
+                CompletionType::Filetype => "'filetype'".to_string(),
+                CompletionType::Encoding => powershell_choices(
+                    super::encoding_names().iter().map(String::as_str),
+                ),
+                CompletionType::Other => {
+                    powershell_choices(flag.doc_choices().iter().copied())
+                }
+            };
+            value_options.push_str(&format!(
+                "  $valueOptions['{dash_name}'] = {spec}\n",
+            ));
+            if let Some(byte) = flag.name_short() {
+                let short = char::from(byte);
+                value_options.push_str(&format!(
+                    "  $valueOptions['-{short}'] = $valueOptions['{dash_name}']\n",
+                ));
+            }
+            for alias in flag.aliases() {
+                value_options.push_str(&format!(
+                    "  $valueOptions['--{alias}'] = $valueOptions['{dash_name}']\n",
+                ));
+            }
+        }
     }
-    TEMPLATE.trim_start().replace("!FLAGS!", &flags)
+    TEMPLATE
+        .trim_start()
+        .replace("!FLAGS!", &flags)
+        .replace("!VALUE_OPTIONS!", value_options.trim_end())
+}
+
+fn powershell_choices<'a>(choices: impl Iterator<Item = &'a str>) -> String {
+    let choices = choices
+        .map(|choice| format!("'{}'", choice.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("@({choices})")
 }

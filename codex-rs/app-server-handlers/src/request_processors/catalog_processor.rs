@@ -47,6 +47,7 @@ use super::invalid_params;
 use super::invalid_request;
 use super::workspace_codex_plugins_enabled;
 use super::workspace_settings;
+use codex_core::build_models_manager;
 use codex_core::config::permission_profile_catalog;
 use codex_models_manager::manager::SharedModelsManager;
 use codex_protocol::timing::observations;
@@ -75,6 +76,7 @@ struct CurrentCatalog {
     provider_id: String,
     provider: codex_model_provider_info::ModelProviderInfo,
     http_clients: codex_http_client::HttpClientFactory,
+    model_catalog: Option<codex_protocol::openai_models::ModelsResponse>,
     manager: SharedModelsManager,
     _worker: crate::models_refresh_worker::ModelsRefreshWorker,
 }
@@ -337,19 +339,12 @@ impl CatalogRequestProcessor {
                 entry.provider_id == config.model_provider_id
                     && entry.provider == config.model_provider
                     && entry.http_clients == http_clients
+                    && entry.model_catalog == config.model_catalog
             }) {
                 entry.manager.clone()
             } else {
-                let provider = codex_model_provider::create_model_provider(
-                    config.model_provider.clone(),
-                    Some(self.auth_manager.clone()),
-                );
-                // Manual catalogs belong to process startup, not subsequent config writes.
-                let manager = provider.models_manager(
-                    &config.model_provider_id,
-                    config.codex_home.to_path_buf(),
-                    self.config.model_catalog.clone(),
-                );
+                // Like new threads, only the shared startup manager keeps its startup catalog.
+                let manager = build_models_manager(&config, Arc::clone(&self.auth_manager));
                 let worker = crate::models_refresh_worker::spawn(&manager, http_clients.clone());
                 if catalogs.len() == 8 {
                     catalogs.remove(0);
@@ -358,6 +353,7 @@ impl CatalogRequestProcessor {
                     provider_id: config.model_provider_id,
                     provider: config.model_provider,
                     http_clients: http_clients.clone(),
+                    model_catalog: config.model_catalog,
                     manager: manager.clone(),
                     _worker: worker,
                 });

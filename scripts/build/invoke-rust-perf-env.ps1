@@ -1,6 +1,7 @@
 #Requires -Version 7.5
 param(
-    [switch]$NoSccache,
+    [Alias("NoSccache")]
+    [switch]$NoCompilerWrappers,
     [string]$WorkingDirectory,
     [string]$CargoTargetLane,
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -112,10 +113,12 @@ $exitCode = 1
 
 try {
     $PSNativeCommandUseErrorActionPreference = $false
-    # Performance runs must not fall back to the repository's incremental
-    # default when sccache is missing, explicitly disabled, or replaced.
+    # This is not a cache-on/cache-off comparison. The default disables
+    # a standard sccache wrapper but keeps other explicit compiler wrappers.
     $env:CARGO_INCREMENTAL = "0"
-    if ($NoSccache) {
+    $compilerWrapperPolicy = "disable-sccache-preserve-other-explicit-wrappers"
+    if ($NoCompilerWrappers) {
+        $compilerWrapperPolicy = "disable-all-wrappers"
         Remove-Item Env:SCCACHE_BASEDIRS -ErrorAction SilentlyContinue
         Remove-Item Env:SCCACHE_CACHE_SIZE -ErrorAction SilentlyContinue
         $env:RUSTC_WRAPPER = ""
@@ -127,7 +130,8 @@ try {
     Set-CodexRustMsvcLinkerEnvironment
 
     $cargoTargetDirProof = Format-EnvProofValue -Name "CARGO_TARGET_DIR"
-    if (-not [string]::IsNullOrWhiteSpace($CargoTargetLane)) {
+    $useLane = -not [string]::IsNullOrWhiteSpace($CargoTargetLane)
+    if ($useLane) {
         $laneName = ConvertTo-SafeCargoLaneName -Value $CargoTargetLane
         $hasExplicitCargoTargetDir = Test-ProgramArgsHaveCargoTargetDir -CommandArgs $ProgramArgs
         if ($hasExplicitCargoTargetDir) {
@@ -140,7 +144,7 @@ try {
         }
         # The Python reservation owner holds .lane-active.lock for the entire
         # child lifetime and injects --target-dir for Cargo build commands.
-        # Never export CARGO_TARGET_DIR because it fragments sccache keys.
+        # Let the lane owner supply the target path instead of the environment.
         Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
         $python = Get-Command python -ErrorAction Stop
         $laneRunner = Join-Path $repoRoot "scripts\build\rust_build_status.py"
@@ -159,20 +163,35 @@ try {
         $didPushLocation = $true
     }
 
-    Write-Output ("rustPerfEnv: rustcWrapper={0}; cargoIncremental={1}; sccacheBaseDir={2}; cargoTargetDir={3}; windowsMsvcLinker={4}; windowsArm64MsvcLinker={5}; rustcWorkspaceWrapper={6}" -f `
+    Write-Output ("rustPerfEnv: rustcWrapper={0}; cargoIncremental={1}; sccacheBaseDir={2}; cargoTargetDir={3}; windowsMsvcLinker={4}; windowsArm64MsvcLinker={5}; rustcWorkspaceWrapper={6}; compilerWrapperPolicy={7}" -f `
             (Format-EnvProofValue -Name "RUSTC_WRAPPER"),
             (Format-EnvProofValue -Name "CARGO_INCREMENTAL"),
             (Format-EnvProofValue -Name "SCCACHE_BASEDIRS"),
             $cargoTargetDirProof,
             (Format-EnvProofValue -Name "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"),
             (Format-EnvProofValue -Name "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER"),
-            (Format-EnvProofValue -Name "RUSTC_WORKSPACE_WRAPPER"))
+            (Format-EnvProofValue -Name "RUSTC_WORKSPACE_WRAPPER"),
+            $compilerWrapperPolicy)
 
     $global:LASTEXITCODE = $null
     $program = $ProgramArgs[0]
     $arguments = @($ProgramArgs | Select-Object -Skip 1)
-    & $program @arguments
-    $invokeOk = $?
+    $command = $ExecutionContext.InvokeCommand.GetCommand($program, [Management.Automation.CommandTypes]::All)
+    if ($command -is [Management.Automation.AliasInfo]) { $command = $command.ResolvedCommand }
+    # The lane runner already owns its child. For direct native .exe commands,
+    # the shared owner contains descendants and automatically budgets Cargo builds.
+    # Keep PowerShell callables and shell-processed scripts in their original scope.
+    if (-not $useLane -and $null -ne $command -and $command.CommandType -eq "Application" -and
+            [IO.Path]::GetExtension($command.Source) -ieq ".exe") {
+        $python = Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $owner = Join-Path $repoRoot "scripts/common/process_owner.py"
+        & $python.Source -I -B $owner --parent-pid $PID -- $command.Source @arguments
+        $invokeOk = $?
+    }
+    else {
+        & $program @arguments
+        $invokeOk = $?
+    }
     if ($null -eq $LASTEXITCODE) {
         if ($invokeOk) {
             $exitCode = 0

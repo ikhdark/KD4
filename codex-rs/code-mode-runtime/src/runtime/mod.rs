@@ -1093,9 +1093,12 @@ pub(crate) fn stored_value_limit_message() -> String {
 }
 
 impl RuntimeState {
-    pub(super) fn can_admit_callback(&self) -> bool {
+    pub(super) fn outstanding_callbacks(&self) -> usize {
         self.pending_tool_calls.len() + self.pending_notifications.len()
-            < MAX_OUTSTANDING_CALLBACKS_PER_CELL
+    }
+
+    pub(super) fn can_admit_callback(&self) -> bool {
+        self.outstanding_callbacks() < MAX_OUTSTANDING_CALLBACKS_PER_CELL
     }
 
     pub(super) fn emit_output(&self, item: FunctionCallOutputContentItem) {
@@ -1242,31 +1245,32 @@ fn run_runtime<'s>(
             break;
         };
         let wait = suspended_at.map(|suspended_at| (suspended_at, Instant::now()));
-        let mut received_tool_response = None;
+        let mut settled_tool_call = None;
         match command {
             RuntimeCommand::Terminate => break,
             RuntimeCommand::ToolResponse { id, result } => {
                 tracing::info!(event.name = "codex.code_mode_nested_tool.runtime_receive",
                     runtime_tool_call_id = %id, transport_outcome = "completed",
                     endpoint = "runtime_command_received", "runtime received nested result");
-                if let Err(error_text) =
-                    module_loader::resolve_tool_response(scope, &id, Ok(result), None)
-                {
-                    capture_scope_send_error(scope, &event_tx, Some(error_text));
-                    return;
+                match module_loader::resolve_tool_response(scope, &id, Ok(result), None) {
+                    Ok(settlement) => settled_tool_call = settlement.map(|outcome| (id, outcome)),
+                    Err(error_text) => {
+                        capture_scope_send_error(scope, &event_tx, Some(error_text));
+                        return;
+                    }
                 }
-                received_tool_response = Some(id);
             }
             // ToolError can also carry a synthetic wrapper timeout or cancellation.
             RuntimeCommand::ToolError { id, error_text } => {
                 tracing::info!(event.name = "codex.code_mode_nested_tool.runtime_receive",
                     runtime_tool_call_id = %id, transport_outcome = "failed",
                     endpoint = "runtime_command_received", "runtime received nested error");
-                if let Err(runtime_error) =
-                    module_loader::resolve_tool_response(scope, &id, Err(error_text), None)
-                {
-                    capture_scope_send_error(scope, &event_tx, Some(runtime_error));
-                    return;
+                match module_loader::resolve_tool_response(scope, &id, Err(error_text), None) {
+                    Ok(settlement) => settled_tool_call = settlement.map(|outcome| (id, outcome)),
+                    Err(runtime_error) => {
+                        capture_scope_send_error(scope, &event_tx, Some(runtime_error));
+                        return;
+                    }
                 }
             }
             RuntimeCommand::NotificationResponse { id } => {
@@ -1278,9 +1282,12 @@ fn run_runtime<'s>(
                 }
             }
             RuntimeCommand::ToolResponseAfterDeadline { id, result, error_text } => {
-                if let Err(runtime_error) = module_loader::resolve_tool_response(scope, &id, Err(error_text), Some(result)) {
-                    capture_scope_send_error(scope, &event_tx, Some(runtime_error));
-                    return;
+                match module_loader::resolve_tool_response(scope, &id, Err(error_text), Some(result)) {
+                    Ok(settlement) => settled_tool_call = settlement.map(|outcome| (id, outcome)),
+                    Err(runtime_error) => {
+                        capture_scope_send_error(scope, &event_tx, Some(runtime_error));
+                        return;
+                    }
                 }
             }
             RuntimeCommand::NotificationError { id, error_text } => {
@@ -1324,12 +1331,18 @@ fn run_runtime<'s>(
         scope.perform_microtask_checkpoint();
         // Attribute the wake only if this command took the actual module
         // promise out of Pending, even if notifications still need draining.
-        if let (Some(runtime_tool_call_id), Some((suspended_at, resumed_at)), Some(root)) =
-            (received_tool_response, wait, root)
+        if let (Some((runtime_tool_call_id, outcome)), Some((suspended_at, resumed_at)), Some(root)) =
+            (settled_tool_call, wait, root)
             && !module_loader::exit_requested(scope)
             && !scope.is_execution_terminating()
             && root.state() != v8::PromiseState::Pending
         {
+            tracing::debug!(
+                event.name = "codex.code_mode_nested_tool.runtime_parent_join",
+                runtime_tool_call_id = %runtime_tool_call_id,
+                outcome = ?outcome,
+                "nested tool settlement woke the pending module promise"
+            );
             let _ = event_tx.send(RuntimeEvent::NestedParentJoined {
                 runtime_tool_call_id,
                 suspended_at,

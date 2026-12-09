@@ -13,7 +13,7 @@ $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $scriptDir '../../..'))
 $sourceProtoDir = Join-Path $repoRoot 'codex-rs/config/src/thread_config/proto'
 $sourceProto = Join-Path $sourceProtoDir 'codex.thread_config.v1.proto'
 $checkedGenerated = Join-Path $sourceProtoDir 'codex.thread_config.v1.rs'
-$cargoLane = Join-Path $repoRoot 'scripts/build/cargo-lane.ps1'
+$cargoLane = Join-Path $repoRoot 'scripts/build/rust_build_status.py'
 $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
 $tmpDir = [System.IO.Path]::GetFullPath(
     (Join-Path $tempRoot ('codex-generate-proto-' + [guid]::NewGuid().ToString('N')))
@@ -201,7 +201,7 @@ if (-not [System.IO.File]::Exists($sourceProto)) {
     throw "config proto source not found: $sourceProto"
 }
 if (-not [System.IO.File]::Exists($cargoLane)) {
-    throw "Cargo lane wrapper not found: $cargoLane"
+    throw "Cargo lane runner not found: $cargoLane"
 }
 
 $resolvedProtoc = Resolve-ProtocPath -ExplicitPath $ProtocPath
@@ -216,7 +216,14 @@ try {
         $true
     )
 
-    & $cargoLane -Lane auto cargo run -p codex-config --example generate-proto -- $protoDir
+    # The lane runner takes Cargo's working directory from its own.
+    Push-Location -LiteralPath (Join-Path $repoRoot 'codex-rs')
+    try {
+        & python $cargoLane run-lane --lane auto -- cargo run -p codex-config --example generate-proto -- $protoDir
+    }
+    finally {
+        Pop-Location
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "generate-proto failed with exit code $LASTEXITCODE"
     }

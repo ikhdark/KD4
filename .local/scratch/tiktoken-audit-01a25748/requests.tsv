@@ -1,0 +1,17 @@
+unstable	gpt2	we'r	e
+unstable	p50k	we'l	l
+unstable	p50k-edit	we'v	e
+unstable	gpt2	we'R	e
+unstable	cl100k	we'r	e
+unstable	o200k	we'r	e
+custom	((a|aa)+)\1$	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!	
+custom	.+	abc<|s|>az	z
+custom	.+	abc<|s|>a	
+decode	gpt2	127
+decode	gpt2	0
+budget	gpt-5.2-codex	hello	1
+budget	gpt-5.2-codex	 a	300000
+budget	gpt-5.1-codex	hello	1
+budget	chatgpt-4o-latest	hello	1
+budget	gpt-5.2-unknown-suffix	hello	1
+budget	gpt-6.2-astra	hello	1

@@ -2,7 +2,7 @@ use memchr::memmem;
 use memchr::{Memchr, Memchr2};
 
 use crate::chars::{AsciiChar, Char};
-use crate::score::{BONUS_FIRST_CHAR_MULTIPLIER, SCORE_MATCH};
+use crate::score::{BONUS_FIRST_CHAR_MULTIPLIER, SCORE_MATCH, WideScore};
 use crate::Matcher;
 
 impl Matcher {
@@ -101,7 +101,7 @@ impl Matcher {
         haystack: &[u8],
         needle: &[u8],
         indices: &mut Vec<u32>,
-    ) -> Option<u16> {
+    ) -> Option<WideScore> {
         let mut max_score = 0;
         let mut max_pos = 0;
         if self.config.ignore_case {
@@ -134,12 +134,17 @@ impl Matcher {
                     }
                 }
                 Some(len) => {
-                    (max_score, max_pos) = self.substring_match_ascii_with_prefilter(
-                        haystack,
-                        needle,
-                        1,
-                        memmem::find_iter(&haystack[..haystack.len() - needle.len() + len], needle),
-                    );
+                    let finder = memmem::Finder::new(&needle[..len]);
+                    let search = &haystack[..haystack.len() - needle.len() + len];
+                    let mut next_start = 0;
+                    let starts = std::iter::from_fn(|| {
+                        let pos = next_start + finder.find(&search[next_start..])?;
+                        // Literal prefixes can overlap; each start needs its own suffix check.
+                        next_start = pos + 1;
+                        Some(pos)
+                    });
+                    (max_score, max_pos) =
+                        self.substring_match_ascii_with_prefilter(haystack, needle, len, starts);
                     if max_score == 0 {
                         return None;
                     }
@@ -225,7 +230,7 @@ impl Matcher {
         needle: &[N],
         start: usize,
         indices: &mut Vec<u32>,
-    ) -> Option<u16>
+    ) -> Option<WideScore>
     where
         N: Char,
         char: PartialEq<N>,
@@ -237,7 +242,7 @@ impl Matcher {
             .map(|i| haystack[i].char_class(&self.config))
             .unwrap_or(self.config.initial_char_class);
         let end = haystack.len() - needle.len();
-        for (i, &c) in haystack[start..end].iter().enumerate() {
+        for (i, &c) in haystack[start..=end].iter().enumerate() {
             let (c, char_class) = c.char_class_and_normalize(&self.config);
             if c != needle[0] {
                 continue;

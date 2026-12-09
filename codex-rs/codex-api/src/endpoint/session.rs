@@ -18,6 +18,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -357,6 +358,7 @@ impl<T: HttpTransport> EndpointSession<T> {
         path: &str,
         extra_headers: HeaderMap,
         body: Option<EncodedJsonBody>,
+        http_response_header_timeout: Option<Duration>,
         configure: C,
     ) -> Result<TimedStreamResponse, ApiError>
     where
@@ -367,7 +369,8 @@ impl<T: HttpTransport> EndpointSession<T> {
         configure(&mut request);
         let request = prepare_request(request).await?;
         let make_request = || request.clone();
-        let header_timeout = self.provider.stream_idle_timeout;
+        let header_timeout =
+            http_response_header_timeout.unwrap_or(self.provider.stream_idle_timeout);
         let header_deadline_elapsed = AtomicBool::new(false);
 
         // The new header deadline must not replay an ambiguously dispatched
@@ -396,15 +399,29 @@ impl<T: HttpTransport> EndpointSession<T> {
                     }
                     // Authentication and safe pre-dispatch retry backoff are
                     // not response silence. Give each dispatch its own budget.
-                    codex_client::with_dispatch_guard(
+                    // This marker stays set across redirect and route fallback hops.
+                    let may_have_dispatched = Arc::new(AtomicBool::new(false));
+                    let result = codex_client::with_dispatch_guard(
                         auth.dispatch_guard(),
-                        transport.stream_with_header_timeout(req, header_timeout),
+                        transport.stream_with_header_timeout_and_dispatch_observation(
+                            req,
+                            header_timeout,
+                            Arc::clone(&may_have_dispatched),
+                        ),
                     )
-                    .await
-                    .unwrap_or_else(|_| {
-                        header_deadline_elapsed.store(true, Ordering::Relaxed);
-                        Err(TransportError::Timeout)
-                    })
+                    .await;
+                    match result {
+                        Ok(Err(TransportError::Timeout)) | Err(_)
+                            if !may_have_dispatched.load(Ordering::Relaxed) =>
+                        {
+                            Err(TransportError::ConnectionTimeout)
+                        }
+                        Ok(result) => result,
+                        Err(_) => {
+                            header_deadline_elapsed.store(true, Ordering::Relaxed);
+                            Err(TransportError::Timeout)
+                        }
+                    }
                     .map(|response| TimedStreamResponse {
                         response,
                         timing: codex_http_client::TransportTimingHandoff::capture(),
@@ -424,7 +441,10 @@ impl<T: HttpTransport> EndpointSession<T> {
         }
 
         match stream {
-            Err(error @ (TransportError::Timeout | TransportError::Network(_))) => {
+            Err(error)
+                if matches!(&error, TransportError::Timeout | TransportError::Network(_))
+                    || matches!(&error, TransportError::Connection(error) if !error.initial_request_not_sent()) =>
+            {
                 Err(ApiError::ProviderFailure {
                     code: Some("dispatch_outcome_unknown".to_string()),
                     message: format!(

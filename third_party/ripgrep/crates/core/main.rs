@@ -2,9 +2,12 @@
 The main entry point into ripgrep.
 */
 
-use std::{io::Write, process::ExitCode};
+use std::{
+    io::{self, Write},
+    process::ExitCode,
+};
 
-use ignore::WalkState;
+use {ignore::WalkState, termcolor::WriteColor};
 
 use crate::flags::{HiArgs, SearchMode};
 
@@ -44,20 +47,13 @@ fn main() -> ExitCode {
     match run(flags::parse()) {
         Ok(code) => code,
         Err(err) => {
-            // Look for a broken pipe error. In this case, we generally want
-            // to exit "gracefully" with a success exit code. This matches
-            // existing Unix convention. We need to handle this explicitly
-            // since the Rust runtime doesn't ask for PIPE signals, and thus
-            // we get an I/O error instead. Traditional C Unix applications
-            // quit by getting a PIPE signal that they don't handle, and thus
-            // the unhandled signal causes the process to unceremoniously
-            // terminate.
-            for cause in err.chain() {
-                if let Some(ioerr) = cause.downcast_ref::<std::io::Error>() {
-                    if ioerr.kind() == std::io::ErrorKind::BrokenPipe {
-                        return ExitCode::from(0);
-                    }
-                }
+            // Only stdout closure is graceful, and it doesn't hide an
+            // independent search failure already reported by a worker.
+            if err.downcast_ref::<StdoutError>().is_some_and(|err| {
+                err.0.kind() == io::ErrorKind::BrokenPipe
+            }) && !messages::errored()
+            {
+                return ExitCode::from(0);
             }
             eprintln_locked!("{:#}", err);
             ExitCode::from(2)
@@ -111,22 +107,22 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
         .walk_builder()?
         .build()
         .filter_map(|result| haystack_builder.build_from_result(result));
-    let haystacks = args.sort(unsorted);
-
     let mut matched = false;
     let mut searched = false;
     let mut stats = args.stats();
     let mut searcher = args.search_worker(
         args.matcher()?,
         args.searcher()?,
-        args.printer(mode, args.stdout()),
+        args.printer(mode, SearchOutput::new(args.stdout())),
     )?;
-    for haystack in haystacks {
+    // Validate the regex and preprocessor before sort can traverse the tree.
+    for haystack in args.sort(unsorted) {
         searched = true;
         let search_result = match searcher.search(&haystack) {
             Ok(search_result) => search_result,
-            // A broken pipe means graceful termination.
-            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => break,
+            Err(err) if searcher.printer().get_mut().failed => {
+                return Err(StdoutError(err).into());
+            }
             Err(err) => {
                 err_message!(
                     "{}: {}",
@@ -147,10 +143,11 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     if args.has_implicit_path() && !searched {
         eprint_nothing_searched();
     }
+    let wtr = searcher.printer().get_mut();
     if let Some(ref stats) = stats {
-        let wtr = searcher.printer().get_mut();
-        let _ = print_stats(mode, stats, started_at, wtr);
+        print_stats(mode, stats, started_at, &mut *wtr).map_err(StdoutError)?;
     }
+    wtr.flush().map_err(StdoutError)?;
     Ok(matched)
 }
 
@@ -162,7 +159,10 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
 /// Requesting a sorted output from ripgrep (such as with `--sort path`) will
 /// automatically disable parallelism and hence sorting is not handled here.
 fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    };
 
     let started_at = std::time::Instant::now();
     let haystack_builder = args.haystack_builder();
@@ -170,6 +170,8 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     let stats = args.stats().map(std::sync::Mutex::new);
     let matched = AtomicBool::new(false);
     let searched = AtomicBool::new(false);
+    let stdout_error = OnceLock::new();
+    let quit_after_match = args.quit_after_match();
 
     let mut searcher = args.search_worker(
         args.matcher()?,
@@ -181,10 +183,16 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
         let stats = &stats;
         let matched = &matched;
         let searched = &searched;
+        let stdout_error = &stdout_error;
         let haystack_builder = &haystack_builder;
         let mut searcher = searcher.clone();
 
         Box::new(move |result| {
+            if stdout_error.get().is_some()
+                || (quit_after_match && matched.load(Ordering::SeqCst))
+            {
+                return WalkState::Quit;
+            }
             let haystack = match haystack_builder.build_from_result(result) {
                 Some(haystack) => haystack,
                 None => return WalkState::Continue,
@@ -209,34 +217,33 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
                     );
                 }
             }
-            if let Err(err) = bufwtr.print(searcher.printer().get_mut()) {
-                // A broken pipe means graceful termination.
-                if err.kind() == std::io::ErrorKind::BrokenPipe {
-                    return WalkState::Quit;
-                }
-                // Otherwise, we continue on our merry way.
-                err_message!(
-                    "{}: {}",
-                    messages::stderr_path(haystack.path()).display(),
-                    err
-                );
+            if stdout_error.get().is_some() {
+                return WalkState::Quit;
             }
-            if matched.load(Ordering::SeqCst) && args.quit_after_match() {
+            if let Err(err) = bufwtr.print(searcher.printer().get_mut()) {
+                let _ = stdout_error.set(err);
+                return WalkState::Quit;
+            }
+            if quit_after_match && matched.load(Ordering::SeqCst) {
                 WalkState::Quit
             } else {
                 WalkState::Continue
             }
         })
     });
+    if let Some(err) = stdout_error.into_inner() {
+        return Err(StdoutError(err).into());
+    }
     if args.has_implicit_path() && !searched.load(Ordering::SeqCst) {
         eprint_nothing_searched();
     }
     if let Some(ref locked_stats) = stats {
         let stats = locked_stats.lock().unwrap();
-        let mut wtr = searcher.printer().get_mut();
-        let _ = print_stats(mode, &stats, started_at, &mut wtr);
-        let _ = bufwtr.print(&mut wtr);
+        let wtr = searcher.printer().get_mut();
+        print_stats(mode, &stats, started_at, &mut *wtr).map_err(StdoutError)?;
+        bufwtr.print(wtr).map_err(StdoutError)?;
     }
+    io::stdout().flush().map_err(StdoutError)?;
     Ok(matched.load(Ordering::SeqCst))
 }
 
@@ -253,22 +260,16 @@ fn files(args: &HiArgs) -> anyhow::Result<bool> {
     let haystacks = args.sort(unsorted);
 
     let mut matched = false;
-    let mut path_printer = args.path_printer_builder().build(args.stdout());
+    let mut stdout = args.stdout();
+    let mut path_printer = args.path_printer_builder().build(&mut stdout);
     for haystack in haystacks {
         matched = true;
         if args.quit_after_match() {
             break;
         }
-        if let Err(err) = path_printer.write(haystack.path()) {
-            // A broken pipe means graceful termination.
-            if err.kind() == std::io::ErrorKind::BrokenPipe {
-                break;
-            }
-            // Otherwise, we have some other error that's preventing us from
-            // writing to stdout, so we should bubble it up.
-            return Err(err.into());
-        }
+        path_printer.write(haystack.path()).map_err(StdoutError)?;
     }
+    stdout.flush().map_err(StdoutError)?;
     Ok(matched)
 }
 
@@ -290,21 +291,25 @@ fn files_parallel(args: &HiArgs) -> anyhow::Result<bool> {
     };
 
     let haystack_builder = args.haystack_builder();
-    let mut path_printer = args.path_printer_builder().build(args.stdout());
+    let walker = args.walk_builder()?.build_parallel();
+    let path_printer_builder = args.path_printer_builder();
+    let mut stdout = args.stdout();
     let matched = AtomicBool::new(false);
-    let (tx, rx) = mpsc::channel::<crate::haystack::Haystack>();
+    // Keep walkers from buffering an entire tree behind a slow stdout sink.
+    let (tx, rx) = mpsc::sync_channel::<crate::haystack::Haystack>(256);
 
     // We spawn a single printing thread to make sure we don't tear writes.
     // We use a channel here under the presumption that it's probably faster
     // than using a mutex in the worker threads below, but this has never been
     // seriously litigated.
-    let print_thread = thread::spawn(move || -> std::io::Result<()> {
+    let print_thread = thread::spawn(move || -> io::Result<()> {
+        let mut path_printer = path_printer_builder.build(&mut stdout);
         for haystack in rx.iter() {
             path_printer.write(haystack.path())?;
         }
-        Ok(())
+        stdout.flush()
     });
-    args.walk_builder()?.build_parallel().run(|| {
+    walker.run(|| {
         let haystack_builder = &haystack_builder;
         let matched = &matched;
         let tx = tx.clone();
@@ -326,14 +331,7 @@ fn files_parallel(args: &HiArgs) -> anyhow::Result<bool> {
         })
     });
     drop(tx);
-    if let Err(err) = print_thread.join().unwrap() {
-        // A broken pipe means graceful termination, so fall through.
-        // Otherwise, something bad happened while writing to stdout, so bubble
-        // it up.
-        if err.kind() != std::io::ErrorKind::BrokenPipe {
-            return Err(err.into());
-        }
-    }
+    print_thread.join().unwrap().map_err(StdoutError)?;
     Ok(matched.load(Ordering::SeqCst))
 }
 
@@ -343,19 +341,20 @@ fn types(args: &HiArgs) -> anyhow::Result<ExitCode> {
     let mut stdout = args.stdout();
     for def in args.types().definitions() {
         count += 1;
-        stdout.write_all(def.name().as_bytes())?;
-        stdout.write_all(b": ")?;
+        stdout.write_all(def.name().as_bytes()).map_err(StdoutError)?;
+        stdout.write_all(b": ").map_err(StdoutError)?;
 
         let mut first = true;
         for glob in def.globs() {
             if !first {
-                stdout.write_all(b", ")?;
+                stdout.write_all(b", ").map_err(StdoutError)?;
             }
-            stdout.write_all(glob.as_bytes())?;
+            stdout.write_all(glob.as_bytes()).map_err(StdoutError)?;
             first = false;
         }
-        stdout.write_all(b"\n")?;
+        stdout.write_all(b"\n").map_err(StdoutError)?;
     }
+    stdout.flush().map_err(StdoutError)?;
     Ok(ExitCode::from(if count == 0 { 1 } else { 0 }))
 }
 
@@ -377,7 +376,9 @@ fn generate(mode: crate::flags::GenerateMode) -> anyhow::Result<ExitCode> {
             flags::generate_complete_powershell()
         }
     };
-    writeln!(std::io::stdout(), "{}", output.trim_end())?;
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{}", output.trim_end()).map_err(StdoutError)?;
+    stdout.flush().map_err(StdoutError)?;
     Ok(ExitCode::from(0))
 }
 
@@ -412,11 +413,89 @@ fn special(mode: crate::flags::SpecialMode) -> anyhow::Result<ExitCode> {
             output
         }
     };
-    writeln!(std::io::stdout(), "{}", output.trim_end())?;
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{}", output.trim_end()).map_err(StdoutError)?;
+    stdout.flush().map_err(StdoutError)?;
     Ok(exit)
 }
 
-/// Prints a heuristic error messages when nothing is searched.
+/// Keeps stdout failures distinct from input or setup I/O errors.
+#[derive(Debug)]
+struct StdoutError(io::Error);
+
+impl std::fmt::Display for StdoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "writing stdout: {}", self.0)
+    }
+}
+
+impl std::error::Error for StdoutError {}
+
+/// A sequential search can report either a read or write error. Record
+/// whether it came from stdout before the searcher adds other context.
+struct SearchOutput {
+    inner: grep::cli::StandardStream,
+    failed: bool,
+}
+
+impl SearchOutput {
+    fn new(inner: grep::cli::StandardStream) -> SearchOutput {
+        SearchOutput { inner, failed: false }
+    }
+
+    fn record<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        self.failed |= result.is_err();
+        result
+    }
+}
+
+impl Write for SearchOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let result = self.inner.write(bytes);
+        self.record(result)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let result = self.inner.write_all(bytes);
+        self.record(result)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.inner.flush();
+        self.record(result)
+    }
+}
+
+impl WriteColor for SearchOutput {
+    fn supports_color(&self) -> bool {
+        self.inner.supports_color()
+    }
+
+    fn supports_hyperlinks(&self) -> bool {
+        self.inner.supports_hyperlinks()
+    }
+
+    fn is_synchronous(&self) -> bool {
+        self.inner.is_synchronous()
+    }
+
+    fn set_color(&mut self, spec: &termcolor::ColorSpec) -> io::Result<()> {
+        let result = self.inner.set_color(spec);
+        self.record(result)
+    }
+
+    fn set_hyperlink(&mut self, link: &termcolor::HyperlinkSpec) -> io::Result<()> {
+        let result = self.inner.set_hyperlink(link);
+        self.record(result)
+    }
+
+    fn reset(&mut self) -> io::Result<()> {
+        let result = self.inner.reset();
+        self.record(result)
+    }
+}
+
+/// Prints a heuristic error message when nothing is searched.
 ///
 /// This can happen if an applicable ignore file has one or more rules that
 /// are too broad and cause ripgrep to ignore everything.
@@ -437,13 +516,9 @@ fn eprint_nothing_searched() {
 /// The search mode given determines whether the stats should be printed in
 /// a plain text format or in a JSON format.
 ///
-/// The `started` time should be the time at which ripgrep started working.
-///
-/// If an error occurs while writing, then writing stops and the error is
-/// returned. Note that callers should probably ignore this error, since
-/// whether stats fail to print or not generally shouldn't cause ripgrep to
-/// enter into an "error" state. And usually the only way for this to fail is
-/// if writing to stdout itself fails.
+/// The elapsed time covers the search phase, not the whole invocation:
+/// it excludes argument initialization and final summary output.
+/// Return any write error so callers can distinguish incomplete output.
 fn print_stats<W: Write>(
     mode: SearchMode,
     stats: &grep::printer::Stats,
@@ -481,7 +556,7 @@ fn print_stats<W: Write>(
 {bytes_printed} bytes printed
 {bytes_searched} bytes searched
 {search_time:0.6} seconds spent searching
-{process_time:0.6} seconds total
+{total_search_time:0.6} seconds total
 ",
             matches = stats.matches(),
             lines = stats.matched_lines(),
@@ -490,7 +565,7 @@ fn print_stats<W: Write>(
             bytes_printed = stats.bytes_printed(),
             bytes_searched = stats.bytes_searched(),
             search_time = stats.elapsed().as_secs_f64(),
-            process_time = elapsed.as_secs_f64(),
+            total_search_time = elapsed.as_secs_f64(),
         )
     }
 }

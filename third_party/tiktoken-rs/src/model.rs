@@ -44,6 +44,8 @@ pub fn get_model_limits(model: &str) -> Option<ModelLimits> {
         | "gpt-5.4-2026-03-05"
         | "gpt-5.4-pro"
         | "gpt-5.4-pro-2026-03-05" => (1_050_000, None, 128_000),
+        // <https://developers.openai.com/api/docs/models/gpt-6.2-astra> (2026-12-08).
+        "gpt-6.2-astra" => (1_050_000, Some(922_000), 128_000),
         "gpt-5.6-sol" => (1_050_000, Some(922_000), 128_000),
         "gpt-5"
         | "gpt-5-2025-08-07"
@@ -56,9 +58,12 @@ pub fn get_model_limits(model: &str) -> Option<ModelLimits> {
         | "gpt-5.4-nano"
         | "gpt-5.4-nano-2026-03-17"
         | "gpt-5.3-codex" => (400_000, Some(272_000), 128_000),
+        "gpt-5-codex" | "gpt-5.2-codex" => (400_000, Some(272_000), 128_000),
         "gpt-5-pro" | "gpt-5-pro-2025-10-06" => (400_000, None, 272_000),
         "gpt-5.1"
         | "gpt-5.1-2025-11-13"
+        | "gpt-5.1-codex"
+        | "gpt-5.1-codex-mini"
         | "gpt-5.2"
         | "gpt-5.2-2025-12-11"
         | "gpt-5.2-pro"
@@ -69,7 +74,8 @@ pub fn get_model_limits(model: &str) -> Option<ModelLimits> {
         | "gpt-4.1-mini-2025-04-14"
         | "gpt-4.1-nano"
         | "gpt-4.1-nano-2025-04-14" => (1_047_576, None, 32_768),
-        "gpt-4o"
+        "chatgpt-4o-latest"
+        | "gpt-4o"
         | "gpt-4o-2024-08-06"
         | "gpt-4o-2024-11-20"
         | "gpt-4o-mini"
@@ -148,7 +154,15 @@ pub fn get_context_size(model: &str) -> Option<usize> {
         (&["code-davinci-002"], 8_001),
         (&["text-embedding-ada-002"], 8_192),
     ];
-    if model.starts_with("gpt-6") {
+    // GPT-6 minor versions also use dotted names, such as gpt-6.2-astra.
+    if is_family(model, "gpt-6")
+        || model.strip_prefix("gpt-6.").is_some_and(|rest| {
+            let version = rest.split_once('-').map_or(rest, |(version, _)| version);
+            version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+    {
         return Some(1_050_000);
     }
     if ["o1-mini", "o1-preview"]

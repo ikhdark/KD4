@@ -123,8 +123,8 @@ impl CoreBPE {
     /// Like [`encode`](CoreBPE::encode), but converts each token from
     /// [`Rank`] (`u32`) into `T`.
     ///
-    /// Returns the same error as [`encode`](CoreBPE::encode) if tokenization
-    /// fails.
+    /// Returns the same diagnostic as [`encode`](CoreBPE::encode) if tokenization
+    /// fails, preserving the underlying regex error in the error chain.
     pub fn encode_as<T: FromRank>(
         &self,
         text: &str,
@@ -195,14 +195,14 @@ impl CoreBPE {
     // Decoding
     // ====================
 
-    /// Decode a vector of tokens into a valid UTF-8 String
+    /// Decode a vector of tokens into a valid UTF-8 string.
     ///
-    /// If unicode validation is not wanted, see _decode_native.
+    /// Use [`Self::decode_bytes`] to decode without UTF-8 validation.
     pub fn decode(&self, tokens: &[Rank]) -> Result<String> {
-        match String::from_utf8(self.decode_bytes(tokens)?) {
-            Ok(text) => Ok(text),
-            Err(e) => Err(anyhow!("Unable to decode into a valid UTF-8 string: {}", e)),
-        }
+        String::from_utf8(self.decode_bytes(tokens)?).map_err(|error| {
+            let message = format!("Unable to decode into a valid UTF-8 string: {error}");
+            anyhow::Error::new(error).context(message)
+        })
     }
 
     /// Return the borrowed bytes of a single token. Special aliases decode to the canonical

@@ -18,7 +18,7 @@ use crate::cfg::cfg_tls;
 use crate::tls::TlsContext;
 use aws_smithy_async::future::timeout::TimedOutError;
 use aws_smithy_async::rt::sleep::{default_async_sleep, AsyncSleep, SharedAsyncSleep};
-use aws_smithy_async::time::SharedTimeSource;
+use aws_smithy_async::time::{SharedTimeSource, TimeSource};
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_runtime_api::client::connection::CaptureSmithyConnection;
 use aws_smithy_runtime_api::client::connection::ConnectionMetadata;
@@ -55,7 +55,24 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::RwLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Default elapsed clock for APIs that accept a Smithy `TimeSource`.
+/// These values are private duration coordinates, not wall-clock timestamps.
+#[derive(Debug)]
+pub(crate) struct ConnectorElapsedTimeSource(Instant);
+
+impl ConnectorElapsedTimeSource {
+    pub(crate) fn shared() -> SharedTimeSource {
+        SharedTimeSource::new(Self(Instant::now()))
+    }
+}
+
+impl TimeSource for ConnectorElapsedTimeSource {
+    fn now(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH + self.0.elapsed()
+    }
+}
 
 /// Optional timing for one complete HTTP connector call.
 pub(crate) struct ConnectorCallTimer {
@@ -66,23 +83,65 @@ pub(crate) struct ConnectorCallTimer {
 
 impl ConnectorCallTimer {
     /// Starts timing when the request asks the connector to capture telemetry.
-    pub(crate) fn start(request: &HttpRequest, time_source: &SharedTimeSource) -> Option<Self> {
+    pub(crate) fn start(
+        request: &HttpRequest,
+        time_source: &SharedTimeSource,
+    ) -> Option<ConnectorCallObservation> {
         let capture = request.extension::<CaptureHttpAttemptTelemetry>()?.clone();
-        let time_source = time_source.clone();
+        let monotonic_start = Instant::now();
         let started_at = time_source.now();
-        Some(Self {
-            capture,
-            time_source,
-            started_at,
+        Some(ConnectorCallObservation {
+            timer: Some(Self {
+                capture,
+                time_source: time_source.clone(),
+                started_at,
+            }),
+            monotonic_start,
         })
     }
 
     /// Records the interval when the connector call returns.
-    pub(crate) fn finish(self) {
+    fn finish(self) -> bool {
         let Ok(duration) = self.time_source.now().duration_since(self.started_at) else {
-            return;
+            return false;
         };
         self.capture.record_connector_call_duration(duration);
+        true
+    }
+}
+
+/// Records an incomplete interval without populating the complete-call capture.
+pub(crate) struct ConnectorCallObservation {
+    timer: Option<ConnectorCallTimer>,
+    monotonic_start: Instant,
+}
+
+impl ConnectorCallObservation {
+    pub(crate) fn finish(mut self) {
+        let timer = self.timer.take().expect("connector timing is active");
+        if !timer.finish() {
+            self.report_censored("invalid_clock");
+        }
+    }
+
+    fn report_censored(&self, outcome: &'static str) {
+        let elapsed = self.monotonic_start.elapsed();
+        tracing::info!(
+            event = "aws_connector_call",
+            outcome,
+            censored = true,
+            elapsed_secs = elapsed.as_secs(),
+            elapsed_subsec_nanos = elapsed.subsec_nanos(),
+            "AWS connector call duration was censored"
+        );
+    }
+}
+
+impl Drop for ConnectorCallObservation {
+    fn drop(&mut self) {
+        if self.timer.is_some() && !std::thread::panicking() {
+            self.report_censored("cancelled");
+        }
     }
 }
 
@@ -159,7 +218,7 @@ impl<Tls: Default> Default for ConnectorBuilder<Tls> {
         Self {
             connector_settings: None,
             sleep_impl: None,
-            time_source: SharedTimeSource::default(),
+            time_source: ConnectorElapsedTimeSource::shared(),
             client_builder: None,
             pool_idle_timeout: None,
             pool_max_idle_per_host: None,
@@ -643,6 +702,9 @@ where
         let mut request = match request.try_into_http1x() {
             Ok(request) => request,
             Err(err) => {
+                if let Some(timer) = connector_call_timer {
+                    timer.finish();
+                }
                 return HttpConnectorFuture::ready(Err(ConnectorError::user(err.into())));
             }
         };

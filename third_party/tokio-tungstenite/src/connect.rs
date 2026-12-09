@@ -104,11 +104,16 @@ async fn connect_socket(
 ) -> Result<TcpStream, Error> {
     #[cfg(feature = "proxy")]
     if let Some(proxy) = tungstenite::proxy::ProxyConfig::from_env(request.uri())? {
-        let socket = connect_happy_eyeballs((unbracket_host(&proxy.host), proxy.port)).await?;
-        if disable_nagle {
-            socket.set_nodelay(true)?;
-        }
-        return crate::proxy::connect_tcp_via_proxy(socket, &proxy, domain, port).await;
+        let dial_proxy = || async {
+            let socket = connect_happy_eyeballs((unbracket_host(&proxy.host), proxy.port)).await?;
+            if disable_nagle {
+                socket.set_nodelay(true)?;
+            }
+            Ok(socket)
+        };
+        let socket = dial_proxy().await?;
+        return crate::proxy::connect_tcp_via_proxy_with(socket, &proxy, domain, port, dial_proxy)
+            .await;
     }
 
     let socket = connect_happy_eyeballs((domain, port)).await?;

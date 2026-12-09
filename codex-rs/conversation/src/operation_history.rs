@@ -33,8 +33,30 @@ pub struct OperationAttempt {
     owner_failure_preview: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archived_original: Option<ArchivedOperationAttempt>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    handler_not_started: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    observation_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    process_collection: Option<ProcessCollection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_resolution: Option<ProcessResolution>,
+    #[serde(skip)]
+    persistence_unavailable: bool,
     #[serde(skip)]
     pub recovery_deferred: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ProcessCollection {
+    handle_digest: String,
+    exit_code: i32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ProcessResolution {
+    collector_call_id: String,
+    exit_code: i32,
 }
 
 /// Private tool-history storage, not a model-visible tool-output handle.
@@ -234,16 +256,69 @@ impl OperationAttempts {
         true
     }
 
+    pub(crate) fn resolve_process_collection(
+        &mut self,
+        operation: &str,
+        continuation: &OperationAttempt,
+    ) {
+        let Some(receipt) = continuation.process_collection.as_ref() else {
+            return;
+        };
+        let archive = &self.0;
+        // Each backend bucket contains one strategy. Only a launch can be
+        // resolved by collection; process exit says nothing about whether a
+        // particular ambiguous write/close/terminate request was applied.
+        if !archive.attempts.iter().next().is_some_and(|first| first.strategy.namespace.is_none() && first.strategy.name == "exec_command") {
+            return;
+        }
+        let mut matching = Vec::new();
+        for position in archive.index(operation).unresolved_effect_positions() {
+            let origin = archive.attempts.get(position);
+            if origin.thread_id != continuation.thread_id {
+                continue;
+            }
+            let Some(owner) = origin.original_failure.as_ref() else {
+                continue;
+            };
+            let [handle] = owner.live_operations.as_slice() else {
+                continue;
+            };
+            if handle.tool == "write_stdin" && digest(handle.arguments.clone()) == receipt.handle_digest {
+                matching.push(position);
+            }
+        }
+        if matching.is_empty() {
+            return;
+        }
+        let archive = Arc::make_mut(&mut self.0);
+        let index = archive.index.get_mut().expect("operation index was initialized");
+        for position in matching {
+            let origin = archive.attempts.get(position);
+            let revision = origin.input_revision.as_deref().expect("indexed effective input");
+            index.remove_unresolved_effect(origin, revision, position);
+            let page = Arc::make_mut(&mut archive.attempts.pages[position / ATTEMPT_PAGE_SIZE]);
+            Arc::make_mut(&mut page[position % ATTEMPT_PAGE_SIZE]).owner_resolution =
+                Some(ProcessResolution {
+                    collector_call_id: continuation.call_id.clone(),
+                    exit_code: receipt.exit_code,
+                });
+            archive.attempts.release_archived_recovery(position);
+        }
+    }
+
     pub(crate) fn advisory_for(
         previous: Option<&Self>,
         attempt: &OperationAttempt,
     ) -> OperationAttemptAdvisory {
         let (Some(previous), Some(revision)) = (previous, attempt.input_revision.as_deref()) else {
-            return attempt.advisory(None, None, None);
+            return attempt.advisory(None, None, None, None);
         };
         let index = previous.0.index(&attempt.operation);
         let input = index.by_input.get(revision).and_then(|shard| shard.get(revision));
-        attempt.advisory(Some(&previous.0.attempts), input, index.matching_state(revision, attempt))
+        let state = index.matching_state(revision, attempt);
+        let pending = index.unresolved_effect(revision, attempt)
+            .or_else(|| state.and_then(|state| state.pending_recovery));
+        attempt.advisory(Some(&previous.0.attempts), input, state, pending)
     }
 }
 
@@ -279,12 +354,16 @@ impl<T: Clone + Default> AttemptIndexShards<T> {
 }
 
 type AttemptStateLookup = BTreeMap<String, BTreeMap<String, BTreeMap<String, AttemptStateHistory>>>;
+type UnresolvedEffectLookup = BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>;
 
 #[derive(Clone, Debug, Default)]
 struct AttemptIndex {
     calls_by_thread: AttemptIndexShards<BTreeMap<String, BTreeSet<String>>>,
     by_input: AttemptIndexShards<BTreeMap<String, AttemptInputHistory>>,
     by_state: AttemptIndexShards<AttemptStateLookup>,
+    // The attempt archive already scopes this index to a strategy/backend.
+    // Neither observed state nor configuration is evidence of resolution.
+    unresolved_effects: AttemptIndexShards<UnresolvedEffectLookup>,
 }
 
 impl AttemptIndex {
@@ -318,12 +397,47 @@ impl AttemptIndex {
             .get(&attempt.observed_state_revision)
     }
 
+    fn unresolved_effect(&self, revision: &str, attempt: &OperationAttempt) -> Option<usize> {
+        if !attempt.effective_input_known || attempt.observation_only {
+            return None;
+        }
+        self.unresolved_effects
+            .get(&(&attempt.thread_id, revision))?
+            .get(&attempt.thread_id)?
+            .get(revision)?
+            .last()
+            .copied()
+    }
+
+    fn unresolved_effect_positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.unresolved_effects.shards.iter().flatten()
+            .flat_map(|shard| shard.values())
+            .flat_map(BTreeMap::values)
+            .flat_map(|positions| positions.iter().copied())
+    }
+
+    fn remove_unresolved_effect(&mut self, attempt: &OperationAttempt, revision: &str, position: usize) {
+        let shard = self.unresolved_effects.get_mut(&(&attempt.thread_id, revision));
+        if let Some(inputs) = shard.get_mut(&attempt.thread_id) {
+            if let Some(positions) = inputs.get_mut(revision) {
+                positions.remove(&position);
+                if positions.is_empty() {
+                    inputs.remove(revision);
+                }
+            }
+            if inputs.is_empty() {
+                shard.remove(&attempt.thread_id);
+            }
+        }
+    }
+
     fn pending_positions(&self) -> BTreeSet<usize> {
         self.by_state.shards.iter().flatten()
             .flat_map(|shard| shard.values())
             .flat_map(BTreeMap::values)
             .flat_map(BTreeMap::values)
             .filter_map(|state| state.pending_recovery)
+            .chain(self.unresolved_effect_positions())
             .collect()
     }
 
@@ -353,7 +467,18 @@ impl AttemptIndex {
                 return state.pending_recovery.take();
             }
             if attempt.requires_owner_recovery() {
-                return state.pending_recovery.replace(position);
+                if attempt.observation_only {
+                    // Preserve observation retry behavior without treating a
+                    // trusted read-only runtime as an unresolved external action.
+                    return state.pending_recovery.replace(position);
+                }
+                self.unresolved_effects
+                    .get_mut(&(&attempt.thread_id, revision))
+                    .entry(attempt.thread_id.clone())
+                    .or_default()
+                    .entry(revision.to_owned())
+                    .or_default()
+                    .insert(position);
             }
         }
         None
@@ -409,6 +534,11 @@ impl OperationAttempt {
             original_failure: None,
             owner_failure_preview: None,
             archived_original: None,
+            handler_not_started: false,
+            observation_only: false,
+            process_collection: None,
+            owner_resolution: None,
+            persistence_unavailable: false,
             recovery_deferred: false,
         }
     }
@@ -430,6 +560,36 @@ impl OperationAttempt {
     pub fn mark_requested_input(&mut self) {
         self.effective_input_known = false;
     }
+
+    pub fn mark_handler_not_started(&mut self) {
+        self.handler_not_started = true;
+    }
+
+    pub fn mark_observation_only(&mut self) {
+        self.observation_only = true;
+    }
+
+    // Set only by the native dispatch adapter, not from a model assertion.
+    pub fn record_process_collection(&mut self, handle_digest: String, exit_code: i32) {
+        self.process_collection = Some(ProcessCollection { handle_digest, exit_code });
+    }
+
+    pub(crate) fn has_process_collection(&self) -> bool {
+        self.process_collection.is_some()
+    }
+
+    pub fn mark_persistence_unavailable(&mut self) {
+        self.persistence_unavailable = true;
+    }
+
+    pub fn owner_effects(&self) -> Option<codex_protocol::tool_failure::ToolEffectsState> {
+        self.original_failure.as_ref().map(|failure| failure.effects)
+    }
+
+    pub fn owner_continuation_count(&self) -> usize {
+        self.original_failure.as_ref().map_or(0, |failure| failure.live_operations.len())
+    }
+
 
     fn record_failure(&mut self, failure: ToolFailure) {
         self.failure_code = Some(failure.code);
@@ -453,7 +613,8 @@ impl OperationAttempt {
     }
 
     fn requires_owner_recovery(&self) -> bool {
-        self.unsuccessful() && self.original_failure.as_ref().is_some_and(|failure| {
+        !self.handler_not_started && self.owner_resolution.is_none()
+            && self.unsuccessful() && self.original_failure.as_ref().is_some_and(|failure| {
             let admission_refused = self.strategy.namespace.as_deref() == Some("agents")
                 && self.strategy.name == "spawn_agent"
                 && failure.dispatch_state
@@ -461,9 +622,21 @@ impl OperationAttempt {
                 && failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::Completed
                 && failure.code == ToolFailureCode::Failed
                 && failure.live_operations.is_empty();
-            // Admission refusal does not duplicate a launch. This is not
+            // The native process owner already refuses a replacement while
+            // a matching managed build is pending. This result did not launch
+            // anything. A permanent generic fence would mask that owner's
+            // release once collection retires the handle.
+            let managed_build_refused = self.strategy.namespace.is_none()
+                && self.strategy.name == "exec_command"
+                && failure.code == ToolFailureCode::RequiredOperationBlocked
+                && failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::NotStarted
+                && failure.effects == codex_protocol::tool_failure::ToolEffectsState::None
+                && !failure.live_operations.is_empty()
+                && failure.live_operations.iter().all(|handle| handle.tool == "write_stdin");
+            // These admission refusals do not duplicate a launch. This is not
             // permission to skip current gates.
-            !admission_refused && (failure.effects == codex_protocol::tool_failure::ToolEffectsState::Unknown
+            !admission_refused && !managed_build_refused
+                && (failure.effects == codex_protocol::tool_failure::ToolEffectsState::Unknown
                 || failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::Unknown
                 || !failure.live_operations.is_empty())
         })
@@ -474,9 +647,8 @@ impl OperationAttempt {
         attempts: Option<&AttemptPages>,
         input: Option<&AttemptInputHistory>,
         state: Option<&AttemptStateHistory>,
+        pending_recovery: Option<usize>,
     ) -> OperationAttemptAdvisory {
-        // Only a success for this exact observed state settles uncertainty.
-        let pending_recovery = state.and_then(|state| state.pending_recovery);
         let recovery_required = pending_recovery.is_some();
         // All these records have the same exact strategy and parameters. Surface
         // its latest relevant failure and occurrence count, not an ever-growing
@@ -512,9 +684,15 @@ impl OperationAttempt {
                 "fingerprint": attempt.fingerprint,
                 "owner_failure": attempt.owner_failure_preview.clone()
                     .or_else(|| attempt.original_failure.as_ref().map(bounded_owner_failure)),
-                "same_observed_state": same_state_failure.is_some(),
+                "observed_state_revision": attempt.observed_state_revision,
+                "configuration_revision": attempt.configuration_revision,
+                "same_observed_state": attempt.observed_state_revision == self.observed_state_revision,
+                "effect_state": attempt.owner_effects(),
+                "owner_resolution": attempt.owner_resolution,
+                "restart_protection": attempt.persistence_unavailable.then_some("not_confirmed"),
             })),
-            "retry_policy": "memory_is_not_authorization_or_a_permanent_retry_ban; unchanged_uncertain_attempts_require_owner_recovery_first; changed_state_or_settled_no_effects_transient_failures_allow_reconsideration",
+            "recovery_reason": recovery_required.then_some("originating_owner_resolution_missing"),
+            "retry_policy": "memory_is_not_authorization_or_a_permanent_retry_ban; unresolved_effects_require_owner_recovery_regardless_of_observed_state; settled_no_effects_transient_failures_allow_reconsideration",
         });
         OperationAttemptAdvisory {
             delivery,
@@ -538,7 +716,7 @@ impl OperationAttempt {
             return None;
         }
         let mut failure = ToolFailure::no_effects(ToolFailureCode::UncertainEffects,
-            "Unchanged retry was not started: recover the previous invocation's uncertain effects or live operation first.");
+            "Retry was not started: recover the originating invocation's uncertain effects or live operation first.");
         failure.safe_next_actions.clone_from(&owner.safe_next_actions);
         failure.live_operations.clone_from(&owner.live_operations);
         failure.details = Some(serde_json::json!({
@@ -550,6 +728,7 @@ impl OperationAttempt {
         Some(failure)
     }
 }
+
 
 /// The dispatch owner keeps exact continuation arguments separate from the
 /// bounded model-facing view. Only the archive persists the original failure.

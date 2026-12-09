@@ -4,7 +4,7 @@ use crate::chars::{Char, CharClass};
 use crate::matrix::{MatcherDataView, MatrixCell, ScoreCell};
 use crate::score::{
     BONUS_BOUNDARY, BONUS_CONSECUTIVE, BONUS_FIRST_CHAR_MULTIPLIER, MAX_PREFIX_BONUS,
-    PENALTY_GAP_EXTENSION, PENALTY_GAP_START, PREFIX_BONUS_SCALE, SCORE_MATCH,
+    PENALTY_GAP_EXTENSION, PENALTY_GAP_START, PREFIX_BONUS_SCALE, SCORE_MATCH, WideScore,
 };
 use crate::{Config, Matcher};
 
@@ -17,7 +17,7 @@ impl Matcher {
         greedy_end: usize,
         end: usize,
         indices: &mut Vec<u32>,
-    ) -> Option<u16> {
+    ) -> Option<WideScore> {
         // construct a matrix (and copy the haystack), the matrix and haystack size are bounded
         // to avoid the slow O(mn) time complexity for large inputs. Furthermore, it allows
         // us to treat needle indices as u16
@@ -53,7 +53,7 @@ impl Matcher {
         if INDICES {
             matrix.reconstruct_optimal_path(match_end as u16, indices, matrix_len, start as u32);
         }
-        Some(match_score_cell.score)
+        Some(WideScore::from(match_score_cell.score))
     }
 }
 

@@ -29,10 +29,10 @@ void ts_tree_cursor_current_status(
   TSFieldId *field_id,
   bool *has_later_siblings,
   bool *has_later_named_siblings,
-  bool *can_have_later_siblings_with_this_field,
-  TSSymbol *supertypes,
-  unsigned *supertype_count
+  bool *can_have_later_siblings_with_this_field
 );
+bool ts_tree_cursor_has_supertype(const TSTreeCursor *_self, TSSymbol supertype);
+bool ts_tree_cursor_has_later_named_siblings(const TSTreeCursor *_self, uint32_t visible_parent_count);
 
 TreeCursorStep ts_tree_cursor_goto_first_child_internal(TSTreeCursor *_self);
 TreeCursorStep ts_tree_cursor_goto_next_sibling_internal(TSTreeCursor *_self);

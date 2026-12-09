@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
+use codex_protocol::tool_failure::ToolFieldError;
 use codex_tools::JsonSchema;
 use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
+use codex_utils_path_uri::PathUriParseError;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -65,21 +69,24 @@ impl ToolExecutor<ToolInvocation> for ChecksumFileHandler {
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
-            let error = |message: String| FunctionCallError::structured(
-                codex_protocol::tool_failure::ToolFailure::no_effects(
-                    codex_protocol::tool_failure::ToolFailureCode::Failed, message,
-                ).with_completed_execution(),
-            );
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(error("checksum_file requires function arguments".into()));
+                return Err(FunctionCallError::structured(ToolFailure::handler_refusal(
+                    ToolFailureCode::InvalidInput,
+                    "checksum_file requires function arguments",
+                    "checksum_payload",
+                )));
             };
             let args: Arguments = parse_arguments(arguments)?;
             let expected = args
                 .if_sha256
                 .map(|hash| {
                     if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                        return Err(error(
-                            "if_sha256 must be a 64-character hexadecimal SHA-256".into(),
+                        return Err(checksum_input_failure(
+                            "invalid_expected_digest",
+                            "/if_sha256",
+                            "a 64-character hexadecimal SHA-256",
+                            "Supply a complete hexadecimal digest or omit if_sha256.",
+                            "if_sha256 must be a 64-character hexadecimal SHA-256",
                         ));
                     }
                     Ok(hash.to_ascii_lowercase())
@@ -118,9 +125,45 @@ pub(super) struct ChecksumFailure {
     pub(super) message: String,
 }
 
+fn checksum_input_failure(
+    reason: &str,
+    path: &str,
+    expected: &str,
+    correction: &str,
+    message: impl Into<String>,
+) -> FunctionCallError {
+    let mut failure = ToolFailure::handler_refusal(ToolFailureCode::InvalidInput, message, reason);
+    failure.field_errors.push(ToolFieldError {
+        path: path.into(),
+        expected: expected.into(),
+        correction: correction.into(),
+    });
+    FunctionCallError::structured(failure)
+}
+
 impl ChecksumFailure {
     fn into_tool_error(self) -> FunctionCallError {
-        use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
+        match self.reason {
+            "invalid_path" => {
+                return checksum_input_failure(
+                    self.reason,
+                    "/path",
+                    "a regular file path resolvable in the selected execution environment",
+                    "Supply an absolute or resolvable cwd-relative file path.",
+                    self.message,
+                );
+            }
+            "unknown_environment" => {
+                return checksum_input_failure(
+                    self.reason,
+                    "/environment_id",
+                    "an execution environment selected for this turn",
+                    "Supply a selected environment ID or omit environment_id for the default.",
+                    self.message,
+                );
+            }
+            _ => {}
+        }
         let code = match self.reason {
             "access_denied" => ToolFailureCode::PermissionDenied,
             "cancelled" => ToolFailureCode::Cancelled,
@@ -149,25 +192,40 @@ pub(super) async fn stream_source(
     environment_id: Option<&str>,
     include_text_diagnostics: bool,
 ) -> Result<FileChecksum, ChecksumFailure> {
-    let error = |message: String| ChecksumFailure {
-        reason: "source_unavailable",
-        message,
-    };
-    let environment = wait_for_tool_environment(
-        &invocation.step_context.environments,
-        environment_id,
-        &invocation.cancellation_token,
-    )
-    .await
-    .map_err(|failure| ChecksumFailure {
-        reason: "environment_unavailable",
-        message: failure.to_string(),
-    })?
-    .ok_or_else(|| error("checksum_file requires a selected execution environment".into()))?;
-    let path = environment
-        .cwd()
-        .join(path)
-        .map_err(|err| error(err.to_string()))?;
+    let environments = &invocation.step_context.environments;
+    if let Some(id) = environment_id
+        && !environments.turn_environments.iter().any(|entry| entry.environment_id == id)
+        && !environments.starting.iter().any(|entry| entry.selection.environment_id == id)
+    {
+        return Err(ChecksumFailure {
+            reason: "unknown_environment",
+            message: "checksum_file requires an environment selected for this turn".into(),
+        });
+    }
+    let environment = wait_for_tool_environment(environments, environment_id, &invocation.cancellation_token)
+        .await
+        .map_err(|failure| ChecksumFailure {
+            reason: "environment_unavailable",
+            message: failure.to_string(),
+        })?
+        .ok_or_else(|| ChecksumFailure {
+            reason: "environment_unavailable",
+            message: "checksum_file requires a selected execution environment".into(),
+        })?;
+    let path = environment.cwd().join(path).map_err(|error| {
+        // The resolver can reject the selected cwd as well as the supplied path.
+        if matches!(&error, PathUriParseError::InvalidFileUriPath { path: rejected } if rejected == path) {
+            ChecksumFailure {
+                reason: "invalid_path",
+                message: "path cannot be resolved in the selected execution environment".into(),
+            }
+        } else {
+            ChecksumFailure {
+                reason: "source_unavailable",
+                message: error.to_string(),
+            }
+        }
+    })?;
     let sandbox = invocation
         .step_context
         .turn
@@ -192,7 +250,7 @@ pub(super) async fn stream_source(
             _ if sharing_violation(&err) => "access_denied",
             std::io::ErrorKind::NotFound => "source_unavailable",
             std::io::ErrorKind::Unsupported => "unsupported_backend",
-            _ => "source_unavailable",
+            _ => "io_failure",
         },
         message: format!(
             "unable to checksum {}: {err}; no digest returned",

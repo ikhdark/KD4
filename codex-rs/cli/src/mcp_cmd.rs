@@ -543,7 +543,9 @@ async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
         config.auth_keyring_backend_kind(),
         auth.as_ref(),
         &McpRuntimeContext::new(
-            Arc::new(EnvironmentManager::without_environments()),
+            Arc::new(EnvironmentManager::without_environments_with_http_client_factory(
+                config.http_client_factory(),
+            )),
             config.cwd.to_path_buf(),
         ),
     )

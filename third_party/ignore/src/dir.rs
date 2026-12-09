@@ -977,6 +977,10 @@ impl IgnoreBuilder {
         self.opts.ignore_case_insensitive = yes;
         self
     }
+
+    pub(crate) fn is_case_insensitive(&self) -> bool {
+        self.opts.ignore_case_insensitive
+    }
 }
 
 /// Creates a new gitignore matcher for the directory given.

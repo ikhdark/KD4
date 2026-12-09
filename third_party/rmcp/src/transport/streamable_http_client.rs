@@ -21,7 +21,7 @@ use tracing::debug;
 
 use super::common::client_side_sse::{
     DEFAULT_MAX_SSE_EVENT_SIZE, ExponentialBackoff, ReconnectErrorDisposition, SSE_POLL_BUDGET,
-    SseRetryPolicy, SseStreamReconnect,
+    SseRetryPolicy, SseStreamReconnect, decode_message_event, is_malformed_message,
 };
 use crate::{
     RoleClient,
@@ -42,7 +42,12 @@ use crate::{
 
 type BoxedSseStream = BoxStream<'static, Result<Sse, SseError>>;
 type QueuedSseMessage = (ServerJsonRpcMessage, Option<ProtocolVersion>);
-type SseTaskResult<E> = (Option<RequestId>, Result<(), StreamableHttpError<E>>);
+enum SseTaskOrigin {
+    Listener,
+    Response(Option<RequestId>),
+    Unknown,
+}
+type SseTaskResult<E> = (SseTaskOrigin, Result<(), StreamableHttpError<E>>);
 const SESSION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_ACTIVE_RESPONSE_STREAMS: usize = 256;
 const MAX_TRACKED_SESSION_CALLBACKS: usize = 1024;
@@ -750,13 +755,9 @@ impl StreamableHttpPostResponse {
             Self::Json(message, session_id) => Ok((message, session_id)),
             Self::Sse(mut stream, session_id) => {
                 while let Some(event) = stream.next().await {
-                    let event = event?;
-                    let payload = event.data.unwrap_or_default();
-                    if payload.trim().is_empty() {
+                    let Some(message) = decode_message_event(&event?)? else {
                         continue;
-                    }
-
-                    let message: ServerJsonRpcMessage = serde_json::from_str(&payload)?;
+                    };
 
                     if matches!(
                         message,
@@ -1097,6 +1098,21 @@ impl<C: StreamableHttpClient> SseStreamReconnect for StreamableHttpClientReconne
         }
     }
 
+    fn reconnect_retry_after(&self, error: &Self::Error) -> Option<Duration> {
+        let StreamableHttpError::HttpStatus(status) = error else {
+            return None;
+        };
+        if status.status != 429 && !(500..=599).contains(&status.status) {
+            return None;
+        }
+        let value = status.retry_after.as_deref()?.trim_ascii();
+        if value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return value.parse().ok().map(Duration::from_secs);
+        }
+        let retry_at = httpdate::parse_http_date(value).ok()?;
+        Some(retry_at.duration_since(std::time::SystemTime::now()).unwrap_or_default())
+    }
+
     fn map_fatal_stream_error(&mut self, error: SseError) -> Option<Self::Error> {
         Some(StreamableHttpError::Sse(error))
     }
@@ -1105,11 +1121,10 @@ impl<C: StreamableHttpClient> SseStreamReconnect for StreamableHttpClientReconne
 /// Whether a stream-triggered session recovery may run now.
 ///
 /// This is an event-driven throttle, not a scheduler: it only decides whether
-/// the session-expired event being handled may trigger recovery, and a
-/// suppressed event is dropped rather than retried on a timer. The interval
+/// the session-expired event being handled may trigger recovery. The interval
 /// prevents a server that answers every replacement listener with 404 from
-/// driving an initialize hot loop, because the initial listener GET has no
-/// backoff of its own.
+/// driving an initialize hot loop. If that listener cannot recover, the
+/// transport closes rather than silently losing server-initiated messages.
 fn stream_recovery_allowed(last_attempt: Option<tokio::time::Instant>, timeout: Duration) -> bool {
     last_attempt.is_none_or(|attempt| attempt.elapsed() >= timeout)
 }
@@ -1598,11 +1613,12 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                         }
                         None => return Poll::Ready(None),
                     };
-                    if matches!(event.event.as_deref(), None | Some("") | Some("message"))
-                        && let Some(data) = event.data.as_deref()
-                        && let Ok(message) = serde_json::from_str(data)
-                    {
-                        return Poll::Ready(Some(Ok(message)));
+                    match decode_message_event(&event) {
+                        Ok(Some(message)) => return Poll::Ready(Some(Ok(message))),
+                        Ok(None) => {}
+                        Err(error) => {
+                            return Poll::Ready(Some(Err(StreamableHttpError::Sse(error))));
+                        }
                     }
                 }
                 cx.waker().wake_by_ref();
@@ -1743,7 +1759,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                 Err(StreamableHttpError::ServerDoesNotSupportSse) => Ok(()),
                 result => result,
             };
-            (None, result)
+            (SseTaskOrigin::Listener, result)
         });
     }
 
@@ -2152,7 +2168,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
             RecoveryTimeout,
             ServerMessage(QueuedSseMessage),
             StreamResult {
-                request_id: Option<RequestId>,
+                origin: SseTaskOrigin,
                 result: Result<(), StreamableHttpError<C::Error>>,
             },
         }
@@ -2169,6 +2185,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         let mut retrying_recovery = false;
         // A session-expired GET has no POST to retry; recovery only replaces the session.
         let mut recovery_requested = false;
+        let mut listener_expired = false;
         let mut last_stream_recovery: Option<tokio::time::Instant> = None;
         let mut barrier_in_flight = false;
         let max_concurrent_requests = config.max_concurrent_requests.max(1);
@@ -2263,11 +2280,14 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                             None,
                         );
                         reset.extensions.insert(StreamableHttpSessionReset);
+                        // This shares the FIFO with replacement replies. The
+                        // service invalidates its cache before accepting them.
                         context
                             .send_to_handler(ServerJsonRpcMessage::notification(
                                 crate::model::ServerNotification::CustomNotification(reset),
                             ))
                             .await?;
+                        listener_expired = false;
                         if let Some(session_id) = &session_id {
                             Self::spawn_common_stream(
                                 streams,
@@ -2295,6 +2315,12 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                             &mut pending_stream_response_ids,
                             error,
                         );
+                        if listener_expired {
+                            return Err(WorkerQuitReason::fatal(
+                                StreamableHttpError::SessionExpired,
+                                "session recovery failed after the SSE listener expired",
+                            ));
+                        }
                     }
                 }
                 continue;
@@ -2389,11 +2415,9 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                 },
                 terminated_stream = streams.join_next(), if !streams.is_empty() => {
                     match terminated_stream {
-                        Some(Ok((request_id, result))) => {
-                            Event::StreamResult { request_id, result }
-                        }
+                        Some(Ok((origin, result))) => Event::StreamResult { origin, result },
                         Some(Err(error)) => Event::StreamResult {
-                            request_id: None,
+                            origin: SseTaskOrigin::Unknown,
                             result: Err(StreamableHttpError::TokioJoinError(error)),
                         },
                         None => continue,
@@ -2749,7 +2773,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                                     version,
                                 )
                                 .await;
-                                (stream_request_id, result)
+                                (SseTaskOrigin::Response(stream_request_id), result)
                             });
                             tracing::trace!("got new sse stream");
                             Ok(())
@@ -2791,10 +2815,17 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                     )
                     .await?;
                 }
-                Event::StreamResult { request_id, result } => {
+                Event::StreamResult { origin, result } => {
                     let session_expired =
                         matches!(&result, Err(StreamableHttpError::SessionExpired));
-                    if let Some(request_id) = request_id {
+                    let malformed = matches!(
+                        &result,
+                        Err(StreamableHttpError::Sse(error)) if is_malformed_message(error)
+                    );
+                    let is_listener = matches!(&origin, SseTaskOrigin::Listener);
+                    if matches!(&origin, SseTaskOrigin::Response(Some(_)))
+                        || (is_listener && (malformed || session_expired))
+                    {
                         Self::drain_queued_stream_messages(
                             &mut sse_worker_rx,
                             &mut context,
@@ -2805,6 +2836,8 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                             &negotiated_version,
                         )
                         .await?;
+                    }
+                    if let SseTaskOrigin::Response(Some(request_id)) = origin {
                         let cancelled = request_stream_cancellations
                             .remove(&request_id)
                             .is_some_and(|registration| registration.token().is_cancelled());
@@ -2815,6 +2848,8 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                             // caller with the session-expiry signal instead.
                             let error = if session_expired {
                                 ErrorData::internal_error("Session expired (HTTP 404)", None)
+                            } else if malformed {
+                                ErrorData::parse_error("invalid JSON-RPC SSE message", None)
                             } else {
                                 ErrorData::transport_closed(
                                     "streamable HTTP response stream closed before its final response",
@@ -2832,23 +2867,40 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                         && config.reinit_on_expired_session
                         && saved_init_request.is_some()
                         && original_peer.is_some()
-                        && stream_recovery_allowed(
+                    {
+                        listener_expired |= is_listener;
+                        if stream_recovery_allowed(
                             last_stream_recovery,
                             config.session_recovery_timeout,
-                        )
-                    {
-                        last_stream_recovery = Some(tokio::time::Instant::now());
-                        recovery_requested = true;
-                        if recovery_deadline.is_none() {
-                            recovery_deadline =
-                                Some(tokio::time::Instant::now() + config.session_recovery_timeout);
+                        ) {
+                            let now = tokio::time::Instant::now();
+                            last_stream_recovery = Some(now);
+                            recovery_requested = true;
+                            if recovery_deadline.is_none() {
+                                recovery_deadline = Some(now + config.session_recovery_timeout);
+                            }
+                        } else if is_listener
+                            && !recovery_requested
+                            && (retrying_recovery || recovery_posts.is_empty())
+                        {
+                            return Err(WorkerQuitReason::fatal(
+                                StreamableHttpError::SessionExpired,
+                                "SSE listener expired before another session recovery was allowed",
+                            ));
                         }
                     }
-                    if result.is_err() {
-                        tracing::warn!(
-                            "sse client event stream terminated with error: {:?}",
-                            result
-                        );
+                    if let Err(error) = result {
+                        if is_listener && malformed {
+                            return Err(WorkerQuitReason::fatal(
+                                error,
+                                "invalid JSON-RPC on the SSE listener",
+                            ));
+                        }
+                        if malformed {
+                            tracing::warn!(%error, "sse client event stream terminated with error");
+                        } else {
+                            tracing::warn!(?error, "sse client event stream terminated with error");
+                        }
                     }
                 }
             }
@@ -3121,10 +3173,9 @@ pub struct StreamableHttpClientTransportConfig {
     /// Stream-triggered recovery is event-driven, not scheduled:
     /// [`Self::session_recovery_timeout`] is a minimum interval between attempts,
     /// not a retry window. If the replacement listener also receives a `404`
-    /// inside that interval, the event is dropped. No further recovery is queued
-    /// and no timer retries it, so an idle client stays without server-initiated
-    /// messages until a later session-expired event (from a POST or another
-    /// stream) triggers recovery again.
+    /// inside that interval with no other recovery queued, or listener-triggered
+    /// recovery fails, the transport closes instead of staying connected
+    /// without server-initiated messages. No timer retries recovery.
     pub reinit_on_expired_session: bool,
 }
 

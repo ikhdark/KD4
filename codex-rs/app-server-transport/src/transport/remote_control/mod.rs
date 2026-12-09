@@ -17,7 +17,7 @@ use self::desired_state::RemoteControlDesiredState;
 use self::desired_state::acquire_persistence_lock;
 use self::enroll::RemoteControlEnrollment;
 use self::enroll::load_persisted_remote_control_enrollment;
-use self::enroll::update_persisted_remote_control_enrollment;
+use self::enroll::persist_remote_control_enrollment;
 use self::server_api::RemoteControlCooldown;
 use self::server_api::RemoteControlDeadline;
 use self::server_api::enroll_remote_control_server_with_client;
@@ -68,12 +68,13 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
-use tokio::sync::SemaphorePermit;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
@@ -298,7 +299,9 @@ enum RemoteControlEnrollmentSelection {
 struct RemoteControlEnrollmentState {
     enrollment: StdMutex<Option<RemoteControlEnrollment>>,
     selection_changed: watch::Sender<()>,
-    lock: Semaphore,
+    lock: Arc<Semaphore>,
+    persistence_tasks: StdMutex<TaskTracker>,
+    persistence_shutdown: CancellationToken,
     lifecycle: StdMutex<Arc<RemoteControlLifecycle>>,
     retry_after: StdMutex<RemoteControlCooldown>,
     request_policy: watch::Receiver<RemoteControlPolicyDecision>,
@@ -379,11 +382,18 @@ pub fn remote_control_retry_details(error: &io::Error) -> Option<(&'static str, 
 }
 
 impl RemoteControlEnrollmentState {
-    fn new(enrollment: Option<RemoteControlEnrollment>, request_policy: watch::Receiver<RemoteControlPolicyDecision>, request_auth_manager: Arc<AuthManager>) -> Self {
+    fn new(
+        enrollment: Option<RemoteControlEnrollment>,
+        request_policy: watch::Receiver<RemoteControlPolicyDecision>,
+        request_auth_manager: Arc<AuthManager>,
+        persistence_shutdown: CancellationToken,
+    ) -> Self {
         Self {
             enrollment: StdMutex::new(enrollment),
             selection_changed: watch::Sender::new(()),
-            lock: Semaphore::new(1),
+            lock: Arc::new(Semaphore::new(1)),
+            persistence_tasks: StdMutex::new(TaskTracker::new()),
+            persistence_shutdown,
             lifecycle: StdMutex::new(Arc::new(RemoteControlLifecycle::new())),
             retry_after: StdMutex::new(RemoteControlCooldown::default()),
             request_policy,
@@ -440,8 +450,9 @@ impl RemoteControlEnrollmentState {
         retry_at
     }
 
-    async fn lock(&self) -> RemoteControlEnrollmentLease<'_> {
-        let permit = match self.lock.acquire().await {
+    async fn lock(self: &Arc<Self>) -> RemoteControlEnrollmentLease<'_> {
+        let lifecycle = self.lifecycle();
+        let permit = match self.lock.clone().acquire_owned().await {
             Ok(permit) => permit,
             Err(_) => unreachable!("remote control enrollment lock should stay open"),
         };
@@ -449,8 +460,106 @@ impl RemoteControlEnrollmentState {
             state: self,
             enrollment: self.snapshot(),
             dirty: false,
-            _permit: permit,
+            lifecycle,
+            permit: Arc::new(permit),
         }
+    }
+
+    fn persistence_epoch(&self, lifecycle: &RemoteControlLifecycle) -> io::Result<u64> {
+        self.request_auth_manager.with_policy_identity(|identity| {
+            if !policy_admits(*self.request_policy.borrow(), identity) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    RemoteControlDisabledByRequirements,
+                ));
+            }
+            if lifecycle.is_retired() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "remote control operation retired by disable",
+                ));
+            }
+            Ok(identity.current_epoch)
+        })?
+    }
+
+    async fn run_persistence<G, T>(
+        self: &Arc<Self>,
+        lifecycle: Option<&Arc<RemoteControlLifecycle>>,
+        guards: G,
+        operation: impl Future<Output = io::Result<T>> + Send + 'static,
+    ) -> io::Result<(G, T)>
+    where
+        G: Send + 'static,
+        T: Send + 'static,
+    {
+        let fence = lifecycle
+            .map(|lifecycle| {
+                self.persistence_epoch(lifecycle)
+                    .map(|epoch| (lifecycle.clone(), epoch))
+            })
+            .transpose()?;
+        let (reply, result) = oneshot::channel();
+        {
+            let tasks = self
+                .persistence_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.persistence_shutdown.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    RemoteControlUnavailable,
+                ));
+            }
+            let state = self.clone();
+            // SQLx may still step a queued statement after dropping its receiver.
+            // Only the owner awaits SQLx; cancellation drops the RPC/socket waiter,
+            // not this task or its ordering permits.
+            tasks.spawn(async move {
+                if reply.is_closed() {
+                    return;
+                }
+                let settled = async {
+                    if state.persistence_shutdown.is_cancelled() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            RemoteControlUnavailable,
+                        ));
+                    }
+                    if let Some((lifecycle, epoch)) = &fence
+                        && state.persistence_epoch(lifecycle)? != *epoch
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "remote control policy identity changed",
+                        ));
+                    }
+                    if reply.is_closed() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    let value = operation.await?;
+                    Ok((guards, value))
+                }
+                .await;
+                let _ = reply.send(settled);
+            });
+        }
+        result.await.map_err(io::Error::other)?
+    }
+
+    async fn drain_persistence(&self) {
+        let tasks = {
+            let tasks = self
+                .persistence_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Serialize closing the drain with registration. Actual shutdown
+            // rejects new writes; an unexpected socket exit alone must not
+            // prevent a still-running app server from durably disabling.
+            tasks.close();
+            tasks.clone()
+        };
+        tasks.wait().await;
     }
 
     fn snapshot(&self) -> Option<RemoteControlEnrollment> {
@@ -489,10 +598,11 @@ impl RemoteControlEnrollmentState {
 }
 
 struct RemoteControlEnrollmentLease<'a> {
-    state: &'a RemoteControlEnrollmentState,
+    state: &'a CurrentRemoteControlEnrollment,
     enrollment: Option<RemoteControlEnrollment>,
     dirty: bool,
-    _permit: SemaphorePermit<'a>,
+    lifecycle: Arc<RemoteControlLifecycle>,
+    permit: Arc<OwnedSemaphorePermit>,
 }
 
 impl Deref for RemoteControlEnrollmentLease<'_> {
@@ -724,8 +834,9 @@ impl RemoteControlHandle {
         })?
     }
 
-    // No locks span I/O. Identity/denial changes retire the operation, including
-    // waiters blocked on enrollment or storage, rather than admitting its late result.
+    // No auth or policy guard spans I/O. Identity/denial changes retire the
+    // caller rather than admitting its late result. An already-owned SQLite
+    // mutation still settles under its ordering permits.
     async fn run_with_policy<T>(
         &self,
         operation: impl std::future::Future<Output = io::Result<T>>,
@@ -875,13 +986,13 @@ impl RemoteControlHandle {
         // Join the fair RPC gate before publishing Disabled: an enable that sees the
         // new lifecycle must queue behind this write. Poll only once, without waiting
         // for a held permit. A cooperative-budget yield must not skip registration.
-        let mut transition = std::pin::pin!(self.desired_state_rpc_lock.acquire());
+        let mut transition = std::pin::pin!(self.desired_state_rpc_lock.clone().acquire_owned());
         let queued = tokio::task::unconstrained(async { futures::poll!(transition.as_mut()) }).await;
         // Retire the old generation without waiting for auth, either gate, or storage.
         let disabled = self.with_current_operation_policy(epoch, || Ok(self.transition_disabled()))?;
         // Capture the account while queued, not after an unrelated writer
         // settles. A later login must not retarget an already admitted write.
-        let (account_id, _transition) = tokio::try_join!(
+        let (account_id, transition) = tokio::try_join!(
             async {
                 let auth = load_remote_control_auth(&self.auth_manager).await?;
                 if self.policy_auth_epoch()? != epoch {
@@ -903,17 +1014,19 @@ impl RemoteControlHandle {
                 .map_err(io::Error::other)
             },
         )?;
-        let _persistence = acquire_persistence_lock(&self.desired_state_persistence_lock).await;
+        let persistence = acquire_persistence_lock(&self.desired_state_persistence_lock).await;
         if let Some(probe) = &observation {
             probe.record(702, None, false);
             probe.record(703, Some(&account_id), false);
         }
-        self.persist_preference(
-            app_server_client_name,
-            &account_id,
-            /*remote_control_enabled*/ false,
-        )
-        .await?;
+        let _guards = self
+            .persist_disabled_preference(
+                app_server_client_name,
+                &account_id,
+                transition,
+                persistence,
+            )
+            .await?;
         if let Some(probe) = &observation {
             probe.record(704, Some(&account_id), true);
             probe.record(705, None, true);
@@ -947,28 +1060,36 @@ impl RemoteControlHandle {
         self.publish_status(RemoteControlConnectionStatus::Disabled)
     }
 
-    async fn persist_preference(
+    async fn persist_disabled_preference(
         &self,
         app_server_client_name: Option<&str>,
         account_id: &str,
-        remote_control_enabled: bool,
-    ) -> io::Result<()> {
+        transition: OwnedSemaphorePermit,
+        persistence: OwnedSemaphorePermit,
+    ) -> io::Result<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
         let state_db = self
             .state_db
-            .as_deref()
+            .clone()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, RemoteControlUnavailable))?;
         let remote_control_target = normalize_remote_control_url(&self.remote_control_url)?;
         let app_server_client_name = self.pairing_persistence_key(app_server_client_name)?;
-        state_db
-            .set_remote_control_enabled(
-                &remote_control_target.websocket_url,
-                account_id,
-                app_server_client_name.as_deref(),
-                remote_control_enabled,
-            )
-            .await
-            .map_err(io::Error::other)?;
-        Ok(())
+        let account_id = account_id.to_string();
+        let (guards, ()) = self
+            .current_enrollment
+            .run_persistence(/*lifecycle*/ None, (transition, persistence), async move {
+                state_db
+                    .set_remote_control_enabled(
+                        &remote_control_target.websocket_url,
+                        &account_id,
+                        app_server_client_name.as_deref(),
+                        /*remote_control_enabled*/ false,
+                    )
+                    .await
+                    .map_err(io::Error::other)?;
+                Ok(())
+            })
+            .await?;
+        Ok(guards)
     }
 
     pub fn status(&self) -> RemoteControlStatusChangedNotification {
@@ -1127,7 +1248,7 @@ impl RemoteControlHandle {
     async fn refresh_or_replace_pairing_enrollment(
         &self,
         http_clients: RemoteControlHttpClientSource<'_>,
-        current_enrollment: &mut Option<RemoteControlEnrollment>,
+        current_enrollment: &mut RemoteControlEnrollmentLease<'_>,
         auth: &mut auth::RemoteControlConnectionAuth,
         installation_id: &str,
         server_name: &str,
@@ -1168,7 +1289,7 @@ impl RemoteControlHandle {
     async fn load_or_enroll_pairing_server(
         &self,
         http_clients: RemoteControlHttpClientSource<'_>,
-        current_enrollment: &mut Option<RemoteControlEnrollment>,
+        current_enrollment: &mut RemoteControlEnrollmentLease<'_>,
         auth: &mut auth::RemoteControlConnectionAuth,
         installation_id: &str,
         server_name: &str,
@@ -1195,7 +1316,7 @@ impl RemoteControlHandle {
             .state_db
             .as_deref()
             .ok_or_else(pairing_unavailable_error)?;
-        let _persistence = acquire_persistence_lock(&self.desired_state_persistence_lock).await;
+        let persistence = acquire_persistence_lock(&self.desired_state_persistence_lock).await;
         let persistence_preference = match *self.desired_state_tx.borrow() {
             RemoteControlDesiredState::Enabled {
                 persistence_preference,
@@ -1205,13 +1326,15 @@ impl RemoteControlHandle {
                 return Err(Self::pairing_disabled_error());
             }
         };
-        update_persisted_remote_control_enrollment(
-            Some(state_db),
+        let _persistence = persist_remote_control_enrollment(
+            current_enrollment,
+            state_db,
             &enrollment.remote_control_target,
             &auth.account_id,
             app_server_client_name,
-            Some(&enrollment),
+            &enrollment,
             persistence_preference,
+            persistence,
         )
         .await?;
         publish_current_enrollment(current_enrollment, &enrollment);
@@ -1854,8 +1977,14 @@ pub async fn start_remote_control(
     let websocket_desired_state_tx = desired_state_tx.clone();
     let policy_desired_state_tx = desired_state_tx.clone();
     let websocket_desired_state_persistence_lock = desired_state_persistence_lock.clone();
-    let current_enrollment = Arc::new(RemoteControlEnrollmentState::new(None, shared_policy.subscribe(), auth_manager.clone()));
+    let current_enrollment = Arc::new(RemoteControlEnrollmentState::new(
+        None,
+        shared_policy.subscribe(),
+        auth_manager.clone(),
+        shutdown_token.clone(),
+    ));
     let websocket_current_enrollment = current_enrollment.clone();
+    let persistence_owner = current_enrollment.clone();
     let pairing_persistence_key_required = app_server_client_name_rx.is_some();
     let (pairing_persistence_key, _pairing_persistence_key_rx) = watch::channel(None);
     let websocket_pairing_persistence_key = pairing_persistence_key.clone();
@@ -1897,7 +2026,6 @@ pub async fn start_remote_control(
         status: status_tx.clone(),
     };
     let join_handle = tokio::spawn(async move {
-        let _worker_exit = worker_exit;
         info!(
             remote_control_url = %remote_control_url_for_log,
             installation_id = %installation_id_for_log,
@@ -1956,6 +2084,8 @@ pub async fn start_remote_control(
                 outcome = &mut websocket_task => break outcome,
             }
         };
+        drop(worker_exit);
+        persistence_owner.drain_persistence().await;
         match outcome {
             Ok(()) => {
                 let shutdown_requested = shutdown_token_for_log.is_cancelled();

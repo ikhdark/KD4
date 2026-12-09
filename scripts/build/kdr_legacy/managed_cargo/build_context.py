@@ -13,7 +13,7 @@ import tomllib
 from typing import Mapping
 from typing import Sequence
 
-from scripts.common.process_owner import run_owned
+from scripts.common.process_owner import check_operation, run_owned
 from scripts.build.rust_tool_env import cargo_package_specs
 
 from .cargo_command import (
@@ -477,7 +477,7 @@ def cargo_build_context(
         for name in SOURCE_TREE_FILES:
             path = directory / name
             if path.is_file():
-                capture_config(path, context_path(path))
+                capture_config(path, context_path(path), observe=True)
     home = Path(env.get("CARGO_HOME") or str(Path(env.get("HOME") or env.get("USERPROFILE") or Path.home()) / ".cargo"))
     configured = discover_directory(working_dir / home)
     for value in reversed(local_targets):
@@ -554,9 +554,10 @@ def _rustup_active_toolchain(env: Mapping[str, str], cwd: Path, command: Sequenc
     if env.get("RUSTUP_TOOLCHAIN"):
         return env["RUSTUP_TOOLCHAIN"]
     try:
-        result = subprocess.run(["rustup", "show", "active-toolchain"], cwd=cwd,
-                                env=dict(env), capture_output=True, text=True, timeout=15, check=False)
+        result = run_owned(["rustup", "show", "active-toolchain"], cwd=cwd,
+                           env=dict(env), capture_output=True, text=True, timeout=15, check=False)
     except (OSError, subprocess.SubprocessError):
+        check_operation()
         return None
     selected = result.stdout.split()
     return selected[0] if result.returncode == 0 and selected else None
@@ -584,11 +585,12 @@ def _rustc_identity(env: Mapping[str, str], cwd: Path, command: Sequence[str] = 
     if selector and not compiler:
         query = ["rustup", "run", selector[1:], "rustc", "-vV"]
     try:
-        completed = subprocess.run(
+        completed = run_owned(
             query, cwd=cwd, env=dict(env),
             capture_output=True, text=True, timeout=60, check=False,
         )
     except (OSError, subprocess.SubprocessError):
+        check_operation()
         return None
     return completed.stdout.strip() if completed.returncode == 0 else None
 

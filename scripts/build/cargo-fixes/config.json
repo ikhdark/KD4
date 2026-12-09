@@ -1,0 +1,258 @@
+[
+  {
+    "path": "src/resolver/dep_cache.rs",
+    "sha256": "b9328383c41b802a4efef6a33af6cb811fb492fd73b1f59bc30cdc28a8d86014",
+    "edits": [
+      {
+        "old": "            .query(dep, QueryKind::Exact, &mut |s| match s {\n                IndexSummary::Candidate(summary) => {\n                    // Filter out versions that are too new,\n                    // unless pinned by a lock file or a `[patch]` entry.\n                    //\n                    // Unlike yanked, `cargo update --precise` does not opt in here\n                    // unless `resolver.incompatible-publish-age = \"allow\"` is set.\n                    let too_new = self.version_prefs.too_new(&summary).is_some();\n                    if !too_new || self.version_prefs.should_prefer(&summary.package_id()) {\n                        summaries.push(summary);\n                    }\n                }\n                // Prefer yanked only when\n                //\n                // * it is recorded in lock file or a `[patch]` entry\n                // * it is specified in `cargo update --precise`\n                IndexSummary::Yanked(summary) => {\n                    let pkg_id = summary.package_id();\n                    let allow_precise = pkg_id\n                        .source_id()\n                        .precise_registry_version(pkg_id.name().as_str())\n                        .is_some_and(|(_, to)| to == pkg_id.version());\n                    if allow_precise || self.version_prefs.should_prefer(&pkg_id) {\n                        summaries.push(summary);\n                    }\n                }\n                _ => {}\n            })\n",
+        "new": "            .query(dep, QueryKind::Exact, &mut |index_summary| {\n                let (summary, yanked) = match index_summary {\n                    IndexSummary::Candidate(summary) => (summary, false),\n                    IndexSummary::Yanked(summary) => (summary, true),\n                    _ => return,\n                };\n                let pkg_id = summary.package_id();\n                // Lockfile and patch selections are exceptions to both filters.\n                if self.version_prefs.should_prefer(&pkg_id) {\n                    summaries.push(summary);\n                    return;\n                }\n                // A precise selection opts into yanked versions, but not young versions.\n                if self.version_prefs.too_new(&summary).is_some() {\n                    return;\n                }\n                if !yanked\n                    || pkg_id\n                        .source_id()\n                        .precise_registry_version(pkg_id.name().as_str())\n                        .is_some_and(|(_, to)| to == pkg_id.version())\n                {\n                    summaries.push(summary);\n                }\n            })\n"
+      }
+    ]
+  },
+  {
+    "path": "src/context/config_value.rs",
+    "sha256": "6dd349319ac55719fdb08095d1d682b1ca3650e2ed43f64f770865d6a2756589",
+    "edits": [
+      {
+        "old": "                            parts.push(&key);\n                            entry.merge_helper(value, force, parts).with_context(|| {\n",
+        "new": "                            parts.push(&key);\n                            let merged = entry.merge_helper(value, force, parts);\n                            parts.pop();\n                            merged.with_context(|| {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/editor/dependency.rs",
+    "sha256": "2f3e10ea436b53fc2a0ede5797c7dce558748dc163abfbca38f94d0525780491",
+    "edits": [
+      {
+        "old": "    let relpath = relpath.to_str().unwrap().replace('\\\\', \"/\");\n    Ok(relpath)\n",
+        "new": "    let relpath = relpath.to_str().ok_or_else(|| {\n        anyhow::anyhow!(\n            \"dependency path `{}` cannot be represented as UTF-8 in Cargo.toml\",\n            relpath.display()\n        )\n    })?;\n    #[cfg(windows)]\n    return Ok(relpath.replace('\\\\', \"/\"));\n    #[cfg(not(windows))]\n    Ok(relpath.to_owned())\n"
+      }
+    ]
+  },
+  {
+    "path": "src/context/path.rs",
+    "sha256": "aef43baa2e3d1c763c6671c9e8fdf4bb9a5194ffabfb159b019b0dee96fedde4",
+    "edits": [
+      {
+        "old": "use regex::Regex;\nuse serde::{Deserialize, de::Error};\n",
+        "new": "use serde::{Deserialize, de::Error};\nuse std::ffi::OsString;\n"
+      },
+      {
+        "old": "    /// `replacements` should be an [`IntoIterator`] of tuples with the \"from\" and \"to\" for the\n    /// string replacement\n    pub fn resolve_templated_path(\n        &self,\n        gctx: &GlobalContext,\n        replacements: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,\n    ) -> Result<PathBuf, ResolveTemplateError> {\n        let mut value = self.0.val.clone();\n\n        for (from, to) in replacements {\n            value = value.replace(from.as_ref(), to.as_ref());\n        }\n\n        // Check for expected variables\n        let re = Regex::new(r\"\\{(.*)\\}\").unwrap();\n        if let Some(caps) = re.captures(&value) {\n            return Err(ResolveTemplateError::UnexpectedVariable {\n                variable: caps[1].to_string(),\n                raw_template: self.0.val.clone(),\n            });\n        };\n\n        if value.contains(\"{\") {\n            return Err(ResolveTemplateError::UnexpectedBracket {\n                bracket_type: BracketType::Opening,\n                raw_template: self.0.val.clone(),\n            });\n        }\n\n        if value.contains(\"}\") {\n            return Err(ResolveTemplateError::UnexpectedBracket {\n                bracket_type: BracketType::Closing,\n                raw_template: self.0.val.clone(),\n            });\n        }\n\n        Ok(self.0.definition.root(gctx.cwd()).join(&value))\n",
+        "new": "    /// Each replacement pairs a variable (including its braces) with its value.\n    pub fn resolve_templated_path(\n        &self,\n        gctx: &GlobalContext,\n        replacements: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,\n    ) -> Result<PathBuf, ResolveTemplateError> {\n        let replacements: Vec<_> = replacements.into_iter().collect();\n        self.resolve_templated_path_with(gctx, |token, value| {\n            if let Some((_, replacement)) =\n                replacements.iter().find(|(from, _)| from.as_ref() == token)\n            {\n                let replacement: &str = replacement.as_ref();\n                value.push(replacement);\n                true\n            } else {\n                false\n            }\n        })\n    }\n\n    /// Expands variables only in the original template, using native path strings for values.\n    pub(super) fn resolve_templated_path_with(\n        &self,\n        gctx: &GlobalContext,\n        mut append_replacement: impl FnMut(&str, &mut OsString) -> bool,\n    ) -> Result<PathBuf, ResolveTemplateError> {\n        let mut remaining = self.raw_value();\n        let mut value = OsString::new();\n        while let Some(bracket) = remaining.find(['{', '}']) {\n            value.push(&remaining[..bracket]);\n            let token_start = &remaining[bracket..];\n            if token_start.starts_with('}') {\n                return Err(ResolveTemplateError::UnexpectedBracket {\n                    bracket_type: BracketType::Closing,\n                    raw_template: self.0.val.clone(),\n                });\n            }\n\n            let variable_start = &token_start[1..];\n            let Some(close) = variable_start\n                .find(['{', '}'])\n                .filter(|&i| variable_start.as_bytes()[i] == b'}')\n            else {\n                return Err(ResolveTemplateError::UnexpectedBracket {\n                    bracket_type: BracketType::Opening,\n                    raw_template: self.0.val.clone(),\n                });\n            };\n            let end = close + 2;\n            if !append_replacement(&token_start[..end], &mut value) {\n                return Err(ResolveTemplateError::UnexpectedVariable {\n                    variable: variable_start[..close].to_owned(),\n                    raw_template: self.0.val.clone(),\n                });\n            }\n            remaining = &token_start[end..];\n        }\n        value.push(remaining);\n        Ok(self.0.definition.root(gctx.cwd()).join(&value))\n"
+      }
+    ]
+  },
+  {
+    "path": "src/context/mod.rs",
+    "sha256": "361b52ba0aedfdd748625a3588d60c3374cadb9ab0628df17cf4454b85580881",
+    "edits": [
+      {
+        "old": "        let replacements = [\n            (\n                \"{workspace-root}\",\n                workspace_manifest_path\n                    .parent()\n                    .unwrap()\n                    .to_str()\n                    .context(\"workspace root was not valid utf-8\")?\n                    .to_string(),\n            ),\n            (\n                \"{cargo-cache-home}\",\n                self.home()\n                    .as_path_unlocked()\n                    .to_str()\n                    .context(\"cargo home was not valid utf-8\")?\n                    .to_string(),\n            ),\n            (\"{workspace-path-hash}\", {\n                let real_path = std::fs::canonicalize(workspace_manifest_path)\n                    .unwrap_or_else(|_err| workspace_manifest_path.to_owned());\n                let hash = crate::util::hex::short_hash(&real_path);\n                format!(\"{}{}{}\", &hash[0..2], std::path::MAIN_SEPARATOR, &hash[2..])\n            }),\n        ];\n\n        let template_variables = replacements\n            .iter()\n            .map(|(key, _)| key[1..key.len() - 1].to_string())\n            .collect_vec();\n",
+        "new": "        let template_variables = [\"workspace-root\", \"cargo-cache-home\", \"workspace-path-hash\"];\n        let path_hash = std::cell::LazyCell::new(|| workspace_path_hash(workspace_manifest_path));\n"
+      },
+      {
+        "old": "            .resolve_templated_path(self, replacements)\n",
+        "new": "            .resolve_templated_path_with(self, |token, value| {\n                match token {\n                    \"{workspace-root}\" => value.push(workspace_manifest_path.parent().unwrap()),\n                    \"{cargo-cache-home}\" => value.push(self.home().as_path_unlocked()),\n                    \"{workspace-path-hash}\" => value.push(path_hash.as_str()),\n                    _ => return false,\n                }\n                true\n            })\n"
+      },
+      {
+        "old": "template_variables.iter(), |key| key, \"template variable\"",
+        "new": "template_variables.iter(), |key| *key, \"template variable\""
+      },
+      {
+        "old": "fn parse_document(toml: &str, _file: &Path, _gctx: &GlobalContext) -> CargoResult<toml::Table> {\n",
+        "new": "pub(crate) fn workspace_path_hash(workspace_manifest_path: &Path) -> String {\n    let real_path = fs::canonicalize(workspace_manifest_path)\n        .unwrap_or_else(|_err| workspace_manifest_path.to_owned());\n    let hash = crate::util::hex::short_hash(&real_path);\n    format!(\"{}{}{}\", &hash[0..2], std::path::MAIN_SEPARATOR, &hash[2..])\n}\n\nfn parse_document(toml: &str, _file: &Path, _gctx: &GlobalContext) -> CargoResult<toml::Table> {\n"
+      },
+      {
+        "old": "        let mut seen = HashSet::default();\n        let home = self.home_path.clone().into_path_unlocked();\n        self.walk_tree(&self.cwd, &home, |path| {\n            let mut cv = self._load_file(path, &mut seen, false, WhyLoad::FileDiscovery)?;\n            self.load_unmerged_include(&mut cv, &mut seen, &mut result)?;\n            result.push(cv);\n            Ok(())\n        })\n        .context(\"could not load Cargo configuration\")?;\n        Ok(result)\n",
+        "new": "        let mut active = HashSet::default();\n        let home = self.home_path.clone().into_path_unlocked();\n        self.walk_tree(&self.cwd, &home, |path| {\n            Self::with_active_config_file(path, &mut active, |active| {\n                let mut cv = self.read_config_file(path, WhyLoad::FileDiscovery)?;\n                self.load_unmerged_include(&mut cv, active, &mut result)?;\n                result.push(cv);\n                Ok(())\n            })\n        })\n        .context(\"could not load Cargo configuration\")?;\n        Ok(result)\n"
+      },
+      {
+        "old": "        seen: &mut HashSet<PathBuf>,\n        output: &mut Vec<CV>,\n    ) -> CargoResult<()> {\n        let includes = self.include_paths(cv, false)?;\n        for include in includes {\n            let Some(abs_path) = include.resolve_path(self) else {\n                continue;\n            };\n\n            let mut cv = self\n                ._load_file(&abs_path, seen, false, WhyLoad::FileDiscovery)\n                .with_context(|| {\n                    format!(\n                        \"failed to load config include `{}` from `{}`\",\n                        include.path.display(),\n                        include.def\n                    )\n                })?;\n            self.load_unmerged_include(&mut cv, seen, output)?;\n            output.push(cv);\n        }\n",
+        "new": "        active: &mut HashSet<PathBuf>,\n        output: &mut Vec<CV>,\n    ) -> CargoResult<()> {\n        let includes = self.include_paths(cv, false)?;\n        for include in includes {\n            let Some(abs_path) = include.resolve_path(self)? else {\n                continue;\n            };\n\n            Self::with_active_config_file(&abs_path, active, |active| {\n                let mut cv = self.read_config_file(&abs_path, WhyLoad::FileDiscovery)\n                    .with_context(|| {\n                        format!(\n                            \"failed to load config include `{}` from `{}`\",\n                            include.path.display(),\n                            include.def\n                        )\n                    })?;\n                self.load_unmerged_include(&mut cv, active, output)?;\n                output.push(cv);\n                Ok(())\n            })?;\n        }\n"
+      },
+      {
+        "old": "    /// Loads a config value from a path with options.\n    ///\n    /// This is actual implementation of loading a config value from a path.\n    ///\n    /// * `includes` determines whether to load configs from [`ConfigInclude`].\n    /// * `seen` is used to check for cyclic includes.\n    /// * `why_load` tells why a config is being loaded.\n    fn _load_file(\n        &self,\n        path: &Path,\n        seen: &mut HashSet<PathBuf>,\n        includes: bool,\n        why_load: WhyLoad,\n    ) -> CargoResult<ConfigValue> {\n        if !seen.insert(path.to_path_buf()) {\n            bail!(\n                \"config `include` cycle detected with path `{}`\",\n                path.display()\n            );\n        }\n        tracing::debug!(?path, ?why_load, includes, \"load config from file\");\n\n",
+        "new": "    /// Loads a config value while tracking files on the active include stack.\n    fn _load_file(\n        &self,\n        path: &Path,\n        active: &mut HashSet<PathBuf>,\n        includes: bool,\n        why_load: WhyLoad,\n    ) -> CargoResult<ConfigValue> {\n        Self::with_active_config_file(path, active, |active| {\n            tracing::debug!(?path, ?why_load, includes, \"load config from file\");\n            let value = self.read_config_file(path, why_load)?;\n            if includes {\n                self.load_includes(value, active, why_load)\n            } else {\n                Ok(value)\n            }\n        })\n    }\n\n    fn with_active_config_file<T>(\n        path: &Path,\n        active: &mut HashSet<PathBuf>,\n        load: impl FnOnce(&mut HashSet<PathBuf>) -> CargoResult<T>,\n    ) -> CargoResult<T> {\n        let path_key = paths::normalize_path(path);\n        if !active.insert(path_key.clone()) {\n            bail!(\n                \"config `include` cycle detected with path `{}`\",\n                path.display()\n            );\n        }\n        let result = load(active);\n        active.remove(&path_key);\n        result\n    }\n\n    fn read_config_file(&self, path: &Path, why_load: WhyLoad) -> CargoResult<ConfigValue> {\n"
+      },
+      {
+        "old": "        let value = CV::from_toml(def, toml::Value::Table(toml)).with_context(|| {\n            format!(\n                \"failed to load TOML configuration from `{}`\",\n                path.display()\n            )\n        })?;\n        if includes {\n            self.load_includes(value, seen, why_load)\n        } else {\n            Ok(value)\n        }\n",
+        "new": "        CV::from_toml(def, toml::Value::Table(toml)).with_context(|| {\n            format!(\n                \"failed to load TOML configuration from `{}`\",\n                path.display()\n            )\n        })\n"
+      },
+      {
+        "old": "    /// * `seen` is used to check for cyclic includes.\n    /// * `why_load` tells why a config is being loaded.\n    fn load_includes(\n        &self,\n        mut value: CV,\n        seen: &mut HashSet<PathBuf>,\n",
+        "new": "    /// * `active` tracks the include stack to detect cycles.\n    /// * `why_load` tells why a config is being loaded.\n    fn load_includes(\n        &self,\n        mut value: CV,\n        active: &mut HashSet<PathBuf>,\n"
+      },
+      {
+        "old": "            let Some(abs_path) = include.resolve_path(self) else {\n                continue;\n            };\n\n            self._load_file(&abs_path, seen, true, why_load)\n",
+        "new": "            let Some(abs_path) = include.resolve_path(self)? else {\n                continue;\n            };\n\n            self._load_file(&abs_path, active, true, why_load)\n"
+      },
+      {
+        "old": "        let mut seen = HashSet::default();\n        for arg in cli_args {\n",
+        "new": "        let mut active = HashSet::default();\n        for arg in cli_args {\n"
+      },
+      {
+        "old": "self._load_file(&arg_as_path, &mut seen, true, WhyLoad::Cli)",
+        "new": "self._load_file(&arg_as_path, &mut active, true, WhyLoad::Cli)"
+      },
+      {
+        "old": "    fn resolve_path(&self, gctx: &GlobalContext) -> Option<PathBuf> {\n",
+        "new": "    fn resolve_path(&self, gctx: &GlobalContext) -> CargoResult<Option<PathBuf>> {\n"
+      },
+      {
+        "old": "        if self.optional && !abs_path.exists() {\n",
+        "new": "        if self.optional && !abs_path.try_exists().with_context(|| {\n            format!(\n                \"failed to check optional config include `{}` from `{}`\",\n                abs_path.display(),\n                self.def\n            )\n        })? {\n"
+      },
+      {
+        "old": "            None\n        } else {\n            Some(abs_path)\n        }\n",
+        "new": "            Ok(None)\n        } else {\n            Ok(Some(abs_path))\n        }\n"
+      },
+      {
+        "old": "    /// continue operating if possible.\n    offline: bool,\n",
+        "new": "    /// continue operating if possible.\n    offline: bool,\n    /// Explicit `--offline`, retained when configuration is re-rooted.\n    offline_cli: bool,\n"
+      },
+      {
+        "old": "            offline: false,\n            jobserver,\n",
+        "new": "            offline: false,\n            offline_cli: false,\n            jobserver,\n"
+      },
+      {
+        "old": "        self.values.replace(values);\n        self.merge_cli_args()?;\n        self.load_unstable_flags_from_config()?;\n        Ok(())\n    }\n\n    /// The current working directory.\n",
+        "new": "        self.values.replace(values);\n        let credentials = self.credential_values.get_mut().unwrap();\n        let credentials_loaded = credentials.get().is_some();\n        *credentials = Default::default();\n        self.invalidate_root_config();\n        self.merge_cli_args()?;\n        self.load_unstable_flags_from_config()?;\n        if credentials_loaded {\n            self.load_credentials()?;\n        }\n        self.update_offline();\n        Ok(())\n    }\n\n    fn invalidate_root_config(&mut self) {\n        self.rustdoc.take();\n        self.easy.take();\n        self.crates_io_source_id.take();\n        self.credential_cache.get_mut().unwrap().clear();\n        self.registry_config.get_mut().unwrap().clear();\n        self.http_config.take();\n        self.http_async.take();\n        self.future_incompat_config.take();\n        self.net_config.take();\n        self.build_config.take();\n        self.target_cfgs.take();\n        self.doc_extern_map.take();\n        self.env_config.take();\n    }\n\n    /// The current working directory.\n"
+      },
+      {
+        "old": "        self.offline = offline\n            || self\n                .net_config()\n                .ok()\n                .and_then(|n| n.offline)\n                .unwrap_or(false);\n",
+        "new": "        self.offline_cli = offline;\n        self.update_offline();\n"
+      },
+      {
+        "old": "    fn load_unstable_flags_from_config(&mut self) -> CargoResult<()> {\n",
+        "new": "    fn update_offline(&mut self) {\n        self.offline = self.offline_cli\n            || self\n                .net_config()\n                .ok()\n                .and_then(|n| n.offline)\n                .unwrap_or(false);\n    }\n\n    fn load_unstable_flags_from_config(&mut self) -> CargoResult<()> {\n"
+      },
+      {
+        "old": "        RegistryName::new(registry)?;\n        if let Some(index) = self.get_string([\"registries\", registry, \"index\"])? {\n            self.resolve_registry_index(&index).with_context(|| {\n                format!(\n                    \"invalid index URL for registry `{}` defined in {}\",\n                    registry, index.definition\n                )\n            })\n        } else {\n            bail!(\n                \"registry index was not found in any configuration: `{}`\",\n                registry\n            );\n        }\n    }\n",
+        "new": "        self.configured_registry_index(registry)?.ok_or_else(|| {\n            anyhow!(\"registry index was not found in any configuration: `{registry}`\")\n        })\n    }\n\n    pub(crate) fn configured_registry_index(&self, registry: &str) -> CargoResult<Option<Url>> {\n        RegistryName::new(registry)?;\n        self.get_string([\"registries\", registry, \"index\"])?\n            .map(|index| {\n                self.resolve_registry_index(&index).with_context(|| {\n                    format!(\n                        \"invalid index URL for registry `{}` defined in {}\",\n                        registry, index.definition\n                    )\n                })\n            })\n            .transpose()\n    }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/workspace.rs",
+    "sha256": "a36ab59e80623ba51a674e2725538f0cf3e7c0f06c7801bad4fc8b44860f436d",
+    "edits": [
+      {
+        "old": "            let default = ConfigRelativePath::new(\n                \"{cargo-cache-home}/build/{workspace-path-hash}\"\n                    .to_owned()\n                    .into(),\n            );\n            self.gctx()\n                .custom_build_dir(&default, self.root_manifest())\n                .expect(\"template is correct\")\n",
+        "new": "            let gctx = self.gctx();\n            let hash = context::workspace_path_hash(self.root_manifest());\n            Filesystem::new(\n                gctx.cwd()\n                    .join(gctx.home().as_path_unlocked())\n                    .join(\"build\")\n                    .join(hash),\n            )\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/parser/targets.rs",
+    "sha256": "161f7e20249978100a4be60c453b945f8a412fc546ca4ed3201893265ed3a1ab",
+    "edits": [
+      {
+        "old": "use std::fs::{self, DirEntry};\nuse std::path",
+        "new": "use std::fs::{self, DirEntry};\nuse std::io::ErrorKind;\nuse std::path"
+      },
+      {
+        "old": "        let inferred = inferred_lib(package_root);\n",
+        "new": "        let inferred = inferred_lib(package_root)?;\n"
+      },
+      {
+        "old": "        let inferred = inferred_bins(package_root, package_name);\n",
+        "new": "        let inferred = inferred_bins(package_root, package_name)?;\n"
+      },
+      {
+        "old": "fn normalize_targets(\n    target_kind_human: &str,\n    target_kind: &str,\n    toml_targets: Option<&Vec<TomlTarget>>,\n    inferred: &mut dyn FnMut() -> Vec<(String, PathBuf)>,\n",
+        "new": "fn normalize_targets(\n    target_kind_human: &str,\n    target_kind: &str,\n    toml_targets: Option<&Vec<TomlTarget>>,\n    inferred: &mut dyn FnMut() -> CargoResult<Vec<(String, PathBuf)>>,\n"
+      },
+      {
+        "old": "fn normalize_targets_with_legacy_path(\n    target_kind_human: &str,\n    target_kind: &str,\n    toml_targets: Option<&Vec<TomlTarget>>,\n    inferred: &mut dyn FnMut() -> Vec<(String, PathBuf)>,\n",
+        "new": "fn normalize_targets_with_legacy_path(\n    target_kind_human: &str,\n    target_kind: &str,\n    toml_targets: Option<&Vec<TomlTarget>>,\n    inferred: &mut dyn FnMut() -> CargoResult<Vec<(String, PathBuf)>>,\n"
+      },
+      {
+        "old": "        let inferred = inferred();\n",
+        "new": "        let inferred = inferred()?;\n"
+      },
+      {
+        "old": "fn inferred_lib(package_root: &Path) -> Option<PathBuf> {\n    let lib = Path::new(\"src\").join(\"lib.rs\");\n    if package_root.join(&lib).exists() {\n        Some(lib)\n    } else {\n        None\n    }\n}\n\nfn inferred_bins(package_root: &Path, package_name: &str) -> Vec<(String, PathBuf)> {\n    let main = \"src/main.rs\";\n    let mut result = Vec::new();\n    if package_root.join(main).exists() {\n        let main = PathBuf::from(main);\n        result.push((package_name.to_string(), main));\n    }\n    let default_bin_dir_name = Path::new(\"src\").join(\"bin\");\n    result.extend(infer_from_directory(package_root, &default_bin_dir_name));\n\n    result\n}\n\nfn infer_from_directory(package_root: &Path, relpath: &Path) -> Vec<(String, PathBuf)> {\n    let directory = package_root.join(relpath);\n    let entries = match fs::read_dir(directory) {\n        Err(_) => return Vec::new(),\n        Ok(dir) => dir,\n    };\n\n    entries\n        .filter_map(|e| e.ok())\n        .filter(is_not_dotfile)\n        .filter_map(|d| infer_any(package_root, &d))\n        .collect()\n}\n\nfn infer_any(package_root: &Path, entry: &DirEntry) -> Option<(String, PathBuf)> {\n    if entry.file_type().map_or(false, |t| t.is_dir()) {\n        infer_subdirectory(package_root, entry)\n    } else if entry.path().extension().and_then(|p| p.to_str()) == Some(\"rs\") {\n        infer_file(package_root, entry)\n    } else {\n        None\n    }\n}\n",
+        "new": "fn target_exists(path: &Path) -> CargoResult<bool> {\n    path.try_exists()\n        .with_context(|| format!(\"failed to check target path `{}`\", path.display()))\n}\n\nfn inferred_lib(package_root: &Path) -> CargoResult<Option<PathBuf>> {\n    let lib = Path::new(\"src\").join(\"lib.rs\");\n    Ok(target_exists(&package_root.join(&lib))?.then_some(lib))\n}\n\nfn inferred_bins(package_root: &Path, package_name: &str) -> CargoResult<Vec<(String, PathBuf)>> {\n    let main = \"src/main.rs\";\n    let mut result = Vec::new();\n    if target_exists(&package_root.join(main))? {\n        let main = PathBuf::from(main);\n        result.push((package_name.to_string(), main));\n    }\n    let default_bin_dir_name = Path::new(\"src\").join(\"bin\");\n    result.extend(infer_from_directory(package_root, &default_bin_dir_name)?);\n\n    Ok(result)\n}\n\nfn infer_from_directory(package_root: &Path, relpath: &Path) -> CargoResult<Vec<(String, PathBuf)>> {\n    let directory = package_root.join(relpath);\n    let directory_context = || format!(\"failed to read target directory `{}`\", directory.display());\n    let entries = match fs::read_dir(&directory) {\n        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),\n        entries => entries.with_context(directory_context)?,\n    };\n\n    let mut targets = Vec::new();\n    for entry in entries {\n        let entry = entry.with_context(directory_context)?;\n        if !is_not_dotfile(&entry) {\n            continue;\n        }\n        if let Some(target) = infer_any(package_root, &entry)? {\n            targets.push(target);\n        }\n    }\n    Ok(targets)\n}\n\nfn infer_any(package_root: &Path, entry: &DirEntry) -> CargoResult<Option<(String, PathBuf)>> {\n    let file_type = entry.file_type().with_context(|| {\n        format!(\"failed to determine target file type for `{}`\", entry.path().display())\n    })?;\n    if file_type.is_dir() {\n        infer_subdirectory(package_root, entry)\n    } else if entry.path().extension().and_then(|p| p.to_str()) == Some(\"rs\") {\n        Ok(infer_file(package_root, entry))\n    } else {\n        Ok(None)\n    }\n}\n"
+      },
+      {
+        "old": "fn infer_subdirectory(package_root: &Path, entry: &DirEntry) -> Option<(String, PathBuf)> {\n    let path = entry.path();\n    let main = path.join(\"main.rs\");\n    let name = path.file_name()?.to_str()?.to_owned();\n    if main.exists() {\n        let main = main\n            .strip_prefix(package_root)\n            .map(|p| p.to_owned())\n            .unwrap_or(main);\n        Some((name, main))\n    } else {\n        None\n    }\n}\n",
+        "new": "fn infer_subdirectory(package_root: &Path, entry: &DirEntry) -> CargoResult<Option<(String, PathBuf)>> {\n    let path = entry.path();\n    let Some(name) = path.file_name().and_then(|name| name.to_str()).map(str::to_owned) else {\n        return Ok(None);\n    };\n    let main = path.join(\"main.rs\");\n    if target_exists(&main)? {\n        let main = main\n            .strip_prefix(package_root)\n            .map(|p| p.to_owned())\n            .unwrap_or(main);\n        Ok(Some((name, main)))\n    } else {\n        Ok(None)\n    }\n}\n"
+      },
+      {
+        "old": "if edition == Edition::Edition2015 && package_root.join(&legacy_path).exists() {",
+        "new": "if edition == Edition::Edition2015 && target_exists(&package_root.join(&legacy_path))? {"
+      },
+      {
+        "old": "    errors: &mut Vec<String>,\n    legacy_path: &mut dyn FnMut(&TomlTarget) -> Option<PathBuf>,\n",
+        "new": "    errors: &mut Vec<String>,\n    legacy_path: &mut dyn FnMut(&TomlTarget) -> CargoResult<Option<PathBuf>>,\n"
+      },
+      {
+        "old": "    edition: Edition,\n    legacy_path: &mut dyn FnMut(&TomlTarget) -> Option<PathBuf>,\n",
+        "new": "    edition: Edition,\n    legacy_path: &mut dyn FnMut(&TomlTarget) -> CargoResult<Option<PathBuf>>,\n"
+      },
+      {
+        "old": "        &mut |_| None,\n        autodiscover_flag_name,",
+        "new": "        &mut |_| Ok(None),\n        autodiscover_flag_name,"
+      },
+      {
+        "old": "fn legacy_bin_path(package_root: &Path, name: &str, has_lib: bool) -> Option<PathBuf> {\n    if !has_lib {\n        let rel_path = Path::new(\"src\").join(format!(\"{}.rs\", name));\n        if package_root.join(&rel_path).exists() {\n            return Some(rel_path);\n        }\n    }\n\n    let rel_path = Path::new(\"src\").join(\"main.rs\");\n    if package_root.join(&rel_path).exists() {\n        return Some(rel_path);\n    }\n\n    let default_bin_dir_name = Path::new(\"src\").join(\"bin\");\n    let rel_path = default_bin_dir_name.join(\"main.rs\");\n    if package_root.join(&rel_path).exists() {\n        return Some(rel_path);\n    }\n    None\n}\n",
+        "new": "fn legacy_bin_path(package_root: &Path, name: &str, has_lib: bool) -> CargoResult<Option<PathBuf>> {\n    if !has_lib {\n        let rel_path = Path::new(\"src\").join(format!(\"{}.rs\", name));\n        if target_exists(&package_root.join(&rel_path))? {\n            return Ok(Some(rel_path));\n        }\n    }\n\n    let rel_path = Path::new(\"src\").join(\"main.rs\");\n    if target_exists(&package_root.join(&rel_path))? {\n        return Ok(Some(rel_path));\n    }\n\n    let default_bin_dir_name = Path::new(\"src\").join(\"bin\");\n    let rel_path = default_bin_dir_name.join(\"main.rs\");\n    Ok(target_exists(&package_root.join(&rel_path))?.then_some(rel_path))\n}\n"
+      },
+      {
+        "old": "                        legacy_bin_path(package_root, name_or_panic(bin), has_lib)\n",
+        "new": "                        legacy_bin_path(package_root, name_or_panic(bin), has_lib)?\n"
+      },
+      {
+        "old": "                        Some(legacy_path)\n                    } else {\n                        None\n                    }\n                },\n            );\n            let path = match path {\n",
+        "new": "                        Ok(Some(legacy_path))\n                    } else {\n                        Ok(None)\n                    }\n                },\n            )?;\n            let path = match path {\n"
+      },
+      {
+        "old": "        if !(name_or_panic(bench) == \"bench\" && package_root.join(&legacy_path).exists()) {\n            return None;\n",
+        "new": "        if !(name_or_panic(bench) == \"bench\" && target_exists(&package_root.join(&legacy_path))?) {\n            return Ok(None);\n"
+      },
+      {
+        "old": "        Some(legacy_path)\n    };\n\n    let mut inferred",
+        "new": "        Ok(Some(legacy_path))\n    };\n\n    let mut inferred"
+      },
+      {
+        "old": "                legacy_path,\n            );\n            let path = match path {\n",
+        "new": "                legacy_path,\n            )?;\n            let path = match path {\n"
+      },
+      {
+        "old": ") -> Result<PathBuf, String> {\n    if let Some(ref path) = target.path {\n        // Should we verify that this path exists here?\n        return Ok(path.0.clone());\n    }\n    let name = name_or_panic(target).to_owned();\n\n    let mut matching = inferred\n        .iter()\n        .filter(|(n, _)| n == &name)\n        .map(|(_, p)| p.clone());\n\n    let first = matching.next();\n    let second = matching.next();\n    match (first, second) {\n        (Some(path), None) => Ok(path),\n        (None, None) => {\n            if edition == Edition::Edition2015 {\n                if let Some(path) = legacy_path(target) {\n                    return Ok(path);\n                }\n            }\n            Err(target_path_not_found_error_message(\n                package_root,\n                target,\n                target_kind,\n                inferred,\n            ))\n        }\n        (Some(p0), Some(p1)) => {\n            if edition == Edition::Edition2015 {\n                if let Some(path) = legacy_path(target) {\n                    return Ok(path);\n                }\n            }\n            Err(format!(\n                \"\\\ncannot infer path for `{}` {}\nCargo doesn't know which to use because multiple target files found at `{}` and `{}`.\",\n                name_or_panic(target),\n                target_kind,\n                p0.strip_prefix(package_root).unwrap_or(&p0).display(),\n                p1.strip_prefix(package_root).unwrap_or(&p1).display(),\n            ))\n        }\n        (None, Some(_)) => unreachable!(),\n    }\n}\n",
+        "new": ") -> CargoResult<Result<PathBuf, String>> {\n    if let Some(ref path) = target.path {\n        // Should we verify that this path exists here?\n        return Ok(Ok(path.0.clone()));\n    }\n    let name = name_or_panic(target).to_owned();\n\n    let mut matching = inferred\n        .iter()\n        .filter(|(n, _)| n == &name)\n        .map(|(_, p)| p.clone());\n\n    let first = matching.next();\n    let second = matching.next();\n    Ok(match (first, second) {\n        (Some(path), None) => Ok(path),\n        (None, None) => {\n            if edition == Edition::Edition2015 {\n                if let Some(path) = legacy_path(target)? {\n                    return Ok(Ok(path));\n                }\n            }\n            Err(target_path_not_found_error_message(\n                package_root,\n                target,\n                target_kind,\n                inferred,\n            ))\n        }\n        (Some(p0), Some(p1)) => {\n            if edition == Edition::Edition2015 {\n                if let Some(path) = legacy_path(target)? {\n                    return Ok(Ok(path));\n                }\n            }\n            Err(format!(\n                \"\\\ncannot infer path for `{}` {}\nCargo doesn't know which to use because multiple target files found at `{}` and `{}`.\",\n                name_or_panic(target),\n                target_kind,\n                p0.strip_prefix(package_root).unwrap_or(&p0).display(),\n                p1.strip_prefix(package_root).unwrap_or(&p1).display(),\n            ))\n        }\n        (None, Some(_)) => unreachable!(),\n    })\n}\n"
+      }
+    ]
+  },
+  {
+    "path": "src/resolver/version_prefs.rs",
+    "sha256": "f06fb964456f034158bb1cf0b176595369f6e3f63805922347b08517df6b6278",
+    "edits": [
+      {
+        "old": "use crate::sources::CRATES_IO_REGISTRY;\nuse crate::util::CargoResult;",
+        "new": "use crate::sources::registry::CRATES_IO_HTTP_INDEX;\nuse crate::sources::{CRATES_IO_INDEX, CRATES_IO_REGISTRY};\nuse crate::util::{CanonicalUrl, CargoResult};"
+      },
+      {
+        "old": "    /// `registries.<name>.min-publish-age`\n    per_registry: HashMap<String, MinPublishAge>,\n",
+        "new": "    /// `registries.<name>.min-publish-age`, keyed by protocol and canonical index URL.\n    per_registry: HashMap<CanonicalUrl, (String, MinPublishAge)>,\n    crates_io: MinPublishAge,\n"
+      },
+      {
+        "old": "        let mut per_registry = HashMap::default();\n        if let Some(registries) =\n            gctx.get::<Option<HashMap<String, RegistryConfig>>>([\"registries\"])?\n        {\n            for (name, config) in registries {\n                let limit = parse(\n                    &format!(\"registries.{name}.min-publish-age\"),\n                    config.min_publish_age,\n                )?;\n                if limit.is_set() {\n                    per_registry.insert(name, limit);\n                }\n            }\n        }\n\n        let nothing_configured = !global.is_set() && per_registry.is_empty();\n        if nothing_configured {\n            return Ok(None);\n        }\n\n        Ok(Some(Self {\n",
+        "new": "        let mut per_registry = HashMap::default();\n        let mut crates_io = MinPublishAge::Unset;\n        if let Some(registries) =\n            gctx.get::<Option<HashMap<String, RegistryConfig>>>([\"registries\"])?\n        {\n            let mut registries: Vec<_> = registries.into_iter().collect();\n            registries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));\n            // Registry aliases can share an index. Never use interning order to choose a policy.\n            let mut add_limit =\n                |name: &str, url: &url::Url, limit: &MinPublishAge| -> CargoResult<()> {\n                    let key = CanonicalUrl::new(url)?;\n                    match per_registry.entry(key) {\n                        std::collections::hash_map::Entry::Occupied(entry) => {\n                            let (other, existing): &(String, MinPublishAge) = entry.get();\n                            if !existing.same_limit(limit) {\n                                anyhow::bail!(\n                                    \"registries `{other}` and `{name}` use the same index but have different min-publish-age settings\"\n                                );\n                            }\n                        }\n                        std::collections::hash_map::Entry::Vacant(entry) => {\n                            entry.insert((name.to_owned(), limit.clone()));\n                        }\n                    }\n                    Ok(())\n                };\n            for (name, config) in registries {\n                let limit = parse(\n                    &format!(\"registries.{name}.min-publish-age\"),\n                    config.min_publish_age,\n                )?;\n                if !limit.is_set() {\n                    continue;\n                }\n                if name == CRATES_IO_REGISTRY {\n                    for index in [CRATES_IO_INDEX, CRATES_IO_HTTP_INDEX] {\n                        add_limit(&name, &index.parse()?, &limit)?;\n                    }\n                    crates_io = limit;\n                } else if let Some(index) = gctx.configured_registry_index(&name)? {\n                    add_limit(&name, &index, &limit)?;\n                }\n            }\n        }\n\n        let nothing_configured = !global.is_set() && per_registry.is_empty();\n        if nothing_configured {\n            return Ok(None);\n        }\n\n        Ok(Some(Self {\n"
+      },
+      {
+        "old": "            invocation_time: now.unwrap_or_else(|| gctx.invocation_time()),\n            global,\n            per_registry,\n        }))",
+        "new": "            invocation_time: now.unwrap_or_else(|| gctx.invocation_time()),\n            global,\n            per_registry,\n            crates_io,\n        }))"
+      },
+      {
+        "old": "        let name = source_id.alt_registry_key().or_else(|| {\n            // Our crates.io source ID has two forms:\n            // One with al_registry_key name and one without.\n            // SOURCE_ID_CACHE hold only one instance of them,\n            // so there may be a race.\n            // We need to fall back if missing one.\n            source_id.is_crates_io().then_some(CRATES_IO_REGISTRY)\n        });\n        if let Some(min_age) = name\n            .and_then(|name| self.per_registry.get(name))\n            .filter(|min_age| min_age.is_set())\n        {\n            return min_age;\n        }\n\n",
+        "new": "        if source_id.is_remote_registry() {\n            if let Some((_, limit)) = self.per_registry.get(source_id.canonical_url()) {\n                return limit;\n            }\n            if source_id.is_crates_io() && self.crates_io.is_set() {\n                return &self.crates_io;\n            }\n        }\n\n"
+      },
+      {
+        "old": "impl MinPublishAge {\n    /// Whether a value was configured for this scope.\n",
+        "new": "impl MinPublishAge {\n    fn same_limit(&self, other: &Self) -> bool {\n        match (self, other) {\n            (Self::Age(left, _), Self::Age(right, _)) => left == right,\n            (Self::None, Self::None) | (Self::Unset, Self::Unset) => true,\n            _ => false,\n        }\n    }\n\n    /// Whether a value was configured for this scope.\n"
+      }
+    ]
+  }
+]

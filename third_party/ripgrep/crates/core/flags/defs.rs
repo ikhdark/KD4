@@ -25,9 +25,9 @@ use crate::flags::{
     Category, Flag, FlagValue,
     lowargs::{
         BinaryMode, BoundaryMode, BufferMode, CaseMode, ColorChoice,
-        ContextMode, EncodingMode, EngineChoice, GenerateMode, InputSource,
-        LoggingMode, LowArgs, MmapMode, Mode, PatternSource, SearchMode,
-        SortMode, SortModeKind, SpecialMode, TypeChange,
+        ContextMode, EncodingMode, EngineChoice, GenerateMode, GlobPattern,
+        InputSource, LoggingMode, LowArgs, MmapMode, Mode, PatternSource,
+        SearchMode, SortMode, SortModeKind, SpecialMode, TypeChange,
     },
 };
 
@@ -833,7 +833,7 @@ is combined with \flag{only-matching}, then ripgrep behaves as if
 
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
         assert!(v.unwrap_switch(), "--count can only be enabled");
-        args.mode.update(Mode::Search(SearchMode::Count));
+        args.update_mode(Mode::Search(SearchMode::Count));
         Ok(())
     }
 }
@@ -877,7 +877,7 @@ given.
 
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
         assert!(v.unwrap_switch(), "--count-matches can only be enabled");
-        args.mode.update(Mode::Search(SearchMode::CountMatches));
+        args.update_mode(Mode::Search(SearchMode::CountMatches));
         Ok(())
     }
 }
@@ -1292,7 +1292,7 @@ This overrides \flag{type-list}.
 
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
         assert!(v.unwrap_switch());
-        args.mode.update(Mode::Files);
+        args.update_mode(Mode::Files);
         Ok(())
     }
 }
@@ -1335,7 +1335,7 @@ This overrides \flag{files-without-match}.
 
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
         assert!(v.unwrap_switch(), "--files-with-matches can only be enabled");
-        args.mode.update(Mode::Search(SearchMode::FilesWithMatches));
+        args.update_mode(Mode::Search(SearchMode::FilesWithMatches));
         Ok(())
     }
 }
@@ -1370,7 +1370,7 @@ This overrides \flag{files-with-matches}.
             v.unwrap_switch(),
             "--files-without-match can only be enabled"
         );
-        args.mode.update(Mode::Search(SearchMode::FilesWithoutMatch));
+        args.update_mode(Mode::Search(SearchMode::FilesWithoutMatch));
         Ok(())
     }
 }
@@ -1520,7 +1520,7 @@ The output is written to \fBstdout\fP. The list above may expand over time.
             "complete-nushell" => GenerateMode::CompleteNushell,
             unk => anyhow::bail!("choice '{unk}' is unrecognized"),
         };
-        args.mode.update(Mode::Generate(genmode));
+        args.update_mode(Mode::Generate(genmode));
         Ok(())
     }
 }
@@ -1585,7 +1585,10 @@ Note that this flag has no effect if a subsequent \flag{glob} or
 
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
         let glob = convert::string(v.unwrap_value())?;
-        args.globs.push(glob);
+        args.globs.push(GlobPattern {
+            pattern: glob,
+            case_insensitive: false,
+        });
         Ok(())
     }
 }
@@ -1661,12 +1664,11 @@ Note that this flag has no effect if a subsequent \flag{glob} or
 
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
         let glob = convert::string(v.unwrap_value())?;
-        if glob.starts_with("!") {
-            let glob_unnegated: String = glob[1..].to_string();
-            args.globs.push(glob_unnegated);
-        } else {
-            args.globs.push(format!("!{glob}"));
-        }
+        let pattern = match glob.strip_prefix('!') {
+            Some(unnegated) => unnegated.to_string(),
+            None => format!("!{glob}"),
+        };
+        args.globs.push(GlobPattern { pattern, case_insensitive: false });
         Ok(())
     }
 }
@@ -1996,7 +1998,29 @@ https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
         let v = v.unwrap_value();
         let string = convert::str(&v)?;
-        let format = string.parse().context("invalid hyperlink format")?;
+        let format: grep::printer::HyperlinkFormat =
+            string.parse().context("invalid hyperlink format")?;
+        // Known aliases expand to formats with no escaped braces. For a
+        // custom format, inspect the original text: Display loses escapes.
+        let expanded;
+        let source = if string.contains('{') {
+            string
+        } else {
+            expanded = format.to_string();
+            &expanded
+        };
+        let mut rest = source;
+        args.hyperlink_host = false;
+        while let Some((_, suffix)) = rest.split_once('{') {
+            if let Some(suffix) = suffix.strip_prefix('{') {
+                rest = suffix;
+            } else if suffix.starts_with("host}") {
+                args.hyperlink_host = true;
+                break;
+            } else {
+                rest = suffix;
+            }
+        }
         args.hyperlink_format = format;
         Ok(())
     }
@@ -2035,7 +2059,10 @@ matched case insensitively.
 
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
         let glob = convert::string(v.unwrap_value())?;
-        args.iglobs.push(glob);
+        args.globs.push(GlobPattern {
+            pattern: glob,
+            case_insensitive: true,
+        });
         Ok(())
     }
 }
@@ -2277,7 +2304,8 @@ impl Flag for IncludeZero {
 When used with \flag{count} or \flag{count-matches}, this causes ripgrep to
 print the number of matches for each file even if there were zero matches. This
 is disabled by default but can be enabled to make ripgrep behave more like
-grep.
+grep. An empty pattern file (one with no patterns) can produce zero counts.
+As usual, \flag{max-count} set to zero skips searching and produces no counts.
 "
     }
 
@@ -2375,7 +2403,8 @@ the line, along with any match information if the search was inverted.
 .TP 12
 \fBsummary\fP
 The final message emitted by ripgrep that contains summary statistics about the
-search across all files.
+search across all files, even if there are no matches or the pattern file is
+empty. Setting \flag{max-count} to zero skips searching and produces no summary.
 .PP
 Since file paths or the contents of files are not guaranteed to be valid
 UTF-8 and JSON itself must be representable by a Unicode encoding, ripgrep
@@ -2387,12 +2416,16 @@ The JSON Lines format is only supported for showing search results. It cannot
 be used with other flags that emit other types of output, such as \flag{files},
 \flag{files-with-matches}, \flag{files-without-match}, \flag{count} or
 \flag{count-matches}. ripgrep will report an error if any of the aforementioned
-flags are used in concert with \flag{json}.
+flags are used in concert with \flag{json}. Use \flag-negate{json} to disable
+JSON output inherited from a configuration file.
 .sp
 Other flags that control aspects of the standard output such as
-\flag{only-matching}, \flag{heading}, \flag{replace}, \flag{max-columns}, etc.,
-have no effect when \flag{json} is set. However, enabling JSON output will
-always implicitly and unconditionally enable \flag{stats}.
+\flag{only-matching}, \flag{heading}, \flag{max-columns}, etc., have no effect
+when \flag{json} is set. With \flag{replace}, each submatch includes a
+\fBreplacement\fP field. The source text in \fBlines\fP and the submatch's
+original text and offsets are unchanged.
+.sp
+Enabling JSON output always implicitly and unconditionally enables \flag{stats}.
 .sp
 A more complete description of the JSON format used can be found here:
 \fIhttps://docs.rs/grep-printer/*/grep_printer/struct.JSON.html\fP.
@@ -2400,12 +2433,13 @@ A more complete description of the JSON format used can be found here:
     }
 
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
-        if v.unwrap_switch() {
-            args.mode.update(Mode::Search(SearchMode::JSON));
+        args.json = v.unwrap_switch();
+        if args.json {
+            args.update_mode(Mode::Search(SearchMode::JSON));
         } else if matches!(args.mode, Mode::Search(SearchMode::JSON)) {
             // --no-json only reverts to the default mode if the mode is
             // JSON, otherwise it's a no-op.
-            args.mode.update(Mode::Search(SearchMode::Standard));
+            args.update_mode(Mode::Search(SearchMode::Standard));
         }
         Ok(())
     }
@@ -2435,10 +2469,11 @@ impl Flag for LineBuffered {
         r"
 When enabled, ripgrep will always use line buffering. That is, whenever a
 matching line is found, it will be flushed to stdout immediately. This is the
-default when ripgrep's stdout is connected to a tty, but otherwise, ripgrep
-will use block buffering, which is typically faster. This flag forces ripgrep
-to use line buffering even if it would otherwise use block buffering. This is
-typically useful in shell pipelines, for example:
+default for single-threaded searches when stdout is connected to a tty.
+Otherwise, a single-threaded search uses block buffering, and parallel
+workers buffer output by file. Explicit line buffering makes searches
+single-threaded so output does not have to wait for a worker to finish a file.
+This is typically useful in shell pipelines, for example:
 .sp
 .EX
     tail -f something.log | rg foo --line-buffered | rg bar
@@ -2772,9 +2807,9 @@ This flag limits the depth of directory traversal to \fINUM\fP levels beyond
 the paths given. A value of \fB0\fP only searches the explicitly given paths
 themselves.
 .sp
-For example, \fBrg --max-depth 0 \fP\fIdir/\fP is a no-op because \fIdir/\fP
-will not be descended into. \fBrg --max-depth 1 \fP\fIdir/\fP will search only
-the direct children of \fIdir\fP.
+For example, \fBrg --max-depth 0 \fP\fIPATTERN dir/\fP is a no-op because
+\fIdir/\fP will not be descended into. \fBrg --max-depth 1 \fP\fIPATTERN dir/\fP
+will search only the direct children of \fIdir\fP.
 .sp
 An alternative spelling for this flag is \fB\-\-maxdepth\fP.
 "
@@ -3598,7 +3633,7 @@ Note that this applies to each path argument given to ripgrep. For example, in
 the command
 .sp
 .EX
-    rg \-\-one\-file\-system /foo/bar /quux/baz
+    rg \-\-one\-file\-system PATTERN /foo/bar /quux/baz
 .EE
 .sp
 ripgrep will search both \fI/foo/bar\fP and \fI/quux/baz\fP even if they are
@@ -4042,13 +4077,17 @@ impl Flag for Quiet {
         Category::Output
     }
     fn doc_short(&self) -> &'static str {
-        r"Do not print anything to stdout."
+        r"Suppress matching output."
     }
     fn doc_long(&self) -> &'static str {
         r"
-Do not print anything to stdout. If a match is found in a file, then ripgrep
+Suppress matching output. If a match is found in a file, then ripgrep
 will stop searching. This is useful when ripgrep is used only for its exit code
 (which will be an error code if no matches are found).
+.sp
+If statistics are enabled, ripgrep continues searching and prints final
+statistics to stdout. This includes \flag{json}, which always enables
+statistics and emits its final JSON summary even in quiet mode.
 .sp
 When \flag{files} is used, ripgrep will stop finding files after finding the
 first file that does not match any ignore rules.
@@ -4414,9 +4453,9 @@ Sort by the last accessed time on a file. Always single-threaded.
 \fBcreated\fP
 Sort by the creation time on a file. Always single-threaded.
 .PP
-If the chosen (manually or by-default) sorting criteria isn't available on your
-system (for example, creation time is not available on ext4 file systems), then
-ripgrep will attempt to detect this, print an error and exit without searching.
+If a file's timestamp cannot be read, ripgrep reports the error and sorts the
+file after files with known timestamps. Standard input has no timestamp and
+is also sorted after files with known timestamps.
 .sp
 To sort results in reverse or descending order, use the \flag{sortr} flag.
 Also, this flag overrides \flag{sortr}.
@@ -4491,9 +4530,9 @@ Sort by the last accessed time on a file. Always single-threaded.
 \fBcreated\fP
 Sort by the creation time on a file. Always single-threaded.
 .PP
-If the chosen (manually or by-default) sorting criteria isn't available on your
-system (for example, creation time is not available on ext4 file systems), then
-ripgrep will attempt to detect this, print an error and exit without searching.
+If a file's timestamp cannot be read, ripgrep reports the error and sorts the
+file before files with known timestamps. Standard input has no timestamp and
+is also sorted before files with known timestamps.
 .sp
 To sort results in ascending order, use the \flag{sort} flag. Also, this flag
 overrides \flag{sort}.
@@ -4548,8 +4587,8 @@ impl Flag for Stats {
 When enabled, ripgrep will print aggregate statistics about the search. When
 this flag is present, ripgrep will print at least the following stats to
 stdout at the end of the search: number of matched lines, number of files with
-matches, number of files searched, and the time taken for the entire search to
-complete.
+matches, number of files searched, and elapsed search-phase time. This time
+excludes argument and configuration setup and delivery of the final summary.
 .sp
 This set of aggregate statistics may expand over time.
 .sp
@@ -4684,15 +4723,17 @@ This flag sets the approximate number of threads to use. A value of \fB0\fP
 heuristics.
 .sp
 Setting the \fBRIPGREP_THREADS\fP environment variable has the same effect as
-passing this flag when \fB--threads\fP is not explicitly set on the command
-line. A value of \fB0\fP in the environment variable also selects the default
-heuristic thread count.
+passing this flag when \flag{threads} is not explicitly set on the command
+line or in configuration. Explicitly setting \flag{threads} to zero overrides
+the environment variable. A zero environment value also selects the default
+heuristic. The environment variable is not consulted when only one thread
+can be used.
 "
     }
 
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
         let threads = convert::usize(&v.unwrap_value())?;
-        args.threads = if threads == 0 { None } else { Some(threads) };
+        args.threads = Some(threads);
         Ok(())
     }
 }
@@ -4995,7 +5036,7 @@ of globs for that type on the same line.
 
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
         assert!(v.unwrap_switch(), "--type-list has no negation");
-        args.mode.update(Mode::Types);
+        args.update_mode(Mode::Types);
         Ok(())
     }
 }

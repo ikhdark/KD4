@@ -59,12 +59,30 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
       ((item.status === "rejected" && typeof item.path === "string" && item.file_complete === false) ||
         (Number.isSafeInteger(item.input_index) && item.input_index >= 0 &&
           (item.status === "rejected" || Array.isArray(item.blocked_by))));
-    const resultsSucceeded = (value) =>
-      (Array.isArray(value) ? value : [value]).every((result) => {
-        // Display helpers return the original owner receipt when they cannot
-        // project it faithfully. Classify that receipt, not the display shell.
-        const item = result?.kind === "unprojected" && Object.hasOwn(result, "receipt") &&
-          Object.keys(result).length === 2 ? result.receipt : result;
+    // Display helpers return the original owner receipt when they cannot
+    // project it faithfully. Classify that receipt, not the display shell.
+    const resultReceipt = (result) =>
+      result?.kind === "unprojected" && Object.hasOwn(result, "receipt") &&
+      Object.keys(result).length === 2 ? result.receipt : result;
+    const resultItems = (value) => Array.isArray(value) ? value : [value];
+    // read_file can deliver a successful discovery observation without
+    // acquiring the source. The filename does not make it an optional input.
+    const isReadSourceAbsent = (item) =>
+      item?.read_mode === "not_found" && item.file_complete === false &&
+      item.selection_status === "failed" &&
+      typeof item.path === "string" && typeof item.environment_id === "string";
+    const defaultRejection = (value) => {
+      let reason = "postcondition failed";
+      const accepted = resultItems(value).every((result) => {
+        const item = resultReceipt(result);
+        if (isReadSourceAbsent(item)) {
+          reason = "required source absent (default postcondition)";
+          return false;
+        }
+        if (item?.tool_failure != null) {
+          reason = "explicit tool failure (default postcondition)";
+          return false;
+        }
         if (item?.success === false || isFailedBatchRow(item) || isProcessSubscription(item) ||
             isGroupedProcessObservation(item) ||
             (item?.completion_recovered === true && item.success !== true) ||
@@ -86,6 +104,9 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
         }
         return item.exit_code === 0 || isSettledSearchMiss(item);
       });
+      return accepted ? undefined : reason;
+    };
+    const resultsSucceeded = (value) => defaultRejection(value) === undefined;
     // Capture definitions before running callbacks. Reject the entire graph
     // before starting any effect, including errors in disconnected components.
     const graph = new Map();
@@ -446,12 +467,14 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
         produced = true;
         // Promise resolution is not tool success. `accept` establishes the
         // node's behavioral postcondition; defaults reject explicit failures.
-        if ((await node.accept(value)) !== true) {
-          results[id] = {
-            status: "rejected",
-            value,
-            reason: "postcondition failed",
-          };
+        let reason;
+        if (node.accept === resultsSucceeded) {
+          reason = await defaultRejection(value);
+        } else if ((await node.accept(value)) !== true) {
+          reason = "postcondition failed";
+        }
+        if (reason !== undefined) {
+          results[id] = { status: "rejected", value, reason };
         } else {
           results[id] = { status: "fulfilled", value };
         }

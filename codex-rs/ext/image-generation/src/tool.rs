@@ -438,7 +438,29 @@ impl ImageGenerationTool {
                         .map_or_else(|| failure.model_error(), FunctionCallError::RespondToModel));
                 }
             };
-            let mut usage = response.usage.unwrap_or_default();
+            let receipt = response.usage;
+            let status = receipt.status();
+            let mut usage = receipt.counts.unwrap_or_default();
+            let input_details = usage.input_tokens_details.as_ref();
+            let output_details = usage.output_tokens_details.as_ref();
+            // This response receipt is separate from HTTP attempt telemetry and
+            // includes usage even when no usable image can be delivered.
+            tracing::info!(
+                event.name = "codex.image_api_usage",
+                %call_id,
+                model = IMAGE_MODEL,
+                usage_status = status,
+                malformed_fields = ?receipt.malformed_fields,
+                inconsistent_totals = receipt.inconsistent_totals,
+                input_tokens = usage.input_tokens,
+                output_tokens = usage.output_tokens,
+                total_tokens = usage.total_tokens,
+                input_image_tokens = input_details.and_then(|details| details.image_tokens),
+                input_text_tokens = input_details.and_then(|details| details.text_tokens),
+                output_image_tokens = output_details.and_then(|details| details.image_tokens),
+                output_text_tokens = output_details.and_then(|details| details.text_tokens),
+                "standalone image provider usage receipt"
+            );
             usage.model = Some(IMAGE_MODEL.to_string());
             let Some(data) = response.data.into_iter().next() else {
                 let failure = ImageFailure::NO_IMAGE_DATA;

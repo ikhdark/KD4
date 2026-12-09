@@ -32,6 +32,8 @@ struct ClientSegmentAssembly {
     last_chunk_seen_at: Instant,
     replaces_incomplete: bool,
     prefix_cursor: Option<Arc<str>>,
+    // Length and digest of the accepted first fragment; no second payload copy.
+    prefix: Option<(usize, [u8; 32])>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,12 +260,43 @@ impl ClientSegmentReassembler {
             completed.replay_prefix_seen_at = None;
             return ClientSegmentObservation::Reassembled(Box::new(envelope), completed.body.clone());
         }
-        if self.should_ignore_chunk(&envelope.client_id, &stream_id, metadata.seq_id, segment_id) {
-            return ClientSegmentObservation::Dropped;
-        }
-
         let now = Instant::now();
         let key = (envelope.client_id.clone(), stream_id.clone());
+        let prefix_digest: Option<[u8; 32]> = (segment_id == 0)
+            .then(|| sha2::Sha256::digest(message_chunk_base64.as_bytes()).into());
+        let mut replaces_incomplete = false;
+        if let Some(assembly) = self.assemblies.get_mut(&key) {
+            if segment_id != 0 {
+                if metadata.seq_id < assembly.metadata.seq_id
+                    || (metadata.seq_id == assembly.metadata.seq_id
+                        && segment_id < assembly.next_segment_id)
+                {
+                    return ClientSegmentObservation::Dropped;
+                }
+            } else if let Some((prefix_len, owned_digest)) = assembly.prefix {
+                if metadata == assembly.metadata
+                    && assembly.prefix_cursor.as_deref() == cursor
+                    && prefix_digest == Some(owned_digest)
+                {
+                    if cursor.is_none() {
+                        // Without a stable relay identity, the first bytes can
+                        // match a new generation. Reconsume all later fragments
+                        // instead of splicing in any previously retained bytes.
+                        assembly.raw.truncate(prefix_len);
+                        assembly.next_segment_id = 1;
+                    }
+                    return ClientSegmentObservation::Dropped;
+                }
+                if cursor.is_some() && assembly.prefix_cursor.as_deref() == cursor {
+                    // A stable relay identity cannot denote two different
+                    // first fragments. Do not pair either with a later suffix.
+                    return ClientSegmentObservation::RestartRequired(Box::new(envelope));
+                }
+                replaces_incomplete = true;
+            } else {
+                replaces_incomplete = assembly.metadata != metadata;
+            }
+        }
         let prefix_cursor = envelope.cursor.as_deref().map(cursor_key);
         if let Some(&(rejected_seq, rejected_prefix)) = self.rejected.get(&key) {
             if segment_id == 0 {
@@ -280,8 +313,6 @@ impl ClientSegmentReassembler {
                 completed.replay_prefix_seen_at = None;
             }
         }
-        let replaces_incomplete = segment_id == 0
-            && self.assemblies.get(&key).is_some_and(|assembly| assembly.metadata != metadata);
         if replaces_incomplete {
             // A segmented initialize can intentionally reset the generation.
             // Its completed body must prove that before it advances ingress.
@@ -320,7 +351,8 @@ impl ClientSegmentReassembler {
                     next_segment_id: 0,
                     last_chunk_seen_at: now,
                     replaces_incomplete,
-                    prefix_cursor: envelope.cursor.as_deref().map(Arc::from),
+                    prefix_cursor: None,
+                    prefix: None,
                 },
             );
         }
@@ -362,6 +394,10 @@ impl ClientSegmentReassembler {
                 ) {
                     Ok(decoded_chunk_len) => {
                         assembly.raw.truncate(chunk_start + decoded_chunk_len);
+                        if let Some(digest) = prefix_digest {
+                            assembly.prefix_cursor = cursor.map(Arc::from);
+                            assembly.prefix = Some((decoded_chunk_len, digest));
+                        }
                         assembly.next_segment_id += 1;
                         assembly.last_chunk_seen_at = now;
                         if assembly.next_segment_id < segment_count {
@@ -500,21 +536,6 @@ impl ClientSegmentReassembler {
                 completed.replay_prefix_seen_at = None;
             }
         }
-    }
-
-    pub(super) fn should_ignore_chunk(
-        &self,
-        client_id: &ClientId,
-        stream_id: &StreamId,
-        seq_id: u64,
-        segment_id: usize,
-    ) -> bool {
-        self.assemblies
-            .get(&(client_id.clone(), stream_id.clone()))
-            .is_some_and(|assembly| {
-                (seq_id < assembly.metadata.seq_id && segment_id != 0)
-                    || (seq_id == assembly.metadata.seq_id && segment_id < assembly.next_segment_id)
-            })
     }
 
     fn remove_assembly(&mut self, client_id: &ClientId, stream_id: &StreamId) {

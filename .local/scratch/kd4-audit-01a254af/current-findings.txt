@@ -1,0 +1,12 @@
+Open
+
+[RS-003] open Native CreatedAt backward cursor observation pending.
+[MT-002] open Native durable preference ownership observation pending.
+
+```kdr-case-v2
+{"request":{"id":"msg_user_52de50a99b3c66919a7bd95fb7358089a71fc554c08e0a8245557a2bb967a9cd","text":"Review the supplied files and execute the KD4 audit prompt with a bounded implementation and verification pass."},"surfaces":{"cursor":{"path":"codex-rs/rollout/src/list.rs","review":{"text":"Check the ScanAndRepair CreatedAt backward token sent back through the app-server API."}},"transport":{"path":"codex-rs/app-server-transport/src/transport/remote_control/mod.rs","review":{"text":"Check persistence ordering from durable enable through cancellation and durable disable, including restart."}}},"obligations":{"RS-003":{"criterion":"S034.0039: parse the emitted canonical CreatedAt timestamp-only backward token; observe round-trip through the native thread listing consumer with forward/backward and legacy controls.","surfaces":["cursor"],"disposition":"verified","evidence":{"kind":"source-line","surface":"cursor","line":"        None => (position, None),"}},"MT-002":{"criterion":"S034.0007: a queued enable cannot overtake an acknowledged disable after waiter cancellation; native durable and ephemeral disable and restart remain correct.","surfaces":["transport"],"disposition":"verified","evidence":{"kind":"source-line","surface":"transport","line":"        persistence_owner.drain_persistence().await;"}}}}
+```
+
+```kdr-original-inventory
+["RS-003","MT-002"]
+```

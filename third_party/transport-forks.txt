@@ -1,10 +1,14 @@
 KD4 transport diagnostic forks -- upstream production sources
 
 reqwest 0.13.5; hyper-util 0.1.21; hyper-rustls 0.27.10.
-Imported from the existing Cargo registry packages at the locked releases.
+These three were imported from the Cargo registry at the locked releases.
+The Cargo patch graph also selects the maintained aws-smithy-http-client
+checkout. Check the workspace Cargo.toml and Cargo.lock for effective sources
+and versions when upgrading; release numbers alone do not identify these patches.
 Original license files, Cargo manifests and production sources are retained.
-Standalone upstream test, example, and benchmark targets are omitted. Some
-rustdoc examples and test-gated helpers remain in source; KD4 does not run them.
+Standalone upstream test, example, and benchmark targets for those three
+forks are omitted. Some rustdoc examples and test-gated helpers remain in
+source; KD4 does not run them.
 
 Maintained deltas:
 - hyper-util: optional weak task-local observer; DNS resolution and individual
@@ -13,8 +17,23 @@ Maintained deltas:
 - hyper-rustls: exact Rustls handshake future boundaries (including TLS to proxy).
 - reqwest: connector context/identity and destination TLS inside CONNECT/SOCKS;
   re-export of the callback contract used by codex-http-client.
-- codex-api: bind the connector callback to the physical HTTP send attempt.
-  Sockets keep only a weak reference; returned response bodies do not retain it.
+- codex-api / codex-http-client: bind the connector callback to the physical
+  HTTP send attempt. Its streaming body can retain that attempt's observer;
+  pooled sockets keep only a weak reference.
+- reqwest / hyper-util: shared establishment budget (warm reuse needs no permit),
+  idle-origin retention limit, and connection-acquisition timeouts that cover
+  checkout and budget waits for the corresponding transport.
+- reqwest: configuration validation without constructing a client pool,
+  including HTTP/2 settings and representable read deadlines or enabled
+  HTTP/3 pool idle deadlines. An absolute request deadline can bound
+  response-head and body work across attempts.
+  The read timeout separately covers each response head and pending body reads.
+- aws-smithy-http-client: buffered CONNECT transport support; partition-aware
+  connection pool with partition-owned drivers and maintenance, configurable
+  reuse scope and per-origin capacity, and lifecycle/attempt observations.
+  Connector-call timing defaults to a monotonic elapsed clock when no runtime
+  clock was supplied. Cancellation or an invalid sampling clock reports a
+  censored monotonic interval in tracing, not a complete Smithy duration.
 
 Keep these source-matched diagnostic patches when upgrading those releases. Never label
 connection-scoped setup or raw socket activity as a particular HTTP/2 stream,
@@ -28,6 +47,15 @@ Rustls/raw-TCP instrumentation. Missing rows are unknown, not zero duration.
 Retention: at most 64 socket operation rows, including abandonments, and one
 overflow marker per observed connection, plus existing turn/journal caps. Context and sockets hold weak
 observers; no global callback singleton or request-retaining socket is added.
+A pooled socket keeps its creation observer, not the current request observer;
+neither an absent observer nor a spent capture cap indicates zero activity.
+The turn's transportObserverHealth section separately records callback delivery,
+panics, expiry, suppression during unwind, and unsettled intervals per registered
+physical attempt. A preconnected WebSocket's health remains connection-scoped.
+These counters describe only the observed callback window, not total activity;
+an observation loss does not change a request's result.
+Observer callbacks are synchronous; AWS pool listeners run after pool locks
+are released. Keep callbacks short and nonblocking.
 TLS verification, proxy routing, retry policy, scheduling and cancellation stay
 with their existing owners. Abandoned phase futures record censored outcomes.
 
@@ -46,3 +74,6 @@ DNS address delivery:
   connector can start on the first usable family and retain the late family
   for fallback. The existing complete-result path remains available to
   system and custom resolvers and DNS overrides; remote SOCKS DNS is unchanged.
+- Hyper-util's `dns_lookup` ends at the complete result or streamed termination,
+  not at the first address batch. When dialing wins before stream termination
+  is observed, the lookup is abandoned rather than reported as complete.

@@ -1,28 +1,24 @@
 # Usage: __rg_contains_opt LONG [SHORT]
 function __rg_contains_opt --description 'Specialized __fish_contains_opt'
-    # Cache the config file because this function is called many times per
-    # completion attempt.
-    # The cache will persist for the entire shell session (even if the
-    # variable or the file contents change).
-    if not set -q __rg_config
-        set -g __rg_config
-        if set -qx RIPGREP_CONFIG_PATH
-            set __rg_config (
-                cat -- $RIPGREP_CONFIG_PATH 2>/dev/null \
-                | string trim \
-                | string match -rv '^$|^#'
-            )
-        end
+    set -l args (commandline -cpo) (commandline -ct)
+
+    # Use the current file instead of extending its lifetime to the shell
+    # session. --no-config disables it for this command line.
+    if not contains -- --no-config $args; and set -qx RIPGREP_CONFIG_PATH
+        set -p args (
+            cat -- "$RIPGREP_CONFIG_PATH" 2>/dev/null \
+            | string trim \
+            | string match -rv '^$|^#'
+        )
     end
 
-    set -l commandline (commandline -cpo) (commandline -ct) $__rg_config
-
-    if contains -- "--$argv[1]" $commandline
+    if contains -- "--$argv[1]" $args
         return 0
     end
 
     if set -q argv[2]
-        if string match -qr -- "^-[^-]*$argv[2]" $commandline
+        set -l short (string escape --style=regex -- "$argv[2]")
+        if string match -qr -- "^-[^-]*$short" $args
             return 0
         end
     end

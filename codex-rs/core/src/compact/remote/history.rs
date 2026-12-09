@@ -420,6 +420,10 @@ fn compact_tool_search_arguments(arguments: &serde_json::Value) -> serde_json::V
     }
 }
 
+pub(super) fn remote_compaction_input_limit(model_context_window: i64) -> i64 {
+    model_context_window.saturating_sub(REMOTE_COMPACTION_TRANSPORT_RESERVE_TOKENS)
+}
+
 pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
     history: &mut ContextManager,
     turn_context: &TurnContext,
@@ -439,8 +443,7 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
         estimated_tokens = estimated_tokens.saturating_add(i128::from(item_tokens));
     }
     let estimated_tokens_before = estimated_tokens;
-    let context_window =
-        i128::from(context_window.saturating_sub(REMOTE_COMPACTION_TRANSPORT_RESERVE_TOKENS));
+    let context_window = i128::from(remote_compaction_input_limit(context_window));
     if let Some(id) = observation_id {
         use std::io::Write;
         let value = serde_json::json!({
@@ -450,7 +453,7 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
         });
         let _ = writeln!(std::io::stderr().lock(), "kdr_compaction_budget {value}");
     }
-    if estimated_tokens <= context_window {
+    if estimated_tokens < context_window {
         return (0, 0);
     }
     let receipt_index = crate::tool_occurrence::pairs(history.raw_items());
@@ -467,7 +470,7 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
     let mut replacements = Vec::new();
 
     for index in (0..history.raw_items().len()).rev() {
-        if estimated_tokens <= context_window {
+        if estimated_tokens < context_window {
             break;
         }
         let raw_item = &history.raw_items()[index];

@@ -163,16 +163,18 @@ println!("max_tokens: {}", max_tokens);
 ### Context sizes
 
 `get_context_size` includes compatibility estimates for some families.
-Use `model::get_model_limits` for published context and output limits of specific
-model IDs. Neither function establishes tokenizer or endpoint support.
+Use `model::get_model_limits` for published limits of specific model IDs.
+For `gpt-6.2-astra` it returns 1,050,000 total, 922,000 input, and 128,000 output
+tokens. Neither function establishes tokenizer or endpoint support.
 
-`get_context_size` uses the GPT-6 family default for any name beginning with
-`gpt-6`, including variants and snapshots. GPT-6 tokenizer lookup and token-budget
-helpers are unsupported because no encoding mapping is available.
+`get_context_size` recognizes `gpt-6`, dotted numeric versions such as `gpt-6.2`,
+and their hyphenated variants and snapshots. Without an exact record, it returns
+a family estimate. GPT-6 tokenizer lookup and token-budget helpers remain
+unsupported because no encoding mapping is available.
 
 | Model                                                               | Context window |
 | ------------------------------------------------------------------- | -------------- |
-| `gpt-6*`                                                            | 1,050,000      |
+| GPT-6 family                                                       | 1,050,000      |
 | `gpt-5.4`, `gpt-5.4-pro`, `gpt-5.5`, `gpt-5.5-pro`, `gpt-5.6-sol`    | 1,050,000      |
 | `gpt-4.1`, `gpt-4.1-mini`, `gpt-4.1-nano`                           | 1,047,576      |
 | `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5.4-mini`, `gpt-5.4-nano` | 400,000        |

@@ -24,6 +24,7 @@ use crate::ReadDirectoryEntry;
 use crate::RemoveOptions;
 use crate::WalkOptions;
 use crate::WalkOutcome;
+use crate::client::FILE_READ_RPC_TIMEOUT;
 use crate::client::LazyRemoteExecServerClient;
 use crate::client::PROCESS_TERMINATION_TIMEOUT;
 use crate::connection::MAX_FILE_PAYLOAD_BYTES;
@@ -877,12 +878,17 @@ impl PatchParentPreparation for RemotePatchParentPreparation {
         path: &'a PathUri,
     ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>> {
         Box::pin(async move {
-            let response: Result<crate::protocol::FsGetMetadataResponse, RpcCallError> = self.rpc
-                .call(crate::protocol::FS_GET_METADATA_METHOD, &FsGetMetadataParams {
-                    path: path.clone(),
-                    sandbox: self.sandbox.clone(),
-                    include_directory_case_sensitivity: None,
-                })
+            let response: Result<crate::protocol::FsGetMetadataResponse, RpcCallError> = self
+                .rpc
+                .call_with_timeout(
+                    crate::protocol::FS_GET_METADATA_METHOD,
+                    &FsGetMetadataParams {
+                        path: path.clone(),
+                        sandbox: self.sandbox.clone(),
+                        include_directory_case_sensitivity: None,
+                    },
+                    FILE_READ_RPC_TIMEOUT,
+                )
                 .await;
             match response {
                 // Holding custody for existing parents is both unnecessary and

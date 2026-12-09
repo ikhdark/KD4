@@ -37,6 +37,7 @@ use rmcp::model::JsonRpcMessage;
 use rmcp::model::RequestId;
 use rmcp::model::ServerJsonRpcMessage;
 use rmcp::transport::streamable_http_client::AuthRequiredError;
+use rmcp::transport::streamable_http_client::HttpStatusError;
 use rmcp::transport::streamable_http_client::InsufficientScopeError;
 use rmcp::transport::streamable_http_client::StreamableHttpClient;
 use rmcp::transport::streamable_http_client::StreamableHttpError;
@@ -60,7 +61,7 @@ const HEADER_SESSION_ID: &str = "Mcp-Session-Id";
 const NON_JSON_RESPONSE_BODY_PREVIEW_BYTES: usize = 8_192;
 const MAX_JSON_RPC_ERROR_BODY_BYTES: usize = 1024 * 1024;
 /// Matches the stdio transport's per-message limit (`MCP_STDOUT_MAX_MESSAGE_BYTES`).
-const MAX_JSON_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_JSON_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 const ERROR_BODY_PREVIEW_TIMEOUT: Duration = Duration::from_millis(25);
 const JSON_RPC_ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -335,6 +336,29 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> std::result::Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let mut limits = StreamableHttpResponseLimits::default();
+        limits.max_sse_event_size = max_sse_event_size;
+        limits.max_json_response_size = MAX_JSON_RESPONSE_BODY_BYTES;
+        self.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            auth_token,
+            custom_headers,
+            limits,
+        )
+        .await
+    }
+
+    async fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        limits: StreamableHttpResponseLimits,
+    ) -> std::result::Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         let (mcp_method, mcp_request_id) = client_jsonrpc_message_fields(&message);
         let outgoing_request_id = match &message {
             JsonRpcMessage::Request(request) => Some(&request.id),
@@ -492,9 +516,9 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
                         .is_some_and(|content_type| has_media_type(content_type, JSON_MIME_TYPE))
             });
             let limit = if error_request_id.is_some() {
-                MAX_JSON_RPC_ERROR_BODY_BYTES
+                MAX_JSON_RPC_ERROR_BODY_BYTES.min(limits.max_json_response_size)
             } else {
-                NON_JSON_RESPONSE_BODY_PREVIEW_BYTES
+                NON_JSON_RESPONSE_BODY_PREVIEW_BYTES.min(limits.max_error_response_size)
             };
             // Give structured errors time to arrive, but never let optional
             // diagnostics hold a known failure hostage to EOF.
@@ -523,7 +547,7 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
         }
         match content_type.as_deref() {
             Some(content_type) if has_media_type(content_type, EVENT_STREAM_MIME_TYPE) => {
-                let event_stream = sse_stream_from_body(body_stream, max_sse_event_size);
+                let event_stream = sse_stream_from_body(body_stream, limits.max_sse_event_size);
                 // RMCP rejects an SSE reply to `initialized`, so never release here.
                 Ok(StreamableHttpPostResponse::Sse(
                     event_stream,
@@ -531,7 +555,7 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
                 ))
             }
             Some(content_type) if has_media_type(content_type, JSON_MIME_TYPE) => {
-                let body = collect_body(&mut body_stream, MAX_JSON_RESPONSE_BODY_BYTES).await?;
+                let body = collect_body(&mut body_stream, limits.max_json_response_size).await?;
                 let message: ServerJsonRpcMessage =
                     serde_json::from_slice(&body).map_err(StreamableHttpError::Deserialize)?;
                 if let Some(session) = initialized_session {
@@ -543,7 +567,7 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
                 let content_type = content_type.unwrap_or_else(|| "missing-content-type".into());
                 let (body, preview_status) = collect_timed_body_prefix(
                     &mut body_stream,
-                    NON_JSON_RESPONSE_BODY_PREVIEW_BYTES,
+                    NON_JSON_RESPONSE_BODY_PREVIEW_BYTES.min(limits.max_error_response_size),
                     ERROR_BODY_PREVIEW_TIMEOUT,
                 )
                 .await;
@@ -738,6 +762,18 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             )));
         }
         if !status_is_success(response.status) {
+            if (response.status == StatusCode::TOO_MANY_REQUESTS.as_u16()
+                || (500..600).contains(&response.status))
+                && let Some(delay) = retry_after(&response.headers, SystemTime::now())
+            {
+                // The executor adapter has already interpreted either the delay
+                // or HTTP date. Round up at the whole-second RMCP boundary.
+                let seconds = delay.as_secs().saturating_add(u64::from(delay.subsec_nanos() != 0));
+                return Err(StreamableHttpError::HttpStatus(HttpStatusError::new(
+                    response.status,
+                    Some(seconds.to_string()),
+                )));
+            }
             return Err(unexpected_http_status_error(
                 response.status,
                 "GET request failed".to_string(),

@@ -67,7 +67,7 @@ pub(crate) fn generate() -> String {
                     .replace("!NEGATED!", &negated)
                     .replace("!SHORT!", &short)
                     .replace("!LONG!", &long)
-                    .replace("!DOC!", &doc),
+                    .replace("!DOC!", &super::negation_doc(long)),
             );
         }
     }

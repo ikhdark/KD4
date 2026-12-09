@@ -1,6 +1,6 @@
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::marker::PhantomData;
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::ptr::{slice_from_raw_parts_mut, NonNull};
 
@@ -15,6 +15,8 @@ const MAX_NEEDLE_LEN: usize = 2048; // 64KB
 struct MatrixLayout<C: Char> {
     haystack_len: usize,
     needle_len: usize,
+    row_width: usize,
+    matrix_cells: usize,
     layout: Layout,
     haystack_off: usize,
     bonus_off: usize,
@@ -24,30 +26,25 @@ struct MatrixLayout<C: Char> {
     _phantom: PhantomData<C>,
 }
 impl<C: Char> MatrixLayout<C> {
-    fn new(haystack_len: usize, needle_len: usize) -> MatrixLayout<C> {
-        assert!(haystack_len >= needle_len);
-        assert!(haystack_len <= u32::MAX as usize);
-        let mut layout = Layout::from_size_align(0, 1).unwrap();
-        let haystack_layout = Layout::array::<C>(haystack_len).unwrap();
-        let bonus_layout = Layout::array::<u8>(haystack_len).unwrap();
-        let rows_layout = Layout::array::<u16>(needle_len).unwrap();
-        let score_layout = Layout::array::<ScoreCell>(haystack_len + 1 - needle_len).unwrap();
-        let matrix_layout =
-            Layout::array::<MatrixCell>((haystack_len + 1 - needle_len) * needle_len).unwrap();
+    fn new(haystack_len: usize, needle_len: usize) -> Option<Self> {
+        let row_width = haystack_len.checked_sub(needle_len)?.checked_add(1)?;
+        let matrix_cells = row_width.checked_mul(needle_len)?;
+        let haystack_layout = Layout::array::<C>(haystack_len).ok()?;
+        let bonus_layout = Layout::array::<u8>(haystack_len).ok()?;
+        let rows_layout = Layout::array::<u16>(needle_len).ok()?;
+        let score_layout = Layout::array::<ScoreCell>(row_width).ok()?;
+        let matrix_layout = Layout::array::<MatrixCell>(matrix_cells).ok()?;
 
-        let haystack_off;
-        (layout, haystack_off) = layout.extend(haystack_layout).unwrap();
-        let bonus_off;
-        (layout, bonus_off) = layout.extend(bonus_layout).unwrap();
-        let rows_off;
-        (layout, rows_off) = layout.extend(rows_layout).unwrap();
-        let score_off;
-        (layout, score_off) = layout.extend(score_layout).unwrap();
-        let matrix_off;
-        (layout, matrix_off) = layout.extend(matrix_layout).unwrap();
-        MatrixLayout {
+        let haystack_off = 0;
+        let (layout, bonus_off) = haystack_layout.extend(bonus_layout).ok()?;
+        let (layout, rows_off) = layout.extend(rows_layout).ok()?;
+        let (layout, score_off) = layout.extend(score_layout).ok()?;
+        let (layout, matrix_off) = layout.extend(matrix_layout).ok()?;
+        Some(MatrixLayout {
             haystack_len,
             needle_len,
+            row_width,
+            matrix_cells,
             layout,
             haystack_off,
             bonus_off,
@@ -55,13 +52,26 @@ impl<C: Char> MatrixLayout<C> {
             score_off,
             matrix_off,
             _phantom: PhantomData,
-        }
+        })
     }
+
+    fn fits_slab(&self) -> bool {
+        let capacity = size_of::<MatcherData>();
+        self.layout.align() <= align_of::<MatcherData>()
+            && self.layout.size() <= capacity
+            && self
+                .matrix_cells
+                .checked_mul(size_of::<MatrixCell>())
+                .and_then(|bytes| self.matrix_off.checked_add(bytes))
+                .is_some_and(|end| end <= capacity)
+    }
+
     /// # Safety
     ///
-    /// `ptr` must point at an allocated with MARTIX_ALLOC_LAYOUT
+    /// `ptr` must point to a slab allocated with `Layout::new::<MatcherData>()`,
+    /// and `self.fits_slab()` must have returned true.
     #[allow(clippy::type_complexity)]
-    unsafe fn fieds_from_ptr(
+    unsafe fn fields_from_ptr(
         &self,
         ptr: NonNull<u8>,
     ) -> (
@@ -79,12 +89,9 @@ impl<C: Char> MatrixLayout<C> {
         let rows = base.add(self.rows_off) as *mut u16;
         let rows = slice_from_raw_parts_mut(rows, self.needle_len);
         let cells = base.add(self.score_off) as *mut ScoreCell;
-        let cells = slice_from_raw_parts_mut(cells, self.haystack_len + 1 - self.needle_len);
+        let cells = slice_from_raw_parts_mut(cells, self.row_width);
         let matrix = base.add(self.matrix_off) as *mut MatrixCell;
-        let matrix = slice_from_raw_parts_mut(
-            matrix,
-            (self.haystack_len + 1 - self.needle_len) * self.haystack_len,
-        );
+        let matrix = slice_from_raw_parts_mut(matrix, self.matrix_cells);
         (haystack, bonus, rows, cells, matrix)
     }
 }
@@ -159,22 +166,23 @@ impl MatrixSlab {
         haystack_: &[C],
         needle_len: usize,
     ) -> Option<MatcherDataView<'_, C>> {
-        let cells = haystack_.len() * needle_len;
-        if cells > MAX_MATRIX_SIZE
-            || haystack_.len() > u16::MAX as usize
-            // ensures that scores never overflow
+        // Keep the existing work budget, distinct from the packed cell count.
+        if haystack_.len() > u16::MAX as usize
+            // Keeps the optimal matcher's u16 DP scores within range.
             || needle_len > MAX_NEEDLE_LEN
+            || haystack_.len().checked_mul(needle_len)? > MAX_MATRIX_SIZE
         {
             return None;
         }
-        let matrix_layout = MatrixLayout::<C>::new(haystack_.len(), needle_len);
-        if matrix_layout.layout.size() > size_of::<MatcherData>() {
+        let matrix_layout = MatrixLayout::<C>::new(haystack_.len(), needle_len)?;
+        if !matrix_layout.fits_slab() {
             return None;
         }
+        // The slab's allocation has sufficient alignment and space for the
+        // disjoint fields returned by Layout::extend.
         unsafe {
-            // safely: this allocation is valid for MATRIX_ALLOC_LAYOUT
             let (haystack, bonus, rows, current_row, matrix_cells) =
-                matrix_layout.fieds_from_ptr(self.0);
+                matrix_layout.fields_from_ptr(self.0);
             // copy haystack before creating references to ensure we don't create
             // references to invalid chars (which may or may not be UB)
             haystack_

@@ -3325,7 +3325,7 @@ pub struct CreateMessageRequestParams {
     /// Temperature for controlling randomness (0.0 to 1.0)
     #[serde(
         default,
-        deserialize_with = "serde_impl::json_float::option_f32",
+        deserialize_with = "serde_impl::json_float::temperature",
         skip_serializing_if = "Option::is_none"
     )]
     pub temperature: Option<f32>,
@@ -3420,9 +3420,35 @@ impl CreateMessageRequestParams {
         self
     }
 
-    /// Validate the sampling request parameters per SEP-1577 spec requirements.
+    pub(crate) fn validate_numeric_controls(
+        &self,
+    ) -> Result<(), serde_impl::json_float::SamplingNumberError> {
+        use serde_impl::json_float::check_sampling_number;
+
+        if let Some(value) = self.temperature {
+            check_sampling_number("temperature", f64::from(value))?;
+        }
+        if let Some(preferences) = &self.model_preferences {
+            for (field, value) in [
+                ("modelPreferences.costPriority", preferences.cost_priority),
+                ("modelPreferences.speedPriority", preferences.speed_priority),
+                (
+                    "modelPreferences.intelligencePriority",
+                    preferences.intelligence_priority,
+                ),
+            ] {
+                if let Some(value) = value {
+                    check_sampling_number(field, f64::from(value))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate sampling numeric controls and SEP-1577 message sequencing.
     ///
     /// Checks:
+    /// - Temperature and model priorities, when set, are finite and in [0, 1]
     /// - ToolUse content is only allowed in assistant messages
     /// - ToolResult content is only allowed in user messages
     /// - Messages with tool result content MUST NOT contain other content types
@@ -3431,6 +3457,8 @@ impl CreateMessageRequestParams {
     pub fn validate(&self) -> Result<(), String> {
         use SamplingMessageContentBlock::{ToolResult, ToolUse};
 
+        self.validate_numeric_controls()
+            .map_err(|error| error.to_string())?;
         let mut pending = std::collections::HashSet::new();
         for msg in &self.messages {
             if !pending.is_empty() {
@@ -3507,21 +3535,21 @@ pub struct ModelPreferences {
     /// Priority for cost optimization (0.0 to 1.0, higher = prefer cheaper models)
     #[serde(
         default,
-        deserialize_with = "serde_impl::json_float::option_f32",
+        deserialize_with = "serde_impl::json_float::cost_priority",
         skip_serializing_if = "Option::is_none"
     )]
     pub cost_priority: Option<f32>,
     /// Priority for speed/latency (0.0 to 1.0, higher = prefer faster models)
     #[serde(
         default,
-        deserialize_with = "serde_impl::json_float::option_f32",
+        deserialize_with = "serde_impl::json_float::speed_priority",
         skip_serializing_if = "Option::is_none"
     )]
     pub speed_priority: Option<f32>,
     /// Priority for intelligence/capability (0.0 to 1.0, higher = prefer more capable models)
     #[serde(
         default,
-        deserialize_with = "serde_impl::json_float::option_f32",
+        deserialize_with = "serde_impl::json_float::intelligence_priority",
         skip_serializing_if = "Option::is_none"
     )]
     pub intelligence_priority: Option<f32>,
@@ -5423,6 +5451,25 @@ impl ServerResult {
             ServerResult::GetSkillResult(r) => fields!(r),
             _ => None,
         }
+    }
+}
+
+#[cfg(feature = "client")]
+impl ServerRequest {
+    pub(crate) fn validate_sampling_numbers(&self) -> Result<(), ErrorData> {
+        use serde_impl::json_float::{SamplingNumberError, check_raw_sampling_numbers};
+
+        match self {
+            Self::CreateMessageRequest(request) => request.params.validate_numeric_controls(),
+            // The untagged wire enum falls back to CustomRequest when the
+            // typed sampling deserializer rejects a control. Do not dispatch
+            // the malformed controls to a custom handler.
+            Self::CustomRequest(request) if request.method == CreateMessageRequestMethod::VALUE => {
+                check_raw_sampling_numbers(request.params.as_ref())
+            }
+            _ => Ok(()),
+        }
+        .map_err(SamplingNumberError::into_mcp_error)
     }
 }
 

@@ -562,15 +562,16 @@ pub(crate) struct RolloutWriteLock {
 }
 
 /// Acquires the append lock and materializes the canonical plain rollout while
-/// compression is excluded. The returned guard must live as long as the append
-/// handle that is opened for the returned path.
+/// compression is excluded. The append guard owns the open handle's residency;
+/// the byte guard covers materialization and any subsequent tail repair.
 pub(crate) fn lock_rollout_for_append_blocking(
     path: &Path,
-) -> io::Result<(PathBuf, RolloutAppendLock)> {
+) -> io::Result<(PathBuf, RolloutAppendLock, RolloutWriteLock)> {
     let plain_path = plain_rollout_path(path);
     let append_lock = lock_rollout_before_append_blocking(&plain_path)?;
+    let write_lock = lock_rollout_for_write_blocking(&plain_path)?;
     let plain_path = materialize_rollout_for_append_locked(plain_path.as_path())?;
-    Ok((plain_path, append_lock))
+    Ok((plain_path, append_lock, write_lock))
 }
 
 /// Reserve the representation without materializing or repairing source bytes.
@@ -605,6 +606,12 @@ pub fn try_lock_rollout_for_maintenance(path: &Path) -> io::Result<File> {
             "rollout has a live writer or compressor",
         )
     })
+}
+
+/// Opens the existing representation and byte-write lease names without
+/// taking either lock. SQLite callers prepare these outside the transaction.
+pub(crate) fn prepare_rollout_source_fence(path: &Path) -> io::Result<(File, File)> {
+    Ok((open_rollout_lock_file(path)?, open_rollout_write_lock_file(path)?))
 }
 
 fn open_rollout_lock_file(path: &Path) -> io::Result<File> {

@@ -1033,9 +1033,10 @@ async fn traverse_flat_paths_created<S: ListingSearch>(
 /// Pagination cursor token format: an RFC3339 timestamp with an optional thread ID tie-breaker.
 pub fn parse_cursor(token: &str) -> Option<Cursor> {
     let canonical = token.strip_prefix(Cursor::CANONICAL_CREATED_AT_PREFIX);
-    let (timestamp, id) = match canonical.unwrap_or(token).rsplit_once('|') {
+    let position = canonical.unwrap_or(token);
+    let (timestamp, id) = match position.rsplit_once('|') {
         Some((timestamp, id)) => (timestamp, Some(ThreadId::from_string(id).ok()?)),
-        None => (token, None),
+        None => (position, None),
     };
 
     let ts = OffsetDateTime::parse(timestamp, &Rfc3339)

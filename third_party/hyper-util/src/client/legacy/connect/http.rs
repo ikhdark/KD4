@@ -1098,8 +1098,13 @@ async fn connect_batches(
     let mut next = async || {
         loop {
             let batch = batches.next().await;
-            if let Some(observation) = observation.take() {
-                observation.finish(!matches!(&batch, Some(Err(_))));
+            // A batch makes some addresses available, not the whole lookup
+            // complete. If TCP wins before the resolver terminates, dropping
+            // the span records an abandoned lookup without delaying the dial.
+            if matches!(&batch, None | Some(Err(_))) {
+                if let Some(observation) = observation.take() {
+                    observation.finish(batch.is_none());
+                }
             }
             let Some(batch) = batch else {
                 return Ok::<_, ConnectError>(None);

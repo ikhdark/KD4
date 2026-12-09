@@ -64,7 +64,7 @@ impl ToolExecutor<ToolInvocation> for DeclareTurnScopeHandler {
                 "case_scope".into(),
                 JsonSchema::array(
                     JsonSchema::string(None),
-                    Some("In-scope case IDs (open-cases directory names); [] if none.".into()),
+                    Some("Use an open-cases directory name when unique among observed cases. If multiple locations share the name, list each absolute case directory path, such as C:/KDR/open-cases/mobile/example; omit the ambiguous name. Use [] if none.".into()),
                 ),
             ),
             (

@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -47,7 +47,7 @@ pub struct ClientCacheConfig {
     /// re-fetching (for example, network issues or server downtime). When this
     /// is enabled the client retains expired entries so it can fall back to the
     /// last known response instead of surfacing the transport or server error.
-    /// A successful re-fetch always overwrites the stale entry.
+    /// A successful re-fetch replaces or retires the stale entry.
     pub serve_stale_on_error: bool,
 }
 
@@ -180,14 +180,22 @@ impl<T: Clone + RemainingTtl> CachedPeerResponse<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CacheGeneration(u64);
+#[derive(Debug)]
+pub(crate) struct CacheGeneration {
+    generation: u64,
+    context_generation: u64,
+    key: Option<Arc<()>>,
+}
 
 #[derive(Debug)]
 pub(crate) struct PeerResponseCacheState<R: ServiceRole> {
     entries: HashMap<CacheKey, CachedPeerResponse<R::PeerResp>>,
     config: ClientCacheConfig,
     generation: u64,
+    // Prefix invalidation is a write barrier, not a session or partition change.
+    context_generation: u64,
+    // Keep a key's write permit alive only while a request holds it.
+    key_generations: HashMap<String, Weak<()>>,
 }
 
 impl<R: ServiceRole> Default for PeerResponseCacheState<R> {
@@ -196,11 +204,35 @@ impl<R: ServiceRole> Default for PeerResponseCacheState<R> {
             entries: HashMap::new(),
             config: ClientCacheConfig::default(),
             generation: 0,
+            context_generation: 0,
+            key_generations: HashMap::new(),
         }
     }
 }
 
 impl<R: ServiceRole> PeerResponseCacheState<R> {
+    fn capture_key_generation(&mut self, logical_key: &str) -> Arc<()> {
+        if let Some(generation) = self.key_generations.get(logical_key).and_then(Weak::upgrade) {
+            return generation;
+        }
+
+        // Reclaim idle keys before growing the map. Rejected keys need no
+        // tombstones: an older request keeps its old permit alive itself.
+        if self.key_generations.len() >= self.key_generations.capacity() {
+            self.key_generations
+                .retain(|_, generation| generation.strong_count() != 0);
+        }
+        let generation = Arc::new(());
+        self.key_generations
+            .insert(logical_key.to_owned(), Arc::downgrade(&generation));
+        generation
+    }
+
+    fn advance_context_generation(&mut self) {
+        self.context_generation = self.context_generation.wrapping_add(1);
+        self.key_generations.clear();
+    }
+
     fn trim_to_limit(&mut self) {
         while self.config.max_entries > 0 && self.entries.len() > self.config.max_entries {
             let Some(oldest_key) = self
@@ -247,9 +279,22 @@ impl<R: ServiceRole> Peer<R> {
     /// Any configuration change, explicit clear, or notification invalidation
     /// advances the generation. A response from an older generation is not
     /// written back, preventing an in-flight stale response from undoing an
-    /// invalidation.
-    pub(crate) async fn capture_response_cache_generation(&self) -> CacheGeneration {
-        CacheGeneration(self.response_cache.read().await.generation)
+    /// invalidation. An exact-key retirement revokes only that key's permit.
+    pub(crate) async fn capture_response_cache_generation(
+        &self,
+        logical_key: Option<&str>,
+    ) -> CacheGeneration {
+        let mut cache = self.response_cache.write().await;
+        let key = if cache.config.enabled {
+            logical_key.map(|key| cache.capture_key_generation(key))
+        } else {
+            None
+        };
+        CacheGeneration {
+            generation: cache.generation,
+            context_generation: cache.context_generation,
+            key,
+        }
     }
 
     /// Returns a fresh cached response, preferring the current private partition
@@ -305,7 +350,7 @@ impl<R: ServiceRole> Peer<R> {
     /// Returns `None` when the cache is disabled or `serve_stale_on_error` is
     /// turned off. The private partition is preferred over the public one. The
     /// entry is left in place so repeated failures keep serving it until a
-    /// successful re-fetch overwrites it or a notification invalidates it.
+    /// successful re-fetch replaces or retires it or an invalidation removes it.
     pub(crate) async fn stale_cached_response(&self, logical_key: &str) -> Option<R::PeerResp>
     where
         R::PeerResp: RemainingTtl,
@@ -334,7 +379,8 @@ impl<R: ServiceRole> Peer<R> {
         None
     }
 
-    /// Stores a response when the configured effective TTL is positive.
+    /// Stores a response when its effective TTL is positive and representable;
+    /// otherwise retires the previous response for the logical key.
     ///
     /// Missing `cacheScope` is treated as private. This is deliberately more
     /// conservative than the model's backwards-compatible wire default and
@@ -349,7 +395,14 @@ impl<R: ServiceRole> Peer<R> {
     ) {
         let now = Instant::now();
         let mut cache = self.response_cache.write().await;
-        if !cache.config.enabled || generation.0 != cache.generation {
+        if !cache.config.enabled
+            || generation.generation != cache.generation
+            || !generation
+                .key
+                .as_ref()
+                .zip(cache.key_generations.get(&logical_key))
+                .is_some_and(|(permit, current)| Arc::as_ptr(permit) == current.as_ptr())
+        {
             return;
         }
 
@@ -357,10 +410,8 @@ impl<R: ServiceRole> Peer<R> {
             .map(Duration::from_millis)
             .unwrap_or(cache.config.default_ttl);
         let ttl = requested_ttl.min(cache.config.max_ttl);
-        if ttl.is_zero() {
-            return;
-        }
-        let Some(expires_at) = now.checked_add(ttl) else {
+        let Some(expires_at) = now.checked_add(ttl).filter(|_| !ttl.is_zero()) else {
+            Self::retire_cached_response(&mut cache, &logical_key);
             return;
         };
         let scope = cache_scope.unwrap_or(CacheScope::Private);
@@ -409,16 +460,32 @@ impl<R: ServiceRole> Peer<R> {
         ttl_ms: Option<u64>,
         cache_scope: Option<CacheScope>,
     ) {
-        let generation = self.capture_response_cache_generation().await;
+        let generation = self
+            .capture_response_cache_generation(Some(&logical_key))
+            .await;
         self.cache_response_with_generation(logical_key, value, ttl_ms, cache_scope, generation)
             .await;
     }
 
-    /// Removes the exact cached entry (across private and public partitions)
-    /// for `logical_key` without affecting sibling keys or unrelated in-flight
-    /// cache writes.
-    pub(crate) async fn invalidate_cached_response(&self, logical_key: &str) {
+    /// Retires an authoritative rejection's exact key and revokes older
+    /// in-flight writes for it without affecting sibling keys.
+    pub(crate) async fn invalidate_cached_response(
+        &self,
+        logical_key: &str,
+        generation: &CacheGeneration,
+    ) {
         let mut cache = self.response_cache.write().await;
+        if !cache.config.enabled
+            || generation.key.is_none()
+            || generation.context_generation != cache.context_generation
+        {
+            return;
+        }
+        Self::retire_cached_response(&mut cache, logical_key);
+    }
+
+    fn retire_cached_response(cache: &mut PeerResponseCacheState<R>, logical_key: &str) {
+        cache.key_generations.remove(logical_key);
         let private_key = Self::cache_key(
             logical_key,
             CachePartition::Private(Self::private_partition(&cache.config)),
@@ -454,6 +521,9 @@ impl Peer<RoleClient> {
         if config_changed {
             cache.generation = cache.generation.wrapping_add(1);
         }
+        if partition_changed || !cache.config.enabled {
+            cache.advance_context_generation();
+        }
         if !cache.config.enabled || ttl_policy_changed {
             cache.entries.clear();
         } else if partition_changed {
@@ -473,6 +543,7 @@ impl Peer<RoleClient> {
     pub async fn clear_response_cache(&self) {
         let mut cache = self.response_cache.write().await;
         cache.generation = cache.generation.wrapping_add(1);
+        cache.advance_context_generation();
         cache.entries.clear();
     }
 }

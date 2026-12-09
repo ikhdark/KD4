@@ -79,6 +79,7 @@ use tracing::warn;
 use crate::elicitation_client_service::ElicitationClientService;
 use crate::http_client_adapter::InitializeSessionCleanup;
 use crate::http_client_adapter::InitializeSessionGuard;
+use crate::http_client_adapter::MAX_JSON_RESPONSE_BODY_BYTES;
 use crate::http_client_adapter::StreamableHttpClientAdapter;
 use crate::http_client_adapter::StreamableHttpClientAdapterError;
 use crate::oauth::OAuthPersistor;
@@ -648,6 +649,11 @@ impl Drop for OperationCancellationGuard {
             tracker.cancel_current("request cancelled").await;
         });
     }
+}
+
+fn streamable_http_config(uri: impl Into<Arc<str>>) -> StreamableHttpClientTransportConfig {
+    StreamableHttpClientTransportConfig::with_uri(uri)
+        .max_json_response_size(MAX_JSON_RESPONSE_BODY_BYTES)
 }
 
 async fn send_tracked_request(
@@ -1971,7 +1977,7 @@ impl RmcpClient {
                     return Ok(PendingTransport::StreamableHttpWithOAuth {
                         transport: StreamableHttpClientTransport::with_client(
                             auth_client,
-                            StreamableHttpClientTransportConfig::with_uri(url.clone()),
+                            streamable_http_config(url.clone()),
                         ),
                         oauth_persistor: oauth_persistor.clone(),
                         initialize_deadline,
@@ -2047,7 +2053,7 @@ impl RmcpClient {
                                 "OAuth metadata discovery is unavailable for MCP server `{server_name}`; falling back to stored bearer token authentication"
                             );
                             let http_config =
-                                StreamableHttpClientTransportConfig::with_uri(url.clone())
+                                streamable_http_config(url.clone())
                                     .auth_header(access_token);
                             let adapter = StreamableHttpClientAdapter::new(
                                 Arc::clone(http_client),
@@ -2068,7 +2074,7 @@ impl RmcpClient {
                     }
                 } else {
                     let mut http_config =
-                        StreamableHttpClientTransportConfig::with_uri(url.clone());
+                        streamable_http_config(url.clone());
                     if let Some(bearer_token) = bearer_token.clone() {
                         http_config = http_config.auth_header(bearer_token);
                     }
@@ -2648,7 +2654,7 @@ async fn create_oauth_transport_and_runtime(
 
     let transport = StreamableHttpClientTransport::with_client(
         auth_client.clone(),
-        StreamableHttpClientTransportConfig::with_uri(url.to_string()),
+        streamable_http_config(url.to_string()),
     );
 
     Ok((transport, runtime, auth_client))

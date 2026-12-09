@@ -46,6 +46,9 @@ use crate::server::ConnectionProcessor;
 use crate::trace_context::current_trace_context_headers;
 
 const ERROR_BODY_PREVIEW_BYTES: usize = 4096;
+// The registry sends only control-plane metadata (including a signed URL and
+// authorization). Leave room for their encodings while bounding decoded JSON.
+const MAX_REGISTRY_RESPONSE_BYTES: usize = 256 * 1024;
 const NOISE_RELAY_SECURITY_PROFILE: &str = "noise_hybrid_ik_v1";
 const STABLE_RENDEZVOUS_SESSION: Duration = Duration::from_secs(30);
 
@@ -216,7 +219,7 @@ impl EnvironmentRegistryClient {
         R: for<'de> Deserialize<'de>,
     {
         if response.status().is_success() {
-            return response.json::<R>().await.map_err(ExecServerError::from);
+            return decode_registry_json(response).await;
         }
 
         let status = response.status();
@@ -249,6 +252,34 @@ impl EnvironmentRegistryClient {
 
         Err(environment_registry_http_error(status, &body, error, retry_after))
     }
+}
+
+async fn decode_registry_json<R: serde::de::DeserializeOwned>(
+    mut response: HttpResponse,
+) -> Result<R, ExecServerError> {
+    let oversized = || {
+        ExecServerError::Protocol(format!(
+            "environment registry response exceeds {MAX_REGISTRY_RESPONSE_BYTES} decoded bytes"
+        ))
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_REGISTRY_RESPONSE_BYTES as u64)
+    {
+        return Err(oversized());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_REGISTRY_RESPONSE_BYTES - body.len() {
+            return Err(oversized());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    // Do not attach body content or deserializer text to an error: the body
+    // can include the harness authorization or signed WebSocket URL.
+    serde_json::from_slice(&body).map_err(|_| {
+        ExecServerError::Protocol("environment registry returned invalid JSON".to_string())
+    })
 }
 
 #[derive(Clone)]
@@ -301,9 +332,8 @@ impl HarnessKeyValidator for RegistryHarnessKeyValidator {
                 retry_after: None,
             });
         }
-        let response = response
-            .json::<EnvironmentRegistryHarnessKeyValidationResponse>()
-            .await?;
+        let response: EnvironmentRegistryHarnessKeyValidationResponse =
+            decode_registry_json(response).await?;
         if !response.valid {
             return Err(ExecServerError::Protocol(
                 "environment registry rejected Noise relay harness key".to_string(),

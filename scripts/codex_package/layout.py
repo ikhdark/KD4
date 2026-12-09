@@ -5,7 +5,6 @@ import inspect
 import json
 import os
 import platform
-import re
 import shutil
 import stat
 import struct
@@ -23,6 +22,7 @@ from .targets import normalize_machine
 from .targets import PackageInputs
 from .targets import PackageVariant
 from .targets import TargetSpec
+from .version import parse_entrypoint_version
 
 
 LAYOUT_VERSION = 3
@@ -463,8 +463,7 @@ def validate_host_entrypoint_version(
         raise RuntimeError(
             f"Packaged entrypoint failed --version: {entrypoint}"
         ) from error
-    version_match = re.search(r"([0-9][0-9A-Za-z.+-]*)\s*$", completed.stdout.strip())
-    actual_version = version_match.group(1) if version_match else None
+    actual_version = parse_entrypoint_version(completed.stdout)
     if actual_version != expected_version:
         raise RuntimeError(
             "Packaged entrypoint version mismatch: "

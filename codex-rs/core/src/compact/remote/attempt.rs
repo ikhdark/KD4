@@ -3,12 +3,14 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use super::RemoteCompactionV2Output;
+use super::history::REMOTE_COMPACTION_TRANSPORT_RESERVE_TOKENS;
+use super::history::remote_compaction_input_limit;
+use super::history::trim_function_call_history_to_fit_context_window_for_prompt;
 use super::prepare_v2_retained_input_source;
 use super::run_remote_compaction_request_v2;
 use crate::Prompt;
 use crate::client::ModelClientSession;
 use crate::compact::analytics::CompactionAnalyticsDetails;
-use super::history::trim_function_call_history_to_fit_context_window_for_prompt;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_metadata::CompactionTurnMetadata;
 use crate::responses_retry::ResponsesRecoveryWait;
@@ -71,7 +73,11 @@ pub(super) async fn run_remote_compact_v2_attempt(
         Some(client_session) => client_session,
         None => owned_client_session.insert(sess.services.model_client.new_session()),
     };
-    let request_effort = sess.compaction_request_reasoning_effort(turn_context).await;
+    let (selected_effort, request_effort) = sess.compaction_reasoning_efforts(turn_context).await;
+    crate::client::validate_request_effort_for_model(
+        &turn_context.model_info,
+        selected_effort.as_ref(),
+    ).map_err(codex_protocol::error::CodexErr::InvalidRequest)?;
     let build_prompt = |prepared: &crate::context_manager::PreparedPromptInput| {
         let mut prompt = build_projected_prompt(
             sess.as_ref(),
@@ -85,6 +91,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         let effort_update = Session::compaction_reasoning_effort_update(
             turn_context,
             &prompt.input,
+            selected_effort.as_ref(),
             request_effort.as_ref(),
         );
         append_compaction_trigger(&mut prompt, effort_update);
@@ -125,19 +132,20 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 .collect::<Vec<_>>()
         };
         let estimates = prompt_token_estimates(sess, turn_context, &prompt).await;
-        let calibrated_fits = turn_context.model_context_window().is_some_and(|window| {
-            estimates.calibrated_tokens < window.saturating_sub(super::history::REMOTE_COMPACTION_TRANSPORT_RESERVE_TOKENS)
-        });
+        let model_window = turn_context.model_context_window();
+        let effective_window = model_window.map(remote_compaction_input_limit);
+        let trim_considered =
+            effective_window.is_some_and(|limit| estimates.calibrated_tokens >= limit);
         if let Some(id) = observation_id {
             budget_observation(serde_json::json!({
                 "phase": "pretrim", "id": id,
-                "model_window": turn_context.model_context_window(),
+                "model_window": model_window,
                 "calibrated_tokens": estimates.calibrated_tokens,
                 "admission_local_tokens": estimates.local_tokens,
                 "occurrences": occurrences(history.raw_items()),
             }));
         }
-        let (rewritten_outputs, estimated_deleted_tokens) = if calibrated_fits {
+        let (rewritten_outputs, estimated_deleted_tokens) = if !trim_considered {
             (0, 0)
         } else {
             trim_function_call_history_to_fit_context_window_for_prompt(
@@ -168,14 +176,32 @@ pub(super) async fn run_remote_compact_v2_attempt(
         } else {
             estimates
         };
-        // Trimming is best effort, not a fit receipt. Check the final prepared
-        // request against the hard window even when the raw estimate fit: a
-        // compatible provider prefix can move the estimate in either direction.
-        // Without a compatible receipt, the admission estimator uses local costs.
-        if turn_context
-            .model_context_window()
-            .is_some_and(|limit| final_estimates.calibrated_tokens >= limit)
-        {
+        // Trimming is best effort, not a fit receipt. The final projected
+        // request must fit below the same reserved limit as the pretrim check.
+        let refused =
+            effective_window.is_some_and(|limit| final_estimates.calibrated_tokens >= limit);
+        info!(
+            target: "codex_core::compact",
+            {
+                event.name = "codex.compaction.fit_decision",
+                implementation = "remote_v2",
+                thread_id = %sess.thread_id,
+                turn_id = %turn_context.sub_id,
+                context_window = ?model_window,
+                effective_window = ?effective_window,
+                reserve_tokens = REMOTE_COMPACTION_TRANSPORT_RESERVE_TOKENS,
+                initial_local_tokens = estimates.local_tokens,
+                initial_calibrated_tokens = estimates.calibrated_tokens,
+                final_local_tokens = final_estimates.local_tokens,
+                final_calibrated_tokens = final_estimates.calibrated_tokens,
+                trim_considered,
+                rewritten_outputs,
+                estimated_deleted_tokens,
+                decision = if refused { "refused" } else if effective_window.is_some() { "fit" } else { "unchecked" },
+            },
+            "remote compaction request fit evaluated"
+        );
+        if refused {
             return Err(codex_protocol::error::CodexErr::ContextWindowExceeded);
         }
         (prompt, estimated_deleted_tokens)
@@ -223,9 +249,13 @@ pub(super) async fn run_remote_compact_v2_attempt(
     prompt.stream_progress_timeout = Some(super::remote_compaction_progress_timeout(
         turn_context.provider.info(),
     ));
+    prompt.http_response_header_timeout = Some(super::remote_compaction_http_header_timeout(
+        turn_context.provider.info(),
+    ));
     let compaction_output_result = run_remote_compaction_request_v2(
         sess,
         turn_context.as_ref(),
+        request_effort,
         client_session,
         &prompt,
         &responses_metadata,

@@ -1499,17 +1499,17 @@ pub(crate) fn get_service_tier(
     fast_mode_enabled: bool,
     model_info: &ModelInfo,
 ) -> Option<String> {
-    // Flex is an explicit routing choice, not a FastMode or catalog capability.
-    if configured_service_tier.as_deref() == Some(ServiceTier::Flex.request_value()) {
+    // Keep explicit Standard even with FastMode disabled. Keep Flex until
+    // request preflight validates it rather than silently changing its route.
+    if configured_service_tier.as_deref().is_some_and(|tier| {
+        tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE || tier == ServiceTier::Flex.request_value()
+    }) {
         return configured_service_tier;
     }
     if !fast_mode_enabled {
         return None;
     }
-    configured_service_tier.filter(|service_tier| {
-        service_tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE
-            || model_info.supports_service_tier(service_tier)
-    })
+    configured_service_tier.filter(|service_tier| model_info.supports_service_tier(service_tier))
 }
 
 fn unsupported_service_tier_warning(
@@ -2343,8 +2343,14 @@ impl Session {
                 // interruption is recorded. Append the same boundary the live
                 // interrupt path persists, so the model does not treat that
                 // request as worked on when the user continues.
-                let mut unfinished_turn_boundary =
-                    unfinished_turn_boundary_items(&rollout_items, &turn_context);
+                let complete_history =
+                    codex_rollout::ensure_rollout_source_integrity(&rollout_items).is_ok();
+                let mut unfinished_turn_boundary = if complete_history {
+                    unfinished_turn_boundary_items(&rollout_items, &turn_context)
+                } else {
+                    // A known gap cannot prove that a turn was unfinished.
+                    Vec::new()
+                };
                 let marker_index = rollout_items.len();
                 rollout_items.extend(unfinished_turn_boundary.iter().cloned());
                 let recovery_marker = match unfinished_turn_boundary.first_mut() {
@@ -2366,7 +2372,16 @@ impl Session {
                 if !unfinished_turn_boundary.is_empty() {
                     self.persist_rollout_items(&unfinished_turn_boundary).await;
                 }
-                self.reconcile_input_receipts(&rollout_items, &turn_context).await?;
+                if complete_history {
+                    self.reconcile_input_receipts(&rollout_items, &turn_context).await?;
+                } else {
+                    self.send_event_raw(Event {
+                        id: turn_context.sub_id.clone(),
+                        msg: EventMsg::Warning(WarningEvent {
+                            message: "Session history has a known gap. Unresolved input receipts were retained without replay or acknowledgement.".to_string(),
+                        }),
+                    }).await;
+                }
 
                 // If resuming, warn when the last recorded model differs from the current one.
                 let curr: &str = turn_context.model_info.slug.as_str();
@@ -2581,9 +2596,10 @@ impl Session {
             AutoCompactTokenLimitScope::BodyAfterPrefix
         ) {
             let base_instructions = self.get_base_instructions().await;
-            ContextManager::estimate_items_token_count_with_base_instructions(
+            ContextManager::estimate_prefix_tokens_for_modalities(
                 &history,
                 &base_instructions,
+                &turn_context.model_info.input_modalities,
             )
         } else {
             None
@@ -6254,7 +6270,7 @@ impl Session {
         let in_flight = self.retain_tool_dispatch_commit();
         tokio::spawn(async move {
             let _in_flight = in_flight;
-            session.input_queue.discard_stale_followup(&mail).await
+            session.input_queue.discard_stale_followup(session.live_thread(), &mail).await
         })
         .await
         .map_err(std::io::Error::other)?
@@ -6319,7 +6335,7 @@ impl Session {
                     .await
                     .map_err(std::io::Error::other)?
                 else {
-                    return session.input_queue.discard_stale_followup(&mail).await;
+                    return session.input_queue.discard_stale_followup(session.live_thread(), &mail).await;
                 };
                 if !turn_context.agent_task_binding.get().and_then(Option::as_ref)
                     .is_some_and(|binding| attempt.matches(binding))
@@ -8804,6 +8820,8 @@ impl Session {
         &self,
         attempt: crate::tools::operation_history::OperationAttempt,
     ) -> serde_json::Value {
+        let owner_effects = attempt.owner_effects();
+        let owner_continuation_count = attempt.owner_continuation_count();
         let codex_home = self.codex_home().await;
         let owner = self._storage_ownership.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -8811,7 +8829,7 @@ impl Session {
         let attempt = crate::tool_history::archive_operation_attempt(
             codex_home.as_path(), &self.thread_id.to_string(), attempt, owner,
         ).await;
-        let mutation = crate::tool_history::ToolHistoryMutation::RecordOperationAttempt {
+        let mut mutation = crate::tool_history::ToolHistoryMutation::RecordOperationAttempt {
             attempt: Box::new(attempt),
         };
         let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation.clone());
@@ -8824,17 +8842,33 @@ impl Session {
             unreachable!("prepared an operation attempt");
         };
         let mut advisory = state.tool_history_state_ref().operation_attempt_advisory(attempt).delivery;
-        // Match the existing journal owner: enqueue before applying in memory.
-        // This receipt says queued, not that asynchronous disk I/O has finished.
-        match writer.enqueue_prepared_mutation(command, retained_bytes, "operation retry memory") {
-            Ok(_) => {
-                state.apply_tool_history_mutation(&mutation);
-                advisory["persistence"] = serde_json::json!("queued");
-            }
-            Err(error) => {
-                advisory["persistence"] = serde_json::json!("unavailable");
-                tracing::warn!(%error, "operation retry memory could not be queued");
-            }
+        // Preserve admission ordering, but a journal refusal must not erase
+        // an owner's settlement or continuation from this live session.
+        let enqueue = writer.enqueue_prepared_mutation(command, retained_bytes, "operation retry memory");
+        if enqueue.is_err() {
+            let crate::tool_history::ToolHistoryMutation::RecordOperationAttempt { attempt } = &mut mutation else {
+                unreachable!("prepared an operation attempt");
+            };
+            attempt.mark_persistence_unavailable();
+        }
+        let live_recorded = state.apply_tool_history_mutation(&mutation);
+        advisory["persistence"] = serde_json::json!(if enqueue.is_ok() { "queued" } else { "unavailable" });
+        if let Err(error) = enqueue {
+            advisory["restart_protection"] = serde_json::json!("not_confirmed");
+            let crate::tool_history::ToolHistoryMutation::RecordOperationAttempt { attempt } = &mutation else {
+                unreachable!("prepared an operation attempt");
+            };
+            tracing::warn!(
+                event.name = "operation_attempt_persistence_failed",
+                operation = %attempt.operation,
+                call_id = %attempt.call_id,
+                ?owner_effects,
+                live_recorded,
+                owner_continuation_count,
+                restart_protection = "not_confirmed",
+                %error,
+                "operation retry memory could not be queued",
+            );
         }
         advisory
     }

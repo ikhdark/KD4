@@ -13,6 +13,7 @@ use codex_protocol::models::ResponseItem;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use tokio::time::Instant;
 
 const MAX_ITEMS: usize = 4096;
 const MAX_RETAINED_WIRE_BYTES: usize = 64 * 1024 * 1024;
@@ -319,6 +320,7 @@ impl ResponseLifecycle {
         mut event: ResponsesStreamEvent<'_>,
         wire_bytes: usize,
         completion_usage: Option<codex_protocol::protocol::TokenUsage>,
+        received_at: Instant,
         ownership_admitted: &mut bool,
     ) -> Result<Option<ResponseEvent>, ResponsesEventError> {
         *ownership_admitted = false;
@@ -543,7 +545,7 @@ impl ResponseLifecycle {
             }
             done.output_index = done.output_index.or(active.output_index);
         }
-        let mut result = super::process_responses_event(event, completion_usage)?;
+        let mut result = super::process_responses_event(event, completion_usage, received_at)?;
         match &mut result {
             Some(ResponseEvent::OutputItemAdded(item)) => {
                 if wire_bytes > MAX_RETAINED_WIRE_BYTES.saturating_sub(self.retained_wire_bytes) {

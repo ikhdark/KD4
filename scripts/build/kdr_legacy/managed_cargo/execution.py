@@ -159,6 +159,46 @@ def _preflight_build_storage(directory: Path, *, bytes_needed: int = 1) -> None:
         raise ValueError(f"insufficient build output space for {directory}: {free} free, need {bytes_needed} bytes")
 
 
+def _sample_build_phases(lease, record):
+    """Sample only this job. Equal adjacent samples are estimates, not process spans."""
+    phases = record["compileAndLink"] = {
+        "status": "unobserved", "compilerOnlyMs": None, "linkerPresentMs": None,
+        "otherOrUnknownMs": None, "samples": 0, "failedSamples": 0,
+        "scope": "250ms job image census; estimates from adjacent matching observations; "
+                 "rustc may wait for the linker; short phases, in-process linkers, and tails can be missed",
+    }
+    last_ms, last_kind = None, None
+    linkers = {"link", "lld", "lld-link", "rust-lld", "ld", "ld.lld", "mold"}
+
+    def poll():
+        nonlocal last_ms, last_kind
+        now = time.perf_counter() * 1000
+        if lease.job is None or last_ms is not None and now - last_ms < 250:
+            return
+        try:
+            rows = lease.job.member_memory_receipts(include_census=True)["members"]
+            images = {os.path.splitext(os.path.basename(row["image_path"]))[0].casefold()
+                      for row in rows if row.get("image_path")}
+            kind = ("linkerPresentMs" if images & linkers else
+                    "compilerOnlyMs" if "rustc" in images and not any(not r.get("image_path") for r in rows)
+                    else "otherOrUnknownMs")
+            phases["samples"] += 1
+        except (OSError, ValueError, TimeoutError) as error:
+            phases["failedSamples"] += 1
+            phases["lastError"] = str(error)
+            kind = None
+        if last_ms is not None:
+            bucket = kind if kind is not None and last_kind == kind and now - last_ms <= 500 else "otherOrUnknownMs"
+            phases[bucket] = (phases[bucket] or 0) + now - last_ms
+        if kind is not None:
+            phases["status"] = "sampled"
+            if kind != "otherOrUnknownMs":
+                phases[kind] = phases[kind] or 0
+        last_ms, last_kind = now, kind
+
+    return poll
+
+
 class _PrelaunchCargoConfigurationRetry(CompiledInputsChanged):
     """A proven configuration conflict eligible for bounded re-admission."""
 
@@ -1001,9 +1041,10 @@ def run_in_cargo_lane(
                             stderr=sys.stderr,
                             cold=cold_build, resource_record=record["resources"],
                             lane_wait_ms=record["laneWaitMs"], lease=resource_lease,
-                            observe_units=observe_units,
+                            observe_output=(_sample_build_phases(resource_lease, record["resources"])
+                                            if observe_units and resource_lease is not None else None),
+                            after_output=lambda child: record.update(cargoExitCode=child.returncode),
                         ).returncode
-                        record["cargoExitCode"] = code
                         record["exitCode"] = code
                     finally:
                         record["cargoMs"] = (time.perf_counter() - cargo_started) * 1000
@@ -1217,6 +1258,12 @@ def run_in_cargo_lane(
                     ):
                         record["retainedCargoMessages"] = str(messages_path)
                         cargo_attempt_error.add_note(f"Cargo message log retained: {messages_path}")
+                    elif record["cargoExitCode"] not in (None, 0):
+                        record["retainedCargoMessages"] = str(messages_path)
+                        try:
+                            print(f"Cargo message log retained: {messages_path}", file=sys.stderr)
+                        except (OSError, ValueError):
+                            pass  # The owned log outlives a closed diagnostic stream.
                     else:
                         try:
                             messages_path.unlink(missing_ok=True)
@@ -1279,10 +1326,12 @@ def run_in_cargo_lane(
     finally:
         primary = operation_error
         settlement_error = None
+        primary_settlement_failed = False
 
         def retain_settlement_error(phase: str, error: BaseException) -> None:
-            nonlocal settlement_error
+            nonlocal settlement_error, primary_settlement_failed
             if primary is not None:
+                primary_settlement_failed = True
                 primary.add_note(f"{phase}: {error!r}")
             elif settlement_error is not None:
                 settlement_error.add_note(f"{phase}: {error!r}")
@@ -1321,10 +1370,6 @@ def run_in_cargo_lane(
         except BaseException as error:
             retain_settlement_error("Build reuse diagnostic", error)
         try:
-            reservation = record.get("laneReservation")
-            if reservation and reservation.get("phase") not in (None, "reserved"):
-                # The wait ended without a lane; time the phase it ended in.
-                reservation["openPhaseMs"] = (time.time() - reservation["phaseEnteredAt"]) * 1000
             if timing_path is not None:
                 if (timing_evidence is not None and timing_evidence["sourceUnchanged"] is None
                         and not reuse_source_checked):
@@ -1359,20 +1404,32 @@ def run_in_cargo_lane(
                                       {"status": "unobserved", "reason": "requires --observe-units and Windows ownership"}),
                     "scope": "failed builds overlap Cargo execution; resource admission excludes lane selection and duplicate waits",
                 }
+                write_json_atomic(timing_path, record)
+        except Exception as error:
+            phase = "Cargo lane timing could not be saved"
+            cargo_exit = record["cargoExitCode"]
+            if (primary is not None or settlement_error is not None
+                    or (record["status"] == "failed" and cargo_exit not in (None, 0))):
+                # Keep an existing exception or ordinary nonzero Cargo return,
+                # but still expose the mandatory-delivery failure to the caller.
+                if primary is not None or settlement_error is not None:
+                    retain_settlement_error(phase, error)
                 try:
-                    write_json_atomic(timing_path, record)
-                except OSError as error:
-                    if primary is not None or settlement_error is not None:
-                        retain_settlement_error("Cargo lane timing could not be saved", error)
-                    else:
-                        try:
-                            print(f"warning: Cargo lane timing could not be saved: {error}", file=sys.stderr)
-                        except OSError:
-                            pass  # The diagnostic pipe is not required for cleanup.
+                    print(f"warning: {phase} (Cargo exit {cargo_exit}): {error}", file=sys.stderr)
+                except (OSError, ValueError):
+                    pass  # The diagnostic pipe is not required for cleanup.
+            else:
+                failure = RuntimeError(f"{phase} (Cargo exit {cargo_exit}): {error}")
+                failure.__cause__ = error
+                retain_settlement_error(phase, failure)
         except BaseException as error:
             retain_settlement_error("Cargo lane timing could not be saved", error)
         if settlement_error is not None:
             raise settlement_error
-        if isinstance(primary, _PrelaunchCargoConfigurationRetry) and getattr(primary, "__notes__", ()):
-            # A retry must not conceal failures settling the previous attempt.
+        if isinstance(primary, CompiledInputsChanged) and (
+            primary_settlement_failed
+            or (isinstance(primary, _PrelaunchCargoConfigurationRetry) and getattr(primary, "__notes__", ()))
+        ):
+            # A retry must not conceal failed settlement. A retained-message-log
+            # note alone is expected on a post-Cargo source-drift retry.
             raise RuntimeError(f"{primary.basis}; previous attempt could not settle cleanly") from primary

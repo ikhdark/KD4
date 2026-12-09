@@ -223,6 +223,47 @@ pub(crate) async fn rollout_source_version(
     Ok((path, metadata.len(), metadata.modified().ok()))
 }
 
+/// Prepare the canonical source fence outside SQLite. After writer admission
+/// the callback never waits for a rollout lock: writers already holding one
+/// can finish, and a busy source is left pending.
+async fn prepare_reconciliation_source_fence(
+    source_version: (PathBuf, u64, Option<SystemTime>),
+    stamp: Option<RolloutFileStamp>,
+) -> anyhow::Result<impl FnOnce() -> anyhow::Result<(File, File)> + Send> {
+    let (physical, length, modified) = source_version;
+    let lock_path = physical.clone();
+    let (representation, writer) = tokio::task::spawn_blocking(move || {
+        compression::prepare_rollout_source_fence(&lock_path)
+    })
+    .await??;
+    Ok(move || {
+        representation.try_lock_shared().map_err(std::io::Error::from)?;
+        writer.try_lock_shared().map_err(std::io::Error::from)?;
+        let active = compression::existing_rollout_path_blocking(&physical);
+        anyhow::ensure!(
+            active.as_deref() == Some(physical.as_path()),
+            "rollout representation changed during metadata extraction; reconciliation remains pending"
+        );
+        let file = File::open(&physical)?;
+        let current = file.metadata()?;
+        anyhow::ensure!(
+            current.len() == length
+                && current.modified().ok().zip(modified).is_some_and(|(a, b)| a == b)
+                && stamp.as_ref().is_none_or(|expected| {
+                    RolloutFileStamp::from_file(&file, &current).as_ref() == Some(expected)
+                }),
+            "rollout changed during metadata extraction; reconciliation remains pending"
+        );
+        Ok((representation, writer))
+    })
+}
+
+pub(crate) async fn prepare_request_source_fence(
+    source_version: (PathBuf, u64, Option<SystemTime>),
+) -> anyhow::Result<impl FnOnce() -> anyhow::Result<(File, File)> + Send> {
+    prepare_reconciliation_source_fence(source_version, None).await
+}
+
 /// Pre-extraction authority snapshot for a rollout. The index lookup matches
 /// the stored path spelling exactly, while reconciliation compares locations
 /// as paths. A row indexed under another safe spelling of this same file (such
@@ -1686,16 +1727,23 @@ pub(crate) async fn backfill_sessions_until(
                                 .await
                                 .or(Some(fallback_archived_at));
                         }
-                        if let Err(err) = runtime
-                            .reconcile_backfill_thread_metadata(
+                        let reconciled = match prepare_reconciliation_source_fence(
+                            source_version.state_version.clone(),
+                            source_version.stamp.clone(),
+                        )
+                        .await
+                        {
+                            Ok(source_fence) => runtime.reconcile_backfill_thread_metadata(
                                 &claim,
                                 &metadata,
                                 expected.as_ref(),
-                                &source_version.state_version,
+                                source_fence,
                                 parent_thread_id,
                             )
-                            .await
-                        {
+                            .await,
+                            Err(error) => Err(error),
+                        };
+                        if let Err(err) = reconciled {
                             warn!("failed to reconcile rollout {}: {err}", rollout.path.display());
                             (false, None)
                         } else {

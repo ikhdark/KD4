@@ -1190,11 +1190,17 @@ impl ToolHistoryMutation {
     pub fn apply(&self, state: &mut ToolHistoryState) -> bool {
         match self {
             Self::RecordOperationAttempt { attempt } => {
-                state
+                let recorded = state
                     .operation_attempts
                     .entry(attempt.operation.clone())
                     .or_default()
-                    .record(attempt)
+                    .record(attempt);
+                if recorded && attempt.has_process_collection() {
+                    for (operation, history) in &mut state.operation_attempts {
+                        history.resolve_process_collection(operation, attempt);
+                    }
+                }
+                recorded
             }
             Self::BindSourceInspectionOrigin {
                 artifact_id,

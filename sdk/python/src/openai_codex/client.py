@@ -52,6 +52,7 @@ from .generated.v2_all import (
     ThreadSetNameResponse,
     ThreadStartParams as V2ThreadStartParams,
     ThreadStartResponse,
+    ThreadTokenUsageUpdatedNotification,
     ThreadUnarchiveResponse,
     TurnCompletedNotification,
     TurnInterruptResponse,
@@ -1548,7 +1549,10 @@ class CodexClient:
                 and type(params_dict.get("success")) is not bool
             ):
                 raise ValueError("login completion success must be a JSON Boolean")
-            payload = model.model_validate(params_dict)
+            # These accounting snapshots contain only JSON-native fields, even in
+            # nested coverage. Preserve enum decoding in other notification models.
+            strict = True if model is ThreadTokenUsageUpdatedNotification else None
+            payload = model.model_validate(params_dict, strict=strict)
         except Exception as exc:  # noqa: BLE001
             if method in _RECOVERABLE_NOTIFICATION_METHODS and isinstance(params, dict):
                 try:

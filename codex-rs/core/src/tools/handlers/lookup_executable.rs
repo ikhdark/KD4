@@ -1,6 +1,11 @@
 use std::collections::BTreeMap;
+use std::path::Component;
+use std::path::Path;
 
 use codex_exec_server::LookupExecutableParams;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
+use codex_protocol::tool_failure::ToolFieldError;
 use codex_tools::JsonSchema;
 use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
@@ -28,6 +33,32 @@ struct Arguments {
     #[serde(default)]
     all_matches: bool,
     environment_id: Option<String>,
+}
+
+fn lookup_input_failure(
+    path: &str,
+    expected: &str,
+    correction: &str,
+    message: &str,
+) -> FunctionCallError {
+    let mut failure =
+        ToolFailure::handler_refusal(ToolFailureCode::InvalidInput, message, "lookup_arguments");
+    failure.field_errors.push(ToolFieldError {
+        path: path.into(),
+        expected: expected.into(),
+        correction: correction.into(),
+    });
+    FunctionCallError::structured(failure)
+}
+
+fn lookup_failure(
+    code: ToolFailureCode,
+    reason: &str,
+    message: impl Into<String>,
+) -> FunctionCallError {
+    let mut failure = ToolFailure::no_effects(code, message).with_completed_execution();
+    failure.details = Some(json!({"lookup_failure_reason": reason}));
+    FunctionCallError::structured(failure)
 }
 
 impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
@@ -83,28 +114,89 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let looked_up = async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "lookup_executable requires function arguments".into(),
+                return Err(lookup_input_failure(
+                    "",
+                    "a function arguments object",
+                    "Supply lookup_executable function arguments.",
+                    "lookup_executable requires function arguments",
                 ));
             };
             let args: Arguments = parse_arguments(arguments)?;
-            if args.name.is_some() == args.names.is_some()
-                || (args.all_matches && args.name.is_none())
-                || args.names.as_ref().is_some_and(|names| names.is_empty() || names.len() > 32)
+            if args.name.is_some() == args.names.is_some() {
+                return Err(lookup_input_failure(
+                    "",
+                    "exactly one of name and names",
+                    "Provide a single name or a batch in names, not both.",
+                    "provide name or names (1-32 entries), exclusively",
+                ));
+            }
+            if args.all_matches && args.name.is_none() {
+                return Err(lookup_input_failure(
+                    "/all_matches",
+                    "true only with the single name form",
+                    "Omit all_matches for a names batch.",
+                    "all_matches requires the single name form",
+                ));
+            }
+            if args.names.as_ref().is_some_and(|names| names.is_empty() || names.len() > 32) {
+                return Err(lookup_input_failure(
+                    "/names",
+                    "an array of 1-32 literal names or paths",
+                    "Use a batch with 1-32 entries.",
+                    "names must contain 1-32 entries",
+                ));
+            }
+            if let Some(name) = &args.name {
+                // The single-lookup transport erases executor error kinds. Refuse
+                // caller-owned name errors here, but let the executor own PATH,
+                // PATHEXT and filesystem failures. Batch items stay independent.
+                if name.is_empty() || name.len() > 4096 || name.contains(['\0', '*', '?', '"']) {
+                    return Err(lookup_input_failure(
+                        "/name",
+                        "a literal executable name or path, 1-4096 UTF-8 bytes",
+                        "Supply a literal name or path without NUL, wildcards or quotes.",
+                        "name must be a literal executable name or path, 1-4096 UTF-8 bytes",
+                    ));
+                }
+                let program = Path::new(name);
+                if !program.is_absolute()
+                    && (program.has_root()
+                        || matches!(program.components().next(), Some(Component::Prefix(_))))
+                {
+                    return Err(lookup_input_failure(
+                        "/name",
+                        "a bare name, an absolute path or a cwd-relative path",
+                        "Replace the drive-relative or rooted-without-drive path.",
+                        "drive-relative and rooted-without-drive executable paths are ambiguous",
+                    ));
+                }
+            }
+            let environments = &invocation.step_context.environments;
+            if let Some(id) = args.environment_id.as_deref()
+                && !environments.turn_environments.iter().any(|entry| entry.environment_id == id)
+                && !environments.starting.iter().any(|entry| entry.selection.environment_id == id)
             {
-                return Err(FunctionCallError::RespondToModel("provide name or names (1-32 entries), exclusively".into()));
+                return Err(lookup_input_failure(
+                    "/environment_id",
+                    "an execution environment selected for this turn",
+                    "Supply a selected environment ID or omit environment_id for the default.",
+                    "lookup_executable requires an environment selected for this turn",
+                ));
             }
             let environment = wait_for_tool_environment(
-                &invocation.step_context.environments,
+                environments,
                 args.environment_id.as_deref(),
                 &invocation.cancellation_token,
             )
-            .await?
-            .ok_or_else(|| {
-                FunctionCallError::RespondToModel(
-                    "lookup_executable requires a selected execution environment".into(),
-                )
-            })?;
+            .await
+            .map_err(|error| lookup_failure(
+                ToolFailureCode::Failed, "environment_unavailable", error.to_string(),
+            ))?
+            .ok_or_else(|| lookup_failure(
+                ToolFailureCode::Failed,
+                "environment_unavailable",
+                "lookup_executable requires a selected execution environment",
+            ))?;
             if let Some(names) = args.names {
                 let params = codex_exec_server::LookupExecutablesParams {
                     names: names.clone(), cwd: environment.cwd().clone(),
@@ -112,11 +204,19 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                 };
                 let results = tokio::select! {
                     biased;
-                    _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("executable lookup cancelled".into())),
-                    result = environment.environment.lookup_executables(params) => result.map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?,
+                    _ = invocation.cancellation_token.cancelled() => return Err(lookup_failure(
+                        ToolFailureCode::Cancelled, "cancelled", "executable lookup cancelled",
+                    )),
+                    result = environment.environment.lookup_executables(params) => result.map_err(|error| lookup_failure(
+                        ToolFailureCode::Failed, "executor_lookup_failed", error.to_string(),
+                    ))?,
                 };
                 if results.len() != names.len() {
-                    return Err(FunctionCallError::RespondToModel("executable batch result count mismatch".into()));
+                    return Err(lookup_failure(
+                        ToolFailureCode::Failed,
+                        "batch_result_count_mismatch",
+                        "executable batch result count mismatch",
+                    ));
                 }
                 let results = names.into_iter().zip(results).map(|(name, result)| {
                     use codex_file_system::FileSystemLookupResult as R;
@@ -148,8 +248,12 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
             };
             let response = tokio::select! {
                 biased;
-                _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("executable lookup cancelled".into())),
-                result = environment.environment.lookup_executable(params) => result.map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?,
+                _ = invocation.cancellation_token.cancelled() => return Err(lookup_failure(
+                    ToolFailureCode::Cancelled, "cancelled", "executable lookup cancelled",
+                )),
+                result = environment.environment.lookup_executable(params) => result.map_err(|error| lookup_failure(
+                    ToolFailureCode::Failed, "executor_lookup_failed", error.to_string(),
+                ))?,
             };
             let mut result = json!({
                 "name":name, "environment_id":environment.environment_id,
@@ -157,8 +261,10 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                 "path":response.path.map(|path| path.inferred_native_path_string()), "availability_only":true,
             });
             if args.all_matches {
-                let paths = response.matches.ok_or_else(|| FunctionCallError::RespondToModel(
-                    "selected executor did not report an all-match census".into()
+                let paths = response.matches.ok_or_else(|| lookup_failure(
+                    ToolFailureCode::Failed,
+                    "all_match_census_unavailable",
+                    "selected executor did not report an all-match census",
                 ))?;
                 result["shadowed"] = json!(paths.len() > 1);
                 result["matches"] = json!(paths.into_iter().map(|path| path.inferred_native_path_string()).collect::<Vec<_>>());

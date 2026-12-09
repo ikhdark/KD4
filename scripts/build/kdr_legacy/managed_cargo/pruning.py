@@ -447,7 +447,8 @@ def _deferred_trash_selection(lane_root: Path) -> tuple[dict[Path, tuple[int, in
             excluded[path] = "indirect"
         elif cargo_lock_is_busy(path) or lane_active_lock_is_held(path):
             excluded[path] = "active"
-        elif (path / "test-runner-logs").exists():
+        elif ((path / "test-runner-logs").exists()
+              or any(child.name.casefold().startswith(".cargo-messages-") for child in path.iterdir())):
             excluded[path] = "retained-validation-evidence"
         elif has_cargo_layout_lock(path) or next(cargo_profile_dirs(path), None) is not None:
             # Old whole-lane trash can contain lock inodes with open waiters.
@@ -602,7 +603,9 @@ def prune_stale_lanes(
                         or (info.st_dev, info.st_ino) != identity
                         or cargo_lock_is_busy(trash_path) or lane_active_lock_is_held(trash_path)):
                     continue
-                if (trash_path / "test-runner-logs").exists():
+                if ((trash_path / "test-runner-logs").exists()
+                        or any(child.name.casefold().startswith(".cargo-messages-")
+                               for child in trash_path.iterdir())):
                     failures.append(trash_path)
                     continue
                 if has_cargo_layout_lock(trash_path) or next(cargo_profile_dirs(trash_path), None) is not None:

@@ -60,13 +60,9 @@ fn absolute_path(path: &Path) -> bool {
             .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
 }
 
-fn restore_cold(lane: &Path, state: &Path) -> io::Result<()> {
-    // Snapshot the directory before deleting children; a live Windows
-    // enumeration is not required to report every entry during mutation.
-    let entries = fs::read_dir(lane)?.collect::<io::Result<Vec<_>>>()?;
-    // Keep in sync with the legacy materializer's SKIP_NAMES.
-    // Do not unlink a held lock or discard another owner's quarantine.
-    let keep = [
+fn is_seed_control(name: &std::ffi::OsStr) -> bool {
+    // Fresh seeding and crash recovery preserve the same custody records.
+    const KEEP: &[&str] = &[
         ACTIVE,
         ".lane-last-used",
         ".lane-cleanup-unconfirmed",
@@ -74,17 +70,33 @@ fn restore_cold(lane: &Path, state: &Path) -> io::Result<()> {
         ".cargo-build-lock",
         ".cargo-artifact-lock",
         ".rust-test-runner.lock",
+        "test-runner-logs",
         PENDING,
         STAGE,
     ];
+    name.to_str().is_some_and(|name| {
+        KEEP.iter().any(|kept| name.eq_ignore_ascii_case(kept))
+            // Spools and any companion retirement metadata stay in the lane.
+            || name.get(..".cargo-messages-".len()).is_some_and(|prefix| {
+                prefix.eq_ignore_ascii_case(".cargo-messages-")
+            })
+    })
+}
+
+fn clear_seed_child(path: &Path) -> io::Result<()> {
+    let name = path.file_name().ok_or_else(invalid)?;
+    if !is_seed_control(name) {
+        remove_entry(path)?;
+    }
+    Ok(())
+}
+
+fn restore_cold(lane: &Path, state: &Path) -> io::Result<()> {
+    // Snapshot the directory before deleting children; a live Windows
+    // enumeration is not required to report every entry during mutation.
+    let entries = fs::read_dir(lane)?.collect::<io::Result<Vec<_>>>()?;
     for entry in entries {
-        if !entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| keep.iter().any(|kept| name.eq_ignore_ascii_case(kept)))
-        {
-            remove_entry(&entry.path())?;
-        }
+        clear_seed_child(&entry.path())?;
     }
     remove_entry(&state.with_extension(""))?;
     missing_ok(fs::remove_file(state))?;
@@ -162,6 +174,18 @@ fn publish_pending(stage: &Path, pending: &Path, data: &[u8]) -> io::Result<()> 
 }
 
 fn advance(action: u32, lane: &Path, state: &Path) -> io::Result<()> {
+    let path = lane;
+    if !absolute_path(path) {
+        return Err(invalid());
+    }
+    // For a fresh clear, the supplied path is one child of the lane. Keep
+    // per-child cancellation at the adapter, and authenticate the live
+    // pending record before each destructive native call.
+    let lane = if action == 3 {
+        path.parent().ok_or_else(invalid)?
+    } else {
+        path
+    };
     let parent = state.parent().ok_or_else(invalid)?;
     let is_state_name = state
         .file_stem()
@@ -198,6 +222,10 @@ fn advance(action: u32, lane: &Path, state: &Path) -> io::Result<()> {
             matches_pending(&pending, &expected)?;
             // The caller has already returned from fingerprint invalidation.
             fs::remove_file(pending)
+        }
+        3 => {
+            matches_pending(&pending, &expected)?;
+            clear_seed_child(path)
         }
         _ => Err(io::Error::from_raw_os_error(INVALID_PARAMETER)),
     }

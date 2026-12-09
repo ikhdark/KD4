@@ -219,9 +219,9 @@ def lane_active_lock_is_held(lane_dir: Path) -> bool:
         try:
             handle = lock_path.open("a", encoding="utf-8")
         except PermissionError:
-            # cargo-lane.ps1 holds the lock open with FileShare::None, so a
-            # sharing violation at open means the lane is ACTIVE. Treating it
-            # as "not held" here would mark a live lane prunable.
+            # A sharing violation at open means another process holds the lock
+            # exclusively, so the lane is ACTIVE. Treating it as "not held"
+            # here would mark a live lane prunable.
             return True
         handle.seek(0)
         try:

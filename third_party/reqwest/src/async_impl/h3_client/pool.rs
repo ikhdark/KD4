@@ -244,6 +244,7 @@ async fn evict_when_idle(
     idle: &Notify,
     timeout: Duration,
 ) {
+    let mut reported_overflow = false;
     loop {
         let deadline = {
             let (Some(pool), Some(expected)) = (pool.upgrade(), expected.upgrade()) else {
@@ -260,6 +261,10 @@ async fn evict_when_idle(
             let state = entry.activity.lock().unwrap();
             if state.active == 0 {
                 let deadline = state.last_release.checked_add(timeout);
+                if deadline.is_none() && !reported_overflow {
+                    log::warn!("HTTP/3 pool idle deadline became unrepresentable; waiting for activity");
+                    reported_overflow = true;
+                }
                 if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
                     drop(state);
                     inner.open.remove(key);

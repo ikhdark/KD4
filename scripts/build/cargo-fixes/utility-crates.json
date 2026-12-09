@@ -1,0 +1,218 @@
+[
+  {
+    "path": "crates/build-rs/src/output.rs",
+    "sha256": "2f6ad972a6638830ce5bb87db07044ba26932698351b836704591cffa8b2c131",
+    "edits": [
+      {
+        "old": "    if flag.contains([' ', '\\n']) {\n        panic!(\"cannot emit rustc-link-arg: invalid flag {flag:?}\");",
+        "new": "    if flag.contains('\\n') {\n        panic!(\"cannot emit rustc-link-arg: invalid flag {flag:?}\");"
+      },
+      {
+        "old": "    if flag.contains([' ', '\\n']) {\n        panic!(\"cannot emit rustc-link-arg-bin: invalid flag {flag:?}\");",
+        "new": "    if flag.contains('\\n') {\n        panic!(\"cannot emit rustc-link-arg-bin: invalid flag {flag:?}\");"
+      },
+      {
+        "old": "    if flag.contains([' ', '\\n']) {\n        panic!(\"cannot emit rustc-link-arg-bins: invalid flag {flag:?}\");",
+        "new": "    if flag.contains('\\n') {\n        panic!(\"cannot emit rustc-link-arg-bins: invalid flag {flag:?}\");"
+      },
+      {
+        "old": "    if flag.contains([' ', '\\n']) {\n        panic!(\"cannot emit rustc-link-arg-tests: invalid flag {flag:?}\");",
+        "new": "    if flag.contains('\\n') {\n        panic!(\"cannot emit rustc-link-arg-tests: invalid flag {flag:?}\");"
+      },
+      {
+        "old": "    if flag.contains([' ', '\\n']) {\n        panic!(\"cannot emit rustc-link-arg-examples: invalid flag {flag:?}\");",
+        "new": "    if flag.contains('\\n') {\n        panic!(\"cannot emit rustc-link-arg-examples: invalid flag {flag:?}\");"
+      },
+      {
+        "old": "    if flag.contains([' ', '\\n']) {\n        panic!(\"cannot emit rustc-link-arg-benches: invalid flag {flag:?}\");",
+        "new": "    if flag.contains('\\n') {\n        panic!(\"cannot emit rustc-link-arg-benches: invalid flag {flag:?}\");"
+      },
+      {
+        "old": "    if !is_ident(bin) {\n        panic!(\"cannot emit rustc-link-arg-bin: invalid bin name {bin:?}\");",
+        "new": "    if bin.is_empty() || bin.contains(['=', '\\n', '\\r']) {\n        panic!(\"cannot emit rustc-link-arg-bin: invalid bin name {bin:?}\");"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-platform/src/cfg.rs",
+    "sha256": "f0fa5f12226c9358e4838d228f647a1efce72a84c3ae2d4310ce204ddcc21e95",
+    "edits": [
+      {
+        "old": "use crate::error::{ParseError, ParseErrorKind::*};\nuse std::fmt;",
+        "new": "use crate::error::{ParseError, ParseErrorKind::*};\nuse std::cmp::Ordering;\nuse std::fmt;"
+      },
+      {
+        "old": "#[derive(Eq, Ord, PartialOrd, Clone, Debug)]\npub struct Ident {",
+        "new": "#[derive(Eq, Clone, Debug)]\npub struct Ident {"
+      },
+      {
+        "old": "    /// part in the hash or equality (`foo` == `r#foo`).",
+        "new": "    /// part in the hash, equality, or ordering (`foo` == `r#foo`)."
+      },
+      {
+        "old": "impl fmt::Display for Ident {",
+        "new": "impl Ord for Ident {\n    fn cmp(&self, other: &Self) -> Ordering {\n        self.name.cmp(&other.name)\n    }\n}\n\nimpl PartialOrd for Ident {\n    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {\n        Some(self.cmp(other))\n    }\n}\n\nimpl fmt::Display for Ident {"
+      },
+      {
+        "old": "                Cfg::Name(n) if n == \"true\" => CfgExpr::True,\n                Cfg::Name(n) if n == \"false\" => CfgExpr::False,",
+        "new": "                Cfg::Name(n) if !n.raw && n == \"true\" => CfgExpr::True,\n                Cfg::Name(n) if !n.raw && n == \"false\" => CfgExpr::False,"
+      },
+      {
+        "old": "            Cfg::KeyPair(ref k, ref v) => write!(f, \"{} = \\\"{}\\\"\", k, v),",
+        "new": "            Cfg::KeyPair(ref k, ref v) if v.contains('\"') => {\n                // Raw strings keep quotes round-trippable without changing the\n                // meaning of backslashes in ordinary cfg strings.\n                let hashes = v\n                    .match_indices('\"')\n                    .map(|(i, _)| v[i + 1..].bytes().take_while(|&b| b == b'#').count())\n                    .max()\n                    .unwrap_or(0)\n                    + 1;\n                write!(f, \"{k} = r\")?;\n                for _ in 0..hashes {\n                    f.write_str(\"#\")?;\n                }\n                write!(f, \"\\\"{v}\\\"\")?;\n                for _ in 0..hashes {\n                    f.write_str(\"#\")?;\n                }\n                Ok(())\n            }\n            Cfg::KeyPair(ref k, ref v) => write!(f, \"{} = \\\"{}\\\"\", k, v),"
+      },
+      {
+        "old": "                Some((_, ' ')) => {}\n                Some((start, _ch))",
+        "new": "                Some((_, ch)) if is_cfg_whitespace(ch) => {}\n                Some((start, _ch))"
+      },
+      {
+        "old": "                Some((_, ' ')) => {}\n                Some((_, '('))",
+        "new": "                Some((_, ch)) if is_cfg_whitespace(ch) => {}\n                Some((_, '('))"
+      },
+      {
+        "old": "                Some((start, ch)) if is_ident_start(ch) => {\n                    let (start, raw) = if ch == 'r' {",
+        "new": "                Some((start, ch)) if is_ident_start(ch) => {\n                    if ch == 'r' {\n                        if let Some(raw_string) = self.try_raw_string() {\n                            return Some(raw_string);\n                        }\n                    }\n                    let (start, raw) = if ch == 'r' {"
+      },
+      {
+        "old": "fn is_ident_start(ch: char) -> bool {",
+        "new": "impl<'a> Tokenizer<'a> {\n    // Called just after consuming the initial r. Leave the cursor unchanged\n    // unless this is a raw string rather than a raw identifier.\n    fn try_raw_string(&mut self) -> Option<Result<Token<'a>, ParseError>> {\n        let mut chars = self.s.clone();\n        let mut hashes = 0;\n        while chars.next_if(|&(_, ch)| ch == '#').is_some() {\n            hashes += 1;\n        }\n        let (start, _) = chars.next_if(|&(_, ch)| ch == '\"')?;\n        while let Some((end, ch)) = chars.next() {\n            if ch == '\"' {\n                let mut after = chars.clone();\n                if (0..hashes).all(|_| after.next_if(|&(_, ch)| ch == '#').is_some()) {\n                    self.s = after;\n                    return Some(Ok(Token::String(&self.orig[start + 1..end])));\n                }\n            }\n        }\n        self.s = chars;\n        Some(Err(ParseError::new(self.orig, UnterminatedString)))\n    }\n}\n\nfn is_cfg_whitespace(ch: char) -> bool {\n    // Rust's Pattern_White_Space, not the broader Unicode White_Space property.\n    matches!(\n        ch,\n        '\\u{0009}'..='\\u{000d}' | ' ' | '\\u{0085}' | '\\u{200e}' | '\\u{200f}' | '\\u{2028}' | '\\u{2029}'\n    )\n}\n\nfn is_ident_start(ch: char) -> bool {"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util-schemas/src/core/package_id_spec.rs",
+    "sha256": "86aac55339ee2c8f512aa73ccbf6e2ea9a13ec9ea143416e271b5d1d0b344d34",
+    "edits": [
+      {
+        "old": "                    kind = Some(SourceKind::Git(git_ref));\n                    url = strip_url_protocol(&url);",
+        "new": "                    kind = Some(SourceKind::Git(git_ref));\n                    url = strip_url_protocol(&url)?;"
+      },
+      {
+        "old": "                    kind = Some(SourceKind::Registry);\n                    url = strip_url_protocol(&url);",
+        "new": "                    kind = Some(SourceKind::Registry);\n                    url = strip_url_protocol(&url)?;"
+      },
+      {
+        "old": "                    kind = Some(SourceKind::Path);\n                    url = strip_url_protocol(&url);",
+        "new": "                    kind = Some(SourceKind::Path);\n                    url = strip_url_protocol(&url)?;"
+      },
+      {
+        "old": "fn strip_url_protocol(url: &Url) -> Url {\n    // Ridiculous hoop because `Url::set_scheme` errors when changing to http/https\n    let raw = url.to_string();\n    raw.split_once('+').unwrap().1.parse().unwrap()\n}",
+        "new": "fn strip_url_protocol(url: &Url) -> Result<Url> {\n    // Url::set_scheme cannot switch between special and non-special schemes.\n    let (_, transport) = url\n        .as_str()\n        .split_once('+')\n        .expect(\"source kind prefix checked by from_url\");\n    transport.parse().map_err(|source| {\n        ErrorKind::InvalidSourceUrl {\n            url: url.clone(),\n            source,\n        }\n        .into()\n    })\n}"
+      },
+      {
+        "old": "    #[error(\"cannot have a query string in a pkgid: {0}\")]",
+        "new": "    #[error(\"invalid transport URL in pkgid `{url}`: {source}\")]\n    InvalidSourceUrl {\n        url: Url,\n        #[source]\n        source: url::ParseError,\n    },\n\n    #[error(\"cannot have a query string in a pkgid: {0}\")]"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util/src/paths.rs",
+    "sha256": "788f10be458b47a93740cb13a74eb65e86ada97391ea0263b488e760d34b85a1",
+    "edits": [
+      {
+        "old": "    // Check if the path is a symlink and follow it if it is\n    let resolved_path;\n    let path = if path.is_symlink() {\n        let target = fs::read_link(path)\n            .with_context(|| format!(\"failed to read symlink at `{}`\", path.display()))?;\n        resolved_path = path.parent().unwrap().join(target);\n        &resolved_path\n    } else {\n        path\n    };",
+        "new": "    // Follow each final-component link before choosing the path to replace.\n    // Bound the traversal also for cycles with different textual path spellings.\n    let mut path = std::borrow::Cow::Borrowed(path);\n    let mut hops = 0;\n    loop {\n        let metadata = match fs::symlink_metadata(path.as_ref()) {\n            Ok(metadata) => metadata,\n            Err(err) if err.kind() == io::ErrorKind::NotFound => break,\n            Err(err) => {\n                return Err(err).with_context(|| {\n                    format!(\"failed to inspect write target `{}`\", path.display())\n                });\n            }\n        };\n        if !metadata.file_type().is_symlink() {\n            break;\n        }\n        anyhow::ensure!(hops < 64, \"too many symlinks resolving `{}`\", path.display());\n        let target = fs::read_link(path.as_ref())\n            .with_context(|| format!(\"failed to read symlink at `{}`\", path.display()))?;\n        path = std::borrow::Cow::Owned(path.with_file_name(target));\n        hops += 1;\n    }\n    let path = path.as_ref();"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util/src/process_builder.rs",
+    "sha256": "6793dd4834f3a8de28c03f3e95f4aa6c33a28ab5d6b54fc25ff13f098e95ff3d",
+    "edits": [
+      {
+        "old": "use std::process::{Command, ExitStatus, Output};",
+        "new": "use std::process::{Child, Command, ExitStatus, Output};\nuse std::thread;"
+      },
+      {
+        "old": "    /// Sets a value that will be written to stdin of the process on launch.",
+        "new": "    /// Sets the bytes sent to the spawned process's stdin before closing the pipe.\n    ///\n    /// This applies to status, captured, and streaming execution. On Unix,\n    /// replacing the current process via `exec_replace` does not use this input."
+      },
+      {
+        "old": "            match cmd.spawn() {\n                Err(ref e) if self.should_retry_with_argfile(e) => {}\n                Err(e) => return Err(e),\n                Ok(mut child) => return child.wait(),\n            }",
+        "new": "            match self.pipe_configured_stdin(&mut cmd).spawn() {\n                Err(ref e) if self.should_retry_with_argfile(e) => {}\n                Err(e) => return Err(e),\n                Ok(child) => return self.wait_for_status(child),\n            }"
+      },
+      {
+        "old": "        let status = cmd.spawn()?.wait();\n        close_tempfile_and_log_error(argfile);\n        status\n    }",
+        "new": "        let child = self.pipe_configured_stdin(&mut cmd).spawn()?;\n        let status = self.wait_for_status(child);\n        close_tempfile_and_log_error(argfile);\n        status\n    }\n\n    fn pipe_configured_stdin<'cmd>(&self, cmd: &'cmd mut Command) -> &'cmd mut Command {\n        if self.stdin.is_some() {\n            cmd.stdin(std::process::Stdio::piped());\n        }\n        cmd\n    }\n\n    fn wait_for_status(&self, mut child: Child) -> io::Result<ExitStatus> {\n        if self.stdin.is_none() {\n            return child.wait();\n        }\n\n        self.with_stdin_writer(child, |mut child| {\n            // A caller may explicitly pipe one or both streams. Drain those\n            // pipes while feeding stdin without retaining unrequested output.\n            let drain = match (child.stdout.take(), child.stderr.take()) {\n                (Some(out), Some(err)) => read2(out, err, &mut |_, data, _| data.clear()),\n                (Some(mut out), None) => io::copy(&mut out, &mut io::sink()).map(|_| ()),\n                (None, Some(mut err)) => io::copy(&mut err, &mut io::sink()).map(|_| ()),\n                (None, None) => Ok(()),\n            };\n            wait_after_drain(&mut child, drain)\n        })\n    }\n\n    fn with_stdin_writer<T>(\n        &self,\n        mut child: Child,\n        run: impl FnOnce(Child) -> io::Result<T>,\n    ) -> io::Result<T> {\n        let Some(input) = self.stdin.as_deref() else {\n            return run(child);\n        };\n        let mut stdin = child.stdin.take().expect(\"configured stdin must be piped\");\n        thread::scope(|scope| {\n            // Feed stdin concurrently with draining output; the moved pipe\n            // closes on writer completion, including on a write error.\n            let writer = thread::Builder::new().spawn_scoped(scope, move || stdin.write_all(input));\n            let writer = match writer {\n                Ok(writer) => writer,\n                Err(error) => {\n                    let _ = child.kill();\n                    let _ = child.wait();\n                    return Err(error);\n                }\n            };\n            let result = run(child);\n            let written = writer.join().expect(\"stdin writer panicked\");\n            let result = result?;\n            written?;\n            Ok(result)\n        })\n    }"
+      },
+      {
+        "old": "                Ok(mut child) => {\n                    if let Some(stdin) = &self.stdin {\n                        child.stdin.take().unwrap().write_all(stdin)?;\n                    }\n                    return child.wait_with_output();\n                }",
+        "new": "                Ok(child) => return self.wait_for_output(child),"
+      },
+      {
+        "old": "        let mut child = piped(&mut cmd, self.stdin.is_some()).spawn()?;\n        if let Some(stdin) = &self.stdin {\n            child.stdin.take().unwrap().write_all(stdin)?;\n        }\n        let output = child.wait_with_output();\n        close_tempfile_and_log_error(argfile);\n        output\n    }",
+        "new": "        let child = piped(&mut cmd, self.stdin.is_some()).spawn()?;\n        let output = self.wait_for_output(child);\n        close_tempfile_and_log_error(argfile);\n        output\n    }\n\n    fn wait_for_output(&self, child: Child) -> io::Result<Output> {\n        if self.stdin.is_none() {\n            return child.wait_with_output();\n        }\n\n        self.with_stdin_writer(child, |mut child| {\n            let out = child.stdout.take().unwrap();\n            let err = child.stderr.take().unwrap();\n            let mut stdout = Vec::new();\n            let mut stderr = Vec::new();\n            let drain = read2(out, err, &mut |is_out, data, _| {\n                let stream = if is_out { &mut stdout } else { &mut stderr };\n                stream.append(data);\n            });\n            let status = wait_after_drain(&mut child, drain)?;\n            Ok(Output {\n                status,\n                stdout,\n                stderr,\n            })\n        })\n    }"
+      },
+      {
+        "old": "                match piped(&mut cmd, false).spawn() {",
+        "new": "                match piped(&mut cmd, self.stdin.is_some()).spawn() {"
+      },
+      {
+        "old": "            Ok((piped(&mut cmd, false).spawn()?, Some(argfile)))",
+        "new": "            Ok((\n                piped(&mut cmd, self.stdin.is_some()).spawn()?,\n                Some(argfile),\n            ))"
+      },
+      {
+        "old": "            let (mut child, argfile) = spawn(cmd)?;\n            let out = child.stdout.take().unwrap();\n            let err = child.stderr.take().unwrap();\n            read2(out, err, &mut |is_out, data, eof| {\n                let pos = if is_out {\n                    &mut stdout_pos\n                } else {\n                    &mut stderr_pos\n                };\n                let idx = if eof {\n                    data.len()\n                } else {\n                    match data[*pos..].iter().rposition(|b| *b == b'\\n') {\n                        Some(i) => *pos + i + 1,\n                        None => {\n                            *pos = data.len();\n                            return;\n                        }\n                    }\n                };\n\n                let new_lines = &data[..idx];\n\n                for line in String::from_utf8_lossy(new_lines).lines() {\n                    if callback_error.is_some() {\n                        break;\n                    }\n                    let callback_result = if is_out {\n                        on_stdout_line(line)\n                    } else {\n                        on_stderr_line(line)\n                    };\n                    if let Err(e) = callback_result {\n                        callback_error = Some(e);\n                        break;\n                    }\n                }\n\n                if capture_output {\n                    let dst = if is_out { &mut stdout } else { &mut stderr };\n                    dst.extend(new_lines);\n                }\n\n                data.drain(..idx);\n                *pos = 0;\n            })?;\n            let status = child.wait();\n",
+        "new": "            let (child, argfile) = spawn(cmd)?;\n            let status = self.with_stdin_writer(child, |mut child| {\n                let out = child.stdout.take().unwrap();\n                let err = child.stderr.take().unwrap();\n                let drain = read2(out, err, &mut |is_out, data, eof| {\n                    let pos = if is_out {\n                        &mut stdout_pos\n                    } else {\n                        &mut stderr_pos\n                    };\n                    let idx = if eof {\n                        data.len()\n                    } else {\n                        match data[*pos..].iter().rposition(|b| *b == b'\\n') {\n                            Some(i) => *pos + i + 1,\n                            None => {\n                                *pos = data.len();\n                                return;\n                            }\n                        }\n                    };\n\n                    let new_lines = &data[..idx];\n\n                    for line in String::from_utf8_lossy(new_lines).lines() {\n                        if callback_error.is_some() {\n                            break;\n                        }\n                        let callback_result = if is_out {\n                            on_stdout_line(line)\n                        } else {\n                            on_stderr_line(line)\n                        };\n                        if let Err(e) = callback_result {\n                            callback_error = Some(e);\n                            break;\n                        }\n                    }\n\n                    if capture_output {\n                        let dst = if is_out { &mut stdout } else { &mut stderr };\n                        dst.extend(new_lines);\n                    }\n\n                    data.drain(..idx);\n                    *pos = 0;\n                });\n                wait_after_drain(&mut child, drain)\n            });\n"
+      },
+      {
+        "old": "fn close_tempfile_and_log_error(file: NamedTempFile) {",
+        "new": "fn wait_after_drain(child: &mut Child, drain: io::Result<()>) -> io::Result<ExitStatus> {\n    if let Err(error) = drain {\n        // With no reader, the child and stdin writer may otherwise stay blocked.\n        let _ = child.kill();\n        let _ = child.wait();\n        return Err(error);\n    }\n    child.wait()\n}\n\nfn close_tempfile_and_log_error(file: NamedTempFile) {"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util/src/process_error.rs",
+    "sha256": "9ebd4255eb5be1759fa34049aac2a00190efbeeeecdeddc30c123a48c074a614",
+    "edits": [
+      {
+        "old": "use std::str;\n",
+        "new": ""
+      },
+      {
+        "old": "        if let Some(out) = stdout {\n            match str::from_utf8(out) {\n                Ok(s) if !s.trim().is_empty() => {\n                    desc.push_str(\"\\n--- stdout\\n\");\n                    desc.push_str(s);\n                }\n                Ok(..) | Err(..) => {}\n            }\n        }",
+        "new": "        if let Some(out) = stdout {\n            let text = String::from_utf8_lossy(out);\n            if !text.trim().is_empty() {\n                desc.push_str(\"\\n--- stdout\\n\");\n                desc.push_str(&text);\n            }\n        }"
+      },
+      {
+        "old": "        if let Some(out) = stderr {\n            match str::from_utf8(out) {\n                Ok(s) if !s.trim().is_empty() => {\n                    desc.push_str(\"\\n--- stderr\\n\");\n                    desc.push_str(s);\n                }\n                Ok(..) | Err(..) => {}\n            }\n        }",
+        "new": "        if let Some(out) = stderr {\n            let text = String::from_utf8_lossy(out);\n            if !text.trim().is_empty() {\n                desc.push_str(\"\\n--- stderr\\n\");\n                desc.push_str(&text);\n            }\n        }"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util/src/read2.rs",
+    "sha256": "568409ef9a454d00938867d518df89b3285d6e6a6190d43c18c6f5e621234346",
+    "edits": [
+      {
+        "old": "            out_pipe.read()?;\n            err_pipe.read()?;",
+        "new": "            out_pipe.start_read(true, data)?;\n            err_pipe.start_read(false, data)?;"
+      },
+      {
+        "old": "                        out_pipe.read()?;",
+        "new": "                        if !out_pipe.done {\n                            out_pipe.start_read(true, data)?;\n                        }"
+      },
+      {
+        "old": "                        err_pipe.read()?;",
+        "new": "                        if !err_pipe.done {\n                            err_pipe.start_read(false, data)?;\n                        }"
+      },
+      {
+        "old": "        unsafe fn read(&mut self) -> io::Result<()> {",
+        "new": "        // Finish the stream even if ReadFile reports EOF directly instead of\n        // posting a completion. No read is pending when this callback runs.\n        unsafe fn start_read(\n            &mut self,\n            is_out: bool,\n            data: &mut dyn FnMut(bool, &mut Vec<u8>, bool),\n        ) -> io::Result<()> {\n            unsafe { self.read()? };\n            if self.done {\n                data(is_out, self.dst, true);\n            }\n            Ok(())\n        }\n\n        unsafe fn read(&mut self) -> io::Result<()> {"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util/src/registry.rs",
+    "sha256": "1bd323de932a69764a264261e8b0c421847b6a54148b02c8581f82ff58c70347",
+    "edits": [
+      {
+        "old": "    match dep_name.len() {\n        1 => format!(\"1{}{}\", slash, name),\n        2 => format!(\"2{}{}\", slash, name),\n        3 => format!(\"3/{}{}{}\", &dep_name[..1], slash, name),\n        _ => format!(\"{}/{}{}{}\", &dep_name[0..2], &dep_name[2..4], slash, name),\n    }",
+        "new": "    // Slice by character boundaries, including for non-ASCII registry names.\n    match dep_name.chars().take(4).count() {\n        len @ 0..=2 => format!(\"{len}{slash}{name}\"),\n        3 => {\n            let first = dep_name.char_indices().nth(1).unwrap().0;\n            format!(\"3/{}{slash}{name}\", &dep_name[..first])\n        }\n        _ => {\n            let mut offsets = dep_name.char_indices();\n            let second = offsets.nth(2).unwrap().0;\n            let fourth = offsets.nth(1).map_or(dep_name.len(), |(offset, _)| offset);\n            format!(\n                \"{}/{}{slash}{name}\",\n                &dep_name[..second],\n                &dep_name[second..fourth]\n            )\n        }\n    }"
+      },
+      {
+        "old": "        let lowerprefix = prefix.to_lowercase();",
+        "new": "        let lowerprefix = make_dep_path(&krate.to_lowercase(), true);"
+      }
+    ]
+  }
+]

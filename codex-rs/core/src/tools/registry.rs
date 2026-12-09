@@ -1962,6 +1962,12 @@ impl ToolRegistry {
                 return result;
             }
         }
+        if !dispatch_state.handler_started() {
+            // A failed hook, cancellation or admission did not execute the
+            // operation described by the tool input. Keep its diagnostics,
+            // not an effect fence on the handler that never ran.
+            attempt.mark_handler_not_started();
+        }
         crate::tools::operation_history::settle(&mut attempt, &result);
         let advisory = invocation.session.record_operation_attempt(attempt).await;
         match &mut result {
@@ -1990,10 +1996,17 @@ impl ToolRegistry {
         &self, invocation: &ToolInvocation,
     ) -> crate::tools::operation_history::OperationAttempt {
         let registered = self.tools.get(&invocation.tool_name);
-        crate::tools::operation_history::capture(
+        let mut attempt = crate::tools::operation_history::capture(
             invocation, registered.map(RegisteredTool::effective_contract_revision),
             registered.and_then(RegisteredTool::provider_authority),
-        ).await
+        ).await;
+        if registered.is_some_and(|tool| {
+            tool.authorization_class() != TypedToolClass::DynamicExternal
+                && tool.runtime().permits_shared_workspace_observation(&invocation.payload)
+        }) {
+            attempt.mark_observation_only();
+        }
+        attempt
     }
 
     #[expect(
@@ -2433,6 +2446,13 @@ impl ToolRegistry {
             )
             .await;
         record_lifecycle_phase(&invocation, "handler", phase_started);
+        if !external_tool
+            && tool_name == ToolName::plain("write_stdin")
+            && tool.semantic_tool_name() == ToolName::plain("write_stdin")
+            && let Ok(output) = &result
+        {
+            crate::tools::operation_history::record_process_collection(attempt, output);
+        }
         let success = match &result {
             Ok(result) => result.success_for_logging(),
             Err(_) => false,

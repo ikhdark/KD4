@@ -9,7 +9,7 @@ use super::partition::PartitionId;
 use super::registry::PartitionState;
 use super::ConnectionPool;
 use crate::client::timeout::{self, TimeoutKind};
-use crate::client::{downcast_error, ConnectorCallTimer};
+use crate::client::{downcast_error, ConnectorCallTimer, ConnectorElapsedTimeSource};
 use crate::sync::Arc;
 use aws_smithy_async::rt::sleep::{default_async_sleep, SharedAsyncSleep};
 use aws_smithy_async::time::SharedTimeSource;
@@ -108,7 +108,9 @@ impl HttpClient for Client {
         let connect_timeout = settings.connect_timeout();
         let read_timeout = settings.read_timeout();
         let sleep = components.sleep_impl().or_else(default_async_sleep);
-        let time_source = components.time_source().unwrap_or_default();
+        let time_source = components
+            .time_source()
+            .unwrap_or_else(ConnectorElapsedTimeSource::shared);
 
         SharedHttpConnector::new(PoolConnector {
             pool: self.pool.clone(),

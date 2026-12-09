@@ -849,6 +849,9 @@ impl WalkBuilder {
             return Some(err.into());
         };
         let mut builder = GitignoreBuilder::new(cwd);
+        builder
+            .case_insensitive(self.ig_builder.is_case_insensitive())
+            .unwrap();
         builder.set_reader(self.ig_builder.ignore_file_reader());
         let mut errs = PartialErrorBuilder::default();
         let err = builder.add(path);

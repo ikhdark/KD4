@@ -1,4 +1,4 @@
-"""Emit a guarded native patch for explicitly selected Python AST expressions."""
+"""Preview a guarded native patch or report that the source is unchanged."""
 
 from __future__ import annotations
 
@@ -69,7 +69,13 @@ def select(module, selector, value):
         node = expr.right
     else:
         raise ValueError(f"unsupported selector: {selector}")
-    if not isinstance(node, ast.Constant) or type(value) not in (
+    negative_integer = (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and type(node.operand.value) is int
+    )
+    if (not isinstance(node, ast.Constant) and not negative_integer) or type(value) not in (
         int,
         bool,
         str,
@@ -114,6 +120,9 @@ def patch(path, expected, edits):
         result = result[:start] + value + result[end:]
         boundary = start
     compile(result[bom:].decode("utf-8"), path, "exec")
+    if result == raw:
+        return f"No changes (source SHA-256: {digest}).\n"
+
     def chunk(before, after, count=1):
         old = json.dumps(before.decode("utf-8"), ensure_ascii=True)
         new = json.dumps(after.decode("utf-8"), ensure_ascii=True)

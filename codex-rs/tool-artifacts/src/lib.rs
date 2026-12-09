@@ -9285,25 +9285,72 @@ pub async fn load_durable_receipt(
     thread_id: &str,
     artifact_id: &str,
 ) -> Option<serde_json::Value> {
-    let id = artifact_id.parse::<ToolOutputArtifactId>().ok()?;
-    if id.to_string() != artifact_id { return None; }
+    load_durable_receipt_checked(codex_home, thread_id, artifact_id).await.ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurableReceiptLoadError {
+    InvalidId,
+    Missing,
+    Unreadable,
+    Unauthenticated,
+    Incompatible,
+}
+
+impl DurableReceiptLoadError {
+    pub fn model_reason(self) -> &'static str {
+        match self {
+            Self::InvalidId => "native validation receipt ID is invalid; use the original receipt ID",
+            Self::Missing => "native validation receipt is missing from this thread's receipt store; recover the original receipt through its owner",
+            Self::Unreadable => "native validation receipt could not be read; resolve access at the original receipt store before rechecking",
+            Self::Unauthenticated => "native validation receipt is incomplete or could not be authenticated; do not use it as proof",
+            Self::Incompatible => "native validation receipt format is incompatible; use a supported receipt from the original owner",
+        }
+    }
+
+    fn from_io(error: std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Self::Missing
+        } else {
+            Self::Unreadable
+        }
+    }
+}
+
+pub async fn load_durable_receipt_checked(
+    codex_home: &Path,
+    thread_id: &str,
+    artifact_id: &str,
+) -> Result<serde_json::Value, DurableReceiptLoadError> {
+    use DurableReceiptLoadError as Error;
+    let id = artifact_id.parse::<ToolOutputArtifactId>().map_err(|_| Error::InvalidId)?;
+    if id.to_string() != artifact_id {
+        return Err(Error::InvalidId);
+    }
     let path = codex_home.join("tool-output").join(thread_id).join(format!("{id}.log"));
     let marker = ArtifactProtection::DurableReceipt.path(&path);
-    if tokio::fs::metadata(&marker).await.ok()?.len() != DURABLE_RECEIPT_PROTECTION_MARKER_BYTES.len() as u64
-        || tokio::fs::read(marker).await.ok()? != DURABLE_RECEIPT_PROTECTION_MARKER_BYTES
-        || tokio::fs::metadata(&path).await.ok()?.len() > MAX_DURABLE_RECEIPT_BYTES as u64
+    if tokio::fs::metadata(&marker).await.map_err(Error::from_io)?.len()
+        != DURABLE_RECEIPT_PROTECTION_MARKER_BYTES.len() as u64
+        || tokio::fs::read(marker).await.map_err(Error::from_io)? != DURABLE_RECEIPT_PROTECTION_MARKER_BYTES
     {
-        return None;
+        return Err(Error::Unauthenticated);
     }
-    let snapshot = load_tool_output_snapshot(codex_home, thread_id, artifact_id).await.ok()?;
+    if tokio::fs::metadata(&path).await.map_err(Error::from_io)?.len() > MAX_DURABLE_RECEIPT_BYTES as u64 {
+        return Err(Error::Incompatible);
+    }
+    let snapshot = load_tool_output_snapshot(codex_home, thread_id, artifact_id).await.map_err(|error| match error {
+        ReadToolOutputError::Expired | ReadToolOutputError::OwnedByOtherThread { .. } => Error::Missing,
+        ReadToolOutputError::Io(_) => Error::Unreadable,
+        _ => Error::Unauthenticated,
+    })?;
     if snapshot.historical_authenticity() != "authenticated"
         || !snapshot.metadata.capture_complete
         || !snapshot.metadata.complete
         || !snapshot.metadata.unavailable_ranges.is_empty()
     {
-        return None;
+        return Err(Error::Unauthenticated);
     }
-    decode_durable_receipt(&snapshot.bytes)
+    decode_durable_receipt(&snapshot.bytes).ok_or(Error::Incompatible)
 }
 
 /// One desktop delivery page from a finalized command capture.

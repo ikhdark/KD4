@@ -141,17 +141,19 @@ static inline bool ts_tree_cursor_child_iterator_previous(
 
   if (!extra && self->alias_sequence) {
     *visible |= self->alias_sequence[self->structural_child_index];
-    if (self->structural_child_index > 0) {
-      self->structural_child_index--;
-    }
   }
 
   // unsigned can underflow so compare it to child_count
   if (self->child_index < self->parent.ptr->child_count) {
     Subtree previous_child = ts_subtree_children(self->parent)[self->child_index];
     bool previous_visible = ts_subtree_visible(previous_child);
-    if (!ts_subtree_extra(previous_child) && self->alias_sequence) {
-      previous_visible |= self->alias_sequence[self->structural_child_index];
+    // The forward index counts structural children before the entry, including
+    // for entries that are extras. Moving left excludes the preceding child.
+    if (!ts_subtree_extra(previous_child)) {
+      self->structural_child_index--;
+      if (self->alias_sequence) {
+        previous_visible |= self->alias_sequence[self->structural_child_index];
+      }
     }
     self->descendant_index -= ts_subtree_visible_descendant_count(previous_child);
     if (previous_visible) {
@@ -510,6 +512,28 @@ TSNode ts_tree_cursor_current_node(const TSTreeCursor *_self) {
   );
 }
 
+static inline TSSymbol ts_tree_cursor__aliased_symbol(
+  Subtree subtree, const TSSymbol *aliases, unsigned index
+) {
+  if (!ts_subtree_extra(subtree) && aliases && aliases[index]) return aliases[index];
+  return ts_subtree_symbol(subtree);
+}
+
+bool ts_tree_cursor_has_supertype(const TSTreeCursor *_self, TSSymbol supertype) {
+  const TreeCursor *self = (const TreeCursor *)_self;
+  const TSLanguage *language = self->tree->language;
+  for (unsigned i = self->stack.size - 1; i > 0; i--) {
+    const TreeCursorEntry *entry = array_get(&self->stack, i);
+    const TreeCursorEntry *parent = array_get(&self->stack, i - 1);
+    const TSSymbol *aliases = ts_language_alias_sequence(language, parent->subtree->ptr->production_id);
+    TSSymbol symbol = ts_tree_cursor__aliased_symbol(*entry->subtree, aliases, entry->structural_child_index);
+    TSSymbolMetadata metadata = ts_language_symbol_metadata(language, symbol);
+    if (i != self->stack.size - 1 && metadata.visible) break;
+    if (metadata.supertype && symbol == supertype) return true;
+  }
+  return false;
+}
+
 // Private - Get various facts about the current node that are needed
 // when executing tree queries.
 void ts_tree_cursor_current_status(
@@ -517,20 +541,16 @@ void ts_tree_cursor_current_status(
   TSFieldId *field_id,
   bool *has_later_siblings,
   bool *has_later_named_siblings,
-  bool *can_have_later_siblings_with_this_field,
-  TSSymbol *supertypes,
-  unsigned *supertype_count
+  bool *can_have_later_siblings_with_this_field
 ) {
   const TreeCursor *self = (const TreeCursor *)_self;
-  unsigned max_supertypes = *supertype_count;
   *field_id = 0;
-  *supertype_count = 0;
   *has_later_siblings = false;
-  *has_later_named_siblings = false;
+  if (has_later_named_siblings) *has_later_named_siblings = false;
   *can_have_later_siblings_with_this_field = false;
 
-  // Walk up the tree, visiting the current node and its invisible ancestors,
-  // because fields can refer to nodes through invisible *wrapper* nodes,
+  // Walk through invisible ancestors, because fields and siblings may be
+  // exposed through invisible wrapper nodes.
   for (unsigned i = self->stack.size - 1; i > 0; i--) {
     TreeCursorEntry *entry = array_get(&self->stack, i);
     TreeCursorEntry *parent_entry = array_get(&self->stack, i - 1);
@@ -540,19 +560,8 @@ void ts_tree_cursor_current_status(
       parent_entry->subtree->ptr->production_id
     );
 
-    #define subtree_symbol(subtree, structural_child_index) \
-      ((                                                    \
-        !ts_subtree_extra(subtree) &&                       \
-        alias_sequence &&                                   \
-        alias_sequence[structural_child_index]              \
-      ) ?                                                   \
-        alias_sequence[structural_child_index] :            \
-        ts_subtree_symbol(subtree))
-
-    // Stop walking up when a visible ancestor is found.
-    TSSymbol entry_symbol = subtree_symbol(
-      *entry->subtree,
-      entry->structural_child_index
+    TSSymbol entry_symbol = ts_tree_cursor__aliased_symbol(
+      *entry->subtree, alias_sequence, entry->structural_child_index
     );
     TSSymbolMetadata entry_metadata = ts_language_symbol_metadata(
       self->tree->language,
@@ -560,16 +569,9 @@ void ts_tree_cursor_current_status(
     );
     if (i != self->stack.size - 1 && entry_metadata.visible) break;
 
-    // Record any supertypes
-    if (entry_metadata.supertype && *supertype_count < max_supertypes) {
-      supertypes[*supertype_count] = entry_symbol;
-      (*supertype_count)++;
-    }
-
-    // Determine if the current node has later siblings. A later *anonymous*
-    // sibling settles `has_later_siblings` but says nothing about later *named*
-    // siblings.
-    if (!*has_later_named_siblings) {
+    // A later anonymous sibling settles the first question, but not the
+    // optional named-sibling question used by trailing anchors.
+    if (has_later_named_siblings ? !*has_later_named_siblings : !*has_later_siblings) {
       unsigned sibling_count = parent_entry->subtree->ptr->child_count;
       unsigned structural_child_index = entry->structural_child_index;
       if (!ts_subtree_extra(*entry->subtree)) structural_child_index++;
@@ -577,16 +579,18 @@ void ts_tree_cursor_current_status(
         Subtree sibling = ts_subtree_children(*parent_entry->subtree)[j];
         TSSymbolMetadata sibling_metadata = ts_language_symbol_metadata(
           self->tree->language,
-          subtree_symbol(sibling, structural_child_index)
+          ts_tree_cursor__aliased_symbol(sibling, alias_sequence, structural_child_index)
         );
         if (sibling_metadata.visible) {
           *has_later_siblings = true;
+          if (!has_later_named_siblings) break;
           if (sibling_metadata.named) {
             *has_later_named_siblings = true;
             break;
           }
         } else if (ts_subtree_visible_child_count(sibling) > 0) {
           *has_later_siblings = true;
+          if (!has_later_named_siblings) break;
           if (sibling.ptr->named_child_count > 0) {
             *has_later_named_siblings = true;
             break;
@@ -595,8 +599,6 @@ void ts_tree_cursor_current_status(
         if (!ts_subtree_extra(sibling)) structural_child_index++;
       }
     }
-
-    #undef subtree_symbol
 
     if (!ts_subtree_extra(*entry->subtree)) {
       const TSFieldMapEntry *field_map, *field_map_end;
@@ -630,6 +632,28 @@ void ts_tree_cursor_current_status(
       }
     }
   }
+}
+
+bool ts_tree_cursor_has_later_named_siblings(
+  const TSTreeCursor *_self, uint32_t visible_parent_count
+) {
+  // Only shorten the stack view; the underlying entries belong to the caller.
+  TreeCursor view = *(const TreeCursor *)_self;
+  for (uint32_t i = view.stack.size - 1; visible_parent_count > 0;) {
+    if (i == 0) return false;
+    if (ts_tree_cursor_is_entry_visible(&view, --i)) {
+      view.stack.size = i + 1;
+      visible_parent_count--;
+    }
+  }
+
+  TSFieldId field_id;
+  bool has_later_siblings, has_later_named_siblings, can_have_later_siblings_with_this_field;
+  ts_tree_cursor_current_status(
+    (const TSTreeCursor *)&view, &field_id, &has_later_siblings,
+    &has_later_named_siblings, &can_have_later_siblings_with_this_field
+  );
+  return has_later_named_siblings;
 }
 
 uint32_t ts_tree_cursor_current_depth(const TSTreeCursor *_self) {

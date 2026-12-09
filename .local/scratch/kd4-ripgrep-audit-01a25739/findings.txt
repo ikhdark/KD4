@@ -1,0 +1,55 @@
+Open
+[RG-CLI] open Observe mode precedence, ordered globs, empty patterns, statistics and JSON conflicts on the current packaged build.
+[RG-THREADS] open Observe explicit automatic thread selection with an invalid RIPGREP_THREADS control and verify forced single-thread behavior.
+[RG-OUTPUT] open Verify normal literal, PCRE2, file-list, ordered sort and JSON output, and retain limitations for unsupported fault and shell-completion cases.
+
+```kdr-original-inventory
+["RG-CLI", "RG-THREADS", "RG-OUTPUT"]
+```
+
+```kdr-case-v2
+{
+  "request": {
+    "id": "msg_user_b1d59a2dacc1fd64879c6df46dc0cdcbb26da16ee946b99aca635e903fe1e25d",
+    "text": "read fully, then source fix."
+  },
+  "surfaces": {
+    "flags": {
+      "path": "third_party/ripgrep/crates/core/flags/hiargs.rs",
+      "review": {
+        "text": "Current high-level ripgrep input, mode, thread and printer setup."
+      }
+    },
+    "cli": {
+      "path": "third_party/ripgrep/crates/core/main.rs",
+      "review": {
+        "text": "Current CLI output paths, search lifecycle and final exit statuses."
+      }
+    }
+  },
+  "obligations": {
+    "RG-CLI": {
+      "criterion": "Observe final package mode precedence, ordered globs, empty patterns, statistics and JSON conflicts.",
+      "surfaces": [
+        "flags",
+        "cli"
+      ],
+      "disposition": "open"
+    },
+    "RG-THREADS": {
+      "criterion": "Observe explicit automatic selection with an invalid environment control and verify forced single-thread behavior.",
+      "surfaces": [
+        "flags"
+      ],
+      "disposition": "open"
+    },
+    "RG-OUTPUT": {
+      "criterion": "Verify normal literal, PCRE2, file-list, ordered sort and JSON output; retain limitations for unsupported fault and shell-completion cases.",
+      "surfaces": [
+        "cli"
+      ],
+      "disposition": "open"
+    }
+  }
+}
+```

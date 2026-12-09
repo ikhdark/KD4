@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -30,6 +31,8 @@ use crate::connection::deserialize::{deserialize, serialize, SchemaName, SqliteO
 
 pub(crate) struct ConnectionWorker {
     command_tx: flume::Sender<(Command, tracing::Span)>,
+    thread_id: thread::ThreadId,
+    rollback_dispatch_failure_reported: bool,
     /// Mutex for locking access to the database.
     pub(crate) shared: Arc<WorkerSharedState>,
 }
@@ -136,6 +139,8 @@ impl ConnectionWorker {
             if establish_tx
                 .send(Ok(Self {
                     command_tx,
+                    thread_id: thread::current().id(),
+                    rollback_dispatch_failure_reported: false,
                     shared: Arc::clone(&shared),
                 }))
                 .is_err()
@@ -449,10 +454,24 @@ impl ConnectionWorker {
             .await?
     }
 
-    pub(crate) fn start_rollback(&mut self) -> Result<(), Error> {
-        self.command_tx
+    pub(crate) fn start_rollback(&mut self) {
+        if self.command_tx
             .send((Command::Rollback { tx: None }, Span::current()))
-            .map_err(|_| Error::WorkerCrashed)
+            .is_err()
+            && !self.rollback_dispatch_failure_reported
+        {
+            self.rollback_dispatch_failure_reported = true;
+            // Drop cannot report a Result. The disconnected channel already
+            // rejects subsequent commands (including the pool's health check).
+            // Report the dispatch failure once, without logging SQL or panicking
+            // if stderr is unavailable, including while unwinding.
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "sqlite_rollback_dispatch_failed worker={:?} last_transaction_depth={} error=WorkerCrashed rollback_dispatched=false connection_usable=false",
+                self.thread_id,
+                self.shared.get_transaction_depth(),
+            );
+        }
     }
 
     pub(crate) async fn ping(&mut self) -> Result<(), Error> {

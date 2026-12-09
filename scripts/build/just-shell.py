@@ -183,11 +183,36 @@ def python_tool_env(
             )
         return {}
 
+    if not script_venv_has_base_python(venv):
+        warn_once(
+            "scripts-venv-invalid",
+            "scripts/.venv has a missing base Python; recreate it with "
+            "`uv sync --locked --directory scripts`. Falling back to PATH.",
+            cache_dir=cache_dir,
+            stderr=stderr,
+        )
+        return {}
+
     return {
         "PATH": prepend_path(env.get("PATH", ""), str(bin_dir)),
         "VIRTUAL_ENV": str(venv),
         "VIRTUAL_ENV_DISABLE_PROMPT": "1",
     }
+
+
+def script_venv_has_base_python(venv: Path) -> bool:
+    # The Windows redirector can exist in a copied venv although its base
+    # interpreter is missing. Check the config without launching another Python.
+    try:
+        with (venv / "pyvenv.cfg").open(encoding="utf-8-sig") as config:
+            for line in config:
+                key, separator, value = line.partition("=")
+                if separator and key.strip().casefold() == "home":
+                    home = Path(value.strip())
+                    return home.is_absolute() and (home / "python.exe").is_file()
+    except (OSError, UnicodeError, ValueError):
+        pass
+    return False
 
 
 def python_cpu_env(env: Mapping[str, str]) -> dict[str, str]:

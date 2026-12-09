@@ -173,23 +173,18 @@ static inline TSNode ts_node__child(
   return ts_node__null();
 }
 
-static bool ts_subtree_has_trailing_empty_descendant(
-  Subtree self,
-  Subtree other
+static inline bool ts_node__child_contains_sibling_target(
+  TSNode child, TSNode target, uint32_t target_start, uint32_t target_end
 ) {
-  for (unsigned i = ts_subtree_child_count(self) - 1; i + 1 > 0; i--) {
-    Subtree child = ts_subtree_children(self)[i];
-    if (ts_subtree_total_bytes(child) > 0) break;
-    if (child.ptr == other.ptr || ts_subtree_has_trailing_empty_descendant(child, other)) {
-      return true;
-    }
-  }
-  return false;
+  // Non-empty nodes follow a unique range path. Empty nodes at a boundary
+  // require slot identity, even when their subtree values are identical.
+  return target_start != target_end ||
+    (ts_node_child_count(child) > 0 &&
+     !ts_node_is_null(ts_node_child_with_descendant(child, target)));
 }
 
 static inline TSNode ts_node__prev_sibling(TSNode self, bool include_anonymous) {
-  Subtree self_subtree = ts_node__subtree(self);
-  bool self_is_empty = ts_subtree_total_bytes(self_subtree) == 0;
+  uint32_t target_start_byte = ts_node_start_byte(self);
   uint32_t target_end_byte = ts_node_end_byte(self);
 
   TSNode node = ts_node_parent(self);
@@ -205,14 +200,11 @@ static inline TSNode ts_node__prev_sibling(TSNode self, bool include_anonymous) 
     NodeChildIterator iterator = ts_node_iterate_children(&node);
     while (ts_node_child_iterator_next(&iterator, &child)) {
       if (child.id == self.id) break;
-      if (iterator.position.bytes > target_end_byte) {
-        found_child_containing_target = true;
-        break;
-      }
-
-      if (iterator.position.bytes == target_end_byte &&
-          (!self_is_empty ||
-           ts_subtree_has_trailing_empty_descendant(ts_node__subtree(child), self_subtree))) {
+      if (ts_node_start_byte(child) > target_start_byte) break;
+      if (
+        iterator.position.bytes >= target_end_byte &&
+        ts_node__child_contains_sibling_target(child, self, target_start_byte, target_end_byte)
+      ) {
         found_child_containing_target = true;
         break;
       }
@@ -249,7 +241,9 @@ static inline TSNode ts_node__prev_sibling(TSNode self, bool include_anonymous) 
 }
 
 static inline TSNode ts_node__next_sibling(TSNode self, bool include_anonymous) {
+  uint32_t target_start_byte = ts_node_start_byte(self);
   uint32_t target_end_byte = ts_node_end_byte(self);
+  bool looking_for_target = true;
 
   TSNode node = ts_node_parent(self);
   TSNode later_node = ts_node__null();
@@ -262,21 +256,25 @@ static inline TSNode ts_node__next_sibling(TSNode self, bool include_anonymous) 
 
     TSNode child;
     NodeChildIterator iterator = ts_node_iterate_children(&node);
+    bool found_target = !looking_for_target;
     while (ts_node_child_iterator_next(&iterator, &child)) {
-      if (iterator.position.bytes <= target_end_byte) continue;
-      uint32_t start_byte = ts_node_start_byte(self);
-      uint32_t child_start_byte = ts_node_start_byte(child);
-
-      bool is_empty = start_byte == target_end_byte;
-      bool contains_target = is_empty ?
-        child_start_byte < start_byte :
-        child_start_byte <= start_byte;
-
-      if (contains_target) {
-        if (ts_node__subtree(child).ptr != ts_node__subtree(self).ptr) {
-          child_containing_target = child;
+      if (!found_target) {
+        if (child.id == self.id) {
+          found_target = true;
+        } else {
+          if (ts_node_start_byte(child) > target_start_byte) break;
+          if (
+            iterator.position.bytes >= target_end_byte &&
+            ts_node__child_contains_sibling_target(child, self, target_start_byte, target_end_byte)
+          ) {
+            child_containing_target = child;
+            found_target = true;
+          }
         }
-      } else if (ts_node__is_relevant(child, include_anonymous)) {
+        continue;
+      }
+
+      if (ts_node__is_relevant(child, include_anonymous)) {
         later_child = child;
         later_child_is_relevant = true;
         break;
@@ -297,10 +295,13 @@ static inline TSNode ts_node__next_sibling(TSNode self, bool include_anonymous) 
       return later_child;
     } else if (!ts_node_is_null(later_child)) {
       node = later_child;
+      looking_for_target = false;
     } else if (later_node_is_relevant) {
       return later_node;
     } else {
       node = later_node;
+      later_node = ts_node__null();
+      looking_for_target = false;
     }
   }
 

@@ -205,13 +205,18 @@ where
                     .retry_on
                     .should_retry(&err, attempt, policy.max_retries) =>
             {
+                let retry_after = err.retry_after();
+                if retry_after.is_some_and(|advice| advice.is_out_of_range()) {
+                    // An unbounded owner must not sleep to an approximate floor and retry early.
+                    return Err(err);
+                }
                 let retry_number = attempt + 1;
                 let now = Instant::now();
                 let local_delay = capped_backoff(policy.base_delay, retry_number, MAX_RETRY_DELAY);
                 let deadline = paced_retry_deadline(
                     now,
                     local_delay,
-                    err.retry_after().map(|advice| advice.deadline()),
+                    retry_after.map(|advice| advice.deadline()),
                     None,
                 );
                 notify_retry_scheduled(telemetry, attempt, &err, deadline);

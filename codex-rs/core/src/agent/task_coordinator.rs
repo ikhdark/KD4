@@ -88,6 +88,7 @@ struct LiveTaskUsage {
     attempt_id: AttemptId,
     worker_stopped: bool,
     final_usage_settled: bool,
+    runtime_unavailable: bool,
 }
 
 #[derive(Clone)]
@@ -1209,27 +1210,32 @@ impl AgentTaskCoordinator {
         turn: &crate::session::turn_context::TurnContext,
         tokens: crate::agent::task_metrics::TokenClassTotals,
         calls: u64,
-    ) -> bool {
+    ) {
         let mut metrics = self
             .metrics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(usage) = metrics.live_usage.get(&(thread_id, turn.sub_id.clone())) else {
-            return false;
+        let TaskMetricIndex {
+            live_usage,
+            runtimes,
+            ..
+        } = &mut *metrics;
+        let Some(usage) = live_usage.get_mut(&(thread_id, turn.sub_id.clone())) else {
+            // No captured task owns this turn. Never borrow a later path binding.
+            return;
         };
         let (assignment_id, attempt_id) = (usage.assignment_id, usage.attempt_id);
         // The runtime aggregates successive attempts of this same assignment.
         // It cannot retire while any captured turn still owns unsettled usage.
-        let Some(runtime) = metrics.runtimes.get_mut(&assignment_id) else {
-            return false;
+        let Some(runtime) = runtimes.get_mut(&assignment_id) else {
+            usage.runtime_unavailable = true;
+            return;
         };
         let result = runtime.record_usage(tokens, calls);
         drop(metrics);
         if let Err(error) = result {
             warn!(%assignment_id, %attempt_id, ?error, "failed to record typed-task token usage");
-            return false;
         }
-        true
     }
 
     /// Non-regular tasks (including standalone compaction) capture accounting
@@ -1259,6 +1265,7 @@ impl AgentTaskCoordinator {
                 attempt_id: binding.attempt_id,
                 worker_stopped: false,
                 final_usage_settled: false,
+                runtime_unavailable: false,
             });
     }
 
@@ -1269,7 +1276,7 @@ impl AgentTaskCoordinator {
         worker_stopped: bool,
         session_telemetry: &SessionTelemetry,
     ) {
-        let (assignment_id, pending) = {
+        let (assignment_id, pending, missing_runtime) = {
             let mut metrics = self.metrics.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let key = (thread_id, turn_id.to_owned());
@@ -1285,14 +1292,23 @@ impl AgentTaskCoordinator {
                 return;
             }
             let assignment_id = usage.assignment_id;
+            let mut missing_runtime = usage.runtime_unavailable;
             metrics.live_usage.remove(&key);
-            let Some(pending) = metrics.pending_terminal_metrics.get(&assignment_id).copied() else {
-                return;
-            };
-            if metrics.live_usage.values().any(|usage| usage.assignment_id == assignment_id) {
-                return;
+            // Transfer the gap before releasing the usage fence. If no runtime
+            // could be restored, emit the gap without a subtotal.
+            if missing_runtime && let Some(runtime) = metrics.runtimes.get_mut(&assignment_id) {
+                runtime.mark_usage_recording_gap();
+                missing_runtime = false;
             }
-            (assignment_id, pending)
+            let pending = metrics.pending_terminal_metrics.get(&assignment_id).copied()
+                .filter(|_| !metrics.live_usage.values().any(|usage| usage.assignment_id == assignment_id));
+            (assignment_id, pending, missing_runtime)
+        };
+        if missing_runtime {
+            super::task_metrics::emit_task_usage_runtime_unavailable(session_telemetry);
+        }
+        let Some(pending) = pending else {
+            return;
         };
         if let Some(facts) = pending.ready_facts {
             self.emit_terminal_metric_facts(assignment_id, pending.attempt_id, facts, session_telemetry);

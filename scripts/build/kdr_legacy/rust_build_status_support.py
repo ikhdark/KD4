@@ -288,8 +288,8 @@ def target_disk_report_lines(
     if size_bytes > warn_bytes:
         lines.append(
             "target disk warning: managed Cargo targets are above the warning threshold. "
-            "KDR never automatically prunes builds or evidence. Only after an explicit "
-            "cleanup request, preview `rust_build_status.py prune --dry-run "
+            "This report does not prune build or evidence files. Only after an explicit "
+            "target-cache cleanup request, preview `rust_build_status.py prune --dry-run "
             "--max-total-target-gib <GiB>`. Locks protect active lanes; this report "
             "does not authorize deleting the target directory."
         )

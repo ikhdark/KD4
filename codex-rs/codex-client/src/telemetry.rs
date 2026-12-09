@@ -94,6 +94,14 @@ pub trait RequestTelemetry: Send + Sync {
     fn on_transport_interval(&self, _attempt: u64,
         _observation: codex_http_client::TransportIntervalObservation) {}
 
+    /// Registers an independent delivery window before transport entry.
+    /// Retaining the handle does not keep the interval observer itself alive.
+    fn on_transport_observer_health(
+        &self,
+        _attempt: u64,
+        _health: &std::sync::Arc<codex_http_client::TransportObserverHealth>,
+    ) {}
+
     /// Enriches an existing phase callback, not an additional telemetry event.
     fn on_transport_phase_with_timing(
         &self,

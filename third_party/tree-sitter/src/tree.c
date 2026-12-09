@@ -141,6 +141,19 @@ TSRange *ts_tree_get_changed_ranges(const TSTree *old_tree, const TSTree *new_tr
 #include <io.h>
 #include <windows.h>
 
+#if defined(_MSC_VER) || defined(_UCRT)
+static void __cdecl ts_tree_ignore_invalid_descriptor(
+  const wchar_t *expression, const wchar_t *function,
+  const wchar_t *file, unsigned int line, uintptr_t reserved
+) {
+  (void)expression;
+  (void)function;
+  (void)file;
+  (void)line;
+  (void)reserved;
+}
+#endif
+
 int _ts_dup(HANDLE handle) {
   HANDLE dup_handle;
   if (!DuplicateHandle(
@@ -149,11 +162,33 @@ int _ts_dup(HANDLE handle) {
     0, FALSE, DUPLICATE_SAME_ACCESS
   )) return -1;
 
-  return _open_osfhandle((intptr_t)dup_handle, 0);
+  int fd = _open_osfhandle((intptr_t)dup_handle, 0);
+  if (fd < 0) CloseHandle(dup_handle);
+  return fd;
 }
 
 void ts_tree_print_dot_graph(const TSTree *self, int fd) {
-  FILE *file = _fdopen(_ts_dup((HANDLE)_get_osfhandle(fd)), "a");
+  if (fd < 0) return;
+#if defined(_MSC_VER) || defined(_UCRT)
+  // The UCRT reports closed descriptors through its invalid-parameter handler.
+  // Scope the override to this lookup and leave the caller's handler installed.
+  _invalid_parameter_handler previous_handler =
+    _set_thread_local_invalid_parameter_handler(ts_tree_ignore_invalid_descriptor);
+#endif
+  intptr_t handle = _get_osfhandle(fd);
+#if defined(_MSC_VER) || defined(_UCRT)
+  _set_thread_local_invalid_parameter_handler(previous_handler);
+#endif
+  if (handle == -1 || handle == -2) return;
+
+  int dup_fd = _ts_dup((HANDLE)handle);
+  if (dup_fd < 0) return;
+
+  FILE *file = _fdopen(dup_fd, "a");
+  if (!file) {
+    _close(dup_fd);
+    return;
+  }
   ts_subtree_print_dot_graph(self->root, self->language, file);
   fclose(file);
 }
@@ -167,7 +202,14 @@ int _ts_dup(int file_descriptor) {
 }
 
 void ts_tree_print_dot_graph(const TSTree *self, int file_descriptor) {
-  FILE *file = fdopen(_ts_dup(file_descriptor), "a");
+  int dup_fd = _ts_dup(file_descriptor);
+  if (dup_fd < 0) return;
+
+  FILE *file = fdopen(dup_fd, "a");
+  if (!file) {
+    close(dup_fd);
+    return;
+  }
   ts_subtree_print_dot_graph(self->root, self->language, file);
   fclose(file);
 }

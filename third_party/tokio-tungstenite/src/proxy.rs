@@ -1,6 +1,11 @@
 //! Proxy support for async client connections.
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::{future::Future, io, net::IpAddr};
+
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+};
 
 use tungstenite::{
     error::{Error, UrlError},
@@ -46,6 +51,8 @@ where
 }
 
 /// Establish a proxy tunnel on TCP without reading ahead into the tunnel.
+/// For SOCKS5 local DNS, only the first answer can be used on this socket. Use
+/// [`connect_tcp_via_proxy_with`] when the caller can supply fresh sockets.
 pub async fn connect_tcp_via_proxy(
     mut stream: tokio::net::TcpStream,
     proxy: &ProxyConfig,
@@ -74,6 +81,45 @@ pub async fn connect_tcp_via_proxy(
         if let Some(status) = status {
             check_connect_status(status)?;
             return Ok(stream);
+        }
+    }
+}
+
+/// Establish a proxy tunnel, opening a fresh proxy socket through `reconnect` if a
+/// locally resolved SOCKS5 destination address fails with an address-specific reply.
+pub async fn connect_tcp_via_proxy_with<Fut>(
+    mut stream: TcpStream,
+    proxy: &ProxyConfig,
+    host: &str,
+    port: u16,
+    mut reconnect: impl FnMut() -> Fut,
+) -> Result<TcpStream>
+where
+    Fut: Future<Output = io::Result<TcpStream>>,
+{
+    let destination = bare_host(host);
+    if proxy.scheme != ProxyScheme::Socks5 || destination.parse::<IpAddr>().is_ok() {
+        return connect_tcp_via_proxy(stream, proxy, host, port).await;
+    }
+
+    let auth = proxy.auth.as_ref();
+    socks5_auth(&mut stream, auth).await?;
+    let mut addrs = tokio::net::lookup_host((destination, port)).await?;
+    let mut addr = addrs.next().ok_or_else(socks5_no_addresses)?;
+    loop {
+        match send_socks5_connect(&mut stream, &addr.ip().to_string(), port).await? {
+            None => return Ok(stream),
+            Some(code @ (3..=6 | 8)) => {
+                let Some(next) = addrs.next() else {
+                    return Err(socks5_connect_error(code));
+                };
+                addr = next;
+                // A rejected CONNECT cannot be retried on the same authenticated stream.
+                drop(stream);
+                stream = reconnect().await?;
+                socks5_auth(&mut stream, auth).await?;
+            }
+            Some(code) => return Err(socks5_connect_error(code)),
         }
     }
 }
@@ -111,6 +157,47 @@ async fn socks5_handshake<S>(
     port: u16,
     auth: Option<&ProxyAuth>,
 ) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    socks5_auth(stream, auth).await?;
+
+    let host = bare_host(host);
+    let resolved;
+    let host = if scheme == ProxyScheme::Socks5 && host.parse::<IpAddr>().is_err() {
+        let addr = tokio::net::lookup_host((host, port))
+            .await?
+            .next()
+            .ok_or_else(socks5_no_addresses)?;
+        resolved = addr.ip().to_string();
+        &resolved
+    } else {
+        host
+    };
+    match send_socks5_connect(stream, host, port).await? {
+        None => Ok(()),
+        Some(code) => Err(socks5_connect_error(code)),
+    }
+}
+
+fn bare_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn socks5_no_addresses() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "SOCKS5 destination did not resolve to an address",
+    )
+}
+
+fn socks5_connect_error(code: u8) -> Error {
+    Error::Url(UrlError::ProxyConnect(format!("SOCKS5: connection failed with code {code}")))
+}
+
+async fn socks5_auth<S>(stream: &mut S, auth: Option<&ProxyAuth>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -152,19 +239,7 @@ where
         }
     }
 
-    let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
-    if scheme == ProxyScheme::Socks5 && host.parse::<std::net::IpAddr>().is_err() {
-        let addr = tokio::net::lookup_host((host, port))
-            .await?
-            .next()
-            .ok_or_else(|| std::io::Error::new(
-                std::io::ErrorKind::AddrNotAvailable,
-                "SOCKS5 destination did not resolve to an address",
-            ))?;
-        send_socks5_connect(stream, &addr.ip().to_string(), port).await
-    } else {
-        send_socks5_connect(stream, host, port).await
-    }
+    Ok(())
 }
 
 async fn socks5_userpass_auth<S>(stream: &mut S, auth: &ProxyAuth) -> Result<()>
@@ -193,7 +268,9 @@ where
     Ok(())
 }
 
-async fn send_socks5_connect<S>(stream: &mut S, host: &str, port: u16) -> Result<()>
+// Only a SOCKS5 CONNECT reply may drive destination fallback. Transport and auth
+// failures are propagated as errors, not mistaken for a numeric CONNECT status.
+async fn send_socks5_connect<S>(stream: &mut S, host: &str, port: u16) -> Result<Option<u8>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -229,10 +306,7 @@ where
     }
 
     if header[1] != 0x00 {
-        return Err(Error::Url(UrlError::ProxyConnect(format!(
-            "SOCKS5: connection failed with code {}",
-            header[1]
-        ))));
+        return Ok(Some(header[1]));
     }
 
     let addr_len = match header[3] {
@@ -248,7 +322,7 @@ where
 
     let mut discard = vec![0u8; addr_len + 2];
     stream.read_exact(&mut discard).await.map_err(Error::Io)?;
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]

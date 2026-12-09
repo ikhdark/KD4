@@ -16,11 +16,41 @@ pub(super) struct Capture {
     transport_intervals: Vec<Value>,
     actual_transport_intervals: u64,
     dropped_transport_intervals: u64,
+    transport_observers: Vec<TransportObserverWindow>,
+    sealed_transport_observers: Vec<Value>,
+    dropped_transport_observers: u64,
     startup_dial: Option<Value>,
     dropped_connections: u64,
     dropped_transport_phases: u64,
     execution: Option<Value>,
     pub(super) cache_comparison_key: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct TransportObserverWindow {
+    sampling_request_id: String,
+    physical_attempt_id: String,
+    health: Arc<codex_api::TransportObserverHealth>,
+}
+
+impl PartialEq for TransportObserverWindow {
+    fn eq(&self, other: &Self) -> bool {
+        self.sampling_request_id == other.sampling_request_id
+            && self.physical_attempt_id == other.physical_attempt_id
+            && Arc::ptr_eq(&self.health, &other.health)
+    }
+}
+
+impl Eq for TransportObserverWindow {}
+
+impl TransportObserverWindow {
+    fn snapshot(&self) -> Value {
+        json!({
+            "samplingRequestId": self.sampling_request_id,
+            "physicalAttemptId": self.physical_attempt_id,
+            "delivery": codex_api::transport_observer_health_diagnostics(&self.health),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +90,9 @@ impl Capture {
 
     pub(super) fn finish(&mut self) {
         self.latest = sample_resources();
+        self.sealed_transport_observers.extend(
+            self.transport_observers.drain(..).map(|window| window.snapshot()),
+        );
     }
 
     pub(super) fn snapshot(&self, timeline: &codex_protocol::timing::TurnTimingTimeline) -> Value {
@@ -86,10 +119,18 @@ impl Capture {
                 "cpuPercent":cpu as f64 * 100.0 * 100.0 / interval as f64 / f64::from(a.processors),
                 "privateBytes":b.private_bytes, "readBytes":read, "writeBytes":write}));
         }
+        let transport_observer_health = if self.transport_observers.is_empty() {
+            self.sealed_transport_observers.clone()
+        } else {
+            self.transport_observers.iter().map(TransportObserverWindow::snapshot).collect()
+        };
         json!({"schemaVersion":1, "clockDomainId":timeline.clock_domain_id,
             "observedThroughMs":timeline.duration_ns as f64 / 1e6,
             "connections":self.connections, "transportPhases":self.transport_phases,
             "transportIntervals":self.transport_intervals,
+            "transportObserverHealth":{"windows":transport_observer_health,
+                "droppedWindows":self.dropped_transport_observers,
+                "scope":"registered_native_connector_windows_only"},
             "transportIntervalCapture":{"available":self.transport_intervals.iter().any(|row| row["available"].as_bool() == Some(true)),
                 "actualCount":self.actual_transport_intervals,
                 "retentionComplete":self.dropped_transport_intervals == 0 && self.actual_transport_intervals != u64::MAX,
@@ -106,6 +147,27 @@ impl Capture {
 }
 
 impl TurnTimingState {
+    pub fn record_transport_observer_health(
+        &self,
+        identity: (&str, &str),
+        health: Arc<codex_api::TransportObserverHealth>,
+    ) {
+        let mut state = self.state();
+        if state.completed_snapshot.is_some() {
+            return;
+        }
+        let capture = &mut state.measurements.performance;
+        if capture.transport_observers.len() >= LIMIT {
+            capture.dropped_transport_observers = capture.dropped_transport_observers.saturating_add(1);
+            return;
+        }
+        capture.transport_observers.push(TransportObserverWindow {
+            sampling_request_id: identity.0.to_owned(),
+            physical_attempt_id: identity.1.to_owned(),
+            health,
+        });
+    }
+
     pub fn record_transport_interval(&self, identity: (&str, &str), phase: &str,
         interval: (std::time::Instant, std::time::Instant), wire_bytes: Option<u64>, provenance: &str,
         connection_id: Option<u64>, connection_scoped: bool, outcome: &str) {

@@ -164,6 +164,7 @@ transport-io = [
 ]
 transport-streamable-http-client = [
     "client-side-sse",
+    "dep:httpdate",
     "transport-worker",
 ]
 transport-streamable-http-client-reqwest = [
@@ -242,6 +243,10 @@ optional = true
 
 [dependencies.http-body-util]
 version = "0.1"
+optional = true
+
+[dependencies.httpdate]
+version = "1.0.3"
 optional = true
 
 [dependencies.hyper]

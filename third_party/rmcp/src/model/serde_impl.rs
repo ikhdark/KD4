@@ -35,11 +35,133 @@ pub(crate) mod json_float {
             .transpose()
     }
 
-    pub(crate) fn option_f32<'de, D: Deserializer<'de>>(
+    pub(crate) fn option_unit_f32<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<f32>, D::Error> {
-        // serde_json also reads an `f32` field as `f64` and narrows it with `as`.
-        Ok(option_f64(deserializer)?.map(|value| value as f32))
+        option_f64(deserializer)?
+            .map(|value| {
+                // Check before narrowing: rounding can put an invalid hint in range.
+                if (0.0..=1.0).contains(&value) {
+                    Ok(value as f32)
+                } else {
+                    Err(D::Error::custom("number must be between 0.0 and 1.0"))
+                }
+            })
+            .transpose()
+    }
+
+    fn finite_f32(value: f64) -> Option<f32> {
+        let narrowed = value as f32;
+        narrowed.is_finite().then_some(narrowed)
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("sampling field {field}: {reason}; expected a finite number in [0, 1]")]
+    pub(crate) struct SamplingNumberError {
+        field: &'static str,
+        reason: &'static str,
+    }
+
+    #[cfg(feature = "client")]
+    impl SamplingNumberError {
+        pub(crate) fn into_mcp_error(self) -> crate::model::ErrorData {
+            crate::model::ErrorData::invalid_params(
+                self.to_string(),
+                Some(serde_json::json!({
+                    "field": self.field,
+                    "reason": self.reason,
+                    "minimum": 0,
+                    "maximum": 1,
+                })),
+            )
+        }
+    }
+
+    pub(crate) fn check_sampling_number(
+        field: &'static str,
+        value: f64,
+    ) -> Result<f32, SamplingNumberError> {
+        let fail = |reason| SamplingNumberError { field, reason };
+        if !value.is_finite() {
+            return Err(fail("nonfinite"));
+        }
+        let narrowed = finite_f32(value).ok_or_else(|| fail("f32_overflow"))?;
+        // Check the original value rather than accepting an out-of-range
+        // value that rounds to 0 or 1 when converted to f32.
+        if !(0.0..=1.0).contains(&value) {
+            return Err(fail("out_of_range"));
+        }
+        Ok(narrowed)
+    }
+
+    fn sampling_json_number(
+        field: &'static str,
+        number: &Number,
+    ) -> Result<f32, SamplingNumberError> {
+        let value = number.as_f64().ok_or(SamplingNumberError {
+            field,
+            reason: "not_finite_f64",
+        })?;
+        check_sampling_number(field, value)
+    }
+
+    macro_rules! sampling_float {
+        ($name:ident, $field:literal) => {
+            pub(crate) fn $name<'de, D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Option<f32>, D::Error> {
+                Option::<Number>::deserialize(deserializer)?
+                    .as_ref()
+                    .map(|number| sampling_json_number($field, number))
+                    .transpose()
+                    .map_err(D::Error::custom)
+            }
+        };
+    }
+
+    sampling_float!(temperature, "temperature");
+    sampling_float!(cost_priority, "modelPreferences.costPriority");
+    sampling_float!(speed_priority, "modelPreferences.speedPriority");
+    sampling_float!(intelligence_priority, "modelPreferences.intelligencePriority");
+
+    #[cfg(feature = "client")]
+    pub(crate) fn check_raw_sampling_numbers(
+        params: Option<&serde_json::Value>,
+    ) -> Result<(), SamplingNumberError> {
+        use serde_json::Value;
+        let preferences = params.and_then(|params| params.get("modelPreferences"));
+        for (field, value) in [
+            (
+                "temperature",
+                params.and_then(|params| params.get("temperature")),
+            ),
+            (
+                "modelPreferences.costPriority",
+                preferences.and_then(|p| p.get("costPriority")),
+            ),
+            (
+                "modelPreferences.speedPriority",
+                preferences.and_then(|p| p.get("speedPriority")),
+            ),
+            (
+                "modelPreferences.intelligencePriority",
+                preferences.and_then(|p| p.get("intelligencePriority")),
+            ),
+        ] {
+            match value {
+                None | Some(Value::Null) => {}
+                Some(Value::Number(number)) => {
+                    sampling_json_number(field, number)?;
+                }
+                Some(_) => {
+                    return Err(SamplingNumberError {
+                        field,
+                        reason: "not_a_number",
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 

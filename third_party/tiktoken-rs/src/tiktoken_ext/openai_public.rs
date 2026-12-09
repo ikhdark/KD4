@@ -4,76 +4,106 @@ pub const FIM_MIDDLE: &str = "<|fim_middle|>";
 pub const FIM_SUFFIX: &str = "<|fim_suffix|>";
 pub const ENDOFPROMPT: &str = "<|endofprompt|>";
 
+use std::collections::hash_map::Entry;
+
 /// Adaptation of the tiktoken crate for use in Rust projects
-use anyhow::Result;
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose};
 
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::{CoreBPE, Rank};
 
+pub(crate) const LEGACY_CONTRACTION_PAT_STR: &str =
+    "'(?:[sdmt]|ll|ve|re)| ?\\p{L}++| ?\\p{N}++| ?[^\\s\\p{L}\\p{N}]++|\\s++$|\\s+(?!\\S)|\\s";
+
+fn parse_bundled_encoder(
+    asset: &str,
+    contents: &str,
+    expected_entries: usize,
+) -> Result<HashMap<Vec<u8>, Rank>> {
+    let mut encoder = HashMap::with_capacity_and_hasher(expected_entries, Default::default());
+    for (index, line) in contents.lines().enumerate() {
+        let line_number = index + 1;
+        ensure!(
+            index < expected_entries,
+            "{asset}:{line_number}: expected only {expected_entries} records"
+        );
+        let (encoded, raw_rank) = line.split_once(' ').with_context(|| {
+            format!("{asset}:{line_number}: expected a base64 token and a decimal rank")
+        })?;
+        ensure!(
+            !encoded.is_empty()
+                && !raw_rank.is_empty()
+                && raw_rank.bytes().all(|byte| byte.is_ascii_digit()),
+            "{asset}:{line_number}: expected a nonempty base64 token and a decimal rank"
+        );
+        let token = general_purpose::STANDARD
+            .decode(encoded)
+            .with_context(|| format!("{asset}:{line_number}: invalid base64 token"))?;
+        let rank = raw_rank
+            .parse::<Rank>()
+            .with_context(|| format!("{asset}:{line_number}: invalid token rank"))?;
+        match encoder.entry(token) {
+            Entry::Vacant(entry) => {
+                entry.insert(rank);
+            }
+            Entry::Occupied(entry) => {
+                bail!(
+                    "{asset}:{line_number}: duplicate token bytes (previous rank {})",
+                    entry.get()
+                );
+            }
+        }
+    }
+    ensure!(
+        encoder.len() == expected_entries,
+        "{asset}: expected {expected_entries} records, found {}",
+        encoder.len()
+    );
+    Ok(encoder)
+}
+
 /// Use for GPT-3 models like `davinci`
 /// Initializes and returns a new instance of the r50k_base tokenizer (also known as `gpt2`)
 pub fn r50k_base() -> Result<CoreBPE> {
-    let bpe_file = include_str!("../../assets/r50k_base.tiktoken");
-
-    let mut encoder = HashMap::with_capacity_and_hasher(50256, Default::default());
-    for line in bpe_file.lines() {
-        let mut parts = line.split(' ');
-        let token = general_purpose::STANDARD.decode(parts.next().unwrap())?;
-        let rank: Rank = parts.next().unwrap().parse().unwrap();
-        encoder.insert(token, rank);
-    }
+    let encoder = parse_bundled_encoder(
+        "r50k_base.tiktoken",
+        include_str!("../../assets/r50k_base.tiktoken"),
+        50_256,
+    )?;
 
     let mut special_tokens = HashMap::default();
     special_tokens.insert(String::from(ENDOFTEXT), 50256);
 
-    let bpe = CoreBPE::build_builtin(
-        encoder,
-        special_tokens,
-        "'(?:[sdmt]|ll|ve|re)| ?\\p{L}++| ?\\p{N}++| ?[^\\s\\p{L}\\p{N}]++|\\s++$|\\s+(?!\\S)|\\s",
-    )?;
+    let bpe = CoreBPE::build_builtin(encoder, special_tokens, LEGACY_CONTRACTION_PAT_STR)?;
     Ok(bpe)
 }
 
 /// Use for Code models, `text-davinci-002`, `text-davinci-003`
 /// Initializes and returns a new instance of the p50k_base tokenizer.
 pub fn p50k_base() -> Result<CoreBPE> {
-    let bpe_file = include_str!("../../assets/p50k_base.tiktoken");
-
-    let mut encoder = HashMap::with_capacity_and_hasher(50280, Default::default());
-    for line in bpe_file.lines() {
-        let mut parts = line.split(' ');
-        let raw = parts.next().unwrap();
-        let token = general_purpose::STANDARD.decode(raw)?;
-        let rank: Rank = parts.next().unwrap().parse().unwrap();
-        encoder.insert(token, rank);
-    }
+    let encoder = parse_bundled_encoder(
+        "p50k_base.tiktoken",
+        include_str!("../../assets/p50k_base.tiktoken"),
+        50_280,
+    )?;
 
     let mut special_tokens = HashMap::default();
     special_tokens.insert(String::from(ENDOFTEXT), 50256);
 
-    let bpe = CoreBPE::build_builtin(
-        encoder,
-        special_tokens,
-        "'(?:[sdmt]|ll|ve|re)| ?\\p{L}++| ?\\p{N}++| ?[^\\s\\p{L}\\p{N}]++|\\s++$|\\s+(?!\\S)|\\s",
-    )?;
+    let bpe = CoreBPE::build_builtin(encoder, special_tokens, LEGACY_CONTRACTION_PAT_STR)?;
     Ok(bpe)
 }
 
 /// Use for edit models like `text-davinci-edit-001`, `code-davinci-edit-001`
 /// Initializes and returns a new instance of the p50k_base tokenizer.
 pub fn p50k_edit() -> Result<CoreBPE> {
-    let bpe_file = include_str!("../../assets/p50k_base.tiktoken");
-
-    let mut encoder = HashMap::with_capacity_and_hasher(50280, Default::default());
-    for line in bpe_file.lines() {
-        let mut parts = line.split(' ');
-        let raw = parts.next().unwrap();
-        let token = general_purpose::STANDARD.decode(raw)?;
-        let rank: Rank = parts.next().unwrap().parse().unwrap();
-        encoder.insert(token, rank);
-    }
+    let encoder = parse_bundled_encoder(
+        "p50k_base.tiktoken",
+        include_str!("../../assets/p50k_base.tiktoken"),
+        50_280,
+    )?;
 
     let mut special_tokens = HashMap::default();
     special_tokens.insert(String::from(ENDOFTEXT), 50256);
@@ -81,27 +111,18 @@ pub fn p50k_edit() -> Result<CoreBPE> {
     special_tokens.insert(String::from(FIM_MIDDLE), 50282);
     special_tokens.insert(String::from(FIM_SUFFIX), 50283);
 
-    let bpe = CoreBPE::build_builtin(
-        encoder,
-        special_tokens,
-        "'(?:[sdmt]|ll|ve|re)| ?\\p{L}++| ?\\p{N}++| ?[^\\s\\p{L}\\p{N}]++|\\s++$|\\s+(?!\\S)|\\s",
-    )?;
+    let bpe = CoreBPE::build_builtin(encoder, special_tokens, LEGACY_CONTRACTION_PAT_STR)?;
     Ok(bpe)
 }
 
 /// Use for ChatGPT models, `text-embedding-ada-002`
 /// Initializes and returns a new instance of the cl100k_base tokenizer.
 pub fn cl100k_base() -> Result<CoreBPE> {
-    let cl100k_base = include_str!("../../assets/cl100k_base.tiktoken");
-
-    let mut encoder = HashMap::with_capacity_and_hasher(100256, Default::default());
-    for line in cl100k_base.lines() {
-        let mut parts = line.split(' ');
-        let raw = parts.next().unwrap();
-        let token = general_purpose::STANDARD.decode(raw)?;
-        let rank: Rank = parts.next().unwrap().parse().unwrap();
-        encoder.insert(token, rank);
-    }
+    let encoder = parse_bundled_encoder(
+        "cl100k_base.tiktoken",
+        include_str!("../../assets/cl100k_base.tiktoken"),
+        100_256,
+    )?;
 
     let mut special_tokens = HashMap::default();
     special_tokens.insert(String::from(ENDOFTEXT), 100257);
@@ -137,16 +158,11 @@ pub const O200K_BASE_PAT_STR: &str = concat!(
 /// Use for GPT-5, GPT-4.1, GPT-4o, and other `o` series models like `o1`, `o3`, and `o4`.
 /// Initializes and returns a new instance of the o200k_base tokenizer.
 pub fn o200k_base() -> Result<CoreBPE> {
-    let o200k_base = include_str!("../../assets/o200k_base.tiktoken");
-
-    let mut encoder = HashMap::with_capacity_and_hasher(199998, Default::default());
-    for line in o200k_base.lines() {
-        let mut parts = line.split(' ');
-        let raw = parts.next().unwrap();
-        let token = general_purpose::STANDARD.decode(raw)?;
-        let rank: Rank = parts.next().unwrap().parse().unwrap();
-        encoder.insert(token, rank);
-    }
+    let encoder = parse_bundled_encoder(
+        "o200k_base.tiktoken",
+        include_str!("../../assets/o200k_base.tiktoken"),
+        199_998,
+    )?;
 
     let mut special_tokens = HashMap::default();
     special_tokens.insert(String::from(ENDOFTEXT), 199999);
@@ -159,16 +175,11 @@ pub fn o200k_base() -> Result<CoreBPE> {
 /// Use for gpt-oss models like `gpt-oss-20b`, `gpt-oss-120b`.
 /// Initializes and returns a new instance of the o200k_harmony tokenizer.
 pub fn o200k_harmony() -> Result<CoreBPE> {
-    let o200k_harmony = include_str!("../../assets/o200k_base.tiktoken");
-
-    let mut encoder = HashMap::with_capacity_and_hasher(199998, Default::default());
-    for line in o200k_harmony.lines() {
-        let mut parts = line.split(' ');
-        let raw = parts.next().unwrap();
-        let token = general_purpose::STANDARD.decode(raw)?;
-        let rank: Rank = parts.next().unwrap().parse().unwrap();
-        encoder.insert(token, rank);
-    }
+    let encoder = parse_bundled_encoder(
+        "o200k_base.tiktoken",
+        include_str!("../../assets/o200k_base.tiktoken"),
+        199_998,
+    )?;
 
     let mut special_tokens = HashMap::with_capacity_and_hasher(1091, Default::default());
 

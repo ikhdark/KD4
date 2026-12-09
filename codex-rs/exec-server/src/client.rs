@@ -127,7 +127,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const ENVIRONMENT_INFO_TIMEOUT: Duration = Duration::from_secs(30);
 const CAPABILITY_MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
-const FILE_READ_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const FILE_READ_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 // Transfer allowance for the unary reads whose single reply frame can be as large
 // as a file payload. It uses the transport's own whole-message floor (64 KiB/s,
 // see `WEBSOCKET_MESSAGE_TIMEOUT`), so a read the transport still delivers is not

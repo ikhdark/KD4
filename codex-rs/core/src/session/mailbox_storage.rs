@@ -19,6 +19,8 @@ use super::session::SessionStorageOwnership;
 // Includes the bounded live mailbox, the transferred prefix, and dedup IDs for
 // coalesced progress. Refuse new work rather than evict unrecorded envelopes.
 const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
+const STALE_FOLLOWUP_RECORD: &str = "mailbox_stale_followup_ids";
+const STALE_FOLLOWUP_BATCH: usize = 128;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +87,26 @@ fn recorded_mail_identity(
         }) => Some((id, author.as_str(), recipient.as_str(), None)),
         _ => None,
     }
+}
+
+fn stale_followup_ids(item: &RolloutItem, thread_id: ThreadId) -> io::Result<Vec<ResponseItemId>> {
+    let RolloutItem::SessionDiagnostics(row) = item else {
+        return Ok(Vec::new());
+    };
+    // Forks may copy diagnostics, but cannot inherit another receiver's retry fences.
+    if row.thread_id != thread_id {
+        return Ok(Vec::new());
+    }
+    let mut fields = row.observations.iter().filter_map(|value| value.get(STALE_FOLLOWUP_RECORD));
+    let Some(ids) = fields.next() else {
+        return Ok(Vec::new());
+    };
+    if row.schema_version != 1 || fields.next().is_some()
+        || ids.as_array().is_none_or(|ids| ids.is_empty() || ids.len() > STALE_FOLLOWUP_BATCH)
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid stale follow-up rollout record"));
+    }
+    serde_json::from_value(ids.clone()).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 impl MailboxStorage {
@@ -160,9 +182,13 @@ impl MailboxStorage {
             return Ok(false);
         }
         let mut found = false;
-        let (thread, errors) = codex_rollout::RolloutRecorder::for_each_rollout_item(
+        let (thread, errors) = codex_rollout::RolloutRecorder::try_for_each_rollout_item(
             &self.rollout_path,
-            |item| found |= recorded_mail_identity(&item).is_some_and(|(key, ..)| key == id),
+            |item| std::future::ready((|| {
+                found |= recorded_mail_identity(&item).is_some_and(|(key, ..)| key == id)
+                    || stale_followup_ids(&item, self.id)?.contains(id);
+                Ok(())
+            })()),
         ).await?;
         if thread != Some(self.id) {
             return Err(io::Error::other("durable mailbox receiver rollout identity changed"));
@@ -182,6 +208,44 @@ impl MailboxStorage {
             tracing::warn!(%error, "mailbox history index write failed; using receiver rollout");
             self.history_index = None;
         }
+    }
+
+    /// Settle non-model dispositions in the same durable history as consumed
+    /// mail. Indexing comes after the barrier and remains rebuildable from it.
+    pub(super) async fn record_stale_followups(
+        &mut self,
+        rollout: &LiveThread,
+        ids: &[ResponseItemId],
+    ) -> io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.confirm_current().await?;
+        for ids in ids.chunks(STALE_FOLLOWUP_BATCH) {
+            let mut observation = serde_json::Map::new();
+            observation.insert(STALE_FOLLOWUP_RECORD.into(), serde_json::to_value(ids)?);
+            let row = RolloutItem::SessionDiagnostics(codex_protocol::protocol::SessionDiagnosticsItem {
+                schema_version: 1,
+                thread_id: self.id,
+                startup_id: Uuid::new_v4(),
+                first_observation_index: 0,
+                observations: vec![serde_json::Value::Object(observation)],
+                runtime_journal: None,
+            });
+            rollout.append_items_ordered(&[row]).await.map_err(io::Error::other)?;
+        }
+        rollout.flush_durable().await.map_err(io::Error::other)?;
+        for ids in ids.chunks(STALE_FOLLOWUP_BATCH) {
+            if let Some(index) = &self.history_index
+                && let Err(error) = index.index_mailbox_history(self.id, &ids.iter().map(ToString::to_string).collect::<Vec<_>>()).await
+            {
+                tracing::warn!(%error, "mailbox terminal identity index write failed; using receiver rollout");
+                self.history_index = None;
+            }
+        }
+        tracing::debug!(receiver = %self.id, stale_followup_count = ids.len(),
+            "stale follow-up identities committed in receiver rollout");
+        Ok(())
     }
 
     /// Index the actual receiver rollout, not client-supplied resume history.
@@ -219,8 +283,23 @@ impl MailboxStorage {
                         }
                         source_matched = true;
                     }
+                    let terminal_ids = stale_followup_ids(&item, thread)?;
+                    for id in terminal_ids {
+                        if pending.contains_key(&id) || self.snapshot.stale_followups.contains(&id) {
+                            facts.recorded.insert(id.clone());
+                        }
+                        if index.is_some() && !index_failed.load(Ordering::Relaxed) {
+                            if source_matched {
+                                batch.push(id.to_string());
+                            } else {
+                                index_failed.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
                     let Some((id, author, recipient, turn_id)) = recorded_mail_identity(&item) else {
-                        return Ok(None);
+                        return Ok((batch.len() >= STALE_FOLLOWUP_BATCH).then(|| {
+                            std::mem::replace(&mut batch, Vec::with_capacity(STALE_FOLLOWUP_BATCH))
+                        }));
                     };
                     let matches = pending.get(id).is_some_and(|mail| {
                         mail.author.as_str() == author && mail.recipient.as_str() == recipient
@@ -321,6 +400,9 @@ impl MailboxStorage {
             let path = codex_thread_store::thread_mailbox_path(&home, id);
             let bytes = serde_json::to_vec(&next)?;
             if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SNAPSHOT_BYTES {
+                tracing::warn!(receiver = %id, snapshot_bytes = bytes.len(),
+                    pending_count = next.pending.len(), stale_tombstones = next.stale_followups.len(),
+                    "durable mailbox snapshot size limit reached");
                 return Err(io::Error::other("durable mailbox storage is full"));
             }
             // This write API can only fail before rename. Retain the installed

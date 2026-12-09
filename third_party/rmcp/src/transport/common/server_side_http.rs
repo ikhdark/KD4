@@ -140,6 +140,16 @@ pub(crate) fn sse_stream_response(
     use futures::StreamExt;
     let cancelled = ct.clone();
     let stream = stream
+        .take_while(|message| {
+            let valid_id = message
+                .event_id
+                .as_deref()
+                .is_none_or(|id| !id.contains(['\r', '\n', '\0']));
+            if !valid_id {
+                tracing::warn!("ending MCP SSE stream with an invalid event ID");
+            }
+            futures::future::ready(valid_id)
+        })
         .map(|message| {
             let mut sse = if let Some(ref msg) = message.message {
                 let data = serde_json::to_string(msg.as_ref()).expect("valid message");

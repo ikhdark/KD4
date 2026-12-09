@@ -11,6 +11,7 @@ use crate::HttpClient;
 use crate::NoiseChannelIdentity;
 use crate::NoiseRendezvousConnectProvider;
 use crate::client::LazyRemoteExecServerClient;
+use crate::client::http_client::ConfiguredReqwestHttpClient;
 use crate::client::http_client::ReqwestHttpClient;
 use crate::client_api::DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT;
 use crate::client_api::ExecServerTransportParams;
@@ -57,6 +58,7 @@ pub struct EnvironmentManager {
     default_environment: Option<String>,
     pub(super) environments: RwLock<IndexMap<String, Arc<Environment>>>,
     local_environment: Option<Arc<Environment>>,
+    local_http_client: Arc<ConfiguredReqwestHttpClient>,
     local_runtime_paths: Option<ExecServerRuntimePaths>,
     http_client_factory: codex_http_client::HttpClientFactory,
 }
@@ -69,13 +71,27 @@ impl EnvironmentManager {
 
     /// Builds a manager with no configured execution environments.
     pub fn without_environments() -> Self {
+        Self::without_environments_with_http_client_factory(default_http_client_factory())
+    }
+
+    /// Builds a manager with local HTTP routing, but no shell/filesystem environments.
+    pub fn without_environments_with_http_client_factory(
+        http_client_factory: codex_http_client::HttpClientFactory,
+    ) -> Self {
         Self {
             default_environment: None,
             environments: RwLock::new(IndexMap::new()),
             local_environment: None,
+            local_http_client: Arc::new(ConfiguredReqwestHttpClient::new(http_client_factory.clone())),
             local_runtime_paths: None,
-            http_client_factory: default_http_client_factory(),
+            http_client_factory,
         }
+    }
+
+    /// Returns the process-local HTTP capability, including when no local
+    /// execution environment is configured.
+    pub fn local_http_client(&self) -> Arc<dyn HttpClient> {
+        self.local_http_client.clone()
     }
 
 
@@ -129,6 +145,7 @@ impl EnvironmentManager {
             default_environment: Some(REMOTE_ENVIRONMENT_ID.to_string()),
             environments: RwLock::new(IndexMap::new()),
             local_environment: None,
+            local_http_client: Arc::new(ConfiguredReqwestHttpClient::new(http_client_factory.clone())),
             local_runtime_paths,
             http_client_factory,
         };
@@ -152,13 +169,17 @@ impl EnvironmentManager {
         } = snapshot;
         let mut environment_map =
             IndexMap::with_capacity(environments.len() + usize::from(include_local));
+        let local_http_client = Arc::new(ConfiguredReqwestHttpClient::new(http_client_factory.clone()));
         let local_environment = if include_local {
             let local_runtime_paths = local_runtime_paths.clone().ok_or_else(|| {
                 ExecServerError::Protocol(
                     "local environment requires configured runtime paths".to_string(),
                 )
             })?;
-            let local_environment = Arc::new(Environment::local(local_runtime_paths));
+            let local_environment = Arc::new(Environment::local_with_http_client(
+                local_runtime_paths,
+                local_http_client.clone(),
+            ));
             environment_map.insert(
                 LOCAL_ENVIRONMENT_ID.to_string(),
                 Arc::clone(&local_environment),
@@ -206,6 +227,7 @@ impl EnvironmentManager {
             default_environment,
             environments: RwLock::new(environment_map),
             local_environment,
+            local_http_client,
             local_runtime_paths,
             http_client_factory,
         })
@@ -543,6 +565,13 @@ impl Environment {
     }
 
     pub(crate) fn local(local_runtime_paths: ExecServerRuntimePaths) -> Self {
+        Self::local_with_http_client(local_runtime_paths, Arc::new(ReqwestHttpClient))
+    }
+
+    fn local_with_http_client(
+        local_runtime_paths: ExecServerRuntimePaths,
+        http_client: Arc<dyn HttpClient>,
+    ) -> Self {
         Self {
             approval_scope_id: Uuid::new_v4().to_string(),
             exec_server_url: None,
@@ -554,7 +583,7 @@ impl Environment {
             filesystem: Arc::new(LocalFileSystem::with_runtime_paths(
                 local_runtime_paths.clone(),
             )),
-            http_client: Arc::new(ReqwestHttpClient),
+            http_client,
             local_runtime_paths: Some(local_runtime_paths),
         }
     }

@@ -50,6 +50,7 @@ from .targets import PackageVariant
 from .targets import TargetSpec
 from .targets import default_target
 from .targets import resolve_input_path
+from .version import SEMANTIC_VERSION
 from .version import read_workspace_version
 
 
@@ -226,7 +227,23 @@ def main() -> int:
             with publication_transaction([package_dir, *declared_paths]):
                 pass
     output_paths = [package_dir, *declared_paths]
-    validate_cli_request(args, spec, package_dir)
+    implicit_identity = package_dir.lstat() if implicit_package else None
+    try:
+        validate_cli_request(args, spec, package_dir)
+    except BaseException as error:
+        if implicit_identity is not None:
+            try:
+                # Preflight has not published anything. Remove only our reservation,
+                # and only while it is still empty.
+                if os.path.samestat(implicit_identity, package_dir.lstat()):
+                    package_dir.rmdir()
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_error:
+                error.add_note(
+                    f"Could not remove temporary package directory {package_dir}: {cleanup_error}"
+                )
+        raise
     with publication_transaction(
         output_paths, implicit_package=package_dir if implicit_package else None
     ):
@@ -291,8 +308,6 @@ def main() -> int:
                         entries=archive_entries,
                         compression=getattr(args, "archive_compression", "default"),
                     )
-            for archive_path in archive_paths:
-                print(f"Built Codex package archive at {archive_path}")
             if release_dir is not None:
                 write_release_manifests(
                     release_dir.resolve(),
@@ -304,8 +319,10 @@ def main() -> int:
                     ],
                 )
 
-        print(f"Built Codex package directory at {package_dir}")
-        return 0
+    for archive_path in archive_paths:
+        print(f"Built Codex package archive at {archive_path}")
+    print(f"Built Codex package directory at {package_dir}")
+    return 0
 
 
 _publication = ContextVar("package_publication", default=None)
@@ -991,17 +1008,7 @@ def validate_cli_request(
 
     compression = getattr(args, "archive_compression", "default")
     release_version = getattr(args, "release_version", None)
-    if (
-        release_version is not None
-        and re.fullmatch(
-            r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-            r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-            r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
-            r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
-            release_version,
-        )
-        is None
-    ):
+    if release_version is not None and SEMANTIC_VERSION.fullmatch(release_version) is None:
         raise RuntimeError("--release-version must be a semantic version")
     if getattr(args, "archive_output", []) and not release_version:
         raise RuntimeError("Distributable archives require --release-version")

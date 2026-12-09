@@ -808,35 +808,52 @@ pub(crate) fn capture_verification(
         Some(logs[0]),
         Some(logs[1]),
     )?;
-    child.resume()?;
-    let start = Instant::now();
     let mut code = None;
-    loop {
-        let settled = code.is_some() && read_job::<Accounting>(&job, JOB_BASIC_ACCOUNTING)?.active == 0;
-        // Sample after checking settlement so the final writes cannot race
-        // this measurement and escape the capture limit.
-        if logs[0].metadata()?.len() > limit || logs[1].metadata()?.len() > limit {
-            if !settled {
-                stop(&job, &child)?;
+    let mut settled = false;
+    let result = (|| -> io::Result<u32> {
+        child.resume()?;
+        let start = Instant::now();
+        loop {
+            settled = code.is_some()
+                && read_job::<Accounting>(&job, JOB_BASIC_ACCOUNTING)?.active == 0;
+            // Sample after checking settlement so the final writes cannot race
+            // this measurement and escape the capture limit.
+            if logs[0].metadata()?.len() > limit || logs[1].metadata()?.len() > limit {
+                return Err(invalid("KDR verification output limit exceeded"));
             }
-            return Err(invalid("KDR verification output limit exceeded"));
-        }
-        if let Some(exit) = code {
-            if settled {
-                return Ok(exit);
+            if let Some(exit) = code {
+                if settled {
+                    return Ok(exit);
+                }
+                sleep(Duration::from_millis(20));
             }
-            sleep(Duration::from_millis(20));
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "KDR verification command exceeded its deadline",
+                ));
+            }
+            if code.is_none() {
+                code = child.wait(remaining.min(Duration::from_millis(20)))?;
+            }
         }
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            stop(&job, &child)?;
-            return Err(io::Error::new(
-                ErrorKind::TimedOut,
-                "KDR verification command exceeded its deadline",
-            ));
+    })();
+    result.map_err(|primary| {
+        // A termination-induced exit is not the original child outcome.
+        let exit = code.or_else(|| child.wait(Duration::ZERO).ok().flatten());
+        let cleanup = if settled { Ok(()) } else { stop(&job, &child) };
+        let exit = exit.map(|code| format!("; child exited with code {code} before cleanup"));
+        match (cleanup, exit) {
+            (Err(cleanup), exit) => io::Error::new(
+                cleanup.kind(),
+                format!(
+                    "KDR verification cleanup unconfirmed: {cleanup}; capture failure: {primary}{}",
+                    exit.as_deref().unwrap_or_default()
+                ),
+            ),
+            (Ok(()), Some(exit)) => io::Error::new(primary.kind(), format!("{primary}{exit}")),
+            (Ok(()), None) => primary,
         }
-        if code.is_none() {
-            code = child.wait(remaining.min(Duration::from_millis(20)))?;
-        }
-    }
+    })
 }

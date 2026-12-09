@@ -12,6 +12,7 @@ if __package__ in (None, ""):
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -34,6 +35,7 @@ from scripts.build.cargo_resources import (
 )
 from scripts.build.rust_tool_env import local_rust_env
 from scripts.common.atomic_json import write_json_atomic
+from scripts.common.process_owner import CleanupFailed, retain_primary_failure
 
 KD4_ROOT = Path(__file__).resolve().parents[2]
 KD4_TOOLCHAIN = "codex-rs/rust-toolchain.toml"
@@ -174,6 +176,16 @@ class _CargoBuildOutput:
         self.record["cargoArtifact"] = {"path": str(executable), "sha256": proof.stem}
 
 
+@contextlib.contextmanager
+def _cargo_output_spool():
+    spool = tempfile.TemporaryDirectory(prefix="kda-cargo-output-")
+    try:
+        yield spool.name
+    finally:
+        with retain_primary_failure(sys.exception(), "Cargo output spool cleanup"):
+            spool.cleanup()
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(description=__doc__)
@@ -224,7 +236,7 @@ def main(argv=None):
 
     started = time.perf_counter()
     record = {
-        "schemaVersion": 1, "status": "running", "exitCode": None,
+        "schemaVersion": 1, "status": "running", "exitCode": None, "cargoExitCode": None,
         "command": command, "cwd": str(cwd),
         "cacheClassification": "unknown; conservative cold memory reservation, not a cache invalidation",
         "runnerSources": {
@@ -266,34 +278,46 @@ def main(argv=None):
             # A resource reservation does not serialize two same-checkout
             # builds. Own this proof lane through Cargo exit and collection.
             with (WindowsResources().coordination(evidence_owner, timeout=1800.0),
-                  tempfile.TemporaryDirectory(prefix="kda-cargo-output-") as spool):
+                  _cargo_output_spool() as spool):
                 output = Path(spool) / "cargo.jsonl"
                 with output.open("xb", buffering=0) as writer, output.open("rb") as reader:
                     observer = _CargoBuildOutput(reader, cwd, record)
                     try:
                         result = run_build(command, stdout=writer, observe_output=observer.forward,
                                            after_output=observer.finish, **run_options)
-                    finally:
-                        observer.forward()
+                    except BaseException as primary:
+                        with retain_primary_failure(primary, "Cargo output forwarding"):
+                            observer.forward()
+                        raise
         else:
             result = run_build(command, stdout=sys.stdout, **run_options)
         record.update(status="complete" if result.returncode == 0 else "failed",
                       exitCode=result.returncode)
-        return result.returncode
     except KeyboardInterrupt:
         record.update(status="cancelled", exitCode=130)
-        return 130
     except (OSError, RuntimeError, ValueError) as error:
-        record.update(status="failed", exitCode=2, error=str(error))
-        print(f"managed Cargo compilation failed: {error}", file=sys.stderr)
-        return 2
+        cargo_exit = record["resources"].get("cargoExitCode")
+        # Spool/proof errors must not replace an ordinary Cargo failure.
+        # An unconfirmed process cleanup is still authoritative.
+        exit_code = cargo_exit if cargo_exit and not isinstance(error, CleanupFailed) else 2
+        record.update(status="failed", exitCode=exit_code, error=str(error))
+        if notes := getattr(error, "__notes__", None):
+            record["errorNotes"] = list(notes)
+        with contextlib.suppress(Exception):
+            print(f"managed Cargo compilation failed: {error}", file=sys.stderr)
     finally:
+        record["cargoExitCode"] = record["resources"].get("cargoExitCode")
         record["totalMs"] = (time.perf_counter() - started) * 1000
         if args.timing_json is not None:
             try:
                 write_json_atomic(args.timing_json, record)
             except Exception as error:
                 _publication_error(record, "Cargo timing receipt", args.timing_json, error)
+                if record["exitCode"] == 0:
+                    # The child succeeded, but its requested timing deliverable
+                    # did not; never turn another primary failure into success.
+                    record.update(status="failed", exitCode=2)
+    return record["exitCode"]
 
 
 if __name__ == "__main__":

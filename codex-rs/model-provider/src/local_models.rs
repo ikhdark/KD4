@@ -13,6 +13,8 @@ use codex_login::CodexAuth;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::ProviderKind;
 use codex_model_provider_info::local::model_list_url;
+use codex_model_provider_info::local::MAX_LOCAL_CATALOG_BYTES;
+use codex_model_provider_info::local::MAX_LOCAL_CATALOG_MODELS;
 use codex_model_provider_info::local::parse_model_ids;
 use codex_models_manager::manager::ModelsCacheIdentity;
 use codex_models_manager::manager::ModelsEndpointClient;
@@ -185,7 +187,7 @@ impl LocalModelsEndpoint {
             if let Some(origin) = origin {
                 request = request.redirect_filter(move |target| target.origin() == origin);
             }
-            let response = with_dispatch_guard(guard, request.send())
+            let mut response = with_dispatch_guard(guard, request.send())
                 .await
                 .map_err(std::io::Error::other)?;
             if !response.status().is_success() {
@@ -194,8 +196,34 @@ impl LocalModelsEndpoint {
                     response.status()
                 )));
             }
-            let value = response.json().await.map_err(std::io::Error::other)?;
-            parse_model_ids(self.info.kind, &value)
+            let too_large = || {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("local models response exceeds {MAX_LOCAL_CATALOG_BYTES} bytes"),
+                )
+            };
+            if response
+                .content_length()
+                .is_some_and(|size| size > MAX_LOCAL_CATALOG_BYTES as u64)
+            {
+                return Err(too_large());
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(std::io::Error::other)? {
+                if chunk.len() > MAX_LOCAL_CATALOG_BYTES - bytes.len() {
+                    return Err(too_large());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let value = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+            let ids = parse_model_ids(self.info.kind, &value)?;
+            if ids.len() > MAX_LOCAL_CATALOG_MODELS {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("local models response exceeds {MAX_LOCAL_CATALOG_MODELS} models"),
+                ));
+            }
+            Ok(ids)
         })
         .await
         .map_err(|_| {
@@ -312,7 +340,12 @@ pub async fn store_discovered_local_models(
     home: PathBuf,
     ids: Vec<String>,
 ) {
-    if !matches!(info.kind, ProviderKind::Ollama | ProviderKind::LmStudio)
+    if ids.len() > MAX_LOCAL_CATALOG_MODELS
+        || ids
+            .iter()
+            .try_fold(0usize, |len, id| len.checked_add(id.len()))
+            .is_none_or(|len| len > MAX_LOCAL_CATALOG_BYTES)
+        || !matches!(info.kind, ProviderKind::Ollama | ProviderKind::LmStudio)
         || !can_use_readiness_catalog(info)
     {
         return;

@@ -4,6 +4,8 @@ mod case_tracker {
     include!(env!("KDR_CASE_TRACKER_SOURCE"));
 }
 mod artifact_retention;
+mod cargo_diagnostic_pins;
+mod cargo_diagnostic_retirement;
 #[cfg(kdr_benchmark_policy)]
 mod benchmark_policy {
     include!(env!("KDR_BENCHMARK_POLICY_SOURCE"));
@@ -193,18 +195,24 @@ fn prompt_source_is_current(root: &Path) -> bool {
 }
 
 fn bootstrap_is_current(root: &Path) -> bool {
+    let Ok(checkout) = std::path::absolute(root) else {
+        return false;
+    };
+    let build_source = resources::canonical_main_root(&checkout).join(NATIVE_BUILD_SOURCE);
     let files: &[(&str, &[u8])] = &[
         (
             "artifact_retention.rs",
             include_bytes!("artifact_retention.rs"),
         ),
         ("bootstrap.rs", include_bytes!("bootstrap.rs")),
+        ("cargo_diagnostic_pins.rs", include_bytes!("cargo_diagnostic_pins.rs")),
+        ("cargo_diagnostic_retirement.rs", include_bytes!("cargo_diagnostic_retirement.rs")),
         ("private_home.rs", include_bytes!("private_home.rs")),
         ("resources.rs", include_bytes!("resources.rs")),
         ("scratch_path.rs", include_bytes!("scratch_path.rs")),
     ];
     files.iter().all(|(name, expected)| {
-        fs::read(root.join(NATIVE_BUILD_SOURCE).join(name)).is_ok_and(|actual| actual == *expected)
+        fs::read(build_source.join(name)).is_ok_and(|actual| actual == *expected)
     }) && fs::read(root.join("scripts/runtime/cases/tracker.rs"))
         .is_ok_and(|actual| actual == include_bytes!(env!("KDR_CASE_TRACKER_SOURCE")))
         && benchmark_policy_is_current(root)
@@ -282,10 +290,35 @@ fn main() -> ExitCode {
                 )?;
                 Ok(0)
             }
-            [root, option] if option == "--expired-cargo-lanes" => {
-                artifact_retention::report_expired_cargo_lanes(
-                    &std::path::absolute(Path::new(root))?,
+            [root, option] if option == "--cargo-diagnostic-case-pins" => {
+                let root = std::path::absolute(Path::new(root))?;
+                cargo_diagnostic_retirement::pin_case_references(
+                    resources::canonical_main_root(&root),
                 )?;
+                Ok(0)
+            }
+            [root, option] if option == "--expire-cargo-diagnostics" => {
+                let root = std::path::absolute(Path::new(root))?;
+                cargo_diagnostic_retirement::expire(resources::canonical_main_root(&root))?;
+                Ok(0)
+            }
+            [root, option] if option == "--cargo-diagnostic-storage" => {
+                let root = std::path::absolute(Path::new(root))?;
+                artifact_retention::report_cargo_diagnostic_storage(
+                    resources::canonical_main_root(&root),
+                )?;
+                Ok(0)
+            }
+            [root, option] if option == "--expired-cargo-lanes" => {
+                let root = std::path::absolute(Path::new(root))?;
+                artifact_retention::report_expired_cargo_lanes(&root)?;
+                // Keep diagnostics on stderr: the legacy lane consumer parses
+                // the exact tab-separated stdout protocol above.
+                if let Err(error) =
+                    cargo_diagnostic_retirement::expire(resources::canonical_main_root(&root))
+                {
+                    eprintln!("Cargo diagnostic expiry did not complete: {error}");
+                }
                 Ok(0)
             }
             #[cfg(kdr_link_diagnostics)]

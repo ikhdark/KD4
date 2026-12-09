@@ -372,23 +372,25 @@ where
             }
             Poll::Pending => {
                 if this.sleep.is_none() {
-                    // A duration beyond the range of Instant has no effective deadline.
-                    if let Some(deadline) = tokio::time::Instant::now().checked_add(*this.timeout) {
-                        this.sleep.set(Some(tokio::time::sleep_until(deadline)));
-                        if this
-                            .sleep
-                            .as_mut()
-                            .as_pin_mut()
-                            .unwrap()
-                            .poll(cx)
-                            .is_ready()
-                        {
-                            this.inner.set(None);
-                            this.sleep.set(None);
-                            return Poll::Ready(Some(Err(crate::error::body(
-                                crate::error::TimedOut,
-                            ))));
-                        }
+                    let Some(deadline) = tokio::time::Instant::now().checked_add(*this.timeout)
+                    else {
+                        this.inner.set(None);
+                        return Poll::Ready(Some(Err(crate::error::body(
+                            crate::error::ReadDeadlineUnrepresentable(*this.timeout),
+                        ))));
+                    };
+                    this.sleep.set(Some(tokio::time::sleep_until(deadline)));
+                    if this
+                        .sleep
+                        .as_mut()
+                        .as_pin_mut()
+                        .unwrap()
+                        .poll(cx)
+                        .is_ready()
+                    {
+                        this.inner.set(None);
+                        this.sleep.set(None);
+                        return Poll::Ready(Some(Err(crate::error::body(crate::error::TimedOut))));
                     }
                 }
                 Poll::Pending

@@ -1710,13 +1710,18 @@ impl ModelAttemptState {
         }
     }
 
-    fn try_diagnostic_permit() -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+    // Only the post-dispatch diagnostic task may wait here, not transport,
+    // stream relay or capture. The measurement worker releases the permit
+    // before ordered comparison, which may itself need another measurement.
+    async fn acquire_diagnostic_permit() -> Arc<tokio::sync::OwnedSemaphorePermit> {
         static DIAGNOSTICS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
             std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(32)));
-        Arc::clone(&DIAGNOSTICS)
-            .try_acquire_owned()
-            .ok()
-            .map(Arc::new)
+        Arc::new(
+            Arc::clone(&DIAGNOSTICS)
+                .acquire_owned()
+                .await
+                .expect("model request diagnostics semaphore is never closed"),
+        )
     }
 
     fn pending(
@@ -1946,19 +1951,19 @@ pub fn request_effort_for_model(
         })
 }
 
-/// Validate a child agent's already normalized wire effort. Main-turn requests
-/// intentionally preserve explicit ordinary and custom values independently of
-/// picker metadata. Unknown fallback descriptors have no authoritative list.
+/// Validate already-normalized wire effort. Unknown fallback descriptors do
+/// not establish which provider-defined effort values are supported.
 pub fn validate_request_effort_for_model(
     model: &ModelInfo,
     effort: Option<&ReasoningEffortConfig>,
 ) -> std::result::Result<(), String> {
-    if model.used_fallback_model_metadata {
-        return Ok(());
-    }
     let Some(effort) = effort else {
         return Ok(());
     };
+    if model.used_fallback_model_metadata {
+        tracing::debug!(model = %model.slug, "allowing effort without authoritative model metadata");
+        return Ok(());
+    }
     validate_reasoning_effort(&model.slug, &model.supported_reasoning_levels, effort)
 }
 
@@ -1974,11 +1979,15 @@ pub fn validate_reasoning_effort(
     }) {
         return Ok(());
     }
-    let choices = supported
-        .iter()
-        .map(|level| level.effort.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let choices = if supported.is_empty() {
+        "none advertised; leave effort unset".to_string()
+    } else {
+        supported
+            .iter()
+            .map(|level| level.effort.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     Err(format!(
         "Reasoning effort `{effort}` is not supported for model `{model}`. Supported reasoning efforts: {choices}. Update model_reasoning_effort or the turn reasoning setting."
     ))
@@ -2841,6 +2850,7 @@ struct WebsocketSession {
 struct PreconnectedWebsocketTiming {
     intervals: Vec<codex_http_client::TransportIntervalObservation>,
     actual_count: u32,
+    observer_health: Option<Arc<codex_http_client::TransportObserverHealth>>,
 }
 
 impl PreconnectedWebsocketTiming {
@@ -2875,6 +2885,8 @@ impl PreconnectedWebsocketTiming {
             "clockDomainId": codex_protocol::timing::process_clock_domain_id(),
             "actualCount": self.actual_count,
             "retentionComplete": intervals.len() == self.actual_count as usize,
+            "observerHealth": self.observer_health.as_deref()
+                .map(codex_http_client::transport_observer_health_diagnostics),
             "intervals": intervals,
         })
     }
@@ -3638,8 +3650,8 @@ impl ModelClient {
                 } else {
                     Some(summary)
                 },
-                // When Responses Lite is disabled, omit context so Responses uses the default,
-                // which is currently `current_turn`.
+                // When Responses Lite is disabled, leave context at the provider's
+                // model-specific default.
                 context: model_info
                     .use_responses_lite
                     .then_some(ReasoningContext::AllTurns),
@@ -3769,20 +3781,20 @@ impl ModelClient {
         use_stable_context_fallback: bool,
         use_tool_history_fallback: bool,
     ) -> Result<ResponsesApiRequest> {
+        validate_request_effort_for_model(model_info, effort.as_ref())
+            .map_err(CodexErr::InvalidRequest)?;
+        model_info.validate_explicit_flex(service_tier.as_deref())
+            .map_err(CodexErr::InvalidRequest)?;
         // The sparse wire projection below owns both downsize and Lite stripping.
         let (source, formatted) =
             prompt.formatted_request_projection(use_stable_context_fallback, use_tool_history_fallback);
         // Saved updates remain durable, but must not reach an unsupported model/provider.
-        // A remote-v2 compaction request keeps the same effort update item as the sampling
-        // requests it summarizes; stripping it moved the first request divergence to the update
-        // item's position and left only the stable prefix before it cacheable.
+        // Continuation compaction requests can reuse the same effort updates
+        // as their source turn. Custom standalone summaries retain their old projection.
         let keep_update_for_compaction = matches!(
             responses_metadata.request_kind,
             Some(crate::responses_metadata::CodexResponsesRequestKind::Compaction(metadata))
-                if matches!(
-                    metadata.implementation(),
-                    codex_analytics::CompactionImplementation::ResponsesCompactionV2
-                )
+                if metadata.retains_effort_updates()
         );
         let strip_configuration_updates = !self.state.provider.info().is_openai()
             || !model_info.use_responses_lite
@@ -3920,18 +3932,17 @@ impl ModelClient {
                 })
                 .unwrap_or_else(|| responses_metadata.prompt_cache_routing_id()),
         );
-        let service_tier = model_info.service_tier_for_request(service_tier);
+        let service_tier = self.state.provider.info().responses_service_tier(
+            &setup.api_provider.base_url,
+            model_info,
+            service_tier,
+        );
         let request = ResponsesApiRequest {
             model: model_info.slug.clone(),
             instructions,
             input,
             tools,
-            tool_choice: if prompt.tool_calls_disabled && !prompt.tool_ban_local_only {
-                "none"
-            } else {
-                "auto"
-            }
-            .to_string(),
+            tool_choice: prompt.responses_tool_choice().to_string(),
             // Responses Lite requires this field to be false even when the model
             // advertises parallel tool calls. Apply the constraint here for both
             // HTTP and WebSocket requests, including fallback requests.
@@ -4073,23 +4084,10 @@ impl ModelClient {
         })
     }
 
-    async fn build_api_transport(
-        &self,
-        api_provider: &ApiProvider,
-        endpoint: &str,
-    ) -> Result<ReqwestTransport> {
-        let request_url = api_provider.url_for_path(endpoint);
-        self.state
-            .http_clients
-            .client_for_url(&request_url)
-            .await
-            .map_err(std::io::Error::other)?;
-        // Keep the eager setup/error boundary, but let the pool select the route
-        // for every dispatched URL and redirect hop under either proxy policy.
-        // Arbitrary sensitive provider headers must not follow cross-origin hops.
-        Ok(ReqwestTransport::from_client_pool(
-            self.state.http_clients.clone(),
-        ))
+    fn build_api_transport(&self) -> ReqwestTransport {
+        // Resolve the first route under the same transport deadline as redirects
+        // and dispatch. An eager lookup would run outside that deadline.
+        ReqwestTransport::from_client_pool(self.state.http_clients.clone())
     }
 
     pub async fn prewarm_auth(&self) -> Result<()> {
@@ -5380,9 +5378,11 @@ impl ModelClientSession {
                     .filter(|_| provider.info().is_openai()),
                 &client_setup.api_provider,
                 &model_info.slug,
-                model_info
-                    .service_tier_for_request(service_tier.clone())
-                    .as_deref(),
+                provider.info().responses_service_tier(
+                    &client_setup.api_provider.base_url,
+                    model_info,
+                    service_tier.clone(),
+                ).as_deref(),
             );
             let transport_session_id =
                 client_setup.transport_session_id(&model_info.slug, responses_metadata);
@@ -5553,7 +5553,11 @@ impl ModelClientSession {
                 // Initialize the process clock before the first connector callback,
                 // even when a startup dial precedes the first turn.
                 let _ = codex_protocol::timing::process_clock_domain_id();
-                let capture = Arc::new(StdMutex::new(PreconnectedWebsocketTiming::default()));
+                let health = Arc::new(codex_http_client::TransportObserverHealth::default());
+                let capture = Arc::new(StdMutex::new(PreconnectedWebsocketTiming {
+                    observer_health: Some(Arc::clone(&health)),
+                    ..Default::default()
+                }));
                 let owner = Arc::clone(&capture);
                 let observer: codex_http_client::TransportIntervalObserver =
                     Arc::new(move |interval| {
@@ -5562,9 +5566,9 @@ impl ModelClientSession {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .observe(interval);
                     });
-                let (result, _) =
-                    codex_http_client::capture_transport_timing_observed(connect, Some(observer))
-                        .await;
+                let (result, _) = codex_http_client::capture_transport_timing_with_health(
+                    connect, Some(observer), Some(health),
+                ).await;
                 let captured = std::mem::take(
                     &mut *capture.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
                 );
@@ -5682,10 +5686,7 @@ impl ModelClientSession {
                     let client_setup = self.client.current_client_setup().await?;
                     let request_auth_for_recovery = Arc::clone(&client_setup.api_auth);
                     let request_auth_snapshot = client_setup.auth.clone();
-                    let transport = self
-                        .client
-                        .build_api_transport(&client_setup.api_provider, RESPONSES_ENDPOINT)
-                        .await?;
+                    let transport = self.client.build_api_transport();
                     let request_auth_context = AuthRequestTelemetryContext::new(
                         client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                         client_setup.api_auth.as_ref(),
@@ -5832,11 +5833,9 @@ impl ModelClientSession {
                         },
                         self.turn_timing.as_ref(),
                     ).await?;
-                    let mut api_provider = client_setup.api_provider;
-                    if let Some(timeout) = prompt.stream_progress_timeout {
-                        api_provider.stream_idle_timeout = timeout;
-                    }
-                    let client = ApiResponsesClient::new(transport, api_provider, client_setup.api_auth)
+                    let client = ApiResponsesClient::new(transport, client_setup.api_provider, client_setup.api_auth)
+                        .with_stream_progress_timeout(prompt.stream_progress_timeout)
+                        .with_http_response_header_timeout(prompt.http_response_header_timeout)
                         .with_ollama_summary_compat(self.client.state.provider.info().kind == codex_model_provider_info::ProviderKind::Ollama)
                         .with_telemetry(Some(request_telemetry.clone()), Some(request_telemetry.clone()));
                     let turn_timing = self.turn_timing.clone();
@@ -5896,27 +5895,18 @@ impl ModelClientSession {
                     let logical_request_bytes = dispatched_request
                         .as_ref()
                         .map(|request| u64::try_from(request.len()).unwrap_or(u64::MAX));
-                    let mut attempt = if let Some(permit) = ModelAttemptState::try_diagnostic_permit() {
+                    let mut attempt = {
                         let logical_context_hash = self.turn_timing.as_ref().map(|_| {
                             (self.logical_context_hash.begin(), self.stream_retry_source.clone()
                                 .unwrap_or_else(|| attempt_identity.clone()))
                         });
                         let measurement_cancellation = CancellationToken::new();
-                        let measurement_task =
-                            AbortOnDropHandle::new(measure_responses_request_after_dispatch(
-                                request,
-                                prompt.clone(),
-                                selected_representation,
-                                measurement_cancellation.clone(),
-                                logical_request_bytes,
-                                dispatched_request,
-                                self.turn_timing
-                                    .clone()
-                                    .map(|timing| (timing, attempt_identity.clone())),
-                                logical_context_hash,
-                                self.logical_input_measurements.begin(),
-                                permit,
-                            ));
+                        let measurement_cancellation_for_task = measurement_cancellation.clone();
+                        let measurement_prompt = prompt.clone();
+                        let payload_timing = self.turn_timing
+                            .clone()
+                            .map(|timing| (timing, attempt_identity.clone()));
+                        let logical_input_measurements = self.logical_input_measurements.begin();
                         let fallback_stable_context_manifest = prompt.stable_context_manifest.clone();
                         let prompt_context_measurements = Arc::clone(&self.prompt_context_measurements);
                         let turn_timing = self.turn_timing.clone();
@@ -5932,7 +5922,20 @@ impl ModelClientSession {
                         let attempt_task_telemetry = request_session_telemetry.clone();
                         let turn_id = responses_metadata.turn_id.clone();
                         let attempt_task = tokio::spawn(async move {
-                        let mut measurement_task = measurement_task;
+                        let permit = ModelAttemptState::acquire_diagnostic_permit().await;
+                        let mut measurement_task =
+                            AbortOnDropHandle::new(measure_responses_request_after_dispatch(
+                                request,
+                                measurement_prompt,
+                                selected_representation,
+                                measurement_cancellation_for_task,
+                                logical_request_bytes,
+                                dispatched_request,
+                                payload_timing,
+                                logical_context_hash,
+                                logical_input_measurements,
+                                permit,
+                            ));
                         let PostDispatchRequestMeasurements {
                             mut measurements,
                             stable_context_manifest,
@@ -6008,14 +6011,6 @@ impl ModelClientSession {
                             measurement_cancellation,
                             self.turn_timing.clone(),
                         ))
-                    } else {
-                        if let Some(timing) = self.turn_timing.as_ref() {
-                            timing.record_model_request_diagnostics_unavailable(
-                                &attempt_identity.sampling_request_id,
-                                &attempt_identity.physical_attempt_id,
-                            );
-                        }
-                        Some(ModelAttemptState::Ready(Box::new(essential_attempt)))
                     };
 
                     match stream_result {
@@ -6213,6 +6208,9 @@ impl ModelClientSession {
                 .client
                 .build_ws_client_metadata(responses_metadata, model_info.use_responses_lite);
             let mut ws_payload = ResponseCreateWsRequest {
+                stream: (!self.client.state.provider.info().is_public_openai_responses(
+                    &client_setup.api_provider.base_url,
+                )).then_some(request.stream),
                 client_metadata: response_create_client_metadata(
                     Some(client_metadata),
                     request_trace.as_ref(),
@@ -6268,6 +6266,15 @@ impl ModelClientSession {
                         }
                     }) as codex_http_client::TransportIntervalObserver
                 });
+            let dial_health = self.turn_timing.as_ref().zip(attempt_identity.as_ref())
+                .map(|(timing, identity)| {
+                    let health = Arc::new(codex_http_client::TransportObserverHealth::default());
+                    timing.record_transport_observer_health(
+                        (&identity.sampling_request_id, &identity.physical_attempt_id),
+                        Arc::clone(&health),
+                    );
+                    health
+                });
             // The connector's future is large in Windows debug builds. Keep
             // it off the stack before the timing scopes wrap it by value.
             let connection_future = Box::pin(self.websocket_connection(WebsocketConnectParams {
@@ -6294,9 +6301,10 @@ impl ModelClientSession {
                 preconnect: false,
             }));
             let connection_result = if let Some(observer) = dial_observer {
-                codex_http_client::capture_transport_timing_observed(
+                codex_http_client::capture_transport_timing_with_health(
                     connection_future,
                     Some(observer),
+                    dial_health,
                 )
                 .await
                 .0
@@ -6748,50 +6756,49 @@ impl ModelClientSession {
                 logical_request_for_measurement,
                 attempt_clock,
                 attempt_identity,
+                essential_attempt.take(),
             ) {
-                (Some(logical_request), Some(attempt_clock), Some(attempt_identity)) => {
-                    // Identity and clock imply the essential owner exists. Take it only
-                    // with a permit; otherwise the ready-attempt branch below keeps it.
-                    if let Some(permit) = ModelAttemptState::try_diagnostic_permit()
-                        && let Some(essential) = essential_attempt.take()
-                    {
-                        let logical_context_hash = self.turn_timing.as_ref()
-                            .map(|_| (self.logical_context_hash.begin(), attempt_identity.clone()));
-                        let prompt_cache_key = logical_request.prompt_cache_key.clone();
-                        let dispatched_request = dispatched_request.get().cloned();
-                        let measurement_cancellation = CancellationToken::new();
-                        let measurement_task =
+                (Some(logical_request), Some(attempt_clock), Some(attempt_identity), Some(essential)) => {
+                    let logical_context_hash = self.turn_timing.as_ref()
+                        .map(|_| (self.logical_context_hash.begin(), attempt_identity.clone()));
+                    let prompt_cache_key = logical_request.prompt_cache_key.clone();
+                    let dispatched_request = dispatched_request.get().cloned();
+                    let measurement_cancellation = CancellationToken::new();
+                    let measurement_cancellation_for_task = measurement_cancellation.clone();
+                    let measurement_prompt = prompt.clone();
+                    let payload_timing = self.turn_timing
+                        .clone()
+                        .map(|timing| (timing, attempt_identity.clone()));
+                    let logical_input_measurements = self.logical_input_measurements.begin();
+                    let fallback_stable_context_manifest = prompt.stable_context_manifest.clone();
+                    let prompt_context_measurements = Arc::clone(&self.prompt_context_measurements);
+                    let turn_timing = self.turn_timing.clone();
+                    let generation = turn_timing
+                        .as_ref()
+                        .and_then(|timing| timing.current_model_attempt_metadata());
+                    let measurement_dispatch = measurement_dispatch
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    let attempt_task_identity = attempt_identity;
+                    let attempt_task_clock = attempt_clock;
+                    let attempt_task_telemetry = request_session_telemetry.clone();
+                    let turn_id = responses_metadata.turn_id.clone();
+                    let attempt_task = tokio::spawn(async move {
+                        let permit = ModelAttemptState::acquire_diagnostic_permit().await;
+                        let mut measurement_task =
                             AbortOnDropHandle::new(measure_responses_request_after_dispatch(
                                 logical_request,
-                                prompt.clone(),
+                                measurement_prompt,
                                 selected_representation,
-                                measurement_cancellation.clone(),
+                                measurement_cancellation_for_task,
                                 /*logical_request_bytes*/ None,
                                 dispatched_request,
-                                self.turn_timing
-                                    .clone()
-                                    .map(|timing| (timing, attempt_identity.clone())),
+                                payload_timing,
                                 logical_context_hash,
-                                self.logical_input_measurements.begin(),
+                                logical_input_measurements,
                                 permit,
                             ));
-                        let fallback_stable_context_manifest =
-                            prompt.stable_context_manifest.clone();
-                        let prompt_context_measurements = Arc::clone(&self.prompt_context_measurements);
-                        let turn_timing = self.turn_timing.clone();
-                        let generation = turn_timing
-                            .as_ref()
-                            .and_then(|timing| timing.current_model_attempt_metadata());
-                        let measurement_dispatch = measurement_dispatch
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take();
-                        let attempt_task_identity = attempt_identity;
-                        let attempt_task_clock = attempt_clock;
-                        let attempt_task_telemetry = request_session_telemetry.clone();
-                        let turn_id = responses_metadata.turn_id.clone();
-                        let attempt_task = tokio::spawn(async move {
-                        let mut measurement_task = measurement_task;
                         let PostDispatchRequestMeasurements {
                             mut measurements,
                             stable_context_manifest,
@@ -6857,24 +6864,12 @@ impl ModelClientSession {
                             generation,
                         ).diagnostics_only()
                     }.in_current_span());
-                        Some(ModelAttemptState::pending(
-                            essential,
-                            attempt_task,
-                            measurement_cancellation,
-                            self.turn_timing.clone(),
-                        ))
-                    } else {
-                        if let Some(timing) = self.turn_timing.as_ref() {
-                            timing.record_model_request_diagnostics_unavailable(
-                                &attempt_identity.sampling_request_id,
-                                &attempt_identity.physical_attempt_id,
-                            );
-                        }
-                        essential_attempt.take().map(|mut guard| {
-                            guard.turn_timing = self.turn_timing.clone();
-                            ModelAttemptState::Ready(Box::new(guard))
-                        })
-                    }
+                    Some(ModelAttemptState::pending(
+                        essential,
+                        attempt_task,
+                        measurement_cancellation,
+                        self.turn_timing.clone(),
+                    ))
                 }
                 _ => None,
             };
@@ -8442,6 +8437,21 @@ impl RequestTelemetry for ApiTelemetry {
                 observation.phase, (observation.started_at, observation.completed_at),
                 observation.wire_bytes, observation.provenance, observation.connection_id,
                 observation.connection_scoped, observation.outcome);
+        }
+    }
+
+    fn on_transport_observer_health(
+        &self,
+        attempt: u64,
+        health: &Arc<codex_http_client::TransportObserverHealth>,
+    ) {
+        if let Some(timing) = self.model_request.as_ref().and_then(|request| request.timing.as_ref())
+            && let Some(identity) = self.physical_transport_identity(attempt)
+        {
+            timing.record_transport_observer_health(
+                (&identity.sampling_request_id, &identity.physical_attempt_id),
+                Arc::clone(health),
+            );
         }
     }
 

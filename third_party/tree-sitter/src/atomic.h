@@ -5,9 +5,13 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#ifdef __TINYC__
+#if defined(__TINYC__) && !defined(_WIN32)
 
 static inline size_t atomic_load(const volatile size_t *p) {
+  return *p;
+}
+
+static inline uint32_t atomic_load_u32(const volatile uint32_t *p) {
   return *p;
 }
 
@@ -29,6 +33,10 @@ static inline size_t atomic_load(const volatile size_t *p) {
   return *p;
 }
 
+static inline uint32_t atomic_load_u32(const volatile uint32_t *p) {
+  return (uint32_t)InterlockedCompareExchange((volatile long *)p, 0, 0);
+}
+
 static inline uint32_t atomic_inc(volatile uint32_t *p) {
   return InterlockedIncrement((long volatile *)p);
 }
@@ -44,6 +52,14 @@ static inline size_t atomic_load(const volatile size_t *p) {
   return __atomic_load_n(p, __ATOMIC_RELAXED);
 #else
   return __sync_fetch_and_add((volatile size_t *)p, 0);
+#endif
+}
+
+static inline uint32_t atomic_load_u32(const volatile uint32_t *p) {
+#ifdef __ATOMIC_ACQUIRE
+  return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
+  return __sync_fetch_and_add((volatile uint32_t *)p, 0);
 #endif
 }
 

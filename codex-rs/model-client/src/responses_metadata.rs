@@ -81,6 +81,8 @@ pub struct CompactionTurnMetadata {
     implementation: CompactionImplementation,
     phase: CompactionPhase,
     strategy: CompactionStrategy,
+    #[serde(skip)]
+    retain_effort_updates: bool,
 }
 
 impl CompactionTurnMetadata {
@@ -96,7 +98,17 @@ impl CompactionTurnMetadata {
             implementation,
             phase,
             strategy: CompactionStrategy::Memento,
+            retain_effort_updates: matches!(implementation, CompactionImplementation::ResponsesCompactionV2),
         }
+    }
+
+    pub fn with_retained_effort_updates(mut self) -> Self {
+        self.retain_effort_updates = true;
+        self
+    }
+
+    pub(crate) fn retains_effort_updates(self) -> bool {
+        self.retain_effort_updates
     }
 
     pub fn trigger(self) -> CompactionTrigger {

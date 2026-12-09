@@ -395,6 +395,9 @@ impl ServiceRole for RoleClient {
         peer_info: Option<&Self::PeerInfo>,
         association: PeerRequestAssociation,
     ) -> Result<(), ErrorData> {
+        // Keep invalid compatibility sampling controls out of dispatch,
+        // including when the untagged request decoded as CustomRequest.
+        peer_request.validate_sampling_numbers()?;
         let restricted = matches!(
             peer_request,
             ServerRequest::CreateMessageRequest(_)
@@ -428,6 +431,12 @@ impl ServiceRole for RoleClient {
 
     async fn invalidate_response_cache(peer: &Peer<Self>, notification: &Self::PeerNot) {
         match notification {
+            #[cfg(feature = "transport-streamable-http-client")]
+            ServerNotification::CustomNotification(notification)
+                if notification.extensions.get::<crate::transport::streamable_http_client::StreamableHttpSessionReset>().is_some() =>
+            {
+                peer.clear_response_cache().await;
+            }
             ServerNotification::ResourceUpdatedNotification(notification) => {
                 peer.invalidate_resource_read_cache(&notification.params.uri)
                     .await;
@@ -1052,6 +1061,13 @@ where
     let ServerResult::InitializeResult(initialize_result) = response else {
         return Err(ClientInitializeError::ExpectedInitResult(Some(response)));
     };
+    let supported = service.supported_protocol_versions();
+    if !supported.contains(&initialize_result.protocol_version) {
+        return Err(ClientInitializeError::NoCompatibleProtocolVersion {
+            client_supported: supported.into_owned(),
+            server_supported: vec![initialize_result.protocol_version],
+        });
+    }
     // A server may answer `initialize` with a version that has no handshake
     // (e.g. a client pinned past `NO_INITIALIZE` talking to a server that
     // honors it). From there the lifecycle lives in per-request `_meta`, so the
@@ -1483,14 +1499,15 @@ impl Peer<RoleClient> {
 
     /// Discover the server's supported protocol versions and capabilities.
     ///
-    /// The high-level client currently exposes this peer only after initialization;
-    /// pre-initialization probing is planned as follow-up work.
+    /// This returns a discovery snapshot (possibly cached), not a new protocol
+    /// agreement. It does not change the negotiated version or update the active
+    /// peer's capability gates.
     pub async fn discover(&self, meta: RequestMetaObject) -> Result<DiscoverResult, ServiceError> {
         let cache_key = discover_cache_key();
         if let Some(ServerResult::DiscoverResult(result)) = self.cached_response(&cache_key).await {
             return Ok(result);
         }
-        let generation = self.capture_response_cache_generation().await;
+        let generation = self.capture_response_cache_generation(Some(&cache_key)).await;
         let mut request = DiscoverRequest::new(DiscoverRequestParams {});
         request.extensions.insert(meta);
         let result = self
@@ -1500,7 +1517,7 @@ impl Peer<RoleClient> {
             Ok(result) => result,
             Err(error) => {
                 if let Some(ServerResult::DiscoverResult(result)) = self
-                    .stale_cached_response_on_error(&cache_key, &error)
+                    .stale_cached_response_on_error(&cache_key, &error, &generation)
                     .await
                 {
                     return Ok(result);
@@ -1528,12 +1545,13 @@ impl Peer<RoleClient> {
         &self,
         logical_key: &str,
         error: &ServiceError,
+        generation: &CacheGeneration,
     ) -> Option<ServerResult> {
         if is_stale_fallback_eligible(error) {
             return self.stale_cached_response(logical_key).await;
         }
         if should_invalidate_cache_on_error(error) {
-            self.invalidate_cached_response(logical_key).await;
+            self.invalidate_cached_response(logical_key, generation).await;
         }
         None
     }
@@ -1779,7 +1797,7 @@ impl Peer<RoleClient> {
             return Ok(ReadResourceResponse::Complete(result));
         }
 
-        let generation = self.capture_response_cache_generation().await;
+        let generation = self.capture_response_cache_generation(cache_key.as_deref()).await;
         let result = self
             .send_request_cancel_on_drop(ClientRequest::ReadResourceRequest(ReadResourceRequest {
                 method: Default::default(),
@@ -1792,7 +1810,7 @@ impl Peer<RoleClient> {
             Err(error) => {
                 if let Some(key) = cache_key.as_deref()
                     && let Some(ServerResult::ReadResourceResult(result)) =
-                        self.stale_cached_response_on_error(key, &error).await
+                        self.stale_cached_response_on_error(key, &error, &generation).await
                 {
                     return Ok(ReadResourceResponse::Complete(result));
                 }
@@ -1861,7 +1879,7 @@ impl Peer<RoleClient> {
         {
             return Ok(result);
         }
-        let generation = self.capture_response_cache_generation().await;
+        let generation = self.capture_response_cache_generation(Some(&cache_key)).await;
         let uses_cursor = request_uses_cursor(&params);
         let result = self
             .send_request_cancel_on_drop(ClientRequest::ListPromptsRequest(ListPromptsRequest {
@@ -1878,7 +1896,7 @@ impl Peer<RoleClient> {
                     return Err(error);
                 }
                 if let Some(ServerResult::ListPromptsResult(result)) = self
-                    .stale_cached_response_on_error(&cache_key, &error)
+                    .stale_cached_response_on_error(&cache_key, &error, &generation)
                     .await
                 {
                     return Ok(result);
@@ -1912,7 +1930,7 @@ impl Peer<RoleClient> {
         {
             return Ok(result);
         }
-        let generation = self.capture_response_cache_generation().await;
+        let generation = self.capture_response_cache_generation(Some(&cache_key)).await;
         let uses_cursor = request_uses_cursor(&params);
         let result = self
             .send_request_cancel_on_drop(ClientRequest::ListResourcesRequest(
@@ -1932,7 +1950,7 @@ impl Peer<RoleClient> {
                     return Err(error);
                 }
                 if let Some(ServerResult::ListResourcesResult(result)) = self
-                    .stale_cached_response_on_error(&cache_key, &error)
+                    .stale_cached_response_on_error(&cache_key, &error, &generation)
                     .await
                 {
                     return Ok(result);
@@ -1966,7 +1984,7 @@ impl Peer<RoleClient> {
         {
             return Ok(result);
         }
-        let generation = self.capture_response_cache_generation().await;
+        let generation = self.capture_response_cache_generation(Some(&cache_key)).await;
         let uses_cursor = request_uses_cursor(&params);
         let result = self
             .send_request_cancel_on_drop(ClientRequest::ListResourceTemplatesRequest(
@@ -1986,7 +2004,7 @@ impl Peer<RoleClient> {
                     return Err(error);
                 }
                 if let Some(ServerResult::ListResourceTemplatesResult(result)) = self
-                    .stale_cached_response_on_error(&cache_key, &error)
+                    .stale_cached_response_on_error(&cache_key, &error, &generation)
                     .await
                 {
                     return Ok(result);
@@ -2029,7 +2047,7 @@ impl Peer<RoleClient> {
         {
             return Ok(result);
         }
-        let generation = self.capture_response_cache_generation().await;
+        let generation = self.capture_response_cache_generation(Some(&cache_key)).await;
         let uses_cursor = request_uses_cursor(&params);
         let result = self
             .send_request_cancel_on_drop(ClientRequest::ListToolsRequest(ListToolsRequest {
@@ -2046,7 +2064,7 @@ impl Peer<RoleClient> {
                     return Err(error);
                 }
                 if let Some(ServerResult::ListToolsResult(result)) = self
-                    .stale_cached_response_on_error(&cache_key, &error)
+                    .stale_cached_response_on_error(&cache_key, &error, &generation)
                     .await
                 {
                     return Ok(result);
@@ -2438,8 +2456,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`ServiceError::InputRequiredRoundsExceeded`] once `max_rounds`
-    /// `input_required` responses have been driven without receiving a final
+    /// Returns [`ServiceError::InputRequiredRoundsExceeded`] if the server still
+    /// requires input on the last of `max_rounds` request attempts instead of returning a final
     /// [`CallToolResult`]. Other transport, protocol, and local input-handler
     /// errors are propagated.
     pub async fn call_tool_with_mrtr_max_rounds(
@@ -2448,10 +2466,13 @@ where
         max_rounds: usize,
     ) -> Result<CallToolResult, ServiceError> {
         let mut state_only_rounds = 0usize;
-        for _round in 0..max_rounds {
+        for round in 0..max_rounds {
             match self.peer.call_tool_once(params.clone()).await? {
                 CallToolResponse::Complete(result) => return Ok(result),
                 CallToolResponse::InputRequired(result) => {
+                    if round + 1 == max_rounds {
+                        break;
+                    }
                     let (input_responses, request_state) = self
                         .prepare_input_required_retry(result, &mut state_only_rounds)
                         .await?;
@@ -2487,8 +2508,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`ServiceError::InputRequiredRoundsExceeded`] once `max_rounds`
-    /// `input_required` responses have been driven without receiving a final
+    /// Returns [`ServiceError::InputRequiredRoundsExceeded`] if the server still
+    /// requires input on the last of `max_rounds` request attempts instead of returning a final
     /// [`GetPromptResult`]. Other transport, protocol, and local input-handler
     /// errors are propagated.
     pub async fn get_prompt_with_mrtr_max_rounds(
@@ -2497,10 +2518,13 @@ where
         max_rounds: usize,
     ) -> Result<GetPromptResult, ServiceError> {
         let mut state_only_rounds = 0usize;
-        for _round in 0..max_rounds {
+        for round in 0..max_rounds {
             match self.peer.get_prompt_once(params.clone()).await? {
                 GetPromptResponse::Complete(result) => return Ok(result),
                 GetPromptResponse::InputRequired(result) => {
+                    if round + 1 == max_rounds {
+                        break;
+                    }
                     let (input_responses, request_state) = self
                         .prepare_input_required_retry(result, &mut state_only_rounds)
                         .await?;
@@ -2533,8 +2557,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`ServiceError::InputRequiredRoundsExceeded`] once `max_rounds`
-    /// `input_required` responses have been driven without receiving a final
+    /// Returns [`ServiceError::InputRequiredRoundsExceeded`] if the server still
+    /// requires input on the last of `max_rounds` request attempts instead of returning a final
     /// [`ReadResourceResult`]. Other transport, protocol, and local input-handler
     /// errors are propagated.
     pub async fn read_resource_with_mrtr_max_rounds(
@@ -2543,10 +2567,13 @@ where
         max_rounds: usize,
     ) -> Result<ReadResourceResult, ServiceError> {
         let mut state_only_rounds = 0usize;
-        for _round in 0..max_rounds {
+        for round in 0..max_rounds {
             match self.peer.read_resource_once(params.clone()).await? {
                 ReadResourceResponse::Complete(result) => return Ok(result),
                 ReadResourceResponse::InputRequired(result) => {
+                    if round + 1 == max_rounds {
+                        break;
+                    }
                     let (input_responses, request_state) = self
                         .prepare_input_required_retry(result, &mut state_only_rounds)
                         .await?;
@@ -2571,15 +2598,26 @@ where
             return Err(ServiceError::UnexpectedResponse);
         }
 
-        let responses = self
-            .fulfill_input_requests(result.input_requests.unwrap_or_default())
-            .await?;
-        if had_input_requests {
-            *state_only_rounds = 0;
-        } else {
-            Self::sleep_state_only_round(*state_only_rounds).await;
-            *state_only_rounds += 1;
-        }
+        let batch_ct = self.serve_loop_ct.child_token();
+        let _cancel_batch = batch_ct.clone().drop_guard();
+        let responses = tokio::select! {
+            biased;
+            _ = batch_ct.cancelled() => return Err(ServiceError::Cancelled {
+                reason: Some("MCP service stopped during a local input round".to_owned()),
+            }),
+            responses = async {
+                let responses = self
+                    .fulfill_input_requests(result.input_requests.unwrap_or_default(), &batch_ct)
+                    .await?;
+                if had_input_requests {
+                    *state_only_rounds = 0;
+                } else {
+                    Self::sleep_state_only_round(*state_only_rounds).await;
+                    *state_only_rounds += 1;
+                }
+                Ok::<_, ServiceError>(responses)
+            } => responses?,
+        };
 
         Ok((
             (!responses.is_empty()).then_some(responses),
@@ -2590,11 +2628,28 @@ where
     async fn fulfill_input_requests(
         &self,
         requests: crate::model::InputRequests,
+        batch_ct: &CancellationToken,
     ) -> Result<InputResponses, ServiceError> {
+        let count = requests.len();
+        if count == 0 {
+            return Ok(InputResponses::default());
+        }
+        let permit = u32::try_from(count)
+            .ok()
+            .and_then(|count| self.peer.handler_slots.try_acquire_many(count).ok());
+        let Some(_permit) = permit else {
+            tracing::warn!(count, "rejected MCP local input batch at handler capacity");
+            return Err(ServiceError::McpError(ErrorData::internal_error(
+                "Too many active MCP handlers for the local input batch",
+                None,
+            )));
+        };
         let responses = futures::future::try_join_all(
             requests
                 .into_iter()
-                .map(|(key, request)| self.fulfill_input_request(key, request)),
+                .map(|(key, request)| {
+                    self.fulfill_input_request(key, request, batch_ct.child_token())
+                }),
         )
         .await?;
         Ok(responses.into_iter().collect())
@@ -2604,11 +2659,15 @@ where
         &self,
         key: String,
         request: InputRequest,
+        ct: CancellationToken,
     ) -> Result<(String, serde_json::Value), ServiceError> {
         let response = match request {
             InputRequest::CreateMessage(request) => {
                 let mut request = ServerRequest::CreateMessageRequest(request);
-                let context = self.input_request_context(&key, &mut request);
+                request
+                    .validate_sampling_numbers()
+                    .map_err(ServiceError::McpError)?;
+                let context = self.input_request_context(&key, &mut request, ct);
                 match self
                     .service
                     .handle_request(request, context)
@@ -2623,7 +2682,7 @@ where
             }
             InputRequest::Elicitation(request) => {
                 let mut request = ServerRequest::ElicitRequest(request);
-                let context = self.input_request_context(&key, &mut request);
+                let context = self.input_request_context(&key, &mut request, ct);
                 match self
                     .service
                     .handle_request(request, context)
@@ -2638,7 +2697,7 @@ where
             }
             InputRequest::ListRoots(request) => {
                 let mut request = ServerRequest::ListRootsRequest(request);
-                let context = self.input_request_context(&key, &mut request);
+                let context = self.input_request_context(&key, &mut request, ct);
                 match self
                     .service
                     .handle_request(request, context)
@@ -2655,7 +2714,12 @@ where
         Ok((key, response))
     }
 
-    fn input_request_context<T>(&self, key: &str, request: &mut T) -> RequestContext<RoleClient>
+    fn input_request_context<T>(
+        &self,
+        key: &str,
+        request: &mut T,
+        ct: CancellationToken,
+    ) -> RequestContext<RoleClient>
     where
         T: GetMeta<Metadata = crate::model::RequestMetaObject> + GetExtensions,
     {
@@ -2664,7 +2728,7 @@ where
         std::mem::swap(&mut meta, request.get_meta_mut());
         std::mem::swap(&mut extensions, request.extensions_mut());
         RequestContext {
-            ct: tokio_util::sync::CancellationToken::new(),
+            ct,
             id: NumberOrString::String(Arc::from(key)),
             peer: self.peer.clone(),
             meta,

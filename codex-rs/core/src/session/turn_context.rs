@@ -1341,10 +1341,13 @@ impl Session {
     pub(crate) async fn record_reasoning_effort_override(
         &self,
         turn: &TurnContext,
-    ) -> std::io::Result<()> {
-        // From here the turn's requests are built from its effort.
+    ) -> CodexResult<()> {
+        // From here the turn's requests are built from its effort. Validate the
+        // selected value, not just the pinned wire baseline, before persisting it.
         turn.late_reasoning_effort.close();
         let selected = turn.request_reasoning_effort();
+        crate::client::validate_request_effort_for_model(&turn.model_info, selected.as_ref())
+            .map_err(CodexErr::InvalidRequest)?;
         let Some(selected) = selected.filter(|effort| {
             Self::supports_effort_updates(turn)
                 && !matches!(effort, ReasoningEffortConfig::Custom(_))
@@ -1423,6 +1426,15 @@ impl Session {
         &self,
         turn: &TurnContext,
     ) -> Option<ReasoningEffortConfig> {
+        self.pinned_request_reasoning_effort(turn)
+            .await
+            .or_else(|| turn.request_reasoning_effort())
+    }
+
+    async fn pinned_request_reasoning_effort(
+        &self,
+        turn: &TurnContext,
+    ) -> Option<ReasoningEffortConfig> {
         if Self::supports_effort_updates(turn)
             && let state = self.state.lock().await
             && let Some((model, version, baseline, _)) = &state.reasoning_effort_pin
@@ -1433,20 +1445,27 @@ impl Session {
         {
             return Some(baseline.clone());
         }
-        turn.request_reasoning_effort()
+        None
     }
 
-    /// Compaction's request-level effort: the sampling baseline, except that a
-    /// custom selected effort is sent alone (the request builder then drops
-    /// positional updates), as sampling does after clearing the pin.
-    pub(crate) async fn compaction_request_reasoning_effort(
+    /// Snapshot (selected effort, request-level effort) once for a compaction
+    /// attempt. A regular turn can still receive an effort change before its
+    /// first sample, but that must not change an already prepared compaction.
+    pub(crate) async fn compaction_reasoning_efforts(
         &self,
         turn: &TurnContext,
-    ) -> Option<ReasoningEffortConfig> {
-        match turn.request_reasoning_effort() {
-            custom @ Some(ReasoningEffortConfig::Custom(_)) => custom,
-            _ => self.request_reasoning_effort(turn).await,
-        }
+    ) -> (Option<ReasoningEffortConfig>, Option<ReasoningEffortConfig>) {
+        let selected = turn.request_reasoning_effort();
+        // A custom wire effort suppresses positional updates, as sampling does
+        // after clearing the pin. Presets can reuse the sampling baseline.
+        let request_effort = if matches!(selected.as_ref(), Some(ReasoningEffortConfig::Custom(_))) {
+            selected.clone()
+        } else {
+            self.pinned_request_reasoning_effort(turn)
+                .await
+                .or_else(|| selected.clone())
+        };
+        (selected, request_effort)
     }
 
     /// Compaction can run before sampling records the selected effort
@@ -1456,9 +1475,10 @@ impl Session {
     pub(crate) fn compaction_reasoning_effort_update(
         turn: &TurnContext,
         input: &[ResponseItem],
+        selected: Option<&ReasoningEffortConfig>,
         request_effort: Option<&ReasoningEffortConfig>,
     ) -> Option<ResponseItem> {
-        let selected = turn.request_reasoning_effort().filter(|effort| {
+        let selected = selected.filter(|effort| {
             Self::supports_effort_updates(turn)
                 && !matches!(effort, ReasoningEffortConfig::Custom(_))
         })?;
@@ -1470,11 +1490,13 @@ impl Session {
                 _ => None,
             })
             .or(request_effort);
-        if effective == Some(&selected) {
+        if effective == Some(selected) {
             return None;
         }
         Some(ResponseItem::ConfigurationUpdate {
-            reasoning: codex_protocol::models::ConfigurationReasoning { effort: selected },
+            reasoning: codex_protocol::models::ConfigurationReasoning {
+                effort: selected.clone(),
+            },
         })
     }
 

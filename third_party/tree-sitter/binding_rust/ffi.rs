@@ -155,7 +155,25 @@ impl Query {
     /// Consumes the [`Query`], returning a raw pointer to the underlying C structure.
     #[must_use]
     pub fn into_raw(self) -> *mut TSQuery {
-        ManuallyDrop::new(self).ptr.as_ptr()
+        let mut query = ManuallyDrop::new(self);
+        // Suppress Query::drop (which deletes the C pointer), not the drops of
+        // the Rust metadata. List every field so future additions are handled.
+        let Self {
+            ptr,
+            capture_names,
+            capture_quantifiers,
+            text_predicates,
+            property_settings,
+            property_predicates,
+            general_predicates,
+        } = &mut *query;
+        drop(core::mem::take(capture_names));
+        drop(core::mem::take(capture_quantifiers));
+        drop(core::mem::take(text_predicates));
+        drop(core::mem::take(property_settings));
+        drop(core::mem::take(property_predicates));
+        drop(core::mem::take(general_predicates));
+        ptr.as_ptr()
     }
 }
 

@@ -62,7 +62,7 @@ pub(super) async fn initialize<F, Fut>(
     store: LocalThreadStore,
     thread_id: ThreadId,
     start: F,
-) -> ThreadStoreResult<()>
+) -> ThreadStoreResult<Option<Arc<Vec<RolloutItem>>>>
 where
     F: FnOnce(LocalThreadStore) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ThreadStoreResult<StartedRecorder>> + Send + 'static,
@@ -92,22 +92,22 @@ where
             super::projection::initialize_deferred(
                 &projection,
                 store.config.codex_home.clone(),
-                history,
+                history.clone(),
             )
             .await?;
             store.insert_live_recorder(thread_id, recorder, history_mode).await?;
-            Ok::<_, ThreadStoreError>(guard)
+            Ok::<_, ThreadStoreError>((guard, history))
         }
         .await;
         // Failed send drops the guard too; a detached successful worker cannot
         // leave a registered writer without an initialization owner.
         let _ = send.send(result);
     });
-    let mut guard = receive.await.map_err(|error| ThreadStoreError::Internal {
+    let (mut guard, history) = receive.await.map_err(|error| ThreadStoreError::Internal {
         message: format!("recorder initialization failed: {error}"),
     })??;
     guard.recorder.take();
-    Ok(())
+    Ok(history)
 }
 
 #[expect(

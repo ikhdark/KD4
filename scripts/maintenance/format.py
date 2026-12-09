@@ -36,6 +36,7 @@ PRETTIER_TARGETS = (
     "pnpm-workspace.yaml",
     "sdk/typescript/**/*.ts",
 )
+OUTPUT_PREVIEW_BYTES = 4096
 FORMATTER_NAMES = (
     "just",
     "rust",
@@ -218,15 +219,19 @@ def run_formatter_group(group: FormatterGroup) -> FormatterResult:
             except BaseException:
                 print(f"Full formatter log: {log_path}", file=sys.stderr)
                 raise
-        if process.output_truncated:
-            output.append("[output truncated; retaining final 65536 bytes]\n")
+        preview = process.stdout
+        preview_bytes = preview.encode("utf-8")
+        if process.output_truncated or len(preview_bytes) > OUTPUT_PREVIEW_BYTES:
+            output.append(f"[output preview: final {OUTPUT_PREVIEW_BYTES} bytes at most]\n")
             output.append(f"Full formatter log: {log_path}\n")
+            # Discard a partial leading UTF-8 sequence after applying the byte cap.
+            preview = preview_bytes[-OUTPUT_PREVIEW_BYTES:].decode("utf-8", errors="ignore")
         else:
             log_path.unlink()
         if process.status not in {"passed", "failed"}:
             output.append(f"[{process.status}]\n")
-        output.append(process.stdout)
-        if process.stdout and not process.stdout.endswith("\n"):
+        output.append(preview)
+        if preview and not preview.endswith("\n"):
             output.append("\n")
         if process.returncode != 0:
             if process.returncode == 1 and command.continue_on_changes:

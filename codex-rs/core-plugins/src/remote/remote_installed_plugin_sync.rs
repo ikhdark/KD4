@@ -17,6 +17,7 @@ use crate::store::PLUGINS_CACHE_DIR;
 use crate::store::PluginStore;
 use crate::store::PluginStoreError;
 use crate::store::is_reserved_plugin_cache_entry;
+use crate::store::plugin_cache_entry_from_transaction_record;
 use codex_login::CodexAuth;
 use codex_plugin::PluginId;
 use codex_protocol::auth::AuthMode;
@@ -1084,17 +1085,24 @@ fn retire_stale_remote_plugin_caches(
                     file_name
                 )
             })?;
-            // A mutation guard names only its plugin; the store stages the
-            // transaction in a reserved sibling that may own a previous version.
-            if is_reserved_plugin_cache_entry(&plugin_name)
-                || installed_plugin_names.is_some_and(|names|
-                    names.contains(installed_cache_entry_name(&plugin_name).as_ref())
-                )
-            {
+            // A crashed replacement can leave only its record and private
+            // backup. Reconcile the same logical entry even without a public
+            // directory, or a later read could restore it after retirement.
+            let plugin_name =
+                if let Some(name) = plugin_cache_entry_from_transaction_record(&plugin_name) {
+                    name.to_string()
+                } else if is_reserved_plugin_cache_entry(&plugin_name) {
+                    continue;
+                } else {
+                    plugin_name
+                };
+            if installed_plugin_names.is_some_and(|names|
+                names.contains(installed_cache_entry_name(&plugin_name).as_ref())
+            ) {
                 continue;
             }
 
-            let cache_path = entry.path();
+            let cache_path = marketplace_root.join(&plugin_name);
             let _entry_lock = match crate::store::try_lock_plugin_cache_entry(&cache_path) {
                 Ok(lock) => lock,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -1105,12 +1113,6 @@ fn retire_stale_remote_plugin_caches(
                     ));
                 }
             };
-            let retired = tempfile::Builder::new()
-                .prefix(".plugin-stale-")
-                .tempdir_in(&marketplace_root)
-                .map_err(|err| {
-                    format!("failed to stage stale remote plugin cache removal: {err}")
-                })?;
             let key = RemotePluginCacheMutationKey {
                 marketplace_name: marketplace_name.to_string(),
                 plugin_name: plugin_name.clone(),
@@ -1131,6 +1133,12 @@ fn retire_stale_remote_plugin_caches(
             })? {
                 continue;
             }
+            let retired = tempfile::Builder::new()
+                .prefix(".plugin-stale-")
+                .tempdir_in(&marketplace_root)
+                .map_err(|err| {
+                    format!("failed to stage stale remote plugin cache removal: {err}")
+                })?;
             fs::rename(&cache_path, retired.path().join("stale-plugin-root")).map_err(|err| {
                 format!(
                     "failed to retire stale remote plugin cache entry {}: {err}",

@@ -132,8 +132,9 @@ async fn current_dynamic_tool_exposure_identity(
 }
 
 /// Resolve worker tool advertisement from the existing assignment lookup.
-/// Unbound or read-only workers do not advertise apply_patch, but the runtime
-/// still reaches typed authorization. Missing metadata never opts into a smaller catalog.
+/// Advertise apply_patch only with positive worker write authorization, but
+/// retain the runtime for stale calls to reach typed authorization. Only a
+/// confirmed scoped read-only assignment opts into its smaller read catalog.
 async fn worker_tool_exposure(sess: &Session, step_context: &StepContext) -> (bool, bool) {
     let turn = step_context.turn.as_ref();
     if !matches!(
@@ -159,7 +160,14 @@ async fn worker_tool_exposure(sess: &Session, step_context: &StepContext) -> (bo
                 && !authorization.assignment.read_scope.is_empty();
             (patch_exposed, scoped_read_only_assignment)
         }
-        Err(_) => (true, false),
+        Err(error) => {
+            trace!(
+                assignment_id = %binding.assignment_id,
+                %error,
+                "worker write authorization unavailable; withholding apply_patch advertisement"
+            );
+            (false, false)
+        }
     }
 }
 

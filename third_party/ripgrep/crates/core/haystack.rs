@@ -66,11 +66,11 @@ impl HaystackBuilder {
         // We got nothing. Emit a debug message, but only if this isn't a
         // directory. Otherwise, emitting messages for directories is just
         // noisy.
-        if !hay.is_dir() {
+        if log::log_enabled!(log::Level::Debug) && !hay.is_dir() {
             log::debug!(
                 "ignoring {}: failed to pass haystack filter: \
                  file type: {:?}, metadata: {:?}",
-                hay.dent.path().display(),
+                crate::messages::stderr_path(hay.dent.path()).display(),
                 hay.dent.file_type(),
                 hay.dent.metadata()
             );

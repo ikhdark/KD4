@@ -621,9 +621,12 @@ def reserve_cargo_lane(
                     lane_lock=lane_lock, slot_names=slot_names,
                 )
         finally:
+            if waits.phase is not None:
+                waits.record["openPhaseMs"] = (time.monotonic() - waits.phase_started) * 1000
             if queue_ticket is not None:
                 with _retain_cleanup_failure("Cargo lane queue ticket removal"):
                     queue_ticket.remove()
+        waits.record.pop("openPhaseMs", None)
         waits.enter("reserved")
         assert active_handle is not None and target_dir is not None and resolved_lane is not None
         stamp = target_dir / LANE_LAST_USED_STAMP

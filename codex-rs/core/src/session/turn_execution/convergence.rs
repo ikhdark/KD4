@@ -455,8 +455,11 @@ impl TurnExecutionControl {
         for (start, end) in ranges {
             delivered.insert_range(start, end);
         }
-        let mut current = self.delivered_coverage.remove(&key).unwrap_or_default();
+        let previous = self.delivered_coverage.remove(&key);
+        let mut current_changed = previous.is_none();
+        let mut current = previous.unwrap_or_default();
         let before_generation = current.generation;
+        let mut fingerprint_changed = false;
         if source == "artifact"
             && let Some(sources) = self.artifact_source_coverage.get_mut(&key)
         {
@@ -465,20 +468,26 @@ impl TurnExecutionControl {
                     // Import changes by other readers, but never rescan unchanged
                     // history merely because another recovery page arrived.
                     if *imported != coverage.generation || *imported == u64::MAX {
-                        current.merge(coverage);
+                        current_changed |= current.merge(coverage);
                     }
                     // Exact retained bytes update coverage, not source freshness.
-                    coverage.merge(&delivered);
+                    fingerprint_changed |= coverage.merge(&delivered);
                     *imported = coverage.generation;
                 }
             }
         }
         let novel = current.merge(&delivered);
+        current_changed |= novel;
+        fingerprint_changed |= current_changed && !self.artifact_source_coverage.contains_key(&key);
         if source == "read_file"
             && let Some(id) = artifact_id
         {
             let artifact_key =
                 value_evidence_identity(&serde_json::json!(["artifact", id, sha256]))?;
+            // An existing standalone artifact ceases to be fingerprinted when
+            // it becomes an alias for the first time.
+            fingerprint_changed |= self.delivered_coverage.contains_key(&artifact_key)
+                && !self.artifact_source_coverage.contains_key(&artifact_key);
             let imports = self.artifact_source_coverage.entry(artifact_key.clone()).or_default();
             let artifact = self.delivered_coverage.entry(artifact_key).or_default();
             if imports.get(&key) == Some(&before_generation) && before_generation < u64::MAX {
@@ -488,8 +497,10 @@ impl TurnExecutionControl {
             }
             imports.insert(key.clone(), current.generation);
         }
-        // Coverage fingerprints deliberately exclude the import generations.
-        self.evidence_fingerprint.take();
+        // Coverage fingerprints deliberately exclude alias-only observations and import generations.
+        if fingerprint_changed {
+            self.evidence_fingerprint.take();
+        }
         self.delivered_coverage.insert(key, current);
         Some(novel)
     }

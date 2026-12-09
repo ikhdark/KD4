@@ -83,6 +83,7 @@ use codex_protocol::items::ContextCompactionItem;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::CompactedItem;
 use codex_protocol::protocol::CompactionMode;
 use codex_protocol::protocol::CompactionOperation;
@@ -565,9 +566,33 @@ async fn run_compact_task_inner_impl(
                     text: COMPACTION_BASE_INSTRUCTIONS.trim().to_string(),
                     text_elements: Vec::new(),
                 });
-                let initial_input_for_turn: ResponseInputItem = ResponseInputItem::from(input);
+                // Share the sampling request baseline and select the effective
+                // effort positionally. Keep the update request-local and ahead
+                // of the summary instruction in both local projections.
+                let use_continuation = turn_context.config.compact_prompt.is_none();
+                let (selected_effort, request_effort) = if use_continuation {
+                    sess.compaction_reasoning_efforts(&turn_context).await
+                } else {
+                    let effort = turn_context.request_reasoning_effort();
+                    (effort.clone(), effort)
+                };
+                crate::client::validate_request_effort_for_model(
+                    &turn_context.model_info,
+                    selected_effort.as_ref(),
+                ).map_err(CodexErr::InvalidRequest)?;
+                let effort_update = if use_continuation {
+                    Session::compaction_reasoning_effort_update(
+                        &turn_context,
+                        history.raw_items(),
+                        selected_effort.as_ref(),
+                        request_effort.as_ref(),
+                    )
+                } else {
+                    None
+                };
+                let initial_input_for_turn = ResponseItem::from(ResponseInputItem::from(input));
                 history.record_items(
-                    &[initial_input_for_turn.into()],
+                    effort_update.iter().chain([&initial_input_for_turn]),
                     turn_context.model_info.truncation_policy.into(),
                 );
 
@@ -606,6 +631,11 @@ async fn run_compact_task_inner_impl(
                     None => owned_client_session.insert(sess.services.model_client.new_session()),
                 };
                 let window_id = sess.current_window_id().await;
+                let compaction_metadata = if use_continuation {
+                    compaction_metadata.with_retained_effort_updates()
+                } else {
+                    compaction_metadata
+                };
                 let responses_metadata = turn_context.turn_metadata_state.to_responses_metadata(
                     sess.installation_id.clone(),
                     window_id,
@@ -637,6 +667,7 @@ async fn run_compact_task_inner_impl(
                 let fit_capture = std::env::var_os("CODEX_KDR_LOCAL_COMPACTION_FIT_CAPTURE").is_some();
                 let unformatted_budget = fit_capture.then(|| prompt.budget_tokens_for_input(&prompt.input));
                 let mut pin_source = Some(history);
+                let mut checkpoint_pins_applied = false;
                 if prompt.output_schema.is_some() {
                     let mut input = prompt.input.to_vec();
                     input.push(ResponseItem::from(ResponseInputItem::from(vec![UserInput::Text {
@@ -654,11 +685,13 @@ async fn run_compact_task_inner_impl(
                     // Check the prepared request, including format and repair
                     // instructions, before starting another provider attempt.
                     let window = turn_context.model_context_window();
+                    let mut initial_admission = None;
                     let mut admission = None;
                     if let Some(limit) = window {
                         let mut estimates = crate::session::turn::prompt_token_estimates(
                             sess.as_ref(), turn_context.as_ref(), &prompt,
                         ).await;
+                        initial_admission = Some(estimates);
                         // Keep exact inputs when they fit. Otherwise try recovery
                         // pins, which preserve access to the exact archived outputs.
                         if estimates.calibrated_tokens >= limit
@@ -674,6 +707,7 @@ async fn run_compact_task_inner_impl(
                             pinned_input.extend(prompt.input.iter().skip(source_input_len).cloned());
                             if pinned_input.as_slice() != prompt.input.as_ref() {
                                 prompt.input = pinned_input.into();
+                                checkpoint_pins_applied = true;
                                 estimates = crate::session::turn::prompt_token_estimates(
                                     sess.as_ref(), turn_context.as_ref(), &prompt,
                                 ).await;
@@ -683,6 +717,21 @@ async fn run_compact_task_inner_impl(
                     }
                     let refused = admission.as_ref().zip(window)
                         .is_some_and(|(estimates, window)| estimates.calibrated_tokens >= window);
+                    tracing::info!(
+                        event.name = "codex.compaction.fit_decision",
+                        implementation = "local",
+                        thread_id = %sess.thread_id,
+                        turn_id = %turn_context.sub_id,
+                        context_window = ?window,
+                        initial_local_tokens = ?initial_admission.map(|estimates| estimates.local_tokens),
+                        initial_calibrated_tokens = ?initial_admission.map(|estimates| estimates.calibrated_tokens),
+                        final_local_tokens = ?admission.map(|estimates| estimates.local_tokens),
+                        final_calibrated_tokens = ?admission.map(|estimates| estimates.calibrated_tokens),
+                        checkpoint_pins_applied,
+                        repair = retried_invalid_summary,
+                        decision = if refused { "refused" } else if window.is_some() { "fit" } else { "unchecked" },
+                        "local compaction request fit evaluated"
+                    );
                     if fit_capture {
                         tracing::info!(
                             unformatted_budget = ?unformatted_budget,
@@ -708,6 +757,7 @@ async fn run_compact_task_inner_impl(
                         &mut *client_session,
                         &responses_metadata,
                         &prompt,
+                        request_effort.as_ref(),
                         cancellation_token,
                     )
                     .await;
@@ -977,6 +1027,7 @@ async fn drain_to_completed(
     client_session: &mut ModelClientSession,
     responses_metadata: &CodexResponsesMetadata,
     prompt: &Prompt,
+    request_effort: Option<&ReasoningEffort>,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<LocalCompactionOutput> {
     client_session.set_turn_timing(Arc::clone(&turn_context.turn_timing_state));
@@ -990,7 +1041,7 @@ async fn drain_to_completed(
             prompt,
             &turn_context.model_info,
             &turn_context.session_telemetry,
-            turn_context.request_reasoning_effort(),
+            request_effort.cloned(),
             codex_protocol::config_types::ReasoningSummary::None,
             service_tier,
             responses_metadata,

@@ -495,9 +495,17 @@ bool ts_lexer_set_included_ranges(
     }
   }
 
+  if (count > SIZE_MAX / sizeof(TSRange)) return false;
   size_t size = count * sizeof(TSRange);
-  self->included_ranges = ts_realloc(self->included_ranges, size);
-  memcpy(self->included_ranges, ranges, size);
+  if (count == self->included_range_count) {
+    memmove(self->included_ranges, ranges, size);
+  } else {
+    // The input may be a subset of the currently owned ranges.
+    TSRange *copy = ts_malloc(size);
+    memcpy(copy, ranges, size);
+    ts_free(self->included_ranges);
+    self->included_ranges = copy;
+  }
   self->included_range_count = count;
   ts_lexer_goto(self, self->current_position);
   return true;

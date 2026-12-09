@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -68,8 +70,14 @@ use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
 use codex_protocol::request_user_input::RequestUserInputQuestionOption;
 use codex_protocol::request_user_input::RequestUserInputResponse;
+use codex_protocol::tool_failure::ToolDispatchState;
+use codex_protocol::tool_failure::ToolExecutionState;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use codex_rmcp_client::ElicitationAction;
 use codex_rmcp_client::ElicitationResponse;
+use codex_rmcp_client::is_timeout_error;
+use codex_rmcp_client::is_transport_failure;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
@@ -124,6 +132,10 @@ pub(crate) async fn handle_mcp_tool_call(
     let manager = step_context.mcp.manager();
     let sampled_server = tool_info.server_name.clone();
     let sampled_tool_name = tool_info.tool.name.to_string();
+    let owner_call_id = format!("{}/{call_id}", turn_context.sub_id);
+    let failure_receipt = |failure: McpFailure| {
+        failure.into_tool_failure(&owner_call_id, &sampled_server, &sampled_tool_name)
+    };
     // Dispatch already parsed and validated the exact post-hook argument object.
     let arguments_value = Some(arguments);
     if cancellation_token.is_cancelled() {
@@ -131,6 +143,10 @@ pub(crate) async fn handle_mcp_tool_call(
             result: CallToolResult::from_error_text(
                 MCP_TOOL_CALL_NOT_DISPATCHED_MESSAGE.to_string(),
             ),
+            failure: Some(failure_receipt(McpFailure::not_admitted(
+                ToolFailureCode::Cancelled,
+                "cancelled_before_dispatch",
+            ))),
             tool_input: arguments_value
                 .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
         };
@@ -166,6 +182,10 @@ pub(crate) async fn handle_mcp_tool_call(
         );
         return HandledMcpToolCall {
             result: CallToolResult::from_result(result),
+            failure: Some(failure_receipt(McpFailure::not_admitted(
+                ToolFailureCode::StaleInput,
+                "catalog_unavailable",
+            ))),
             tool_input: arguments_value
                 .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
         };
@@ -180,6 +200,10 @@ pub(crate) async fn handle_mcp_tool_call(
                 result: CallToolResult::from_error_text(
                     MCP_TOOL_CALL_NOT_DISPATCHED_MESSAGE.to_string(),
                 ),
+                failure: Some(failure_receipt(McpFailure::not_admitted(
+                    ToolFailureCode::Cancelled,
+                    "cancelled_before_dispatch",
+                ))),
                 tool_input: arguments_value
                     .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
             };
@@ -217,6 +241,10 @@ pub(crate) async fn handle_mcp_tool_call(
         );
         return HandledMcpToolCall {
             result: CallToolResult::from_result(result),
+            failure: Some(failure_receipt(McpFailure::not_admitted(
+                ToolFailureCode::StaleInput,
+                "catalog_contract_changed",
+            ))),
             tool_input: invocation.arguments
                 .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
         };
@@ -250,6 +278,10 @@ pub(crate) async fn handle_mcp_tool_call(
                 );
                 return HandledMcpToolCall {
                     result: CallToolResult::from_result(result),
+                    failure: Some(failure_receipt(McpFailure::not_admitted(
+                        ToolFailureCode::PermissionDenied,
+                        "app_policy_evaluation",
+                    ))),
                     tool_input: invocation.arguments
                         .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
                 };
@@ -292,6 +324,10 @@ pub(crate) async fn handle_mcp_tool_call(
         );
         return HandledMcpToolCall {
             result: CallToolResult::from_result(result),
+            failure: Some(failure_receipt(McpFailure::not_admitted(
+                ToolFailureCode::PermissionDenied,
+                "app_policy_disabled",
+            ))),
             tool_input: invocation.arguments
                 .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
         };
@@ -308,7 +344,7 @@ pub(crate) async fn handle_mcp_tool_call(
     let fallback_tool_input = || {
         invocation.arguments.clone().unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()))
     };
-    let dispatched = std::sync::atomic::AtomicBool::new(false);
+    let observation = McpDispatchObservation::default();
     let operation = async {
         let approval_mode = if server == CODEX_APPS_MCP_SERVER_NAME {
             app_tool_policy.approval
@@ -335,12 +371,17 @@ pub(crate) async fn handle_mcp_tool_call(
                     return McpToolCallOutcome::skipped(
                         message.unwrap_or_else(|| "user rejected MCP tool call".to_string()),
                         fallback_tool_input(),
+                        McpFailure::not_admitted(
+                            ToolFailureCode::PermissionDenied,
+                            "approval_declined",
+                        ),
                     );
                 }
                 McpToolApprovalDecision::Cancel => {
                     return McpToolCallOutcome::skipped(
                         "user cancelled MCP tool call".to_string(),
                         fallback_tool_input(),
+                        McpFailure::not_admitted(ToolFailureCode::Cancelled, "approval_cancelled"),
                     );
                 }
             }
@@ -353,7 +394,7 @@ pub(crate) async fn handle_mcp_tool_call(
             &invocation,
             &live_tool_info,
             metadata.as_ref(),
-            &dispatched,
+            &observation,
         )
         .await
     };
@@ -364,7 +405,8 @@ pub(crate) async fn handle_mcp_tool_call(
             _ = cancellation_token.cancelled() => McpToolCallOutcome::cancelled(
                 fallback_tool_input(),
                 lifecycle_started.elapsed(),
-                dispatched.load(std::sync::atomic::Ordering::Acquire),
+                observation.attempted.load(Ordering::Acquire),
+                observation.file_staging_possible.load(Ordering::Acquire),
             ),
             outcome = &mut operation => outcome,
         }
@@ -406,6 +448,7 @@ pub(crate) async fn handle_mcp_tool_call(
     HandledMcpToolCall {
         result: CallToolResult::from_result(outcome.result),
         tool_input: outcome.tool_input,
+        failure: outcome.failure.map(failure_receipt),
     }
 }
 
@@ -427,10 +470,98 @@ fn live_mcp_hook_tool_name(tool_info: &ToolInfo) -> HookToolName {
 pub(crate) struct HandledMcpToolCall {
     pub(crate) result: CallToolResult,
     pub(crate) tool_input: JsonValue,
+    pub(crate) failure: Option<ToolFailure>,
+}
+
+#[derive(Default)]
+struct McpDispatchObservation {
+    attempted: AtomicBool,
+    file_staging_possible: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+enum McpFailureState {
+    NotAdmitted { file_staging_possible: bool },
+    DispatchAttempted,
+    ResponseReceived,
+}
+
+#[derive(Clone, Copy)]
+struct McpFailure {
+    code: ToolFailureCode,
+    phase: &'static str,
+    state: McpFailureState,
+}
+
+impl McpFailure {
+    fn not_admitted(code: ToolFailureCode, phase: &'static str) -> Self {
+        Self::before_dispatch(code, phase, false)
+    }
+
+    fn before_dispatch(
+        code: ToolFailureCode,
+        phase: &'static str,
+        file_staging_possible: bool,
+    ) -> Self {
+        Self {
+            code,
+            phase,
+            state: McpFailureState::NotAdmitted { file_staging_possible },
+        }
+    }
+
+    fn into_tool_failure(self, owner_call_id: &str, server: &str, tool: &str) -> ToolFailure {
+        let (mut failure, dispatch) = match self.state {
+            McpFailureState::NotAdmitted { file_staging_possible } => {
+                let mut failure = if file_staging_possible {
+                    ToolFailure::new(
+                        self.code,
+                        "MCP tools/call was not dispatched; uploaded-file cleanup is not established.",
+                    )
+                } else {
+                    ToolFailure::no_effects(self.code, "MCP tools/call was not dispatched.")
+                };
+                failure.execution_state = ToolExecutionState::NotStarted;
+                failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
+                (failure, "not_admitted")
+            }
+            McpFailureState::DispatchAttempted => (
+                ToolFailure::new(
+                    self.code,
+                    "MCP dispatch was attempted; remote completion and effects are unknown.",
+                ),
+                "dispatch_attempted",
+            ),
+            McpFailureState::ResponseReceived => (
+                ToolFailure::new(
+                    self.code,
+                    "MCP responded, but the failure does not establish remote effects.",
+                )
+                .with_completed_execution(),
+                "response_received",
+            ),
+        };
+        if failure.effects == codex_protocol::tool_failure::ToolEffectsState::Unknown {
+            failure.safe_next_actions = vec![
+                "Check the originating MCP operation and reconcile external state before retrying. Do not automatically replay it.".into(),
+            ];
+        }
+        // This identity is for reconciliation; the adapter has no remote
+        // status/recovery tool it can authorize or advertise here.
+        failure.details = Some(serde_json::json!({
+            "owner_call_id": owner_call_id,
+            "server": server,
+            "tool": tool,
+            "dispatch": dispatch,
+            "phase": self.phase,
+        }));
+        failure
+    }
 }
 
 struct McpToolCallOutcome {
     result: Result<CallToolResult, String>,
+    failure: Option<McpFailure>,
     tool_input: JsonValue,
     duration: Duration,
     metric_duration: Option<Duration>,
@@ -438,9 +569,10 @@ struct McpToolCallOutcome {
 }
 
 impl McpToolCallOutcome {
-    fn skipped(message: String, tool_input: JsonValue) -> Self {
+    fn skipped(message: String, tool_input: JsonValue, failure: McpFailure) -> Self {
         Self {
             result: Err(message),
+            failure: Some(failure),
             tool_input,
             duration: Duration::ZERO,
             metric_duration: None,
@@ -448,7 +580,25 @@ impl McpToolCallOutcome {
         }
     }
 
-    fn cancelled(tool_input: JsonValue, duration: Duration, dispatched: bool) -> Self {
+    fn cancelled(
+        tool_input: JsonValue,
+        duration: Duration,
+        dispatched: bool,
+        file_staging_possible: bool,
+    ) -> Self {
+        let failure = if dispatched {
+            McpFailure {
+                code: ToolFailureCode::Cancelled,
+                phase: "cancelled_after_dispatch_attempt",
+                state: McpFailureState::DispatchAttempted,
+            }
+        } else {
+            McpFailure::before_dispatch(
+                ToolFailureCode::Cancelled,
+                "cancelled_before_dispatch",
+                file_staging_possible,
+            )
+        };
         Self {
             result: Err(if dispatched {
                 MCP_TOOL_CALL_CANCELLED_MESSAGE
@@ -456,6 +606,7 @@ impl McpToolCallOutcome {
                 MCP_TOOL_CALL_NOT_DISPATCHED_MESSAGE
             }
             .to_string()),
+            failure: Some(failure),
             tool_input,
             duration,
             metric_duration: Some(duration),
@@ -509,7 +660,7 @@ async fn execute_approved_mcp_tool_call(
     invocation: &McpInvocation,
     tool_info: &ToolInfo,
     metadata: Option<&McpToolApprovalMetadata>,
-    dispatched: &std::sync::atomic::AtomicBool,
+    observation: &McpDispatchObservation,
 ) -> McpToolCallOutcome {
     let turn_context = step_context.turn.as_ref();
     let server = invocation.server.as_str();
@@ -538,6 +689,10 @@ async fn execute_approved_mcp_tool_call(
                 arguments_value
                     .clone()
                     .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
+                McpFailure::not_admitted(
+                    ToolFailureCode::StaleInput,
+                    "catalog_changed_during_approval",
+                ),
             );
         }
     }
@@ -550,18 +705,24 @@ async fn execute_approved_mcp_tool_call(
         return McpToolCallOutcome::skipped(
             "MCP provider authority changed during approval; no tool was executed. Request fresh consent.".into(),
             arguments_value.clone().unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
+            McpFailure::not_admitted(ToolFailureCode::PermissionDenied, "authority_changed_during_approval"),
         );
     }
 
     let start = Instant::now();
     let preparation_timing_guard = turn_context.turn_timing_state.begin_tool_execution();
-    let rewrite = prepare_mcp_tool_arguments_for_openai_files(
-        sess,
-        step_context,
-        arguments_value.as_ref(),
-        metadata.and_then(|metadata| metadata.openai_file_input_params.as_deref()),
-    )
-    .await;
+    let file_params = metadata.and_then(|metadata| metadata.openai_file_input_params.as_deref());
+    // A pre-send failure can still leave uploads with the existing cleanup
+    // owner. Do not claim that stage had no effects while cleanup is unproven.
+    let may_stage_files = file_params.is_some_and(|params| {
+        arguments_value.as_ref().and_then(JsonValue::as_object).is_some_and(|arguments| {
+            params.iter().any(|param| arguments.contains_key(param))
+        })
+    });
+    observation.file_staging_possible.store(may_stage_files, Ordering::Release);
+    let rewrite =
+        prepare_mcp_tool_arguments_for_openai_files(sess, step_context, arguments_value.as_ref(), file_params)
+            .await;
     drop(preparation_timing_guard);
     let tool_input = rewrite
         .as_ref()
@@ -582,8 +743,20 @@ async fn execute_approved_mcp_tool_call(
             connector_name,
         },
     );
-    let result = async {
-        let rewritten_arguments = rewrite?;
+    let (result, failure) = async {
+        let rewritten_arguments = match rewrite {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                return (
+                    Err(error),
+                    Some(McpFailure::before_dispatch(
+                        ToolFailureCode::Failed,
+                        "file_preparation",
+                        may_stage_files,
+                    )),
+                );
+            }
+        };
         execute_mcp_tool_call(
             sess,
             step_context,
@@ -592,7 +765,7 @@ async fn execute_approved_mcp_tool_call(
             tool_info,
             rewritten_arguments,
             metadata,
-            dispatched,
+            observation,
         )
         .await
     }
@@ -605,6 +778,7 @@ async fn execute_approved_mcp_tool_call(
     let duration = start.elapsed();
     McpToolCallOutcome {
         result,
+        failure,
         tool_input,
         duration,
         metric_duration: Some(duration),
@@ -732,22 +906,36 @@ async fn execute_mcp_tool_call(
     tool_info: &ToolInfo,
     rewritten_arguments: crate::mcp_openai_file::PreparedOpenAiArguments,
     metadata: Option<&McpToolApprovalMetadata>,
-    dispatched: &std::sync::atomic::AtomicBool,
-) -> Result<CallToolResult, String> {
+    observation: &McpDispatchObservation,
+) -> (Result<CallToolResult, String>, Option<McpFailure>) {
+    let dispatched = &observation.attempted;
+    let may_stage_files = observation.file_staging_possible.load(Ordering::Acquire);
     let turn_context = step_context.turn.as_ref();
     let tool_execution_timing_guard = turn_context.turn_timing_state.begin_tool_execution();
     let request_meta =
         build_mcp_tool_call_request_meta(turn_context, &invocation.server, call_id, metadata);
     let manager = step_context.mcp.manager();
     let request_meta = with_tool_call_thread_id_meta(request_meta, &sess.thread_id.to_string());
-    let request_meta = augment_mcp_tool_request_meta_with_sandbox_state(
+    let request_meta = match augment_mcp_tool_request_meta_with_sandbox_state(
         step_context,
         manager,
         &invocation.server,
         request_meta,
     )
     .await
-    .map_err(|e| format!("failed to build MCP tool request metadata: {e:#}"))?;
+    {
+        Ok(request_meta) => request_meta,
+        Err(error) => {
+            return (
+                Err(format!("failed to build MCP tool request metadata: {error:#}")),
+                Some(McpFailure::before_dispatch(
+                    ToolFailureCode::Failed,
+                    "request_metadata",
+                    may_stage_files,
+                )),
+            );
+        }
+    };
     let request_meta =
         with_tool_call_progress_token_meta(request_meta, turn_context.sub_id.as_str(), call_id);
     let (arguments, upload_custody) = rewritten_arguments.into_dispatch(invocation.arguments.as_ref(), dispatched);
@@ -773,9 +961,42 @@ async fn execute_mcp_tool_call(
                 failure.content.extend(error.into_unvalidated_response().content);
                 // Do not pass invalid structured data to successful-result
                 // consumers, or process its metadata as an auth request.
-                return Ok(failure);
+                return (
+                    Ok(failure),
+                    Some(McpFailure {
+                        code: ToolFailureCode::Failed,
+                        phase: "output_contract",
+                        state: McpFailureState::ResponseReceived,
+                    }),
+                );
             }
-            Err(error) => return Err(format!("tool call error: {error:?}")),
+            Err(error) => {
+                let code = if is_timeout_error(&error) {
+                    ToolFailureCode::TimedOut
+                } else if error.is::<codex_mcp::McpInputContractError>() {
+                    ToolFailureCode::InvalidInput
+                } else {
+                    ToolFailureCode::Failed
+                };
+                let failure = if dispatched.load(Ordering::Acquire) {
+                    McpFailure {
+                        code,
+                        phase: if is_transport_failure(&error) {
+                            "transport"
+                        } else {
+                            "call_without_valid_response"
+                        },
+                        state: McpFailureState::DispatchAttempted,
+                    }
+                } else {
+                    McpFailure::before_dispatch(
+                        code,
+                        "call_not_admitted",
+                        may_stage_files,
+                    )
+                };
+                return (Err(format!("tool call error: {error:?}")), Some(failure));
+            }
         },
     };
     let result = maybe_request_codex_apps_auth_elicitation(
@@ -788,7 +1009,12 @@ async fn execute_mcp_tool_call(
         raw_server_result,
     )
     .await;
-    Ok(result)
+    let failure = (!result.success()).then_some(McpFailure {
+        code: ToolFailureCode::Failed,
+        phase: "response_failure",
+        state: McpFailureState::ResponseReceived,
+    });
+    (Ok(result), failure)
 }
 
 async fn maybe_request_codex_apps_auth_elicitation(

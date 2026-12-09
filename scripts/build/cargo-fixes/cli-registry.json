@@ -1,0 +1,144 @@
+[
+  {
+    "path": "crates/crates-io/lib.rs",
+    "sha256": "a6c772f054f0d176bb5927b640c3ae4bf667da894c5b6a98bb1549da2de97696",
+    "edits": [
+      {
+        "old": "struct R {\n    ok: bool,\n}\n#[derive(Deserialize)]\nstruct OwnerResponse {\n    ok: bool,\n    msg: String,\n}",
+        "new": "struct OperationResponse {\n    ok: bool,\n    #[serde(default)]\n    msg: serde_json::Value,\n}\n\nimpl OperationResponse {\n    fn check<E>(body: &str, operation: &'static str) -> RegistryResult<serde_json::Value, E> {\n        let Self { ok, msg } = serde_json::from_str(body)?;\n        if ok {\n            Ok(msg)\n        } else {\n            Err(Error::Operation {\n                operation,\n                message: msg\n                    .as_str()\n                    .filter(|message| !message.is_empty())\n                    .unwrap_or(\"no error message provided\")\n                    .to_owned(),\n            })\n        }\n    }\n}"
+      },
+      {
+        "old": "    /// Error from IO. Mostly from reading the tarball to upload.",
+        "new": "    /// The server returned an unsuccessful operation result.\n    #[error(\"the registry failed to {operation}: {message}\")]\n    Operation {\n        operation: &'static str,\n        message: String,\n    },\n\n    /// A publish component exceeded the wire format's 32-bit length field.\n    #[error(\"publish {component} exceeds the registry protocol's 32-bit length limit\")]\n    PublishTooLarge { component: &'static str },\n\n    /// Error from IO. Mostly from reading the tarball to upload."
+      },
+      {
+        "old": "        assert!(serde_json::from_str::<OwnerResponse>(&body)?.ok);\n        Ok(serde_json::from_str::<OwnerResponse>(&body)?.msg)",
+        "new": "        let message = OperationResponse::check(&body, \"add owners\")?;\n        Ok(serde_json::from_value(message)?)"
+      },
+      {
+        "old": "        let body = self.delete(&format!(\"/crates/{}/owners\", krate), Some(body.as_bytes()))?;\n        assert!(serde_json::from_str::<OwnerResponse>(&body)?.ok);",
+        "new": "        let body = self.delete(&format!(\"/crates/{}/owners\", krate), Some(body.as_bytes()))?;\n        let message = OperationResponse::check(&body, \"remove owners\")?;\n        let _: String = serde_json::from_value(message)?;"
+      },
+      {
+        "old": "        let json = serde_json::to_string(krate)?;\n        // Prepare the body.",
+        "new": "        let json = serde_json::to_string(krate)?;\n        let json_len = u32::try_from(json.len()).map_err(|_| Error::PublishTooLarge {\n            component: \"metadata\",\n        })?;\n        // Prepare the body."
+      },
+      {
+        "old": "        tarball.seek(SeekFrom::Start(0))?;\n        let header = {\n            let mut w = Vec::new();\n            w.extend(&(json.len() as u32).to_le_bytes());\n            w.extend(json.as_bytes().iter().cloned());\n            w.extend(&(tarball_len as u32).to_le_bytes());",
+        "new": "        tarball.seek(SeekFrom::Start(0))?;\n        let tarball_field_len = u32::try_from(tarball_len).map_err(|_| Error::PublishTooLarge {\n            component: \"archive\",\n        })?;\n        let header = {\n            let mut w = Vec::new();\n            w.extend(&json_len.to_le_bytes());\n            w.extend(json.as_bytes().iter().cloned());\n            w.extend(&tarball_field_len.to_le_bytes());"
+      },
+      {
+        "old": "        let body = self.delete(&format!(\"/crates/{}/{}/yank\", krate, version), None)?;\n        assert!(serde_json::from_str::<R>(&body)?.ok);",
+        "new": "        let body = self.delete(&format!(\"/crates/{}/{}/yank\", krate, version), None)?;\n        OperationResponse::check(&body, \"yank a version\")?;"
+      },
+      {
+        "old": "        let body = self.put(&format!(\"/crates/{}/{}/unyank\", krate, version), None)?;\n        assert!(serde_json::from_str::<R>(&body)?.ok);",
+        "new": "        let body = self.put(&format!(\"/crates/{}/{}/unyank\", krate, version), None)?;\n        OperationResponse::check(&body, \"unyank a version\")?;"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/main.rs",
+    "sha256": "4169ab35d2125dfe0dad07dfc606ac2fb6840e4d38462b500a0b1a0e04a0dc81",
+    "edits": [
+      {
+        "old": "                commands.insert(\n                    name.to_string(),\n                    CommandInfo::External { path: path.clone() },\n                );",
+        "new": "                commands\n                    .entry(name.to_string())\n                    .or_insert(CommandInfo::External { path });"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/non_kebab_case_bins.rs",
+    "sha256": "6b1ab6b340c38400644e443a28a1532888a5e7d556fabe25f473d78f3acf0db9",
+    "edits": [
+      {
+        "old": "            let display_path = path.as_os_str().to_string_lossy();\n            let end = display_path.len() - if display_path.ends_with(\".rs\") { 3 } else { 0 };\n            let start = path",
+        "new": "            let directory = path.parent().filter(|parent| {\n                path.file_name() == Some(std::ffi::OsStr::new(\"main.rs\"))\n                    && parent.file_name() == Some(std::ffi::OsStr::new(original_name))\n                    && parent.parent() == Some(Path::new(\"src/bin\"))\n            });\n            let (name_path, name_kind) = match directory {\n                Some(directory) => (directory, \"directory name\"),\n                None => (path, \"file stem\"),\n            };\n            let display_path = path.as_os_str().to_string_lossy();\n            let name_path_display = name_path.as_os_str().to_string_lossy();\n            let end = name_path_display.len()\n                - if directory.is_none() && name_path_display.ends_with(\".rs\") {\n                    3\n                } else {\n                    0\n                };\n            let start = name_path"
+      },
+      {
+        "old": "                    \"to change the binary name to `{kebab_case}`, convert the file stem\"",
+        "new": "                    \"to change the binary name to `{kebab_case}`, convert the {name_kind}\""
+      }
+    ]
+  },
+  {
+    "path": "src/ops/registry/cargo_search.rs",
+    "sha256": "a480ca766dcd5e7d1a1c2fa805476e50eb1a107f674116e874e9b7d0fab0ca6b",
+    "edits": [
+      {
+        "old": "    let description_length = cmp::max(80, 128 - description_margin);",
+        "new": "    let description_length = cmp::max(80, 128usize.saturating_sub(description_margin));"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/directory.rs",
+    "sha256": "e7ea2ce61395d5888b47b23a98a459efb8e4eed62e51fdbeb17dc6ad272661de",
+    "edits": [
+      {
+        "old": "            self.packages\n                .borrow_mut()\n                .insert(pkg.package_id(), (pkg, cksum));",
+        "new": "            match self.packages.borrow_mut().entry(pkg.package_id()) {\n                std::collections::hash_map::Entry::Vacant(entry) => {\n                    entry.insert((pkg, cksum));\n                }\n                std::collections::hash_map::Entry::Occupied(entry) => {\n                    let first = entry.get().0.root();\n                    let second = pkg.root();\n                    let (first, second) = if first <= second {\n                        (first, second)\n                    } else {\n                        (second, first)\n                    };\n                    anyhow::bail!(\n                        \"duplicate package `{}` in directory source:\\n  {}\\n  {}\",\n                        entry.key(),\n                        first.display(),\n                        second.display()\n                    );\n                }\n            }"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/git/utils.rs",
+    "sha256": "716989dd9acadd962a612c7aece1d6f6f952e9732a0ed49da4db762476d72d5f",
+    "edits": [
+      {
+        "old": "use cargo_util::{ProcessBuilder, Stdio, paths};",
+        "new": "use cargo_util::{ProcessBuilder, ProcessError, Stdio, paths};"
+      },
+      {
+        "old": "    if gctx.shell().verbosity() == Verbosity::Verbose {\n        cmd.arg(\"--verbose\");\n    } else if progress {",
+        "new": "    // Git 2.54 added http.maxRetries. Use our diagnostics only on older versions.\n    let min_version_max_retries = GitVersion {\n        major: 2,\n        minor: 54,\n        patch: 0,\n    };\n    let cargo_retries = git_version < min_version_max_retries;\n    let mut suppress_stdout = false;\n    if gctx.shell().verbosity() == Verbosity::Verbose {\n        use std::io::IsTerminal;\n\n        cmd.arg(\"--verbose\");\n        if cargo_retries && std::io::stderr().is_terminal() {\n            // Git cannot detect a terminal through our stderr pipe.\n            cmd.arg(\"--progress\");\n        }\n    } else if progress {"
+      },
+      {
+        "old": "            cmd.arg(\"--porcelain\").stdout(Stdio::Null);",
+        "new": "            cmd.arg(\"--porcelain\").stdout(Stdio::Null);\n            suppress_stdout = true;"
+      },
+      {
+        "old": "    // https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/Documentation/RelNotes/2.54.0.adoc?plain=1#L107\n    let min_version_max_retries = GitVersion {\n        major: 2,\n        minor: 54,\n        patch: 0,\n    };\n    network::retry::with_retry(gctx, || {\n        cmd.exec().map_err(|_error| {\n            let spurious = git_version < min_version_max_retries;\n            let pr_hint",
+        "new": "    network::retry::with_retry(gctx, || {\n        let mut spurious = false;\n        let result = if cargo_retries {\n            exec_fetch_with_retry_diagnostics(&cmd, suppress_stdout, &mut spurious)\n        } else {\n            cmd.exec()\n        };\n        result.map_err(|error| {\n            let pr_hint"
+      },
+      {
+        "old": "            GitCliError::new(anyhow::format_err!(\"`git fetch` failed for {url}{with_depth}{pr_hint}{ssh_config_hint}{git_config_hint}\"))",
+        "new": "            GitCliError::new(error.context(format!(\n                \"`git fetch` failed for {url}{with_depth}{pr_hint}{ssh_config_hint}{git_config_hint}\"\n            )))"
+      },
+      {
+        "old": "#[tracing::instrument(skip(repo, gctx))]\nfn fetch_with_gitoxide(",
+        "new": "// Older Git has no built-in HTTP status retries. Inspect stderr without changing\n// stdin or stdout, and forward bytes as they arrive so Git can display progress.\nfn exec_fetch_with_retry_diagnostics(\n    cmd: &ProcessBuilder,\n    suppress_stdout: bool,\n    spurious: &mut bool,\n) -> CargoResult<()> {\n    use std::process::Stdio;\n\n    let mut command = cmd.build_command();\n    if suppress_stdout {\n        command.stdout(Stdio::null());\n    }\n    let mut child = command\n        .stderr(Stdio::piped())\n        .spawn()\n        .with_context(|| ProcessError::could_not_execute(cmd))?;\n    let stderr = child.stderr.take().expect(\"fetch stderr is piped\");\n    let permanent = forward_fetch_stderr(stderr);\n    let status = child\n        .wait()\n        .with_context(|| ProcessError::could_not_execute(cmd))?;\n    if status.success() {\n        return Ok(());\n    }\n    // Preserve older Git's retry behavior when we cannot reliably classify the\n    // diagnostic (for example, with localized stderr). Spawn/wait errors and\n    // termination without a normal exit status never reach the retry path.\n    *spurious = matches!(status.code(), Some(1..=255)) && !permanent.unwrap_or(false);\n    Err(ProcessError::new(\n        &format!(\"process didn't exit successfully: {cmd}\"),\n        Some(status),\n        None,\n    )\n    .into())\n}\n\nfn forward_fetch_stderr(mut input: impl std::io::Read) -> std::io::Result<bool> {\n    use std::io::{ErrorKind, Write as _};\n\n    let mut buffer = [0; 8192];\n    let mut line = Vec::new();\n    let mut permanent = false;\n    loop {\n        let count = match input.read(&mut buffer) {\n            Ok(0) => break,\n            Ok(count) => count,\n            Err(error) if error.kind() == ErrorKind::Interrupted => continue,\n            Err(error) => return Err(error),\n        };\n        let bytes = &buffer[..count];\n        let _ = std::io::stderr().write_all(bytes);\n        if !permanent {\n            for &byte in bytes {\n                if matches!(byte, b'\\r' | b'\\n') {\n                    permanent |= permanent_fetch_diagnostic(&line);\n                    line.clear();\n                } else if line.len() < buffer.len() {\n                    line.push(byte);\n                }\n            }\n        }\n    }\n    Ok(permanent || permanent_fetch_diagnostic(&line))\n}\n\nfn permanent_fetch_diagnostic(line: &[u8]) -> bool {\n    // Match Git's own diagnostics, not the remote's free-form messages.\n    let line = String::from_utf8_lossy(line);\n    if line.starts_with(\"remote: \") {\n        return false;\n    }\n\n    let permanent_http = |text: &str| {\n        let status = text.split_ascii_whitespace().next().unwrap_or(\"\");\n        matches!(status.parse::<u16>(), Ok(401 | 403 | 404 | 407 | 410 | 422))\n    };\n    if let Some(status) = line.strip_prefix(\"error: RPC failed; HTTP \") {\n        return permanent_http(status);\n    }\n\n    if let Some(detail) = line.strip_prefix(\"fatal: \") {\n        if let Some(status) = detail\n            .strip_prefix(\"unable to access '\")\n            .and_then(|detail| detail.rsplit_once(\"': \"))\n            .and_then(|(_, reason)| reason.strip_prefix(\"The requested URL returned error: \"))\n        {\n            return permanent_http(status);\n        }\n        return detail.starts_with(\"couldn't find remote ref \")\n            || detail.starts_with(\"Authentication failed for \")\n            || detail.starts_with(\"could not read Username for \")\n            || detail.starts_with(\"could not read Password for \")\n            || (detail.starts_with(\"repository \") && detail.ends_with(\" not found\"))\n            || detail.ends_with(\" does not appear to be a git repository\");\n    }\n\n    line.contains(\": Permission denied (\") && line.ends_with(\").\")\n}\n\n#[tracing::instrument(skip(repo, gctx))]\nfn fetch_with_gitoxide("
+      }
+    ]
+  },
+  {
+    "path": "src/util/canonical_url.rs",
+    "sha256": "52afbe4067b2d44b2e47f27b871ed79eeae66fbcf391b7bf2799d5f3d180cf0d",
+    "edits": [
+      {
+        "old": "            let needs_chopping = url.path().ends_with(\".git\");\n            if needs_chopping {\n                let last = {\n                    let last = url.path_segments().unwrap().next_back().unwrap();\n                    last[..last.len() - 4].to_owned()\n                };\n                url.path_segments_mut().unwrap().pop().push(&last);\n            }",
+        "new": "            if let Some(path) = url.path().strip_suffix(\".git\").map(str::to_owned) {\n                // set_path preserves escapes already present in the serialized URL path.\n                url.set_path(&path);\n            }"
+      }
+    ]
+  },
+  {
+    "path": "src/util/mod.rs",
+    "sha256": "16357968440be2df52b0b7dd200807dfb1e6b23894951fac0e8f74de658ec37f",
+    "edits": [
+      {
+        "old": "    let mut chars = s.chars();\n    let mut prefix = (&mut chars).take(max_width - 1).collect::<String>();\n    if chars.next().is_some() {\n        prefix.push('…');\n    }\n    prefix",
+        "new": "    if max_width == 0 {\n        return String::new();\n    }\n    let Some((end, _)) = s.char_indices().nth(max_width) else {\n        return s.to_owned();\n    };\n    let mut prefix = s[..end].to_owned();\n    prefix.pop();\n    prefix.push('…');\n    prefix"
+      }
+    ]
+  },
+  {
+    "path": "src/util/time_span.rs",
+    "sha256": "185b6ee6c972b98a19ca7577482777c9e706b71869e6a6d3008d5a9a1c36f130",
+    "edits": [
+      {
+        "old": "    Some(Duration::from_secs(factor * count))",
+        "new": "    count.checked_mul(factor).map(Duration::from_secs)"
+      }
+    ]
+  }
+]

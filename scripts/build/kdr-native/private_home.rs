@@ -2,9 +2,10 @@
 //! A producer can release only an allocated token, after settling all users and
 //! retaining required evidence elsewhere. Process exit alone is not custody.
 
-use crate::artifact_retention::check_regular;
+use crate::{artifact_retention::check_regular, resources::canonical_main_root};
 use std::{
     ffi::{OsString, c_void},
+    fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::windows::{
@@ -54,6 +55,29 @@ unsafe extern "system" {
 
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+#[derive(Debug)]
+enum RetirementLimit {
+    Depth,
+    EntryCount,
+}
+
+impl fmt::Display for RetirementLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Depth => write!(f, "retirement depth limit ({MAX_DEPTH}) exceeded"),
+            Self::EntryCount => write!(f, "retirement entry limit ({MAX_ENTRIES}) exceeded"),
+        }
+    }
+}
+
+impl std::error::Error for RetirementLimit {}
+
+impl RetirementLimit {
+    fn error(self) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, self)
+    }
 }
 
 fn token_name(name: &str) -> bool {
@@ -131,6 +155,40 @@ fn create_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+fn pin_checkout(root: &Path, pins: &mut Vec<File>) -> io::Result<PathBuf> {
+    let mut components = root.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Err(invalid(
+            "private home checkout must be an absolute local path",
+        ));
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        || components.next() != Some(Component::RootDir)
+        || !components.all(|part| {
+            matches!(part, Component::Normal(name) if name.to_str().is_some_and(|s| {
+                !s.is_empty()
+                    && !s.ends_with(['.', ' '])
+                    && !s.chars().any(|c| c == ':' || c.is_control())
+            }))
+        })
+    {
+        return Err(invalid("invalid private home checkout path"));
+    }
+    // Do not normalize DOS aliases while constructing or enumerating paths.
+    let mut raw = OsString::from(r"\\?\");
+    if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) {
+        raw = root.as_os_str().to_owned();
+    } else {
+        raw.push(root);
+    }
+    let path = PathBuf::from(raw);
+    let ancestors: Vec<_> = path.ancestors().take_while(|p| p.has_root()).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        pins.push(dir(ancestor, READ_ATTRIBUTES, SHARE_READ_WRITE)?);
+    }
+    Ok(path)
+}
+
 struct Store {
     path: PathBuf,
     visible_path: PathBuf,
@@ -140,36 +198,31 @@ struct Store {
 impl Store {
     fn open(root: &Path, create: bool) -> io::Result<Option<Self>> {
         let root = std::path::absolute(root)?;
-        let mut components = root.components();
-        let Some(Component::Prefix(prefix)) = components.next() else {
-            return Err(invalid(
-                "private home checkout must be an absolute local path",
-            ));
-        };
-        if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-            || components.next() != Some(Component::RootDir)
-            || !components.all(|part| {
-                matches!(part, Component::Normal(name) if name.to_str().is_some_and(|s| {
-                    !s.is_empty()
-                        && !s.ends_with(['.', ' '])
-                        && !s.chars().any(|c| c == ':' || c.is_control())
-                }))
-            })
-        {
-            return Err(invalid("invalid private home checkout path"));
-        }
-        // Do not normalize DOS aliases while constructing or enumerating paths.
-        let mut raw = OsString::from(r"\\?\");
-        if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) {
-            raw = root.as_os_str().to_owned();
-        } else {
-            raw.push(&root);
-        }
-        let mut path = PathBuf::from(raw);
+        let owner = canonical_main_root(&root);
         let mut pins = Vec::new();
-        let ancestors: Vec<_> = path.ancestors().take_while(|p| p.has_root()).collect();
-        for ancestor in ancestors.into_iter().rev() {
-            pins.push(dir(ancestor, READ_ATTRIBUTES, SHARE_READ_WRITE)?);
+        let mut path = pin_checkout(&root, &mut pins)?;
+        if owner != root {
+            let workspace_local = path.join(".local");
+            path = pin_checkout(owner, &mut pins)?;
+            let owner_local = dir(&path.join(".local"), READ_ATTRIBUTES, SHARE_READ_WRITE)?;
+            let link = open_path(&workspace_local, READ_ATTRIBUTES, SHARE_READ_WRITE)?;
+            let link_metadata = link.metadata()?;
+            let wrong_store =
+                || invalid("KDR workspace does not link to the canonical local store");
+            if !link_metadata.is_dir() || link_metadata.file_attributes() & REPARSE == 0 {
+                return Err(wrong_store());
+            }
+            // Follow only this workspace alias for the identity check. All
+            // create, open and retirement paths below use the pinned owner.
+            let linked_local = OpenOptions::new()
+                .access_mode(READ_ATTRIBUTES)
+                .share_mode(SHARE_READ_WRITE)
+                .custom_flags(BACKUP_SEMANTICS)
+                .open(&workspace_local)?;
+            if !content_kind(&linked_local)? || identity(&linked_local)? != identity(&owner_local)? {
+                return Err(wrong_store());
+            }
+            pins.extend([owner_local, link, linked_local]);
         }
         for part in [".local", "scratch", STORE] {
             path.push(part);
@@ -186,7 +239,7 @@ impl Store {
         }
         Ok(Some(Self {
             path,
-            visible_path: root.join(".local").join("scratch").join(STORE),
+            visible_path: owner.join(".local").join("scratch").join(STORE),
             _pins: pins,
         }))
     }
@@ -379,8 +432,11 @@ impl Entry {
         deadline: Instant,
     ) -> io::Result<()> {
         check_budget(deadline)?;
-        if depth >= MAX_DEPTH || *left == 0 {
-            return Err(invalid("private home exceeds preflight limits"));
+        if depth >= MAX_DEPTH {
+            return Err(RetirementLimit::Depth.error());
+        }
+        if *left == 0 {
+            return Err(RetirementLimit::EntryCount.error());
         }
         *left -= 1;
         if self.directory {
@@ -452,8 +508,11 @@ fn child_names(dir: &File, max: usize, deadline: Instant) -> io::Result<Vec<OsSt
                 .map(|ch| u16::from_le_bytes([ch[0], ch[1]]))
                 .collect();
             if wide != [46] && wide != [46, 46] {
-                if wide.iter().any(|&ch| matches!(ch, 0 | 47 | 58 | 92)) || names.len() >= max {
-                    return Err(invalid("ambiguous or excessive private home children"));
+                if wide.iter().any(|&ch| matches!(ch, 0 | 47 | 58 | 92)) {
+                    return Err(invalid("ambiguous private home child name"));
+                }
+                if names.len() >= max {
+                    return Err(RetirementLimit::EntryCount.error());
                 }
                 names.push(OsString::from_wide(&wide));
             }
@@ -487,6 +546,7 @@ fn remove_entry(file: &File, directory: bool) -> io::Result<()> {
 fn sweep(store: &Store) -> io::Result<()> {
     let deadline = Instant::now() + SWEEP_BUDGET;
     let now = timestamp()?;
+    let mut deferred = Vec::new();
     for entry in fs::read_dir(&store.path)? {
         if Instant::now() >= deadline {
             break;
@@ -507,11 +567,25 @@ fn sweep(store: &Store) -> io::Result<()> {
             && let Some(age) = now.checked_sub(released)
             && Duration::from_nanos(age) >= RETENTION
         {
-            // Busy, substituted, linked and interrupted slots stay pending.
-            let _ = slot.retire(deadline);
+            // Keep the release record and report authenticated slots where
+            // bounded retirement cannot finish. Busy or unsafe slots remain
+            // pending without being mistaken for a structural limit.
+            if let Err(error) = slot.retire(deadline)
+                && (error.kind() == io::ErrorKind::TimedOut
+                    || error.get_ref().is_some_and(|cause| cause.is::<RetirementLimit>()))
+            {
+                deferred.push(format!("{SLOT_PREFIX}{token}: {error}"));
+            }
         }
     }
-    Ok(())
+    if deferred.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "released private homes still pending: {}",
+            deferred.join("; ")
+        )))
+    }
 }
 
 fn release_token(arguments: &[OsString]) -> io::Result<String> {

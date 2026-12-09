@@ -23,12 +23,15 @@ use http::Method;
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::Duration;
 use tracing::instrument;
 
 pub struct ResponsesClient<T: HttpTransport> {
     session: EndpointSession<T>,
     sse_telemetry: Option<Arc<dyn SseTelemetry>>,
     ollama_single_summary: bool,
+    stream_progress_timeout: Option<Duration>,
+    http_response_header_timeout: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -47,6 +50,8 @@ impl<T: HttpTransport> ResponsesClient<T> {
             session: EndpointSession::new(transport, provider, auth),
             sse_telemetry: None,
             ollama_single_summary: false,
+            stream_progress_timeout: None,
+            http_response_header_timeout: None,
         }
     }
 
@@ -59,6 +64,8 @@ impl<T: HttpTransport> ResponsesClient<T> {
             session: self.session.with_request_telemetry(request),
             sse_telemetry: sse,
             ollama_single_summary: self.ollama_single_summary,
+            stream_progress_timeout: self.stream_progress_timeout,
+            http_response_header_timeout: self.http_response_header_timeout,
         }
     }
 
@@ -187,6 +194,19 @@ impl<T: HttpTransport> ResponsesClient<T> {
         self
     }
 
+    /// Override response progress silence after HTTP headers arrive.
+    /// Does not change header acquisition or transport retries.
+    pub fn with_stream_progress_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.stream_progress_timeout = timeout;
+        self
+    }
+
+    /// Set the HTTP header allowance without changing response progress silence.
+    pub fn with_http_response_header_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.http_response_header_timeout = timeout;
+        self
+    }
+
     async fn stream_encoded(
         &self,
         body: EncodedJsonBody,
@@ -207,6 +227,7 @@ impl<T: HttpTransport> ResponsesClient<T> {
                 Self::path(),
                 extra_headers,
                 Some(body),
+                self.http_response_header_timeout,
                 |req| {
                     req.headers.insert(
                         http::header::ACCEPT,
@@ -220,7 +241,8 @@ impl<T: HttpTransport> ResponsesClient<T> {
         Ok(spawn_response_stream_with_dialect(
             stream_response.response,
             stream_response.timing,
-            self.session.provider().stream_idle_timeout,
+            self.stream_progress_timeout
+                .unwrap_or(self.session.provider().stream_idle_timeout),
             self.sse_telemetry.clone(),
             turn_state,
             self.ollama_single_summary,

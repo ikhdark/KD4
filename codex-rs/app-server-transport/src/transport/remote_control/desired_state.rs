@@ -2,15 +2,16 @@ use super::RemoteControlEnableError;
 use super::RemoteControlHandle;
 use super::RemoteControlStartupMode;
 use super::RemoteControlUnavailable;
-use super::enroll::update_persisted_remote_control_enrollment;
+use super::enroll::persist_remote_control_enrollment;
 use super::protocol::normalize_remote_control_url;
 use super::publish_current_enrollment;
 use super::websocket::RemoteControlStatusPublisher;
 use codex_app_server_protocol_types::RemoteControlStatusChangedNotification;
 use codex_state::RemoteControlEnrollmentRecord;
 use std::io;
+use std::sync::Arc;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
-use tokio::sync::SemaphorePermit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RemoteControlDesiredState {
@@ -44,8 +45,11 @@ impl RemoteControlDesiredState {
     }
 }
 
-pub(super) async fn acquire_persistence_lock(lock: &Semaphore) -> SemaphorePermit<'_> {
-    lock.acquire().await.unwrap_or_else(|_| unreachable!())
+pub(super) async fn acquire_persistence_lock(lock: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+    lock.clone()
+        .acquire_owned()
+        .await
+        .unwrap_or_else(|_| unreachable!())
 }
 
 pub(super) fn desired_state_from_persisted_enrollment(
@@ -132,8 +136,8 @@ impl RemoteControlHandle {
         self.run_with_policy(async {
             self.ensure_remote_control_allowed()
                 .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
-            let _transition = self.run_with_lifecycle(&lifecycle, async {
-                Ok(self.desired_state_rpc_lock.acquire().await.unwrap_or_else(|_| unreachable!()))
+            let transition = self.run_with_lifecycle(&lifecycle, async {
+                Ok(self.desired_state_rpc_lock.clone().acquire_owned().await.unwrap_or_else(|_| unreachable!()))
             }).await?;
             let state_db = self
                 .state_db
@@ -167,32 +171,48 @@ impl RemoteControlHandle {
                 ));
             }
 
-            let _persistence = acquire_persistence_lock(&self.desired_state_persistence_lock).await;
-            if lifecycle.is_retired() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "remote control enable superseded"));
-            }
-            let updated = state_db
-                .set_remote_control_enabled(
-                    &remote_control_target.websocket_url,
-                    &auth.account_id,
-                    app_server_client_name,
-                    /*remote_control_enabled*/ true,
+            let persistence = acquire_persistence_lock(&self.desired_state_persistence_lock).await;
+            let write_db = state_db.clone();
+            let websocket_url = remote_control_target.websocket_url.clone();
+            let account_id = auth.account_id.clone();
+            let client_name = app_server_client_name.map(str::to_string);
+            let ((transition, persistence, _), updated) = self
+                .current_enrollment
+                .run_persistence(
+                    Some(&lifecycle),
+                    (transition, persistence, current_enrollment.permit.clone()),
+                    async move {
+                        write_db
+                            .set_remote_control_enabled(
+                                &websocket_url,
+                                &account_id,
+                                client_name.as_deref(),
+                                /*remote_control_enabled*/ true,
+                            )
+                            .await
+                            .map_err(io::Error::other)
+                    },
                 )
-                .await
-                .map_err(io::Error::other)?;
-            if updated == 0 {
-                update_persisted_remote_control_enrollment(
-                    Some(state_db),
+                .await?;
+            // Do not start an INSERT from the background if the caller was retired
+            // while the UPDATE was outstanding. Transfer custody again if needed.
+            let _guards = if updated == 0 {
+                persist_remote_control_enrollment(
+                    &current_enrollment,
+                    state_db,
                     &remote_control_target,
                     &auth.account_id,
                     app_server_client_name,
-                    Some(&enrollment),
+                    &enrollment,
                     Some(true),
+                    (transition, persistence),
                 )
-                .await?;
-            }
-            // Once persistence starts, retain both commit locks until it finishes.
-            // A newer disable then writes last, even if its intent arrived mid-write.
+                .await?
+            } else {
+                (transition, persistence)
+            };
+            // The RPC and persistence permits still cover local publication.
+            // A newer disable writes last even if its intent arrived mid-write.
             // Auth must precede lifecycle, as it does in update_policy. A queued
             // auth writer must never strand a denial reader waiting on our guard.
             self.auth_manager.with_policy_identity(|identity| {

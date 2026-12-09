@@ -30,7 +30,7 @@ use tokio::time::sleep_until;
 use tokio::time::timeout_at;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::client_async_with_config;
-use tokio_tungstenite::proxy::{connect_tcp_via_proxy, connect_via_proxy};
+use tokio_tungstenite::proxy::{connect_tcp_via_proxy_with, connect_via_proxy};
 use tokio_tungstenite::tungstenite::Error as WebSocketError;
 use tokio_tungstenite::tungstenite::client::uri_port;
 use tokio_tungstenite::tungstenite::error::TlsError;
@@ -471,7 +471,9 @@ async fn connect_routed_stream(
                     observer,
                     "proxy_connect",
                     "websocket_proxy_tunnel",
-                    connect_tcp_via_proxy(stream, &proxy.config, host, port),
+                    connect_tcp_via_proxy_with(stream, &proxy.config, host, port, || {
+                        connect_tcp(proxy.config.authority(), tcp_nodelay, observer)
+                    }),
                 )
                 .await?)
             };

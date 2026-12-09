@@ -14,6 +14,34 @@ use crate::model::ServerJsonRpcMessage;
 
 pub type BoxedSseResponse = BoxStream<'static, Result<Sse, SseError>>;
 
+#[derive(Debug, Error)]
+#[error("invalid JSON-RPC message in SSE data")]
+struct MalformedSseMessage(#[source] serde_json::Error);
+
+fn is_message_event(event: &Sse) -> bool {
+    matches!(event.event.as_deref(), None | Some("") | Some("message"))
+}
+
+pub(in crate::transport) fn decode_message_event(
+    event: &Sse,
+) -> Result<Option<ServerJsonRpcMessage>, SseError> {
+    if !is_message_event(event) {
+        return Ok(None);
+    }
+    // SEP-1699 uses empty data to prime a resume cursor without a message.
+    let Some(data) = event.data.as_deref().filter(|data| !data.is_empty()) else {
+        return Ok(None);
+    };
+    serde_json::from_str(data)
+        .map(Some)
+        .map_err(|error| SseError::Body(Box::new(MalformedSseMessage(error))))
+}
+
+pub(in crate::transport) fn is_malformed_message(error: &SseError) -> bool {
+    matches!(error, SseError::Utf8Parse(_))
+        || matches!(error, SseError::Body(error) if error.is::<MalformedSseMessage>())
+}
+
 /// Maximum raw size of one SSE event accepted from a remote server.
 pub(crate) const DEFAULT_MAX_SSE_EVENT_SIZE: usize = 16 * 1024 * 1024;
 /// Maximum ignored events or retry transitions to process in one consumer poll.
@@ -337,6 +365,11 @@ pub(crate) trait SseStreamReconnect {
     fn classify_reconnect_error(&self, _error: &Self::Error) -> ReconnectErrorDisposition {
         ReconnectErrorDisposition::Retry
     }
+    /// A transient reconnection failure may impose a one-attempt delay floor.
+    /// The local policy still decides whether another attempt is allowed.
+    fn reconnect_retry_after(&self, _error: &Self::Error) -> Option<Duration> {
+        None
+    }
     fn handle_control_event(&mut self, _event: &Sse) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -488,6 +521,16 @@ where
                 SseAutoReconnectStreamStateProj::Connected { stream } => {
                     match ready!(stream.poll_next(cx)) {
                         Some(Ok(sse)) => {
+                            let message = match decode_message_event(&sse) {
+                                Ok(message) => message,
+                                Err(error) => {
+                                    // Do not commit this cursor or resume after a protocol failure.
+                                    this.state.set(SseAutoReconnectStreamState::Terminated);
+                                    return Poll::Ready(
+                                        this.connector.map_fatal_stream_error(error).map(Err),
+                                    );
+                                }
+                            };
                             if let Some(new_server_retry) = sse.retry {
                                 *this.server_retry_interval =
                                     Some(Duration::from_millis(new_server_retry));
@@ -499,9 +542,7 @@ where
                             // Only treat blank/`message` events as JSON-RPC payloads.
                             // Other control frames (endpoint, ping, etc.) are passed to
                             // the reconnection handler.
-                            let is_message_event =
-                                matches!(sse.event.as_deref(), None | Some("") | Some("message"));
-                            if !is_message_event {
+                            if !is_message_event(&sse) {
                                 match this.connector.handle_control_event(&sse) {
                                     Ok(()) => continue,
                                     Err(e) => {
@@ -510,27 +551,15 @@ where
                                     }
                                 }
                             }
-                            if let Some(data) = sse.data {
-                                match serde_json::from_str::<ServerJsonRpcMessage>(&data) {
-                                    Err(e) => {
-                                        // Downgrade to debug to avoid noisy logs when servers emit
-                                        // non-JSON payloads as message frames. Include last_event_id
-                                        // to aid troubleshooting while keeping default behaviour.
-                                        let last_id = this.last_event_id.as_deref().unwrap_or("");
-                                        tracing::debug!(last_event_id=%last_id, "failed to deserialize server message: {e}");
-                                        continue;
-                                    }
-                                    Ok(message) => {
-                                        *this.retry_times = 0;
-                                        return Poll::Ready(Some(Ok(message)));
-                                    }
-                                };
-                            } else {
-                                continue;
+                            if let Some(message) = message {
+                                *this.retry_times = 0;
+                                return Poll::Ready(Some(Ok(message)));
                             }
+                            continue;
                         }
                         Some(Err(e)) => {
                             let can_retry = !is_event_too_large_error(&e)
+                                && !is_malformed_message(&e)
                                 && (!*this.reconnect_only_after_event_id
                                     || this.last_event_id.is_some());
                             let Some(interval) = can_retry.then(next_retry_delay).flatten() else {
@@ -576,8 +605,26 @@ where
                                 this.connector.classify_reconnect_error(&e)
                                 && let Some(interval) = next_retry_delay()
                             {
+                                let retry_after = this.connector.reconnect_retry_after(&e);
+                                let minimum = retry_after.unwrap_or_default();
+                                let selected = interval.max(minimum);
+                                let Some(deadline) =
+                                    tokio::time::Instant::now().checked_add(selected)
+                                else {
+                                    this.state.set(SseAutoReconnectStreamState::Terminated);
+                                    return Poll::Ready(Some(Err(e)));
+                                };
+                                tracing::debug!(
+                                    delay = ?selected,
+                                    delay_source = if minimum > interval {
+                                        "http_retry_after"
+                                    } else {
+                                        "sse_or_local_policy"
+                                    },
+                                    "waiting before reconnecting SSE"
+                                );
                                 SseAutoReconnectStreamState::WaitingNextRetry {
-                                    sleep: tokio::time::sleep(interval),
+                                    sleep: tokio::time::sleep_until(deadline),
                                 }
                             } else {
                                 this.state.set(SseAutoReconnectStreamState::Terminated);

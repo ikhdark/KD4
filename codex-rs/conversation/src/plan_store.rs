@@ -1065,6 +1065,8 @@ pub struct PlanExecutionSnapshot {
     pub obligations: Arc<PlanObligationSummary>,
     /// Exact owner text for terminal diagnostics, including pinned obligations.
     pub requirement_texts: Arc<BTreeMap<String, String>>,
+    /// Original authenticated inputs (including approved-plan rows), not model paraphrases.
+    pub original_input_sources: Arc<BTreeMap<String, PlanInputReference>>,
     /// IDs explicitly completed by the owner, excluding retired scope.
     pub completed_requirement_ids: Arc<BTreeSet<String>>,
     pub retired_requirement_ids: Arc<BTreeSet<String>>,
@@ -1072,6 +1074,8 @@ pub struct PlanExecutionSnapshot {
     /// Historical claims. The acceptance owner must verify them against the live inputs.
     pub validation_receipts: std::sync::Arc<[PlanValidationReceipt]>,
     pub stale_validation_ids: BTreeSet<String>,
+    /// Observed rejection reasons only; not serialized as new plan authority.
+    pub stale_validation_reasons: BTreeMap<String, &'static str>,
     pub changed_validation_dependencies: BTreeSet<String>,
 }
 
@@ -1154,6 +1158,16 @@ pub struct SupersededStep {
 pub struct PlanInputReference {
     input_id: String,
     sha256: String,
+}
+
+impl PlanInputReference {
+    pub fn input_id(&self) -> &str {
+        &self.input_id
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2373,6 +2387,14 @@ impl PlanStore {
                     progress_revision,
                     obligations: Arc::new(obligations),
                     requirement_texts: Arc::new(requirement_texts),
+                    original_input_sources: Arc::new(lineage.requirements.iter()
+                        .filter_map(|(id, requirement)| {
+                            let source = requirement.source.as_ref()?;
+                            (id.starts_with(APPROVED_PLAN_ID_PREFIX)
+                                || hex::encode(Sha256::digest(requirement.text.as_bytes())) == source.sha256)
+                                .then(|| (id.clone(), source.clone()))
+                        })
+                        .collect()),
                     completed_requirement_ids: Arc::new(lineage.requirements.iter()
                         .filter(|(_, requirement)| PlanLineage::requirement_completed(requirement))
                         .map(|(id, _)| id.clone()).collect()),
@@ -2389,6 +2411,7 @@ impl PlanStore {
                         })
                         .collect(),
                     stale_validation_ids: BTreeSet::new(),
+                    stale_validation_reasons: BTreeMap::new(),
                     changed_validation_dependencies: BTreeSet::new(),
                 })
             })

@@ -1528,16 +1528,55 @@ fn websocket_config() -> WebSocketConfig {
     config
 }
 
+// Tungstenite returns only the raw bytes read alongside a failed upgrade's
+// headers. Don't let a prefix masquerade as a provider/authentication error.
+// Preserve bodies that are already complete without attempting further reads.
+fn complete_upgrade_rejection_body(
+    status: StatusCode,
+    headers: &HeaderMap,
+    tail: Option<Vec<u8>>,
+) -> Option<String> {
+    if status.is_informational()
+        || matches!(
+            status,
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+        )
+        || headers.contains_key(http::header::TRANSFER_ENCODING)
+        || headers
+            .get_all(http::header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return None;
+    }
+
+    let lengths = headers.get_all(http::header::CONTENT_LENGTH);
+    let mut lengths = lengths.iter();
+    let length = lengths.next()?.to_str().ok()?;
+    if lengths.next().is_some()
+        || length.is_empty()
+        || !length.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let bytes = tail?;
+    if length.parse::<usize>().ok()? != bytes.len() {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn map_ws_error(err: WsError, url: &Url) -> ApiError {
     match err {
         WsError::Http(response) => {
             let status = response.status();
             let headers = response.headers().clone();
             let retry_after = codex_http_client::RetryAfter::from_headers(&headers);
-            let body = response
-                .body()
-                .as_ref()
-                .and_then(|bytes| String::from_utf8(bytes.clone()).ok());
+            let body = complete_upgrade_rejection_body(status, &headers, response.into_body());
+            if body.is_none() {
+                debug!(%status, "WebSocket upgrade rejection has no verified complete UTF-8 body");
+            }
             ApiError::Transport(TransportError::Http {
                 status,
                 url: Some(url.to_string()),
@@ -1611,7 +1650,7 @@ fn classify_early_rejection(staged: StagedWsMessage, prior_write_id: usize) -> O
             }
             // Without a validated response.created, a response-scoped
             // error might belong to an earlier response on this socket.
-            map_wrapped_websocket_error_event(&envelope, &text, |_| false)?
+            map_wrapped_websocket_error_event(&envelope, &text, staged.received_at, |_| false)?
         }
         Message::Close(frame) => websocket_response_close_error(frame, false),
         _ => return None,
@@ -1622,6 +1661,7 @@ fn classify_early_rejection(staged: StagedWsMessage, prior_write_id: usize) -> O
 fn map_wrapped_websocket_error_event(
     envelope: &Value,
     original_payload: &str,
+    received_at: Instant,
     admits_response_id: impl FnOnce(&str) -> bool,
 ) -> Option<ApiError> {
     // A late error can be the first frame dequeued after a new send. Honor
@@ -1648,13 +1688,14 @@ fn map_wrapped_websocket_error_event(
     let mut headers = headers.as_ref().map(json_headers_to_http_headers);
     let mut retry_after = headers
         .as_ref()
-        .and_then(codex_http_client::RetryAfter::from_headers);
+        .and_then(|headers| codex_http_client::RetryAfter::from_headers_at(headers, received_at));
     if let Some(nested) = error.as_ref()
         .and_then(|error| error.headers.as_ref())
         .and_then(Value::as_object)
     {
         let nested = json_headers_to_http_headers(nested);
-        retry_after = codex_http_client::RetryAfter::from_headers(&nested).or(retry_after);
+        retry_after = codex_http_client::RetryAfter::from_headers_at(&nested, received_at)
+            .or(retry_after);
         headers.get_or_insert_with(HeaderMap::new)
             .extend(nested);
     }
@@ -1778,12 +1819,13 @@ async fn run_websocket_response_stream(
         };
         let dequeued_at = Instant::now();
         let mut raw_ingress_residence = None;
-        let mut received_at = None;
+        // Every successful message below replaces this value with its original receipt.
+        let mut received_at = dequeued_at;
         let response = response.map(|result| {
             result.map(|result| {
                 result.map(|staged| {
                     raw_ingress_residence = Some(dequeued_at.duration_since(staged.received_at));
-                    received_at = Some(staged.received_at);
+                    received_at = staged.received_at;
                     staged.message
                 })
             })
@@ -1791,19 +1833,19 @@ async fn run_websocket_response_stream(
         // Before the poll telemetry: a `tracing::enabled!` check there can make a filtered
         // subscriber drop the next event on this thread.
         if let Some(silence) = silence.as_mut() {
-            match (&response, received_at) {
-                (Ok(Some(Ok(Message::Text(_) | Message::Binary(_)))), Some(received_at)) => {
+            match &response {
+                Ok(Some(Ok(Message::Text(_) | Message::Binary(_)))) => {
                     report_silence(silence.frame_received(received_at));
                 }
-                (Ok(Some(Ok(Message::Close(_)))), _) => {
+                Ok(Some(Ok(Message::Close(_)))) => {
                     report_silence(silence.response_ended(Some(ConnectionEnd::Closed)));
                 }
-                (Ok(Some(Err(error))), _) => {
+                Ok(Some(Err(error))) => {
                     report_silence(silence.response_ended(ConnectionEnd::from_error(error)));
                 }
-                (Ok(None), _) => report_silence(silence.response_ended(/*end*/ None)),
+                Ok(None) => report_silence(silence.response_ended(/*end*/ None)),
                 // A timeout has already been reported.
-                (Ok(Some(Ok(_))) | Err(_), _) => {}
+                Ok(Some(Ok(_))) | Err(_) => {}
             }
         }
         if let Some(t) = telemetry.as_ref() {
@@ -1839,8 +1881,9 @@ async fn run_websocket_response_stream(
                 });
                 let events = match interpreter.process_payload_with_error_mapper(
                     &text,
+                    received_at,
                     |envelope, interpreter| {
-                        map_wrapped_websocket_error_event(envelope, &text, |id| {
+                        map_wrapped_websocket_error_event(envelope, &text, received_at, |id| {
                             interpreter.admits_error_response_id(id)
                         })
                     },

@@ -1,4 +1,5 @@
 use crate::chars::Char;
+use crate::score::WideScore;
 use crate::Matcher;
 
 impl Matcher {
@@ -11,7 +12,7 @@ impl Matcher {
         mut start: usize,
         mut end: usize,
         indices: &mut Vec<u32>,
-    ) -> Option<u16> {
+    ) -> Option<WideScore> {
         let first_char_end = if H::ASCII && N::ASCII { start + 1 } else { end };
         'nonascii: {
             if !H::ASCII || !N::ASCII {

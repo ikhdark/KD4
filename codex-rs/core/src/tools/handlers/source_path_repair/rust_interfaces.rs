@@ -35,6 +35,21 @@ pub(super) struct Change {
 }
 
 pub(super) fn changed(old: &str, new: &str, operation_deadline: Instant) -> Scan<Vec<Change>> {
+    compare(old, new, operation_deadline, false)
+}
+
+/// Composition also compares imports: restoring the same signature spelling
+/// with a different binding context is not positive restoration evidence.
+pub(super) fn restored(old: &str, new: &str, operation_deadline: Instant) -> bool {
+    compare(old, new, operation_deadline, true).is_ok_and(|changes| changes.is_empty())
+}
+
+fn compare(
+    old: &str,
+    new: &str,
+    operation_deadline: Instant,
+    restore: bool,
+) -> Scan<Vec<Change>> {
     if old == new {
         return Ok(Vec::new());
     }
@@ -45,9 +60,13 @@ pub(super) fn changed(old: &str, new: &str, operation_deadline: Instant) -> Scan
         deadline: operation_deadline.min(Instant::now() + TIME_BUDGET),
         nodes: 0,
         bytes: 0,
+        track_imports: restore,
     };
     let before = collect(old, &mut budget)?;
     let after = collect(new, &mut budget)?;
+    if restore && before.items.keys().ne(after.items.keys()) {
+        return Err("the Rust declaration set changed");
+    }
     if before.opaque != after.opaque {
         return Err("opaque Rust declaration syntax changed; generated items were not compared");
     }
@@ -99,6 +118,7 @@ struct Budget {
     deadline: Instant,
     nodes: usize,
     bytes: usize,
+    track_imports: bool,
 }
 
 impl Budget {
@@ -199,7 +219,11 @@ fn scope(
             }
             // Plain imports are not definitions and import resolution is out of
             // scope. An attributed import can be procedural-macro input.
-            "use_declaration" | "extern_crate_declaration" if attributes.is_empty() => continue,
+            "use_declaration" | "extern_crate_declaration"
+                if attributes.is_empty() && !budget.track_imports =>
+            {
+                continue;
+            }
             _ => {}
         }
         let mut signature = std::mem::take(&mut attributes);

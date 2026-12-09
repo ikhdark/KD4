@@ -135,8 +135,9 @@ impl TaskContext {
     /// An operation that stops in response should return
     /// [`TaskExit::Cancelled`] so the task settles as `cancelled`. Returning
     /// [`TaskExit::Error`] settles as `failed`, and finishing the work
-    /// anyway settles as `completed` — per SEP-2663 cancellation is
-    /// cooperative and a task may reach a non-`cancelled` terminal status.
+    /// anyway with an encodable result settles as `completed` — per
+    /// SEP-2663 cancellation is cooperative and a task may reach a
+    /// non-`cancelled` terminal status.
     pub async fn cancelled(&self) {
         let mut rx = {
             let inner = self.inner.lock().expect("task manager lock poisoned");
@@ -265,7 +266,9 @@ impl TaskManagerInner {
         if let Some(deadline) = entry.deadline {
             self.deadlines.remove(&(deadline, id.to_owned()));
         }
-        entry.deadline = task_deadline(now, entry.task.ttl_ms);
+        entry.deadline = task_deadline(now, entry.task.ttl_ms)
+            .effective(id, "terminal_retention")
+            .0;
         if let Some(deadline) = entry.deadline {
             self.deadlines.insert((deadline, id.to_owned()));
         }
@@ -300,9 +303,70 @@ impl TaskManagerInner {
     }
 }
 
-fn task_deadline(from: Instant, ttl_ms: Option<u64>) -> Option<Instant> {
-    // An unrepresentable deadline is beyond any time we can observe.
-    from.checked_add(Duration::from_millis(ttl_ms?))
+enum TaskDeadline {
+    Unlimited,
+    Finite {
+        deadline: Instant,
+        ttl_ms: u64,
+    },
+    Clamped {
+        deadline: Instant,
+        requested_ttl_ms: u64,
+        effective_ttl_ms: u64,
+    },
+}
+
+impl TaskDeadline {
+    fn effective(self, task_id: &str, phase: &'static str) -> (Option<Instant>, Option<u64>) {
+        match self {
+            Self::Unlimited => (None, None),
+            Self::Finite { deadline, ttl_ms } => (Some(deadline), Some(ttl_ms)),
+            Self::Clamped {
+                deadline,
+                requested_ttl_ms,
+                effective_ttl_ms,
+            } => {
+                tracing::warn!(
+                    task_id,
+                    phase,
+                    requested_ttl_ms,
+                    effective_ttl_ms,
+                    operation = "Instant::checked_add",
+                    disposition = "clamped_to_representable",
+                    deadline_class = "finite",
+                    "MCP task TTL exceeds the representable deadline"
+                );
+                (Some(deadline), Some(effective_ttl_ms))
+            }
+        }
+    }
+}
+
+fn task_deadline(from: Instant, ttl_ms: Option<u64>) -> TaskDeadline {
+    let Some(ttl_ms) = ttl_ms else {
+        return TaskDeadline::Unlimited;
+    };
+    if let Some(deadline) = from.checked_add(Duration::from_millis(ttl_ms)) {
+        return TaskDeadline::Finite { deadline, ttl_ms };
+    }
+
+    // Clamp to the greatest representable whole-millisecond delay. Keep the
+    // successful lower bound and its Instant; the upper bound always overflows.
+    let (mut low, mut high, mut deadline) = (0, ttl_ms, from);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if let Some(candidate) = from.checked_add(Duration::from_millis(mid)) {
+            low = mid;
+            deadline = candidate;
+        } else {
+            high = mid;
+        }
+    }
+    TaskDeadline::Clamped {
+        deadline,
+        requested_ttl_ms: ttl_ms,
+        effective_ttl_ms: low,
+    }
 }
 
 #[derive(Default)]
@@ -400,7 +464,10 @@ impl TaskOptions {
 /// SEP-2663 lets servers delete expired tasks *at any time* after the TTL,
 /// so retaining them longer as an observation grace period is a server-side
 /// policy choice, not a wire-contract change. Clients may treat the task as
-/// unusable after `createdAt + ttlMs` regardless.
+/// unusable after `createdAt + ttlMs` regardless. A finite TTL that would
+/// overflow the platform clock is clamped to the greatest representable delay.
+/// Creation advertises that effective TTL; any further clamp for the terminal
+/// observation window only affects internal retention.
 ///
 /// Tasks with `ttl_ms: None` are retained for the lifetime of the manager
 /// (spec: unlimited retention) — bound task creation or call
@@ -431,15 +498,17 @@ impl TaskManager {
         let task_id = uuid::Uuid::new_v4().to_string();
         let now = current_timestamp();
         let mut task = Task::new(task_id.clone(), TaskStatus::Working, now.clone(), now);
-        task.ttl_ms = options.ttl_ms;
+        let created = Instant::now();
+        let (deadline, ttl_ms) =
+            task_deadline(created, options.ttl_ms).effective(&task_id, "creation");
+        task.ttl_ms = ttl_ms;
         task.poll_interval_ms = options.poll_interval_ms;
         task.status_message = options.status_message;
 
-        let created = Instant::now();
         let entry = TaskEntry {
             task: task.clone(),
             terminal: None,
-            deadline: task_deadline(created, task.ttl_ms),
+            deadline,
             pending_inputs: HashMap::new(),
             used_input_keys: std::collections::HashSet::new(),
             cancel_requested: false,
@@ -492,12 +561,33 @@ impl TaskManager {
                 .catch_unwind()
                 .await;
             let payload = match result {
-                Ok(Ok(result)) => TaskPayload::Completed {
-                    result: result_to_object(&result),
+                Ok(Ok(result)) => match payload_to_object(&result) {
+                    Ok(result) => TaskPayload::Completed { result },
+                    Err(failure) => failed_payload_conversion(
+                        &id_for_task,
+                        "CallToolResult",
+                        failure,
+                        serde_json::json!({
+                            "contentBlocks": result.content.len(),
+                            "structuredContent": value_shape(result.structured_content.as_ref()),
+                            "hasMetadata": result.meta.is_some(),
+                            "isError": result.is_error,
+                        }),
+                    ),
                 },
                 Ok(Err(TaskExit::Cancelled)) => TaskPayload::Cancelled,
-                Ok(Err(TaskExit::Error(error))) => TaskPayload::Failed {
-                    error: error_to_object(&error),
+                Ok(Err(TaskExit::Error(error))) => match payload_to_object(&error) {
+                    Ok(error) => TaskPayload::Failed { error },
+                    Err(failure) => failed_payload_conversion(
+                        &id_for_task,
+                        "ErrorData",
+                        failure,
+                        serde_json::json!({
+                            "originalCode": error.code.0,
+                            "originalMessage": bounded_detail(&error.message),
+                            "originalData": value_shape(error.data.as_ref()),
+                        }),
+                    ),
                 },
                 Err(_) => failed_task("task operation panicked"),
             };
@@ -571,8 +661,8 @@ impl TaskManager {
     /// - stops with [`TaskExit::Cancelled`] → recorded as `cancelled`,
     /// - stops with [`TaskExit::Error`] → recorded as `failed` with the
     ///   error inlined (a real failure after a cancel request is not masked),
-    /// - finishes its work anyway → recorded as `completed` — per the spec,
-    ///   "the task may still reach a non-`cancelled` terminal status".
+    /// - finishes with an encodable result → recorded as `completed` — per
+    ///   the spec, "the task may still reach a non-`cancelled` terminal status".
     pub fn cancel_task(&self, task_id: &str) -> Result<(), McpError> {
         let mut inner = self.owner.inner.lock().expect("task manager lock poisoned");
         inner.sweep_expired(Instant::now());
@@ -608,9 +698,19 @@ impl TaskManager {
 }
 
 fn failed_task(message: &'static str) -> TaskPayload {
-    TaskPayload::Failed {
-        error: error_to_object(&McpError::internal_error(message.to_owned(), None)),
+    internal_task_failure(message, None)
+}
+
+fn internal_task_failure(message: &'static str, data: Option<serde_json::Value>) -> TaskPayload {
+    let error = McpError::internal_error(message, data);
+    // Encode these known envelope fields directly, without retrying serialization.
+    let mut object = JsonObject::new();
+    object.insert("code".into(), error.code.0.into());
+    object.insert("message".into(), error.message.into_owned().into());
+    if let Some(data) = error.data {
+        object.insert("data".into(), data);
     }
+    TaskPayload::Failed { error: object }
 }
 
 fn unknown_task(task_id: &str) -> McpError {
@@ -627,17 +727,72 @@ async fn run_task_operation(
     }
 }
 
-fn result_to_object(result: &CallToolResult) -> JsonObject {
-    match serde_json::to_value(result) {
-        Ok(serde_json::Value::Object(map)) => map,
-        _ => JsonObject::new(),
+enum PayloadConversionError {
+    Serialize(serde_json::Error),
+    NotAnObject,
+}
+
+fn payload_to_object(payload: &impl serde::Serialize) -> Result<JsonObject, PayloadConversionError> {
+    match serde_json::to_value(payload).map_err(PayloadConversionError::Serialize)? {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => Err(PayloadConversionError::NotAnObject),
     }
 }
 
-fn error_to_object(error: &McpError) -> JsonObject {
-    match serde_json::to_value(error) {
-        Ok(serde_json::Value::Object(map)) => map,
-        _ => JsonObject::new(),
+fn failed_payload_conversion(
+    task_id: &str,
+    payload_kind: &'static str,
+    failure: PayloadConversionError,
+    metadata: serde_json::Value,
+) -> TaskPayload {
+    let (kind, detail) = match failure {
+        PayloadConversionError::Serialize(error) => {
+            ("serialization_error", bounded_detail(&error.to_string()))
+        }
+        PayloadConversionError::NotAnObject => (
+            "unexpected_shape",
+            "MCP task payload did not serialize as an object".to_owned(),
+        ),
+    };
+    tracing::warn!(
+        task_id,
+        payload_kind,
+        failure_kind = kind,
+        detail = %detail,
+        payload_status = "failed",
+        "MCP task payload conversion failed"
+    );
+    internal_task_failure(
+        "MCP task payload conversion failed",
+        Some(serde_json::json!({
+            "taskId": task_id,
+            "payloadKind": payload_kind,
+            "failureKind": kind,
+            "detail": detail,
+            "terminalStatus": "failed",
+            "payloadMetadata": metadata,
+        })),
+    )
+}
+
+fn bounded_detail(text: &str) -> String {
+    const MAX_CHARS: usize = 256;
+    match text.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+fn value_shape(value: Option<&serde_json::Value>) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        None => serde_json::json!({ "kind": "absent" }),
+        Some(Value::Null) => serde_json::json!({ "kind": "null" }),
+        Some(Value::Bool(_)) => serde_json::json!({ "kind": "boolean" }),
+        Some(Value::Number(_)) => serde_json::json!({ "kind": "number" }),
+        Some(Value::String(s)) => serde_json::json!({ "kind": "string", "bytes": s.len() }),
+        Some(Value::Array(a)) => serde_json::json!({ "kind": "array", "items": a.len() }),
+        Some(Value::Object(o)) => serde_json::json!({ "kind": "object", "fields": o.len() }),
     }
 }
 

@@ -438,6 +438,17 @@ pub(crate) fn decode_io(e: io::Error) -> Error {
 // internal Error "sources"
 
 #[derive(Debug)]
+pub(crate) struct ReadDeadlineUnrepresentable(pub(crate) std::time::Duration);
+
+impl fmt::Display for ReadDeadlineUnrepresentable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "read timeout {:?} has no representable deadline", self.0)
+    }
+}
+
+impl StdError for ReadDeadlineUnrepresentable {}
+
+#[derive(Debug)]
 pub(crate) struct TimedOut;
 
 impl fmt::Display for TimedOut {

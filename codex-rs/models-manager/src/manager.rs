@@ -1954,12 +1954,15 @@ impl OpenAiModelsManager {
     async fn prepare_catalog(&self, models: Vec<ModelInfo>) -> CoreResult<NormalizedModelCatalog> {
         let nonempty = !models.is_empty();
         let normalized = normalize_model_catalog_with_rejections(models);
+        if nonempty && normalized.models.is_empty() {
+            // Quarantine is not an empty response. Do not publish a fallback
+            // or attach the rejected representation's validator to it.
+            return Err(CodexErr::InvalidRequest(
+                "nonempty model discovery catalog contained no usable definitions".into(),
+            ));
+        }
         if self.endpoint_client.has_authoritative_catalog() {
-            if nonempty && normalized.models.is_empty() {
-                return Err(CodexErr::InvalidRequest(
-                    "nonempty model discovery catalog contained no usable definitions".into(),
-                ));
-            }
+            // Discovery explicitly establishes membership, including zero models.
             return Ok(normalized);
         }
         let rejected_slugs = normalized.rejected_slugs;

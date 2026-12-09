@@ -64,6 +64,268 @@ fn regular_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.file_attributes() & REPARSE == 0)
 }
 
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const READ_ATTRIBUTES: u32 = 0x80;
+const RESOURCE_RECEIPT_OVERRIDE: &str = "CODEX_CARGO_BUILD_RESOURCE_ROOT";
+const LANES_ROOT_OVERRIDE: &str = "CODEX_CARGO_LANES_ROOT";
+const FALLBACK_LANES_ROOT_OVERRIDE: &str = "KDR_CARGO_FALLBACK_LANES_ROOT";
+
+struct DiagnosticInventory {
+    listed_root: bool,
+    files: u64,
+    bytes: u128,
+    issues: usize,
+    examples: Vec<String>,
+}
+
+impl DiagnosticInventory {
+    fn new() -> Self {
+        Self {
+            listed_root: false,
+            files: 0,
+            bytes: 0,
+            issues: 0,
+            examples: Vec::new(),
+        }
+    }
+
+    fn issue(&mut self, path: &Path, error: &io::Error) {
+        self.issues += 1;
+        if self.examples.len() < 8 {
+            self.examples.push(format!(
+                r#"{{"path":{},"error":{}}}"#,
+                crate::resources::json_string(&path.to_string_lossy()),
+                crate::resources::json_string(&error.to_string())
+            ));
+        }
+    }
+
+    fn list(&mut self, dir: &Path, root: bool, mut visit: impl FnMut(&mut Self, fs::DirEntry)) {
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                self.listed_root |= root;
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => visit(self, entry),
+                        Err(error) => self.issue(dir, &error),
+                    }
+                }
+            }
+            Err(error) => self.issue(dir, &error),
+        }
+    }
+
+    fn file(&mut self, path: &Path) {
+        match open_selection_record(path).and_then(|file| file.metadata()) {
+            Ok(info) => {
+                self.files += 1;
+                self.bytes += u128::from(info.len());
+            }
+            Err(error) => self.issue(path, &error),
+        }
+    }
+
+    fn report(&self, out: &mut impl Write, root: &Path, scope: &str) -> io::Result<()> {
+        let complete = self.listed_root && self.issues == 0;
+        let status = if complete {
+            "complete"
+        } else if self.listed_root {
+            "partial"
+        } else {
+            "unobserved"
+        };
+        let totals = if complete {
+            format!(r#""fileCount":{},"logicalBytes":{}"#, self.files, self.bytes)
+        } else {
+            r#""fileCount":null,"logicalBytes":null"#.to_owned()
+        };
+        let observed = if !complete && self.files != 0 {
+            format!(
+                r#","observedFileCount":{},"observedLogicalBytes":{}"#,
+                self.files, self.bytes
+            )
+        } else {
+            String::new()
+        };
+        write!(
+            out,
+            r#"{{"root":{},"scope":{},"status":"{status}",{totals}{observed},"issueCount":{},"issueExamples":[{}]}}"#,
+            crate::resources::json_string(&root.to_string_lossy()),
+            crate::resources::json_string(scope),
+            self.issues,
+            self.examples.join(","),
+        )
+    }
+}
+
+// Keep each verified component open without FILE_SHARE_DELETE while using the
+// pathname below it. Opening with OPEN_REPARSE_POINT checks the component
+// itself; a junction must not authorize a scan of its destination.
+fn open_diagnostic_dir(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .access_mode(READ_ATTRIBUTES)
+        .share_mode(SHARE_READ_WRITE)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(path)?;
+    let info = file.metadata()?;
+    if !info.is_dir() || info.file_attributes() & REPARSE != 0 {
+        return Err(io::Error::other("not a direct directory"));
+    }
+    Ok(file)
+}
+
+fn open_diagnostic_root(path: &Path, inventory: &mut DiagnosticInventory) -> Option<Vec<File>> {
+    use std::path::{Component, Prefix};
+
+    let supported = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(),
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    );
+    if !path.is_absolute()
+        || !supported
+        || path.components().any(|c| {
+            matches!(c, Component::ParentDir)
+                || matches!(c, Component::Normal(name) if name.to_str().is_none_or(|s| {
+                    s.ends_with(['.', ' ']) || s.contains([':', '/', '\\'])
+                }))
+        })
+    {
+        inventory.issue(path, &io::Error::other("not an unambiguous absolute path"));
+        return None;
+    }
+
+    let ancestors: Vec<_> = path.ancestors().take_while(|p| p.has_root()).collect();
+    let mut held = Vec::with_capacity(ancestors.len());
+    for part in ancestors.into_iter().rev() {
+        match open_diagnostic_dir(part) {
+            Ok(dir) => held.push(dir),
+            Err(error) => {
+                inventory.issue(part, &error);
+                return None;
+            }
+        }
+    }
+    Some(held)
+}
+
+fn diagnostic_token(name: &str, prefix: &str, suffix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .and_then(|name| name.strip_suffix(suffix))
+        .is_some_and(|token| {
+            token.len() == 32
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+fn cargo_resource_inventory(root: &Path) -> DiagnosticInventory {
+    let mut inventory = DiagnosticInventory::new();
+    if let Some(_held) = open_diagnostic_root(root, &mut inventory) {
+        inventory.list(root, true, |inventory, entry| {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| diagnostic_token(name, "", ".json"))
+            {
+                inventory.file(&entry.path());
+            }
+        });
+    }
+    inventory
+}
+
+fn cargo_message_inventory(root: &Path) -> DiagnosticInventory {
+    let mut inventory = DiagnosticInventory::new();
+    if let Some(_held) = open_diagnostic_root(root, &mut inventory) {
+        let marker = root.join(LANES_MARKER);
+        let validated = (|| {
+            let file = open_selection_record(&marker)?;
+            let mut magic = String::new();
+            file.take(128).read_to_string(&mut magic)?;
+            if magic.len() == 128 || magic.trim_end() != LANES_MAGIC {
+                return Err(io::Error::other("unrecognized managed Cargo lanes root"));
+            }
+            Ok(())
+        })();
+        if let Err(error) = validated {
+            inventory.issue(&marker, &error);
+            return inventory;
+        }
+        inventory.list(root, true, |inventory, lane| {
+            if !lane.file_name().to_str().is_some_and(managed_lane_name) {
+                return;
+            }
+            let path = lane.path();
+            let _held_lane = match open_diagnostic_dir(&path) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    inventory.issue(&path, &error);
+                    return;
+                }
+            };
+            inventory.list(&path, false, |inventory, entry| {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| diagnostic_token(name, ".cargo-messages-", ".jsonl"))
+                {
+                    inventory.file(&entry.path());
+                }
+            });
+        });
+    }
+    inventory
+}
+
+/// Observe canonical KDR storage only. Names identify the census population,
+/// not whether a build completed, a log is retained, or a record is unpinned.
+/// This is a live walk, not an atomic snapshot or input to deletion.
+#[allow(dead_code)] // called by the stage-zero diagnostics entrypoint
+pub fn report_cargo_diagnostic_storage(checkout: &Path) -> io::Result<()> {
+    let root = crate::resources::canonical_main_root(checkout)
+        .join(".local")
+        .join("builds");
+    let receipts = root.join("resources").join("receipts");
+    let lanes = root.join("targets").join("lanes");
+    let resource_inventory = cargo_resource_inventory(&receipts);
+    let message_inventory = cargo_message_inventory(&lanes);
+    let overrides: Vec<_> = [
+        RESOURCE_RECEIPT_OVERRIDE,
+        LANES_ROOT_OVERRIDE,
+        FALLBACK_LANES_ROOT_OVERRIDE,
+    ]
+    .into_iter()
+    .filter(|&name| {
+        std::env::var_os(name).is_some_and(|value| {
+            name == RESOURCE_RECEIPT_OVERRIDE || !value.to_string_lossy().trim().is_empty()
+        })
+    })
+    .map(crate::resources::json_string)
+    .collect();
+
+    let mut out = io::stdout().lock();
+    write!(out, r#"{{"schemaVersion":1,"resourceReceipts":"#)?;
+    resource_inventory.report(
+        &mut out,
+        &receipts,
+        "<32 lowercase hex>.json directly in receipts",
+    )?;
+    write!(out, r#","cargoMessageSpools":"#)?;
+    message_inventory.report(
+        &mut out,
+        &lanes,
+        ".cargo-messages-<32 lowercase hex>.jsonl directly in managed source-qualified lanes",
+    )?;
+    writeln!(
+        out,
+        r#","configuredOverridesNotScanned":[{}],"outsideScope":"legacy pools, alternate roots, and per-command paths are unobserved","basis":"live logical file sizes; no completion, pin, or deletion eligibility inferred"}}"#,
+        overrides.join(",")
+    )
+}
+
 // This is selection only. The managed Cargo owner rechecks the generation and
 // acquires its existing coordination, reservation and Cargo locks to detach.
 #[allow(dead_code)] // stage-zero exposes this selector to the live managed runner
@@ -113,7 +375,7 @@ fn open_selection_record(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn managed_lane_name(name: &str) -> bool {
+pub(super) fn managed_lane_name(name: &str) -> bool {
     let Some((base, qualified)) = name.rsplit_once("-ws-") else {
         return false;
     };

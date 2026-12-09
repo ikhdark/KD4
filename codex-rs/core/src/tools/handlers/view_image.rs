@@ -165,6 +165,18 @@ impl ViewImageHandler {
                 )));
             }
         };
+        let image_detail = match detail {
+            Some(ViewImageDetail::Original) => {
+                if !can_request_original_image_detail(&turn.model_info) {
+                    return Err(FunctionCallError::RespondToModel(
+                        "view_image.detail `original` is unavailable for the current model; use `low`, `high`, or omit `detail` for default high resized behavior".to_string(),
+                    ));
+                }
+                ImageDetail::Original
+            }
+            Some(ViewImageDetail::Low) => ImageDetail::Low,
+            Some(ViewImageDetail::High) | None => DEFAULT_IMAGE_DETAIL,
+        };
 
         let Some(turn_environment) = wait_for_tool_environment(
             &step_context.environments,
@@ -250,17 +262,6 @@ impl ViewImageHandler {
                 ))
             })?;
         }
-
-        let can_request_original_detail = can_request_original_image_detail(&turn.model_info);
-        let use_original_detail =
-            can_request_original_detail && matches!(detail, Some(ViewImageDetail::Original));
-        let image_detail = if use_original_detail {
-            ImageDetail::Original
-        } else if matches!(detail, Some(ViewImageDetail::Low)) {
-            ImageDetail::Low
-        } else {
-            DEFAULT_IMAGE_DETAIL
-        };
 
         // The history insertion path owns image decoding and resizing.
         let image_url = data_url_from_bytes("application/octet-stream", &file_bytes);

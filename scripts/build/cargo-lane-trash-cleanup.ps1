@@ -120,7 +120,8 @@ function Get-SafeTrashDirectory {
         # contain published evidence or a marker for unconfirmed lane cleanup.
         $children = @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop)
         foreach ($child in $children) {
-            if ($child.Name -in @("test-runner-logs", ".lane-cleanup-unconfirmed")) { return $null }
+            if ($child.Name -in @("test-runner-logs", ".lane-cleanup-unconfirmed") -or
+                $child.Name.StartsWith(".cargo-messages-", [StringComparison]::OrdinalIgnoreCase)) { return $null }
         }
         # Cargo holds locks under a profile or a target/profile directory.
         # Keep this bounded to two levels and never traverse junctions.

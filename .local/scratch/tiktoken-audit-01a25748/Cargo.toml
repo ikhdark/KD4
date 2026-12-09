@@ -1,0 +1,20 @@
+[package]
+name = "tiktoken-audit-observer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tiktoken-rs = { path = "C:/Users/kuh/Desktop/kd4/third_party/tiktoken-rs" }
+anyhow = { path = "C:/Users/kuh/Desktop/kd4/third_party/anyhow" }
+fancy-regex = "=0.19.2"
+regex = "=1.13.2"
+rustc-hash = "=2.1.3"
+
+[patch.crates-io]
+anyhow = { path = "C:/Users/kuh/Desktop/kd4/third_party/anyhow" }
+
+[[bin]]
+name = "tiktoken-audit-observer"
+path = "observe.rs"
+test = false

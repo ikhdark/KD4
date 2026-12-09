@@ -268,14 +268,37 @@ impl ServerCapabilities {
         Some(serde_json::from_value(Value::Object(settings.clone())).unwrap_or_default())
     }
 
-    /// Returns `true` if the skills extension (SEP-2640) is declared.
+    /// Parse the advertised settings without treating invalid data as defaults.
+    pub fn try_skills(&self) -> Result<Option<SkillsCapability>, serde_json::Error> {
+        self.extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get(super::SKILLS_EXTENSION_ID))
+            .map(|settings| serde_json::from_value(Value::Object(settings.clone())))
+            .transpose()
+    }
+
+    fn usable_skills(&self) -> Option<SkillsCapability> {
+        match self.try_skills() {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::warn!(
+                    extension = super::SKILLS_EXTENSION_ID,
+                    error_category = ?error.classify(),
+                    "ignoring malformed MCP skills capability settings",
+                );
+                None
+            }
+        }
+    }
+
+    /// Returns `true` if the skills extension (SEP-2640) has valid settings.
     pub fn supports_skills(&self) -> bool {
-        self.skills().is_some()
+        self.usable_skills().is_some()
     }
 
     /// Returns `true` if the server serves `resources/directory/read`.
     pub fn supports_directory_read(&self) -> bool {
-        self.skills().is_some_and(|skills| skills.directory_read)
+        self.usable_skills().is_some_and(|skills| skills.directory_read)
     }
 }
 

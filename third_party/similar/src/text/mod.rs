@@ -441,9 +441,11 @@ impl TextDiffConfig {
         self
     }
 
-    /// Sets a timeout for thediff operation.
+    /// Sets a timeout for the diff operation.
     ///
     /// This is like [`deadline`](Self::deadline) but accepts a duration.
+    /// If the deadline would overflow the clock, the duration is treated as zero.
+    /// Without a supported clock, the timeout has no effect.
     pub fn timeout(&mut self, timeout: Duration) -> &mut Self {
         self.deadline = Some(Deadline::Relative(timeout));
         self

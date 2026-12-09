@@ -2201,9 +2201,19 @@ impl RolloutRecordDecoder {
         if let Some(typed) = RolloutLine::try_decode_typed_json(line) {
             return match typed {
                 Ok(line) => Ok(Some(line.item)),
-                Err(error) if error.is_eof() && !terminated => {
+                Err(error) if error.is_eof() => {
+                    // Append preflight preserves the fragment and may add its
+                    // missing newline. The delimiter must not turn the same
+                    // incomplete JSON into a fatal record on the next replay.
+                    // Other syntax, unsupported variants, and semantic errors
+                    // remain fatal; this record never becomes a valid item.
+                    warn!(
+                        record = self.record_number,
+                        bytes = line.len(),
+                        "incomplete typed rollout record: {error}"
+                    );
                     self.parse_errors = self.parse_errors.saturating_add(1);
-                    self.last_record_partial = true;
+                    self.last_record_partial = !terminated;
                     Ok(None)
                 }
                 Err(error) => Err(typed_rollout_error(self.record_number, error)),
@@ -2443,7 +2453,7 @@ fn open_log_file_with_options(
     repair_tail: bool,
 ) -> std::io::Result<(PathBuf, LockedRolloutFile)> {
     let payload_retention = crate::payload_artifact::lock_publication(path)?;
-    let (path, append_lock) = compression::lock_rollout_for_append_blocking(path)?;
+    let (path, append_lock, _write_lock) = compression::lock_rollout_for_append_blocking(path)?;
     let Some(parent) = path.parent() else {
         return Err(IoError::other(format!(
             "rollout path has no parent: {}",
@@ -2452,7 +2462,6 @@ fn open_log_file_with_options(
     };
     fs::create_dir_all(parent)?;
 
-    let _write_lock = compression::lock_rollout_for_write_blocking(&path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true).append(true).create(create);
 

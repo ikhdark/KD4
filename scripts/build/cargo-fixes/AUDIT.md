@@ -1,0 +1,201 @@
+# Cargo correctness audit reconciliation
+
+Audit: `Cargo_Performance_WallClock_Correctness_Audit.txt` (2026-12-08), SHA-256
+`6353cf4da2957ebfda0b4031da5d3144e5d4ee4e0e59c6d37ddde758844caee6`.
+Build input: upstream `3acc79c0c841844675bc53a605922dbfc441e750` plus the
+listed overlays. The audit's historical tree is not a build input.
+
+[Windows build and provenance](../../../third_party/cargo/SOURCE.md)
+
+## Disposition
+
+- Source patched: 89. This is not a per-finding runtime pass.
+- Partial: 11; open without a patch: 4. See the remaining work in each row.
+- Outside the active Windows build/run path: 8.
+- Benchmark only: 32. No unmeasured optimization or speedup was adopted.
+
+## Verification
+
+The Windows entrypoint authenticated the archive, applied ten required overlays
+to 76 staged files, and completed the locked, all-static MSVC release build
+(`x86_64-pc-windows-msvc`, exit 0). It executed the resulting Cargo for version
+identification and reported:
+
+- [Built Cargo](../../../.scratch/vendored-cargo-3acc79c0c/target/x86_64-pc-windows-msvc/release/cargo.exe),
+  release `1.100.1`, upstream commit `3acc79c0c841844675bc53a605922dbfc441e750`.
+- SHA-256: `fd90de50dfa46a3cf25a6e9d244c00317ec97079bd032f7c36fda9ecc1c25fdb`.
+- One warning remains: the upstream dep-info parser re-export no longer has an
+  in-crate caller after the canonical comparison change. The separate optional
+  1Password package was not selected by this production executable-only build.
+
+An attempted Rustup sync was canceled. The numeric toolchain had no installed
+rustc. The build now disables auto-install and accepted the installed stable
+pair only after checking its Cargo commit, compiler release and host. Earlier
+build attempts also caught conflicting timing/doc-lock preimages and compile
+errors in publish framing, path templates, credentials, and timing ownership;
+they were corrected before the successful rebuild. No upstream tests were
+authored or run. Nothing was installed or published; PATH was not changed.
+
+KDR's path-specific implementation discovery returned `uncovered` (exit 3,
+zero admitted procedures). Source inspection found a staged Cargo verifier
+under development in KDR, but no live entrypoint for it in the catalog.
+Behavioral verification needs an admitted KDR workload bound to the binary,
+with the actual Cargo operation and a preserved valid path; an executable
+identity check does not cover failure, restart, concurrency or consumers.
+
+The native completion ledger also reported a discontinuity between managed
+PowerShell patch receipts: the builder received a concurrent, complementary
+custody/cleanup revision before the next guarded write. The final builder
+revision (`5a1272474e7dad23c07080cba08013051406eb78c6e26de4891d2dcaafd5dce4`)
+ran the successful build. The receipt gap is still open; the earlier mutation
+was not replayed. No default build/output location or explicit path changed.
+The renamed Rustup locator has only local call sites; the ledger's ambiguous
+`Get` hits include independent PowerShell commands such as `Get-StartApps`,
+`Get-Command`, and `Get-Variable`.
+
+| ID | Finding | Source disposition | Overlay | Limit or next action |
+|---|---|---|---|---|
+| R01 | Replacement failures are discarded with --no-track | Source patched | [operations](operations.json) |  |
+| R02 | A failed install-metadata save can become success | Source patched | [operations](operations.json) |  |
+| R03 | Install dry-run mutates persistent installation records | Source patched | [operations](operations.json) |  |
+| R04 | Orphan executable ownership is removed before deletion succeeds | Source patched | [operations](operations.json) |  |
+| R05 | Installation records are truncated in place and saved as a non-atomic pair | Partial | [operations](operations.json) | Both formats serialize before truncation; a compatible interruption/recovery protocol remains open. The two live files also coordinate legacy Cargo, so replacing their inodes or unconditionally replaying a journal is unsafe. |
+| R06 | Uninstalling one binary is blocked by a different missing binary | Source patched | [operations](operations.json) |  |
+| R07 | cargo remove can delete still-needed transitive and workspace package overrides | Source patched | [operations](operations.json) |  |
+| R08 | Rustdoc merge drops both filesystem locks before using the protected files | Source patched | [fix-and-cache](fix-and-cache.json) |  |
+| R09 | cargo fix rolls back shared source after releasing its global lock | Source patched | [fix-and-cache](fix-and-cache.json) |  |
+| R10 | cargo fix error exits can bypass restoration of already changed files | Source patched | [fix-and-cache](fix-and-cache.json) |  |
+| R11 | Fix IPC can stall acceptance and shutdown on an unfinished connection | Source patched | [fix-and-cache](fix-and-cache.json) |  |
+| R12 | cargo fix rejects a valid target root without a .rs extension | Source patched | [fix-and-cache](fix-and-cache.json) |  |
+| R13 | Versioned vendor directories are trusted on checksum-file existence alone | Source patched | [operations](operations.json) |  |
+| R14 | Vendor cleanup can delete a nested local dependency's source directory | Source patched | [operations](operations.json) |  |
+| R15 | Vendor replacement ignores removal failures and destroys the prior tree before success | Source patched | [operations](operations.json) |  |
+| R16 | Vendor traversal silently skips files it could not enumerate | Source patched | [operations](operations.json) |  |
+| R17 | Vendoring holds the global download lock through local file work | Benchmark only | — | No measured benefit; no optimization adopted. |
+| R18 | Full and documentation clean are not coordinated with concurrent builds | Partial | [operations](operations.json) | Help documents prohibited overlap; enforcement needs stable lock identities outside the removable target/build trees. |
+| R19 | Clean walks the complete tree twice and adds per-file Windows handle work | Benchmark only | — | No measured benefit; no optimization adopted. |
+| R20 | Package-specific clean can resolve and fetch before discovering there is little to remove | Benchmark only | — | No measured benefit; no optimization adopted. |
+| R21 | Clean can return success while inaccessible entries remain | Source patched | [operations](operations.json) |  |
+| R22 | Targeted fetch omits host-only dependencies of host-built packages | Source patched | [operations](operations.json) |  |
+| R23 | Publish-confirmation timeout does not bound blocking lock and network stages | Partial | [registry-transport](registry-transport.json) | One deadline now covers nonblocking cache-lock waits, yielding queries and sleeps. Synchronous Git/credential providers still require cooperative cancellation or bounded isolation. |
+| R24 | Publish confirmation queries independent packages serially | Benchmark only | — | No measured benefit; no optimization adopted. |
+| R25 | Analysis-log write, flush, channel, and worker errors are ignored | Source patched | [timing](timing.json) |  |
+| R26 | Timing logging retains unbounded data and clones whole logs | Benchmark only | — | No measured benefit; no optimization adopted. |
+| R27 | Millisecond run-ID collisions can overwrite and mix analysis logs | Source patched | [timing](timing.json) |  |
+| R28 | JSON timestamps record background serialization time rather than event time | Source patched | [timing](timing.json) |  |
+| R29 | Timing reports can present failed or truncated sessions without a failure/completeness state | Source patched | [timing](timing.json) |  |
+| R30 | Exact report-ID lookup scans and sorts the entire log directory | Benchmark only | — | No measured benefit; no optimization adopted. |
+| R31 | External-command listing disagrees with actual executable selection | Source patched | [cli-registry](cli-registry.json) |  |
+| R32 | Long registry search result fields can underflow the description width | Source patched | [cli-registry](cli-registry.json) |  |
+| R33 | Ellipsis truncation shortens text that already fits exactly | Source patched | [cli-registry](cli-registry.json) |  |
+| R34 | Duration parsing accepts a multiplication that overflows u64 | Source patched | [cli-registry](cli-registry.json) |  |
+| R35 | Spelling suggestions do full edit-distance work despite a small cutoff | Benchmark only | — | No measured benefit; no optimization adopted. |
+| R36 | Directory-based binary lint suggests renaming main.rs instead of its directory | Source patched | [cli-registry](cli-registry.json) |  |
+| R37 | Cargo's own build script does not track all inputs used for embedded metadata | Outside active workflow | [cli-registry](cli-registry.json) | The failing incremental watch path is in a development tree. KD4 freshly extracts the production source and creates the commit sidecar before compiling. |
+| R38 | cargo remove rewrites the root manifest even when cleanup changes nothing | Benchmark only | — | No measured benefit; no optimization adopted. |
+| WR01 | Configuration merges fail to restore the key path between siblings | Source patched | [config](config.json) |  |
+| WR02 | Git checkout tracking incorrectly requires the commit directory name to be globally unique | Source patched | [fix-and-cache](fix-and-cache.json) |  |
+| WR03 | A yanked precise selection bypasses the minimum publish-age filter | Source patched | [config](config.json) | Eligibility is fixed; the existing early yanked-version warning can still precede a later age rejection. |
+| WR04 | GC arithmetic overflows for accepted long retention ages and frequencies | Source patched | [fix-and-cache](fix-and-cache.json) |  |
+| WR05 | Short automatic GC retention can delete dependencies prepared for the current build | Source patched | [fix-and-cache](fix-and-cache.json) | Automatic age cutoffs are conservative below the timestamp tracking resolution; explicit manual cleanup is unchanged. |
+| WR06 | Build-directory interpolation reinterprets braces inside expanded filesystem paths | Source patched | [config](config.json) |  |
+| WR07 | Unused build-directory substitutions impose unnecessary UTF-8 requirements | Source patched | [config](config.json) |  |
+| WR08 | Acyclic shared configuration includes are rejected as cycles | Source patched | [config](config.json) |  |
+| WR09 | Optional includes hide filesystem access errors as missing files | Source patched | [config](config.json) |  |
+| WR10 | Rooted configuration reload keeps derived network settings from the previous root | Source patched | [config](config.json) |  |
+| WR11 | Atomic manifest replacement can overwrite concurrent manifest or script edits | Partial | [fix-and-cache](fix-and-cache.json) | Coordinates patched Windows Cargo writers and rejects detected snapshot/link changes. A noncooperating editor can still race comparison and rename. |
+| WR12 | Dependency path serialization rewrites legal Unix backslashes and panics on non-UTF-8 | Source patched | [config](config.json) |  |
+| WR13 | Target autodiscovery suppresses filesystem errors and can silently omit binaries | Source patched | [config](config.json) |  |
+| WR14 | Per-registry publish-age policy depends on which alias interns a shared URL first | Source patched | [config](config.json) |  |
+| WR15 | Package downloads have no bound on aggregate buffered response bodies | Benchmark only | — | No measured benefit; no optimization adopted. |
+| WR16 | Synchronous archive extraction blocks foreground download completion and progress | Benchmark only | — | No measured benefit; no optimization adopted. |
+| WR17 | A size limit for one cache category triggers recursive size scans of unrelated categories | Benchmark only | — | No measured benefit; no optimization adopted. |
+| WR18 | GC repeats identical parent-name SQL lookups for every deleted child | Benchmark only | — | No measured benefit; no optimization adopted. |
+| WR19 | Git size cleanup can perform quadratic scans and Vec shifts | Benchmark only | — | No measured benefit; no optimization adopted. |
+| WR20 | Combined download-size cleanup sorts and allocates the whole cache even when nothing must be removed | Benchmark only | — | No measured benefit; no optimization adopted. |
+| WR21 | Direct-minimal-version selection fully sorts and allocates a discarded tail | Benchmark only | — | No measured benefit; no optimization adopted. |
+| WR22 | Configuration existence and key enumeration clone whole value subtrees | Benchmark only | — | No measured benefit; no optimization adopted. |
+| WR23 | The embedded-script default build directory is recomputed on every access | Benchmark only | — | No measured benefit; no optimization adopted. |
+| WR24 | Profile construction repeatedly rebuilds inherited custom-profile chains | Benchmark only | — | No measured benefit; no optimization adopted. |
+| WR25 | Target-name sorting clones strings for every sort key evaluation | Benchmark only | — | No measured benefit; no optimization adopted. |
+| COMP-01 | Fine-grained locking leaves build-script execution under a shared unit lock | Source patched | [compiler](compiler.json) |  |
+| COMP-02 | Fine-grained compilation decides freshness and invalidates fingerprints before obtaining the write lock | Partial | [compiler](compiler.json) | Fingerprint invalidation is exclusive. Queued jobs still need post-lock freshness revalidation and a switch to the ordinary fresh output path without changing scheduler/diagnostic semantics. |
+| COMP-03 | Windows unit-lock downgrade does not release the existing exclusive lock | Source patched | [compiler](compiler.json) |  |
+| COMP-04 | Windows streaming can drop the final partial line on immediate broken-pipe EOF | Source patched | [utility-crates](utility-crates.json) |  |
+| COMP-05 | A transient nonzero compiler probe is persisted and replayed as a lasting failure | Source patched | [compiler](compiler.json) |  |
+| COMP-06 | Compiler-info caching omits inherited output-affecting environment | Partial | [compiler](compiler.json) | Known inherited rustc settings enter the cache key. Arbitrary inherited wrapper and external inputs still need a validity/bypass contract. |
+| COMP-07 | Custom targets resolved by name omit the selected target specification from freshness | Open | [compiler](compiler.json) | Named target paths/specification content still need to be resolved with rustc precedence and included in both probes and artifact fingerprints. |
+| COMP-08 | Documentation freshness identifies rustc but not the selected rustdoc executable | Source patched | [compiler](compiler.json) |  |
+| COMP-09 | SBOM contraction drops build-script dependency edges for additional parents | Source patched | [compiler](compiler.json) |  |
+| COMP-10 | Future-incompatibility report updates are not an atomic read-modify-write | Source patched | [compiler](compiler.json) |  |
+| COMP-11 | Mtime-only freshness accepts changed inputs whose timestamp equals the reference | Open | [compiler](compiler.json) | Equal timestamps can still hide changes; a preservation-safe content/equality strategy is needed for coarse filesystems and fresh no-op builds. |
+| COMP-12 | ProcessBuilder can deadlock while writing stdin before draining child output | Source patched | [utility-crates](utility-crates.json) |  |
+| COMP-13 | Configured ProcessBuilder stdin is silently ignored by status and streaming execution | Source patched | [utility-crates](utility-crates.json) |  |
+| COMP-14 | Windows job creation checks the wrong failure sentinel | Source patched | [compiler](compiler.json) |  |
+| COMP-15 | Unchanged external dep-info files are compared in incompatible order and escaping | Source patched | [compiler](compiler.json) |  |
+| COMP-16 | The latest timing report is copied before its buffered HTML has been flushed | Source patched | [timing](timing.json) |  |
+| COMP-17 | Compiler timing timestamps measure coordinator receipt instead of worker events | Source patched | [timing](timing.json) |  |
+| COMP-18 | CPU sampling and progress ticks can starve while the event queue stays nonempty | Source patched | [timing](timing.json) |  |
+| COMP-19 | Timing concurrency reconstruction misclassifies initially ready jobs as dependency-blocked | Source patched | [timing](timing.json) |  |
+| COMP-20 | Timing phase columns are chosen from only one unit | Source patched | [timing](timing.json) |  |
+| COMP-21 | Section aggregation overwrites explicit phase end times | Source patched | [timing](timing.json) |  |
+| COMP-22 | Timing report Total time is zero for a no-op build and excludes post-unit work | Source patched | [timing](timing.json) |  |
+| COMP-23 | Linux CPU usage double-counts guest execution time | Outside active workflow | [timing](timing.json) | Linux `/proc/stat` CPU arithmetic; outside the Windows run workflow. |
+| COMP-24 | Windows CPU reporting is limited to the primary processor group on large systems | Partial | [timing](timing.json) | Reports label processor-group measurement scope; whole-machine aggregation remains open. |
+| COMP-25 | One non-UTF-8 byte can hide an entire failed process output stream | Source patched | [utility-crates](utility-crates.json) |  |
+| COMP-26 | Future-incompatibility suggestions can block after Finished and repeat work on unchanged reports | Partial | [compiler](compiler.json) | Unchanged/local-only cases and contended locks no longer trigger the optional lookup. First-seen registry lookups after Finished still need a bounded/cache-only API. |
+| COMP-27 | Removing all build-script rerun directives can force an extra incremental rebuild | Open | [compiler](compiler.json) | Removing the last explicit build-script rerun directive still needs an on-demand coordinator package fingerprint; scanning every explicit-script case is not an acceptable substitute. |
+| COMP-28 | Dependency dequeue repeatedly scans every remaining unit | Benchmark only | — | No measured benefit; no optimization adopted. |
+| COMP-29 | Priority setup materializes a transitive reverse-dependency set for every unit | Benchmark only | — | No measured benefit; no optimization adopted. |
+| COMP-30 | Serial diagnostic batches delay rmeta and completion handling needed to release work | Benchmark only | — | No measured benefit; no optimization adopted. |
+| COMP-31 | Build-script output retention and newline buffering have no byte bound | Benchmark only | — | No measured benefit; no optimization adopted. |
+| COMP-32 | Windows streaming reads can remain at 16-byte chunks for short-line output | Benchmark only | — | No measured benefit; no optimization adopted. |
+| COMP-33 | Compiler messages are repeatedly deserialized to discover their kind | Benchmark only | — | No measured benefit; no optimization adopted. |
+| COMP-34 | Rich manifest diagnostic context is eagerly copied even when a unit emits no diagnostics | Benchmark only | — | No measured benefit; no optimization adopted. |
+| COMP-35 | Explicit custom target JSON is reread and rehashed for many units | Benchmark only | — | No measured benefit; no optimization adopted. |
+| COMP-36 | Deleting a regenerable metadata sidecar makes the compiled unit dirty | Benchmark only | — | No measured benefit; no optimization adopted. |
+| COMP-37 | A remap flag prevents other compiler flags from separating reusable unit directories | Benchmark only | — | No measured benefit; no optimization adopted. |
+| ION-01 | Source replacement cycles not containing the starting source loop forever | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-02 | Interrupted .crate persistence leaves a permanently trusted partial cache file | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-03 | A truncated registry index cache can panic instead of falling back to a reload | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-04 | The async low-speed watchdog compares bytes per window with bytes per second | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-05 | Async requests omit per-handle connection timeouts and allow unrelated transfers to mask a stall | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-06 | Response headers from redirects and intermediate HTTP responses contaminate the final response | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-07 | A non-ASCII sparse-index ETag can panic during string conversion | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-08 | Owning HeaderMap iteration silently drops repeated outgoing header values | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-09 | Redirected or retried uploads cannot rewind their in-memory request body | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-10 | New HTTP work cannot wake the worker's socket wait | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-11 | The HTTP worker can busy-spin when libcurl has running work but no waitable descriptor | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-12 | Dropping an HTTP future does not cancel its transfer, and client destruction joins outstanding work | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-13 | A failed sparse fetch is marked fresh and changes later queries into cache hits or NotFound | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-14 | A token scoped to a write operation can be reused for a later read | Source patched | [credentials](credentials.json) |  |
+| ION-15 | macOS keychain login reports success when the existing-item lookup fails | Outside active workflow | [credentials](credentials.json) | macOS Keychain only. |
+| ION-16 | Missing/default-keychain failures panic before credential error handling | Outside active workflow | [credentials](credentials.json) | macOS Keychain only. |
+| ION-17 | Libsecret password and error allocations are never freed | Outside active workflow | [credentials](credentials.json) | Linux libsecret only. |
+| ION-18 | Credential-provider protocol waits and output accumulation have no bounds | Partial | [credentials](credentials.json) | Record/output size is bounded. Silent reads and post-response stalls still need cancellation and an owned Windows child/descendant-pipe lifecycle that preserves interactive helpers. |
+| ION-19 | Credential helper failure paths kill or abandon children without reaping them | Source patched | [credentials](credentials.json) |  |
+| ION-20 | Credential stdio replacement leaks the duplicated descriptor if dup2 fails | Outside active workflow | [credentials](credentials.json) | Unix descriptor replacement only. |
+| ION-21 | Credential-provider resolution panics for valid non-UTF-8 executable paths | Source patched | [credentials](credentials.json) |  |
+| ION-22 | The 1Password provider panics when any unrelated environment variable is non-UTF-8 | Source patched | [credentials](credentials.json) |  |
+| ION-23 | Windows Credential Manager aliases registry URLs whose paths differ only in case | Open | [credentials](credentials.json) | Legacy Windows Credential Manager targets do not establish exact case-sensitive registry identity. Safe migration evidence or authority to require re-login is needed; unconditional fallback would leave the alias. |
+| ION-24 | Login and logout leave previously cached credentials usable in a reused GlobalContext | Source patched | [credentials](credentials.json) |  |
+| ION-25 | Atomic writes follow only one symlink and can replace an intermediate symlink | Source patched | [utility-crates](utility-crates.json) |  |
+| ION-26 | PATH resolution can fingerprint a non-executable shadow file instead of the compiler actually run | Outside active workflow | [utility-crates](utility-crates.json) | The audited non-executable Unix PATH shadow condition does not establish a Windows defect. |
+| ION-27 | Raw and ordinary cfg identifiers compare equal but have different ordering | Source patched | [utility-crates](utility-crates.json) |  |
+| ION-28 | Raw cfg identifiers r#true and r#false are misclassified as boolean constants | Source patched | [utility-crates](utility-crates.json) |  |
+| ION-29 | Cfg string parsing has Rust-literal compatibility limits and quoted values do not round-trip | Partial | [utility-crates](utility-crates.json) | Raw literals and quote round-trips are supported. Cooked escapes would reinterpret older literals containing backslashes; full compatibility requires a deliberate decoding contract. |
+| ION-30 | Cfg parsing rejects Rust whitespace and Unicode identifiers accepted by the language | Source patched | [unicode-cfg](unicode-cfg.json) | Rust pattern whitespace and XID identifier handling reuse the dependency already locked for Cargo. |
+| ION-31 | build-rs linker-argument helpers reject legitimate arguments containing spaces | Source patched | [utility-crates](utility-crates.json) |  |
+| ION-32 | build-rs rejects valid hyphenated binary target names | Source patched | [utility-crates](utility-crates.json) |  |
+| ION-33 | Unicode registry dependency names can panic in byte-sliced index paths | Source patched | [utility-crates](utility-crates.json) |  |
+| ION-34 | Package ID URL prefix stripping can panic on a URL valid only under its original scheme | Source patched | [utility-crates](utility-crates.json) |  |
+| ION-35 | Git URL canonicalization double-encodes escaped repository path segments | Source patched | [cli-registry](cli-registry.json) |  |
+| ION-36 | Git CLI fetch retries every permanent failure on Git versions before 2.54 | Partial | [cli-registry](cli-registry.json) | Recognized permanent Git failures stop retrying. Unknown/localized exits retain legacy retries to avoid dropping transient recovery without a stable classifier. |
+| ION-37 | Directory sources silently choose between duplicate package IDs using filesystem iteration order | Source patched | [cli-registry](cli-registry.json) |  |
+| ION-38 | Registry owner and yank APIs assert on a server-declared unsuccessful result | Source patched | [cli-registry](cli-registry.json) |  |
+| ION-39 | Publish request lengths silently wrap above the protocol's u32 limit | Source patched | [cli-registry](cli-registry.json) |  |
+| ION-40 | Publish eagerly copies the complete archive into a growing Vec before sending | Benchmark only | — | No measured benefit; no optimization adopted. |
+| ION-41 | Every exact directory-source query scans all loaded packages | Benchmark only | — | No measured benefit; no optimization adopted. |
+| ION-42 | Applying many rustfix suggestions repeatedly scans and shifts the growing edit collection | Benchmark only | — | No measured benefit; no optimization adopted. |
+| ION-43 | HTTP debug redaction omits Proxy-Authorization credentials | Source patched | [registry-transport](registry-transport.json) |  |
+| ION-44 | Libsecret login panics instead of rejecting a token containing an embedded NUL | Outside active workflow | [credentials](credentials.json) | Linux libsecret only. |

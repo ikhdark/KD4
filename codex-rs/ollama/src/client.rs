@@ -2,8 +2,13 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use semver::Version;
 use serde_json::Value as JsonValue;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::hash::BuildHasher;
+use std::hash::RandomState;
 use std::io;
 use std::time::Duration;
+use tokio::time::Instant;
 
 use crate::line_buffer::LineBuffer;
 use crate::parser::pull_events_from_value;
@@ -22,6 +27,8 @@ const OLLAMA_CONNECTION_ERROR: &str = "No running Ollama server detected. Start 
 /// Bounds each metadata request made during setup, so a server that accepts the connection but
 /// never answers cannot hang startup. Model pulls stream for as long as the download takes.
 const SETUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const PULL_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const PULL_PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
 /// Maximum bytes in a pull progress line, excluding its newline delimiter.
 const MAX_PULL_LINE_BYTES: usize = 1024 * 1024;
 
@@ -64,7 +71,9 @@ impl OllamaClient {
         let client = Self::from_provider(provider).await?;
         let response = client.probe_server().await?;
         let models = if client.uses_openai_compat {
-            let _ = response.bytes().await;
+            // Only the OpenAI-compatible endpoint status is used. Do not
+            // materialize the discarded listing.
+            drop(response);
             client.fetch_models().await
         } else {
             Self::models_from_response(response).await
@@ -161,7 +170,13 @@ impl OllamaClient {
                 resp.status()
             )));
         }
-        let value = resp.json::<JsonValue>().await.map_err(io::Error::other)?;
+        let bytes = codex_http_client::collect_response_body(
+            resp.bytes_stream(),
+            codex_model_provider_info::local::MAX_LOCAL_CATALOG_BYTES,
+        )
+        .await
+        .map_err(io::Error::other)?;
+        let value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         codex_model_provider_info::local::parse_model_ids(
             codex_model_provider_info::ProviderKind::Ollama,
             &value,
@@ -205,17 +220,29 @@ impl OllamaClient {
 
     /// Start a model pull and emit streaming events. The returned stream ends after
     /// a Success or Error event, or when the server closes the connection.
+    /// A pull that continues making useful progress has no total duration limit.
     pub async fn pull_model_stream(
         &self,
         model: &str,
     ) -> io::Result<BoxStream<'static, PullEvent>> {
         let url = local_endpoint_url(&self.base_url, "/api/pull", /*strip_ollama_v1*/ true)?;
-        let resp = self
+        // Bound only the initial request through response headers. A reqwest
+        // request timeout would also impose a total duration on the download.
+        let request = self
             .client
             .post(url)
-            .json(&serde_json::json!({"model": model, "stream": true}))
-            .send()
+            .json(&serde_json::json!({"model": model, "stream": true}));
+        let resp = tokio::time::timeout(PULL_HEADER_TIMEOUT, request.send())
             .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "Ollama did not return pull response headers within {}s",
+                        PULL_HEADER_TIMEOUT.as_secs()
+                    ),
+                )
+            })?
             .map_err(io::Error::other)?;
         if !resp.status().is_success() {
             return Err(io::Error::other(format!(
@@ -227,22 +254,39 @@ impl OllamaClient {
         let mut stream = resp.bytes_stream();
         let mut buf = LineBuffer::default();
 
-        // Using an async stream adaptor backed by unfold-like manual loop.
         let s = async_stream::stream! {
             let mut finished = false;
+            let mut deadline = Instant::now() + PULL_PROGRESS_TIMEOUT;
+            let mut progress = PullProgress::default();
+            let mut malformed = MalformedPullFrames::default();
+            let mut frame_index = 0_u64;
             while !finished {
-                match stream.next().await {
-                    Some(Ok(bytes)) => buf.extend_from_slice(&bytes),
-                    Some(Err(err)) => {
-                        // Keep the transport cause; the caller would otherwise only see an
-                        // unexplained early end.
-                        yield PullEvent::Error(format!("pull response interrupted: {err}"));
+                // Check the clock even when the socket is always ready: junk,
+                // partial lines, and repeated statuses must not defeat the deadline.
+                let chunk = if Instant::now() < deadline {
+                    tokio::time::timeout_at(deadline, stream.next()).await.ok()
+                } else {
+                    None
+                };
+                match chunk {
+                    Some(Some(Ok(bytes))) => buf.extend_from_slice(&bytes),
+                    Some(Some(Err(err))) => {
+                        yield PullEvent::Error(
+                            malformed.with_summary(format!("pull response interrupted: {err}"))
+                        );
                         return;
                     }
-                    None => {
+                    Some(None) => {
                         // Terminate a final update sent without a trailing newline.
                         buf.extend_from_slice(b"\n");
                         finished = true;
+                    }
+                    None => {
+                        yield PullEvent::Error(malformed.with_summary(format!(
+                            "Ollama pull made no progress for {}s",
+                            PULL_PROGRESS_TIMEOUT.as_secs()
+                        )));
+                        return;
                     }
                 }
                 loop {
@@ -253,27 +297,68 @@ impl OllamaClient {
                         None => buf.pending_len(),
                     };
                     if line_len > MAX_PULL_LINE_BYTES {
-                        yield PullEvent::Error(format!(
+                        yield PullEvent::Error(malformed.with_summary(format!(
                             "pull response line exceeded {MAX_PULL_LINE_BYTES} bytes"
-                        ));
+                        )));
                         return;
                     }
                     let Some(line) = line else { break; };
-                    if let Ok(text) = std::str::from_utf8(&line) {
-                        let text = text.trim();
-                        if text.is_empty() { continue; }
-                        if let Ok(value) = serde_json::from_str::<JsonValue>(text) {
-                            if let Some(err_msg) = value.get("error").and_then(|e| e.as_str()) {
-                                yield PullEvent::Error(err_msg.to_string());
-                                return;
-                            }
-                            for ev in pull_events_from_value(&value) { yield ev; }
-                            // The parser already emitted `Success` for this line.
-                            if let Some(status) = value.get("status").and_then(|s| s.as_str())
-                                && status == "success" { return; }
+                    frame_index = frame_index.saturating_add(1);
+                    let text = match std::str::from_utf8(&line) {
+                        Ok(text) => text.trim(),
+                        Err(err) => {
+                            malformed.record(frame_index, line_len, format_args!(
+                                "invalid UTF-8 at byte {}", err.valid_up_to(),
+                            ));
+                            continue;
                         }
+                    };
+                    // NDJSON permits blank lines; tolerate colon-prefixed proxy
+                    // heartbeat comments without treating them as progress.
+                    if text.is_empty() || text.starts_with(':') {
+                        continue;
+                    }
+                    let value = match serde_json::from_str::<JsonValue>(text) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            malformed.record(frame_index, line_len, format_args!(
+                                "invalid JSON ({:?}) at column {}", err.classify(), err.column(),
+                            ));
+                            continue;
+                        }
+                    };
+                    if let Some(err_msg) = value.get("error").and_then(JsonValue::as_str) {
+                        yield PullEvent::Error(malformed.with_summary(err_msg.to_string()));
+                        return;
+                    }
+                    let events = pull_events_from_value(&value);
+                    if events.is_empty() {
+                        malformed.record(frame_index, line_len, format_args!("no pull event fields"));
+                        continue;
+                    }
+                    if progress.advance(&events) {
+                        deadline = Instant::now() + PULL_PROGRESS_TIMEOUT;
+                    }
+                    let succeeded = events.iter().any(|ev| matches!(ev, PullEvent::Success));
+                    if succeeded {
+                        malformed.warn_if_suppressed();
+                    }
+                    for ev in events {
+                        // Time spent in the consumer (e.g. writing to stderr)
+                        // is not time waiting for progress from the server.
+                        let paused_at = Instant::now();
+                        yield ev;
+                        deadline += paused_at.elapsed();
+                    }
+                    if succeeded {
+                        return;
                     }
                 }
+            }
+            if malformed.count != 0 {
+                yield PullEvent::Error(malformed.with_summary(
+                    "Pull stream ended unexpectedly without success.".to_owned()
+                ));
             }
         };
 
@@ -317,6 +402,79 @@ impl OllamaClient {
         Err(io::Error::other(
             "Pull stream ended unexpectedly without success.",
         ))
+    }
+}
+
+#[derive(Default)]
+struct PullProgress {
+    // Keep counters and phase identity, not copies of the server's payload strings.
+    keys: RandomState,
+    completed_by_digest: HashMap<u64, u64>,
+    phases: HashSet<u64>,
+}
+
+impl PullProgress {
+    fn advance(&mut self, events: &[PullEvent]) -> bool {
+        // Per-layer status text can cycle while multiple layers download.
+        // Only an increase in a layer's high-water mark is byte progress.
+        if let Some(PullEvent::ChunkProgress { digest, completed, .. }) = events
+            .iter()
+            .find(|event| matches!(event, PullEvent::ChunkProgress { .. }))
+        {
+            let Some(completed) = completed else {
+                return false;
+            };
+            let previous = self.completed_by_digest.entry(self.keys.hash_one(digest)).or_default();
+            if *completed > *previous {
+                *previous = *completed;
+                return true;
+            }
+            return false;
+        }
+
+        events.iter().any(|event| {
+            matches!(event, PullEvent::Status(status)
+                if !status.trim().is_empty() && self.phases.insert(self.keys.hash_one(status)))
+        })
+    }
+}
+
+#[derive(Default)]
+struct MalformedPullFrames {
+    count: u64,
+    first: Option<String>,
+}
+
+impl MalformedPullFrames {
+    const WARNING_LIMIT: u64 = 4;
+
+    fn record(&mut self, index: u64, bytes: usize, reason: std::fmt::Arguments<'_>) {
+        self.count = self.count.saturating_add(1);
+        if self.count <= Self::WARNING_LIMIT {
+            // Deliberately retain only byte counts, positions, and categories,
+            // never frame contents or the full serde error.
+            let diagnostic = format!("malformed Ollama pull frame {index} ({bytes} bytes): {reason}");
+            tracing::warn!("{diagnostic}");
+            if self.first.is_none() {
+                self.first = Some(diagnostic);
+            }
+        }
+    }
+
+    fn with_summary(&self, message: String) -> String {
+        match &self.first {
+            Some(first) => format!("{message} ({} malformed frames; first: {first})", self.count),
+            None => message,
+        }
+    }
+
+    fn warn_if_suppressed(&self) {
+        if self.count > Self::WARNING_LIMIT {
+            tracing::warn!(
+                count = self.count - Self::WARNING_LIMIT,
+                "Additional malformed Ollama pull frames were ignored"
+            );
+        }
     }
 }
 

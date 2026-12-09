@@ -1,0 +1,32 @@
+[
+  {
+    "path": "crates/cargo-platform/src/cfg.rs",
+    "sha256": "f0fa5f12226c9358e4838d228f647a1efce72a84c3ae2d4310ce204ddcc21e95",
+    "edits": [
+      {
+        "old": "fn is_ident_start(ch: char) -> bool {\n    ch == '_' || ch.is_ascii_alphabetic()\n}\n\nfn is_ident_rest(ch: char) -> bool {\n    is_ident_start(ch) || ch.is_ascii_digit()\n}",
+        "new": "fn is_ident_start(ch: char) -> bool {\n    ch == '_' || unicode_ident::is_xid_start(ch)\n}\n\nfn is_ident_rest(ch: char) -> bool {\n    unicode_ident::is_xid_continue(ch)\n}"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-platform/Cargo.toml",
+    "sha256": "5157bff10a516056e4805abd72768f0d8f06450c8716d41c221f29c07e63468e",
+    "edits": [
+      {
+        "old": "[dependencies]\nserde_core.workspace = true\n",
+        "new": "[dependencies]\nserde_core.workspace = true\nunicode-ident.workspace = true\n"
+      }
+    ]
+  },
+  {
+    "path": "Cargo.lock",
+    "sha256": "2b9db4db7db3ea508a28203eb0507520d6e21314301464b77ae5efed36d88bcf",
+    "edits": [
+      {
+        "old": "name = \"cargo-platform\"\nversion = \"0.3.3\"\ndependencies = [\n \"serde\",\n \"serde_core\",\n]\n",
+        "new": "name = \"cargo-platform\"\nversion = \"0.3.3\"\ndependencies = [\n \"serde\",\n \"serde_core\",\n \"unicode-ident\",\n]\n"
+      }
+    ]
+  }
+]

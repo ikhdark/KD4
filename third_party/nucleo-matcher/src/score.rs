@@ -3,6 +3,14 @@ use std::cmp::max;
 use crate::chars::{Char, CharClass};
 use crate::{Config, Matcher};
 
+// A match has at most u32::MAX codepoints, each contributing at most a u16
+// bonus plus SCORE_MATCH. u64 also holds the prefix penalty at any legal start.
+pub(crate) type WideScore = u64;
+
+pub(crate) fn narrow_score(score: WideScore) -> u16 {
+    u16::try_from(score).unwrap_or(u16::MAX)
+}
+
 pub(crate) const SCORE_MATCH: u16 = 16;
 pub(crate) const PENALTY_GAP_START: u16 = 3;
 pub(crate) const PENALTY_GAP_EXTENSION: u16 = 1;
@@ -86,7 +94,7 @@ impl Matcher {
         start: usize,
         end: usize,
         indices: &mut Vec<u32>,
-    ) -> u16 {
+    ) -> WideScore {
         if INDICES {
             indices.reserve(needle.len());
         }
@@ -99,7 +107,6 @@ impl Matcher {
         let mut needle_char = *needle_iter.next().unwrap();
 
         let mut in_gap = false;
-        let mut consecutive = 1;
 
         // unrolled the first iteration to make applying the first char multiplier less awkward
         if INDICES {
@@ -107,7 +114,8 @@ impl Matcher {
         }
         let class = haystack[start].char_class(&self.config);
         let mut first_bonus = self.bonus_for(prev_class, class);
-        let mut score = SCORE_MATCH + first_bonus * BONUS_FIRST_CHAR_MULTIPLIER;
+        let mut score = WideScore::from(SCORE_MATCH)
+            + WideScore::from(first_bonus) * WideScore::from(BONUS_FIRST_CHAR_MULTIPLIER);
         prev_class = class;
         needle_char = *needle_iter.next().unwrap_or(&needle_char);
 
@@ -118,7 +126,7 @@ impl Matcher {
                     indices.push(i as u32 + start as u32 + 1)
                 }
                 let mut bonus = self.bonus_for(prev_class, class);
-                if consecutive != 0 {
+                if !in_gap {
                     if bonus >= BONUS_BOUNDARY && bonus > first_bonus {
                         first_bonus = bonus
                     }
@@ -126,9 +134,8 @@ impl Matcher {
                 } else {
                     first_bonus = bonus;
                 }
-                score += SCORE_MATCH + bonus;
+                score += WideScore::from(SCORE_MATCH) + WideScore::from(bonus);
                 in_gap = false;
-                consecutive += 1;
                 if let Some(&next) = needle_iter.next() {
                     needle_char = next;
                 }
@@ -138,20 +145,15 @@ impl Matcher {
                 } else {
                     PENALTY_GAP_START
                 };
-                score = score.saturating_sub(penalty);
+                score = score.saturating_sub(WideScore::from(penalty));
                 in_gap = true;
-                consecutive = 0;
             }
             prev_class = class;
         }
         if self.config.prefer_prefix {
-            if start != 0 {
-                let penalty = PENALTY_GAP_START
-                    + PENALTY_GAP_START * (start - 1).min(u16::MAX as usize) as u16;
-                score += MAX_PREFIX_BONUS.saturating_sub(penalty / PREFIX_BONUS_SCALE);
-            } else {
-                score += MAX_PREFIX_BONUS;
-            }
+            let penalty = WideScore::from(PENALTY_GAP_START) * start as WideScore;
+            score += WideScore::from(MAX_PREFIX_BONUS)
+                .saturating_sub(penalty / WideScore::from(PREFIX_BONUS_SCALE));
         }
         score
     }

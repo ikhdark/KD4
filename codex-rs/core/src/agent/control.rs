@@ -147,13 +147,14 @@ impl Default for ThreadUsageTotals {
 
 impl ThreadUsageTotals {
     fn accumulate(&mut self, usage: &codex_protocol::protocol::TokenUsage) {
+        let receipt = super::task_metrics::TokenClassTotals::from_usage(usage);
         *self = self.checked_sum(Self {
-            coverage: usage.coverage,
-            input_tokens: usage.input_tokens.max(0) as u64,
-            cached_input_tokens: usage.cached_input_tokens.max(0) as u64,
-            output_tokens: usage.output_tokens.max(0) as u64,
-            reasoning_output_tokens: usage.reasoning_output_tokens.max(0) as u64,
-            total_tokens: usage.total_tokens.max(0) as u64,
+            coverage: receipt.coverage,
+            input_tokens: receipt.input,
+            cached_input_tokens: receipt.cached_input,
+            output_tokens: receipt.output,
+            reasoning_output_tokens: receipt.reasoning_output,
+            total_tokens: receipt.total,
         });
     }
 
@@ -185,41 +186,16 @@ impl ThreadUsageTotals {
         }
     }
 
-    pub(crate) fn known_classes(self) -> [(&'static str, Option<u64>); 6] {
-        let known = |value, reported| {
-            self.coverage.and_then(|coverage| {
-                (!coverage.saturated && reported == Some(coverage.receipts)).then_some(value)
-            })
-        };
-        let input = known(self.input_tokens, self.coverage.map(|c| c.input_tokens));
-        let cached_input = known(
-            self.cached_input_tokens,
-            self.coverage.map(|c| c.cached_input_tokens),
-        );
-        let uncached_input = input
-            .zip(cached_input)
-            .filter(|_| self.coverage.is_some_and(|coverage| coverage.invalid_receipts == 0))
-            .and_then(|(input, cached)| input.checked_sub(cached));
-        [
-            ("input", input),
-            ("cached_input", cached_input),
-            ("uncached_input", uncached_input),
-            (
-                "output",
-                known(self.output_tokens, self.coverage.map(|c| c.output_tokens)),
-            ),
-            (
-                "reasoning_output",
-                known(
-                    self.reasoning_output_tokens,
-                    self.coverage.map(|c| c.reasoning_output_tokens),
-                ),
-            ),
-            (
-                "total",
-                known(self.total_tokens, self.coverage.map(|c| c.total_tokens)),
-            ),
-        ]
+    pub(crate) fn known_classes(self) -> [(&'static str, Option<u64>); 7] {
+        super::task_metrics::TokenClassTotals {
+            coverage: self.coverage,
+            input: self.input_tokens,
+            cached_input: self.cached_input_tokens,
+            output: self.output_tokens,
+            reasoning_output: self.reasoning_output_tokens,
+            total: self.total_tokens,
+        }
+        .known_classes()
     }
 }
 

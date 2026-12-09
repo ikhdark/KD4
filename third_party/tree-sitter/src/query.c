@@ -25,7 +25,6 @@
 #endif
 
 #define MAX_STEP_CAPTURE_COUNT 3
-#define MAX_NEGATED_FIELD_COUNT 8
 #define MAX_STATE_PREDECESSOR_COUNT 256
 #define MAX_ANALYSIS_STATE_DEPTH 8
 #define MAX_ANALYSIS_ITERATION_COUNT 256
@@ -40,6 +39,7 @@ typedef struct {
   const char *end;
   int32_t next;
   uint8_t next_size;
+  uint16_t pattern_recursion_depth;
 } Stream;
 
 /*
@@ -106,12 +106,14 @@ typedef struct {
   TSSymbol supertype_symbol;
   TSFieldId field;
   uint16_t capture_ids[MAX_STEP_CAPTURE_COUNT];
+  uint32_t extra_capture_ids;
   uint16_t depth;
   uint16_t alternative_index;
-  uint16_t negated_field_list_id;
+  uint32_t negated_field_list_id;
   bool is_named: 1;
   bool is_immediate: 1;
   bool is_last_child: 1;
+  bool is_anchored_repeat_start: 1;
   bool is_pass_through: 1;
   bool is_dead_end: 1;
   bool is_inside_alternation: 1;
@@ -145,6 +147,8 @@ typedef struct {
  * CaptureQuantifiers - a data structure holding the quantifiers of pattern captures.
  */
 typedef Array(uint8_t) CaptureQuantifiers;
+typedef Array(uint16_t) CaptureIds;
+typedef Array(TSFieldId) FieldIds;
 
 /*
  * PatternEntry - Information about the starting point for matching a particular
@@ -169,6 +173,7 @@ typedef struct {
   uint32_t start_byte;
   uint32_t end_byte;
   bool is_non_local;
+  bool has_anchored_repeat;
 } QueryPattern;
 
 typedef struct {
@@ -207,10 +212,10 @@ typedef struct {
   uint32_t id;
   uint32_t capture_list_id;
   uint32_t heap_insert_order;
-  uint16_t start_depth;
+  uint32_t consumed_capture_count;
+  uint32_t start_depth;
   uint16_t step_index;
   uint16_t pattern_index;
-  uint16_t consumed_capture_count: 12;
   bool seeking_immediate_match: 1;
   bool has_in_progress_alternatives: 1;
   bool dead: 1;
@@ -230,14 +235,12 @@ typedef Array(TSQueryCapture) CaptureList;
 typedef struct {
   Array(CaptureList) list;
   CaptureList empty_list;
-  // The maximum number of capture lists that we are allowed to allocate. We
-  // never allow `list` to allocate more entries than this, dropping pending
-  // matches if needed to stay under the limit.
+  // Limit on concurrently used lists, independent of retained capacity.
   uint32_t max_capture_list_count;
-  // The ids of the capture lists allocated in `list` that are not currently in
-  // use. We reuse those existing-but-unused capture lists before trying to
-  // allocate any new ones. We use an invalid value (`UINT32_MAX`) for a capture
-  // list's length to indicate that it's not in use.
+  // IDs below this boundary have been issued in the current execution.
+  // Unissued lists from previous executions are reused on demand.
+  uint32_t next_unused_id;
+  // Released IDs from this execution. Their list size is UINT32_MAX while free.
   Array(uint32_t) free_id_stack;
 } CaptureListPool;
 
@@ -249,8 +252,8 @@ typedef struct {
   TSStateId parse_state;
   TSSymbol parent_symbol;
   uint16_t child_index;
-  TSFieldId field_id: 15;
-  bool done: 1;
+  TSFieldId field_id;
+  bool done;
 } AnalysisStateEntry;
 
 typedef struct {
@@ -281,8 +284,8 @@ typedef struct {
 typedef struct {
   TSStateId state;
   uint16_t production_id;
-  uint8_t child_index: 7;
-  bool done: 1;
+  uint8_t child_index;
+  bool done;
 } AnalysisSubgraphNode;
 
 typedef struct {
@@ -298,8 +301,11 @@ typedef Array(AnalysisSubgraph) AnalysisSubgraphArray;
  * This is used during query analysis to determine which parse states can lead
  * to which reduce actions.
  */
+typedef Array(TSStateId) StatePredecessors;
 typedef struct {
   TSStateId *contents;
+  uint32_t state_count;
+  StatePredecessors *overflow;
 } StatePredecessorMap;
 
 /*
@@ -310,6 +316,7 @@ typedef struct {
 struct TSQuery {
   SymbolTable captures;
   SymbolTable predicate_values;
+  Array(CaptureIds) extra_capture_ids;
   Array(CaptureQuantifiers) capture_quantifiers;
   Array(QueryStep) steps;
   Array(PatternEntry) pattern_map;
@@ -320,7 +327,7 @@ struct TSQuery {
   Array(char) string_buffer;
   Array(TSSymbol) repeat_symbols_with_rootless_patterns;
   const TSLanguage *language;
-  uint16_t wildcard_root_pattern_count;
+  uint32_t wildcard_root_pattern_count;
 };
 
 /*
@@ -348,6 +355,8 @@ struct TSQueryCursor {
   bool on_visible_node;
   bool ascending;
   bool halted;
+  bool cancelled;
+  bool capture_output_cancelled;
   bool did_exceed_match_limit;
 };
 
@@ -357,9 +366,9 @@ static const uint16_t NONE = UINT16_MAX;
 static const uint32_t CAPTURE_LIST_NONE = UINT32_MAX;
 static const TSSymbol WILDCARD_SYMBOL = 0;
 // The cursor calls the progress callback once it has done this much work.
-// Entering or leaving a node costs one, plus one for each in-progress state,
-// because every step visits all of them.
+// Charge traversal steps and the individual iterations of large query loops.
 static const unsigned WORK_PER_QUERY_CALLBACK_CHECK = 1000;
+static const unsigned MAX_QUERY_PATTERN_RECURSION_DEPTH = 512;
 
 /**********
  * Stream
@@ -453,12 +462,8 @@ static CaptureListPool capture_list_pool_new(void) {
 }
 
 static void capture_list_pool_reset(CaptureListPool *self) {
+  self->next_unused_id = 0;
   array_clear(&self->free_id_stack);
-  for (uint32_t i = 0; i < self->list.size; i++) {
-    // This invalid size means that the list is not in use.
-    array_get(&self->list, i)->size = UINT32_MAX;
-    array_push(&self->free_id_stack, i);
-  }
 }
 
 static void capture_list_pool_delete(CaptureListPool *self) {
@@ -480,33 +485,29 @@ static CaptureList *capture_list_pool_get_mut(CaptureListPool *self, uint32_t id
 }
 
 static bool capture_list_pool_is_empty(const CaptureListPool *self) {
-  // The capture list pool is empty if all allocated lists are in use, and we
-  // have reached the maximum allowed number of allocated lists.
-  return self->free_id_stack.size == 0 && self->list.size >= self->max_capture_list_count;
+  return self->next_unused_id - self->free_id_stack.size >= self->max_capture_list_count;
 }
 
 static uint32_t capture_list_pool_acquire(CaptureListPool *self) {
-  // First see if any already allocated capture list is currently unused.
-  if (self->free_id_stack.size > 0) {
-    uint32_t id = array_pop(&self->free_id_stack);
-    array_clear(array_get(&self->list, id));
-    return id;
-  }
+  if (capture_list_pool_is_empty(self)) return CAPTURE_LIST_NONE;
 
-  // Otherwise allocate and initialize a new capture list, as long as that
-  // doesn't put us over the requested maximum.
-  uint32_t i = self->list.size;
-  if (i >= self->max_capture_list_count) {
-    return CAPTURE_LIST_NONE;
+  uint32_t id;
+  if (self->free_id_stack.size > 0) {
+    id = array_pop(&self->free_id_stack);
+  } else {
+    id = self->next_unused_id++;
   }
-  CaptureList list;
-  array_init(&list);
-  array_push(&self->list, list);
-  return i;
+  if (id < self->list.size) {
+    array_clear(array_get(&self->list, id));
+  } else {
+    CaptureList list = array_new();
+    array_push(&self->list, list);
+  }
+  return id;
 }
 
 static void capture_list_pool_release(CaptureListPool *self, uint32_t id) {
-  if (id >= self->list.size) return;
+  if (id >= self->next_unused_id) return;
   CaptureList *list = array_get(&self->list, id);
   if (list->size == UINT32_MAX) return; // Guard against releasing a list twice
   list->size = UINT32_MAX;
@@ -636,8 +637,26 @@ static void ts_query_cursor__push_finished_state(
   array_push(&self->finished_states, *state);
 }
 
-static void ts_query_cursor__heapify_finished_states(TSQueryCursor *self) {
+// Return true only when the callback requests cancellation. Do not invoke
+// it again for the same run, including while returning already-finished matches.
+static inline bool ts_query_cursor__check_progress(TSQueryCursor *self, unsigned work) {
+  if (self->cancelled || !self->query_options || !self->query_options->progress_callback) {
+    return false;
+  }
+  if (work < WORK_PER_QUERY_CALLBACK_CHECK - self->work_count) {
+    self->work_count += work;
+    return false;
+  }
+  self->work_count = 0;
+  self->query_state.current_byte_offset =
+    ts_node_start_byte(ts_tree_cursor_current_node(&self->cursor));
+  self->cancelled = self->query_options->progress_callback(&self->query_state);
+  return self->cancelled;
+}
+
+static bool ts_query_cursor__heapify_finished_states(TSQueryCursor *self, bool check_progress) {
   while (self->finished_states_heap_size < self->finished_states.size) {
+    if (check_progress && ts_query_cursor__check_progress(self, 1)) return false;
     finished_state_sift_up(
       &self->finished_states,
       self->finished_states_heap_size,
@@ -645,6 +664,7 @@ static void ts_query_cursor__heapify_finished_states(TSQueryCursor *self) {
     );
     self->finished_states_heap_size++;
   }
+  return true;
 }
 
 /**************
@@ -920,7 +940,7 @@ static void symbol_table_delete(SymbolTable *self) {
   array_delete(&self->slices);
 }
 
-static int symbol_table_id_for_name(
+static uint32_t symbol_table_id_for_name(
   const SymbolTable *self,
   const char *name,
   uint32_t length
@@ -929,15 +949,15 @@ static int symbol_table_id_for_name(
     Slice slice = *array_get(&self->slices, i);
     if (
       slice.length == length &&
-      !strncmp(array_get(&self->characters, slice.offset), name, length)
+      (length == 0 || !memcmp(array_get(&self->characters, slice.offset), name, length))
     ) return i;
   }
-  return -1;
+  return UINT32_MAX;
 }
 
 static const char *symbol_table_name_for_id(
   const SymbolTable *self,
-  uint16_t id,
+  uint32_t id,
   uint32_t *length
 ) {
   Slice slice = *(array_get(&self->slices,id));
@@ -945,19 +965,20 @@ static const char *symbol_table_name_for_id(
   return array_get(&self->characters, slice.offset);
 }
 
-static uint16_t symbol_table_insert_name(
+static uint32_t symbol_table_insert_name(
   SymbolTable *self,
   const char *name,
   uint32_t length
 ) {
-  int id = symbol_table_id_for_name(self, name, length);
-  if (id >= 0) return (uint16_t)id;
+  uint32_t id = symbol_table_id_for_name(self, name, length);
+  if (id != UINT32_MAX) return id;
+  if (length >= UINT32_MAX - self->characters.size) return UINT32_MAX;
   Slice slice = {
     .offset = self->characters.size,
     .length = length,
   };
   array_grow_by(&self->characters, length + 1);
-  memcpy(array_get(&self->characters, slice.offset), name, length);
+  if (length) memcpy(array_get(&self->characters, slice.offset), name, length);
   *array_get(&self->characters, self->characters.size - 1) = 0;
   array_push(&self->slices, slice);
   return self->slices.size - 1;
@@ -984,28 +1005,57 @@ static QueryStep query_step__new(
   return step;
 }
 
-static void query_step__add_capture(QueryStep *self, uint16_t capture_id) {
+// Most steps need only the inline slots. Only steps with additional captures
+// allocate an overflow list. Compiler-created step copies share that list.
+static void query_step__add_capture(TSQuery *query, QueryStep *self, uint16_t capture_id) {
   for (unsigned i = 0; i < MAX_STEP_CAPTURE_COUNT; i++) {
     if (self->capture_ids[i] == NONE) {
       self->capture_ids[i] = capture_id;
-      break;
+      return;
     }
   }
+  if (!self->extra_capture_ids) {
+    CaptureIds ids = array_new();
+    array_push(&query->extra_capture_ids, ids);
+    self->extra_capture_ids = query->extra_capture_ids.size;
+  }
+  array_push(array_get(&query->extra_capture_ids, self->extra_capture_ids - 1), capture_id);
 }
 
 static void query_step__remove_capture(QueryStep *self, uint16_t capture_id) {
-  for (unsigned i = 0; i < MAX_STEP_CAPTURE_COUNT; i++) {
-    if (self->capture_ids[i] == capture_id) {
-      self->capture_ids[i] = NONE;
-      while (i + 1 < MAX_STEP_CAPTURE_COUNT) {
-        if (self->capture_ids[i + 1] == NONE) break;
-        self->capture_ids[i] = self->capture_ids[i + 1];
-        self->capture_ids[i + 1] = NONE;
-        i++;
-      }
-      break;
-    }
+  unsigned end = 0;
+  for (unsigned i = 0; i < MAX_STEP_CAPTURE_COUNT && self->capture_ids[i] != NONE; i++) {
+    if (self->capture_ids[i] != capture_id) self->capture_ids[end++] = self->capture_ids[i];
   }
+  while (end < MAX_STEP_CAPTURE_COUNT) self->capture_ids[end++] = NONE;
+}
+
+static const CaptureIds *query_step__extra_captures(const TSQuery *query, const QueryStep *step) {
+  return step->extra_capture_ids
+    ? array_get(&query->extra_capture_ids, step->extra_capture_ids - 1)
+    : NULL;
+}
+
+static bool query_step__has_captures(const TSQuery *query, const QueryStep *step) {
+  if (step->capture_ids[0] != NONE) return true;
+  const CaptureIds *extra = query_step__extra_captures(query, step);
+  return extra && extra->size > 0;
+}
+
+static uint16_t query_step__capture_id(const TSQuery *query, const QueryStep *step, unsigned i) {
+  if (i < MAX_STEP_CAPTURE_COUNT && step->capture_ids[i] != NONE) {
+    return step->capture_ids[i];
+  }
+
+  const CaptureIds *extra = query_step__extra_captures(query, step);
+  if (extra) {
+    unsigned inline_count = 0;
+    while (inline_count < MAX_STEP_CAPTURE_COUNT && step->capture_ids[inline_count] != NONE) {
+      inline_count++;
+    }
+    if (i - inline_count < extra->size) return *array_get(extra, i - inline_count);
+  }
+  return NONE;
 }
 
 /**********************
@@ -1020,10 +1070,17 @@ static inline StatePredecessorMap state_predecessor_map_new(
       (size_t)language->state_count * (MAX_STATE_PREDECESSOR_COUNT + 1),
       sizeof(TSStateId)
     ),
+    .state_count = language->state_count,
   };
 }
 
 static inline void state_predecessor_map_delete(StatePredecessorMap *self) {
+  if (self->overflow) {
+    for (uint32_t i = 0; i < self->state_count; i++) {
+      array_delete(&self->overflow[i]);
+    }
+    ts_free(self->overflow);
+  }
   ts_free(self->contents);
 }
 
@@ -1034,13 +1091,26 @@ static inline void state_predecessor_map_add(
 ) {
   size_t index = (size_t)state * (MAX_STATE_PREDECESSOR_COUNT + 1);
   TSStateId *count = &self->contents[index];
-  if (
-    *count == 0 ||
-    (*count < MAX_STATE_PREDECESSOR_COUNT && self->contents[index + *count] != predecessor)
-  ) {
-    (*count)++;
-    self->contents[index + *count] = predecessor;
+  if (*count < MAX_STATE_PREDECESSOR_COUNT) {
+    if (*count == 0 || self->contents[index + *count] != predecessor) {
+      (*count)++;
+      self->contents[index + *count] = predecessor;
+    }
+    return;
   }
+
+  // Most grammars fit the inline predecessor lists. Preserve all predecessors
+  // when a state has more, rather than doing analysis on a truncated graph.
+  if (!self->overflow) {
+    if (self->contents[index + *count] == predecessor) return;
+    self->overflow = ts_calloc(self->state_count, sizeof(StatePredecessors));
+  }
+  StatePredecessors *overflow = &self->overflow[state];
+  if (!overflow->size) {
+    if (self->contents[index + *count] == predecessor) return;
+    array_extend(overflow, *count, &self->contents[index + 1]);
+  }
+  if (*array_back(overflow) != predecessor) array_push(overflow, predecessor);
 }
 
 static inline const TSStateId *state_predecessor_map_get(
@@ -1048,6 +1118,10 @@ static inline const TSStateId *state_predecessor_map_get(
   TSStateId state,
   unsigned *count
 ) {
+  if (self->overflow && self->overflow[state].size) {
+    *count = self->overflow[state].size;
+    return self->overflow[state].contents;
+  }
   size_t index = (size_t)state * (MAX_STATE_PREDECESSOR_COUNT + 1);
   *count = self->contents[index];
   return &self->contents[index + 1];
@@ -1643,9 +1717,11 @@ static void ts_query__dump_steps(const TSQuery *self, const char *label) {
     if (s->contains_captures) printf(" HASCAP");
     if (s->parent_pattern_guaranteed) printf(" PPG");
     if (s->root_pattern_guaranteed) printf(" RPG");
-    for (unsigned c = 0; c < MAX_STEP_CAPTURE_COUNT && s->capture_ids[c] != NONE; c++) {
+    for (unsigned c = 0;; c++) {
+      uint16_t capture_id = query_step__capture_id(self, s, c);
+      if (capture_id == NONE) break;
       uint32_t cap_len;
-      const char *cap_name = symbol_table_name_for_id(&self->captures, s->capture_ids[c], &cap_len);
+      const char *cap_name = symbol_table_name_for_id(&self->captures, capture_id, &cap_len);
       printf(" @%.*s", (int)cap_len, cap_name);
     }
     printf("\n");
@@ -1654,7 +1730,7 @@ static void ts_query__dump_steps(const TSQuery *self, const char *label) {
 #endif
 
 static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset) {
-  Array(uint16_t) non_rooted_pattern_start_steps = array_new();
+  Array(uint32_t) non_rooted_pattern_start_steps = array_new();
   for (unsigned i = 0; i < self->pattern_map.size; i++) {
     PatternEntry *pattern = array_get(&self->pattern_map, i);
     if (!pattern->is_rooted) {
@@ -1680,14 +1756,14 @@ static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset) {
 
     bool has_children = false;
     bool is_wildcard = step->symbol == WILDCARD_SYMBOL;
-    step->contains_captures = step->capture_ids[0] != NONE;
+    step->contains_captures = query_step__has_captures(self, step);
     for (unsigned j = i + 1; j < self->steps.size; j++) {
       QueryStep *next_step = array_get(&self->steps, j);
       if (
         next_step->depth == PATTERN_DONE_MARKER ||
         next_step->depth <= step->depth
       ) break;
-      if (next_step->capture_ids[0] != NONE) {
+      if (query_step__has_captures(self, next_step)) {
         step->contains_captures = true;
       }
       if (!is_wildcard) {
@@ -2039,8 +2115,8 @@ static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset) {
       j = start; j < end; j++
     ) {
       QueryStep *step = array_get(&self->steps, j);
-      for (unsigned k = 0; k < MAX_STEP_CAPTURE_COUNT; k++) {
-        uint16_t capture_id = step->capture_ids[k];
+      for (unsigned k = 0;; k++) {
+        uint16_t capture_id = query_step__capture_id(self, step, k);
         if (capture_id == NONE) break;
         unsigned index, exists;
         array_search_sorted_by(&predicate_capture_ids, , capture_id, &index, &exists);
@@ -2098,7 +2174,7 @@ static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset) {
   // prevent certain optimizations with range restrictions.
   analysis.did_abort = false;
   for (uint32_t i = 0; i < non_rooted_pattern_start_steps.size; i++) {
-    uint16_t pattern_entry_index = *array_get(&non_rooted_pattern_start_steps, i);
+    uint32_t pattern_entry_index = *array_get(&non_rooted_pattern_start_steps, i);
     PatternEntry *pattern_entry = array_get(&self->pattern_map, pattern_entry_index);
 
     analysis_state_set__clear(&analysis.states, &analysis.state_pool);
@@ -2180,8 +2256,8 @@ supertype_cleanup:
 static void ts_query__add_negated_fields(
   TSQuery *self,
   uint16_t step_index,
-  TSFieldId *field_ids,
-  uint16_t field_count
+  const TSFieldId *field_ids,
+  uint32_t field_count
 ) {
   QueryStep *step = array_get(&self->steps, step_index);
 
@@ -2300,11 +2376,15 @@ static TSQueryError ts_query__parse_predicate(
   }
   stream_advance(stream);
   uint32_t length = (uint32_t)(stream->input - predicate_name);
-  uint16_t id = symbol_table_insert_name(
+  uint32_t id = symbol_table_insert_name(
     &self->predicate_values,
     predicate_name,
     length
   );
+  if (id == UINT32_MAX) {
+    stream_reset(stream, predicate_name);
+    return TSQueryErrorStructure;
+  }
   array_push(&self->predicate_steps, ((TSQueryPredicateStep) {
     .type = TSQueryPredicateStepTypeString,
     .value_id = id,
@@ -2333,12 +2413,12 @@ static TSQueryError ts_query__parse_predicate(
       uint32_t capture_length = (uint32_t)(stream->input - capture_name);
 
       // Add the capture id to the first step of the pattern
-      int capture_id = symbol_table_id_for_name(
+      uint32_t capture_id = symbol_table_id_for_name(
         &self->captures,
         capture_name,
         capture_length
       );
-      if (capture_id == -1) {
+      if (capture_id == UINT32_MAX) {
         stream_reset(stream, capture_name);
         return TSQueryErrorCapture;
       }
@@ -2351,13 +2431,18 @@ static TSQueryError ts_query__parse_predicate(
 
     // Parse a string literal
     else if (stream->next == '"') {
+      const char *string_start = stream->input;
       TSQueryError e = ts_query__parse_string_literal(self, stream);
       if (e) return e;
-      uint16_t query_id = symbol_table_insert_name(
+      uint32_t query_id = symbol_table_insert_name(
         &self->predicate_values,
         self->string_buffer.contents,
         self->string_buffer.size
       );
+      if (query_id == UINT32_MAX) {
+        stream_reset(stream, string_start);
+        return TSQueryErrorStructure;
+      }
       array_push(&self->predicate_steps, ((TSQueryPredicateStep) {
         .type = TSQueryPredicateStepTypeString,
         .value_id = query_id,
@@ -2369,11 +2454,15 @@ static TSQueryError ts_query__parse_predicate(
       const char *symbol_start = stream->input;
       stream_scan_identifier(stream);
       uint32_t symbol_length = (uint32_t)(stream->input - symbol_start);
-      uint16_t query_id = symbol_table_insert_name(
+      uint32_t query_id = symbol_table_insert_name(
         &self->predicate_values,
         symbol_start,
         symbol_length
       );
+      if (query_id == UINT32_MAX) {
+        stream_reset(stream, symbol_start);
+        return TSQueryErrorStructure;
+      }
       array_push(&self->predicate_steps, ((TSQueryPredicateStep) {
         .type = TSQueryPredicateStepTypeString,
         .value_id = query_id,
@@ -2390,13 +2479,46 @@ static TSQueryError ts_query__parse_predicate(
   return 0;
 }
 
+// Reserve a slot for the pattern's DONE step. Every present step or
+// forward alternative must have an index distinct from NONE.
+static bool ts_query__append_pattern_step(TSQuery *self, QueryStep step) {
+  if (self->steps.size >= NONE - 1u) return false;
+  array_push(&self->steps, step);
+  return true;
+}
+
+static TSQueryError ts_query__parse_pattern_internal(
+  TSQuery *, Stream *, uint32_t, bool, bool, CaptureQuantifiers *
+);
+
+static TSQueryError ts_query__parse_pattern(
+  TSQuery *self,
+  Stream *stream,
+  uint32_t depth,
+  bool is_immediate,
+  bool is_inside_alternation,
+  CaptureQuantifiers *capture_quantifiers
+) {
+  // Grouping and field prefixes can recurse without changing query step depth.
+  // Bound parser stack use independently from the encoded query depth.
+  if (stream->pattern_recursion_depth >= MAX_QUERY_PATTERN_RECURSION_DEPTH || depth >= PATTERN_DONE_MARKER) {
+    return TSQueryErrorStructure;
+  }
+  stream->pattern_recursion_depth++;
+  TSQueryError error = ts_query__parse_pattern_internal(
+    self, stream, depth, is_immediate, is_inside_alternation, capture_quantifiers
+  );
+  stream->pattern_recursion_depth--;
+  return error;
+}
+
 // Read one S-expression pattern from the stream, and incorporate it into
 // the query's internal state machine representation. For nested patterns,
 // this function calls itself recursively.
 //
 // The caller is responsible for passing in a dedicated CaptureQuantifiers.
 // These should not be shared between different calls to ts_query__parse_pattern!
-static TSQueryError ts_query__parse_pattern(
+static TSQueryError ts_query__parse_pattern_internal(
   TSQuery *self,
   Stream *stream,
   uint32_t depth,
@@ -2459,10 +2581,13 @@ static TSQueryError ts_query__parse_pattern(
       }
 
       array_push(&branch_step_indices, start_index);
-      array_push(&self->steps, query_step__new(0, depth, false));
+      if (stream->next != ']' && !ts_query__append_pattern_step(self, query_step__new(0, depth, false))) {
+        capture_quantifiers_delete(&branch_capture_quantifiers);
+        array_delete(&branch_step_indices);
+        return TSQueryErrorStructure;
+      }
       capture_quantifiers_clear(&branch_capture_quantifiers);
     }
-    (void)array_pop(&self->steps);
 
     // For all of the branches except for the last one, add the subsequent branch as an
     // alternative, and link the end of the branch to the current end of the steps.
@@ -2618,7 +2743,9 @@ static TSQueryError ts_query__parse_pattern(
       }
 
       // Add a step for the node.
-      array_push(&self->steps, query_step__new(symbol, depth, is_immediate));
+      if (!ts_query__append_pattern_step(self, query_step__new(symbol, depth, is_immediate))) {
+        return TSQueryErrorStructure;
+      }
       QueryStep *step = array_back(&self->steps);
       if (ts_language_symbol_metadata(self->language, symbol).supertype) {
         step->supertype_symbol = step->symbol;
@@ -2700,8 +2827,8 @@ static TSQueryError ts_query__parse_pattern(
       // Parse the child patterns
       bool child_is_immediate = false;
       uint16_t last_child_step_index = 0;
-      uint16_t negated_field_count = 0;
-      TSFieldId negated_field_ids[MAX_NEGATED_FIELD_COUNT];
+      uint16_t last_child_repeat_index = NONE;
+      FieldIds negated_fields = array_new();
       CaptureQuantifiers child_capture_quantifiers = capture_quantifiers_new();
       for (;;) {
         // Parse a negated field assertion
@@ -2710,6 +2837,7 @@ static TSQueryError ts_query__parse_pattern(
           stream_skip_whitespace(stream);
           if (!stream_is_ident_start(stream)) {
             capture_quantifiers_delete(&child_capture_quantifiers);
+            array_delete(&negated_fields);
             return TSQueryErrorSyntax;
           }
           const char *field_name = stream->input;
@@ -2725,14 +2853,11 @@ static TSQueryError ts_query__parse_pattern(
           if (!field_id) {
             stream->input = field_name;
             capture_quantifiers_delete(&child_capture_quantifiers);
+            array_delete(&negated_fields);
             return TSQueryErrorField;
           }
 
-          // Keep the field ids sorted.
-          if (negated_field_count < MAX_NEGATED_FIELD_COUNT) {
-            negated_field_ids[negated_field_count] = field_id;
-            negated_field_count++;
-          }
+          array_insert_sorted_by(&negated_fields, , field_id);
 
           continue;
         }
@@ -2753,41 +2878,38 @@ static TSQueryError ts_query__parse_pattern(
           is_inside_alternation,
           &child_capture_quantifiers
         );
-        // In the event we only parsed a predicate, meaning no new steps were added,
-        // then subtract one so we're not indexing past the end of the array
-        if (step_index == self->steps.size) step_index--;
         if (e == PARENT_DONE) {
           if (stream->next == ')') {
             if (child_is_immediate) {
               if (last_child_step_index == 0) {
                 capture_quantifiers_delete(&child_capture_quantifiers);
+                array_delete(&negated_fields);
                 return TSQueryErrorSyntax;
               }
-              // Mark this step *and* its alternatives as the last child of the parent.
-              QueryStep *last_child_step = array_get(&self->steps, last_child_step_index);
-              last_child_step->is_last_child = true;
-              if (
-                last_child_step->alternative_index != NONE &&
-                last_child_step->alternative_index < self->steps.size
-              ) {
-                QueryStep *alternative_step = array_get(&self->steps, last_child_step->alternative_index);
-                alternative_step->is_last_child = true;
-                while (
-                  alternative_step->alternative_index != NONE &&
-                  alternative_step->alternative_index < self->steps.size
-                ) {
-                  alternative_step = array_get(&self->steps, alternative_step->alternative_index);
-                  alternative_step->is_last_child = true;
-                }
+              // A trailing anchor applies to the final iteration, not to
+              // each entry into a repeated child. Keep the entry marker for
+              // the zero-match path and enforce the boundary on loop exit.
+              bool is_repeat = last_child_repeat_index != NONE;
+              if (is_repeat) {
+                array_get(&self->steps, last_child_repeat_index)->is_last_child = true;
+                array_back(&self->patterns)->has_anchored_repeat = true;
+              }
+              uint32_t index = last_child_step_index;
+              while (index < self->steps.size) {
+                QueryStep *step = array_get(&self->steps, index);
+                step->is_last_child = true;
+                step->is_anchored_repeat_start = is_repeat;
+                if (step->alternative_index <= index || step->alternative_is_skip) break;
+                index = step->alternative_index;
               }
             }
 
-            if (negated_field_count) {
+            if (negated_fields.size) {
               ts_query__add_negated_fields(
                 self,
                 starting_step_index,
-                negated_field_ids,
-                negated_field_count
+                negated_fields.contents,
+                negated_fields.size
               );
             }
 
@@ -2798,16 +2920,24 @@ static TSQueryError ts_query__parse_pattern(
         }
         if (e) {
           capture_quantifiers_delete(&child_capture_quantifiers);
+          array_delete(&negated_fields);
           return e;
         }
 
         capture_quantifiers_add_all(capture_quantifiers, &child_capture_quantifiers);
 
-        last_child_step_index = step_index;
+        if (step_index < self->steps.size) {
+          last_child_step_index = step_index;
+          QueryStep *last = array_back(&self->steps);
+          last_child_repeat_index = last->is_pass_through && last->alternative_index == step_index
+            ? self->steps.size - 1
+            : NONE;
+        }
         child_is_immediate = false;
         capture_quantifiers_clear(&child_capture_quantifiers);
       }
       capture_quantifiers_delete(&child_capture_quantifiers);
+      array_delete(&negated_fields);
     }
   }
 
@@ -2817,7 +2947,9 @@ static TSQueryError ts_query__parse_pattern(
     stream_skip_whitespace(stream);
 
     // Add a step that matches any kind of node
-    array_push(&self->steps, query_step__new(WILDCARD_SYMBOL, depth, is_immediate));
+    if (!ts_query__append_pattern_step(self, query_step__new(WILDCARD_SYMBOL, depth, is_immediate))) {
+      return TSQueryErrorStructure;
+    }
   }
 
   // Parse a double-quoted anonymous leaf node expression
@@ -2837,7 +2969,9 @@ static TSQueryError ts_query__parse_pattern(
       stream_reset(stream, string_start + 1);
       return TSQueryErrorNodeType;
     }
-    array_push(&self->steps, query_step__new(symbol, depth, is_immediate));
+    if (!ts_query__append_pattern_step(self, query_step__new(symbol, depth, is_immediate))) {
+      return TSQueryErrorStructure;
+    }
   }
 
   // Parse a field-prefixed pattern
@@ -2878,7 +3012,8 @@ static TSQueryError ts_query__parse_pattern(
       length
     );
     if (!field_id) {
-      stream->input = field_name;
+      stream_reset(stream, field_name);
+      capture_quantifiers_delete(&field_capture_quantifiers);
       return TSQueryErrorField;
     }
 
@@ -2945,11 +3080,15 @@ static TSQueryError ts_query__parse_pattern(
       stream_skip_whitespace(stream);
 
       // Add the capture id to the first step of the pattern
-      uint16_t capture_id = symbol_table_insert_name(
+      uint32_t capture_id = symbol_table_insert_name(
         &self->captures,
         capture_name,
         length
       );
+      if (capture_id >= NONE) {
+        stream_reset(stream, capture_name);
+        return TSQueryErrorStructure;
+      }
 
       // Add the capture quantifier
       capture_quantifiers_add_for_id(capture_quantifiers, capture_id, TSQuantifierOne);
@@ -2957,7 +3096,7 @@ static TSQueryError ts_query__parse_pattern(
       uint32_t step_index = starting_step_index;
       for (;;) {
         QueryStep *step = array_get(&self->steps, step_index);
-        query_step__add_capture(step, capture_id);
+        query_step__add_capture(self, step, capture_id);
         if (
           step->alternative_index != NONE &&
           step->alternative_index > step_index &&
@@ -2984,14 +3123,14 @@ static TSQueryError ts_query__parse_pattern(
       repeat_step.is_inside_alternation = is_inside_alternation;
       repeat_step.alternative_index = starting_step_index;
       repeat_step.is_pass_through = true;
-      array_push(&self->steps, repeat_step);
+      if (!ts_query__append_pattern_step(self, repeat_step)) return TSQueryErrorStructure;
       break;
     case TSQuantifierZeroOrMore:
       repeat_step = query_step__new(WILDCARD_SYMBOL, depth, false);
       repeat_step.is_inside_alternation = is_inside_alternation;
       repeat_step.alternative_index = starting_step_index;
       repeat_step.is_pass_through = true;
-      array_push(&self->steps, repeat_step);
+      if (!ts_query__append_pattern_step(self, repeat_step)) return TSQueryErrorStructure;
 
       // Stop when `step->alternative_index` is `NONE` or it points to
       // `repeat_step` or beyond. Note that having just been pushed,
@@ -3061,6 +3200,12 @@ TSQuery *ts_query_new(
   while (stream.input < stream.end) {
     uint32_t pattern_index = self->patterns.size;
     uint32_t start_step_index = self->steps.size;
+    if (start_step_index >= NONE - 1u) {
+      *error_type = TSQueryErrorStructure;
+      *error_offset = stream_offset(&stream);
+      ts_query_delete(self);
+      return NULL;
+    }
     uint32_t start_predicate_step_index = self->predicate_steps.size;
     array_push(&self->patterns, ((QueryPattern) {
       .steps = (Slice) {.offset = start_step_index},
@@ -3172,6 +3317,12 @@ TSQuery *ts_query_new(
 
         // Create a clean copy of the target step without the alternation alternative.
         uint32_t copy_idx = self->steps.size;
+        if (copy_idx > NONE - 2u) {
+          *error_type = TSQueryErrorStructure;
+          *error_offset = pattern->start_byte;
+          ts_query_delete(self);
+          return NULL;
+        }
         QueryStep copy = *target;
         copy.alternative_index = NONE;
         uint16_t target_depth = target->depth;
@@ -3213,6 +3364,10 @@ TSQuery *ts_query_new(
 void ts_query_delete(TSQuery *self) {
   if (self) {
     array_delete(&self->steps);
+    for (uint32_t i = 0; i < self->extra_capture_ids.size; i++) {
+      array_delete(array_get(&self->extra_capture_ids, i));
+    }
+    array_delete(&self->extra_capture_ids);
     array_delete(&self->pattern_map);
     array_delete(&self->predicate_steps);
     array_delete(&self->patterns);
@@ -3242,6 +3397,11 @@ TSQuery *ts_query_copy(const TSQuery *self) {
   };
 
   array_assign(&copy->steps, &self->steps);
+  for (uint32_t i = 0; i < self->extra_capture_ids.size; i++) {
+    CaptureIds ids = array_new();
+    array_assign(&ids, array_get(&self->extra_capture_ids, i));
+    array_push(&copy->extra_capture_ids, ids);
+  }
   array_assign(&copy->pattern_map, &self->pattern_map);
   array_assign(&copy->predicate_steps, &self->predicate_steps);
   array_assign(&copy->patterns, &self->patterns);
@@ -3395,11 +3555,20 @@ void ts_query_disable_capture(
 ) {
   // Remove capture information for any pattern step that previously
   // captured with the given name.
-  int id = symbol_table_id_for_name(&self->captures, name, length);
-  if (id != -1) {
+  uint32_t id = symbol_table_id_for_name(&self->captures, name, length);
+  if (id != UINT32_MAX) {
     for (unsigned i = 0; i < self->steps.size; i++) {
       QueryStep *step = array_get(&self->steps, i);
       query_step__remove_capture(step, id);
+    }
+    for (uint32_t i = 0; i < self->extra_capture_ids.size; i++) {
+      CaptureIds *ids = array_get(&self->extra_capture_ids, i);
+      uint32_t end = 0;
+      for (uint32_t j = 0; j < ids->size; j++) {
+        uint16_t capture_id = *array_get(ids, j);
+        if (capture_id != id) ids->contents[end++] = capture_id;
+      }
+      ids->size = end;
     }
   }
 }
@@ -3413,6 +3582,7 @@ void ts_query_disable_pattern(
   for (unsigned i = 0; i < self->pattern_map.size; i++) {
     PatternEntry *pattern = array_get(&self->pattern_map, i);
     if (pattern->pattern_index == pattern_index) {
+      if (i < self->wildcard_root_pattern_count) self->wildcard_root_pattern_count--;
       array_erase(&self->pattern_map, i);
       i--;
     }
@@ -3520,6 +3690,8 @@ void ts_query_cursor_exec(
   self->depth = 0;
   self->ascending = false;
   self->halted = false;
+  self->cancelled = false;
+  self->capture_output_cancelled = false;
   self->query = query;
   self->did_exceed_match_limit = false;
   self->work_count = 0;
@@ -3606,6 +3778,25 @@ bool ts_query_cursor_set_containing_point_range(
   return true;
 }
 
+static inline bool range_ends_after_start(const TSRange *a, const TSRange *b) {
+  bool is_empty = a->start_byte == a->end_byte;
+  return (
+    (a->end_byte > b->start_byte || (is_empty && a->end_byte == b->start_byte)) &&
+    (point_gt(a->end_point, b->start_point) || (is_empty && point_eq(a->end_point, b->start_point)))
+  );
+}
+
+static inline TSRange node_range(TSNode node) {
+  return (TSRange) {
+    .start_point = ts_node_start_point(node),
+    .end_point = ts_node_end_point(node),
+    .start_byte = ts_node_start_byte(node),
+    .end_byte = ts_node_end_byte(node),
+  };
+}
+
+bool range_intersects(const TSRange *a, const TSRange *b);
+
 // Search through all of the in-progress states, and find the captured
 // node that occurs earliest in the document.
 static bool ts_query_cursor__first_in_progress_capture(
@@ -3620,6 +3811,7 @@ static bool ts_query_cursor__first_in_progress_capture(
   *byte_offset = UINT32_MAX;
   *pattern_index = UINT32_MAX;
   for (unsigned i = 0; i < self->states.size; i++) {
+    if (ts_query_cursor__check_progress(self, 1)) return false;
     QueryState *state = array_get(&self->states, i);
     if (state->dead) continue;
 
@@ -3632,9 +3824,11 @@ static bool ts_query_cursor__first_in_progress_capture(
     }
 
     TSNode node = array_get(captures, state->consumed_capture_count)->node;
+    TSRange capture_range = node_range(node);
     if (
-      ts_node_end_byte(node) <= self->included_range.start_byte ||
-      point_lte(ts_node_end_point(node), self->included_range.start_point)
+      is_definite
+        ? !range_intersects(&capture_range, &self->included_range)
+        : !range_ends_after_start(&capture_range, &self->included_range)
     ) {
       state->consumed_capture_count++;
       i--;
@@ -3648,12 +3842,15 @@ static bool ts_query_cursor__first_in_progress_capture(
       (node_start_byte == *byte_offset && state->pattern_index < *pattern_index)
     ) {
       QueryStep *step = array_get(&self->query->steps, state->step_index);
+      // Structural analysis does not model a repeated child's trailing anchor.
+      bool is_guaranteed = step->root_pattern_guaranteed &&
+        !array_get(&self->query->patterns, state->pattern_index)->has_anchored_repeat;
       if (is_definite) {
         // We're being a bit conservative here by asserting that the following step
         // is not immediate, because this capture might end up being discarded if the
         // following symbol in the tree isn't the required symbol for this step.
-        *is_definite = step->root_pattern_guaranteed && !step->is_immediate;
-      } else if (step->root_pattern_guaranteed) {
+        *is_definite = is_guaranteed && !step->is_immediate;
+      } else if (is_guaranteed) {
         continue;
       }
 
@@ -3682,7 +3879,7 @@ int ts_query_cursor__compare_nodes(TSNode left, TSNode right) {
 }
 
 // Determine if either state contains a superset of the other state's captures.
-void ts_query_cursor__compare_captures(
+static bool ts_query_cursor__compare_captures(
   TSQueryCursor *self,
   QueryState *left_state,
   QueryState *right_state,
@@ -3701,6 +3898,7 @@ void ts_query_cursor__compare_captures(
   *right_contains_left = true;
   unsigned i = 0, j = 0;
   for (;;) {
+    if (ts_query_cursor__check_progress(self, 1)) return false;
     if (i < left_captures->size) {
       if (j < right_captures->size) {
         TSQueryCapture *left = array_get(left_captures, i);
@@ -3737,6 +3935,7 @@ void ts_query_cursor__compare_captures(
       break;
     }
   }
+  return true;
 }
 
 // Order two in-progress states for the longest-match dedup pass. Within a
@@ -3761,9 +3960,10 @@ static bool ts_query_cursor__state_precedes(
 
 // Stable-sort the in-progress states with the order dictated by `ts_query_cursor__state_precedes`.
 // This runs once per node, right before the dedup pass.
-static void ts_query_cursor__sort_states_by_capture(TSQueryCursor *self) {
+static bool ts_query_cursor__sort_states_by_capture(TSQueryCursor *self) {
   QueryStateList *states = &self->states;
   for (uint32_t i = 1; i < states->size; i++) {
+    if (ts_query_cursor__check_progress(self, 1)) return false;
     // Fast+common path: this state is already ordered after its predecessor, so it does not need
     // to move.
     if (!ts_query_cursor__state_precedes(
@@ -3774,9 +3974,16 @@ static void ts_query_cursor__sort_states_by_capture(TSQueryCursor *self) {
     do {
       *array_get(states, j) = *array_get(states, j - 1);
       j--;
+      if (ts_query_cursor__check_progress(self, 1)) {
+        // Restore ownership of the displaced state's capture list before
+        // the caller discards the in-progress states.
+        *array_get(states, j) = key;
+        return false;
+      }
     } while (j > 0 && ts_query_cursor__state_precedes(self, &key, array_get(states, j - 1)));
     *array_get(states, j) = key;
   }
+  return true;
 }
 
 static void ts_query_cursor__add_state(
@@ -3807,6 +4014,7 @@ static void ts_query_cursor__add_state(
   // need to execute in order to keep the states ordered by pattern_index.
   uint32_t index = self->states.size;
   while (index > 0) {
+    if (ts_query_cursor__check_progress(self, 1)) return;
     QueryState *prev_state = array_get(&self->states, index - 1);
     if (prev_state->start_depth < start_depth) break;
     if (prev_state->start_depth == start_depth) {
@@ -3905,9 +4113,19 @@ static void ts_query_cursor__capture(
     return;
   }
 
-  for (unsigned j = 0; j < MAX_STEP_CAPTURE_COUNT; j++) {
-    uint16_t capture_id = step->capture_ids[j];
-    if (step->capture_ids[j] == NONE) break;
+  for (unsigned j = 0;; j++) {
+    uint16_t capture_id = query_step__capture_id(self->query, step, j);
+    if (capture_id == NONE) break;
+    if (ts_query_cursor__check_progress(self, 1)) return;
+    if (capture_list->size == UINT16_MAX) {
+      // A TSQueryMatch cannot represent the next capture. Report the
+      // incomplete execution without exposing a truncated match count.
+      self->did_exceed_match_limit = true;
+      capture_list_pool_release(&self->capture_list_pool, state->capture_list_id);
+      state->capture_list_id = CAPTURE_LIST_NONE;
+      state->dead = true;
+      return;
+    }
     array_push(capture_list, ((TSQueryCapture) { node, capture_id }));
     LOG(
       "  capture node. type:%s, pattern:%u, capture_id:%u, capture_count:%u\n",
@@ -3939,7 +4157,21 @@ static QueryState *ts_query_cursor__copy_state(
       &self->capture_list_pool,
       state->capture_list_id
     );
-    array_push_all(new_captures, old_captures);
+    if (!self->query_options || !self->query_options->progress_callback) {
+      array_push_all(new_captures, old_captures);
+    } else {
+      array_reserve(new_captures, old_captures->size);
+      for (uint32_t i = 0; i < old_captures->size;) {
+        uint32_t count = old_captures->size - i;
+        if (count > 128) count = 128;
+        if (ts_query_cursor__check_progress(self, count)) {
+          capture_list_pool_release(&self->capture_list_pool, copy.capture_list_id);
+          return NULL;
+        }
+        array_extend(new_captures, count, old_captures->contents + i);
+        i += count;
+      }
+    }
   }
 
   array_insert(&self->states, state_index + 1, copy);
@@ -3959,6 +4191,7 @@ static inline bool ts_query_cursor__should_descend(
   // If there are in-progress matches whose remaining steps occur
   // deeper in the tree, then descend.
   for (unsigned i = 0; i < self->states.size; i++) {
+    if (ts_query_cursor__check_progress(self, 1)) return false;
     QueryState *state = array_get(&self->states, i);
     QueryStep *next_step = array_get(&self->query->steps, state->step_index);
     if (
@@ -4002,16 +4235,8 @@ static inline bool ts_query_cursor__should_descend(
 }
 
 bool range_intersects(const TSRange *a, const TSRange *b) {
-  bool is_empty = a->start_byte == a->end_byte;
   return (
-    (
-      a->end_byte > b->start_byte ||
-      (is_empty && a->end_byte == b->start_byte)
-    ) &&
-    (
-      point_gt(a->end_point, b->start_point) ||
-      (is_empty && point_eq(a->end_point, b->start_point))
-    ) &&
+    range_ends_after_start(a, b) &&
     a->start_byte < b->end_byte &&
     point_lt(a->start_point, b->end_point)
   );
@@ -4026,6 +4251,36 @@ bool range_within(const TSRange *a, const TSRange *b) {
   );
 }
 
+// The repeat's loop exit may be reached while visiting a descendant of
+// the matched child. Check siblings of the matched child itself in that case.
+static bool ts_query_cursor__has_later_named_sibling_at_depth(
+  TSQueryCursor *self,
+  uint32_t target_depth,
+  bool *known,
+  bool *has_later_named_siblings
+) {
+  if (self->depth <= target_depth) {
+    if (!*known) {
+      TSFieldId field_id;
+      bool has_later_siblings, can_have_later_siblings_with_this_field;
+      ts_tree_cursor_current_status(
+        &self->cursor, &field_id, &has_later_siblings,
+        has_later_named_siblings, &can_have_later_siblings_with_this_field
+      );
+      *known = true;
+    }
+    return *has_later_named_siblings;
+  }
+  return ts_tree_cursor_has_later_named_siblings(&self->cursor, self->depth - target_depth);
+}
+
+static void ts_query_cursor__discard_in_progress_states(TSQueryCursor *self) {
+  while (self->states.size > 0) {
+    QueryState state = array_pop(&self->states);
+    capture_list_pool_release(&self->capture_list_pool, state.capture_list_id);
+  }
+}
+
 // Walk the tree, processing patterns until at least one pattern finishes,
 // If one or more patterns finish, return `true` and store their states in the
 // `finished_states` array. Multiple patterns can finish on the same node. If
@@ -4036,33 +4291,11 @@ static inline bool ts_query_cursor__advance(
 ) {
   bool did_match = false;
   for (;;) {
-    if (self->halted) {
-      while (self->states.size > 0) {
-        QueryState state = array_pop(&self->states);
-        capture_list_pool_release(
-          &self->capture_list_pool,
-          state.capture_list_id
-        );
-      }
-    }
+    if (self->halted) ts_query_cursor__discard_in_progress_states(self);
 
     if (did_match || self->halted) return did_match;
 
-    // Consult the progress callback after a bounded amount of work.
-    // Only iterations that do work are charged.
-    self->work_count += 1 + self->states.size;
-    if (self->work_count >= WORK_PER_QUERY_CALLBACK_CHECK) {
-      self->work_count = 0;
-      if (self->query_options && self->query_options->progress_callback) {
-        self->query_state.current_byte_offset = ts_node_start_byte(ts_tree_cursor_current_node(&self->cursor));
-        if (self->query_options->progress_callback(&self->query_state)) {
-          // Halt the same way reaching the end of the tree does. The next iteration
-          // discards the in-progress states, so only finished matches are returned.
-          self->halted = true;
-          continue;
-        }
-      }
-    }
+    if (ts_query_cursor__check_progress(self, 1)) goto cancelled;
 
     // Exit the current node.
     if (self->ascending) {
@@ -4076,6 +4309,22 @@ static inline bool ts_query_cursor__advance(
         // After leaving a node, remove any states that cannot make further progress.
         uint32_t deleted_count = 0;
         for (unsigned i = 0, n = self->states.size; i < n; i++) {
+          if (ts_query_cursor__check_progress(self, 1)) {
+            // States in the compacted prefix may have been moved and states
+            // in the deleted region may already be owned by the finished heap.
+            for (unsigned j = 0; j < i - deleted_count; j++) {
+              capture_list_pool_release(
+                &self->capture_list_pool, array_get(&self->states, j)->capture_list_id
+              );
+            }
+            for (; i < n; i++) {
+              capture_list_pool_release(
+                &self->capture_list_pool, array_get(&self->states, i)->capture_list_id
+              );
+            }
+            array_clear(&self->states);
+            goto cancelled;
+          }
           QueryState *state = array_get(&self->states, i);
           QueryStep *step = array_get(&self->query->steps, state->step_index);
 
@@ -4173,19 +4422,16 @@ static inline bool ts_query_cursor__advance(
         bool is_named = ts_node_is_named(node);
         bool is_missing = ts_node_is_missing(node);
         bool has_later_siblings;
-        bool has_later_named_siblings;
+        bool has_later_named_siblings = false;
+        bool later_named_siblings_known = false;
         bool can_have_later_siblings_with_this_field;
         TSFieldId field_id = 0;
-        TSSymbol supertypes[8] = {0};
-        unsigned supertype_count = 8;
         ts_tree_cursor_current_status(
           &self->cursor,
           &field_id,
           &has_later_siblings,
-          &has_later_named_siblings,
-          &can_have_later_siblings_with_this_field,
-          supertypes,
-          &supertype_count
+          NULL,
+          &can_have_later_siblings_with_this_field
         );
         LOG(
           "enter node. depth:%u, type:%s, field:%s, row:%u state_count:%u, finished_state_count:%u\n",
@@ -4205,6 +4451,7 @@ static inline bool ts_query_cursor__advance(
         // Add new states for any patterns whose root node is a wildcard.
         if (!node_is_error) {
           for (unsigned i = 0; i < self->query->wildcard_root_pattern_count; i++) {
+            if (ts_query_cursor__check_progress(self, 1)) goto cancelled;
             PatternEntry *pattern = array_get(&self->query->pattern_map, i);
 
             // If this node matches the first step of the pattern, then add a new
@@ -4216,10 +4463,12 @@ static inline bool ts_query_cursor__advance(
                 node_intersects_range :
                 (parent_intersects_range && !parent_is_error)) &&
               (!step->field || field_id == step->field) &&
-              (!step->supertype_symbol || supertype_count > 0) &&
+              (!step->supertype_symbol ||
+                ts_tree_cursor_has_supertype(&self->cursor, step->supertype_symbol)) &&
               (start_depth <= self->max_start_depth)
             ) {
               ts_query_cursor__add_state(self, pattern);
+              if (self->cancelled) goto cancelled;
             }
           }
         }
@@ -4232,6 +4481,7 @@ static inline bool ts_query_cursor__advance(
           QueryStep *step = array_get(&self->query->steps, pattern->step_index);
           uint32_t start_depth = self->depth - step->depth;
           do {
+            if (ts_query_cursor__check_progress(self, 1)) goto cancelled;
             // If this node matches the first step of the pattern, then add a new
             // state at the start of this pattern.
             if (
@@ -4242,6 +4492,7 @@ static inline bool ts_query_cursor__advance(
               (start_depth <= self->max_start_depth)
             ) {
               ts_query_cursor__add_state(self, pattern);
+              if (self->cancelled) goto cancelled;
             }
 
             // Advance to the next pattern whose root node matches this node.
@@ -4254,6 +4505,7 @@ static inline bool ts_query_cursor__advance(
 
         // Update all of the in-progress states with current node.
         for (unsigned j = 0, copy_count = 0; j < self->states.size; j += 1 + copy_count) {
+          if (ts_query_cursor__check_progress(self, 1)) goto cancelled;
           QueryState *state = array_get(&self->states, j);
           QueryStep *step = array_get(&self->query->steps, state->step_index);
           state->has_in_progress_alternatives = false;
@@ -4280,18 +4532,11 @@ static inline bool ts_query_cursor__advance(
           if ((step->is_immediate && is_named && !state->skipped_quantifier) || state->seeking_immediate_match) {
             later_sibling_can_match = false;
           }
-          if (step->is_last_child && has_later_named_siblings) {
+          if (
+            node_does_match && step->supertype_symbol &&
+            !ts_tree_cursor_has_supertype(&self->cursor, step->supertype_symbol)
+          ) {
             node_does_match = false;
-          }
-          if (step->supertype_symbol) {
-            bool has_supertype = false;
-            for (unsigned k = 0; k < supertype_count; k++) {
-              if (supertypes[k] == step->supertype_symbol) {
-                has_supertype = true;
-                break;
-              }
-            }
-            if (!has_supertype) node_does_match = false;
           }
           if (step->field) {
             if (step->field == field_id) {
@@ -4306,6 +4551,7 @@ static inline bool ts_query_cursor__advance(
           if (step->negated_field_list_id) {
             TSFieldId *negated_field_ids = array_get(&self->query->negated_fields, step->negated_field_list_id);
             for (;;) {
+              if (ts_query_cursor__check_progress(self, 1)) goto cancelled;
               TSFieldId negated_field_id = *negated_field_ids;
               if (negated_field_id) {
                 negated_field_ids++;
@@ -4318,6 +4564,13 @@ static inline bool ts_query_cursor__advance(
               }
             }
           }
+
+          if (
+            node_does_match && step->is_last_child && !step->is_anchored_repeat_start &&
+            ts_query_cursor__has_later_named_sibling_at_depth(
+              self, self->depth, &later_named_siblings_known, &has_later_named_siblings
+            )
+          ) node_does_match = false;
 
           // Remove states immediately if it is ever clear that they cannot match.
           if (!node_does_match) {
@@ -4346,7 +4599,9 @@ static inline bool ts_query_cursor__advance(
             step->contains_captures ||
             ts_query__step_is_fallible(self->query, state->step_index)
           )) {
-            if (ts_query_cursor__copy_state(self, &state)) {
+            QueryState *copy = ts_query_cursor__copy_state(self, &state);
+            if (self->cancelled) goto cancelled;
+            if (copy) {
               LOG(
                 "  split state for capture. pattern:%u, step:%u\n",
                 state->pattern_index,
@@ -4374,7 +4629,7 @@ static inline bool ts_query_cursor__advance(
                 skipped_wildcard_step->is_pass_through ||
                 skipped_wildcard_step->depth > 0
               );
-              if (skipped_wildcard_step->capture_ids[0] != NONE) {
+              if (query_step__has_captures(self->query, skipped_wildcard_step)) {
                 LOG("  capture wildcard parent\n");
                 ts_query_cursor__capture(
                   self,
@@ -4387,10 +4642,11 @@ static inline bool ts_query_cursor__advance(
           }
 
           // If the current node is captured in this pattern, add it to the capture list.
-          if (step->capture_ids[0] != NONE) {
+          if (query_step__has_captures(self->query, step)) {
             ts_query_cursor__capture(self, state, step, node);
           }
 
+          if (self->cancelled) goto cancelled;
           if (state->dead) {
             array_erase(&self->states, j);
             j--;
@@ -4424,13 +4680,17 @@ static inline bool ts_query_cursor__advance(
           // step it lands on. Once the state advances, a later anchor is normal.
           state->skipped_quantifier = false;
 
-          if (stop_on_definite_step && next_step->root_pattern_guaranteed) did_match = true;
+          if (
+            stop_on_definite_step && next_step->root_pattern_guaranteed &&
+            !array_get(&self->query->patterns, state->pattern_index)->has_anchored_repeat
+          ) did_match = true;
 
           // If this state's next step has an alternative step, then copy the state in order
           // to pursue both alternatives. The alternative step itself may have an alternative,
           // so this is an interactive process.
           unsigned end_index = j + 1;
           for (unsigned k = j; k < end_index; k++) {
+            if (ts_query_cursor__check_progress(self, 1)) goto cancelled;
             QueryState *child_state = array_get(&self->states, k);
             QueryStep *child_step = array_get(&self->query->steps, child_state->step_index);
             if (child_step->alternative_index != NONE) {
@@ -4447,6 +4707,20 @@ static inline bool ts_query_cursor__advance(
               // via its alternative_index. When a state reaches a pass-through step, it splits
               // in order to process the alternative step, and then it advances to the next step.
               if (child_step->is_pass_through) {
+                if (
+                  child_step->is_last_child &&
+                  ts_query_cursor__has_later_named_sibling_at_depth(
+                    self, child_state->start_depth + child_step->depth,
+                    &later_named_siblings_known, &has_later_named_siblings
+                  )
+                ) {
+                  // Exiting here would leave a later named sibling unmatched,
+                  // so continue the loop without producing an exit alternative.
+                  child_state->step_index = child_step->alternative_index;
+                  child_state->seeking_immediate_match = true;
+                  k--;
+                  continue;
+                }
                 child_state->step_index++;
                 k--;
               }
@@ -4457,12 +4731,19 @@ static inline bool ts_query_cursor__advance(
               if (
                 child_step->alternative_is_skip &&
                 child_step->is_last_child &&
-                has_later_named_siblings
+                ts_query_cursor__has_later_named_sibling_at_depth(
+                  self,
+                  child_step->is_anchored_repeat_start
+                    ? child_state->start_depth + child_step->depth
+                    : self->depth,
+                  &later_named_siblings_known, &has_later_named_siblings
+                )
               ) {
                 continue;
               }
 
               QueryState *copy = ts_query_cursor__copy_state(self, &child_state);
+              if (self->cancelled) goto cancelled;
               if (copy) {
                 LOG(
                   "  split state for branch. pattern:%u, from_step:%u, to_step:%u, pass_through:%d, capture_count:%u\n",
@@ -4511,7 +4792,7 @@ static inline bool ts_query_cursor__advance(
 
         // Order states by capture position so the dedup pass below can stop scanning a
         // group once the remaining states are disjoint from the current one.
-        ts_query_cursor__sort_states_by_capture(self);
+        if (!ts_query_cursor__sort_states_by_capture(self)) goto cancelled;
 
         for (unsigned j = 0; j < self->states.size; j++) {
           QueryState *state = array_get(&self->states, j);
@@ -4526,6 +4807,7 @@ static inline bool ts_query_cursor__advance(
           // one state has a strict subset of another state's captures.
           bool did_remove = false;
           for (unsigned k = j + 1; k < self->states.size; k++) {
+            if (ts_query_cursor__check_progress(self, 1)) goto cancelled;
             QueryState *other_state = array_get(&self->states, k);
 
             // Query states are kept in ascending order of start_depth and pattern_index, and
@@ -4560,13 +4842,13 @@ static inline bool ts_query_cursor__advance(
             }
 
             bool left_contains_right, right_contains_left;
-            ts_query_cursor__compare_captures(
+            if (!ts_query_cursor__compare_captures(
               self,
               state,
               other_state,
               &left_contains_right,
               &right_contains_left
-            );
+            )) goto cancelled;
             if (left_contains_right) {
               if (
                 state->step_index == other_state->step_index &&
@@ -4644,9 +4926,15 @@ static inline bool ts_query_cursor__advance(
         }
       }
 
+      if (self->cancelled) goto cancelled;
       self->ascending = true;
     }
   }
+
+cancelled:
+  self->halted = true;
+  ts_query_cursor__discard_in_progress_states(self);
+  return self->finished_states.size > 0;
 }
 
 bool ts_query_cursor_next_match(
@@ -4659,7 +4947,7 @@ bool ts_query_cursor_next_match(
     }
   }
   if (self->finished_states_heap_size > 0) {
-    ts_query_cursor__heapify_finished_states(self);
+    ts_query_cursor__heapify_finished_states(self, false);
   }
 
   uint32_t state_index = 0;
@@ -4698,7 +4986,7 @@ void ts_query_cursor_remove_match(
   uint32_t match_id
 ) {
   if (self->finished_states_heap_size > 0) {
-    ts_query_cursor__heapify_finished_states(self);
+    ts_query_cursor__heapify_finished_states(self, false);
   }
 
   for (unsigned i = 0; i < self->finished_states.size; i++) {
@@ -4741,15 +5029,17 @@ bool ts_query_cursor_next_capture(
   // The goal here is to return captures in order, even though they may not
   // be discovered in order, because patterns can overlap. Search for matches
   // until there is a finished capture that is before any unfinished capture.
+  if (self->capture_output_cancelled) return false;
   for (;;) {
     // Sift any newly pushed finished states into the heap.
-    ts_query_cursor__heapify_finished_states(self);
+    if (!ts_query_cursor__heapify_finished_states(self, true)) goto cancelled;
 
     // First, find the earliest capture in an unfinished match.
     uint32_t first_unfinished_capture_byte;
     uint32_t first_unfinished_pattern_index;
     uint32_t first_unfinished_state_index;
     bool first_unfinished_state_is_definite = false;
+    bool was_cancelled = self->cancelled;
     bool found_unfinished_state = ts_query_cursor__first_in_progress_capture(
       self,
       &first_unfinished_state_index,
@@ -4757,6 +5047,7 @@ bool ts_query_cursor_next_capture(
       &first_unfinished_pattern_index,
       &first_unfinished_state_is_definite
     );
+    if (!was_cancelled && self->cancelled) goto cancelled;
 
     // Then find the earliest capture in a finished match. The finished_states
     // array is maintained as a min-heap, so the earliest is always at index 0.
@@ -4765,6 +5056,7 @@ bool ts_query_cursor_next_capture(
     uint32_t first_finished_capture_byte = first_unfinished_capture_byte;
     uint32_t first_finished_pattern_index = first_unfinished_pattern_index;
     while (self->finished_states.size > 0) {
+      if (ts_query_cursor__check_progress(self, 1)) goto cancelled;
       QueryState *state = array_get(&self->finished_states, 0);
       const CaptureList *captures = capture_list_pool_get(
         &self->capture_list_pool,
@@ -4784,18 +5076,9 @@ bool ts_query_cursor_next_capture(
 
       TSNode node = array_get(captures, state->consumed_capture_count)->node;
 
-      bool node_precedes_range = (
-        ts_node_end_byte(node) <= self->included_range.start_byte ||
-        point_lte(ts_node_end_point(node), self->included_range.start_point)
-      );
-      bool node_follows_range = (
-        ts_node_start_byte(node) >= self->included_range.end_byte ||
-        point_gte(ts_node_start_point(node), self->included_range.end_point)
-      );
-      bool node_outside_of_range = node_precedes_range || node_follows_range;
-
+      TSRange capture_range = node_range(node);
       // Skip captures that are outside of the cursor's range.
-      if (node_outside_of_range) {
+      if (!range_intersects(&capture_range, &self->included_range)) {
         state->consumed_capture_count++;
         finished_state_sift_down(&self->finished_states, 0, &self->capture_list_pool);
         continue;
@@ -4849,6 +5132,7 @@ bool ts_query_cursor_next_capture(
     }
 
     if (capture_list_pool_is_empty(&self->capture_list_pool) && found_unfinished_state) {
+      self->did_exceed_match_limit = true;
       LOG(
         "  abandon state. index:%u, pattern:%u, offset:%u.\n",
         first_unfinished_state_index,
@@ -4869,6 +5153,12 @@ bool ts_query_cursor_next_capture(
       self->finished_states.size == 0
     ) return false;
   }
+
+cancelled:
+  self->halted = true;
+  self->capture_output_cancelled = true;
+  ts_query_cursor__discard_in_progress_states(self);
+  return false;
 }
 
 void ts_query_cursor_set_max_start_depth(

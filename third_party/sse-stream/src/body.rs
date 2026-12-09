@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use crate::Sse;
+use crate::{write_sse_lines, Sse, SseEncodeError};
 use bytes::Bytes;
 use futures_util::Stream;
 use http_body::{Body, Frame};
@@ -97,7 +97,7 @@ impl KeepAlive {
     /// Create a new `KeepAlive`.
     pub fn new() -> Self {
         Self {
-            event: Bytes::from_static(b":\n\n"),
+            event: Bytes::from_static(b":\n"),
             max_interval: Duration::from_secs(15),
         }
     }
@@ -116,16 +116,24 @@ impl KeepAlive {
     ///
     /// # Panics
     ///
-    /// Panics if `event` contains any newline or carriage returns, as they are not allowed in SSE
-    /// comments.
-    pub fn event(mut self, event: Sse) -> Self {
-        self.event = event.into();
-        self
+    /// Panics if the SSE event name or ID contains a newline or carriage return,
+    /// or if the ID contains NUL. Multiline data is allowed.
+    pub fn event(self, event: Sse) -> Self {
+        self.try_event(event)
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Customize the event of the keep-alive message with a comment
+    /// Customize the keep-alive event, returning an error for invalid metadata.
+    pub fn try_event(mut self, event: Sse) -> Result<Self, SseEncodeError> {
+        self.event = event.try_into_bytes()?;
+        Ok(self)
+    }
+
+    /// Customize the keep-alive message with comment lines, without an event delimiter.
     pub fn comment(mut self, comment: &str) -> Self {
-        self.event = format!(": {}\n\n", comment).into();
+        let mut bytes = Vec::new();
+        write_sse_lines(&mut bytes, b": ", comment);
+        self.event = bytes.into();
         self
     }
 }

@@ -280,14 +280,22 @@ pub(crate) async fn worker_startup_preflight(
     sandbox.workspace_roots = config.workspace_roots.iter()
         .map(codex_utils_path_uri::PathUri::from_abs_path).collect();
     // Report the tier the worker would send now, without pinning inherited workers.
-    let tier_at_preflight = info.service_tier_for_request(crate::session::get_service_tier(
+    let selected_tier = crate::session::get_service_tier(
         config
             .service_tier
             .clone()
             .or_else(|| session.services.agent_control.root_service_tier()),
         config.features.enabled(codex_features::Feature::FastMode),
         &info,
-    ));
+    );
+    info.validate_explicit_flex(selected_tier.as_deref())
+        .map_err(FunctionCallError::RespondToModel)?;
+    let provider_info = &config.model_provider;
+    let tier_at_preflight = provider_info.responses_service_tier(
+        provider_info.effective_base_url(session.services.auth_manager.auth_mode()),
+        &info,
+        selected_tier,
+    );
     super::backend_capabilities::effective_snapshot(
         environment, &cwd, sandbox,
         serde_json::json!({
@@ -571,7 +579,16 @@ fn find_default_spawn_agent_model_name(
         })
         .or_else(|| available_models.iter().find(|model| model.is_default))
         .or_else(|| available_models.first())
-        .map(|model| model.model.clone())
+        .map(|model| {
+            if defaults == SpawnAgentDefaults::ReadOnly && read_only_model.is_none() {
+                tracing::debug!(
+                    preferred = DEFAULT_READ_ONLY_AGENT_MODEL,
+                    selected = %model.model,
+                    "preferred read-only model was unavailable in the effective catalog",
+                );
+            }
+            model.model.clone()
+        })
         .ok_or_else(|| {
             // Leading text matched by multi_agents_v2/spawn.rs pre_effect_settings_refusal.
             FunctionCallError::RespondToModel(

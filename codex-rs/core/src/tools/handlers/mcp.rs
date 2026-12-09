@@ -25,6 +25,8 @@ use codex_protocol::mcp::CallToolResult;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::schema_validation::DenyExternalSchemaRetrieval;
 use codex_protocol::schema_validation::check_input_schema;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
@@ -138,9 +140,9 @@ impl McpDeferredJobs {
                 return result;
             }
             tokio::select! {
-                _ = &mut cancelled => return cancelled_mcp_result(input),
+                _ = &mut cancelled => return cancelled_mcp_result(&key, input),
                 changed = receiver.changed() => {
-                    if changed.is_err() { return cancelled_mcp_result(input); }
+                    if changed.is_err() { return cancelled_mcp_result(&key, input); }
                 }
             }
         }
@@ -156,10 +158,20 @@ pub(crate) fn session_deferred_jobs(
         .get_or_init(McpDeferredJobs::default)
 }
 
-fn cancelled_mcp_result(input: Value) -> Arc<HandledMcpToolCall> {
+fn cancelled_mcp_result(key: &McpJobKey, input: Value) -> Arc<HandledMcpToolCall> {
+    let message = "MCP call interrupted; remote completion status is unknown. Check its outcome before retrying.";
+    // A waiter cannot certify what the shared dispatch owner accomplished.
+    let mut failure = ToolFailure::new(ToolFailureCode::UncertainEffects, message);
+    failure.details = Some(serde_json::json!({
+        "owner_call_id": key.call.as_ref(),
+        "server": key.server.as_ref(),
+        "tool": key.tool.as_ref(),
+        "phase": "shared_owner_interrupted",
+    }));
     Arc::new(HandledMcpToolCall {
-        result: CallToolResult::from_error_text("MCP call interrupted; remote completion status is unknown. Check its outcome before retrying.".to_string()),
+        result: CallToolResult::from_error_text(message.to_string()),
         tool_input: input,
+        failure: Some(failure),
     })
 }
 
@@ -179,7 +191,10 @@ impl Drop for McpCallLease {
         let sender = inner.remove(&self.key);
         let displaced = sender.as_ref().and_then(|sender| {
             if sender.borrow().is_none() {
-                sender.send_replace(Some(cancelled_mcp_result(std::mem::take(&mut self.input))))
+                sender.send_replace(Some(cancelled_mcp_result(
+                    &self.key,
+                    std::mem::take(&mut self.input),
+                )))
             } else {
                 None
             }
@@ -401,9 +416,13 @@ impl McpHandler {
                 call,
             )
             .await;
-        let (result, tool_input) = match Arc::try_unwrap(result) {
-            Ok(owned) => (owned.result, owned.tool_input),
-            Err(shared) => (shared.result.clone(), shared.tool_input.clone()),
+        let (result, tool_input, failure) = match Arc::try_unwrap(result) {
+            Ok(owned) => (owned.result, owned.tool_input, owned.failure),
+            Err(shared) => (
+                shared.result.clone(),
+                shared.tool_input.clone(),
+                shared.failure.clone(),
+            ),
         };
         let output = McpToolOutput::new(
             result,
@@ -412,7 +431,8 @@ impl McpHandler {
             turn.model_info.input_modalities.contains(&InputModality::Image),
             can_request_original_image_detail(&turn.model_info),
             turn.model_info.truncation_policy.into(),
-        );
+        )
+        .with_owner_failure(failure);
         let output = if matches!(
             source,
             crate::tools::context::ToolCallSource::CodeMode { .. }

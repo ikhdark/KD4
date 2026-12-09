@@ -1,25 +1,19 @@
 # KD4 and KDR
 
-- KD4 and KDR are Windows-only repositories. Maintain Windows build and run
-  workflows only.
-- KD4 owns the harness and backend. KDR owns offline session analysis,
-  verification, replay, and benchmarks. Fix defects in the owning repo and
-  trace both sides of cross-repo changes.
-- Read the owning README where present. READMEs are for usage and navigation
-  only. State agent requirements and when they apply in `AGENTS.md`. Keep
-  optional guidance out of both files; put it in separate reference docs.
-- Run KDR from its root with `.\kdr.cmd`. Use the launcher's `catalog` to
-  find commands.
-- Opt-ins are forbidden. Apply behavior automatically when its stated
-  conditions are met, without requiring an enablement flag, setting, or
-  separate command. Preserve explicit authorization and safety gates.
-- Put KDR-owned outputs and scratch in the KDR checkout by default. Use
-  `.local/scratch/` for temporary work, not Windows Temp. Preserve explicit user
-  destinations and keep read-only inputs untouched.
-- Write new KDR code in Rust. Do not add new Python scripts or extend legacy
-  Python implementations; put new behavior in the owning Rust component.
-- Keep Windows build and Cargo tooling and shared settings in KD4's
-  `scripts/build/`. KD4, KDR, KDA, and KDvUP use that owner; keep only thin
-  entrypoints and project-specific Cargo configuration in the consumers.
-- Keep both root `AGENTS.md` files byte-for-byte identical.
-- When creating or editing code, preserve existing surrounding code and behavior. Make narrowly scoped, additive modifications. Do not replace, restructure, or rewrite existing code when the required functionality can be added to it. If the necessary functionality or script does not exist, you are authorized to create it.
+- Windows only; maintain only Windows build and run workflows.
+- KD4 owns the harness, the backend, and the shared Windows and Cargo build tooling in `scripts/build/`; other projects keep only thin entrypoints and their own Cargo configuration. KDR owns offline analysis, verification, replay, and benchmarks. Fix defects in the owning repo and trace both sides of cross-repo changes.
+- Run KDR from its root with `.\kdr.cmd`; `catalog` lists its commands.
+- No opt-ins: behavior applies automatically when its conditions are met. Keep explicit authorization and safety gates.
+- Write new KDR code in Rust. Do not add Python scripts or extend legacy Python.
+- Make narrow, additive edits that preserve existing code and behavior; create code only where none exists for the need.
+- Keep KDR outputs in the checkout and temporary work in `.local/scratch/`, not Windows Temp, unless the user names a destination. Leave read-only inputs untouched.
+- READMEs hold usage and navigation only. Keep both root `AGENTS.md` files byte-identical.
+- Bug fixes need the affected path reproduced and verified, not a benchmark. A claimed improvement needs a live benchmark of the affected path on a representative workload, meeting criteria set beforehand and preserving required behavior.
+- Use an A/B when the claim is comparative: run both arms live on the same workload with matched controls. Report unrun or inconclusive comparisons as such, never as gains.
+
+## Resolve competing fixes
+- Evaluate existing and proposed fixes using current requirements and the actual code path. Give neither automatic priority; do not depend on historical context.
+- Trace relevant callers, inputs, state changes, edge cases, and failure paths. Determine what each fix resolves, preserves, and could break.
+- Keep, replace, or combine fixes according to correctness and task-relevant benefits. When results are equivalent, prefer the smallest complete change. Do not rewrite correct logic without a concrete benefit.
+- Apply the chosen solution and verify the affected behavior within the same turn. If a regression appears, revise the solution and continue until resolved.
+- Resolve implementation conflicts internally. Do not ask the user to select a fix, pause for routine confirmation, or return a plan instead of completing the work.

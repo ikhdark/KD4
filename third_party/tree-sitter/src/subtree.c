@@ -262,8 +262,14 @@ MutableSubtree ts_subtree_clone(Subtree self) {
   size_t alloc_size = ts_subtree_alloc_size(self.ptr->child_count);
   Subtree *new_children = ts_malloc(alloc_size);
   Subtree *old_children = ts_subtree_children(self);
-  memcpy(new_children, old_children, alloc_size);
+  size_t child_bytes = self.ptr->child_count * sizeof(Subtree);
+  memcpy(new_children, old_children, child_bytes);
+
+  // The count can change concurrently even though the shared payload is immutable.
   SubtreeHeapData *result = (SubtreeHeapData *)&new_children[self.ptr->child_count];
+  size_t payload_offset = offsetof(SubtreeHeapData, padding);
+  memcpy((char *)result + payload_offset, (const char *)self.ptr + payload_offset,
+         sizeof(*result) - payload_offset);
   if (self.ptr->child_count > 0) {
     for (uint32_t i = 0; i < self.ptr->child_count; i++) {
       ts_subtree_retain(new_children[i]);
@@ -284,7 +290,7 @@ MutableSubtree ts_subtree_clone(Subtree self) {
 // perform a copy.
 MutableSubtree ts_subtree_make_mut(SubtreePool *pool, Subtree self) {
   if (self.data.is_inline) return (MutableSubtree) {self.data};
-  if (self.ptr->ref_count == 1) return ts_subtree_to_mut_unsafe(self);
+  if (atomic_load_u32(&self.ptr->ref_count) == 1) return ts_subtree_to_mut_unsafe(self);
   MutableSubtree result = ts_subtree_clone(self);
   ts_subtree_release(pool, self);
   return result;
@@ -301,13 +307,13 @@ void ts_subtree_compress(
   MutableSubtree tree = self;
   TSSymbol symbol = tree.ptr->symbol;
   for (unsigned i = 0; i < count; i++) {
-    if (tree.ptr->ref_count > 1 || tree.ptr->child_count < 2) break;
+    if (atomic_load_u32(&tree.ptr->ref_count) > 1 || tree.ptr->child_count < 2) break;
 
     MutableSubtree child = ts_subtree_to_mut_unsafe(ts_subtree_children(tree)[0]);
     if (
       child.data.is_inline ||
       child.ptr->child_count < 2 ||
-      child.ptr->ref_count > 1 ||
+      atomic_load_u32(&child.ptr->ref_count) > 1 ||
       child.ptr->symbol != symbol
     ) break;
 
@@ -315,7 +321,7 @@ void ts_subtree_compress(
     if (
       grandchild.data.is_inline ||
       grandchild.ptr->child_count < 2 ||
-      grandchild.ptr->ref_count > 1 ||
+      atomic_load_u32(&grandchild.ptr->ref_count) > 1 ||
       grandchild.ptr->symbol != symbol
     ) break;
 
@@ -339,10 +345,9 @@ void ts_subtree_compress(
 // The part of an error node's cost that penalizes the extent it spans, as
 // opposed to the cost of its contents.
 static inline uint32_t ts_subtree__error_extent_cost(Length size) {
-  return
-    ERROR_COST_PER_RECOVERY +
-    ERROR_COST_PER_SKIPPED_CHAR * size.bytes +
-    ERROR_COST_PER_SKIPPED_LINE * size.extent.row;
+  uint32_t character_cost = ts_error_cost_multiply(ERROR_COST_PER_SKIPPED_CHAR, size.bytes);
+  uint32_t line_cost = ts_error_cost_multiply(ERROR_COST_PER_SKIPPED_LINE, size.extent.row);
+  return ts_error_cost_add(ERROR_COST_PER_RECOVERY, ts_error_cost_add(character_cost, line_cost));
 }
 
 // Assign all of the node's properties that depend on its children.
@@ -397,29 +402,39 @@ void ts_subtree_summarize_children(
     }
 
     uint32_t grandchild_count = ts_subtree_child_count(child);
+    uint32_t child_error_cost = ts_subtree_error_cost(child);
     if (ts_subtree_symbol(child) == ts_builtin_sym_error_repeat) {
       // Refund an `_ERROR` child's extent penalty, which this node re-charges
       // as part of its own extent below, so that the grouping is cost-neutral.
-      uint32_t extent_cost = ts_subtree__error_extent_cost(ts_subtree_size(child));
-      ts_assert(ts_subtree_error_cost(child) >= extent_cost);
-      self.ptr->error_cost += ts_subtree_error_cost(child) - extent_cost;
+      // A saturated child cost no longer contains a recoverable subtotal.
+      if (child_error_cost != TS_MAX_ERROR_COST) {
+        uint32_t extent_cost = ts_subtree__error_extent_cost(ts_subtree_size(child));
+        ts_assert(child_error_cost >= extent_cost);
+        child_error_cost -= extent_cost;
+      }
+      self.ptr->error_cost = ts_error_cost_add(self.ptr->error_cost, child_error_cost);
     } else {
-      self.ptr->error_cost += ts_subtree_error_cost(child);
+      self.ptr->error_cost = ts_error_cost_add(self.ptr->error_cost, child_error_cost);
       if (
         self.ptr->symbol == ts_builtin_sym_error ||
         self.ptr->symbol == ts_builtin_sym_error_repeat
       ) {
         if (!ts_subtree_extra(child) && !(ts_subtree_is_error(child) && grandchild_count == 0)) {
           if (ts_subtree_visible(child)) {
-            self.ptr->error_cost += ERROR_COST_PER_SKIPPED_TREE;
+            self.ptr->error_cost = ts_error_cost_add(self.ptr->error_cost, ERROR_COST_PER_SKIPPED_TREE);
           } else if (grandchild_count > 0) {
-            self.ptr->error_cost += ERROR_COST_PER_SKIPPED_TREE * child.ptr->visible_child_count;
+            uint32_t skipped_cost = ts_error_cost_multiply(
+              ERROR_COST_PER_SKIPPED_TREE, child.ptr->visible_child_count
+            );
+            self.ptr->error_cost = ts_error_cost_add(self.ptr->error_cost, skipped_cost);
           }
         }
       }
     }
 
-    self.ptr->dynamic_precedence += ts_subtree_dynamic_precedence(child);
+    self.ptr->dynamic_precedence = ts_dynamic_precedence_add(
+      self.ptr->dynamic_precedence, ts_subtree_dynamic_precedence(child)
+    );
     self.ptr->visible_descendant_count += ts_subtree_visible_descendant_count(child);
 
     if (
@@ -458,7 +473,9 @@ void ts_subtree_summarize_children(
     self.ptr->symbol == ts_builtin_sym_error ||
     self.ptr->symbol == ts_builtin_sym_error_repeat
   ) {
-    self.ptr->error_cost += ts_subtree__error_extent_cost(self.ptr->size);
+    self.ptr->error_cost = ts_error_cost_add(
+      self.ptr->error_cost, ts_subtree__error_extent_cost(self.ptr->size)
+    );
   }
 
   if (self.ptr->child_count > 0) {
@@ -570,16 +587,20 @@ Subtree ts_subtree_new_missing_leaf(
 
 void ts_subtree_retain(Subtree self) {
   if (self.data.is_inline) return;
-  ts_assert(self.ptr->ref_count > 0);
-  atomic_inc((volatile uint32_t *)&self.ptr->ref_count);
-  ts_assert(self.ptr->ref_count != 0);
+#ifndef NDEBUG
+  ts_assert(atomic_load_u32(&self.ptr->ref_count) > 0);
+#endif
+  uint32_t ref_count = atomic_inc((volatile uint32_t *)&self.ptr->ref_count);
+  ts_assert(ref_count != 0);
 }
 
 void ts_subtree_release(SubtreePool *pool, Subtree self) {
   if (self.data.is_inline) return;
   array_clear(&pool->tree_stack);
 
-  ts_assert(self.ptr->ref_count > 0);
+#ifndef NDEBUG
+  ts_assert(atomic_load_u32(&self.ptr->ref_count) > 0);
+#endif
   if (atomic_dec((volatile uint32_t *)&self.ptr->ref_count) == 0) {
     array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(self));
   }
@@ -591,7 +612,9 @@ void ts_subtree_release(SubtreePool *pool, Subtree self) {
       for (uint32_t i = 0; i < tree.ptr->child_count; i++) {
         Subtree child = children[i];
         if (child.data.is_inline) continue;
-        ts_assert(child.ptr->ref_count > 0);
+#ifndef NDEBUG
+        ts_assert(atomic_load_u32(&child.ptr->ref_count) > 0);
+#endif
         if (atomic_dec((volatile uint32_t *)&child.ptr->ref_count) == 0) {
           array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(child));
         }
@@ -708,24 +731,20 @@ Subtree ts_subtree_edit(Subtree self, const TSInputEdit *input_edit, SubtreePool
         result.data.size_bytes = size.bytes;
       } else {
         SubtreeHeapData *data = ts_subtree_pool_allocate(pool);
-        data->ref_count = 1;
-        data->padding = padding;
-        data->size = size;
-        data->lookahead_bytes = lookahead_bytes;
-        data->error_cost = 0;
-        data->child_count = 0;
-        data->symbol = result.data.symbol;
-        data->parse_state = result.data.parse_state;
-        data->visible = result.data.visible;
-        data->named = result.data.named;
-        data->extra = result.data.extra;
-        data->fragile_left = false;
-        data->fragile_right = false;
-        data->has_changes = false;
-        data->has_external_tokens = false;
-        data->depends_on_column = result.data.depends_on_column;
-        data->is_missing = result.data.is_missing;
-        data->is_keyword = result.data.is_keyword;
+        *data = (SubtreeHeapData) {
+          .ref_count = 1,
+          .padding = padding,
+          .size = size,
+          .lookahead_bytes = lookahead_bytes,
+          .symbol = result.data.symbol,
+          .parse_state = result.data.parse_state,
+          .visible = result.data.visible,
+          .named = result.data.named,
+          .extra = result.data.extra,
+          .depends_on_column = result.data.depends_on_column,
+          .is_missing = result.data.is_missing,
+          .is_keyword = result.data.is_keyword,
+        };
         result.ptr = data;
       }
     } else {
@@ -978,7 +997,9 @@ static size_t ts_subtree__write_to_string(
       continue;
     }
 
-    if (frame->is_visible) cursor += snprintf(*writer, limit, ")");
+    if (frame->is_visible || (frame->is_root && ts_subtree_child_count(node) > 0)) {
+      cursor += snprintf(*writer, limit, ")");
+    }
     (void)array_pop(&stack);
   }
 
@@ -1042,7 +1063,18 @@ void ts_subtree__print_dot_graph(const Subtree *self, uint32_t start_offset,
   );
 
   if (ts_subtree_is_error(*self) && ts_subtree_child_count(*self) == 0 && self->ptr->lookahead_char != 0) {
-    fprintf(f, "\ncharacter: '%c'", self->ptr->lookahead_char);
+    int32_t character = self->ptr->lookahead_char;
+    if (character >= ' ' && character <= '~') {
+      if (character == '"' || character == '\\') {
+        fprintf(f, "\ncharacter: '\\%c'", (int)character);
+      } else {
+        fprintf(f, "\ncharacter: '%c'", (int)character);
+      }
+    } else if (character >= 0 && character <= 0x10ffff) {
+      fprintf(f, "\ncharacter: U+%04X", (unsigned)character);
+    } else {
+      fprintf(f, "\ncharacter: %ld", (long)character);
+    }
   }
 
   fprintf(f, "\"]\n");

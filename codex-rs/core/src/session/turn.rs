@@ -1340,10 +1340,9 @@ pub(crate) fn run_turn<'a>(
                     // Consume a report at its own settlement, not after a later
                     // generation or newly admitted input changes the turn.
                     let blocked = turn_execution.take_blocked_prerequisite(
-                        turn_context.as_ref(),
-                        settled_state.mutation_revision,
+                        &step_context,
                         sess.input_queue.incorporated_user_intent_epoch(),
-                    );
+                    ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
                     if !has_pending_input
                         && allows_ordinary_final_reconciliation()
                         && let Some(blocked) = blocked
@@ -1923,7 +1922,7 @@ pub(crate) fn run_turn<'a>(
                             let user_intent_epoch = sess.input_queue.incorporated_user_intent_epoch();
                             let retry = match turn_execution.decide_obligation_stop(
                                 sess.as_ref(),
-                                turn_context.as_ref(),
+                                &step_context,
                                 settled_state.mutation_revision,
                                 user_intent_epoch,
                             ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?? {
@@ -2123,14 +2122,11 @@ pub(crate) fn run_turn<'a>(
                             let answer = candidate.as_ref()
                                 .and_then(|result| result.canonical_message.clone())
                                 .or_else(|| output_state.answer_text());
-                            let diagnostic = {
-                                let tracker = turn_diff_tracker.lock().await;
-                                super::turn_execution::declarations::completion_diagnostic(
-                                    &turn_context, step_context.user_intent_epoch,
-                                    &declaration_observations, tracker.observed_patch_paths(),
-                                    answer.as_deref(),
-                                )
-                            };
+                            let changed = turn_diff_tracker.lock().await.observed_patch_paths().clone();
+                            let diagnostic = super::turn_execution::declarations::completion_diagnostic(
+                                &turn_context, step_context.user_intent_epoch,
+                                &declaration_observations, &changed, answer.as_deref(),
+                            ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
                             if let Some(text) = diagnostic {
                                 output_state.invalidate_for_repair();
                                 turn_context.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
@@ -4264,6 +4260,14 @@ async fn admit_prepared_prompt(
     if !admission.fits {
         // The turn relieves this projection instead of treating the refusal as
         // a provider overflow.
+        if terminal_read_projection {
+            info!(
+                cause = "projected_prompt_exceeds_window",
+                prompt_budget_verdict = "exceeded",
+                recovery_route = "context_relief",
+                "terminal read prompt refused by full-window admission",
+            );
+        }
         let requires_compaction = terminal_read_projection || (prompt.tool_calls_disabled
             && turn.extension_data.get::<ProviderReadOffers>().is_some_and(|offers| {
                 [
@@ -4296,6 +4300,7 @@ fn try_run_sampling_request<'a>(
     prompt: &'a Prompt,
     generation_id: &'a ModelGenerationId,
     prepared_history: crate::context_manager::SamplingHistoryExtent,
+    omitted_restored_user_images: bool,
     preparation_timing_guard: &'a mut Option<TurnTimingGuard>,
     pending_tool_manifest: Arc<Mutex<Option<codex_protocol::protocol::ToolManifestItem>>>,
     authoring_epoch: u64,
@@ -4397,13 +4402,16 @@ fn try_run_sampling_request<'a>(
                     (Some(projected), Some(admission), true)
                 }
                 Ok(None) => (None, None, false),
-                Err(terminal_read_delivery::RecoveryUnavailable) => {
-                    let admission = prepared_prompt_admission(&sess, &turn_context, prompt).await;
-                    turn_context.extension_data.insert(AdmissionRefusedProjection {
-                        pressure: admission.local,
-                        requires_compaction: true,
-                    });
-                    return Err(CodexErr::ContextWindowExceeded);
+                Err(error) => {
+                    // A snapshot/selector limit is not a verdict on the model's
+                    // window. Only a complete projection can reach its admission.
+                    info!(
+                        cause = error.code(),
+                        prompt_budget_verdict = "not_evaluated",
+                        recovery_route = "stop_before_dispatch",
+                        "terminal read recovery refused",
+                    );
+                    return Err(CodexErr::RequestBuild(error.message));
                 }
             }
         } else {
@@ -4414,6 +4422,17 @@ fn try_run_sampling_request<'a>(
         admit_prepared_prompt(
             &sess, &turn_context, prompt, computed_admission, terminal_read_projection,
         ).await?;
+        if omitted_restored_user_images {
+            #[derive(Default)]
+            struct RestoredImageNoticeSent(std::sync::atomic::AtomicBool);
+
+            let notice = turn_context.extension_data.get_or_init(RestoredImageNoticeSent::default);
+            if !notice.0.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
+                    message: "Restored images were omitted from this request because the selected model only accepts text. The images remain in the conversation. Switch to an image-capable model to use them.".to_string(),
+                })).await;
+            }
+        }
         let request_effort = sess.request_reasoning_effort(&turn_context).await;
         let service_tier = service_tier_for_sampling(&sess, &turn_context).await;
         feedback_tags!(

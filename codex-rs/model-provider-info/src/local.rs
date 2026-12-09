@@ -4,6 +4,17 @@ use serde_json::Value;
 use std::io;
 use url::Url;
 
+pub const MAX_LOCAL_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_LOCAL_CATALOG_MODELS: usize = 4_096;
+pub const MAX_LOCAL_MODEL_ID_BYTES: usize = 1_024;
+
+pub fn valid_local_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_LOCAL_MODEL_ID_BYTES
+        && id.trim() == id
+        && !id.chars().any(char::is_control)
+}
+
 fn parse_base_url(base_url: &str) -> io::Result<Url> {
     let url =
         Url::parse(base_url).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
@@ -71,7 +82,7 @@ pub fn parse_model_ids(kind: ProviderKind, value: &Value) -> io::Result<Vec<Stri
             ));
         }
     };
-    value
+    let rows = value
         .get(array)
         .and_then(Value::as_array)
         .ok_or_else(|| {
@@ -79,17 +90,25 @@ pub fn parse_model_ids(kind: ProviderKind, value: &Value) -> io::Result<Vec<Stri
                 io::ErrorKind::InvalidData,
                 format!("No '{array}' array in response"),
             )
-        })?
-        .iter()
-        .map(|model| {
-            model
-                .get(id)
-                .and_then(Value::as_str)
-                .filter(|id| !id.trim().is_empty())
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "Invalid model id in response")
-                })
-        })
-        .collect()
+        })?;
+    if rows.len() > MAX_LOCAL_CATALOG_MODELS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("local models response exceeds {MAX_LOCAL_CATALOG_MODELS} models"),
+        ));
+    }
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(id) = row.get(id).and_then(Value::as_str).filter(|id| valid_local_model_id(id)) {
+            ids.push(id.to_owned());
+        } else {
+            // Do not mistake a partially unreadable inventory for proof that
+            // a particular model is missing and trigger an implicit download.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid model id in local inventory",
+            ));
+        }
+    }
+    Ok(ids)
 }

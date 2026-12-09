@@ -19,6 +19,11 @@ CODEX_HOME, CODEX_SQLITE_HOME and a fresh LLVM_PROFILE_FILE. Run representative
 workloads in a disposable workspace, check their outcomes, exit nonzero on
 failure, and wait for all children to exit. Training may invoke the model.
 Version or doctor probes alone are not representative.
+.PARAMETER TrainingTimeoutSeconds
+Wall-clock limit for the training process tree (default: 3600). The script
+must report success and no descendants may still be running when it exits.
+.PARAMETER BuildTimeoutSeconds
+Wall-clock limit for each Prepare or Optimize build (default: 21600).
 .PARAMETER WorkDir
 Use the same state directory across stages (default: codex-rs/target/pgo).
 Stages lock it exclusively. Raw profiles and prior training bundles are retained.
@@ -37,7 +42,11 @@ param(
     [switch]$AllowRustyV8Download,
     [string]$InstallDir = $env:CODEX_LOCAL_PUBLISH_DIR,
     [string]$LocalCodexHome = $env:CODEX_LOCAL_CODEX_HOME,
-    [switch]$Force
+    [switch]$Force,
+    [ValidateRange(1, 86400)]
+    [int]$TrainingTimeoutSeconds = 3600,
+    [ValidateRange(1, 86400)]
+    [int]$BuildTimeoutSeconds = 21600
 )
 
 Set-StrictMode -Version Latest
@@ -62,9 +71,11 @@ function Get-PgoFileHash {
 }
 
 function Get-PgoSourceFingerprint {
-    $snapshot = Invoke-PgoOwner -Action { Get-LocalPublishBuildInputSnapshot -RepoRoot $RepoRoot }
-    if ($null -eq $snapshot) { throw "Could not fingerprint the PGO source/toolchain inputs." }
-    return $snapshot.Fingerprint
+    return Invoke-PgoOwnedProbe -Description "PGO source fingerprint" -Action {
+        $snapshot = Get-LocalPublishBuildInputSnapshot -RepoRoot $RepoRoot
+        if ($null -eq $snapshot) { throw "Could not fingerprint the PGO source/toolchain inputs." }
+        $snapshot.Fingerprint
+    }
 }
 
 function Assert-PgoSource {
@@ -76,7 +87,7 @@ function Assert-PgoSource {
 
 function Get-PgoBuildProof {
     param([hashtable]$Options)
-    return Invoke-PgoOwner -Options $Options -Action {
+    return Invoke-PgoOwnedProbe -Options $Options -Description "PGO build proof" -Action {
         $paths = @(
             (Get-BuiltCodexPath -RepoRoot $RepoRoot -Profile $Profile),
             (Get-BuiltCodeModeHostPath -RepoRoot $RepoRoot -Profile $Profile)
@@ -99,15 +110,103 @@ function Get-PgoBuildProof {
 }
 
 function Invoke-PgoNative {
-    param([string]$Program, [string[]]$CommandArgs, [string]$Description)
+    param(
+        [string]$Program,
+        [string[]]$CommandArgs,
+        [string]$Description,
+        [ValidateRange(1, 86400)]
+        [int]$TimeoutSeconds = 900,
+        [switch]$RequireExitedDescendants
+    )
+
+    # Match the publisher's literal argv transport and use the same Windows Job
+    # owner. This adapter rejects a successful training parent that left children,
+    # before the owner terminates them and confirms that the job is empty.
+    $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $runner = @'
+import json
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from scripts.common.process_owner import (
+    CleanupFailed, _cancel_after_exit, check_operation, operation, owned_process,
+)
+
+seconds, parent, require_exited_descendants = map(int, sys.argv[2:5])
+argv = json.loads(Path(sys.argv[5]).read_text(encoding='utf-8'))
+try:
+    with operation(seconds) as scope:
+        threading.Thread(target=_cancel_after_exit, args=(parent, scope), daemon=True).start()
+        check_operation()
+        with owned_process(argv, stdout=sys.stdout, stderr=sys.stderr) as process:
+            while True:
+                check_operation()
+                try:
+                    code = process.wait(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+            check_operation()
+            if code == 0 and require_exited_descendants:
+                if process._codex_owned_job.build_resource_receipt()['activeProcesses']:
+                    print('The training script exited before its descendants.', file=sys.stderr)
+                    code = 1
+except TimeoutError:
+    print(f'PGO command exceeded its {seconds}-second deadline; process tree stopped.', file=sys.stderr)
+    code = 124
+except CleanupFailed as error:
+    print(f'PGO could not confirm process-tree cleanup: {error}', file=sys.stderr)
+    code = 1
+sys.exit(code)
+'@
+    $argvPath = [IO.Path]::GetTempFileName()
     $previousPreference = $ErrorActionPreference
     try {
+        $argvJson = ConvertTo-Json -InputObject (@($Program) + $CommandArgs) -Compress
+        [IO.File]::WriteAllText($argvPath, $argvJson, [Text.UTF8Encoding]::new($false))
         $ErrorActionPreference = "Continue"
-        & $Program @CommandArgs
+        & $python -I -B -c $runner $script:PgoRepoRoot $TimeoutSeconds $PID ([int]$RequireExitedDescendants.IsPresent) $argvPath
         $code = $LASTEXITCODE
     }
-    finally { $ErrorActionPreference = $previousPreference }
+    finally {
+        $ErrorActionPreference = $previousPreference
+        [IO.File]::Delete($argvPath)
+    }
     if ($code -ne 0) { throw "$Description failed with exit code $code." }
+}
+
+function Invoke-PgoOwnedProbe {
+    param([hashtable]$Options = @{}, [scriptblock]$Action, [string]$Description)
+
+    # Import the existing publisher functions in a fresh owned shell, so native
+    # tools they start are covered too. Encode the result for Windows PowerShell
+    # pipelines without losing non-ASCII paths to the console code page.
+    $configJson = ConvertTo-Json -InputObject @{
+        publisher = $script:PgoPublisher; repoRoot = $script:PgoRepoRoot
+        archive = $script:PgoArchive; options = $Options
+    } -Depth 4 -Compress
+    $config = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($configJson))
+    $probe = @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = "Stop"
+`$config = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$config')) | ConvertFrom-Json
+`$options = @{}
+foreach (`$property in `$config.options.PSObject.Properties) { `$options[`$property.Name] = `$property.Value }
+. `$config.publisher -ImportOnly -NoSccache -RepoRoot `$config.repoRoot -RustyV8Archive `$config.archive @options
+`$result = & { $Action }
+`$json = ConvertTo-Json -InputObject @{ value = `$result } -Depth 8 -Compress
+[Console]::WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(`$json)))
+"@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
+    $output = @(Invoke-PgoNative -Program "powershell.exe" -CommandArgs @(
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encoded
+    ) -Description $Description -TimeoutSeconds 900)
+    if ($output.Count -ne 1) { throw "$Description did not return one result." }
+    $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($output[0]))
+    return (ConvertFrom-Json -InputObject $json).value
 }
 
 function Invoke-PgoPublisher {
@@ -125,12 +224,27 @@ function Invoke-PgoPublisher {
         if ($InstallDir) { $arguments += @("-InstallDir", $InstallDir) }
         if ($Force) { $arguments += "-Force" }
     }
-    else { $arguments += @("-BuildOnly") }
-    Invoke-PgoNative -Program "powershell.exe" -CommandArgs $arguments -Description "PGO publisher"
+    else {
+        $arguments += @("-BuildOnly")
+        Invoke-PgoNative -Program "powershell.exe" -CommandArgs $arguments -Description "PGO build" -TimeoutSeconds $BuildTimeoutSeconds
+        return
+    }
+
+    # The live publisher owns activation and may start Desktop after committing.
+    # Desktop deliberately outlives the publisher: enclosing this path in the
+    # batch Job would terminate the newly restarted Desktop at successful exit.
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & powershell.exe @arguments
+        $code = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($code -ne 0) { throw "PGO publisher failed with exit code $code." }
 }
 
 function Resolve-PgoProfdataTool {
-    return Invoke-PgoOwner -Action {
+    return Invoke-PgoOwnedProbe -Description "PGO toolchain resolution" -Action {
         Push-Location -LiteralPath (Join-Path $RepoRoot "codex-rs")
         try {
             $target = Get-LocalPublishBuildTarget -RepoRoot $RepoRoot -Profile "pgo"
@@ -314,7 +428,8 @@ try {
                 $previous[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
                 [Environment]::SetEnvironmentVariable($name, $environment[$name], "Process")
             }
-            Invoke-PgoNative -Program "powershell.exe" -CommandArgs @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $TrainingScript) -Description "PGO training script"
+            Invoke-PgoNative -Program "powershell.exe" -CommandArgs @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $TrainingScript) `
+                -Description "PGO training script" -TimeoutSeconds $TrainingTimeoutSeconds -RequireExitedDescendants
         }
         finally { foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name], "Process") } }
         Assert-PgoTrainingStopped $state
@@ -340,7 +455,8 @@ try {
         $lines = @($raw.files | ForEach-Object { "1,$($_.FullName)" })
         [IO.File]::WriteAllLines($inputList, [string[]]$lines, [Text.UTF8Encoding]::new($false))
         $temporaryProfile = Join-Path $state.runDirectory "merged-$([Guid]::NewGuid().ToString('N')).profdata"
-        Invoke-PgoNative -Program $tool -CommandArgs @("merge", "--sparse", "--failure-mode=any", "--input-files=$inputList", "-o", $temporaryProfile) -Description "PGO profile merge"
+        Invoke-PgoNative -Program $tool -CommandArgs @("merge", "--sparse", "--failure-mode=any", "--input-files=$inputList", "-o", $temporaryProfile) `
+            -Description "PGO profile merge" -TimeoutSeconds 1800
         Assert-PgoTrainingStopped $state
         Assert-PgoSource $state
         if ((Get-PgoRawSnapshot $state.rawDirectory).fingerprint -cne $raw.fingerprint) { throw "Training profiles changed during merge. Rerun Train." }

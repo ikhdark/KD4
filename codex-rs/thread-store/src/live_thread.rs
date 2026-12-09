@@ -12,6 +12,7 @@ use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::DiagnosticOriginSource;
 use codex_rollout::RolloutPersistenceTelemetry;
+use codex_rollout::ensure_rollout_source_integrity;
 use codex_rollout::is_persisted_rollout_item_with_activity;
 use codex_rollout::is_rollout_activity_event;
 use codex_rollout::measure_and_filter_rollout_items_with_activity;
@@ -79,9 +80,9 @@ impl TerminalEventIndex {
         }
     }
 
-    // Outer None means the index cannot answer; inner None is a trusted miss.
-    fn trusted_event(&self, turn_id: &str) -> Option<Option<Arc<EventMsg>>> {
-        Some(self.trusted_data()?.by_turn_id.get(turn_id).cloned())
+    // Outer None means the index needs recovery; inner None is a trusted miss.
+    fn trusted_event(&self, turn_id: &str) -> Option<ThreadStoreResult<Option<Arc<EventMsg>>>> {
+        Some(self.trusted_data()?.terminal_event(turn_id))
     }
 }
 
@@ -92,6 +93,7 @@ struct TerminalEventData {
     seen_input_owners: HashSet<String>,
     fresh_input_owners: HashSet<String>,
     inputs_trusted: bool,
+    source_complete: bool,
 }
 
 impl TerminalEventData {
@@ -103,6 +105,7 @@ impl TerminalEventData {
             seen_input_owners: HashSet::new(),
             fresh_input_owners: HashSet::new(),
             inputs_trusted: true,
+            source_complete: true,
         }
     }
 
@@ -112,7 +115,17 @@ impl TerminalEventData {
         index
     }
 
+    fn terminal_event(&self, turn_id: &str) -> ThreadStoreResult<Option<Arc<EventMsg>>> {
+        if !self.source_complete {
+            return Err(ThreadStoreError::Internal {
+                message: "rollout history has known reconstruction gaps; terminal custody is unknown".to_string(),
+            });
+        }
+        Ok(self.by_turn_id.get(turn_id).cloned())
+    }
+
     fn observe_items(&mut self, items: &[RolloutItem]) {
+        self.source_complete &= ensure_rollout_source_integrity(items).is_ok();
         for item in items {
             let RolloutItem::EventMsg(event) = item else {
                 continue;
@@ -178,7 +191,7 @@ struct TerminalAppendGuard {
 
 impl TerminalAppendGuard {
     fn new(index: Arc<StdMutex<TerminalEventIndex>>, items: &[RolloutItem]) -> Self {
-        let active = items.iter().any(|item| {
+        let active = ensure_rollout_source_integrity(items).is_err() || items.iter().any(|item| {
             matches!(item, RolloutItem::EventMsg(event) if terminal_event_turn_id(event).is_some()
                 || matches!(event, EventMsg::TurnStarted(_) | EventMsg::UserMessage(_) | EventMsg::ThreadRolledBack(_) | EventMsg::ImportedTurnClosed(_) | EventMsg::TurnAborted(_))
                 || matches!(event, EventMsg::ItemCompleted(event) if matches!(&event.item, codex_protocol::items::TurnItem::UserMessage(_))))
@@ -341,9 +354,26 @@ impl LiveThread {
         history_mode: ThreadHistoryMode,
         params: ResumeThreadParams,
     ) -> ThreadStoreResult<Self> {
-        Self::await_open(tokio::spawn(async move {
+        Self::resume_with_history(thread_store, history_mode, params)
+            .await
+            .map(|(thread, _)| thread)
+    }
+
+    /// Open writer custody and return the same startup history used by the live reducers.
+    pub async fn resume_with_history(
+        thread_store: Arc<dyn ThreadStore>,
+        history_mode: ThreadHistoryMode,
+        params: ResumeThreadParams,
+    ) -> ThreadStoreResult<(Self, Arc<Vec<RolloutItem>>)> {
+        let (mut guard, thread, history) = tokio::spawn(async move {
             Self::resume_owned(thread_store, history_mode, params).await
-        })).await
+        })
+        .await
+        .map_err(|error| ThreadStoreError::Internal {
+            message: format!("live thread open owner failed: {error}"),
+        })??;
+        guard.commit();
+        Ok((thread, history))
     }
 
     async fn await_open(
@@ -362,16 +392,16 @@ impl LiveThread {
         thread_store: Arc<dyn ThreadStore>,
         history_mode: ThreadHistoryMode,
         params: ResumeThreadParams,
-    ) -> ThreadStoreResult<(LiveThreadInitGuard, Self)> {
+    ) -> ThreadStoreResult<(LiveThreadInitGuard, Self, Arc<Vec<RolloutItem>>)> {
         let thread_id = params.thread_id;
-        let should_load_history = params.history.is_none();
         let include_archived = params.include_archived;
-        let terminal_events = params
-            .history
-            .as_deref()
-            .map(|history| TerminalEventData::from_items(history));
         let metadata_sync = ThreadMetadataSync::for_resume(&params);
-        thread_store.resume_thread(params).await?;
+        let opened_history = if let Some(local_store) = thread_store.as_any().downcast_ref::<LocalThreadStore>() {
+            local_store.resume_thread_with_history(params).await?
+        } else {
+            thread_store.resume_thread(params).await?;
+            None
+        };
         let live_thread = Self {
             thread_id,
             history_mode,
@@ -379,43 +409,35 @@ impl LiveThread {
             metadata_sync: Arc::new(Mutex::new(metadata_sync)),
             writer_retired: Default::default(),
             terminal_events: Arc::new(StdMutex::new(TerminalEventIndex::new(
-                terminal_events.unwrap_or_else(TerminalEventData::trusted_empty),
+                TerminalEventData::trusted_empty(),
             ))),
             fork_history: Arc::default(),
             persistence_telemetry: RolloutPersistenceTelemetry::new(thread_id),
         };
         let mut init_guard = LiveThreadInitGuard::new(Some(live_thread.clone()));
-        if should_load_history {
-            match live_thread
-                .thread_store
-                .load_history(LoadThreadHistoryParams {
-                    thread_id,
-                    include_archived,
-                })
-                .await
-            {
-                Ok(history) => {
-                    live_thread
-                        .metadata_sync
-                        .lock()
-                        .await
-                        .record_resume_history(&history.items);
-                    let data = TerminalEventData::from_items(&history.items);
-                    let previous = live_thread
-                        .terminal_events
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .data
-                        .replace(data);
-                    drop(previous);
-                }
+        let history = if let Some(history) = opened_history {
+            history
+        } else {
+            // Stores without an open-time snapshot must observe history after
+            // acquiring writer custody, even if the caller supplied a hint.
+            match live_thread.load_history(include_archived).await {
+                Ok(history) => history.items.into(),
                 Err(err) => {
                     init_guard.discard().await;
                     return Err(err);
                 }
             }
-        }
-        Ok((init_guard, live_thread))
+        };
+        live_thread.metadata_sync.lock().await.record_resume_history(&history);
+        let data = TerminalEventData::from_items(&history);
+        let previous = live_thread
+            .terminal_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .data
+            .replace(data);
+        drop(previous);
+        Ok((init_guard, live_thread, history))
     }
 
     #[tracing::instrument(
@@ -764,6 +786,9 @@ impl LiveThread {
             authoritative = TerminalEventData::from_items(&self.load_history(true).await?.items);
             &authoritative
         };
+        if !data.source_complete {
+            return Ok(None);
+        }
         let recorded = data.input_turn_ids.contains(turn_id);
         // An exact new turn witnessed after the last rollback has no
         // ambiguous earlier prefix. Old owners, including late scoped input
@@ -792,16 +817,16 @@ impl LiveThread {
             }
             let history = self.load_history(include_archived).await?;
             let data = TerminalEventData::from_items(&history.items);
-            return Ok(data.by_turn_id.get(turn_id).map(|event| (**event).clone()));
+            return data.terminal_event(turn_id).map(|event| event.as_deref().cloned());
         }
         if let Some(event) = self.trusted_terminal_event(turn_id) {
-            return Ok(event.as_deref().cloned());
+            return event.map(|event| event.as_deref().cloned());
         }
 
         let mut metadata_sync = self.metadata_sync.lock().await;
         if let Some(event) = self.trusted_terminal_event(turn_id) {
             // An append or another recovery may have repaired the index while we waited.
-            return Ok(event.as_deref().cloned());
+            return event.map(|event| event.as_deref().cloned());
         }
         // Persist lazy writers on this cold path; a trusted lookup never
         // forces persistence. Successful retirement already flushed the prefix.
@@ -818,11 +843,14 @@ impl LiveThread {
             ThreadStoreError::Internal {
                 message: format!("terminal index did not settle for thread {}", self.thread_id),
             }
-        })?;
+        })??;
         Ok(event.as_deref().cloned())
     }
 
-    fn trusted_terminal_event(&self, turn_id: &str) -> Option<Option<Arc<EventMsg>>> {
+    fn trusted_terminal_event(
+        &self,
+        turn_id: &str,
+    ) -> Option<ThreadStoreResult<Option<Arc<EventMsg>>>> {
         self.terminal_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

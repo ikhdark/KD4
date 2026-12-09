@@ -20,8 +20,8 @@
 //! `2026-07-28` or newer; older peers get a protocol error instead.
 //!
 //! **Client:** the high-level `RunningService` helpers — `call_tool`,
-//! `get_prompt`, and `read_resource` — automatically fulfil each
-//! [`InputRequest`] through the local `ClientHandler` and retry, up to
+//! `get_prompt`, and `read_resource` — fulfil each [`InputRequest`] through
+//! the local `ClientHandler` only if another request can be sent within
 //! [`DEFAULT_MRTR_MAX_ROUNDS`]. Use the `*_once` variants (e.g.
 //! `call_tool_once`) to receive an [`InputRequiredResult`] directly and drive
 //! the rounds yourself.
@@ -46,10 +46,11 @@ use super::{
     ListRootsRequest, MetaObject, ReadResourceResult, ResultType, ServerResult,
 };
 
-/// Default maximum number of MRTR rounds a high-level client call will drive.
+/// Default maximum number of request attempts, including the initial request,
+/// for a high-level MRTR call.
 ///
-/// This matches the default used by other Tier 1 SDKs and prevents a
-/// misbehaving peer from keeping a request alive indefinitely.
+/// This matches the default used by other Tier 1 SDKs and bounds the number of
+/// round trips to a misbehaving peer.
 pub const DEFAULT_MRTR_MAX_ROUNDS: usize = 10;
 
 /// A server-initiated request that can appear inside [`InputRequests`].

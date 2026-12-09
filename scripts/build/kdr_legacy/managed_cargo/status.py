@@ -427,7 +427,7 @@ def _classify_rust_process(process: RustProcess) -> RustProcessClassification:
     except (ValueError, OSError):
         parse_failed = True
         tokens = []
-    scripts = {"cargo-lane.ps1", "rust_build_status.py"}
+    scripts = {"rust_build_status.py"}
     script = None
     if executable in {"python", "python3", "pythonw", "powershell", "pwsh"}:
         for token in tokens[1:]:

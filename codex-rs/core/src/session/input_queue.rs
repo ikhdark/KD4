@@ -733,6 +733,12 @@ impl InputQueue {
         let same_generation = mailbox.storage.as_ref().is_some_and(|old| old.same_generation(&storage));
         let super::mailbox_storage::MailboxRolloutFacts { mut recorded, typed_turns } =
             storage.recorded_ids(rollout).await?;
+        // Migrate legacy tombstones only after the receiver's rollout owns
+        // the terminal identities. Interrupted migration leaves the snapshot as fallback.
+        let mut legacy: Vec<_> = storage.snapshot.stale_followups.iter()
+            .filter(|id| !recorded.contains(*id)).cloned().collect();
+        legacy.sort();
+        storage.record_stale_followups(rollout, &legacy).await?;
         recorded.extend(storage.snapshot.stale_followups.iter().cloned());
         let was_recorded = |mail: &InterAgentCommunication| {
             mail.id.as_ref().is_some_and(|id| recorded.contains(id))
@@ -740,7 +746,9 @@ impl InputQueue {
         let mut next = storage.snapshot.clone();
         next.pending.retain(|mail| !was_recorded(mail));
         next.typed_followups.retain(|id, _| !recorded.contains(id));
-        if next.pending.len() != storage.snapshot.pending.len() {
+        let migrated_tombstones = next.stale_followups.len();
+        next.stale_followups.clear();
+        if next.pending.len() != storage.snapshot.pending.len() || migrated_tombstones != 0 {
             // A previous process may have died before its barrier. Make the
             // observed receiver record durable before reclaiming the envelope.
             rollout.flush_durable().await.map_err(io::Error::other)?;
@@ -761,6 +769,10 @@ impl InputQueue {
                 // The receiver record is already durable. Keep the installed
                 // generation and continue suppressing its recorded envelopes.
                 tracing::warn!(%error, "mailbox reconciliation installed without confirmed parent sync");
+            }
+            if migrated_tombstones != 0 {
+                tracing::debug!(%id, migrated_tombstones, remaining_snapshot_tombstones = 0,
+                    "reclaimed legacy stale follow-up tombstones after receiver rollout barrier");
             }
         }
 
@@ -833,23 +845,25 @@ impl InputQueue {
 
     /// Dispose of stale acknowledged mail without writing its message to
     /// conversation history. Keep the retry fence across process recovery.
-    pub(super) async fn discard_stale_followup(&self, mail: &MailboxInput) -> io::Result<()> {
+    pub(super) async fn discard_stale_followup(
+        &self,
+        rollout: Option<&codex_thread_store::LiveThread>,
+        mail: &MailboxInput,
+    ) -> io::Result<()> {
         let mut mailbox = self.mailbox.lock().await;
         if mail.is_recorded() {
             return Ok(());
         }
         let id = mail.id.as_ref().ok_or_else(|| io::Error::other("stale follow-up has no identity"))?;
         if let Some(storage) = &mut mailbox.storage {
-            if storage.snapshot.stale_followups.contains(id) {
-                storage.confirm_current().await?;
-            } else {
-                let mut next = storage.snapshot_for_update();
-                next.pending.retain(|envelope| envelope.id.as_ref() != Some(id));
-                next.typed_followups.remove(id);
-                next.stale_followups.insert(id.clone());
-                if let MailboxSaveOutcome::InstalledWithoutParentSync(error) = storage.save(next).await? {
-                    return Err(error);
-                }
+            if !storage.reclamation_is_deferred(id) {
+                let rollout = rollout.ok_or_else(|| io::Error::other("stale follow-up requires its receiver rollout"))?;
+                storage.record_stale_followups(rollout, std::slice::from_ref(id)).await?;
+                storage.defer_reclamation(id);
+            }
+            let next = storage.snapshot_for_update();
+            if let MailboxSaveOutcome::InstalledWithoutParentSync(error) = storage.save(next).await? {
+                return Err(error);
             }
         }
         mail.mark_recorded();

@@ -106,12 +106,19 @@ pub(super) fn exit_requested(scope: &v8::PinScope<'_, '_>) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug)]
+pub(super) enum ToolResponseSettlement {
+    Completed,
+    Failed,
+    CompletedAfterDeadline,
+}
+
 pub(super) fn resolve_tool_response(
     scope: &mut v8::PinScope<'_, '_>,
     id: &str,
     response: Result<JsonValue, String>,
     completed_result: Option<JsonValue>,
-) -> Result<(), String> {
+) -> Result<Option<ToolResponseSettlement>, String> {
     let (resolver, tool_name) = {
         let state = scope
             .get_slot_mut::<RuntimeState>()
@@ -122,8 +129,8 @@ pub(super) fn resolve_tool_response(
     if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
         state.causal.result_received();
     }
-    let observation = codex_protocol::timing::observations::enabled()
-        .then(|| (response.is_ok(), completed_result.is_some()));
+    let transport_success = response.is_ok();
+    let completed_after_deadline = completed_result.is_some();
     tracing::info!(
         event.name = "codex.code_mode_nested_tool.runtime_receipt",
         runtime_tool_call_id = %id,
@@ -135,10 +142,10 @@ pub(super) fn resolve_tool_response(
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let mut tc = tc.init();
     let resolver = v8::Local::new(&tc, &resolver);
-    match response {
+    let settled = match response {
         Ok(result) => {
             let value = super::output_projection::tool_result_to_v8(&mut tc, &result, &tool_name, id)?;
-            resolver.resolve(&tc, value);
+            resolver.resolve(&tc, value)
         }
         Err(error_text) => {
             let value = super::value::error_value(&mut tc, &error_text);
@@ -160,18 +167,21 @@ pub(super) fn resolve_tool_response(
                     return Err("failed to attach completed evidence to late tool error".to_string());
                 }
             }
-            resolver.reject(&tc, value);
+            resolver.reject(&tc, value)
         }
-    }
+    };
     if tc.has_caught() {
         return Err(tc
             .exception()
             .map(|exception| value_to_error_text(&mut tc, exception))
             .unwrap_or_else(|| "unknown code mode exception".to_string()));
     }
-    if let Some((success, late)) = observation {
+    if settled != Some(true) {
+        return Ok(None);
+    }
+    if codex_protocol::timing::observations::enabled() {
         let _ = codex_protocol::timing::observations::record("nested_promise_settled", "", "", id,
-            serde_json::json!({"transport_success":success, "completed_after_deadline":late,
+            serde_json::json!({"transport_success":transport_success, "completed_after_deadline":completed_after_deadline,
                 "shared_ns":codex_code_mode_protocol::shared_monotonic_now()}));
     }
     tracing::info!(
@@ -180,7 +190,13 @@ pub(super) fn resolve_tool_response(
         tool_name = %tool_name,
         "nested result promise settled; JavaScript continuation has not yet run"
     );
-    Ok(())
+    Ok(Some(if transport_success {
+        ToolResponseSettlement::Completed
+    } else if completed_after_deadline {
+        ToolResponseSettlement::CompletedAfterDeadline
+    } else {
+        ToolResponseSettlement::Failed
+    }))
 }
 
 pub(super) fn resolve_notification_response(

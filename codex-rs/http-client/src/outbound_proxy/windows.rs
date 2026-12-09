@@ -16,9 +16,9 @@ use super::ParsedProxyListDecision;
 use super::RequestOrigin;
 use super::RouteFailureClass;
 use super::SystemProxyDecision;
-use super::no_proxy_matches_origin;
 use super::parse_static_proxy_list;
 use super::validate_native_proxy_url;
+use super::wildcard_host_match;
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
@@ -560,9 +560,52 @@ fn proxy_bypass_matches_origin(proxy_bypass: &str, origin: &RequestOrigin) -> bo
         .filter(|entry| !entry.is_empty())
         .any(|entry| {
             if entry.eq_ignore_ascii_case("<local>") {
-                !origin.host.contains('.')
+                return !origin.host.trim_end_matches('.').contains(['.', ':']);
+            }
+
+            // ProxyOverride literals match a single host. Only an explicit
+            // wildcard may match additional names; NO_PROXY suffix and CIDR
+            // semantics do not apply to static Windows exceptions.
+            let entry = entry
+                .strip_prefix("http://")
+                .or_else(|| entry.strip_prefix("https://"))
+                .unwrap_or(entry);
+            let (pattern, port) = if let Some(bracketed) = entry.strip_prefix('[') {
+                let Some((host, suffix)) = bracketed.split_once(']') else {
+                    return false;
+                };
+                if suffix.is_empty() {
+                    (host, None)
+                } else if let Some(port) =
+                    suffix.strip_prefix(':').and_then(|p| p.parse::<u16>().ok())
+                {
+                    (host, Some(port))
+                } else {
+                    return false;
+                }
+            } else if let Some((host, port)) =
+                entry.rsplit_once(':').filter(|(host, _)| !host.contains(':'))
+            {
+                let Ok(port) = port.parse::<u16>() else {
+                    return false;
+                };
+                (host, Some(port))
             } else {
-                no_proxy_matches_origin(entry, origin)
+                (entry, None)
+            };
+            if port.is_some_and(|port| port != origin.port) {
+                return false;
+            }
+            let host = origin.host.trim_end_matches('.');
+            let pattern = pattern.trim_end_matches('.');
+            if pattern.contains('*') {
+                wildcard_host_match(&pattern.to_ascii_lowercase(), host)
+            } else if let (Ok(expected), Ok(actual)) =
+                (pattern.parse::<std::net::IpAddr>(), host.parse::<std::net::IpAddr>())
+            {
+                expected == actual
+            } else {
+                pattern.eq_ignore_ascii_case(host)
             }
         })
 }

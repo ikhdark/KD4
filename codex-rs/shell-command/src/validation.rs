@@ -162,7 +162,7 @@ impl RepositoryRunner {
             return args;
         }
         match args.first().map(String::as_str) {
-            Some("cargo-lane" | "cargo-lane-isolated-home") if self.passthrough_args == Some(2) => {
+            Some("cargo-lane") if self.passthrough_args == Some(2) => {
                 args.get(..2).unwrap_or(args)
             }
             Some("check-lane") if self.operations.contains(&ValidationOperation::Check) => {
@@ -1183,7 +1183,7 @@ fn decode_python_invocation(args: &[String]) -> Option<PythonInvocation<'_>> {
 
 /// Public KD4 lane recipes own exactly a recipe and lane before the child argv.
 pub fn just_lane_child(args: &[String]) -> Option<&[String]> {
-    matches!(args.first()?.as_str(), "cargo-lane" | "cargo-lane-isolated-home")
+    (args.first()?.as_str() == "cargo-lane")
         .then(|| args.get(2..)).flatten().filter(|args| !args.is_empty())
 }
 
@@ -2531,7 +2531,7 @@ fn is_cwd_stable_lane_command(command: &[String]) -> bool {
     match program.to_ascii_lowercase().as_str() {
         "cargo" | "cargo.exe" => cargo_uses_caller_cwd(args),
         "just" | "just.exe" => match args.first().map(String::as_str) {
-            Some("cargo-lane" | "cargo-lane-isolated-home") => {
+            Some("cargo-lane") => {
                 args.get(1).is_some_and(|lane| literal_package_selector(lane))
                     && just_lane_child(args).and_then(|child| child.split_first())
                         .is_some_and(|(program, args)| validation_resource_cwd_is_unambiguous(program, args))

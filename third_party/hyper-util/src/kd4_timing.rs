@@ -3,11 +3,12 @@
 //! a request, turn or telemetry owner alive. Connection-scoped rows are not
 //! an attribution of multiplexed traffic to the initiating request.
 #![allow(missing_docs)]
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 #[cfg(not(target_has_atomic = "64"))]
 use std::sync::Mutex;
 #[cfg(target_has_atomic = "64")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 #[derive(Clone, Debug)]
@@ -26,9 +27,115 @@ pub struct Event {
 /// during unwinding.
 pub type Observer = Arc<dyn Fn(Event) + Send + Sync>;
 
+/// A fixed-size window of callback-delivery opportunities, held by the caller
+/// independently of the callback. Neither delivery nor accounting calls a
+/// health observer. This is not a count of network operations.
+#[derive(Debug)]
+pub struct ObserverHealth {
+    started_at: Instant,
+    closed_at: OnceLock<Instant>,
+    request: DeliveryCounters,
+    connection: DeliveryCounters,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ObserverHealthSnapshot {
+    pub started_at: Instant,
+    pub closed_at: Option<Instant>,
+    pub request: DeliveryCounts,
+    pub connection: DeliveryCounts,
+}
+
+/// A zero expectation means no delivery was observed, not complete coverage.
+/// An expected delivery without a terminal count may still be in progress.
+#[derive(Clone, Copy, Debug)]
+pub struct DeliveryCounts {
+    pub expected: u32,
+    pub delivered: u32,
+    pub panicked: u32,
+    pub unwind_suppressed: u32,
+    pub expired: u32,
+    /// Started timing intervals whose last emission decision has not settled.
+    pub pending_intervals: u32,
+}
+
+#[derive(Debug, Default)]
+struct DeliveryCounters {
+    expected: AtomicU32,
+    delivered: AtomicU32,
+    panicked: AtomicU32,
+    unwind_suppressed: AtomicU32,
+    expired: AtomicU32,
+    pending_intervals: AtomicU32,
+}
+
+fn count(counter: &AtomicU32) {
+    // Do not wrap into apparent complete coverage.
+    let _ = counter.fetch_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_add(1));
+}
+
+impl DeliveryCounters {
+    fn start_interval(&self) {
+        count(&self.pending_intervals);
+    }
+
+    fn settle_interval(&self) {
+        // Keep a saturated gauge visibly unknown rather than reducing it
+        // by an unknown number of increments.
+        let _ = self.pending_intervals.fetch_update(
+            Ordering::Release,
+            Ordering::Relaxed,
+            |n| if n == u32::MAX { None } else { n.checked_sub(1) },
+        );
+    }
+
+    fn snapshot(&self) -> DeliveryCounts {
+        // Outcomes are published after their expected count. Read that count
+        // last so concurrent callbacks cannot make observed delivery look
+        // complete by omitting an already-observed expected delivery.
+        DeliveryCounts {
+            delivered: self.delivered.load(Ordering::Acquire),
+            panicked: self.panicked.load(Ordering::Acquire),
+            unwind_suppressed: self.unwind_suppressed.load(Ordering::Acquire),
+            expired: self.expired.load(Ordering::Acquire),
+            pending_intervals: self.pending_intervals.load(Ordering::Acquire),
+            expected: self.expected.load(Ordering::Acquire),
+        }
+    }
+}
+
+impl Default for ObserverHealth {
+    fn default() -> Self {
+        Self {
+            started_at: Instant::now(),
+            closed_at: OnceLock::new(),
+            request: DeliveryCounters::default(),
+            connection: DeliveryCounters::default(),
+        }
+    }
+}
+
+impl ObserverHealth {
+    /// Called once by the callback lifetime owner. Previously started
+    /// intervals may still report failed delivery as they settle.
+    pub fn close(&self) {
+        let _ = self.closed_at.set(Instant::now());
+    }
+
+    pub fn snapshot(&self) -> ObserverHealthSnapshot {
+        ObserverHealthSnapshot {
+            started_at: self.started_at,
+            closed_at: self.closed_at.get().copied(),
+            request: self.request.snapshot(),
+            connection: self.connection.snapshot(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Context {
     observer: Weak<dyn Fn(Event) + Send + Sync>,
+    health: Weak<ObserverHealth>,
     connection_id: u64,
 }
 impl std::fmt::Debug for Context {
@@ -48,9 +155,18 @@ pub async fn scope<F: std::future::Future>(context: Option<Context>, future: F) 
 pub fn request(observer: &Observer) -> Context {
     Context {
         observer: Arc::downgrade(observer),
+        health: Weak::new(),
         connection_id: 0,
     }
 }
+
+pub fn request_with_health(observer: &Observer, health: &Arc<ObserverHealth>) -> Context {
+    Context {
+        health: Arc::downgrade(health),
+        ..request(observer)
+    }
+}
+
 pub fn connection() -> Option<Context> {
     static NEXT: ConnectionIds = ConnectionIds::new(1);
     let mut context = current()?;
@@ -99,8 +215,11 @@ pub struct Span {
 }
 impl Span {
     pub fn start(phase: &'static str) -> Self {
-        let context = current().filter(|context| context.observer.strong_count() != 0);
-        let started = context.as_ref().map(|_| Instant::now());
+        let context = current().filter(|context| context.can_start());
+        let started = context.as_ref().map(|context| {
+            context.start_interval();
+            Instant::now()
+        });
         Self {
             context,
             phase,
@@ -113,6 +232,7 @@ impl Span {
     fn close(&mut self, outcome: &'static str) {
         if let (Some(context), Some(start)) = (&self.context, self.started.take()) {
             context.emit(self.phase, start, None, outcome);
+            context.settle_interval();
         }
     }
 }
@@ -122,6 +242,44 @@ impl Drop for Span {
     }
 }
 impl Context {
+    fn counters<'a>(&self, health: &'a ObserverHealth) -> &'a DeliveryCounters {
+        if self.connection_id == 0 {
+            &health.request
+        } else {
+            &health.connection
+        }
+    }
+
+    fn start_interval(&self) {
+        if let Some(health) = self.health.upgrade() {
+            self.counters(&health).start_interval();
+        }
+    }
+
+    fn settle_interval(&self) {
+        if let Some(health) = self.health.upgrade() {
+            self.counters(&health).settle_interval();
+        }
+    }
+
+    fn can_start(&self) -> bool {
+        if self.observer.strong_count() != 0 {
+            return true;
+        }
+        // Idle/reused sockets after normal window closure do not owe the
+        // initiating request timing for new operations.
+        if let Some(health) = self
+            .health
+            .upgrade()
+            .filter(|health| health.closed_at.get().is_none())
+        {
+            let counters = self.counters(&health);
+            count(&counters.expected);
+            count(&counters.expired);
+        }
+        false
+    }
+
     fn emit(
         &self,
         phase: &'static str,
@@ -129,9 +287,17 @@ impl Context {
         bytes: Option<u64>,
         outcome: &'static str,
     ) {
+        let health = self.health.upgrade();
+        let counters = health.as_deref().map(|health| self.counters(health));
+        if let Some(counters) = counters {
+            count(&counters.expected);
+        }
         // Do not run caller code while an unrelated panic is unwinding through
         // transport destructors. Telemetry must not change the transport result.
         if std::thread::panicking() {
+            if let Some(counters) = counters {
+                count(&counters.unwind_suppressed);
+            }
             return;
         }
         if let Some(observer) = self.observer.upgrade() {
@@ -147,13 +313,20 @@ impl Context {
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 observer(event);
             })) {
+                if let Some(counters) = counters {
+                    count(&counters.panicked);
+                }
                 // A custom panic payload can itself panic when dropped.
                 if let Err(second) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     drop(payload);
                 })) {
                     std::mem::forget(second);
                 }
+            } else if let Some(counters) = counters {
+                count(&counters.delivered);
             }
+        } else if let Some(counters) = counters {
+            count(&counters.expired);
         }
     }
 }
@@ -170,6 +343,7 @@ pub struct Wire {
     read_started: Option<Instant>,
     write_started: Option<Instant>,
     emitted: u16,
+    observer_expired: bool,
 }
 impl Wire {
     pub fn new() -> Option<Self> {
@@ -178,10 +352,11 @@ impl Wire {
             read_started: None,
             write_started: None,
             emitted: 0,
+            observer_expired: false,
         })
     }
     pub fn begin(&mut self, read: bool) {
-        if self.emitted > SOCKET_EVENT_LIMIT || self.context.observer.strong_count() == 0 {
+        if self.emitted > SOCKET_EVENT_LIMIT || self.observer_expired {
             return;
         }
         let slot = if read {
@@ -189,7 +364,17 @@ impl Wire {
         } else {
             &mut self.write_started
         };
-        slot.get_or_insert_with(Instant::now);
+        if slot.is_some() {
+            return;
+        }
+        if !self.context.can_start() {
+            // A weak observer cannot come back. Record at most one missed
+            // start, while allowing already-started operations to settle.
+            self.observer_expired = true;
+            return;
+        }
+        self.context.start_interval();
+        *slot = Some(Instant::now());
     }
     pub fn end(&mut self, read: bool, result: &std::task::Poll<std::io::Result<usize>>) {
         let std::task::Poll::Ready(result) = result else {
@@ -220,6 +405,7 @@ impl Wire {
         // Read and write may both be pending when the last row is consumed.
         // Completions and abandonments share one cap and one overflow marker.
         if self.emitted > SOCKET_EVENT_LIMIT {
+            self.context.settle_interval();
             return;
         }
         let overflow = self.emitted == SOCKET_EVENT_LIMIT;
@@ -234,6 +420,7 @@ impl Wire {
         } else {
             self.context.emit(phase, start, bytes, outcome);
         }
+        self.context.settle_interval();
     }
 }
 

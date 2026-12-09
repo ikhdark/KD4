@@ -8,6 +8,12 @@ from setuptools.command.sdist import sdist
 
 
 _OWNER = Path(__file__).resolve().parent / "kdr_legacy"
+# KD4's scripts/build keeps these in one version; the sdist bundles them with the package.
+# rust_tool_env.py reads the shared Cargo settings from the directory it is in.
+_SINGLE_VERSION = (
+    "cargo_resources.py", "rust_tool_env.py", "common-rust-env.ps1", "cargo_lane_patterns.json",
+    "cargo-config.toml",
+)
 _PACKAGE = Path("backend/kdr_build_shared")
 _MAPPING = 'kdr_build_shared = "../KD4/scripts/build/kdr_legacy"'
 _HOOK = '[tool.setuptools.cmdclass]\nsdist = "kdr.SharedBuildSdist"\n\n'
@@ -32,6 +38,14 @@ class SharedBuildSdist(sdist):
                 shared[relative] = source
             elif path not in {Path("pyproject.toml"), Path("kdr.egg-info/SOURCES.txt")}:
                 local.append(filename)
+        for name in _SINGLE_VERSION:
+            source = _OWNER.parent / name
+            for part in (source, *source.parents):
+                if part.is_symlink() or part.is_junction():
+                    raise ValueError(f"source distribution input is redirected: {part}")
+            if not source.is_file():
+                raise ValueError(f"source distribution input is not a file: {source}")
+            shared[Path(name)] = source
         if not all(path in shared for path in map(Path, (
             "__init__.py", "managed_cargo/__init__.py", "cargo_lane_patterns.json",
         ))):

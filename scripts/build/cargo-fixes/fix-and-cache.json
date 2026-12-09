@@ -1,0 +1,334 @@
+[
+  {
+    "path": "src/workspace/global_cache_tracker.rs",
+    "sha256": "07e5e9be8e228184b6b4980a4b625f0f711c25f652241d3201d0f13a61b19588",
+    "edits": [
+      {
+        "old": "                [now()],\n            )?;\n            Ok(())\n        }),\n    ]",
+        "new": "                [now()],\n            )?;\n            Ok(())\n        }),\n        // Checkout directory names are only unique within a Git repository.\n        // Preserve all previously tracked rows; the usual filesystem sync will\n        // discover checkouts that the former name-only constraint suppressed.\n        Box::new(|conn| {\n            conn.execute_batch(\n                \"CREATE TABLE git_checkout_new (\n                     git_id INTEGER NOT NULL,\n                     name TEXT NOT NULL,\n                     size INTEGER,\n                     timestamp INTEGER NOT NULL,\n                     PRIMARY KEY (git_id, name),\n                     FOREIGN KEY (git_id) REFERENCES git_db (id) ON DELETE CASCADE\n                 );\n                 INSERT INTO git_checkout_new (git_id, name, size, timestamp)\n                     SELECT git_id, name, size, timestamp FROM git_checkout;\n                 DROP TABLE git_checkout;\n                 ALTER TABLE git_checkout_new RENAME TO git_checkout;\",\n            )?;\n            Ok(())\n        }),\n    ]"
+      },
+      {
+        "old": "        let should_run = last_auto_gc + frequency.as_secs() < now();",
+        "new": "        let should_run = now().saturating_sub(last_auto_gc) > frequency.as_secs();"
+      },
+      {
+        "old": "        self.clean_inner(clean_ctx, gc_opts)\n            .context(\"failed to clean entries from the global cache\")\n    }\n\n    #[tracing::instrument(skip_all)]\n    fn clean_inner(\n        &mut self,\n        clean_ctx: &mut CleanContext<'_>,\n        gc_opts: &GcOpts,\n    )",
+        "new": "        self.clean_inner(clean_ctx, gc_opts, None)\n            .context(\"failed to clean entries from the global cache\")\n    }\n\n    pub(super) fn clean_auto(\n        &mut self,\n        clean_ctx: &mut CleanContext<'_>,\n        gc_opts: &GcOpts,\n        max_age_cutoff: Timestamp,\n    ) -> CargoResult<()> {\n        self.clean_inner(clean_ctx, gc_opts, Some(max_age_cutoff))\n            .context(\"failed to clean entries from the global cache\")\n    }\n\n    #[tracing::instrument(skip_all)]\n    fn clean_inner(\n        &mut self,\n        clean_ctx: &mut CleanContext<'_>,\n        gc_opts: &GcOpts,\n        max_age_cutoff: Option<Timestamp>,\n    )"
+      },
+      {
+        "old": "        let now = now();\n        trace!(target: \"gc\", \"cleaning {gc_opts:?}\");",
+        "new": "        let now = now();\n        let age_cutoff = |age: Duration| {\n            now.saturating_sub(age.as_secs())\n                .min(max_age_cutoff.unwrap_or(now))\n        };\n        trace!(target: \"gc\", \"cleaning {gc_opts:?}\");"
+      },
+      {
+        "old": "        if let Some(max_age) = gc_opts.max_index_age {\n            let max_age = now - max_age.as_secs();",
+        "new": "        if let Some(max_age) = gc_opts.max_index_age {\n            let max_age = age_cutoff(max_age);"
+      },
+      {
+        "old": "        if let Some(max_age) = gc_opts.max_src_age {\n            let max_age = now - max_age.as_secs();",
+        "new": "        if let Some(max_age) = gc_opts.max_src_age {\n            let max_age = age_cutoff(max_age);"
+      },
+      {
+        "old": "        if let Some(max_age) = gc_opts.max_crate_age {\n            let max_age = now - max_age.as_secs();",
+        "new": "        if let Some(max_age) = gc_opts.max_crate_age {\n            let max_age = age_cutoff(max_age);"
+      },
+      {
+        "old": "        if let Some(max_age) = gc_opts.max_git_db_age {\n            let max_age = now - max_age.as_secs();",
+        "new": "        if let Some(max_age) = gc_opts.max_git_db_age {\n            let max_age = age_cutoff(max_age);"
+      },
+      {
+        "old": "        if let Some(max_age) = gc_opts.max_git_co_age {\n            let max_age = now - max_age.as_secs();",
+        "new": "        if let Some(max_age) = gc_opts.max_git_co_age {\n            let max_age = age_cutoff(max_age);"
+      },
+      {
+        "old": "             ON CONFLICT DO NOTHING\",\n        ))?;\n        let mut progress = Progress::with_style(\"Scanning\", ProgressStyle::Ratio, gctx);",
+        "new": "             ON CONFLICT ({id_column_name}, name) DO NOTHING\",\n        ))?;\n        let mut progress = Progress::with_style(\"Scanning\", ProgressStyle::Ratio, gctx);"
+      },
+      {
+        "old": "                if timestamp < new_timestamp - UPDATE_RESOLUTION {",
+        "new": "                if timestamp < new_timestamp.saturating_sub(UPDATE_RESOLUTION) {"
+      },
+      {
+        "old": "    pub fn is_empty(&self) -> bool {\n        self.registry_index_timestamps.is_empty()",
+        "new": "    /// The oldest persisted timestamp that can have skipped a last-use update\n    /// for an entry used by this invocation. Automatic cleanup must use a\n    /// cutoff no newer than this, including for parent entries that cascade.\n    pub(super) fn max_auto_gc_age_cutoff(&self) -> Timestamp {\n        self.now.saturating_sub(UPDATE_RESOLUTION)\n    }\n\n    pub fn is_empty(&self) -> bool {\n        self.registry_index_timestamps.is_empty()"
+      },
+      {
+        "old": "                registry_crate.size,\n                timestamp,\n                timestamp - UPDATE_RESOLUTION",
+        "new": "                registry_crate.size,\n                timestamp,\n                timestamp.saturating_sub(UPDATE_RESOLUTION)"
+      },
+      {
+        "old": "                registry_src.size,\n                timestamp,\n                timestamp - UPDATE_RESOLUTION",
+        "new": "                registry_src.size,\n                timestamp,\n                timestamp.saturating_sub(UPDATE_RESOLUTION)"
+      },
+      {
+        "old": "                git_checkout.size,\n                timestamp,\n                timestamp - UPDATE_RESOLUTION",
+        "new": "                git_checkout.size,\n                timestamp,\n                timestamp.saturating_sub(UPDATE_RESOLUTION)"
+      },
+      {
+        "old": "                \"INSERT INTO git_checkout (git_id, name, size, timestamp)\n                 VALUES (?1, ?2, ?3, ?4)\n                 ON CONFLICT DO UPDATE SET timestamp=excluded.timestamp",
+        "new": "                \"INSERT INTO git_checkout (git_id, name, size, timestamp)\n                 VALUES (?1, ?2, ?3, ?4)\n                 ON CONFLICT (git_id, name) DO UPDATE SET timestamp=excluded.timestamp"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/gc.rs",
+    "sha256": "cd2a9223dc23fb829238925b7535dd9f4db101df638b4633ce3916bc30b61d90",
+    "edits": [
+      {
+        "old": "    debug_assert!(deferred.is_empty());\n    let mut global_cache_tracker",
+        "new": "    debug_assert!(deferred.is_empty());\n    let max_age_cutoff = deferred.max_auto_gc_age_cutoff();\n    drop(deferred);\n    let mut global_cache_tracker"
+      },
+      {
+        "old": "    gc.auto(&mut clean_ctx)?;",
+        "new": "    gc.auto(&mut clean_ctx, max_age_cutoff)?;"
+      },
+      {
+        "old": "    fn auto(&mut self, clean_ctx: &mut CleanContext<'gctx>) -> CargoResult<()> {",
+        "new": "    fn auto(\n        &mut self,\n        clean_ctx: &mut CleanContext<'gctx>,\n        max_age_cutoff: u64,\n    ) -> CargoResult<()> {"
+      },
+      {
+        "old": "        self.gc(clean_ctx, &gc_opts)?;\n        if !clean_ctx.dry_run {",
+        "new": "        self.global_cache_tracker\n            .clean_auto(clean_ctx, &gc_opts, max_age_cutoff)?;\n        if !clean_ctx.dry_run {"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_doc.rs",
+    "sha256": "1247686ceb30e580434b746ded17a111fe7f025e66daeeece7f81e588e93987e",
+    "edits": [
+      {
+        "old": "        let (target_name, build_dir, artifact_dir) = match kind {\n            CompileKind::Host => (\"host\", ws.build_dir(), ws.target_dir()),\n            CompileKind::Target(t) => {\n                let name = t.short_name();\n                let build_dir = ws.build_dir().join(name);\n                let artifact_dir = ws.target_dir().join(name);\n                (name, build_dir, artifact_dir)\n            }\n        };\n\n        // rustdoc needs to read doc parts files from build dir\n        build_dir.open_ro_shared_create(\".cargo-lock\", ws.gctx(), \"build directory\")?;\n        // rustdoc will write to `<artifact-dir>/doc/`\n        artifact_dir.open_rw_exclusive_create(\".cargo-lock\", ws.gctx(), \"artifact directory\")?;\n        // We're leaking the layout implementation detail here.\n        // This detail should be hidden when doc merge becomes a Unit of work inside the build.\n        let rustdoc_artifact_dir = artifact_dir.join(\"doc\");",
+        "new": "        let target_name = match kind {\n            CompileKind::Host => \"host\",\n            CompileKind::Target(t) => t.short_name(),\n        };\n        // The build runner keeps its layouts locked through this call.\n        let rustdoc_artifact_dir = compilation.root_output[kind].with_file_name(\"doc\");"
+      },
+      {
+        "old": "            cmd.arg(\"-o\")\n                .arg(rustdoc_artifact_dir.as_path_unlocked())\n                .arg(\"-Zunstable-options\");",
+        "new": "            cmd.arg(\"-o\")\n                .arg(&rustdoc_artifact_dir)\n                .arg(\"-Zunstable-options\");"
+      },
+      {
+        "old": "    let compilation = ops::compile(ws, &options.compile_opts)?;\n\n    let wants_json_doc = matches!(options.output_format, OutputFormat::Json);\n    if ws.gctx().cli_unstable().rustdoc_mergeable_info && !wants_json_doc {\n        merge_cross_crate_info(ws, &compilation)?;\n    }",
+        "new": "    let wants_json_doc = matches!(options.output_format, OutputFormat::Json);\n    let merge = ws.gctx().cli_unstable().rustdoc_mergeable_info && !wants_json_doc;\n    let mut compilation = if merge {\n        super::cargo_compile::compile_with_doc_locks(ws, &options.compile_opts)?\n    } else {\n        ops::compile(ws, &options.compile_opts)?\n    };\n    if merge {\n        merge_cross_crate_info(ws, &compilation)?;\n        drop(compilation.rustdoc_merge_locks.take());\n    }"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/build_runner/mod.rs",
+    "sha256": "c16822f3a09cfc769a4e1543a18a7b57712dc0c23a8a975867f85d15acccf05e",
+    "edits": [
+      {
+        "old": "        let host_layout =\n            Layout::new(self.bcx.ws, None, &dest, must_take_artifact_dir_lock, false)?;",
+        "new": "        let must_take_build_dir_lock_exclusively =\n            self.bcx.gctx.cli_unstable().rustdoc_mergeable_info\n                && self.bcx.build_config.intent.is_doc()\n                && !self.bcx.build_config.intent.wants_doc_json_output();\n        let host_layout = Layout::new(\n            self.bcx.ws,\n            None,\n            &dest,\n            must_take_artifact_dir_lock,\n            must_take_build_dir_lock_exclusively,\n        )?;"
+      },
+      {
+        "old": "                    must_take_artifact_dir_lock,\n                    false,\n                )?;\n                targets.insert(target, layout);",
+        "new": "                    must_take_artifact_dir_lock,\n                    must_take_build_dir_lock_exclusively,\n                )?;\n                targets.insert(target, layout);"
+      },
+      {
+        "old": "        let mut queue = JobQueue::new(self.bcx);\n        self.lto = super::lto::generate(self.bcx)?;",
+        "new": "        // Rustdoc's output and global fingerprint live above the profile\n        // directories. Serialize doc builds that share either root even if\n        // their profile-specific layout locks are distinct.\n        let rustdoc_root_locks = if self.bcx.build_config.intent.is_doc() {\n            let mut roots = Vec::new();\n            for root in [self.bcx.ws.build_dir(), self.bcx.ws.target_dir()] {\n                let path = root.as_path_unlocked();\n                paths::create_dir_all_excluded_from_backups_atomic(path)?;\n                roots.push(path.canonicalize().with_context(|| {\n                    format!(\"failed to resolve documentation directory {}\", path.display())\n                })?);\n            }\n            roots.sort_unstable();\n            roots.dedup();\n            roots\n                .into_iter()\n                .map(|root| {\n                    crate::util::Filesystem::new(root).open_rw_exclusive_create(\n                        \".cargo-rustdoc-lock\",\n                        self.bcx.gctx,\n                        \"documentation directory\",\n                    )\n                })\n                .collect::<CargoResult<Vec<_>>>()?\n        } else {\n            Vec::new()\n        };\n        let mut queue = JobQueue::new(self.bcx);\n        self.lto = super::lto::generate(self.bcx)?;"
+      },
+      {
+        "old": "    pub fn compile(mut self, exec: &Arc<dyn Executor>) -> CargoResult<Compilation<'gctx>> {",
+        "new": "    pub fn compile(self, exec: &Arc<dyn Executor>) -> CargoResult<Compilation<'gctx>> {\n        self.compile_inner(exec, false)\n    }\n\n    pub(crate) fn compile_with_doc_locks(\n        self,\n        exec: &Arc<dyn Executor>,\n    ) -> CargoResult<Compilation<'gctx>> {\n        self.compile_inner(exec, true)\n    }\n\n    fn compile_inner(\n        mut self,\n        exec: &Arc<dyn Executor>,\n        retain_doc_locks: bool,\n    ) -> CargoResult<Compilation<'gctx>> {"
+      },
+      {
+        "old": "                    .insert(dir.clone().into_path_buf());\n            }\n        }\n        Ok(self.compilation)",
+        "new": "                    .insert(dir.clone().into_path_buf());\n            }\n        }\n        if retain_doc_locks && self.compilation.rustdoc_fingerprints.is_some() {\n            let files = self.files.take().expect(\"prepared build layouts\");\n            self.compilation.rustdoc_merge_locks = Some(compilation::RustdocMergeLocks {\n                _host: files.host,\n                _targets: files.target,\n                _roots: rustdoc_root_locks,\n            });\n        }\n        Ok(self.compilation)"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/compilation.rs",
+    "sha256": "440d5b70fc66ada51646158c32248a1c377884aee88c8ac82823baad54516541",
+    "edits": [
+      {
+        "old": "use crate::compiler::RustdocFingerprint;",
+        "new": "use crate::compiler::{Layout, RustdocFingerprint};"
+      },
+      {
+        "old": "use crate::util::{CargoResult, GlobalContext};",
+        "new": "use crate::util::{CargoResult, FileLock, GlobalContext};"
+      },
+      {
+        "old": "/// A structure returning the result of a compilation.\npub struct Compilation",
+        "new": "/// Build and artifact locks transferred to the rustdoc merge consumer.\npub(crate) struct RustdocMergeLocks {\n    pub(crate) _host: Layout,\n    pub(crate) _targets: HashMap<CompileTarget, Layout>,\n    pub(crate) _roots: Vec<FileLock>,\n}\n\n/// A structure returning the result of a compilation.\npub struct Compilation"
+      },
+      {
+        "old": "    pub rustdoc_fingerprints: Option<HashMap<CompileKind, RustdocFingerprint>>,",
+        "new": "    pub rustdoc_fingerprints: Option<HashMap<CompileKind, RustdocFingerprint>>,\n    pub(crate) rustdoc_merge_locks: Option<RustdocMergeLocks>,"
+      },
+      {
+        "old": "            rustdoc_fingerprints: None,",
+        "new": "            rustdoc_fingerprints: None,\n            rustdoc_merge_locks: None,"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_compile/mod.rs",
+    "sha256": "7162d543cf9448ac51fe7a5c41315f64e23fecc32890e9188111abeff8f75635",
+    "edits": [
+      {
+        "old": "    let parse_pass_output = crate::diagnostics::passes::emit_parse_diagnostics(",
+        "new": "    compile_with_exec_inner(ws, options, exec, false)\n}\n\npub(super) fn compile_with_doc_locks<'a>(\n    ws: &Workspace<'a>,\n    options: &CompileOptions,\n) -> CargoResult<Compilation<'a>> {\n    let exec: Arc<dyn Executor> = Arc::new(DefaultExecutor);\n    compile_with_exec_inner(ws, options, &exec, true)\n}\n\nfn compile_with_exec_inner<'a>(\n    ws: &Workspace<'a>,\n    options: &CompileOptions,\n    exec: &Arc<dyn Executor>,\n    retain_doc_locks: bool,\n) -> CargoResult<Compilation<'a>> {\n    let parse_pass_output = crate::diagnostics::passes::emit_parse_diagnostics("
+      },
+      {
+        "old": "    let compilation = compile_ws(ws, options, exec)?;",
+        "new": "    let compilation = compile_ws(ws, options, exec, retain_doc_locks)?;"
+      },
+      {
+        "old": "    exec: &Arc<dyn Executor>,\n) -> CargoResult<Compilation<'a>> {\n    let interner = UnitInterner::new();",
+        "new": "    exec: &Arc<dyn Executor>,\n    retain_doc_locks: bool,\n) -> CargoResult<Compilation<'a>> {\n    let interner = UnitInterner::new();"
+      },
+      {
+        "old": "        build_runner.dry_run()\n    } else {\n        build_runner.compile(exec)",
+        "new": "        build_runner.dry_run()\n    } else if retain_doc_locks {\n        build_runner.compile_with_doc_locks(exec)\n    } else {\n        build_runner.compile(exec)"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_fix/mod.rs",
+    "sha256": "90900ad73f670bcfbb92d2e3aed16b549a74b38bb91fba37716ea40aa4af7fc3",
+    "edits": [
+      {
+        "old": "    /// This is the `.rs` file that is being fixed.",
+        "new": "    /// Crate source file passed as the positional rustc input."
+      },
+      {
+        "old": "        let mut file = None;\n        let mut enabled_edition = None;\n        let mut other = Vec::new();\n\n        let mut handle_arg = |arg: OsString| -> CargoResult<()> {\n            let path = PathBuf::from(arg);\n            if path.extension().and_then(|s| s.to_str()) == Some(\"rs\") && path.exists() {\n                file = Some(path);\n                return Ok(());\n            }\n            if let Some(s) = path.to_str() {\n                if let Some(edition) = s.strip_prefix(\"--edition=\") {\n                    enabled_edition = Some(edition.parse()?);\n                    return Ok(());\n                }\n            }\n            other.push(path.into());\n            Ok(())\n        };\n\n        if let Some(argfile_path) = rustc.to_str().unwrap_or_default().strip_prefix(\"@\") {",
+        "new": "        let mut compiler_args: Vec<OsString> =\n            if let Some(argfile_path) = rustc.to_str().unwrap_or_default().strip_prefix(\"@\") {"
+      },
+      {
+        "old": "            // Because cargo in fix-proxy-mode might hit the command line size limit,\n            // cargo fix need handle `@path` argfile for this special case.\n            if argv.next().is_some() {\n                bail!(\"argfile `@path` cannot be combined with other arguments\");\n            }\n            let contents = fs::read_to_string(argfile_path)\n                .with_context(|| format!(\"failed to read argfile at `{argfile_path}`\"))?;\n            let mut iter = contents.lines().map(OsString::from);\n            rustc = iter\n                .next()\n                .map(PathBuf::from)\n                .ok_or_else(|| anyhow::anyhow!(\"expected rustc as first argument\"))?;\n            for arg in iter {\n                handle_arg(arg)?;\n            }\n        } else {\n            for arg in argv {\n                handle_arg(arg)?;\n            }\n        }\n\n        let file = file.ok_or_else(|| anyhow::anyhow!(\"could not find .rs file in rustc args\"))?;",
+        "new": "                // The fix proxy can itself receive a Rustc argfile on long commands.\n                if argv.next().is_some() {\n                    bail!(\"argfile `@path` cannot be combined with other arguments\");\n                }\n                let contents = fs::read_to_string(argfile_path)\n                    .with_context(|| format!(\"failed to read argfile at `{argfile_path}`\"))?;\n                let mut iter = contents.lines().map(OsString::from);\n                rustc = iter\n                    .next()\n                    .map(PathBuf::from)\n                    .ok_or_else(|| anyhow::anyhow!(\"expected rustc as first argument\"))?;\n                iter.collect()\n            } else {\n                argv.collect()\n            };\n\n        // Cargo's rustc invocation starts with --crate-name, the edition\n        // options, and then the positional source path. Select that slot,\n        // not a later flag operand that happens to name a .rs file.\n        let source_index = if compiler_args.first().is_some_and(|arg| arg == \"--crate-name\") {\n            let mut index = 2;\n            if compiler_args.get(index).and_then(|arg| arg.to_str())\n                .is_some_and(|arg| arg.starts_with(\"--edition=\"))\n            {\n                index += 1;\n                if compiler_args.get(index).is_some_and(|arg| arg == \"-Z\")\n                    && compiler_args.get(index + 1).is_some_and(|arg| arg == \"unstable-options\")\n                {\n                    index += 2;\n                }\n            }\n            (index < compiler_args.len()).then_some(index)\n        } else {\n            // Preserve support for older standalone proxy argv without Cargo's prefix.\n            compiler_args.iter().rposition(|arg| {\n                let path = Path::new(arg);\n                path.extension().is_some_and(|ext| ext == \"rs\") && path.exists()\n            })\n        };\n        let source_index = source_index\n            .ok_or_else(|| anyhow::anyhow!(\"could not find the crate source file in rustc args\"))?;\n        let file = PathBuf::from(compiler_args.remove(source_index));\n        let mut enabled_edition = None;\n        let mut other = Vec::new();\n        for arg in compiler_args {\n            if let Some(edition) = arg.to_str().and_then(|arg| arg.strip_prefix(\"--edition=\")) {\n                enabled_edition = Some(edition.parse()?);\n            } else {\n                other.push(arg);\n            }\n        }"
+      },
+      {
+        "old": "    trace!(\"start rustfixing {:?}\", args.file);\n    let fixes = rustfix_crate(&lock_addr, &rustc, &args.file, &args, gctx)?;\n\n    if fixes.last_output.status.success() {\n        for (path, file) in fixes.files.iter() {\n            Message::Fixed {\n                file: path.clone(),\n                fixes: file.fixes_applied,\n            }\n            .post(gctx)?;\n        }\n        // Display any remaining diagnostics.\n        emit_output(&fixes.last_output)?;\n        return Ok(());\n    }\n\n    let allow_broken_code = gctx.get_env_os(BROKEN_CODE_ENV_INTERNAL).is_some();\n\n    // There was an error running rustc during the last run.\n    //\n    // Back out all of the changes unless --broken-code was used.\n    if !allow_broken_code {\n        for (path, file) in fixes.files.iter() {\n            debug!(\"reverting {:?} due to errors\", path);\n            paths::write(path, &file.original_code)?;\n        }\n    }\n\n",
+        "new": "    trace!(\"start rustfixing {:?}\", args.file);\n    // Use one lock even for different packages: #[path] and include! can\n    // make their sources overlap. This guard also covers every rollback.\n    let lock = LockServerClient::lock(&lock_addr.parse()?, \"global\")?;\n    let allow_broken_code = gctx.get_env_os(BROKEN_CODE_ENV_INTERNAL).is_some();\n    let mut files = HashMap::default();\n    let mut changes = SourceChanges::default();\n    let result = rustfix_crate(&mut files, &mut changes, &rustc, &args.file, &args, gctx)\n        .and_then(|fixes| {\n            if fixes.last_output.status.success() {\n                for (path, file) in &files {\n                    Message::Fixed {\n                        file: path.clone(),\n                        fixes: file.fixes_applied,\n                    }\n                    .post(gctx)?;\n                }\n                // Display any remaining diagnostics.\n                emit_output(&fixes.last_output)?;\n            }\n            Ok(fixes)\n        });\n\n    let fixes = match result {\n        Ok(fixes) if fixes.last_output.status.success() => return Ok(()),\n        Ok(fixes) => {\n            if !allow_broken_code {\n                changes.rollback()?;\n            }\n            fixes\n        }\n        Err(err) => {\n            if !allow_broken_code {\n                if let Err(rollback_err) = changes.rollback() {\n                    return Err(err.context(format!(\"could not roll back cargo fix: {rollback_err:#}\")));\n                }\n            }\n            return Err(err);\n        }\n    };\n    drop(lock);\n\n"
+      },
+      {
+        "old": "    if fixes.files.is_empty() {\n        // No fixes were available.",
+        "new": "    if files.is_empty() {\n        // No fixes were available."
+      },
+      {
+        "old": "struct FixedCrate {\n    /// Map of file path to some information about modifications made to that file.\n    files: HashMap<String, FixedFile>,",
+        "new": "struct FixedCrate {"
+      },
+      {
+        "old": "    fixes_applied: u32,\n    original_code: String,\n}\n\n/// Attempts to apply fixes to a single crate.",
+        "new": "    fixes_applied: u32,\n}\n\n/// Sources successfully replaced by this fix job, keyed by their resolved paths.\n#[derive(Default)]\nstruct SourceChanges {\n    files: HashMap<PathBuf, (String, String)>,\n}\n\nimpl SourceChanges {\n    fn write(&mut self, path: PathBuf, before: String, after: String) -> CargoResult<()> {\n        let entry = self.files.entry(path);\n        let target = entry.key();\n        if let hash_map::Entry::Occupied(existing) = &entry {\n            if existing.get().1 != before {\n                bail!(\"source `{}` changed during cargo fix\", target.display());\n            }\n        }\n        Self::replace(target, &before, &after)?;\n        match entry {\n            hash_map::Entry::Occupied(mut existing) => existing.get_mut().1 = after,\n            hash_map::Entry::Vacant(new) => {\n                new.insert((before, after));\n            }\n        }\n        Ok(())\n    }\n\n    fn replace(path: &Path, expected: &str, replacement: &str) -> CargoResult<()> {\n        let current = paths::read_bytes(path)?;\n        if current.as_slice() != expected.as_bytes() {\n            bail!(\"source `{}` changed during cargo fix\", path.display());\n        }\n        paths::write_atomic(path, replacement)\n            .with_context(|| format!(\"failed to replace source `{}`\", path.display()))\n    }\n\n    fn rollback(self) -> CargoResult<()> {\n        let mut errors = Vec::new();\n        for (path, (original, written)) in self.files {\n            debug!(\"reverting {:?} due to errors\", path);\n            if let Err(err) = Self::replace(&path, &written, &original) {\n                errors.push(format!(\"{err:#}\"));\n            }\n        }\n        if !errors.is_empty() {\n            bail!(\"could not restore sources: {}\", errors.join(\"; \"));\n        }\n        Ok(())\n    }\n}\n\n/// Attempts to apply fixes to a single crate."
+      },
+      {
+        "old": "use std::collections::BTreeSet;",
+        "new": "use std::collections::{BTreeSet, hash_map};"
+      },
+      {
+        "old": "fn rustfix_crate(\n    lock_addr: &str,\n    rustc: &ProcessBuilder,\n    filename: &Path,\n    args: &FixArgs,\n    gctx: &GlobalContext,\n) -> CargoResult<FixedCrate> {\n    // First up, we want to make sure that each crate is only checked by one\n    // process at a time. If two invocations concurrently check a crate then\n    // it's likely to corrupt it.\n    //\n    // Historically this used per-source-file locking, then per-package\n    // locking. It now uses a single, global lock as some users do things like\n    // #[path] or include!() of shared files between packages. Serializing\n    // makes it slower, but is the only safe way to prevent concurrent\n    // modification.\n    let _lock = LockServerClient::lock(&lock_addr.parse()?, \"global\")?;\n\n    // Map of files that have been modified.\n    let mut files = HashMap::default();\n\n",
+        "new": "fn rustfix_crate(\n    files: &mut HashMap<String, FixedFile>,\n    changes: &mut SourceChanges,\n    rustc: &ProcessBuilder,\n    filename: &Path,\n    args: &FixArgs,\n    gctx: &GlobalContext,\n) -> CargoResult<FixedCrate> {\n"
+      },
+      {
+        "old": "        let fixes = FixedCrate {\n            files,\n            first_output: last_output.clone(),",
+        "new": "        let fixes = FixedCrate {\n            first_output: last_output.clone(),"
+      },
+      {
+        "old": "        (last_output, last_made_changes) =\n            rustfix_and_fix(&mut files, rustc, filename, args, gctx)?;",
+        "new": "        (last_output, last_made_changes) =\n            rustfix_and_fix(files, changes, rustc, filename, args, gctx)?;"
+      },
+      {
+        "old": "    Ok(FixedCrate {\n        files,\n        first_output: first_output.expect(\"at least one iteration\"),",
+        "new": "    Ok(FixedCrate {\n        first_output: first_output.expect(\"at least one iteration\"),"
+      },
+      {
+        "old": "/// This will fill in the `fixes` map with original code, suggestions applied,\n/// and any errors encountered while fixing files.\nfn rustfix_and_fix(\n    files: &mut HashMap<String, FixedFile>,",
+        "new": "/// Records suggestions and errors in `files` and replacements in `changes`.\nfn rustfix_and_fix(\n    files: &mut HashMap<String, FixedFile>,\n    changes: &mut SourceChanges,"
+      },
+      {
+        "old": "        let code = match paths::read(file.as_ref()) {\n            Ok(s) => s,\n            Err(e) => {\n                warn!(\"failed to read `{}`: {}\", file, e);\n                continue;\n            }\n        };",
+        "new": "        let source = Path::new(&file);\n        let read_source = || -> CargoResult<(PathBuf, String)> {\n            let target = source\n                .canonicalize()\n                .with_context(|| format!(\"failed to resolve source `{}`\", source.display()))?;\n            let code = paths::read(&target)?;\n            Ok((target, code))\n        };\n        let (target, code) = match read_source() {\n            Ok(source) => source,\n            Err(e) => {\n                warn!(\"failed to read `{}`: {}\", file, e);\n                continue;\n            }\n        };"
+      },
+      {
+        "old": "        // If this file doesn't already exist then we just read the original\n        // code, so save it. If the file already exists then the original code\n        // doesn't need to be updated as we've just read an interim state with\n        // some fixes but perhaps not all.\n        let fixed_file = files.entry(file.clone()).or_insert_with(|| FixedFile {\n            errors_applying_fixes: Vec::new(),\n            fixes_applied: 0,\n            original_code: code.clone(),\n        });",
+        "new": "        let fixed_file = files.entry(file.clone()).or_insert_with(|| FixedFile {\n            errors_applying_fixes: Vec::new(),\n            fixes_applied: 0,\n        });"
+      },
+      {
+        "old": "            let new_code = fixed.finish()?;\n            paths::write(&file, new_code)?;",
+        "new": "            let new_code = fixed.finish()?;\n            changes.write(target, code, new_code)?;"
+      }
+    ]
+  },
+  {
+    "path": "src/util/lockserver.rs",
+    "sha256": "8eb2d98ec5605b43fd8228912d76e717e1e09e844151a72f762f6f4ccc46fe2f",
+    "edits": [
+      {
+        "old": "use std::io::{BufRead, BufReader, Read, Write};",
+        "new": "use std::io::{self, Read, Write};"
+      },
+      {
+        "old": "use std::thread::{self, JoinHandle};",
+        "new": "use std::thread::{self, JoinHandle};\nuse std::time::{Duration, Instant};"
+      },
+      {
+        "old": "use crate::util::network::LOCALHOST;\n\npub struct LockServer",
+        "new": "use crate::util::network::LOCALHOST;\n\nconst IPC_POLL: Duration = Duration::from_millis(100);\n\n/// Read one bounded Cargo fix request. A request ends at its delimiter, or\n/// at a write-half close for the diagnostic protocol. A total deadline (not\n/// an idle timeout) prevents a partial sender from monopolizing the listener.\npub(crate) fn read_fix_message(\n    client: &mut TcpStream,\n    delimiter: Option<u8>,\n    max_len: usize,\n    timeout: Duration,\n    done: &AtomicBool,\n) -> io::Result<Vec<u8>> {\n    let deadline = Instant::now() + timeout;\n    let mut buf = [0; 8192];\n    let mut message = Vec::new();\n    loop {\n        if done.load(Ordering::SeqCst) {\n            return Err(io::Error::new(io::ErrorKind::Interrupted, \"server stopped\"));\n        }\n        let remaining = deadline.saturating_duration_since(Instant::now());\n        if remaining.is_zero() {\n            return Err(io::Error::new(io::ErrorKind::TimedOut, \"incomplete fix request\"));\n        }\n        client.set_read_timeout(Some(remaining.min(IPC_POLL)))?;\n        match client.read(&mut buf) {\n            Ok(0) if delimiter.is_none() => return Ok(message),\n            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),\n            Ok(n) => {\n                let end = delimiter.and_then(|byte| buf[..n].iter().position(|b| *b == byte));\n                let chunk = &buf[..end.unwrap_or(n)];\n                if chunk.len() > max_len - message.len() {\n                    return Err(io::Error::new(io::ErrorKind::InvalidData, \"oversized fix request\"));\n                }\n                message.extend_from_slice(chunk);\n                if end.is_some() {\n                    return Ok(message);\n                }\n            }\n            Err(err) if matches!(\n                err.kind(),\n                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted\n            ) => {}\n            Err(err) => return Err(err),\n        }\n    }\n}\n\npub struct LockServer"
+      },
+      {
+        "old": "        while let Ok((client, _)) = self.listener.accept() {",
+        "new": "        while let Ok((mut client, _)) = self.listener.accept() {"
+      },
+      {
+        "old": "            let mut client = BufReader::new(client);\n            let mut name = String::new();\n            if client.read_line(&mut name).is_err() {\n                continue;\n            }\n            let client = client.into_inner();",
+        "new": "            let Ok(name) = read_fix_message(\n                &mut client,\n                Some(b'\\n'),\n                1024,\n                Duration::from_secs(5),\n                &self.done,\n            ).and_then(|name| String::from_utf8(name).map_err(|err| {\n                io::Error::new(io::ErrorKind::InvalidData, err)\n            })) else {\n                continue;\n            };"
+      },
+      {
+        "old": "            let lock2 = lock.clone();\n            let thread = thread::spawn(move || {\n                loop {",
+        "new": "            let lock2 = lock.clone();\n            let done = self.done.clone();\n            let thread = thread::spawn(move || {\n                while !done.load(Ordering::SeqCst) {"
+      },
+      {
+        "old": "                    // Inform this client that it now has the lock and wait for\n                    // it to disconnect by waiting for EOF.\n                    if client.write_all(&[1]).is_err() {\n                        continue;\n                    }\n                    let mut dst = Vec::new();\n                    drop(client.read_to_end(&mut dst));",
+        "new": "                    // A compiler may legitimately hold a lock for an arbitrary\n                    // duration. The read timeout polls shutdown, never the lease.\n                    if client.set_read_timeout(Some(IPC_POLL)).is_err()\n                        || client.set_write_timeout(Some(IPC_POLL)).is_err()\n                        || client.write_all(&[1]).is_err()\n                    {\n                        continue;\n                    }\n                    while !done.load(Ordering::SeqCst) {\n                        match client.read(&mut [0]) {\n                            Err(err) if matches!(\n                                err.kind(),\n                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut\n                                    | io::ErrorKind::Interrupted\n                            ) => {}\n                            _ => break,\n                        }\n                    }"
+      }
+    ]
+  },
+  {
+    "path": "src/util/diagnostic_server.rs",
+    "sha256": "8a7c4a1a1a3ec6becafda001eb818f04606e298fc31be94f18e46a96c87c68cb",
+    "edits": [
+      {
+        "old": "use std::io::{BufReader, Read, Write};",
+        "new": "use std::io::{Read, Write};"
+      },
+      {
+        "old": "use std::thread::{self, JoinHandle};",
+        "new": "use std::thread::{self, JoinHandle};\nuse std::time::Duration;"
+      },
+      {
+        "old": "use crate::util::errors::CargoResult;\nuse crate::util::network::LOCALHOST;",
+        "new": "use crate::util::errors::CargoResult;\nuse crate::util::lockserver::read_fix_message;\nuse crate::util::network::LOCALHOST;"
+      },
+      {
+        "old": "        client\n            .read_to_end(&mut Vec::new())\n            .context(\"failed to receive a disconnect\")?;",
+        "new": "        let mut ack = [0];\n        client.read_exact(&mut ack)\n            .context(\"diagnostics target did not acknowledge the message\")?;\n        if ack != [1] {\n            anyhow::bail!(\"invalid acknowledgement from diagnostics target\");\n        }"
+      },
+      {
+        "old": "        while let Ok((client, _)) = self.listener.accept() {",
+        "new": "        while let Ok((mut client, _)) = self.listener.accept() {"
+      },
+      {
+        "old": "            let mut client = BufReader::new(client);\n            let mut s = String::new();\n            if let Err(e) = client.read_to_string(&mut s) {\n                warn!(\"diagnostic server failed to read: {e}\");\n            } else {\n                match serde_json::from_str(&s) {\n                    Ok(message) => on_message(message),\n                    Err(e) => warn!(\"invalid diagnostics message: {e}\"),\n                }\n            }",
+        "new": "            match read_fix_message(&mut client, None, 64 * 1024 * 1024, Duration::from_secs(30), done) {\n                Ok(bytes) => match serde_json::from_slice(&bytes) {\n                    Ok(message) => {\n                        on_message(message);\n                        if let Err(e) = client.write_all(&[1]) {\n                            warn!(\"diagnostic server failed to acknowledge message: {e}\");\n                        }\n                    }\n                    Err(e) => warn!(\"invalid diagnostics message: {e}\"),\n                },\n                Err(e) if !done.load(Ordering::SeqCst) => {\n                    warn!(\"diagnostic server failed to read: {e}\");\n                }\n                Err(_) => {}\n            }"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/editor/manifest.rs",
+    "sha256": "09e1198b0e21879a268ae9c403d22e2ddf3f14af1313c47573b5e93338d355ca",
+    "edits": [
+      {
+        "old": "impl LocalManifest {\n    /// Construct the `LocalManifest` corresponding to the `Path` provided..",
+        "new": "// A named mutex serializes cooperating Windows Cargo processes without\n// adding untracked lockfiles to the workspace. It stays stable across rename.\n#[cfg(windows)]\nstruct ManifestWriteLock(windows_sys::Win32::Foundation::HANDLE);\n\n#[cfg(windows)]\nimpl ManifestWriteLock {\n    fn acquire(path: &Path) -> CargoResult<Self> {\n        use std::os::windows::ffi::OsStrExt as _;\n        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};\n        use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE, WaitForSingleObject};\n\n        let key = crate::util::hex::short_hash(&path.as_os_str().to_ascii_lowercase());\n        let name = std::ffi::OsString::from(format!(r\"Global\\CargoManifestWrite-{key}\"));\n        let name: Vec<u16> = name.encode_wide().chain(std::iter::once(0)).collect();\n        // The UTF-16 name is nul-terminated and the default security attributes\n        // make this handle non-inheritable. The caller does not yet own it.\n        unsafe {\n            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());\n            if handle.is_null() {\n                return Err(std::io::Error::last_os_error().into());\n            }\n            match WaitForSingleObject(handle, INFINITE) {\n                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),\n                _ => {\n                    let err = std::io::Error::last_os_error();\n                    CloseHandle(handle);\n                    Err(err.into())\n                }\n            }\n        }\n    }\n}\n\n#[cfg(windows)]\nimpl Drop for ManifestWriteLock {\n    fn drop(&mut self) {\n        // The guard lives on the acquiring thread until the write finishes.\n        unsafe {\n            windows_sys::Win32::System::Threading::ReleaseMutex(self.0);\n            windows_sys::Win32::Foundation::CloseHandle(self.0);\n        }\n    }\n}\n\nimpl LocalManifest {\n    /// Construct the `LocalManifest` corresponding to the `Path` provided.."
+      },
+      {
+        "old": "        let new_contents_bytes = raw.as_bytes();\n\n        cargo_util::paths::write_atomic(&self.path, new_contents_bytes)",
+        "new": "        let path = self.path.canonicalize().with_context(|| {\n            format!(\"failed to resolve manifest `{}` for editing\", self.path.display())\n        })?;\n        #[cfg(windows)]\n        let _lock = ManifestWriteLock::acquire(&path).with_context(|| {\n            format!(\"failed to lock manifest `{}` for editing\", self.path.display())\n        })?;\n        // Compare the complete file, not just TOML: a script editor may have\n        // changed bytes outside the embedded manifest. This does not lock\n        // out non-Cargo editors between the comparison and rename.\n        if cargo_util::paths::read_bytes(&path)?.as_slice() != self.raw.as_bytes() {\n            anyhow::bail!(\"manifest `{}` changed while Cargo was editing it; rerun the command\",\n                self.path.display());\n        }\n        if self.path.canonicalize()? != path {\n            anyhow::bail!(\"manifest `{}` changed targets while Cargo was editing it; rerun the command\",\n                self.path.display());\n        }\n\n        cargo_util::paths::write_atomic(&path, raw.as_bytes())"
+      }
+    ]
+  }
+]

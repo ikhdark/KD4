@@ -42,6 +42,7 @@ resolver = "1"
 
 [features]
 async-openai = ["dep:async-openai"]
+# Compatibility feature; the profiling executable must install its own allocator and profiler.
 dhat-heap = ["dep:dhat"]
 
 [lib]
@@ -59,9 +60,6 @@ default-features = false
 
 [dependencies.base64]
 version = "0.22.1"
-
-[dependencies.bstr]
-version = "1.13.1"
 
 [dependencies.dhat]
 version = "0.3.2"

@@ -87,9 +87,9 @@ impl MultiPattern {
 
     pub fn score(&self, haystack: &[Utf32String], matcher: &mut Matcher) -> Option<u32> {
         // TODO: wheight columns?
-        let mut score = 0;
+        let mut score = 0u32;
         for ((pattern, _), haystack) in self.cols.iter().zip(haystack) {
-            score += pattern.score(haystack.slice(..), matcher)?
+            score = score.saturating_add(pattern.score(haystack.slice(..), matcher)?);
         }
         Some(score)
     }

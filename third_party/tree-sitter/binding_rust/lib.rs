@@ -99,6 +99,9 @@ pub struct Tree(NonNull<ffi::TSTree>);
 /// A position in a multi-line text document, in terms of rows and columns.
 ///
 /// Rows and columns are zero-based.
+///
+/// The C interface uses 32-bit coordinates. Infallible conversions for FFI
+/// panic for larger values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Point {
     pub row: usize,
@@ -107,6 +110,9 @@ pub struct Point {
 
 /// A range of positions in a multi-line text document, both in terms of bytes
 /// and of rows and columns.
+///
+/// The C interface uses 32-bit coordinates. Infallible conversions for FFI
+/// panic for larger values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Range {
     pub start_byte: usize,
@@ -116,6 +122,9 @@ pub struct Range {
 }
 
 /// A summary of a change to a text document.
+///
+/// The C interface uses 32-bit coordinates. Infallible conversions for FFI
+/// panic for larger values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputEdit {
     pub start_byte: usize,
@@ -136,7 +145,7 @@ impl InputEdit {
     pub fn edit_point(&self, point: &mut Point, byte: &mut usize) {
         let edit = self.into();
         let mut ts_point = (*point).into();
-        let mut ts_byte = *byte as u32;
+        let mut ts_byte = u32::try_from(*byte).expect("Edit byte offset exceeds u32");
 
         unsafe {
             ffi::ts_point_edit(
@@ -212,6 +221,8 @@ impl QueryCursorState {
     }
 }
 
+/// Parsing options. Progress callbacks must not panic; return
+/// [`ControlFlow::Break`] to cancel parsing.
 #[derive(Default)]
 pub struct ParseOptions<'a> {
     pub progress_callback: Option<ParseProgressCallback<'a>>,
@@ -247,6 +258,8 @@ impl<'a> ParseOptions<'a> {
     }
 }
 
+/// Query options. Progress callbacks must not panic; return
+/// [`ControlFlow::Break`] to stop query execution.
 #[derive(Default)]
 pub struct QueryCursorOptions<'a> {
     pub progress_callback: Option<QueryProgressCallback<'a>>,
@@ -323,7 +336,7 @@ type QueryProgressCallback<'a> = &'a mut dyn FnMut(&QueryCursorState) -> Control
 
 pub trait Decode {
     /// A callback that decodes the next code point from the input slice. It should return the code
-    /// point, and how many bytes were decoded.
+    /// point, and how many bytes were decoded. This callback must not panic.
     fn decode(bytes: &[u8]) -> (i32, u32);
 }
 
@@ -610,11 +623,14 @@ impl Language {
     #[doc(alias = "ts_language_symbol_for_name")]
     #[must_use]
     pub fn id_for_node_kind(&self, kind: &str, named: bool) -> u16 {
+        let Ok(length) = u32::try_from(kind.len()) else {
+            return 0;
+        };
         unsafe {
             ffi::ts_language_symbol_for_name(
                 self.0,
                 kind.as_bytes().as_ptr().cast::<c_char>(),
-                kind.len() as u32,
+                length,
                 named,
             )
         }
@@ -673,11 +689,12 @@ impl Language {
     #[must_use]
     pub fn field_id_for_name(&self, field_name: impl AsRef<[u8]>) -> Option<FieldId> {
         let field_name = field_name.as_ref();
+        let length = u32::try_from(field_name.len()).ok()?;
         let id = unsafe {
             ffi::ts_language_field_id_for_name(
                 self.0,
                 field_name.as_ptr().cast::<c_char>(),
-                field_name.len() as u32,
+                length,
             )
         };
         FieldId::new(id)
@@ -816,6 +833,7 @@ impl Parser {
     ///
     /// To log through a callback that borrows non-`'static` data, see
     /// [`set_logger_unchecked`](Parser::set_logger_unchecked).
+    /// The callback must not panic.
     #[doc(alias = "ts_parser_set_logger")]
     pub fn set_logger(&mut self, logger: Option<Logger>) {
         // SAFETY: `Logger` is `Send + 'static`
@@ -921,11 +939,13 @@ impl Parser {
     ///   the new text using [`Tree::edit`].
     ///
     /// Returns a [`Tree`] if parsing succeeded, or `None` if:
-    ///  * The parser has not yet had a language assigned with [`Parser::set_language`]
+    ///  * The parser has not yet had a language assigned with [`Parser::set_language`].
+    ///  * The input exceeds the 32-bit byte offset limit.
     #[doc(alias = "ts_parser_parse")]
     pub fn parse(&mut self, text: impl AsRef<[u8]>, old_tree: Option<&Tree>) -> Option<Tree> {
         let bytes = text.as_ref();
         let len = bytes.len();
+        u32::try_from(len).ok()?;
         self.parse_with_options(
             &mut |i, _| {
                 if i < len {
@@ -940,6 +960,11 @@ impl Parser {
     }
 
     /// Parse text provided in chunks by a callback.
+    ///
+    /// Callbacks must not panic. An empty chunk means EOF; record input
+    /// errors in caller state and discard any resulting tree. If a chunk
+    /// would exceed the 32-bit byte offset limit, this returns `None` and
+    /// resets the parser.
     ///
     /// # Arguments:
     /// * `callback` A function that takes a byte offset and position and returns a slice of
@@ -956,7 +981,7 @@ impl Parser {
         old_tree: Option<&Tree>,
         options: Option<ParseOptions>,
     ) -> Option<Tree> {
-        type Payload<'a, F, T> = (&'a mut F, Option<T>);
+        type Payload<'a, F, T> = (&'a mut F, Option<T>, bool);
 
         // This C function is passed to Tree-sitter as the progress callback.
         unsafe extern "C" fn progress(state: *mut ffi::TSParseState) -> bool {
@@ -981,10 +1006,14 @@ impl Parser {
             bytes_read: *mut u32,
         ) -> *const c_char {
             unsafe {
-                let (callback, text) = payload.cast::<Payload<F, T>>().as_mut().unwrap();
+                let (callback, text, overflow) = payload.cast::<Payload<F, T>>().as_mut().unwrap();
+                if *overflow {
+                    *bytes_read = 0;
+                    return ptr::null();
+                }
                 *text = Some(callback(byte_offset as usize, position.into()));
                 let slice = text.as_ref().unwrap().as_ref();
-                *bytes_read = slice.len() as u32;
+                *bytes_read = parse_chunk_length(byte_offset, slice.len(), 1, overflow);
                 slice.as_ptr().cast::<c_char>()
             }
         }
@@ -1010,11 +1039,9 @@ impl Parser {
         };
 
         // A pointer to this payload is passed on every call to the `read` C function.
-        // The payload contains two things:
-        // 1. A reference to the rust `callback`.
-        // 2. The text that was returned from the previous call to `callback`. This allows the
-        //    callback to return owned values like vectors.
-        let mut payload: Payload<F, T> = (callback, None);
+        // Hold the callback and retain any owned chunk it returns. The flag
+        // distinguishes an oversized chunk from end of input.
+        let mut payload: Payload<F, T> = (callback, None, false);
 
         let c_input = ffi::TSInput {
             payload: ptr::addr_of_mut!(payload).cast::<c_void>(),
@@ -1024,19 +1051,21 @@ impl Parser {
         };
 
         let c_old_tree = old_tree.map_or(ptr::null_mut(), |t| t.0.as_ptr());
-        unsafe {
-            let c_new_tree = ffi::ts_parser_parse_with_options(
-                self.0.as_ptr(),
-                c_old_tree,
-                c_input,
-                parse_options,
-            );
-
-            NonNull::new(c_new_tree).map(Tree)
+        let c_new_tree = unsafe {
+            ffi::ts_parser_parse_with_options(self.0.as_ptr(), c_old_tree, c_input, parse_options)
+        };
+        let tree = NonNull::new(c_new_tree).map(Tree);
+        if payload.2 {
+            self.reset();
+            None
+        } else {
+            tree
         }
     }
 
     /// Parse a slice of UTF16 little-endian text.
+    ///
+    /// Returns `None` if the input exceeds the 32-bit byte offset limit.
     ///
     /// # Arguments:
     /// * `text` The UTF16-encoded text to parse.
@@ -1050,6 +1079,7 @@ impl Parser {
     ) -> Option<Tree> {
         let code_points = input.as_ref();
         let len = code_points.len();
+        u32::try_from(len).ok()?.checked_mul(2)?;
         self.parse_utf16_le_with_options(
             &mut |i, _| {
                 if i < len {
@@ -1064,6 +1094,11 @@ impl Parser {
     }
 
     /// Parse UTF16 little-endian text provided in chunks by a callback.
+    ///
+    /// Callbacks must not panic. An empty chunk means EOF; record input
+    /// errors in caller state and discard any resulting tree. If a chunk
+    /// would exceed the 32-bit byte offset limit, this returns `None` and
+    /// resets the parser.
     ///
     /// # Arguments:
     /// * `callback` A function that takes a code point offset and position and returns a slice of
@@ -1080,7 +1115,7 @@ impl Parser {
         old_tree: Option<&Tree>,
         options: Option<ParseOptions>,
     ) -> Option<Tree> {
-        type Payload<'a, F, T> = (&'a mut F, Option<T>);
+        type Payload<'a, F, T> = (&'a mut F, Option<T>, bool);
 
         unsafe extern "C" fn progress(state: *mut ffi::TSParseState) -> bool {
             unsafe {
@@ -1104,7 +1139,11 @@ impl Parser {
             bytes_read: *mut u32,
         ) -> *const c_char {
             unsafe {
-                let (callback, text) = payload.cast::<Payload<F, T>>().as_mut().unwrap();
+                let (callback, text, overflow) = payload.cast::<Payload<F, T>>().as_mut().unwrap();
+                if *overflow {
+                    *bytes_read = 0;
+                    return ptr::null();
+                }
                 *text = Some(callback(
                     (byte_offset / 2) as usize,
                     Point {
@@ -1113,7 +1152,7 @@ impl Parser {
                     },
                 ));
                 let slice = text.as_ref().unwrap().as_ref();
-                *bytes_read = slice.len() as u32 * 2;
+                *bytes_read = parse_chunk_length(byte_offset, slice.len(), 2, overflow);
                 slice.as_ptr().cast::<c_char>()
             }
         }
@@ -1139,11 +1178,9 @@ impl Parser {
         };
 
         // A pointer to this payload is passed on every call to the `read` C function.
-        // The payload contains two things:
-        // 1. A reference to the rust `callback`.
-        // 2. The text that was returned from the previous call to `callback`. This allows the
-        //    callback to return owned values like vectors.
-        let mut payload: Payload<F, T> = (callback, None);
+        // Hold the callback and retain any owned chunk it returns. The flag
+        // distinguishes an oversized chunk from end of input.
+        let mut payload: Payload<F, T> = (callback, None, false);
 
         let c_input = ffi::TSInput {
             payload: core::ptr::addr_of_mut!(payload).cast::<c_void>(),
@@ -1153,19 +1190,21 @@ impl Parser {
         };
 
         let c_old_tree = old_tree.map_or(ptr::null_mut(), |t| t.0.as_ptr());
-        unsafe {
-            let c_new_tree = ffi::ts_parser_parse_with_options(
-                self.0.as_ptr(),
-                c_old_tree,
-                c_input,
-                parse_options,
-            );
-
-            NonNull::new(c_new_tree).map(Tree)
+        let c_new_tree = unsafe {
+            ffi::ts_parser_parse_with_options(self.0.as_ptr(), c_old_tree, c_input, parse_options)
+        };
+        let tree = NonNull::new(c_new_tree).map(Tree);
+        if payload.2 {
+            self.reset();
+            None
+        } else {
+            tree
         }
     }
 
     /// Parse a slice of UTF16 big-endian text.
+    ///
+    /// Returns `None` if the input exceeds the 32-bit byte offset limit.
     ///
     /// # Arguments:
     /// * `text` The UTF16-encoded text to parse.
@@ -1179,6 +1218,7 @@ impl Parser {
     ) -> Option<Tree> {
         let code_points = input.as_ref();
         let len = code_points.len();
+        u32::try_from(len).ok()?.checked_mul(2)?;
         self.parse_utf16_be_with_options(
             &mut |i, _| if i < len { &code_points[i..] } else { &[] },
             old_tree,
@@ -1187,6 +1227,11 @@ impl Parser {
     }
 
     /// Parse UTF16 big-endian text provided in chunks by a callback.
+    ///
+    /// Callbacks must not panic. An empty chunk means EOF; record input
+    /// errors in caller state and discard any resulting tree. If a chunk
+    /// would exceed the 32-bit byte offset limit, this returns `None` and
+    /// resets the parser.
     ///
     /// # Arguments:
     /// * `callback` A function that takes a code point offset and position and returns a slice of
@@ -1203,7 +1248,7 @@ impl Parser {
         old_tree: Option<&Tree>,
         options: Option<ParseOptions>,
     ) -> Option<Tree> {
-        type Payload<'a, F, T> = (&'a mut F, Option<T>);
+        type Payload<'a, F, T> = (&'a mut F, Option<T>, bool);
 
         // This C function is passed to Tree-sitter as the progress callback.
         unsafe extern "C" fn progress(state: *mut ffi::TSParseState) -> bool {
@@ -1228,7 +1273,11 @@ impl Parser {
             bytes_read: *mut u32,
         ) -> *const c_char {
             unsafe {
-                let (callback, text) = payload.cast::<Payload<F, T>>().as_mut().unwrap();
+                let (callback, text, overflow) = payload.cast::<Payload<F, T>>().as_mut().unwrap();
+                if *overflow {
+                    *bytes_read = 0;
+                    return ptr::null();
+                }
                 *text = Some(callback(
                     (byte_offset / 2) as usize,
                     Point {
@@ -1237,7 +1286,7 @@ impl Parser {
                     },
                 ));
                 let slice = text.as_ref().unwrap().as_ref();
-                *bytes_read = slice.len() as u32 * 2;
+                *bytes_read = parse_chunk_length(byte_offset, slice.len(), 2, overflow);
                 slice.as_ptr().cast::<c_char>()
             }
         }
@@ -1263,11 +1312,9 @@ impl Parser {
         };
 
         // A pointer to this payload is passed on every call to the `read` C function.
-        // The payload contains two things:
-        // 1. A reference to the rust `callback`.
-        // 2. The text that was returned from the previous call to `callback`. This allows the
-        //    callback to return owned values like vectors.
-        let mut payload: Payload<F, T> = (callback, None);
+        // Hold the callback and retain any owned chunk it returns. The flag
+        // distinguishes an oversized chunk from end of input.
+        let mut payload: Payload<F, T> = (callback, None, false);
 
         let c_input = ffi::TSInput {
             payload: core::ptr::addr_of_mut!(payload).cast::<c_void>(),
@@ -1277,20 +1324,25 @@ impl Parser {
         };
 
         let c_old_tree = old_tree.map_or(ptr::null_mut(), |t| t.0.as_ptr());
-        unsafe {
-            let c_new_tree = ffi::ts_parser_parse_with_options(
-                self.0.as_ptr(),
-                c_old_tree,
-                c_input,
-                parse_options,
-            );
-
-            NonNull::new(c_new_tree).map(Tree)
+        let c_new_tree = unsafe {
+            ffi::ts_parser_parse_with_options(self.0.as_ptr(), c_old_tree, c_input, parse_options)
+        };
+        let tree = NonNull::new(c_new_tree).map(Tree);
+        if payload.2 {
+            self.reset();
+            None
+        } else {
+            tree
         }
     }
 
     /// Parse text provided in chunks by a callback using a custom encoding.
     /// This is useful for parsing text in encodings that are not UTF-8 or UTF-16.
+    ///
+    /// Callbacks must not panic. An empty chunk means EOF; record input
+    /// errors in caller state and discard any resulting tree. If a chunk
+    /// would exceed the 32-bit byte offset limit, this returns `None` and
+    /// resets the parser.
     ///
     /// # Arguments:
     /// * `callback` A function that takes a byte offset and position and returns a slice of text
@@ -1311,7 +1363,7 @@ impl Parser {
         old_tree: Option<&Tree>,
         options: Option<ParseOptions>,
     ) -> Option<Tree> {
-        type Payload<'a, F, T> = (&'a mut F, Option<T>);
+        type Payload<'a, F, T> = (&'a mut F, Option<T>, bool);
 
         unsafe extern "C" fn progress(state: *mut ffi::TSParseState) -> bool {
             unsafe {
@@ -1350,10 +1402,14 @@ impl Parser {
             bytes_read: *mut u32,
         ) -> *const c_char {
             unsafe {
-                let (callback, text) = payload.cast::<Payload<F, T>>().as_mut().unwrap();
+                let (callback, text, overflow) = payload.cast::<Payload<F, T>>().as_mut().unwrap();
+                if *overflow {
+                    *bytes_read = 0;
+                    return ptr::null();
+                }
                 *text = Some(callback(byte_offset as usize, position.into()));
                 let slice = text.as_ref().unwrap().as_ref();
-                *bytes_read = slice.len() as u32;
+                *bytes_read = parse_chunk_length(byte_offset, slice.len(), 1, overflow);
                 slice.as_ptr().cast::<c_char>()
             }
         }
@@ -1379,11 +1435,9 @@ impl Parser {
         };
 
         // A pointer to this payload is passed on every call to the `read` C function.
-        // The payload contains two things:
-        // 1. A reference to the rust `callback`.
-        // 2. The text that was returned from the previous call to `callback`. This allows the
-        //    callback to return owned values like vectors.
-        let mut payload: Payload<F, T> = (callback, None);
+        // Hold the callback and retain any owned chunk it returns. The flag
+        // distinguishes an oversized chunk from end of input.
+        let mut payload: Payload<F, T> = (callback, None, false);
 
         let c_input = ffi::TSInput {
             payload: core::ptr::addr_of_mut!(payload).cast::<c_void>(),
@@ -1394,15 +1448,15 @@ impl Parser {
         };
 
         let c_old_tree = old_tree.map_or(ptr::null_mut(), |t| t.0.as_ptr());
-        unsafe {
-            let c_new_tree = ffi::ts_parser_parse_with_options(
-                self.0.as_ptr(),
-                c_old_tree,
-                c_input,
-                parse_options,
-            );
-
-            NonNull::new(c_new_tree).map(Tree)
+        let c_new_tree = unsafe {
+            ffi::ts_parser_parse_with_options(self.0.as_ptr(), c_old_tree, c_input, parse_options)
+        };
+        let tree = NonNull::new(c_new_tree).map(Tree);
+        if payload.2 {
+            self.reset();
+            None
+        } else {
+            tree
         }
     }
 
@@ -1432,16 +1486,23 @@ impl Parser {
     ///     ranges[i].end_byte <= ranges[i + 1].start_byte
     /// ```
     /// If this requirement is not satisfied, method will return
-    /// [`IncludedRangesError`] error with an offset in the passed ranges
-    /// slice pointing to a first incorrect range.
+    /// [`IncludedRangesError`] error with an index in the passed ranges
+    /// slice pointing to the first incorrect range. A range with a bound
+    /// outside the 32-bit coordinate domain is also rejected.
     #[doc(alias = "ts_parser_set_included_ranges")]
     pub fn set_included_ranges(&mut self, ranges: &[Range]) -> Result<(), IncludedRangesError> {
-        let ts_ranges = ranges.iter().copied().map(Into::into).collect::<Vec<_>>();
+        let count =
+            u32::try_from(ranges.len()).map_err(|_| IncludedRangesError(u32::MAX as usize))?;
+        let ts_ranges = ranges
+            .iter()
+            .enumerate()
+            .map(|(i, range)| range.to_raw_checked().ok_or(IncludedRangesError(i)))
+            .collect::<Result<Vec<_>, _>>()?;
         let result = unsafe {
             ffi::ts_parser_set_included_ranges(
                 self.0.as_ptr(),
                 ts_ranges.as_ptr(),
-                ts_ranges.len() as u32,
+                count,
             )
         };
 
@@ -1473,6 +1534,20 @@ impl Parser {
     }
 }
 
+fn parse_chunk_length(offset: u32, len: usize, element_bytes: u32, overflow: &mut bool) -> u32 {
+    match u32::try_from(len)
+        .ok()
+        .and_then(|len| len.checked_mul(element_bytes))
+    {
+        Some(bytes) if bytes <= u32::MAX - offset => bytes,
+        // Report EOF to C but discard any resulting truncated tree in Rust.
+        _ => {
+            *overflow = true;
+            0
+        }
+    }
+}
+
 impl Drop for Parser {
     fn drop(&mut self) {
         #[cfg(feature = "std")]
@@ -1485,9 +1560,9 @@ impl Drop for Parser {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "std"))]
 unsafe extern "C" {
-    fn _open_osfhandle(osfhandle: isize, flags: core::ffi::c_int) -> core::ffi::c_int;
+    fn _close(fd: core::ffi::c_int) -> core::ffi::c_int;
 }
 
 impl Tree {
@@ -1506,7 +1581,7 @@ impl Tree {
         Node::new(unsafe {
             ffi::ts_tree_root_node_with_offset(
                 self.0.as_ptr(),
-                offset_bytes as u32,
+                u32::try_from(offset_bytes).expect("Root byte offset exceeds u32"),
                 offset_extent.into(),
             )
         })
@@ -1602,9 +1677,14 @@ impl Tree {
 
         #[cfg(windows)]
         {
-            let handle = file.as_raw_handle();
-            let fd = unsafe { _open_osfhandle(handle as isize, 0) };
-            unsafe { ffi::ts_tree_print_dot_graph(self.0.as_ptr(), fd) }
+            let fd = unsafe { ffi::_ts_dup(file.as_raw_handle()) };
+            if fd >= 0 {
+                // The tree function borrows the descriptor; only this wrapper closes it.
+                unsafe {
+                    ffi::ts_tree_print_dot_graph(self.0.as_ptr(), fd);
+                    _close(fd);
+                }
+            }
         }
     }
 }
@@ -1866,11 +1946,12 @@ impl<'tree> Node<'tree> {
     #[must_use]
     pub fn child_by_field_name(&self, field_name: impl AsRef<[u8]>) -> Option<Self> {
         let field_name = field_name.as_ref();
+        let length = u32::try_from(field_name.len()).ok()?;
         Self::new(unsafe {
             ffi::ts_node_child_by_field_name(
                 self.0,
                 field_name.as_ptr().cast::<c_char>(),
-                field_name.len() as u32,
+                length,
             )
         })
     }
@@ -2056,14 +2137,16 @@ impl<'tree> Node<'tree> {
     #[doc(alias = "ts_node_first_child_for_byte")]
     #[must_use]
     pub fn first_child_for_byte(&self, byte: usize) -> Option<Self> {
-        Self::new(unsafe { ffi::ts_node_first_child_for_byte(self.0, byte as u32) })
+        let byte = u32::try_from(byte).ok()?;
+        Self::new(unsafe { ffi::ts_node_first_child_for_byte(self.0, byte) })
     }
 
     /// Get this node's first named child that contains or starts after the given byte offset.
     #[doc(alias = "ts_node_first_named_child_for_point")]
     #[must_use]
     pub fn first_named_child_for_byte(&self, byte: usize) -> Option<Self> {
-        Self::new(unsafe { ffi::ts_node_first_named_child_for_byte(self.0, byte as u32) })
+        let byte = u32::try_from(byte).ok()?;
+        Self::new(unsafe { ffi::ts_node_first_named_child_for_byte(self.0, byte) })
     }
 
     /// Get the node's number of descendants, including one for the node itself.
@@ -2077,36 +2160,36 @@ impl<'tree> Node<'tree> {
     #[doc(alias = "ts_node_descendant_for_byte_range")]
     #[must_use]
     pub fn descendant_for_byte_range(&self, start: usize, end: usize) -> Option<Self> {
-        Self::new(unsafe {
-            ffi::ts_node_descendant_for_byte_range(self.0, start as u32, end as u32)
-        })
+        let start = u32::try_from(start).ok()?;
+        let end = u32::try_from(end).ok()?;
+        Self::new(unsafe { ffi::ts_node_descendant_for_byte_range(self.0, start, end) })
     }
 
     /// Get the smallest named node within this node that spans the given byte range.
     #[doc(alias = "ts_node_named_descendant_for_byte_range")]
     #[must_use]
     pub fn named_descendant_for_byte_range(&self, start: usize, end: usize) -> Option<Self> {
-        Self::new(unsafe {
-            ffi::ts_node_named_descendant_for_byte_range(self.0, start as u32, end as u32)
-        })
+        let start = u32::try_from(start).ok()?;
+        let end = u32::try_from(end).ok()?;
+        Self::new(unsafe { ffi::ts_node_named_descendant_for_byte_range(self.0, start, end) })
     }
 
     /// Get the smallest node within this node that spans the given point range.
     #[doc(alias = "ts_node_descendant_for_point_range")]
     #[must_use]
     pub fn descendant_for_point_range(&self, start: Point, end: Point) -> Option<Self> {
-        Self::new(unsafe {
-            ffi::ts_node_descendant_for_point_range(self.0, start.into(), end.into())
-        })
+        let start = start.to_raw_checked()?;
+        let end = end.to_raw_checked()?;
+        Self::new(unsafe { ffi::ts_node_descendant_for_point_range(self.0, start, end) })
     }
 
     /// Get the smallest named node within this node that spans the given point range.
     #[doc(alias = "ts_node_named_descendant_for_point_range")]
     #[must_use]
     pub fn named_descendant_for_point_range(&self, start: Point, end: Point) -> Option<Self> {
-        Self::new(unsafe {
-            ffi::ts_node_named_descendant_for_point_range(self.0, start.into(), end.into())
-        })
+        let start = start.to_raw_checked()?;
+        let end = end.to_raw_checked()?;
+        Self::new(unsafe { ffi::ts_node_named_descendant_for_point_range(self.0, start, end) })
     }
 
     /// Get an S-expression representing the node.
@@ -2165,11 +2248,8 @@ impl Eq for Node<'_> {}
 
 impl hash::Hash for Node<'_> {
     fn hash<H: hash::Hasher>(&self, state: &mut H) {
+        // Keep the hash aligned with the id-only equality above.
         self.0.id.hash(state);
-        self.0.context[0].hash(state);
-        self.0.context[1].hash(state);
-        self.0.context[2].hash(state);
-        self.0.context[3].hash(state);
     }
 }
 
@@ -2297,7 +2377,8 @@ impl<'tree> TreeCursor<'tree> {
     /// zero represents the original node itself.
     #[doc(alias = "ts_tree_cursor_goto_descendant")]
     pub fn goto_descendant(&mut self, descendant_index: usize) {
-        unsafe { ffi::ts_tree_cursor_goto_descendant(&raw mut self.0, descendant_index as u32) }
+        let index = u32::try_from(descendant_index).expect("Descendant index exceeds u32");
+        unsafe { ffi::ts_tree_cursor_goto_descendant(&raw mut self.0, index) }
     }
 
     /// Move this cursor to the previous sibling of its current node.
@@ -2323,8 +2404,8 @@ impl<'tree> TreeCursor<'tree> {
     /// `None` if no such child was found.
     #[doc(alias = "ts_tree_cursor_goto_first_child_for_byte")]
     pub fn goto_first_child_for_byte(&mut self, index: usize) -> Option<usize> {
-        let result =
-            unsafe { ffi::ts_tree_cursor_goto_first_child_for_byte(&raw mut self.0, index as u32) };
+        let index = u32::try_from(index).ok()?;
+        let result = unsafe { ffi::ts_tree_cursor_goto_first_child_for_byte(&raw mut self.0, index) };
         result.try_into().ok()
     }
 
@@ -2335,9 +2416,8 @@ impl<'tree> TreeCursor<'tree> {
     /// `None` if no such child was found.
     #[doc(alias = "ts_tree_cursor_goto_first_child_for_point")]
     pub fn goto_first_child_for_point(&mut self, point: Point) -> Option<usize> {
-        let result = unsafe {
-            ffi::ts_tree_cursor_goto_first_child_for_point(&raw mut self.0, point.into())
-        };
+        let point = point.to_raw_checked()?;
+        let result = unsafe { ffi::ts_tree_cursor_goto_first_child_for_point(&raw mut self.0, point) };
         result.try_into().ok()
     }
 
@@ -2501,13 +2581,20 @@ impl Query {
         let mut error_offset = 0u32;
         let mut error_type: ffi::TSQueryError = 0;
         let bytes = source.as_bytes();
+        let length = u32::try_from(bytes.len()).map_err(|_| QueryError {
+            row: 0,
+            column: 0,
+            offset: 0,
+            message: "Query source exceeds the supported byte length".to_string(),
+            kind: QueryErrorKind::Syntax,
+        })?;
 
         // Compile the query.
         let ptr = unsafe {
             ffi::ts_query_new(
                 language.0,
                 bytes.as_ptr().cast::<c_char>(),
-                bytes.len() as u32,
+                length,
                 core::ptr::addr_of_mut!(error_offset),
                 core::ptr::addr_of_mut!(error_type),
             )
@@ -2532,10 +2619,17 @@ impl Query {
         let mut line_start = 0;
         let mut row = 0;
         let mut line_containing_error = None;
-        for line in source.lines() {
-            let line_end = line_start + line.len() + 1;
-            if line_end > offset {
-                line_containing_error = Some(line);
+        for line in source.split_inclusive('\n') {
+            let line_end = line_start + line.len();
+            let has_newline = line.ends_with('\n');
+            if offset < line_end || (offset == line_end && !has_newline) {
+                let display_line = if has_newline {
+                    let line = &line[..line.len() - 1];
+                    line.strip_suffix('\r').unwrap_or(line)
+                } else {
+                    line
+                };
+                line_containing_error = Some(display_line);
                 break;
             }
             line_start = line_end;
@@ -2567,7 +2661,7 @@ impl Query {
                     })
                     .unwrap_or(suffix.len());
                 (
-                    format!("\"{}\"", suffix.split_at(end_offset).0),
+                    format!("\"{}\"", query_error_name(&suffix[..end_offset])),
                     match error_type {
                         ffi::TSQueryErrorNodeType => QueryErrorKind::NodeType,
                         ffi::TSQueryErrorField => QueryErrorKind::Field,
@@ -2581,7 +2675,7 @@ impl Query {
             _ => (
                 line_containing_error.map_or_else(
                     || "Unexpected EOF".to_string(),
-                    |line| line.to_string() + "\n" + &" ".repeat(offset - line_start) + "^",
+                    |line| query_error_excerpt(line, column),
                 ),
                 match error_type {
                     ffi::TSQueryErrorStructure => QueryErrorKind::Structure,
@@ -2701,7 +2795,7 @@ impl Query {
                         row,
                         format!(
                             "Expected predicate to start with a function name. Got @{}.",
-                            capture_names[p[0].value_id as usize],
+                            query_error_name(capture_names[p[0].value_id as usize]),
                         ),
                     ));
                 }
@@ -2724,7 +2818,7 @@ impl Query {
                                 row,
                                 format!(
                                     "First argument to #eq? predicate must be a capture name. Got literal \"{}\".",
-                                    string_values[p[1].value_id as usize],
+                                    query_error_name(string_values[p[1].value_id as usize]),
                                 ),
                             ));
                         }
@@ -2767,7 +2861,7 @@ impl Query {
                                 row,
                                 format!(
                                     "First argument to #match? predicate must be a capture name. Got literal \"{}\".",
-                                    string_values[p[1].value_id as usize],
+                                    query_error_name(string_values[p[1].value_id as usize]),
                                 ),
                             ));
                         }
@@ -2776,7 +2870,7 @@ impl Query {
                                 row,
                                 format!(
                                     "Second argument to #match? predicate must be a literal. Got capture @{}.",
-                                    capture_names[p[2].value_id as usize],
+                                    query_error_name(capture_names[p[2].value_id as usize]),
                                 ),
                             ));
                         }
@@ -2792,7 +2886,10 @@ impl Query {
                         text_predicates.push(TextPredicateCapture::MatchString(
                             p[1].value_id,
                             regex::bytes::Regex::new(regex).map_err(|_| {
-                                predicate_error(row, format!("Invalid regex '{regex}'"))
+                                predicate_error(
+                                    row,
+                                    format!("Invalid regex '{}'", query_error_name(regex)),
+                                )
                             })?,
                             is_positive,
                             match_all,
@@ -2833,7 +2930,7 @@ impl Query {
                                 row,
                                 format!(
                                     "First argument to #any-of? predicate must be a capture name. Got literal \"{}\".",
-                                    string_values[p[1].value_id as usize],
+                                    query_error_name(string_values[p[1].value_id as usize]),
                                 ),
                             ));
                         }
@@ -2846,7 +2943,7 @@ impl Query {
                                     row,
                                     format!(
                                         "Arguments to #any-of? predicate must be literals. Got capture @{}.",
-                                        capture_names[arg.value_id as usize],
+                                        query_error_name(capture_names[arg.value_id as usize]),
                                     ),
                                 ));
                             }
@@ -2963,6 +3060,7 @@ impl Query {
     /// Get the properties that are checked for the given pattern index.
     ///
     /// This includes predicates with the operators `is?` and `is-not?`.
+    /// Query iteration does not evaluate these; the caller must handle them.
     #[must_use]
     pub const fn property_predicates(&self, index: usize) -> &[(QueryProperty, bool)] {
         &self.property_predicates[index]
@@ -2983,6 +3081,10 @@ impl Query {
     /// * `eq?` and `not-eq?`
     /// * `is?` and `is-not?`
     /// * `set!`
+    ///
+    /// Query iteration does not evaluate custom predicates. Consumers using
+    /// them for filtering should reject unsupported operators and evaluate
+    /// supported ones before accepting a match.
     #[must_use]
     pub const fn general_predicates(&self, index: usize) -> &[QueryPredicate] {
         &self.general_predicates[index]
@@ -2992,8 +3094,41 @@ impl Query {
     ///
     /// This prevents the capture from being returned in matches, and also
     /// avoids any resource usage associated with recording the capture.
+    ///
+    /// Panics if a built-in text predicate references the capture, including
+    /// predicates of disabled patterns. Use [`Query::try_disable_capture`]
+    /// to report rejection without panicking.
     #[doc(alias = "ts_query_disable_capture")]
     pub fn disable_capture(&mut self, name: &str) {
+        assert!(
+            self.try_disable_capture(name),
+            "Cannot disable capture @{name} because a text predicate references it"
+        );
+    }
+
+    /// Disable an unused capture without changing text predicate results.
+    ///
+    /// Returns false and leaves the query unchanged if any built-in text
+    /// predicate references the capture. An unknown name is a no-op.
+    #[must_use]
+    pub fn try_disable_capture(&mut self, name: &str) -> bool {
+        let Some(index) = self.capture_index_for_name(name) else {
+            return true;
+        };
+        let used = self
+            .text_predicates
+            .iter()
+            .flat_map(|predicates| predicates.iter())
+            .any(|predicate| match predicate {
+                TextPredicateCapture::EqCapture(a, b, ..) => *a == index || *b == index,
+                TextPredicateCapture::EqString(a, ..)
+                | TextPredicateCapture::MatchString(a, ..)
+                | TextPredicateCapture::AnyString(a, ..) => *a == index,
+            });
+        if used {
+            return false;
+        }
+        // The name matches a capture read from the C query, so its size fits u32.
         unsafe {
             ffi::ts_query_disable_capture(
                 self.ptr.as_ptr(),
@@ -3001,6 +3136,7 @@ impl Query {
                 name.len() as u32,
             );
         }
+        true
     }
 
     /// Disable a certain pattern within a query.
@@ -3009,7 +3145,9 @@ impl Query {
     /// usage associated with the pattern.
     #[doc(alias = "ts_query_disable_pattern")]
     pub fn disable_pattern(&mut self, index: usize) {
-        unsafe { ffi::ts_query_disable_pattern(self.ptr.as_ptr(), index as u32) }
+        if let Ok(index) = u32::try_from(index) {
+            unsafe { ffi::ts_query_disable_pattern(self.ptr.as_ptr(), index) }
+        }
     }
 
     /// Create a deep copy of this query.
@@ -3033,14 +3171,22 @@ impl Query {
     #[doc(alias = "ts_query_is_pattern_rooted")]
     #[must_use]
     pub fn is_pattern_rooted(&self, index: usize) -> bool {
-        unsafe { ffi::ts_query_is_pattern_rooted(self.ptr.as_ptr(), index as u32) }
+        if let Ok(index) = u32::try_from(index) {
+            unsafe { ffi::ts_query_is_pattern_rooted(self.ptr.as_ptr(), index) }
+        } else {
+            false
+        }
     }
 
     /// Check if a given pattern within a query has a single root node.
     #[doc(alias = "ts_query_is_pattern_non_local")]
     #[must_use]
     pub fn is_pattern_non_local(&self, index: usize) -> bool {
-        unsafe { ffi::ts_query_is_pattern_non_local(self.ptr.as_ptr(), index as u32) }
+        if let Ok(index) = u32::try_from(index) {
+            unsafe { ffi::ts_query_is_pattern_non_local(self.ptr.as_ptr(), index) }
+        } else {
+            false
+        }
     }
 
     /// Check if a given step in a query is 'definite'.
@@ -3050,8 +3196,10 @@ impl Query {
     #[doc(alias = "ts_query_is_pattern_guaranteed_at_step")]
     #[must_use]
     pub fn is_pattern_guaranteed_at_step(&self, byte_offset: usize) -> bool {
-        unsafe {
-            ffi::ts_query_is_pattern_guaranteed_at_step(self.ptr.as_ptr(), byte_offset as u32)
+        if let Ok(byte_offset) = u32::try_from(byte_offset) {
+            unsafe { ffi::ts_query_is_pattern_guaranteed_at_step(self.ptr.as_ptr(), byte_offset) }
+        } else {
+            false
         }
     }
 
@@ -3083,7 +3231,7 @@ impl Query {
                         row,
                         format!(
                             "Invalid arguments to {function_name} predicate. Unexpected second capture name @{}",
-                            capture_names[arg.value_id as usize]
+                            query_error_name(capture_names[arg.value_id as usize])
                         ),
                     ));
                 }
@@ -3097,7 +3245,7 @@ impl Query {
                     row,
                     format!(
                         "Invalid arguments to {function_name} predicate. Unexpected third argument @{}",
-                        string_values[arg.value_id as usize]
+                        query_error_name(string_values[arg.value_id as usize])
                     ),
                 ));
             }
@@ -3149,8 +3297,9 @@ impl QueryCursor {
         }
     }
 
-    /// Check if, on its last execution, this cursor exceeded its maximum number
-    /// of in-progress matches.
+    /// Check whether the last execution hit the pending capture-list limit or
+    /// dropped a match that could not fit in the native capture count.
+    /// In either case, results may be incomplete.
     #[doc(alias = "ts_query_cursor_did_exceed_match_limit")]
     #[must_use]
     pub fn did_exceed_match_limit(&self) -> bool {
@@ -3351,30 +3500,66 @@ impl QueryCursor {
 
     /// Set the range in which the query will be executed, in terms of byte
     /// offsets.
+    ///
+    /// Panics if either bound is out of range or the bounds are reversed.
+    /// An end of `0` means unbounded, not empty.
+    /// Use [`Self::try_set_byte_range`] for checked, explicit bounds.
     #[doc(alias = "ts_query_cursor_set_byte_range")]
     pub fn set_byte_range(&mut self, range: ops::Range<usize>) -> &mut Self {
-        unsafe {
-            ffi::ts_query_cursor_set_byte_range(
-                self.ptr.as_ptr(),
-                range.start as u32,
-                range.end as u32,
-            );
-        }
+        let end = (range.end != 0).then_some(range.end);
+        let ok = query_byte_bounds(range.start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_byte_range(self.ptr.as_ptr(), start, end)
+            });
+        assert!(ok, "Invalid query byte range: {range:?}");
         self
+    }
+
+    /// Set an intersecting byte range. `None` means an unbounded end.
+    ///
+    /// Returns false without changing the range if the bounds are out of
+    /// range, reversed, or empty. Skip iteration for an empty scope.
+    #[must_use]
+    pub fn try_set_byte_range(&mut self, start: usize, end: Option<usize>) -> bool {
+        if end.is_some_and(|end| end <= start) {
+            return false;
+        }
+        query_byte_bounds(start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_byte_range(self.ptr.as_ptr(), start, end)
+            })
     }
 
     /// Set the range in which the query will be executed, in terms of rows and
     /// columns.
+    ///
+    /// Panics if either bound is out of range or the bounds are reversed.
+    /// An end of `(0, 0)` means unbounded, not empty.
+    /// Use [`Self::try_set_point_range`] for checked, explicit bounds.
     #[doc(alias = "ts_query_cursor_set_point_range")]
     pub fn set_point_range(&mut self, range: ops::Range<Point>) -> &mut Self {
-        unsafe {
-            ffi::ts_query_cursor_set_point_range(
-                self.ptr.as_ptr(),
-                range.start.into(),
-                range.end.into(),
-            );
-        }
+        let end = (range.end != Point::default()).then_some(range.end);
+        let ok = query_point_bounds(range.start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_point_range(self.ptr.as_ptr(), start, end)
+            });
+        assert!(ok, "Invalid query point range: {range:?}");
         self
+    }
+
+    /// Set an intersecting point range. `None` means an unbounded end.
+    ///
+    /// Returns false without changing the range if the bounds are out of
+    /// range, reversed, or empty. Skip iteration for an empty scope.
+    #[must_use]
+    pub fn try_set_point_range(&mut self, start: Point, end: Option<Point>) -> bool {
+        if end.is_some_and(|end| end <= start) {
+            return false;
+        }
+        query_point_bounds(start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_point_range(self.ptr.as_ptr(), start, end)
+            })
     }
 
     /// Set the byte range within which all matches must be fully contained.
@@ -3384,16 +3569,34 @@ impl QueryCursor {
     /// matches where _all_ nodes are _fully_ contained within the given range. Both functions
     /// can be used together, e.g. to search for any matches that intersect line 5000, as
     /// long as they are fully contained within lines 4500-5500
+    ///
+    /// Panics if either bound is out of range or the bounds are reversed.
+    /// An end of `0` means unbounded, not empty.
+    /// Use [`Self::try_set_containing_byte_range`] for checked, explicit bounds.
     #[doc(alias = "ts_query_cursor_set_containing_byte_range")]
     pub fn set_containing_byte_range(&mut self, range: ops::Range<usize>) -> &mut Self {
-        unsafe {
-            ffi::ts_query_cursor_set_containing_byte_range(
-                self.ptr.as_ptr(),
-                range.start as u32,
-                range.end as u32,
-            );
-        }
+        let end = (range.end != 0).then_some(range.end);
+        let ok = query_byte_bounds(range.start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_containing_byte_range(self.ptr.as_ptr(), start, end)
+            });
+        assert!(ok, "Invalid query byte range: {range:?}");
         self
+    }
+
+    /// Set a containing byte range. `None` means an unbounded end.
+    ///
+    /// Returns false without changing the range if the bounds are out of
+    /// range, reversed, or empty. Skip iteration for an empty scope.
+    #[must_use]
+    pub fn try_set_containing_byte_range(&mut self, start: usize, end: Option<usize>) -> bool {
+        if end.is_some_and(|end| end <= start) {
+            return false;
+        }
+        query_byte_bounds(start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_containing_byte_range(self.ptr.as_ptr(), start, end)
+            })
     }
 
     /// Set the point range within which all matches must be fully contained.
@@ -3403,16 +3606,34 @@ impl QueryCursor {
     /// matches where _all_ nodes are _fully_ contained within the given range. Both functions
     /// can be used together, e.g. to search for any matches that intersect line 5000, as
     /// long as they are fully contained within lines 4500-5500
+    ///
+    /// Panics if either bound is out of range or the bounds are reversed.
+    /// An end of `(0, 0)` means unbounded, not empty.
+    /// Use [`Self::try_set_containing_point_range`] for checked, explicit bounds.
     #[doc(alias = "ts_query_cursor_set_containing_point_range")]
     pub fn set_containing_point_range(&mut self, range: ops::Range<Point>) -> &mut Self {
-        unsafe {
-            ffi::ts_query_cursor_set_containing_point_range(
-                self.ptr.as_ptr(),
-                range.start.into(),
-                range.end.into(),
-            );
-        }
+        let end = (range.end != Point::default()).then_some(range.end);
+        let ok = query_point_bounds(range.start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_containing_point_range(self.ptr.as_ptr(), start, end)
+            });
+        assert!(ok, "Invalid query point range: {range:?}");
         self
+    }
+
+    /// Set a containing point range. `None` means an unbounded end.
+    ///
+    /// Returns false without changing the range if the bounds are out of
+    /// range, reversed, or empty. Skip iteration for an empty scope.
+    #[must_use]
+    pub fn try_set_containing_point_range(&mut self, start: Point, end: Option<Point>) -> bool {
+        if end.is_some_and(|end| end <= start) {
+            return false;
+        }
+        query_point_bounds(start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_containing_point_range(self.ptr.as_ptr(), start, end)
+            })
     }
 
     /// Set the maximum start depth for a query cursor.
@@ -3546,7 +3767,9 @@ impl<'tree> QueryMatch<'_, 'tree> {
                             return true;
                         }
                     }
-                    nodes_1.next().is_none() && nodes_2.next().is_none()
+                    // Exhaustion succeeds only for universal predicates, and
+                    // only when both capture streams have the same length.
+                    *match_all_nodes && nodes_1.next().is_none() && nodes_2.next().is_none()
                 }
                 TextPredicateCapture::EqString(i, s, is_positive, match_all_nodes) => {
                     let nodes = self.nodes_for_capture_index(*i);
@@ -3561,7 +3784,7 @@ impl<'tree> QueryMatch<'_, 'tree> {
                             return true;
                         }
                     }
-                    true
+                    *match_all_nodes
                 }
                 TextPredicateCapture::MatchString(i, r, is_positive, match_all_nodes) => {
                     let nodes = self.nodes_for_capture_index(*i);
@@ -3576,7 +3799,7 @@ impl<'tree> QueryMatch<'_, 'tree> {
                             return true;
                         }
                     }
-                    true
+                    *match_all_nodes
                 }
                 TextPredicateCapture::AnyString(i, v, is_positive) => {
                     let nodes = self.nodes_for_capture_index(*i);
@@ -3688,35 +3911,145 @@ impl<T: TextProvider<I>, I: AsRef<[u8]>> StreamingIteratorMut for QueryCaptures<
 }
 
 impl<T: TextProvider<I>, I: AsRef<[u8]>> QueryMatches<'_, '_, '_, T, I> {
+    /// Set the byte range on the running query.
+    ///
+    /// Panics if either bound is out of range or the bounds are reversed.
+    /// An end of `0` means unbounded, not empty.
+    /// Use [`Self::try_set_byte_range`] for checked, explicit bounds.
     #[doc(alias = "ts_query_cursor_set_byte_range")]
     pub fn set_byte_range(&mut self, range: ops::Range<usize>) {
-        unsafe {
-            ffi::ts_query_cursor_set_byte_range(self.ptr, range.start as u32, range.end as u32);
-        }
+        let end = (range.end != 0).then_some(range.end);
+        let ok = query_byte_bounds(range.start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_byte_range(self.ptr, start, end)
+            });
+        assert!(ok, "Invalid query byte range: {range:?}");
     }
 
+    /// Set the byte range on the running query. `None` means an unbounded end.
+    ///
+    /// Returns false without changing the range if the bounds are out of
+    /// range, reversed, or empty. Skip iteration for an empty scope.
+    #[must_use]
+    pub fn try_set_byte_range(&mut self, start: usize, end: Option<usize>) -> bool {
+        if end.is_some_and(|end| end <= start) {
+            return false;
+        }
+        query_byte_bounds(start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_byte_range(self.ptr, start, end)
+            })
+    }
+
+    /// Set the point range on the running query.
+    ///
+    /// Panics if either bound is out of range or the bounds are reversed.
+    /// An end of `(0, 0)` means unbounded, not empty.
+    /// Use [`Self::try_set_point_range`] for checked, explicit bounds.
     #[doc(alias = "ts_query_cursor_set_point_range")]
     pub fn set_point_range(&mut self, range: ops::Range<Point>) {
-        unsafe {
-            ffi::ts_query_cursor_set_point_range(self.ptr, range.start.into(), range.end.into());
+        let end = (range.end != Point::default()).then_some(range.end);
+        let ok = query_point_bounds(range.start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_point_range(self.ptr, start, end)
+            });
+        assert!(ok, "Invalid query point range: {range:?}");
+    }
+
+    /// Set the point range on the running query. `None` means an unbounded end.
+    ///
+    /// Returns false without changing the range if the bounds are out of
+    /// range, reversed, or empty. Skip iteration for an empty scope.
+    #[must_use]
+    pub fn try_set_point_range(&mut self, start: Point, end: Option<Point>) -> bool {
+        if end.is_some_and(|end| end <= start) {
+            return false;
         }
+        query_point_bounds(start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_point_range(self.ptr, start, end)
+            })
     }
 }
 
 impl<T: TextProvider<I>, I: AsRef<[u8]>> QueryCaptures<'_, '_, '_, T, I> {
+    /// Set the byte range on the running query.
+    ///
+    /// Panics if either bound is out of range or the bounds are reversed.
+    /// An end of `0` means unbounded, not empty.
+    /// Use [`Self::try_set_byte_range`] for checked, explicit bounds.
     #[doc(alias = "ts_query_cursor_set_byte_range")]
     pub fn set_byte_range(&mut self, range: ops::Range<usize>) {
-        unsafe {
-            ffi::ts_query_cursor_set_byte_range(self.ptr, range.start as u32, range.end as u32);
-        }
+        let end = (range.end != 0).then_some(range.end);
+        let ok = query_byte_bounds(range.start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_byte_range(self.ptr, start, end)
+            });
+        assert!(ok, "Invalid query byte range: {range:?}");
     }
 
+    /// Set the byte range on the running query. `None` means an unbounded end.
+    ///
+    /// Returns false without changing the range if the bounds are out of
+    /// range, reversed, or empty. Skip iteration for an empty scope.
+    #[must_use]
+    pub fn try_set_byte_range(&mut self, start: usize, end: Option<usize>) -> bool {
+        if end.is_some_and(|end| end <= start) {
+            return false;
+        }
+        query_byte_bounds(start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_byte_range(self.ptr, start, end)
+            })
+    }
+
+    /// Set the point range on the running query.
+    ///
+    /// Panics if either bound is out of range or the bounds are reversed.
+    /// An end of `(0, 0)` means unbounded, not empty.
+    /// Use [`Self::try_set_point_range`] for checked, explicit bounds.
     #[doc(alias = "ts_query_cursor_set_point_range")]
     pub fn set_point_range(&mut self, range: ops::Range<Point>) {
-        unsafe {
-            ffi::ts_query_cursor_set_point_range(self.ptr, range.start.into(), range.end.into());
-        }
+        let end = (range.end != Point::default()).then_some(range.end);
+        let ok = query_point_bounds(range.start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_point_range(self.ptr, start, end)
+            });
+        assert!(ok, "Invalid query point range: {range:?}");
     }
+
+    /// Set the point range on the running query. `None` means an unbounded end.
+    ///
+    /// Returns false without changing the range if the bounds are out of
+    /// range, reversed, or empty. Skip iteration for an empty scope.
+    #[must_use]
+    pub fn try_set_point_range(&mut self, start: Point, end: Option<Point>) -> bool {
+        if end.is_some_and(|end| end <= start) {
+            return false;
+        }
+        query_point_bounds(start, end)
+            .is_some_and(|(start, end)| unsafe {
+                ffi::ts_query_cursor_set_point_range(self.ptr, start, end)
+            })
+    }
+}
+
+fn query_byte_bounds(start: usize, end: Option<usize>) -> Option<(u32, u32)> {
+    let start = u32::try_from(start).ok()?;
+    let end = match end {
+        Some(end) => u32::try_from(end).ok()?,
+        None => 0,
+    };
+    Some((start, end))
+}
+
+fn query_point_bounds(start: Point, end: Option<Point>) -> Option<(ffi::TSPoint, ffi::TSPoint)> {
+    let start = start.to_raw_checked()?;
+    let end = match end {
+        Some(end) => end.to_raw_checked()?,
+        None => ffi::TSPoint { row: 0, column: 0 },
+    };
+    Some((start, end))
 }
 
 impl fmt::Debug for QueryMatch<'_, '_> {
@@ -3773,6 +4106,13 @@ impl Point {
     pub const fn new(row: usize, column: usize) -> Self {
         Self { row, column }
     }
+
+    fn to_raw_checked(self) -> Option<ffi::TSPoint> {
+        Some(ffi::TSPoint {
+            row: u32::try_from(self.row).ok()?,
+            column: u32::try_from(self.column).ok()?,
+        })
+    }
 }
 
 impl fmt::Display for Point {
@@ -3783,10 +4123,7 @@ impl fmt::Display for Point {
 
 impl From<Point> for ffi::TSPoint {
     fn from(val: Point) -> Self {
-        Self {
-            row: val.row as u32,
-            column: val.column as u32,
-        }
+        val.to_raw_checked().expect("Point coordinate exceeds u32")
     }
 }
 
@@ -3799,14 +4136,20 @@ impl From<ffi::TSPoint> for Point {
     }
 }
 
+impl Range {
+    fn to_raw_checked(self) -> Option<ffi::TSRange> {
+        Some(ffi::TSRange {
+            start_byte: u32::try_from(self.start_byte).ok()?,
+            end_byte: u32::try_from(self.end_byte).ok()?,
+            start_point: self.start_point.to_raw_checked()?,
+            end_point: self.end_point.to_raw_checked()?,
+        })
+    }
+}
+
 impl From<Range> for ffi::TSRange {
     fn from(val: Range) -> Self {
-        Self {
-            start_byte: val.start_byte as u32,
-            end_byte: val.end_byte as u32,
-            start_point: val.start_point.into(),
-            end_point: val.end_point.into(),
-        }
+        val.to_raw_checked().expect("Range bound exceeds u32")
     }
 }
 
@@ -3824,9 +4167,9 @@ impl From<ffi::TSRange> for Range {
 impl From<&InputEdit> for ffi::TSInputEdit {
     fn from(val: &InputEdit) -> Self {
         Self {
-            start_byte: val.start_byte as u32,
-            old_end_byte: val.old_end_byte as u32,
-            new_end_byte: val.new_end_byte as u32,
+            start_byte: u32::try_from(val.start_byte).expect("Edit start byte exceeds u32"),
+            old_end_byte: u32::try_from(val.old_end_byte).expect("Edit old end byte exceeds u32"),
+            new_end_byte: u32::try_from(val.new_end_byte).expect("Edit new end byte exceeds u32"),
             start_point: val.start_position.into(),
             old_end_point: val.old_end_position.into(),
             new_end_point: val.new_end_position.into(),
@@ -3848,12 +4191,12 @@ impl<'a> Iterator for LossyUtf8<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<&'a str> {
-        if self.bytes.is_empty() {
-            return None;
-        }
         if self.in_replacement {
             self.in_replacement = false;
             return Some("\u{fffd}");
+        }
+        if self.bytes.is_empty() {
+            return None;
         }
         match core::str::from_utf8(self.bytes) {
             Ok(valid) => {
@@ -3861,24 +4204,56 @@ impl<'a> Iterator for LossyUtf8<'a> {
                 Some(valid)
             }
             Err(error) => {
-                if let Some(error_len) = error.error_len() {
-                    let error_start = error.valid_up_to();
-                    if error_start > 0 {
-                        let result =
-                            unsafe { core::str::from_utf8_unchecked(&self.bytes[..error_start]) };
-                        self.bytes = &self.bytes[(error_start + error_len)..];
-                        self.in_replacement = true;
-                        Some(result)
-                    } else {
-                        self.bytes = &self.bytes[error_len..];
-                        Some("\u{fffd}")
-                    }
+                let error_start = error.valid_up_to();
+                let error_end = error
+                    .error_len()
+                    .map_or(self.bytes.len(), |len| error_start + len);
+                let (valid, rest) = self.bytes.split_at(error_start);
+                self.bytes = &rest[error_end - error_start..];
+                if valid.is_empty() {
+                    Some("\u{fffd}")
                 } else {
-                    None
+                    self.in_replacement = true;
+                    // SAFETY: Utf8Error::valid_up_to marks the end of the valid prefix.
+                    Some(unsafe { core::str::from_utf8_unchecked(valid) })
                 }
             }
         }
     }
+}
+
+// Keep diagnostics bounded even when the source has a single generated line.
+const QUERY_ERROR_EXCERPT_BYTES: usize = 160;
+
+fn query_error_name(name: &str) -> String {
+    if name.len() <= QUERY_ERROR_EXCERPT_BYTES {
+        return name.to_string();
+    }
+    let mut end = QUERY_ERROR_EXCERPT_BYTES;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &name[..end])
+}
+
+fn query_error_excerpt(line: &str, column: usize) -> String {
+    let position = column.min(line.len());
+    let mut start = position
+        .saturating_sub(QUERY_ERROR_EXCERPT_BYTES / 2)
+        .min(line.len().saturating_sub(QUERY_ERROR_EXCERPT_BYTES));
+    while !line.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = start
+        .saturating_add(QUERY_ERROR_EXCERPT_BYTES)
+        .min(line.len());
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < line.len() { "…" } else { "" };
+    let caret = position - start + usize::from(start > 0);
+    format!("{prefix}{}{suffix}\n{}^", &line[start..end], " ".repeat(caret))
 }
 
 #[must_use]

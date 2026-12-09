@@ -1,6 +1,9 @@
 use std::{env, fs, path::PathBuf};
 
+const HEADER_PATH: &str = "include/tree_sitter/api.h";
+
 fn main() {
+    println!("cargo:rerun-if-changed={HEADER_PATH}");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let target = env::var("TARGET").unwrap();
 
@@ -77,10 +80,6 @@ fn generate_bindings(out_dir: &std::path::Path) {
     use std::str::FromStr;
 
     use bindgen::RustTarget;
-
-    const HEADER_PATH: &str = "include/tree_sitter/api.h";
-
-    println!("cargo:rerun-if-changed={HEADER_PATH}");
 
     let no_copy = [
         "TSInput",

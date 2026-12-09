@@ -18,14 +18,26 @@ use super::Role;
 pub struct Annotations {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audience: Option<Vec<Role>>,
+    /// An optional hint in the inclusive range `0.0..=1.0`.
     #[serde(
         default,
-        deserialize_with = "super::serde_impl::json_float::option_f32",
+        deserialize_with = "super::serde_impl::json_float::option_unit_f32",
+        serialize_with = "serialize_priority",
         skip_serializing_if = "Option::is_none"
     )]
     pub priority: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "lastModified")]
     pub last_modified: Option<String>,
+}
+
+fn serialize_priority<S: serde::Serializer>(
+    priority: &Option<f32>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if priority.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
+        return Err(serde::ser::Error::custom("priority must be between 0.0 and 1.0"));
+    }
+    priority.serialize(serializer)
 }
 
 impl Annotations {
@@ -37,15 +49,9 @@ impl Annotations {
     #[cfg(feature = "chrono")]
     #[cfg_attr(docsrs, doc(cfg(feature = "chrono")))]
     pub fn for_resource(priority: f32, timestamp: DateTime<Utc>) -> Self {
-        assert!(
-            (0.0..=1.0).contains(&priority),
-            "Priority {priority} must be between 0.0 and 1.0"
-        );
-        Self {
-            priority: Some(priority),
-            last_modified: Some(timestamp.to_rfc3339()),
-            audience: None,
-        }
+        Self::default()
+            .with_priority(priority)
+            .with_timestamp(timestamp)
     }
 
     pub fn with_audience(mut self, audience: Vec<Role>) -> Self {
@@ -53,7 +59,16 @@ impl Annotations {
         self
     }
 
+    /// Sets the priority hint.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `priority` is not in the inclusive range `0.0..=1.0`.
     pub fn with_priority(mut self, priority: f32) -> Self {
+        assert!(
+            (0.0..=1.0).contains(&priority),
+            "Priority {priority} must be between 0.0 and 1.0"
+        );
         self.priority = Some(priority);
         self
     }

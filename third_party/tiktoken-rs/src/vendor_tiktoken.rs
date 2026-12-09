@@ -219,6 +219,7 @@ fn visit_byte_pair_parts(
 fn visit_byte_pair_ranks(
     piece: &[u8],
     ranks: &HashMap<Vec<u8>, Rank>,
+    offset: usize,
     mut visit: impl FnMut(Rank, usize),
 ) -> Result<(), EncodeError> {
     let mut missing = None;
@@ -226,13 +227,13 @@ fn visit_byte_pair_ranks(
         if missing.is_none() {
             match rank.or_else(|| ranks.get(&piece[part.clone()]).copied()) {
                 Some(rank) => visit(rank, part.len()),
-                None => missing = Some(piece[part.start]),
+                None => missing = Some((piece[part.start], offset + part.start)),
             }
         }
     });
-    if let Some(byte) = missing {
+    if let Some((byte, at)) = missing {
         return Err(EncodeError {
-            message: format!("No vocabulary token for byte 0x{byte:02x}"),
+            message: format!("No vocabulary token for byte 0x{byte:02x} at byte offset {at}"),
         });
     }
     Ok(())
@@ -240,7 +241,7 @@ fn visit_byte_pair_ranks(
 
 fn byte_pair_encode(piece: &[u8], ranks: &HashMap<Vec<u8>, Rank>) -> Result<Vec<Rank>, EncodeError> {
     let mut output = Vec::new();
-    visit_byte_pair_ranks(piece, ranks, |rank, _| output.push(rank))?;
+    visit_byte_pair_ranks(piece, ranks, 0, |rank, _| output.push(rank))?;
     Ok(output)
 }
 
@@ -341,8 +342,45 @@ impl std::fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
-fn regex_encode_error(error: fancy_regex::Error) -> EncodeError {
-    EncodeError { message: format!("Regex error while tokenizing: {error}") }
+// Keep the original regex failure until the public API chooses its error type.
+// EncodeError has a public struct literal contract, so it stays message-only.
+#[derive(Debug)]
+pub(crate) enum EncodingFailure {
+    Diagnostic(EncodeError),
+    Regex(fancy_regex::Error),
+}
+
+impl EncodingFailure {
+    fn regex_diagnostic(error: &fancy_regex::Error) -> EncodeError {
+        EncodeError { message: format!("Regex error while tokenizing: {error}") }
+    }
+}
+
+impl From<EncodeError> for EncodingFailure {
+    fn from(error: EncodeError) -> Self {
+        Self::Diagnostic(error)
+    }
+}
+
+impl From<EncodingFailure> for EncodeError {
+    fn from(failure: EncodingFailure) -> Self {
+        match failure {
+            EncodingFailure::Diagnostic(error) => error,
+            EncodingFailure::Regex(error) => EncodingFailure::regex_diagnostic(&error),
+        }
+    }
+}
+
+impl From<EncodingFailure> for anyhow::Error {
+    fn from(failure: EncodingFailure) -> Self {
+        match failure {
+            EncodingFailure::Diagnostic(error) => Self::new(error),
+            EncodingFailure::Regex(error) => {
+                let diagnostic = EncodingFailure::regex_diagnostic(&error);
+                Self::new(error).context(diagnostic)
+            }
+        }
+    }
 }
 
 pub const MAX_NUM_THREADS: usize = 128;
@@ -358,6 +396,7 @@ pub struct CoreBPE {
     special_regex_tls: Vec<Regex>,
     special_token_lengths: Vec<usize>,
     is_o200k_pattern: bool,
+    is_legacy_builtin_pattern: bool,
     is_builtin: bool,
     max_ordinary_token_bytes: usize,
     sorted_token_bytes: Vec<Vec<u8>>,
@@ -439,6 +478,7 @@ impl CoreBPE {
             special_regex_tls,
             special_token_lengths,
             is_o200k_pattern,
+            is_legacy_builtin_pattern: false,
             is_builtin: false,
             max_ordinary_token_bytes,
             sorted_token_bytes,
@@ -459,6 +499,8 @@ impl CoreBPE {
         );
         let mut bpe = Self::build(encoder, special_tokens_encoder, pattern)?;
         bpe.is_builtin = true;
+        bpe.is_legacy_builtin_pattern =
+            pattern == crate::tiktoken_ext::openai_public::LEGACY_CONTRACTION_PAT_STR;
         Ok(bpe)
     }
 
@@ -514,14 +556,14 @@ impl CoreBPE {
 
     pub(crate) fn visit_ordinary(
         &self, text: &str, mut visit: impl FnMut(Rank),
-    ) -> Result<usize, EncodeError> {
+    ) -> Result<usize, EncodingFailure> {
         self.visit_ordinary_spans(text, 0, |rank, _, _, _| visit(rank))
     }
 
     // The span sink receives rank, piece start, token start, and token width.
     fn visit_ordinary_spans(
         &self, text: &str, offset: usize, visit: impl FnMut(Rank, usize, usize, usize),
-    ) -> Result<usize, EncodeError> {
+    ) -> Result<usize, EncodingFailure> {
         Ok(self.visit_ordinary_spans_until(text, offset, visit, None)?
             .expect("uncapped visit cannot exceed the token limit"))
     }
@@ -532,7 +574,7 @@ impl CoreBPE {
         offset: usize,
         mut visit: impl FnMut(Rank, usize, usize, usize),
         mut remaining: Option<&mut usize>,
-    ) -> Result<Option<usize>, EncodeError> {
+    ) -> Result<Option<usize>, EncodingFailure> {
         let mut end = 0;
         let mut last_piece_token_len = 0;
         let regex = self._get_tl_regex();
@@ -545,11 +587,11 @@ impl CoreBPE {
                 matches.next()
             };
             let Some(mat) = mat else { break };
-            let mat = mat.map_err(regex_encode_error)?;
+            let mat = mat.map_err(EncodingFailure::Regex)?;
             if mat.start() != end || mat.start() == mat.end() {
                 return Err(EncodeError {
                     message: format!("Ordinary regex did not produce a nonempty piece at byte {}", offset + end),
-                });
+                }.into());
             }
             let start = offset + mat.start();
             end = mat.end();
@@ -580,7 +622,7 @@ impl CoreBPE {
                 last_piece_token_len = 1;
             } else {
                 let mut token_start = start;
-                visit_byte_pair_ranks(piece, &self.encoder, |rank, size| {
+                visit_byte_pair_ranks(piece, &self.encoder, start, |rank, size| {
                     visit(rank, start, token_start, size);
                     token_start += size;
                     last_piece_token_len += 1;
@@ -596,7 +638,7 @@ impl CoreBPE {
         if end != text.len() {
             return Err(EncodeError {
                 message: format!("Ordinary regex left unmatched text at byte {}", offset + end),
-            });
+            }.into());
         }
         Ok(Some(last_piece_token_len))
     }
@@ -679,7 +721,7 @@ impl CoreBPE {
     // None means allow all specials; Some(empty) means ordinary text.
     pub(crate) fn visit_encoded(
         &self, text: &str, allowed_special: Option<&HashSet<&str>>, mut visit: impl FnMut(Rank),
-    ) -> Result<usize, EncodeError> {
+    ) -> Result<usize, EncodingFailure> {
         if allowed_special.is_some_and(HashSet::is_empty) {
             return self.visit_ordinary(text, visit);
         }
@@ -690,14 +732,14 @@ impl CoreBPE {
     pub(crate) fn visit_encoded_pieces(
         &self, text: &str, allowed_special: Option<&HashSet<&str>>,
         mut visit: impl FnMut(Rank, usize, usize),
-    ) -> Result<usize, EncodeError> {
+    ) -> Result<usize, EncodingFailure> {
         self.visit_encoded_spans(text, allowed_special, |rank, _, start, len| visit(rank, start, len))
     }
 
     fn visit_encoded_spans(
         &self, text: &str, allowed_special: Option<&HashSet<&str>>,
         mut visit: impl FnMut(Rank, usize, usize, usize),
-    ) -> Result<usize, EncodeError> {
+    ) -> Result<usize, EncodingFailure> {
         if allowed_special.is_some_and(HashSet::is_empty) {
             return self.visit_ordinary_spans(text, 0, visit);
         }
@@ -720,11 +762,11 @@ impl CoreBPE {
     fn find_next_special<'a>(
         &self, regex: &Regex, text: &'a str, mut start: usize,
         allowed_special: Option<&HashSet<&str>>,
-    ) -> Result<Option<(usize, &'a str, Rank)>, EncodeError> {
-        while let Some(m) = regex.find_from_pos(text, start).map_err(regex_encode_error)? {
+    ) -> Result<Option<(usize, &'a str, Rank)>, EncodingFailure> {
+        while let Some(m) = regex.find_from_pos(text, start).map_err(EncodingFailure::Regex)? {
             let spelling = m.as_str();
             let Some(first) = spelling.chars().next() else {
-                return Err(EncodeError { message: "Special token did not advance input".into() });
+                return Err(EncodeError { message: "Special token did not advance input".into() }.into());
             };
             let Some(allowed) = allowed_special else {
                 return Ok(Some((m.start(), spelling, self.special_tokens_encoder[spelling])));
@@ -765,18 +807,16 @@ impl CoreBPE {
         matches
     }
 
-    // O200k's ordinary regex attaches completed contractions to the preceding
-    // word. A trailing apostrophe (or the start of 'll, 're, or 've) has
-    // instead been split into a later piece until the contraction is complete.
-    fn partial_o200k_contraction(&self, text: &str) -> Option<(usize, &'static [&'static str])> {
-        if !self.is_o200k_pattern {
+    // Legacy built-ins split incomplete lowercase 'll, 're, and 've across
+    // pieces. O200k also joins completed contractions to the preceding word.
+    fn partial_contraction(&self, text: &str) -> Option<(usize, &'static [&'static str])> {
+        if !self.is_o200k_pattern && !self.is_legacy_builtin_pattern {
             return None;
         }
-        let (len, completions): (usize, &[_]) = match text.as_bytes() {
-            [.., b'\''] => (1, &["s", "t", "re", "ve", "m", "ll", "d"]),
-            [.., b'\'', b'l' | b'L'] => (2, &["l"]),
-            [.., b'\'', b'r' | b'R'] => (2, &["e"]),
-            [.., b'\'', b'v' | b'V'] => (2, &["e"]),
+        let (len, completions): (usize, &[_]) = match (self.is_o200k_pattern, text.as_bytes()) {
+            (true, [.., b'\'']) => (1, &["s", "t", "re", "ve", "m", "ll", "d"]),
+            (_, [.., b'\'', b'l']) | (true, [.., b'\'', b'L']) => (2, &["l"]),
+            (_, [.., b'\'', b'r' | b'v']) | (true, [.., b'\'', b'R' | b'V']) => (2, &["e"]),
             _ => return None,
         };
         Some((text.len() - len, completions))
@@ -803,8 +843,10 @@ impl CoreBPE {
         let special_cut = partial_special_start.map_or(text.len(), |start| {
             trailing_whitespace_start(&text[..start]).min(start.saturating_sub(1))
         });
-        let contraction_cut = self.partial_o200k_contraction(text)
-            .map_or(text.len(), |(start, _)| start.saturating_sub(1));
+        let contraction_cut = self.partial_contraction(text).map_or(text.len(), |(start, _)| {
+            // Retract only the apostrophe-containing piece for legacy patterns.
+            if self.is_o200k_pattern { start.saturating_sub(1) } else { start }
+        });
         let cut = whitespace_cut.min(special_cut).min(contraction_cut);
 
         let mut tokens = Vec::new();
@@ -868,7 +910,7 @@ impl CoreBPE {
         }
         completions.insert(tokens.split_off(stable_len));
 
-        let contraction_suffixes = self.partial_o200k_contraction(text)
+        let contraction_suffixes = self.partial_contraction(text)
             .into_iter().flat_map(|(_, endings)| endings.iter().copied());
         for remainder in partial_specials.into_iter().map(|(_, remainder)| remainder)
             .chain(contraction_suffixes)
@@ -909,7 +951,8 @@ impl CoreBPE {
                     // Preserve built-in byte completions. Custom encoders need
                     // a valid UTF-8 continuation to apply their configured regex.
                     Err(_) if self.is_builtin => {
-                        visit_byte_pair_ranks(&possibility, &self.encoder, &mut retain)
+                        visit_byte_pair_ranks(&possibility, &self.encoder, 0, &mut retain)
+                            .map_err(EncodingFailure::from)
                     }
                     Err(_) => continue,
                 };

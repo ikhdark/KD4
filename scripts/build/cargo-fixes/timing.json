@@ -1,0 +1,540 @@
+[
+  {
+    "path": "src/util/logger.rs",
+    "sha256": "e047f4f0aa497f4f2de372e3e432547a12ef28bde3a623f866e6b584e64a0d30",
+    "edits": [
+      {
+        "old": "use std::cell::RefCell;\nuse std::hash::Hash;\nuse std::io::{BufWriter, Write};\nuse std::mem::ManuallyDrop;\nuse std::path::Path;\nuse std::sync::mpsc::{self, Sender};\nuse std::thread::JoinHandle;",
+        "new": "use std::cell::{Cell, RefCell};\nuse std::fs::OpenOptions;\nuse std::hash::Hash;\nuse std::io::{self, BufWriter, Write};\nuse std::sync::mpsc::{self, Sender};\nuse std::thread::JoinHandle;\nuse std::time::Instant;"
+      },
+      {
+        "old": "// for newer `cargo report` commands\nstruct FileLogger {\n    tx: ManuallyDrop<Sender<LogMessage>>,\n    handle: Option<JoinHandle<()>>,\n}",
+        "new": "/// Both clocks captured at the producer, before an event crosses a queue.\npub(crate) struct EventTime {\n    pub(crate) instant: Instant,\n    pub(crate) timestamp: jiff::Timestamp,\n}\n\nimpl EventTime {\n    pub(crate) fn now() -> Self {\n        Self {\n            instant: Instant::now(),\n            timestamp: jiff::Timestamp::now(),\n        }\n    }\n}\n\n// for newer `cargo report` commands\nstruct FileLogger {\n    tx: Option<Sender<(jiff::Timestamp, LogMessage)>>,\n    handle: Option<JoinHandle<CargoResult<()>>>,\n    disconnected: Cell<bool>,\n}"
+      },
+      {
+        "old": "        let analysis = ws.gctx().build_config()?.analysis.as_ref();\n        match (analysis, ws.gctx().cli_unstable().build_analysis) {\n            (Some(analysis), true) if analysis.enabled => {\n                let log_dir = ws.gctx().home().join(\"log\");\n                paths::create_dir_all(log_dir.as_path_unlocked())?;\n\n                let filename = format!(\"{run_id}.jsonl\");\n                let log_file = log_dir.open_rw_exclusive_create(\n                    Path::new(&filename),\n                    ws.gctx(),\n                    \"build analysis log\",\n                )?;\n\n                let (tx, rx) = mpsc::channel::<LogMessage>();\n\n                let run_id_str = run_id.to_string();\n                let handle = std::thread::spawn(move || {\n                    let mut writer = BufWriter::new(log_file);\n                    for msg in rx {\n                        let _ = msg.write_json_log(&mut writer, &run_id_str);\n                    }\n                    let _ = writer.flush();\n                });\n\n                Ok(Some(Self {\n                    tx: ManuallyDrop::new(tx),\n                    handle: Some(handle),\n                }))\n            }",
+        "new": "        let analysis = ws.gctx().build_config()?.analysis.as_ref();\n        match (analysis, ws.gctx().cli_unstable().build_analysis) {\n            (Some(analysis), true) if analysis.enabled => match Self::open(ws, run_id) {\n                Ok(logger) => Ok(Some(logger)),\n                Err(e) => {\n                    warn_incomplete(&e);\n                    Ok(None)\n                }\n            },"
+      },
+      {
+        "old": "    fn maybe_new(ws: &Workspace<'_>, run_id: &RunId) -> CargoResult<Option<FileLogger>> {",
+        "new": "    fn maybe_new(ws: &Workspace<'_>, run_id: &mut RunId) -> CargoResult<Option<FileLogger>> {"
+      },
+      {
+        "old": "}\n\nimpl Drop for FileLogger {\n    fn drop(&mut self) {\n        // SAFETY: tx is dropped exactly once here to signal thread shutdown.\n        // ManuallyDrop prevents automatic drop after this impl runs.\n        unsafe {\n            ManuallyDrop::drop(&mut self.tx);\n        }\n\n        if let Some(handle) = self.handle.take() {\n            let _ = handle.join();\n        }\n    }\n}",
+        "new": "\n    fn open(ws: &Workspace<'_>, run_id: &mut RunId) -> CargoResult<Self> {\n        let log_dir = ws.gctx().home().join(\"log\");\n        let log_dir = log_dir.as_path_unlocked();\n        paths::create_dir_all(log_dir)?;\n        run_id.renew_nonce();\n        // Reserve without opening an existing run for writing, even across\n        // processes or when the wall clock repeats an invocation time.\n        let (path, log_file) = loop {\n            let path = log_dir.join(format!(\"{run_id}.jsonl\"));\n            match OpenOptions::new().write(true).create_new(true).open(&path) {\n                Ok(file) => break (path, file),\n                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => run_id.renew_nonce(),\n                Err(e) => return Err(e).with_context(|| format!(\"opening `{}`\", path.display())),\n            }\n        };\n\n        let (tx, rx) = mpsc::channel::<(jiff::Timestamp, LogMessage)>();\n        let run_id = run_id.to_string();\n        let handle = std::thread::Builder::new()\n            .name(\"cargo-analysis-log\".into())\n            .spawn(move || {\n                let mut writer = BufWriter::new(log_file);\n                let result = (|| -> io::Result<()> {\n                    for (timestamp, msg) in rx {\n                        // Publish a completion marker only after the earlier\n                        // records have been flushed successfully.\n                        if matches!(&msg, LogMessage::BuildFinished { .. }) {\n                            writer.flush()?;\n                        }\n                        msg.write_json_log(&mut writer, &run_id, timestamp)?;\n                    }\n                    writer.flush()\n                })();\n                // Do not retry failed writes implicitly on drop.\n                let _ = writer.into_parts();\n                result.with_context(|| format!(\"writing `{}`\", path.display()))\n            })\n            .context(\"starting the build analysis log writer\")?;\n\n        Ok(Self {\n            tx: Some(tx),\n            handle: Some(handle),\n            disconnected: Cell::new(false),\n        })\n    }\n\n    fn send(&self, timestamp: jiff::Timestamp, msg: LogMessage) {\n        if let Some(tx) = &self.tx\n            && !self.disconnected.get()\n            && tx.send((timestamp, msg)).is_err()\n        {\n            self.disconnected.set(true);\n        }\n    }\n}\n\nimpl Drop for FileLogger {\n    fn drop(&mut self) {\n        // Closing the last sender lets the writer drain and flush before joining.\n        drop(self.tx.take());\n        if let Some(handle) = self.handle.take() {\n            let result = handle\n                .join()\n                .map_err(|_| anyhow::anyhow!(\"the build analysis log writer panicked\"))\n                .and_then(|result| result);\n            if let Err(e) = result {\n                warn_incomplete(&e);\n            } else if self.disconnected.get() {\n                warn_incomplete(&anyhow::anyhow!(\"the build analysis log channel disconnected\"));\n            }\n        }\n    }\n}\n\nfn warn_incomplete(error: &anyhow::Error) {\n    // Logging is auxiliary. Even a closed stderr must not mask the build result\n    // or turn unwinding into a second panic.\n    let _ = writeln!(io::stderr().lock(), \"warning: build analysis log is incomplete: {error:#}\");\n}"
+      },
+      {
+        "old": "        let run_id = Self::generate_run_id(ws);\n        let file_logger = FileLogger::maybe_new(ws, &run_id)?;",
+        "new": "        let mut run_id = Self::generate_run_id(ws);\n        let file_logger = FileLogger::maybe_new(ws, &mut run_id)?;"
+      },
+      {
+        "old": "    /// Logs a message.\n    pub fn log(&self, msg: LogMessage) {\n        if let Some(ref logger) = self.in_memory_logger {",
+        "new": "    /// Logs a message.\n    pub fn log(&self, msg: LogMessage) {\n        self.log_at(msg, jiff::Timestamp::now());\n    }\n\n    /// Logs a message with the original producer's wall-clock timestamp.\n    pub(crate) fn log_at(&self, msg: LogMessage, timestamp: jiff::Timestamp) {\n        if let Some(ref logger) = self.in_memory_logger {"
+      },
+      {
+        "old": "            let _ = logger.tx.send(msg);",
+        "new": "            logger.send(timestamp, msg);"
+      },
+      {
+        "old": "    hash: String,\n}",
+        "new": "    hash: String,\n    nonce: Option<String>,\n}"
+      },
+      {
+        "old": "            hash: short_hash(h),\n        }\n    }\n\n    pub fn timestamp",
+        "new": "            hash: short_hash(h),\n            nonce: None,\n        }\n    }\n\n    fn renew_nonce(&mut self) {\n        self.nonce = Some(format!(\"{:016x}\", rand::random::<u64>()));\n    }\n\n    pub fn timestamp"
+      },
+      {
+        "old": "        write!(f, \"{timestamp}-{hash}\")",
+        "new": "        if let Some(nonce) = &self.nonce {\n            write!(f, \"{timestamp}-{nonce}-{hash}\")\n        } else {\n            write!(f, \"{timestamp}-{hash}\")\n        }"
+      },
+      {
+        "old": "        let msg =\n            || format!(\"expect run ID in format `20060724T012128000Z-<16-char-hex>`, got `{s}`\");\n        let Some((timestamp, hash)) = s.rsplit_once('-') else {\n            anyhow::bail!(msg());\n        };\n\n        if hash.len() != 16 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {\n            anyhow::bail!(msg());\n        }",
+        "new": "        let msg = || {\n            format!(\"expect run ID in format `20060724T012128000Z-[<16-char-nonce>-]<16-char-workspace-hash>`, got `{s}`\")\n        };\n        let Some((prefix, hash)) = s.rsplit_once('-') else {\n            anyhow::bail!(msg());\n        };\n        let (timestamp, nonce) = match prefix.split_once('-') {\n            Some((timestamp, nonce)) => (timestamp, Some(nonce)),\n            None => (prefix, None),\n        };\n\n        let is_hex = |part: &str| part.len() == 16 && part.bytes().all(|c| c.is_ascii_hexdigit());\n        if !is_hex(hash) || nonce.is_some_and(|nonce| !is_hex(nonce)) {\n            anyhow::bail!(msg());\n        }"
+      },
+      {
+        "old": "            hash: hash.into(),\n        })",
+        "new": "            hash: hash.into(),\n            nonce: nonce.map(str::to_owned),\n        })"
+      },
+      {
+        "old": "        if file_logger.is_none() && in_memory_logger.is_none() {\n            return Ok(None);\n        }\n\n        Ok(Some(Self {\n            run_id,",
+        "new": "        if file_logger.is_none() && in_memory_logger.is_none() {\n            return Ok(None);\n        }\n        if run_id.nonce.is_none() {\n            run_id.renew_nonce();\n        }\n\n        Ok(Some(Self {\n            run_id,"
+      }
+    ]
+  },
+  {
+    "path": "src/util/log_message.rs",
+    "sha256": "000c317c5d3b08fd7fbc30674c7a9db408f8007aade650e6019c0fec43e8d9cc",
+    "edits": [
+      {
+        "old": "    /// Emitted when resolving dependencies starts.",
+        "new": "    /// Last event for a completed Cargo compilation. Missing on interruption.\n    BuildFinished {\n        /// Whether the compilation returned successfully.\n        success: bool,\n        /// Seconds from Cargo invocation to the end of the compilation operation.\n        elapsed: f64,\n    },\n    /// Emitted when resolving dependencies starts."
+      },
+      {
+        "old": "    /// Emitted when a compilation unit starts.",
+        "new": "    /// Emitted when Cargo admits a runnable unit to the scheduler's pending queue.\n    UnitReady {\n        /// Unit index from the associated unit-registered event.\n        index: UnitIndex,\n        /// Seconds elapsed from build start.\n        elapsed: f64,\n    },\n    /// Emitted when a compilation unit starts."
+      },
+      {
+        "old": "    pub fn write_json_log<W: Write>(&self, writer: &mut W, run_id: &str) -> std::io::Result<()> {",
+        "new": "    pub fn write_json_log<W: Write>(\n        &self,\n        writer: &mut W,\n        run_id: &str,\n        timestamp: Timestamp,\n    ) -> std::io::Result<()> {"
+      },
+      {
+        "old": "            timestamp: Timestamp::now(),",
+        "new": "            timestamp,"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_compile/mod.rs",
+    "sha256": "7162d543cf9448ac51fe7a5c41315f64e23fecc32890e9188111abeff8f75635",
+    "edits": [
+      {
+        "old": "    let compilation = compile_ws(ws, options, exec, retain_doc_locks)?;\n    if ws.gctx().warning_handling()? == WarningHandling::Deny\n        && (compilation.lint_warning_count + parse_pass_output.lint_warning_count) > 0\n    {\n        anyhow::bail!(\"warnings are denied by `build.warnings` configuration\")\n    }\n    Ok(compilation)",
+        "new": "    let logger = BuildLogger::maybe_new(ws, &options.build_config)?;\n    let result = (|| {\n        let compilation = compile_ws(ws, options, exec, retain_doc_locks, logger.as_ref())?;\n        if ws.gctx().warning_handling()? == WarningHandling::Deny\n            && (compilation.lint_warning_count + parse_pass_output.lint_warning_count) > 0\n        {\n            anyhow::bail!(\"warnings are denied by `build.warnings` configuration\")\n        }\n        Ok(compilation)\n    })();\n    if let Some(logger) = logger {\n        logger.log(LogMessage::BuildFinished {\n            success: result.is_ok(),\n            elapsed: ws.gctx().invocation_instant().elapsed().as_secs_f64(),\n        });\n    }\n    result"
+      },
+      {
+        "old": "fn compile_ws<'a>(\n    ws: &Workspace<'a>,\n    options: &CompileOptions,\n    exec: &Arc<dyn Executor>,\n    retain_doc_locks: bool,\n) -> CargoResult<Compilation<'a>> {\n    let interner = UnitInterner::new();\n    let logger = BuildLogger::maybe_new(ws, &options.build_config)?;\n\n    if let Some(ref logger) = logger {",
+        "new": "fn compile_ws<'a>(\n    ws: &Workspace<'a>,\n    options: &CompileOptions,\n    exec: &Arc<dyn Executor>,\n    retain_doc_locks: bool,\n    logger: Option<&BuildLogger>,\n) -> CargoResult<Compilation<'a>> {\n    let interner = UnitInterner::new();\n\n    if let Some(logger) = logger {"
+      },
+      {
+        "old": "    let bcx = create_bcx(ws, options, &interner, logger.as_ref())?;",
+        "new": "    let bcx = create_bcx(ws, options, &interner, logger)?;"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/build_runner/mod.rs",
+    "sha256": "c16822f3a09cfc769a4e1543a18a7b57712dc0c23a8a975867f85d15acccf05e",
+    "edits": [
+      {
+        "old": "use super::lto::Lto;",
+        "new": "use super::lto::Lto;\nuse super::timings::Timings;"
+      },
+      {
+        "old": "    pub fn compile(self, exec: &Arc<dyn Executor>) -> CargoResult<Compilation<'gctx>> {\n        self.compile_inner(exec, false)\n    }\n\n    pub(crate) fn compile_with_doc_locks(\n        self,\n        exec: &Arc<dyn Executor>,\n    ) -> CargoResult<Compilation<'gctx>> {\n        self.compile_inner(exec, true)\n    }\n\n    fn compile_inner(\n        mut self,\n        exec: &Arc<dyn Executor>,\n        retain_doc_locks: bool,\n    ) -> CargoResult<Compilation<'gctx>> {\n        // A shared lock",
+        "new": "    pub fn compile(self, exec: &Arc<dyn Executor>) -> CargoResult<Compilation<'gctx>> {\n        self.compile_with_timing(exec, false)\n    }\n\n    pub(crate) fn compile_with_doc_locks(\n        self,\n        exec: &Arc<dyn Executor>,\n    ) -> CargoResult<Compilation<'gctx>> {\n        self.compile_with_timing(exec, true)\n    }\n\n    fn compile_with_timing(\n        mut self,\n        exec: &Arc<dyn Executor>,\n        retain_doc_locks: bool,\n    ) -> CargoResult<Compilation<'gctx>> {\n        let mut timings = None;\n        let (rustdoc_root_locks, mut error) = match self.compile_inner(exec, &mut timings) {\n            Ok(locks) => (locks, None),\n            Err(error) => (Vec::new(), Some(error)),\n        };\n        if let Some(mut timings) = timings {\n            if let Err(e) = timings.finished(&self, &error).context(\"failed to render timing report\") {\n                if error.is_some() {\n                    let _ = self.bcx.gctx.shell().warn(format!(\"{e:#}\"));\n                } else {\n                    error = Some(e);\n                }\n            }\n            // With --timings, the queue defers the machine terminal event so\n            // report failures still affect the existing success field.\n            if self.bcx.build_config.timing_report && self.bcx.build_config.emit_json() {\n                let msg = machine_message::BuildFinished { success: error.is_none() }\n                    .to_json_string();\n                if let Err(e) = writeln!(self.bcx.gctx.shell().out(), \"{msg}\") {\n                    if error.is_none() {\n                        error = Some(e.into());\n                    }\n                }\n            }\n        }\n        if let Some(error) = error {\n            return Err(error);\n        }\n        if retain_doc_locks && self.compilation.rustdoc_fingerprints.is_some() {\n            let files = self.files.take().expect(\"prepared build layouts\");\n            self.compilation.rustdoc_merge_locks = Some(compilation::RustdocMergeLocks {\n                _host: files.host,\n                _targets: files.target,\n                _roots: rustdoc_root_locks,\n            });\n        }\n        Ok(self.compilation)\n    }\n\n    fn compile_inner(\n        &mut self,\n        exec: &Arc<dyn Executor>,\n        timings: &mut Option<Timings>,\n    ) -> CargoResult<Vec<crate::util::FileLock>> {\n        // A shared lock"
+      },
+      {
+        "old": "        queue.execute(&mut self)?;",
+        "new": "        let (result, observed_timings) = queue.execute(self)?;\n        *timings = Some(observed_timings);\n        result?;"
+      },
+      {
+        "old": "            super::output_depinfo(&mut self, unit)?;",
+        "new": "            super::output_depinfo(self, unit)?;"
+      },
+      {
+        "old": "        if retain_doc_locks && self.compilation.rustdoc_fingerprints.is_some() {\n            let files = self.files.take().expect(\"prepared build layouts\");\n            self.compilation.rustdoc_merge_locks = Some(compilation::RustdocMergeLocks {\n                _host: files.host,\n                _targets: files.target,\n                _roots: rustdoc_root_locks,\n            });\n        }\n        Ok(self.compilation)\n    }\n\n    fn collect_tests_and_executables",
+        "new": "        Ok(rustdoc_root_locks)\n    }\n\n    fn collect_tests_and_executables"
+      },
+      {
+        "old": "custom_build::build_map(&mut self)?;",
+        "new": "custom_build::build_map(self)?;"
+      },
+      {
+        "old": "            super::compile(&mut self, &mut queue, unit, exec, force_rebuild)?;",
+        "new": "            super::compile(self, &mut queue, unit, exec, force_rebuild)?;"
+      },
+      {
+        "old": "use crate::util::errors::CargoResult;",
+        "new": "use crate::util::errors::CargoResult;\nuse crate::util::machine_message::{self, Message as _};"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/job_queue/mod.rs",
+    "sha256": "fe9ec76d64336c6a89fdcb6df95d8e6e2c61528b512d708d5b0201e405c5c3e6",
+    "edits": [
+      {
+        "old": "use std::time::Duration;",
+        "new": "use std::time::{Duration, Instant};"
+      },
+      {
+        "old": "use crate::util::interning::InternedString;",
+        "new": "use crate::util::interning::InternedString;\nuse crate::util::logger::EventTime;"
+      },
+      {
+        "old": "    finished: usize,\n    per_package_future_incompat_reports:",
+        "new": "    finished: usize,\n    last_progress_tick: Option<Instant>,\n    per_package_future_incompat_reports:"
+      },
+      {
+        "old": "    Run(JobId, String),",
+        "new": "    Run(JobId, String, EventTime),"
+      },
+      {
+        "old": "    Finish(JobId, Artifact, CargoResult<()>),",
+        "new": "    Finish(JobId, Artifact, CargoResult<()>, EventTime),"
+      },
+      {
+        "old": "    SectionTiming(JobId, SectionTiming),",
+        "new": "    SectionTiming(JobId, SectionTiming, EventTime),"
+      },
+      {
+        "old": "    pub fn execute(mut self, build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {",
+        "new": "    pub fn execute(\n        mut self,\n        build_runner: &mut BuildRunner<'_, '_>,\n    ) -> CargoResult<(CargoResult<()>, Timings)> {"
+      },
+      {
+        "old": "            finished: 0,\n            per_package_future_incompat_reports:",
+        "new": "            finished: 0,\n            last_progress_tick: None,\n            per_package_future_incompat_reports:"
+      },
+      {
+        "old": "        thread::scope(move |scope| {\n            let (result,) = state.drain_the_queue(build_runner, scope, &helper);\n            result\n        })",
+        "new": "        Ok(thread::scope(move |scope| {\n            state.drain_the_queue(build_runner, scope, &helper)\n        }))"
+      },
+      {
+        "old": "        while let Some((unit, job, priority)) = self.queue.dequeue() {\n            // We want",
+        "new": "        while let Some((unit, job, priority)) = self.queue.dequeue() {\n            if job.freshness().is_dirty() {\n                self.timings.unit_ready(build_runner, &unit);\n            }\n            // We want"
+      },
+      {
+        "old": "            Message::Run(id, cmd) => {\n                build_runner\n                    .bcx\n                    .gctx\n                    .shell()\n                    .verbose(|c| c.status(\"Running\", &cmd))?;\n                self.timings\n                    .unit_start(build_runner, id, self.active[&id].clone());\n            }",
+        "new": "            Message::Run(id, cmd, when) => {\n                self.timings\n                    .unit_start(build_runner, id, self.active[&id].clone(), when);\n                build_runner\n                    .bcx\n                    .gctx\n                    .shell()\n                    .verbose(|c| c.status(\"Running\", &cmd))?;\n            }"
+      },
+      {
+        "old": "            Message::Finish(id, artifact, mut result) => {",
+        "new": "            Message::Finish(id, artifact, mut result, when) => {"
+      },
+      {
+        "old": "                    Ok(()) => self.finish(id, &unit, artifact, build_runner)?,",
+        "new": "                    Ok(()) => self.finish(id, &unit, artifact, build_runner, when)?,"
+      },
+      {
+        "old": "                        self.queue.finish(&unit, &artifact);\n                    }\n                    Err(error) => {\n                        let show_warnings = true;",
+        "new": "                        let unblocked = self.queue.finish(&unit, &artifact);\n                        if artifact == Artifact::All {\n                            self.timings.unit_finished(build_runner, id, unblocked, when);\n                        }\n                    }\n                    Err(error) => {\n                        if artifact == Artifact::All {\n                            self.timings.unit_finished(build_runner, id, Vec::new(), when);\n                        }\n                        let show_warnings = true;"
+      },
+      {
+        "old": "            Message::SectionTiming(id, section) => {\n                self.timings.unit_section_timing(build_runner, id, &section);\n            }",
+        "new": "            Message::SectionTiming(id, section, when) => {\n                self.timings.unit_section_timing(build_runner, id, &section, when);\n            }"
+      },
+      {
+        "old": "    ) -> (Result<(), anyhow::Error>,) {\n        trace!(\"queue: {:#?}\", self.queue);",
+        "new": "    ) -> (CargoResult<()>, Timings) {\n        trace!(\"queue: {:#?}\", self.queue);"
+      },
+      {
+        "old": "            for event in self.wait_for_events() {\n                if let Err(event_err)",
+        "new": "            for event in self.wait_for_events() {\n                self.tick_progress();\n                if let Err(event_err)"
+      },
+      {
+        "old": "        if let Err(e) = self\n            .timings\n            .finished(build_runner, &errors.to_error())\n            .context(\"failed to render timing report\")\n        {\n            self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, e);\n        }\n        if build_runner.bcx.build_config.emit_json()",
+        "new": "        if build_runner.bcx.build_config.emit_json()"
+      },
+      {
+        "old": "        if let Some(error) = errors.to_error() {\n            // Any errors up to this point have already been printed via the\n            // `display_error` inside `handle_error`.\n            (Err(anyhow::Error::new(AlreadyPrintedError::new(error))),)",
+        "new": "        let result = if let Some(error) = errors.to_error() {\n            // Any errors up to this point have already been printed via the\n            // `display_error` inside `handle_error`.\n            Err(anyhow::Error::new(AlreadyPrintedError::new(error)))"
+      },
+      {
+        "old": "            (Ok(()),)\n        } else {\n            debug!(\"queue: {:#?}\", self.queue);\n            (Err(internal(\"finished with jobs still left in the queue\")),)\n        }",
+        "new": "            Ok(())\n        } else {\n            debug!(\"queue: {:#?}\", self.queue);\n            Err(internal(\"finished with jobs still left in the queue\"))\n        };\n        (result, self.timings)"
+      },
+      {
+        "old": "        self.timings.record_cpu();\n\n        let active_names = self",
+        "new": "        self.timings.record_cpu();\n\n        let now = Instant::now();\n        if self.last_progress_tick.is_some_and(|last| now.duration_since(last) < Duration::from_millis(500)) {\n            return;\n        }\n        self.last_progress_tick = Some(now);\n        let active_names = self"
+      },
+      {
+        "old": "        artifact: Artifact,\n        build_runner: &mut BuildRunner<'_, '_>,\n    ) -> CargoResult<()> {\n        if unit.mode.is_run_custom_build() {\n            self.emit_log_messages(\n                unit,\n                build_runner,\n                unit.show_warnings(build_runner.bcx.gctx),\n            )?;\n        }\n        let unblocked = self.queue.finish(unit, &artifact);\n        match artifact {\n            Artifact::All => self.timings.unit_finished(build_runner, id, unblocked),\n            Artifact::Metadata => self\n                .timings\n                .unit_rmeta_finished(build_runner, id, unblocked),",
+        "new": "        artifact: Artifact,\n        build_runner: &mut BuildRunner<'_, '_>,\n        when: EventTime,\n    ) -> CargoResult<()> {\n        if unit.mode.is_run_custom_build()\n            && let Err(e) = self.emit_log_messages(\n                unit,\n                build_runner,\n                unit.show_warnings(build_runner.bcx.gctx),\n            )\n        {\n            if artifact == Artifact::All {\n                self.timings.unit_finished(build_runner, id, Vec::new(), when);\n            }\n            return Err(e);\n        }\n        let unblocked = self.queue.finish(unit, &artifact);\n        match artifact {\n            Artifact::All => self.timings.unit_finished(build_runner, id, unblocked, when),\n            Artifact::Metadata => self\n                .timings\n                .unit_rmeta_finished(build_runner, id, unblocked, when),"
+      },
+      {
+        "old": "        if build_runner.bcx.build_config.emit_json() {\n            let mut shell = build_runner.bcx.gctx.shell();\n            let msg = machine_message::BuildFinished",
+        "new": "        if build_runner.bcx.build_config.emit_json()\n            && !build_runner.bcx.build_config.timing_report\n        {\n            let mut shell = build_runner.bcx.gctx.shell();\n            let msg = machine_message::BuildFinished"
+      },
+      {
+        "old": "pub struct JobQueue<'gctx> {",
+        "new": "pub struct JobQueue {"
+      },
+      {
+        "old": "    timings: Timings<'gctx>,\n}",
+        "new": "    timings: Timings,\n}"
+      },
+      {
+        "old": "    timings: Timings<'gctx>,\n",
+        "new": "    timings: Timings,\n"
+      },
+      {
+        "old": "impl<'gctx> JobQueue<'gctx> {\n    pub fn new(bcx: &BuildContext<'_, 'gctx>) -> JobQueue<'gctx> {",
+        "new": "impl JobQueue {\n    pub fn new(bcx: &BuildContext<'_, '_>) -> JobQueue {"
+      },
+      {
+        "old": "        build_runner: &BuildRunner<'_, 'gctx>,",
+        "new": "        build_runner: &BuildRunner<'_, '_>,"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/job_queue/job_state.rs",
+    "sha256": "20b5f2751ae8e3cc79368261f4c1244947835ed512b0e29729c942153b148f64",
+    "edits": [
+      {
+        "old": "use crate::util::interning::InternedString;",
+        "new": "use crate::util::interning::InternedString;\nuse crate::util::logger::EventTime;"
+      },
+      {
+        "old": "        self.messages.push(Message::Run(self.id, cmd.to_string()));",
+        "new": "        let when = EventTime::now();\n        self.messages.push(Message::Run(self.id, cmd.to_string(), when));"
+      },
+      {
+        "old": "        self.rmeta_required.set(false);\n        self.messages\n            .push(Message::Finish(self.id, Artifact::Metadata, Ok(())));",
+        "new": "        self.rmeta_required.set(false);\n        self.messages\n            .push(Message::Finish(self.id, Artifact::Metadata, Ok(()), EventTime::now()));"
+      },
+      {
+        "old": "        if self.rmeta_required.get() && sender.result.as_ref().unwrap().is_ok() {\n            self.messages\n                .push(Message::Finish(self.id, Artifact::Metadata, Ok(())));",
+        "new": "        if self.rmeta_required.get() && sender.result.as_ref().unwrap().is_ok() {\n            self.messages\n                .push(Message::Finish(self.id, Artifact::Metadata, Ok(()), EventTime::now()));"
+      },
+      {
+        "old": "self.messages.push(Message::SectionTiming(self.id, section));",
+        "new": "self.messages.push(Message::SectionTiming(self.id, section, EventTime::now()));"
+      },
+      {
+        "old": ".push(Message::Finish(self.id, Artifact::All, result));",
+        "new": ".push(Message::Finish(self.id, Artifact::All, result, EventTime::now()));"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/timings/mod.rs",
+    "sha256": "4a850e5e0e9f7a144161d582b0b6fe8ec255bfeede52b56a1f22d5d445a34317",
+    "edits": [
+      {
+        "old": "use crate::util::log_message::LogMessage;",
+        "new": "use crate::util::log_message::LogMessage;\nuse crate::util::logger::EventTime;"
+      },
+      {
+        "old": "use std::io::BufWriter;",
+        "new": "use std::io::{BufWriter, Write};"
+      },
+      {
+        "old": "    pub start: f64,\n    pub duration: f64,",
+        "new": "    pub start: f64,\n    #[serde(skip)]\n    pub ready: Option<f64>,\n    #[serde(skip)]\n    pub rmeta: Option<f64>,\n    pub duration: f64,"
+      },
+      {
+        "old": "    /// Mark that a unit has started running.\n    pub fn unit_start(&mut self, build_runner: &BuildRunner<'_, '_>, id: JobId, unit: Unit) {",
+        "new": "    pub(crate) fn unit_ready(&self, build_runner: &BuildRunner<'_, '_>, unit: &Unit) {\n        if let Some(logger) = build_runner.bcx.logger {\n            let elapsed = self.start.elapsed().as_secs_f64();\n            logger.log(LogMessage::UnitReady { index: self.unit_to_index[unit], elapsed });\n        }\n    }\n\n    /// Mark that a unit has started running.\n    pub(crate) fn unit_start(&mut self, build_runner: &BuildRunner<'_, '_>, id: JobId, unit: Unit, when: EventTime) {"
+      },
+      {
+        "old": "        let start = self.start.elapsed().as_secs_f64();\n        logger.log(LogMessage::UnitStarted {\n            index: self.unit_to_index[&unit],\n            elapsed: start,\n        });",
+        "new": "        let elapsed = when.instant.duration_since(self.start).as_secs_f64();\n        logger.log_at(LogMessage::UnitStarted {\n            index: self.unit_to_index[&unit],\n            elapsed,\n        }, when.timestamp);"
+      },
+      {
+        "old": "    pub fn unit_rmeta_finished(",
+        "new": "    pub(crate) fn unit_rmeta_finished("
+      },
+      {
+        "old": "    pub fn unit_finished(",
+        "new": "    pub(crate) fn unit_finished("
+      },
+      {
+        "old": "    pub fn unit_section_timing(",
+        "new": "    pub(crate) fn unit_section_timing("
+      },
+      {
+        "old": "        unblocked: Vec<&Unit>,\n    ) {\n        let Some(logger) = build_runner.bcx.logger else {\n            return;\n        };\n        // `id`",
+        "new": "        unblocked: Vec<&Unit>,\n        when: EventTime,\n    ) {\n        let Some(logger) = build_runner.bcx.logger else {\n            return;\n        };\n        // `id`"
+      },
+      {
+        "old": "        let elapsed = self.start.elapsed().as_secs_f64();\n\n        let unblocked = unblocked.iter().map(|u| self.unit_to_index[u]).collect();\n        logger.log(LogMessage::UnitRmetaFinished {\n            index: self.unit_to_index[unit],\n            elapsed,\n            unblocked,\n        });",
+        "new": "        let elapsed = when.instant.duration_since(self.start).as_secs_f64();\n\n        let unblocked = unblocked.iter().map(|u| self.unit_to_index[u]).collect();\n        logger.log_at(LogMessage::UnitRmetaFinished {\n            index: self.unit_to_index[unit],\n            elapsed,\n            unblocked,\n        }, when.timestamp);"
+      },
+      {
+        "old": "        unblocked: Vec<&Unit>,\n    ) {\n        let Some(logger) = build_runner.bcx.logger else {\n            return;\n        };\n        // See note",
+        "new": "        unblocked: Vec<&Unit>,\n        when: EventTime,\n    ) {\n        let Some(logger) = build_runner.bcx.logger else {\n            return;\n        };\n        // See note"
+      },
+      {
+        "old": "        let elapsed = self.start.elapsed().as_secs_f64();\n\n        let unblocked = unblocked.iter().map(|u| self.unit_to_index[u]).collect();\n        logger.log(LogMessage::UnitFinished {\n            index: self.unit_to_index[&unit],\n            elapsed,\n            unblocked,\n        });",
+        "new": "        let elapsed = when.instant.duration_since(self.start).as_secs_f64();\n\n        let unblocked = unblocked.iter().map(|u| self.unit_to_index[u]).collect();\n        logger.log_at(LogMessage::UnitFinished {\n            index: self.unit_to_index[&unit],\n            elapsed,\n            unblocked,\n        }, when.timestamp);"
+      },
+      {
+        "old": "        section_timing: &SectionTiming,\n    ) {",
+        "new": "        section_timing: &SectionTiming,\n        when: EventTime,\n    ) {"
+      },
+      {
+        "old": "        let elapsed = self.start.elapsed().as_secs_f64();\n\n        let index = self.unit_to_index[&unit];\n        let section = section_timing.name.clone();\n        logger.log(match",
+        "new": "        let elapsed = when.instant.duration_since(self.start).as_secs_f64();\n\n        let index = self.unit_to_index[&unit];\n        let section = section_timing.name.clone();\n        logger.log_at(match"
+      },
+      {
+        "old": "                section,\n            },\n        })\n    }",
+        "new": "                section,\n            },\n        }, when.timestamp)\n    }"
+      },
+      {
+        "old": "    /// Call this when all units are finished.",
+        "new": "    /// Render at the end of compilation work, excluding the report's own cost."
+      },
+      {
+        "old": "        if let Some(logger) = build_runner.bcx.logger\n            && let Some(logs) = logger.get_logs()",
+        "new": "        let build_elapsed = self.start.elapsed().as_secs_f64();\n        if let Some(logger) = build_runner.bcx.logger\n            && let Some(logs) = logger.get_logs()"
+      },
+      {
+        "old": "            let mut ctx = prepare_context(logs.into_iter(), run_id, false)?;\n            ctx.error = error;\n            ctx.cpu_usage = &self.cpu_usage;\n            report::write_html(ctx, &mut f)?;",
+        "new": "            let mut ctx = prepare_context(logs.into_iter().map(Ok), run_id, false)?;\n            ctx.error = error;\n            ctx.success = Some(error.is_none());\n            ctx.build_elapsed = Some(build_elapsed);\n            ctx.cpu_usage = &self.cpu_usage;\n            report::write_html(ctx, &mut f)?;\n            f.flush()?;\n            drop(f);"
+      },
+      {
+        "old": "use crate::util::{CargoResult, GlobalContext};",
+        "new": "use crate::util::CargoResult;"
+      },
+      {
+        "old": "pub struct Timings<'gctx> {\n    gctx: &'gctx GlobalContext,",
+        "new": "pub struct Timings {"
+      },
+      {
+        "old": "impl<'gctx> Timings<'gctx> {\n    pub fn new(bcx: &BuildContext<'_, 'gctx>) -> Timings<'gctx> {",
+        "new": "impl Timings {\n    pub fn new(bcx: &BuildContext<'_, '_>) -> Timings {"
+      },
+      {
+        "old": "            return Timings {\n                gctx: bcx.gctx,\n",
+        "new": "            return Timings {\n"
+      },
+      {
+        "old": "        Timings {\n            gctx: bcx.gctx,\n",
+        "new": "        Timings {\n"
+      },
+      {
+        "old": "            let mut shell = self.gctx.shell();",
+        "new": "            let mut shell = build_runner.bcx.gctx.shell();"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_report/timings.rs",
+    "sha256": "cb7a5820439899a18f4062fa196d8edbf778a7cfc7fbb76a9ec9a5ed18ea05d2",
+    "edits": [
+      {
+        "old": "use std::io::BufReader;",
+        "new": "use std::io::{BufRead, BufReader};"
+      },
+      {
+        "old": "use anyhow::Context as _;",
+        "new": "use anyhow::{Context as _, ensure};"
+      },
+      {
+        "old": "    /// Whether the job queue actually ran this unit.\n    started: bool,",
+        "new": "    /// Whether the job queue actually ran this unit.\n    started: bool,\n    finished: bool,"
+      },
+      {
+        "old": "    let reader = BufReader::new(File::open(&log)?);\n    let iter = serde_json::Deserializer::from_reader(reader)\n        .into_iter::<LogMessage>()\n        .enumerate()\n        .filter_map(|(idx, msg)| match msg {\n            Ok(msg) => Some(msg),\n            Err(e) => {\n                tracing::warn!(\"failed to parse log message at index {idx}: {e}\");\n                None\n            }\n        });",
+        "new": "    let mut reader = BufReader::new(File::open(&log)?);\n    let mut bytes = Vec::new();\n    let mut line = 0;\n    let expected_id = run_id.to_string();\n    #[derive(serde::Deserialize)]\n    struct Record {\n        run_id: Option<String>,\n        #[serde(flatten)]\n        message: LogMessage,\n    }\n    let iter = std::iter::from_fn(|| {\n        bytes.clear();\n        line += 1;\n        let read = reader.read_until(b'\\n', &mut bytes);\n        if matches!(&read, Ok(0)) {\n            return None;\n        }\n        Some((|| {\n            read.with_context(|| format!(\"reading log line {line}\"))?;\n            ensure!(bytes.ends_with(b\"\\n\"), \"unterminated log line {line}\");\n            let record: Record = serde_json::from_slice(&bytes)\n                .with_context(|| format!(\"invalid log line {line}\"))?;\n            ensure!(record.run_id.as_ref().is_none_or(|id| id == &expected_id),\n                \"unexpected session ID on log line {line}\");\n            Ok(record.message)\n        })())\n    });"
+      },
+      {
+        "old": "    I: Iterator<Item = LogMessage>,",
+        "new": "    I: Iterator<Item = CargoResult<LogMessage>>,"
+      },
+      {
+        "old": "        num_cpus: None,\n        error: &None,",
+        "new": "        num_cpus: None,\n        error: &None,\n        live: !error_if_no_units,\n        success: None,\n        build_elapsed: None,\n        incomplete_units: 0,"
+      },
+      {
+        "old": "    for msg in log {\n        match msg {",
+        "new": "    let mut build_started = false;\n    let mut unblocked_units = HashSet::default();\n    let validate_elapsed = |elapsed: f64| -> CargoResult<()> {\n        ensure!((0.0..=std::time::Duration::MAX.as_secs_f64()).contains(&elapsed),\n            \"invalid elapsed time {elapsed}\");\n        Ok(())\n    };\n    for msg in log {\n        ensure!(ctx.success.is_none(), \"unexpected log event after build-finished\");\n        match msg? {"
+      },
+      {
+        "old": "                let rustc_version = rustc_version_verbose",
+        "new": "                ensure!(!build_started, \"duplicate build-started event\");\n                build_started = true;\n                let rustc_version = rustc_version_verbose"
+      },
+      {
+        "old": "            LogMessage::UnitRegistered {\n                package_id,",
+        "new": "            LogMessage::BuildFinished { success, elapsed } => {\n                ensure!(!success || build_started, \"successful build has no build-started event\");\n                validate_elapsed(elapsed)?;\n                ctx.success = Some(success);\n                ctx.build_elapsed = Some(elapsed);\n            }\n            LogMessage::UnitRegistered {\n                package_id,"
+      },
+      {
+        "old": "                dependencies: _,\n            } => {\n                if requested {",
+        "new": "                dependencies,\n            } => {\n                ensure!(!units.contains_key(&index), \"duplicate registration of unit {index}\");\n                let initially_ready = dependencies.is_empty();\n                if requested {"
+      },
+      {
+        "old": "                    start: 0.0,\n                    duration: 0.0,",
+        "new": "                    start: 0.0,\n                    ready: initially_ready.then_some(0.0),\n                    rmeta: None,\n                    duration: 0.0,"
+      },
+      {
+        "old": "                        started: false,\n                    },",
+        "new": "                        started: false,\n                        finished: false,\n                    },"
+      },
+      {
+        "old": "            LogMessage::UnitFingerprint { status, .. } => match status {\n                FingerprintStatus::New => ctx.total_dirty += 1,\n                FingerprintStatus::Dirty => ctx.total_dirty += 1,\n                FingerprintStatus::Fresh => ctx.total_fresh += 1,\n            },\n            LogMessage::UnitStarted { index, elapsed } => {\n                units\n                    .entry(index)\n                    .and_modify(|unit| {\n                        unit.data.start = elapsed;\n                        unit.started = true;\n                    })\n                    .or_insert_with(|| {\n                        unreachable!(\"unit {index} must have been registered first\")\n                    });\n            }\n            LogMessage::UnitRmetaFinished {\n                index,\n                elapsed,\n                unblocked,\n            } => match units.entry(index) {\n                Entry::Occupied(mut e) => {\n                    let elapsed = f64::max(elapsed - e.get().data.start, 0.0);\n                    e.get_mut().data.unblocked_rmeta_units = unblocked;\n                    e.get_mut().data.duration = elapsed;\n                    e.get_mut().rmeta_time = Some(elapsed);\n                }\n                Entry::Vacant(_) => {\n                    tracing::warn!(\n                        \"section `frontend` ended, but unit {index} has no start recorded\"\n                    )\n                }\n            },\n            LogMessage::UnitSectionStarted {\n                index,\n                elapsed,\n                section,\n            } => match units.entry(index) {\n                Entry::Occupied(mut e) => {\n                    let elapsed = f64::max(elapsed - e.get().data.start, 0.0);\n                    if e.get_mut()\n                        .sections\n                        .insert(\n                            section.clone(),\n                            CompilationSection {\n                                start: elapsed,\n                                end: None,\n                            },\n                        )\n                        .is_some()\n                    {\n                        tracing::warn!(\n                            \"section `{section}` for unit {index} started more than once\",\n                        );\n                    }\n                }\n                Entry::Vacant(_) => {\n                    tracing::warn!(\n                        \"section `{section}` started, but unit {index} has no start recorded\"\n                    )\n                }\n            },\n            LogMessage::UnitSectionFinished {\n                index,\n                elapsed,\n                section,\n            } => match units.entry(index) {\n                Entry::Occupied(mut e) => {\n                    let elapsed = f64::max(elapsed - e.get().data.start, 0.0);\n                    if let Some(section) = e.get_mut().sections.get_mut(&section) {\n                        section.end = Some(elapsed);\n                    } else {\n                        tracing::warn!(\n                            \"section `{section}` for unit {index} ended, but section `{section}` has no start recorded\"\n                        );\n                    }\n                }\n                Entry::Vacant(_) => {\n                    tracing::warn!(\n                        \"section `{section}` ended, but unit {index} has no start recorded\"\n                    )\n                }\n            },\n            LogMessage::UnitFinished {\n                index,\n                elapsed,\n                unblocked,\n            } => match units.entry(index) {\n                Entry::Occupied(mut e) => {\n                    let elapsed = f64::max(elapsed - e.get().data.start, 0.0);\n                    e.get_mut().data.duration = elapsed;\n                    e.get_mut().data.unblocked_units = unblocked;\n                }\n                Entry::Vacant(_) => {\n                    tracing::warn!(\"unit {index} ended, but it has no start recorded\");\n                }\n            },\n",
+        "new": "            LogMessage::UnitFingerprint { index, status, .. } => {\n                ensure!(units.contains_key(&index), \"unregistered fingerprint unit {index}\");\n                match status {\n                    FingerprintStatus::New => ctx.total_dirty += 1,\n                    FingerprintStatus::Dirty => ctx.total_dirty += 1,\n                    FingerprintStatus::Fresh => ctx.total_fresh += 1,\n                }\n            }\n            LogMessage::UnitReady { index, elapsed } => {\n                validate_elapsed(elapsed)?;\n                let unit = units.get_mut(&index)\n                    .with_context(|| format!(\"unregistered ready unit {index}\"))?;\n                ensure!(!unit.started, \"readiness recorded after unit {index} started\");\n                unit.data.ready = Some(elapsed);\n            }\n            LogMessage::UnitStarted { index, elapsed } => {\n                validate_elapsed(elapsed)?;\n                let unit = units.get_mut(&index)\n                    .with_context(|| format!(\"unregistered started unit {index}\"))?;\n                ensure!(!unit.started, \"unit {index} started more than once\");\n                unit.data.start = elapsed;\n                unit.started = true;\n            }\n            LogMessage::UnitRmetaFinished {\n                index,\n                elapsed,\n                unblocked,\n            } => {\n                validate_elapsed(elapsed)?;\n                for target in &unblocked {\n                    ensure!(units.contains_key(target), \"unit {index} unblocked unregistered unit {target}\");\n                    ensure!(unblocked_units.insert(*target), \"unit {target} unblocked more than once\");\n                }\n                let unit = units.get_mut(&index)\n                    .with_context(|| format!(\"unregistered metadata unit {index}\"))?;\n                ensure!(unit.started && !unit.finished && unit.rmeta_time.is_none(),\n                    \"out-of-order metadata completion for unit {index}\");\n                let duration = elapsed - unit.data.start;\n                ensure!(duration >= 0.0, \"metadata ended before unit {index} started\");\n                unit.data.unblocked_rmeta_units = unblocked;\n                unit.data.rmeta = Some(elapsed);\n                unit.rmeta_time = Some(duration);\n            }\n            LogMessage::UnitSectionStarted {\n                index,\n                elapsed,\n                section,\n            } => {\n                validate_elapsed(elapsed)?;\n                let unit = units.get_mut(&index)\n                    .with_context(|| format!(\"unregistered section unit {index}\"))?;\n                ensure!(unit.started && !unit.finished && elapsed >= unit.data.start,\n                    \"out-of-order section {section} start for unit {index}\");\n                unit.sections.insert(section, CompilationSection {\n                    start: elapsed - unit.data.start,\n                    end: None,\n                });\n            }\n            LogMessage::UnitSectionFinished {\n                index,\n                elapsed,\n                section,\n            } => {\n                validate_elapsed(elapsed)?;\n                let unit = units.get_mut(&index)\n                    .with_context(|| format!(\"unregistered section unit {index}\"))?;\n                ensure!(unit.started && !unit.finished,\n                    \"out-of-order section {section} end for unit {index}\");\n                let duration = elapsed - unit.data.start;\n                let phase = unit.sections.get_mut(&section)\n                    .with_context(|| format!(\"no start for section {section} of unit {index}\"))?;\n                ensure!(phase.end.is_none() && duration >= phase.start,\n                    \"invalid section {section} end for unit {index}\");\n                phase.end = Some(duration);\n            }\n            LogMessage::UnitFinished {\n                index,\n                elapsed,\n                unblocked,\n            } => {\n                validate_elapsed(elapsed)?;\n                for target in &unblocked {\n                    ensure!(units.contains_key(target), \"unit {index} unblocked unregistered unit {target}\");\n                    ensure!(unblocked_units.insert(*target), \"unit {target} unblocked more than once\");\n                }\n                let unit = units.get_mut(&index)\n                    .with_context(|| format!(\"unregistered finished unit {index}\"))?;\n                ensure!(unit.started && !unit.finished, \"out-of-order completion for unit {index}\");\n                let duration = elapsed - unit.data.start;\n                ensure!(duration >= 0.0 && unit.rmeta_time.is_none_or(|end| end <= duration)\n                    && unit.sections.values().all(|phase| phase.end.unwrap_or(phase.start) <= duration),\n                    \"completion of unit {index} predates its start, metadata, or section timing\");\n                unit.data.duration = duration;\n                unit.data.unblocked_units = unblocked;\n                unit.finished = true;\n            }\n"
+      },
+      {
+        "old": "use indexmap::map::Entry;\n",
+        "new": ""
+      },
+      {
+        "old": "    // `cargo report timings` instead treats a unit-less\n    // log as corrupted or truncated and errors out.\n    // See https://github.com/rust-lang/cargo/issues/17212.\n    if error_if_no_units && units.is_empty() {",
+        "new": "    // A legacy log with no units and no completion marker cannot establish\n    // that it captured a valid empty compilation.\n    // See https://github.com/rust-lang/cargo/issues/17212.\n    if error_if_no_units && units.is_empty() && ctx.success.is_none() {"
+      },
+      {
+        "old": "    let started: HashSet<UnitIndex> = units\n        .iter()\n        .filter(|(_, entry)| entry.started)",
+        "new": "    ctx.incomplete_units = units.values().filter(|u| u.started && !u.finished).count();\n    let finished: HashSet<UnitIndex> = units\n        .iter()\n        .filter(|(_, entry)| entry.finished)"
+      },
+      {
+        "old": "    // Units that never started, like fresh units, and\n    // units that were run outside the job queue are\n    // excluded so they don't show up as zero-duration rows.\n    // See https://github.com/rust-lang/cargo/issues/17212.",
+        "new": "    // Only measured spans get duration rows. Indicate started units without\n    // a finish in the summary rather than treating them as zero or partial spans."
+      },
+      {
+        "old": "        .filter(|entry| entry.started)",
+        "new": "        .filter(|entry| entry.finished)"
+      },
+      {
+        "old": "                 started: _,\n             }| {",
+        "new": "                 started: _,\n                 finished: _,\n             }| {"
+      },
+      {
+        "old": "                data.unblocked_units.retain(|index| started.contains(index));\n                data.unblocked_rmeta_units\n                    .retain(|index| started.contains(index));",
+        "new": "                data.unblocked_units.retain(|index| finished.contains(index));\n                data.unblocked_rmeta_units\n                    .retain(|index| finished.contains(index));"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/timings/report.rs",
+    "sha256": "f02fcd4edb68cfa83c868490644485c00e6e06e963d69b50248e424e055087ef",
+    "edits": [
+      {
+        "old": "    /// Fatal error during the build.\n    pub error: &'a Option<anyhow::Error>,",
+        "new": "    /// Fatal error during the live compilation, if available.\n    pub error: &'a Option<anyhow::Error>,\n    /// Live reports are rendered before the compile operation returns.\n    pub live: bool,\n    /// Terminal outcome, or unknown for a legacy or interrupted log.\n    pub success: Option<bool>,\n    /// Invocation-to-completion elapsed time, if recorded.\n    pub build_elapsed: Option<f64>,\n    /// Started units without a measured end.\n    pub incomplete_units: usize,"
+      },
+      {
+        "old": "    // The last concurrency record should equal to the last unit finished time.\n    let duration = ctx.concurrency.last().map(|c| c.t).unwrap_or(0.0);",
+        "new": "    let last_unit_end = ctx.concurrency.last().map_or(0.0, |c| c.t);\n    let duration = ctx.build_elapsed.unwrap_or(0.0).max(last_unit_end);"
+      },
+      {
+        "old": "    write_summary_table(&ctx, f, duration)?;",
+        "new": "    write_summary_table(&ctx, f, last_unit_end)?;"
+      },
+      {
+        "old": "    duration: f64,\n) -> CargoResult<()> {\n    let targets",
+        "new": "    last_unit_end: f64,\n) -> CargoResult<()> {\n    let targets"
+      },
+      {
+        "old": "    let time_human = if duration > 60.0 {\n        format!(\" ({}m {:.1}s)\", duration as u32 / 60, duration % 60.0)\n    } else {\n        \"\".to_string()\n    };\n    let total_time = format!(\"{:.1}s{}\", duration, time_human);",
+        "new": "    let format_time = |duration: f64| {\n        if duration > 60.0 {\n            format!(\"{:.1}s ({}m {:.1}s)\", duration, duration as u64 / 60, duration % 60.0)\n        } else {\n            format!(\"{duration:.1}s\")\n        }\n    };\n    let total_time = ctx.build_elapsed.map_or_else(|| \"not recorded\".into(), format_time);\n    let elapsed_label = if ctx.live {\n        \"Invocation to timing report\"\n    } else {\n        \"Invocation to compilation result\"\n    };\n    let unit_span = ctx.unit_data.iter().map(|unit| unit.start).reduce(f64::min)\n        .map_or_else(|| \"not recorded\".into(), |first| format_time(last_unit_end - first));\n    let outcome = match (ctx.success, ctx.incomplete_units) {\n        (Some(true), 0) => \"Succeeded\",\n        (Some(true), _) => \"Succeeded; timing data is incomplete\",\n        (Some(false), _) => \"Failed\",\n        (None, _) => \"Unknown (interrupted or legacy log without a completion record)\",\n    };\n    let cpu_scope = if cfg!(windows) && !ctx.cpu_usage.is_empty() {\n        \"<tr><td>CPU sampling:</td><td>Calling thread's processor group on multi-group Windows; whole system on single-group Windows.</td></tr>\"\n    } else {\n        \"\"\n    };\n    let incomplete = if ctx.incomplete_units == 0 {\n        String::new()\n    } else {\n        format!(\"<tr><td>Incomplete units:</td><td>{} started without a recorded finish; omitted from duration and concurrency.</td></tr>\",\n            ctx.incomplete_units)\n    };"
+      },
+      {
+        "old": "<td>Total time:</td><td>{total_time}</td>\n</tr>\n<tr>\n<td>rustc:",
+        "new": "<td>{elapsed_label}:</td><td>{total_time}</td>\n</tr>\n<tr>\n<td>Measured unit span:</td><td>{unit_span}</td>\n</tr>\n<tr>\n<td>Build outcome:</td><td>{outcome}</td>\n</tr>\n{incomplete}\n{cpu_scope}\n<tr>\n<td>rustc:"
+      },
+      {
+        "old": "    units.sort_unstable_by(|a, b| b.duration.partial_cmp(&a.duration).unwrap());",
+        "new": "    units.sort_unstable_by(|a, b| b.duration.total_cmp(&a.duration).then_with(|| a.i.cmp(&b.i)));"
+      },
+      {
+        "old": "    let headers: Vec<_> = aggregated\n        .iter()\n        .find_map(|s| s.as_ref())\n        .map(|sections| {\n            sections\n                .iter()\n                // We don't want to show the \"Other\" section in the table,\n                // as it is usually a tiny portion out of the entire unit.\n                .filter(|(name, _)| !matches!(name, SectionName::Other))\n                .map(|s| s.0.clone())\n                .collect()\n        })\n        .unwrap_or_default();\n\n",
+        "new": "    // Keep the longest unit's phase order, then append phases seen only in\n    // other units. Group detailed and inferred columns with the same name.\n    let mut seen_headers = HashSet::default();\n    let headers: Vec<_> = aggregated.iter()\n        .filter_map(|sections| *sections)\n        .flatten()\n        .filter(|(name, _)| !matches!(name, SectionName::Other))\n        .filter(|(name, _)| seen_headers.insert(name.name()))\n        .map(|(name, _)| name)\n        .collect();\n\n"
+      },
+      {
+        "old": "                let pct = (duration / unit.duration) * 100.0;",
+        "new": "                let pct = if unit.duration > 0.0 { (duration / unit.duration) * 100.0 } else { 0.0 };"
+      },
+      {
+        "old": "            .flat_map(|sections| sections.into_iter().map(|s| (&s.0, &s.1)))",
+        "new": "            .flat_map(|sections| sections.iter().map(|s| (s.0.name(), &s.1)))"
+      },
+      {
+        "old": "format_duration(cells.remove(header))",
+        "new": "format_duration(cells.remove(&header.name()))"
+      },
+      {
+        "old": "                let duration = dep.sections.iter().flatten().find_map(|(name, section)| {\n                    matches!(name, SectionName::Frontend).then_some(section.end)\n                });\n\n                Some(dep.start + duration.unwrap_or(dep.duration))",
+        "new": "                Some(dep.rmeta.unwrap_or(dep.start + dep.duration))"
+      },
+      {
+        "old": "            let ready = ready_time(unit).unwrap_or(unit.start).min(unit.start);",
+        "new": "            let ready = unit.ready.or_else(|| ready_time(unit)).unwrap_or(unit.start).min(unit.start);"
+      },
+      {
+        "old": "        // We have some detailed compilation section timings, so we postprocess them\n        // Since it is possible that we do not have an end timestamp for a given compilation\n        // section, we need to iterate them and if an end is missing, we assign the end of\n        // the section to the start of the following section.\n        let mut sections = sections.into_iter().fold(\n            // The frontend section is currently implicit in rustc.\n            // It is assumed to start at compilation start and end when codegen starts,\n            // So we hard-code it here.\n            vec![(\n                SectionName::Frontend,\n                SectionData {\n                    start: 0.0,\n                    end: round_to_centisecond(end),\n                },\n            )],\n            |mut sections, (name, section)| {\n                let previous = sections.last_mut().unwrap();\n                // Setting the end of previous to the start of the current.\n                previous.1.end = section.start;\n\n                sections.push((\n                    SectionName::Named(name),\n                    SectionData {\n                        start: round_to_centisecond(section.start),\n                        end: round_to_centisecond(section.end.unwrap_or(end)),\n                    },\n                ));\n\n                sections\n            },\n        );\n\n        // We draw the sections in the pipeline graph in a way where the frontend\n        // section has the \"default\" build color, and then additional sections\n        // (codegen, link) are overlaid on top with a different color.\n        // However, there might be some time after the final (usually link) section,\n        // which definitely shouldn't be classified as \"Frontend\". We thus try to\n        // detect this situation and add a final \"Other\" section.\n        if let Some((_, section)) = sections.last()\n            && section.end < end\n        {\n            sections.push((\n                SectionName::Other,\n                SectionData {\n                    start: round_to_centisecond(section.end),\n                    end: round_to_centisecond(end),\n                },\n            ));\n        }\n",
+        "new": "        // Infer a missing end from the next phase, but keep explicit ends.\n        // Overlapping phases retain their measured durations; only uncovered\n        // gaps (including the tail) are counted as Other.\n        let mut phases: Vec<_> = sections.into_iter().collect();\n        phases.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));\n        let section_data = |start, end| SectionData {\n            start: round_to_centisecond(start),\n            end: round_to_centisecond(end),\n        };\n        let mut covered_end = phases[0].1.start;\n        let mut sections = vec![(SectionName::Frontend, section_data(0.0, covered_end))];\n        for (index, (name, section)) in phases.iter().enumerate() {\n            if section.start > covered_end {\n                sections.push((SectionName::Other, section_data(covered_end, section.start)));\n            }\n            let section_end = section.end.unwrap_or_else(|| {\n                phases.get(index + 1).map_or(end, |(_, next)| next.start)\n            });\n            sections.push((SectionName::Named(name.clone()), section_data(section.start, section_end)));\n            covered_end = covered_end.max(section_end);\n        }\n        if covered_end < end {\n            sections.push((SectionName::Other, section_data(covered_end, end)));\n        }\n"
+      }
+    ]
+  }
+]

@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::io::ErrorKind;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +30,8 @@ use crate::manager::ModelsCacheIdentity;
 use crate::manager::validate_catalog_capabilities;
 
 const MAX_CACHED_SCOPES: usize = 8;
+// Each scoped remote listing is bounded to 32 MiB by ModelsClient.
+const MAX_CACHE_BYTES: usize = MAX_CACHED_SCOPES * 32 * 1024 * 1024;
 // Keep the historical effort_updates_schema field name. Writers predating
 // schema 2 discarded supports_reasoning_effort_updates.
 const SLUG_PROVENANCE_CACHE_SCHEMA: u32 = 2;
@@ -228,7 +231,7 @@ impl ModelsCacheManager {
             .read_and_inspect(move |path, contents| {
                 evaluate_snapshot(
                     path,
-                    contents,
+                    contents.as_deref(),
                     &version,
                     &identity,
                     ttl,
@@ -251,7 +254,7 @@ impl ModelsCacheManager {
 
     async fn read_and_inspect<T: Send + 'static>(
         &self,
-        inspect: impl FnOnce(&std::path::Path, Option<&[u8]>) -> T + Send + 'static,
+        inspect: impl FnOnce(&std::path::Path, Option<Vec<u8>>) -> T + Send + 'static,
     ) -> io::Result<T> {
         let permit = Arc::clone(&self.read_permit)
             .acquire_owned()
@@ -262,12 +265,22 @@ impl ModelsCacheManager {
         // cancelled. Do not accumulate detached parsers on the async executor.
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let contents = match std::fs::read(&path) {
-                Ok(contents) => Some(contents),
-                Err(err) if err.kind() == ErrorKind::NotFound => None,
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(inspect(&path, None)),
                 Err(err) => return Err(err),
             };
-            Ok(inspect(&path, contents.as_deref()))
+            if file.metadata()?.len() > MAX_CACHE_BYTES as u64 {
+                return Err(cache_size_error());
+            }
+            // Bound the read itself: the same file can grow after the metadata check.
+            let mut contents = Vec::new();
+            file.take(MAX_CACHE_BYTES as u64 + 1)
+                .read_to_end(&mut contents)?;
+            if contents.len() > MAX_CACHE_BYTES {
+                return Err(cache_size_error());
+            }
+            Ok(inspect(&path, Some(contents)))
         })
         .await
         .map_err(|err| io::Error::other(format!("models cache read task failed: {err}")))?
@@ -297,7 +310,9 @@ impl ModelsCacheManager {
         let version = expected_version.to_owned();
         let identity = expected_identity.to_owned();
         let basis = self
-            .read_and_inspect(move |_, contents| write_basis_from_snapshot(contents, &version, &identity))
+            .read_and_inspect(move |_, contents| {
+                write_basis_from_snapshot(contents.as_deref(), &version, &identity)
+            })
             .await?;
         if !self.identity_is_current(expected_identity) {
             return Err(io::Error::new(
@@ -461,11 +476,7 @@ impl ModelsCacheManager {
     }
 
     async fn read_contents(&self) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(&self.cache_path).await {
-            Ok(contents) => Ok(Some(contents)),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
-        }
+        self.read_and_inspect(|_, contents| contents).await
     }
 
     async fn save_internal(
@@ -879,7 +890,7 @@ impl CachePublication {
         match self {
             Self::Catalog(mut current) => {
                 current.revision = Some(revision);
-                serde_json::to_vec(&ModelsCacheFile { current, previous }).map_err(invalid_json)
+                serialize_cache_file(&ModelsCacheFile { current, previous })
             }
             Self::Renewed {
                 fields, fetched_at, ..
@@ -894,10 +905,40 @@ impl CachePublication {
                     .collect();
                 current.insert("fetched_at", fetched_at.as_ref());
                 current.insert("revision", revision.as_ref());
-                serde_json::to_vec(&ModelsCacheFile { current, previous }).map_err(invalid_json)
+                serialize_cache_file(&ModelsCacheFile { current, previous })
             }
         }
     }
+}
+
+fn cache_size_error() -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidData,
+        format!("models cache exceeds {MAX_CACHE_BYTES} bytes"),
+    )
+}
+
+fn serialize_cache_file(value: &impl Serialize) -> io::Result<Vec<u8>> {
+    #[derive(Default)]
+    struct CacheBytes(Vec<u8>);
+
+    impl io::Write for CacheBytes {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > MAX_CACHE_BYTES - self.0.len() {
+                return Err(cache_size_error());
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut bytes = CacheBytes::default();
+    serde_json::to_writer(&mut bytes, value).map_err(invalid_json)?;
+    Ok(bytes.0)
 }
 
 // Keep the latest entry at the legacy top level for older readers, while newer

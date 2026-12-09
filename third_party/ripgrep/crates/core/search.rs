@@ -7,7 +7,7 @@ read and matched using the regex engine) and the printer. For example, the
 search worker is where things like preprocessors or decompression happens.
 */
 
-use std::{io, path::Path};
+use std::{borrow::Cow, io, path::Path};
 
 use {grep::matcher::Matcher, termcolor::WriteColor};
 
@@ -252,7 +252,11 @@ impl<W: WriteColor> SearchWorker<W> {
             self.config.binary_implicit.clone()
         };
         let path = haystack.path();
-        log::trace!("{}: binary detection: {:?}", path.display(), bin);
+        log::trace!(
+            "{}: binary detection: {:?}",
+            crate::messages::stderr_path(path).display(),
+            bin
+        );
 
         self.searcher.set_binary_detection(bin);
         if haystack.is_stdin() {
@@ -303,7 +307,8 @@ impl<W: WriteColor> SearchWorker<W> {
 
         let bin = self.config.preprocessor.as_ref().unwrap();
         let mut cmd = std::process::Command::new(bin);
-        cmd.arg(path).stdin(Stdio::from(File::open(path)?));
+        cmd.arg(child_path(path).as_ref())
+            .stdin(Stdio::from(File::open(path)?));
 
         let mut rdr = self.command_builder.build(&mut cmd).map_err(|err| {
             io::Error::new(
@@ -315,7 +320,7 @@ impl<W: WriteColor> SearchWorker<W> {
         })?;
         let result = self.search_reader(path, &mut rdr).map_err(|err| {
             io::Error::new(
-                io::ErrorKind::Other,
+                err.kind(),
                 format!("preprocessor command failed: '{cmd:?}': {err}"),
             )
         });
@@ -332,7 +337,7 @@ impl<W: WriteColor> SearchWorker<W> {
         let Some(ref decomp_builder) = self.decomp_builder else {
             return self.search_path(path);
         };
-        let mut rdr = decomp_builder.build(path)?;
+        let mut rdr = decomp_builder.build(child_path(path).as_ref())?;
         let result = self.search_reader(path, &mut rdr);
         let close_result = rdr.close();
         let search_result = result?;
@@ -353,15 +358,9 @@ impl<W: WriteColor> SearchWorker<W> {
         let Some(ref decomp_builder) = self.decomp_builder else {
             return self.search_path(path);
         };
-        let Some(mut rdr) = decomp_builder.build_by_magic(path).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!(
-                    "decompression reader could not be built for '{}': {err}",
-                    path.display(),
-                ),
-            )
-        })?
+        let Some(mut rdr) = decomp_builder
+            .build_by_magic(child_path(path).as_ref())
+            .map_err(io::Error::from)?
         else {
             return self.search_path(path);
         };
@@ -406,6 +405,16 @@ impl<W: WriteColor> SearchWorker<W> {
             #[cfg(feature = "pcre2")]
             PCRE2(ref m) => search_reader(m, searcher, printer, path, rdr),
         }
+    }
+}
+
+/// Child commands need a path that cannot be parsed as an option, even
+/// when the haystack builder stripped its leading "./".
+fn child_path(path: &Path) -> Cow<'_, Path> {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Cow::Owned(Path::new(".").join(path))
+    } else {
+        Cow::Borrowed(path)
     }
 }
 

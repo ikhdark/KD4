@@ -1,0 +1,264 @@
+[
+  {
+    "path": "src/ops/registry/cargo_publish.rs",
+    "sha256": "24c4633607d33f971f3b4cc42a156ac03914bcca005a13ade68f435b0ac4b469",
+    "edits": [
+      {
+        "old": "use std::time::Duration;\n",
+        "new": "use std::time::{Duration, Instant};\n"
+      },
+      {
+        "old": "    let mut source = SourceConfigMap::empty(gctx)?.load(registry_src)?;",
+        "new": "    let start = Instant::now();\n    let mut source = SourceConfigMap::empty(gctx)?.load(registry_src)?;"
+      },
+      {
+        "old": "    let now = std::time::Instant::now();\n    let sleep_time = Duration::from_secs(1);",
+        "new": "    let sleep_time = Duration::from_secs(1);"
+      },
+      {
+        "old": "        {\n            let _lock = gctx.acquire_package_cache_lock(CacheLockMode::DownloadExclusive)?;\n            // Force re-fetching the source",
+        "new": "        if start.elapsed() >= timeout {\n            break BTreeSet::new();\n        }\n        if let Some(_lock) = gctx.try_acquire_package_cache_lock(CacheLockMode::DownloadExclusive)? {\n            // Force re-fetching the source"
+      },
+      {
+        "old": "                if poll_one_package(registry_src, pkg, &mut *source)? {\n                    available.insert(*pkg);\n                }",
+        "new": "                let remaining = timeout.saturating_sub(start.elapsed());\n                match poll_one_package(registry_src, pkg, &*source, remaining)? {\n                    Some(true) => {\n                        available.insert(*pkg);\n                    }\n                    Some(false) => {}\n                    None => break,\n                }"
+      },
+      {
+        "old": "        let elapsed = now.elapsed();\n        if timeout < elapsed {\n            break BTreeSet::new();\n        }\n\n        progress.tick_now(elapsed.as_secs() as usize, max, \"\")?;\n        std::thread::sleep(sleep_time);",
+        "new": "        let elapsed = start.elapsed().as_secs().min(timeout.as_secs()) as usize;\n        progress.tick_now(elapsed, max, \"\")?;\n        let remaining = timeout.saturating_sub(start.elapsed());\n        if remaining.is_zero() {\n            break BTreeSet::new();\n        }\n        std::thread::sleep(sleep_time.min(remaining));"
+      },
+      {
+        "old": "    source: &dyn Source,\n) -> CargoResult<bool> {\n    let version_req = format!(\"={}\", pkg_id.version());\n    let query = Dependency::parse(pkg_id.name(), Some(&version_req), registry_src)?;\n    // Exact to avoid returning all for path/git\n    let summaries = crate::util::block_on(source.query_vec(&query, QueryKind::Exact))?;\n    Ok(!summaries.is_empty())",
+        "new": "    source: &dyn Source,\n    remaining: Duration,\n) -> CargoResult<Option<bool>> {\n    if remaining.is_zero() {\n        return Ok(None);\n    }\n    let start = Instant::now();\n    let version_req = format!(\"={}\", pkg_id.version());\n    let query = Dependency::parse(pkg_id.name(), Some(&version_req), registry_src)?;\n    // Exact to avoid returning all for path/git. The timer can cancel a sparse\n    // request or retry sleep when the query yields, but cannot preempt blocking\n    // calls inside a query (for example, a synchronous Git fetch).\n    let query = std::pin::pin!(source.query_vec(&query, QueryKind::Exact));\n    let delay = std::pin::pin!(futures_timer::Delay::new(\n        remaining.saturating_sub(start.elapsed())\n    ));\n    match crate::util::block_on(futures::future::select(delay, query)) {\n        futures::future::Either::Left(_) => Ok(None),\n        futures::future::Either::Right(_) if start.elapsed() >= remaining => Ok(None),\n        futures::future::Either::Right((summaries, _)) => Ok(Some(!summaries?.is_empty())),\n    }"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/config.rs",
+    "sha256": "da78d079946aa4b9618bcea64c363851acb03d46bd9c574e65fe282762299e4a",
+    "edits": [
+      {
+        "old": "use crate::util::data_structures::HashMap;",
+        "new": "use crate::util::data_structures::{HashMap, HashSet};"
+      },
+      {
+        "old": "        let orig_name = name;\n        let new_id = loop {",
+        "new": "        let orig_name = name;\n        let mut visited = HashSet::default();\n        visited.insert(orig_name.as_str());\n        let new_id = loop {"
+      },
+      {
+        "old": "            if name == orig_name {",
+        "new": "            if !visited.insert(name.as_str()) {"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/registry/download.rs",
+    "sha256": "5e6a5834bf7b7730de648c2dbc41c9a90ac32a1a861c45e61147df0aace38335",
+    "edits": [
+      {
+        "old": "use std::fs::{self, File, OpenOptions};",
+        "new": "use std::fs::{self, File};"
+      },
+      {
+        "old": "    // Attempt to open a read-only copy first to avoid an exclusive write\n    // lock and also work with read-only filesystems. Note that we check the\n    // length of the file like below to handle interrupted downloads.\n    //\n    // If this fails then we fall through to the exclusive path where we may\n    // have to redownload the file.",
+        "new": "    // Keep cache hits read-only. Empty files left by older Cargo versions\n    // still need to be replaced; new downloads are published atomically."
+      },
+      {
+        "old": "    let mut dst = OpenOptions::new()\n        .create(true)\n        .read(true)\n        .write(true)\n        .open(&path)\n        .with_context(|| format!(\"failed to open `{}`\", path.display()))?;\n    let meta = dst.metadata()?;\n    if meta.len() > 0 {\n        return Ok(dst);\n    }\n\n    dst.write_all(data)?;\n    dst.seek(SeekFrom::Start(0))?;\n    Ok(dst)",
+        "new": "    // A completed cache entry may have appeared while this request was in flight.\n    // Retain it if it has the expected size; shorter legacy partial files must\n    // not win over the verified download.\n    match File::open(path) {\n        Ok(file) if file.metadata()?.len() == data.len() as u64 => return Ok(file),\n        Ok(_) => {}\n        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}\n        Err(e) => return Err(e).with_context(|| format!(\"failed to open `{}`\", path.display())),\n    }\n\n    // Keep the final name unchanged until all verified bytes have been written.\n    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;\n    tmp.write_all(data)?;\n    tmp.as_file().sync_all()?;\n    tmp.seek(SeekFrom::Start(0))?;\n    tmp.persist(path)\n        .with_context(|| format!(\"failed to persist `{}`\", path.display()))"
+      },
+      {
+        "old": "/// Checks if a tarball of `pkg` has been already downloaded under the",
+        "new": "/// Evicts a legacy cached archive only when its checksum confirms corruption.\n/// Call after a cache hit fails to unpack; successful cache hits stay read-only.\npub(super) fn evict_corrupt(\n    cache_path: &Filesystem,\n    gctx: &GlobalContext,\n    pkg: PackageId,\n    checksum: &str,\n    mut file: File,\n) -> CargoResult<bool> {\n    file.seek(SeekFrom::Start(0))?;\n    let mut hash = Sha256::new();\n    hash.update_file(&file)?;\n    if hash.finish_hex() == checksum {\n        return Ok(false);\n    }\n    // Close the file before removing it, including on Windows.\n    drop(file);\n    let path = cache_path.join(pkg.tarball_name());\n    let path = gctx.assert_package_cache_locked(CacheLockMode::DownloadExclusive, &path);\n    fs::remove_file(path)\n        .with_context(|| format!(\"failed to remove corrupt archive `{}`\", path.display()))?;\n    Ok(true)\n}\n\n/// Checks if a tarball of `pkg` has been already downloaded under the"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/registry/http_remote.rs",
+    "sha256": "af215e754fb57d26b6c64b32c4ffc9b397933fb162eae51116d9bb373571162a",
+    "edits": [
+      {
+        "old": "        self.pending.update(|v| v + 1);\n        let response = loop {",
+        "new": "        struct Pending<'a>(&'a Cell<usize>);\n        impl Drop for Pending<'_> {\n            fn drop(&mut self) {\n                self.0.update(|v| v - 1);\n            }\n        }\n\n        self.pending.update(|v| v + 1);\n        let _pending = Pending(&self.pending);\n        let response = loop {"
+      },
+      {
+        "old": "        self.pending.update(|v| v - 1);\n        if !self.fresh.borrow_mut().insert(path.to_string()) {",
+        "new": "        if response.is_ok() && !self.fresh.borrow_mut().insert(path.to_string()) {"
+      },
+      {
+        "old": "                let response_index_version =\n                    if let Some(etag) = response.headers.get(http::header::ETAG) {\n                        format!(\"{}: {}\", ETAG, etag.to_str().unwrap())\n                    } else if let Some(lm) = response.headers.get(http::header::LAST_MODIFIED) {\n                        format!(\"{}: {}\", LAST_MODIFIED, lm.to_str().unwrap())\n                    } else {\n                        UNKNOWN.to_string()\n                    };",
+        "new": "                let validator = |header| {\n                    response\n                        .headers\n                        .get(header)\n                        .and_then(|value| value.to_str().ok())\n                };\n                let response_index_version = if let Some(etag) = validator(http::header::ETAG) {\n                    format!(\"{ETAG}: {etag}\")\n                } else if let Some(lm) = validator(http::header::LAST_MODIFIED) {\n                    format!(\"{LAST_MODIFIED}: {lm}\")\n                } else {\n                    UNKNOWN.to_string()\n                };"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/registry/index/cache.rs",
+    "sha256": "7a51b2e309ab6c2c9f4a92da5ce25e294f639ffbdf7fc6e3ae4dcb6693380722",
+    "edits": [
+      {
+        "old": "        let rest = &rest[4..];\n\n        let mut iter = split(rest, 0);",
+        "new": "        let rest = &rest[4..];\n        if rest.last() != Some(&0) {\n            bail!(\"malformed cache: missing record terminator\");\n        }\n\n        let mut iter = split(rest, 0);"
+      },
+      {
+        "old": "            let summary = iter.next().unwrap();",
+        "new": "            let Some(summary) = iter.next().filter(|summary| !summary.is_empty()) else {\n                bail!(\"malformed cache: missing summary for version {version}\");\n            };"
+      },
+      {
+        "old": "    fn put_inner(&self, cache_path: &PathBuf, value: &[u8]) -> std::io::Result<()> {",
+        "new": "    fn put_inner(&self, cache_path: &PathBuf, value: &[u8]) -> CargoResult<()> {"
+      },
+      {
+        "old": "        fs::write(cache_path, value)?;\n        Ok(())",
+        "new": "        cargo_util::paths::write_atomic(cache_path, value)"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/registry/mod.rs",
+    "sha256": "ff264012b2721389e7f5b7af47f2ac381ecc014cf9fc52caa00408a7ea14979b",
+    "edits": [
+      {
+        "old": "        match self.ops.download(package, &hash).await? {\n            MaybeLock::Ready(file) => self.get_pkg(package, &file).await.map(MaybePackage::Ready),\n            MaybeLock::Download {\n                url,\n                descriptor,\n                authorization,\n            } => Ok(MaybePackage::Download {\n                url,\n                descriptor,\n                authorization,\n            }),\n        }",
+        "new": "        let mut recovered = false;\n        loop {\n            match self.ops.download(package, &hash).await? {\n                MaybeLock::Ready(file) => match self.get_pkg(package, &file).await {\n                    Ok(pkg) => return Ok(MaybePackage::Ready(pkg)),\n                    Err(err) => {\n                        if !recovered\n                            && self.source_id.is_remote_registry()\n                            && self.gctx.network_allowed()\n                        {\n                            match download::evict_corrupt(\n                                self.ops.cache_path(),\n                                self.gctx,\n                                package,\n                                &hash,\n                                file,\n                            ) {\n                                Ok(true) => {\n                                    recovered = true;\n                                    continue;\n                                }\n                                Ok(false) => {}\n                                Err(e) => return Err(err.context(e)),\n                            }\n                        }\n                        return Err(err);\n                    }\n                },\n                MaybeLock::Download {\n                    url,\n                    descriptor,\n                    authorization,\n                } => {\n                    return Ok(MaybePackage::Download {\n                        url,\n                        descriptor,\n                        authorization,\n                    });\n                }\n            }\n        }"
+      }
+    ]
+  },
+  {
+    "path": "src/util/network/http_async.rs",
+    "sha256": "f5276736273c10a1229bb67a48a06ca84f27c91793d0b8e77a2e10b3be7e7e45",
+    "edits": [
+      {
+        "old": "use std::io::Cursor;\nuse std::io::Read;",
+        "new": "use std::io::{self, Cursor, Read, Seek, SeekFrom};\nuse std::net::UdpSocket;\n#[cfg(unix)]\nuse std::os::fd::AsRawFd;\n#[cfg(windows)]\nuse std::os::windows::io::AsRawSocket;"
+      },
+      {
+        "old": "use curl::easy::InfoType;\n",
+        "new": "use curl::easy::InfoType;\nuse curl::easy::SeekResult;\n"
+      },
+      {
+        "old": "use curl::multi::Multi;\n",
+        "new": "use curl::multi::{Multi, WaitFd};\n"
+      },
+      {
+        "old": "use portable_atomic::AtomicU64;\n",
+        "new": ""
+      },
+      {
+        "old": "use std::time::Instant;\n",
+        "new": ""
+      },
+      {
+        "old": "use crate::util::network::http::HttpTimeout;\n",
+        "new": ""
+      },
+      {
+        "old": "    BadHeader { name: String, bytes: Vec<u8> },\n}",
+        "new": "    BadHeader { name: String, bytes: Vec<u8> },\n\n    #[error(\"HTTP worker stopped before completing the request\")]\n    WorkerStopped,\n}"
+      },
+      {
+        "old": "#[derive(Default)]\nstruct Stats {\n    dl_remaining: AtomicI64,\n    dl_transferred: AtomicU64,\n}",
+        "new": "// Use a connected loopback socket as an extra descriptor for curl_multi_wait.\n// Unlike Multi::poll and MultiWaker, this also works with older libcurl.\nfn wake_pair() -> io::Result<(UdpSocket, UdpSocket)> {\n    let notify = UdpSocket::bind((\"127.0.0.1\", 0))?;\n    let listen = UdpSocket::bind((\"127.0.0.1\", 0))?;\n    notify.connect(listen.local_addr()?)?;\n    listen.connect(notify.local_addr()?)?;\n    notify.set_nonblocking(true)?;\n    listen.set_nonblocking(true)?;\n    Ok((notify, listen))\n}\n\nfn wake(socket: Option<&UdpSocket>) {\n    if let Some(socket) = socket {\n        // Only a notification: the channel/oneshot carries the actual state.\n        // A full socket already has notifications pending. The worker also has\n        // a bounded wait in case a notification cannot be delivered.\n        let _ = socket.send(&[0]);\n    }\n}\n\nstruct PendingResponse<'a> {\n    receiver: oneshot::Receiver<HttpResult<Response>>,\n    wake: Option<&'a UdpSocket>,\n}\n\nimpl Drop for PendingResponse<'_> {\n    fn drop(&mut self) {\n        // Publish cancellation before waking the worker.\n        self.receiver.close();\n        wake(self.wake);\n    }\n}\n\n#[derive(Default)]\nstruct Stats {\n    dl_remaining: AtomicI64,\n}"
+      },
+      {
+        "old": "    channel: Option<Sender<Message>>,\n    thread_handle: Option<JoinHandle<()>>,",
+        "new": "    channel: Option<Sender<Message>>,\n    wake: Option<UdpSocket>,\n    thread_handle: Option<JoinHandle<()>>,"
+      },
+      {
+        "old": "        let stats = Arc::new(Stats::default());\n        let timeout = handle_config.timeout.clone();\n        let worker_stats = stats.clone();\n        let handle = std::thread::spawn(move || {\n            WorkerServer::run(rx, handle_config.multiplexing, timeout, worker_stats)\n        });\n        Client {\n            channel: Some(tx),\n            thread_handle: Some(handle),",
+        "new": "        let (wake, listen) = match wake_pair() {\n            Ok((wake, listen)) => (Some(wake), Some(listen)),\n            Err(e) => {\n                debug!(\"could not create HTTP worker wake socket: {e}\");\n                (None, None)\n            }\n        };\n        let multiplexing = handle_config.multiplexing;\n        let handle = std::thread::spawn(move || WorkerServer::run(rx, multiplexing, listen));\n        Client {\n            channel: Some(tx),\n            wake,\n            thread_handle: Some(handle),"
+      },
+      {
+        "old": "            handle_config,\n            stats,\n",
+        "new": "            handle_config,\n            stats: Arc::new(Stats::default()),\n"
+      },
+      {
+        "old": "        let mut handle = self.request_helper(request)?;\n        // Configure the handle timeout since we're blocking here and not using the\n        // client-level timeout.\n        self.handle_config.timeout.configure2(&mut handle)?;\n",
+        "new": "        let handle = self.request_helper(request)?;\n"
+      },
+      {
+        "old": "        self.channel.as_ref().unwrap().send(req).unwrap();\n        receiver.await.unwrap()",
+        "new": "        self.channel\n            .as_ref()\n            .unwrap()\n            .send(req)\n            .map_err(|_| Error::WorkerStopped)?;\n        let mut pending = PendingResponse {\n            receiver,\n            wake: self.wake.as_ref(),\n        };\n        wake(pending.wake);\n        let result = (&mut pending.receiver).await;\n        pending.wake = None;\n        result.map_err(|_| Error::WorkerStopped)?"
+      },
+      {
+        "old": "        self.handle_config.configure2(&mut handle)?;\n",
+        "new": "        self.handle_config.configure2(&mut handle)?;\n        // Use libcurl's per-handle rate accounting for both downloads and uploads.\n        // Do not treat unstarted queued handles as low-speed transfers here;\n        // leave both admission and connection timer scheduling to libcurl.\n        self.handle_config.timeout.configure2(&mut handle)?;\n"
+      },
+      {
+        "old": "        for (name, value) in parts.headers {\n            if let Some(name) = name {\n                let value: &str = value.to_str().map_err(|_| Error::BadHeader {\n                    name: name.to_string(),\n                    bytes: value.as_bytes().to_owned(),\n                })?;\n                headers.append(&format!(\"{}: {}\", name, value))?;\n            }\n        }",
+        "new": "        for (name, value) in &parts.headers {\n            let value: &str = value.to_str().map_err(|_| Error::BadHeader {\n                name: name.to_string(),\n                bytes: value.as_bytes().to_owned(),\n            })?;\n            headers.append(&format!(\"{}: {}\", name, value))?;\n        }"
+      },
+      {
+        "old": "        // Join the thread\n        let _ = self.thread_handle.take().unwrap().join();",
+        "new": "        // Wake the worker to detach outstanding transfers, then join it.\n        wake(self.wake.as_ref());\n        let _ = self.thread_handle.take().unwrap().join();"
+      },
+      {
+        "old": "    /// Global timeout configuration\n    timeout: HttpTimeout,\n    /// Global transfer statistics\n    stats: Arc<Stats>,\n    /// Instant when the current low speed window started\n    low_speed_window_start: Instant,\n    /// Amount of total bytes transferred when the current low speed window started\n    low_speed_window_initial: u64,",
+        "new": "    /// Receives notifications for new work, cancellation and shutdown.\n    wake: Option<UdpSocket>,"
+      },
+      {
+        "old": "    fn run(\n        incoming_work: Receiver<Message>,\n        multiplex: bool,\n        timeout: HttpTimeout,\n        stats: Arc<Stats>,\n    ) {",
+        "new": "    fn run(incoming_work: Receiver<Message>, multiplex: bool, wake: Option<UdpSocket>) {"
+      },
+      {
+        "old": "            token: 0,\n            timeout,\n            stats,\n            low_speed_window_start: Instant::now(),\n            low_speed_window_initial: 0,\n        };\n        worker.worker_loop();",
+        "new": "            token: 0,\n            wake,\n        };\n        worker.worker_loop();\n        for (_, (handle, _)) in worker.handles.drain() {\n            drop(worker.multi.remove2(handle));\n        }"
+      },
+      {
+        "old": "        for (_token, (_handle, sender)) in self.handles.drain() {\n            let _ = sender.send(Err(e.clone()));\n        }",
+        "new": "        for (_, (handle, sender)) in self.handles.drain() {\n            drop(self.multi.remove2(handle));\n            let _ = sender.send(Err(e.clone()));\n        }"
+      },
+      {
+        "old": "    /// Marks the start of a new timeout window.\n    fn reset_low_speed_timeout(&mut self) {\n        self.low_speed_window_start = Instant::now();\n        self.low_speed_window_initial = self.stats.dl_transferred.load(Ordering::Acquire);\n    }\n\n    /// Return an error if we're at the end of a timeout window, we haven't\n    /// made enough progress.\n    fn check_low_speed_timeout(&mut self) -> Option<Error> {\n        // Make sure we've waited for the timeout duration\n        if Instant::now().duration_since(self.low_speed_window_start) < self.timeout.dur {\n            return None;\n        }\n\n        // Calculate how much we've transferred since the last check.\n        let current = self.stats.dl_transferred.load(Ordering::Acquire);\n        let transferred = current.saturating_sub(self.low_speed_window_initial);\n        self.reset_low_speed_timeout();\n        if transferred < self.timeout.low_speed_limit.into() {\n            Some(Error::TooSlow {\n                low_speed_limit: self.timeout.low_speed_limit,\n                timeout_dur: self.timeout.dur,\n                transferred,\n            })\n        } else {\n            None\n        }\n    }\n\n    fn worker_loop(&mut self) {\n        const INITIAL_DELAY: Duration = Duration::from_millis(1);\n        let mut wait_backoff = INITIAL_DELAY;\n        loop {\n            // Start any pending work.\n            while let Ok(msg) = self.incoming_work.try_recv() {\n                self.enqueue_request(msg);\n                wait_backoff = INITIAL_DELAY;\n            }\n\n",
+        "new": "    fn cancel_abandoned_requests(&mut self) {\n        let abandoned: Vec<_> = self\n            .handles\n            .iter()\n            .filter_map(|(&token, (_, sender))| sender.is_canceled().then_some(token))\n            .collect();\n        for token in abandoned {\n            if let Some((handle, _)) = self.handles.remove(&token) {\n                drop(self.multi.remove2(handle));\n            }\n        }\n    }\n\n    fn worker_loop(&mut self) {\n        'worker: loop {\n            // Drain notifications before checking their associated state so\n            // work queued after that check always leaves the socket readable.\n            if let Some(wake) = &self.wake {\n                let mut buf = [0];\n                while wake.recv(&mut buf).is_ok() {}\n            }\n            loop {\n                match self.incoming_work.try_recv() {\n                    Ok(msg) => self.enqueue_request(msg),\n                    Err(mpsc::TryRecvError::Empty) => break,\n                    Err(mpsc::TryRecvError::Disconnected) => break 'worker,\n                }\n            }\n            self.cancel_abandoned_requests();\n\n"
+      },
+      {
+        "old": "                        // Check for low speed timeout.\n                        if let Some(timeout_error) = self.check_low_speed_timeout() {\n                            self.fail_and_drain(&timeout_error);\n                            continue;\n                        }\n\n                        let max_timeout = Duration::from_millis(1000);\n                        let mut timeout = self\n                            .multi\n                            .get_timeout()\n                            .ok()\n                            .flatten()\n                            .unwrap_or(max_timeout)\n                            .min(max_timeout);\n                        if timeout.is_zero() {\n                            // curl said not to wait.\n                            continue;\n                        }\n                        // Ideally we would use `Multi::poll` + a `MultiWaker` instead of `Multi::wait`\n                        // to wake the thread when new work is queued. But it requires curl 7.68+,\n                        // which is not available everywhere we support.\n                        //\n                        // Instead, we use an exponential backoff approach so that as long as requests\n                        // are being queued, we poll quickly to allow the requests to be added sooner.\n                        // Without this, we end up sitting in `Multi::wait` too long while new work is\n                        // added to the channel.\n                        //\n                        // `get_timeout` says we should wait *at most* the timeout amount, so reducing\n                        // the wait time is fine.\n                        if wait_backoff < timeout {\n                            wait_backoff *= 2;\n                            timeout = wait_backoff\n                        }\n                        trace!(\n                            pending = self.handles.len(),\n                            timeout = timeout.as_millis(),\n                            \"curl wait\"\n                        );\n                        if let Err(e) = self.multi.wait(&mut [], timeout) {\n                            self.fail_and_drain(&Error::Multi(e));\n                        }\n",
+        "new": "                        if let Err(e) = self.wait_for_activity() {\n                            self.fail_and_drain(&Error::Multi(e));\n                        }\n"
+      },
+      {
+        "old": "                                self.reset_low_speed_timeout();\n                                self.enqueue_request(msg);\n                                wait_backoff = INITIAL_DELAY;",
+        "new": "                                self.enqueue_request(msg);"
+      },
+      {
+        "old": "    /// Adds the request to the `Multi`, or send an error back through the channel.",
+        "new": "    fn wait_for_activity(&mut self) -> Result<(), curl::MultiError> {\n        let max_wait = if self.wake.is_some() {\n            Duration::from_secs(1)\n        } else {\n            Duration::from_millis(50)\n        };\n        let timeout = self\n            .multi\n            .get_timeout()\n            .ok()\n            .flatten()\n            .unwrap_or(max_wait)\n            .min(max_wait);\n        if timeout.is_zero() {\n            // libcurl has an immediate timer.\n            return Ok(());\n        }\n\n        if let Some(wake) = &self.wake {\n            let mut fd = WaitFd::new();\n            #[cfg(windows)]\n            fd.set_fd(wake.as_raw_socket() as _);\n            #[cfg(unix)]\n            fd.set_fd(wake.as_raw_fd());\n            fd.poll_on_read(true);\n            // The wake socket is waitable even when libcurl has no sockets.\n            self.multi.wait(&mut [fd], timeout)?;\n        } else {\n            // If loopback is unavailable, retain bounded polling. When curl has\n            // no waitable descriptor, consume the remaining wait in the work\n            // channel rather than immediately spinning in perform().\n            let start = std::time::Instant::now();\n            if self.multi.wait(&mut [], timeout)? == 0 {\n                let remaining = timeout.saturating_sub(start.elapsed());\n                if let Ok(msg) = self.incoming_work.recv_timeout(remaining) {\n                    self.enqueue_request(msg);\n                }\n            }\n        }\n        Ok(())\n    }\n\n    /// Adds the request to the `Multi`, or sends an error back through the channel."
+      },
+      {
+        "old": "    fn enqueue_request(&mut self, message: Message) {\n        match self.multi.add2(message.easy) {",
+        "new": "    fn enqueue_request(&mut self, message: Message) {\n        if message.sender.is_canceled() {\n            return;\n        }\n        match self.multi.add2(message.easy) {"
+      },
+      {
+        "old": "        self.global_stats\n            .dl_transferred\n            .fetch_add(data.len() as u64, Ordering::Release);\n",
+        "new": ""
+      },
+      {
+        "old": "        if let Some((name, value)) = handle_http_header(data)",
+        "new": "        // libcurl delivers status lines before each new response, even for\n        // redirects, authentication, proxy CONNECT and 1xx responses. Keep\n        // only the final block (and any trailers following that final block).\n        if data.starts_with(b\"HTTP/\") {\n            self.response.headers_mut().clear();\n            self.response.body_mut().clear();\n        } else if let Some((name, value)) = handle_http_header(data)"
+      },
+      {
+        "old": "    fn debug(&mut self, kind: InfoType, data: &[u8]) {",
+        "new": "    fn seek(&mut self, from: SeekFrom) -> SeekResult {\n        match self.request_body.seek(from) {\n            Ok(_) => SeekResult::Ok,\n            Err(_) => SeekResult::Fail,\n        }\n    }\n\n    fn debug(&mut self, kind: InfoType, data: &[u8]) {"
+      }
+    ]
+  },
+  {
+    "path": "src/util/network/http.rs",
+    "sha256": "c634e17b95f2e849e4bc1b0cef98aeb5cade7acf5f672d0ff3aba7df453618d7",
+    "edits": [
+      {
+        "old": "                } else if starts_with_ignore_case(line, \"h2h3 [authorization:\") {\n                    line = \"h2h3 [Authorization: [REDACTED]]\";\n                } else if starts_with_ignore_case(line, \"set-cookie\") {",
+        "new": "                } else if starts_with_ignore_case(line, \"proxy-authorization:\") {\n                    line = \"Proxy-Authorization: [REDACTED]\";\n                } else if starts_with_ignore_case(line, \"h2h3 [authorization:\") {\n                    line = \"h2h3 [Authorization: [REDACTED]]\";\n                } else if starts_with_ignore_case(line, \"h2h3 [proxy-authorization:\") {\n                    line = \"h2h3 [Proxy-Authorization: [REDACTED]]\";\n                } else if let Some(header) = line\n                    .strip_prefix(\"[HTTP/2] [\")\n                    .or_else(|| line.strip_prefix(\"[HTTP/3] [\"))\n                    .and_then(|rest| rest.split_once(\"] [\"))\n                    .map(|(_, header)| header)\n                    && (starts_with_ignore_case(header, \"authorization:\")\n                        || starts_with_ignore_case(header, \"proxy-authorization:\"))\n                {\n                    line = \"HTTP authorization header: [REDACTED]\";\n                } else if starts_with_ignore_case(line, \"set-cookie\") {"
+      }
+    ]
+  },
+  {
+    "path": "src/util/network/retry.rs",
+    "sha256": "ae875944d8de48d7105c036b7ea58ed57e1d190b159cf5b970962bf47990748c",
+    "edits": [
+      {
+        "old": "            http_async::Error::Multi(_) => {}\n            http_async::Error::BadHeader { .. } => {}",
+        "new": "            http_async::Error::Multi(_)\n            | http_async::Error::BadHeader { .. }\n            | http_async::Error::WorkerStopped => {}"
+      }
+    ]
+  }
+]

@@ -136,11 +136,8 @@ impl<T: HttpTransport> ModelsClient<T> {
             match envelope {
                 ModelsEnvelope::Codex(ModelsResponse { models }) => Ok(models),
                 ModelsEnvelope::Public { data } => {
-                    if data.iter().any(|model| model.id.trim().is_empty()) {
-                        return Err(ApiError::Stream(
-                            "models response contains an empty model id".into(),
-                        ));
-                    }
+                    // Apply the same per-row quarantine and all-invalid check as
+                    // full catalog responses at the publication boundary.
                     Ok(ModelInfo::from_public_model_ids(data.into_iter().map(|model| model.id)))
                 }
             }

@@ -7,7 +7,6 @@ import {
   fstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readSync,
   writeFileSync,
 } from "node:fs";
@@ -85,7 +84,42 @@ function readAsset(archive) {
 function capturedUsage(rollout, lineNumber, originalFunction, patchedFunction) {
   if (!Number.isSafeInteger(lineNumber) || lineNumber < 1)
     throw new Error("--usage-line must be a positive integer");
-  const line = readFileSync(rollout, "utf8").split(/\r?\n/)[lineNumber - 1];
+  // Seek by delimiters without retaining or decoding unrelated rollout lines.
+  // Decode the selected line once, so invalid UTF-8 and split multibyte
+  // characters retain the same behavior and hash as the old full-file read.
+  const fd = openSync(rollout, "r");
+  const scratch = Buffer.allocUnsafe(64 * 1024);
+  let remaining = lineNumber;
+  let length = 0;
+  const parts = [];
+  const append = (segment) => {
+    length += segment.length;
+    parts.push(Buffer.from(segment));
+  };
+  try {
+    for (;;) {
+      const count = readSync(fd, scratch, 0, scratch.length, null);
+      if (count === 0) break;
+      const chunk = scratch.subarray(0, count);
+      let first = 0;
+      let last;
+      while ((last = chunk.indexOf(0x0a, first)) !== -1) {
+        if (--remaining === 0) break;
+        first = last + 1;
+      }
+      if (remaining === 0) {
+        append(chunk.subarray(first, last));
+        break;
+      }
+      if (remaining === 1 && first < count) append(chunk.subarray(first));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  let bytes = Buffer.concat(parts, length);
+  if (remaining === 0 && bytes.at(-1) === 0x0d)
+    bytes = bytes.subarray(0, bytes.length - 1);
+  const line = bytes.toString("utf8");
   if (!line) throw new Error("The selected rollout line is missing");
   const event = JSON.parse(line);
   const info = event.payload?.info;

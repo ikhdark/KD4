@@ -36,13 +36,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_object_mut()
                 .ok_or("model is not an object")?
                 .remove("base_instructions");
+            let tier = |name: &str| {
+                let info = provider.info();
+                info.responses_service_tier(
+                    info.effective_base_url(None),
+                    &model,
+                    Some(name.to_string()),
+                )
+            };
             observations.push(json!({
                 "requested": slug,
                 "fallback": model.used_fallback_model_metadata,
                 "local_prompt": model.base_instructions == codex_protocol::models::default_base_instructions(),
-                "ultrafast_request": model.service_tier_for_request(Some("ultrafast".to_string())),
-                "default_request": model.service_tier_for_request(Some("default".to_string())),
-                "priority_request": model.service_tier_for_request(Some("priority".to_string())),
+                "ultrafast_request": tier("ultrafast"),
+                "default_request": tier("default"),
+                "priority_request": tier("priority"),
                 "metadata": metadata,
             }));
         }

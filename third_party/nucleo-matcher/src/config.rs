@@ -45,18 +45,13 @@ impl Config {
 }
 
 impl Config {
-    /// Configures the matcher with bonuses appropriate for matching file paths.
+    /// Configures the matcher in place with the same bonuses as [`Self::match_paths`].
     pub fn set_match_paths(&mut self) {
-        if cfg!(windows) {
-            self.delimiter_chars = b"/:\\";
-        } else {
-            self.delimiter_chars = b"/:";
-        }
-        self.bonus_boundary_white = BONUS_BOUNDARY;
-        self.initial_char_class = CharClass::Delimiter;
+        *self = self.clone().match_paths();
     }
 
-    /// Configures the matcher with bonuses appropriate for matching file paths.
+    /// Configures the matcher with bonuses for path separators: slash and, on Windows, backslash.
+    /// A colon is not a path separator.
     pub const fn match_paths(mut self) -> Self {
         if cfg!(windows) {
             self.delimiter_chars = b"/\\";

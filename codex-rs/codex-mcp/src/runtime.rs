@@ -12,7 +12,6 @@ use std::time::Duration;
 use codex_exec_server::Environment;
 use codex_exec_server::EnvironmentManager;
 use codex_exec_server::HttpClient;
-use codex_exec_server::ReqwestHttpClient;
 use codex_protocol::models::PermissionProfile;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
@@ -136,7 +135,7 @@ impl McpRuntimeContext {
             });
         }
         // Resolve `"local"` through the shared registry when available. Local
-        // HTTP is the one current exception: it can use the ambient HTTP client
+        // HTTP is the one current exception: it can use the configured local HTTP capability
         // even when no local Environment is configured.
         if let Some(environment) = self
             .environment_manager
@@ -166,12 +165,18 @@ impl McpRuntimeContext {
         server_name: &str,
         config: &codex_config::McpServerConfig,
     ) -> Result<Arc<dyn HttpClient>, String> {
-        Ok(self
-            .resolve_server_environment(server_name, config)?
-            .map_or_else(
-                || Arc::new(ReqwestHttpClient) as Arc<dyn HttpClient>,
-                |environment| environment.get_http_client(),
-            ))
+        let environment = self.resolve_server_environment(server_name, config)?;
+        Ok(self.http_client_for_environment(environment.as_deref()))
+    }
+
+    pub(crate) fn http_client_for_environment(
+        &self,
+        environment: Option<&Environment>,
+    ) -> Arc<dyn HttpClient> {
+        environment.map_or_else(
+            || self.environment_manager.local_http_client(),
+            Environment::get_http_client,
+        )
     }
 }
 

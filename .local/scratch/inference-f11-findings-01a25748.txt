@@ -1,0 +1,11 @@
+Open
+
+[F11] open Source repair landed; observe ordinary and remote-compaction HTTP lifecycle on the current binary. Delayed headers and phase deadlines remain unverified.
+
+```kdr-case-v2
+{"request":{"id":"msg_user_1de87cccb18e3fd9a446a5e79d984c06c6cf526ac0ca8a3e6b6f28e90db77bae","text":"read fully, then source fix.  do not start on prototypes, that will be done later."},"surfaces":{"compaction":{"path":"codex-rs/core/src/compact/remote/attempt.rs","review":{"text":"Remote compaction explicitly preserves its HTTP header allowance independently of the unchanged progress window."}},"http":{"path":"codex-rs/codex-api/src/endpoint/session.rs","review":{"text":"HTTP header acquisition consumes its own allowance; ordinary callers retain the provider default."}}},"obligations":{"F11":{"criterion":"Source checkpoint only: remote compaction sets an explicit HTTP header timeout, separate from the stream progress timeout.","surfaces":["compaction","http"],"disposition":"verified","evidence":{"kind":"source-line","surface":"compaction","line":"    prompt.http_response_header_timeout = Some(super::remote_compaction_http_header_timeout("}}}}
+```
+
+```kdr-original-inventory
+["F11"]
+```

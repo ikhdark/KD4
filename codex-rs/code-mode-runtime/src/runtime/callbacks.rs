@@ -1,6 +1,9 @@
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
 use codex_code_mode_protocol::MAX_TOOL_TIMEOUT_MS;
 use codex_code_mode_protocol::OutputAttribution;
+use codex_protocol::tool_failure::ToolDispatchState;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 
 use super::DEFAULT_LIST_KEYS_LIMIT;
 use super::MAX_LIST_KEYS_LIMIT;
@@ -30,7 +33,7 @@ pub(super) fn tool_callback(
             return;
         }
     };
-    if reject_unavailable_callback(scope, &mut retval) {
+    if reject_unavailable_callback(scope, Some(tool_index), &mut retval) {
         return;
     }
     let input = if args.length() == 0 {
@@ -66,7 +69,7 @@ pub(super) fn tool_callback(
     };
 
     // Serialization and option getters can call exit() reentrantly.
-    if reject_unavailable_callback(scope, &mut retval) {
+    if reject_unavailable_callback(scope, Some(tool_index), &mut retval) {
         return;
     }
 
@@ -80,7 +83,7 @@ pub(super) fn tool_callback(
         .get_slot::<RuntimeState>()
         .is_some_and(|state| !state.can_admit_callback())
     {
-        reject_callback_limit(scope, resolver, promise, &mut retval);
+        reject_callback_limit(scope, resolver, promise, Some(tool_index), &mut retval);
         return;
     }
 
@@ -1003,7 +1006,7 @@ pub(super) fn notify_callback(
     args: v8::FunctionCallbackArguments,
     mut retval: v8::ReturnValue<v8::Value>,
 ) {
-    if reject_unavailable_callback(scope, &mut retval) {
+    if reject_unavailable_callback(scope, None, &mut retval) {
         return;
     }
     let value = if args.length() == 0 {
@@ -1026,7 +1029,7 @@ pub(super) fn notify_callback(
         throw_type_error(scope, "notify expects non-empty text");
         return;
     }
-    if reject_unavailable_callback(scope, &mut retval) {
+    if reject_unavailable_callback(scope, None, &mut retval) {
         return;
     }
     let Some(resolver) = v8::PromiseResolver::new(scope) else {
@@ -1038,7 +1041,7 @@ pub(super) fn notify_callback(
         .get_slot::<RuntimeState>()
         .is_some_and(|state| !state.can_admit_callback())
     {
-        reject_callback_limit(scope, resolver, promise, &mut retval);
+        reject_callback_limit(scope, resolver, promise, None, &mut retval);
         return;
     }
     let resolver = v8::Global::new(scope, resolver);
@@ -1090,6 +1093,7 @@ fn skip_output_conversion(
 
 fn reject_unavailable_callback(
     scope: &mut v8::PinScope<'_, '_>,
+    tool_index: Option<usize>,
     retval: &mut v8::ReturnValue<v8::Value>,
 ) -> bool {
     if scope.is_execution_terminating()
@@ -1106,7 +1110,7 @@ fn reject_unavailable_callback(
     {
         if let Some(resolver) = v8::PromiseResolver::new(scope) {
             let promise = resolver.get_promise(scope);
-            reject_callback_limit(scope, resolver, promise, retval);
+            reject_callback_limit(scope, resolver, promise, tool_index, retval);
         } else {
             throw_type_error(scope, "failed to create callback promise");
         }
@@ -1119,12 +1123,37 @@ fn reject_callback_limit(
     scope: &mut v8::PinScope<'_, '_>,
     resolver: v8::Local<'_, v8::PromiseResolver>,
     promise: v8::Local<'_, v8::Promise>,
+    tool_index: Option<usize>,
     retval: &mut v8::ReturnValue<v8::Value>,
 ) {
     let message = format!(
         "code mode cell exceeded its limit of {MAX_OUTSTANDING_CALLBACKS_PER_CELL} outstanding tool and notification callbacks"
     );
-    let error = super::value::error_value(scope, &message);
+    let mut failure = ToolFailure::no_effects(ToolFailureCode::RetryableFailure, message);
+    failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
+    // This invocation can be submitted separately if a slot becomes free,
+    // but the refusal owns neither a waiter nor a resumable operation.
+    failure.safe_next_actions.clear();
+    if let Some(state) = scope.get_slot::<RuntimeState>() {
+        let requested_tool = tool_index.and_then(|index| state.enabled_tools.get(index));
+        failure.details = Some(serde_json::json!({
+            "reason": "callback_capacity",
+            "callback_kind": if tool_index.is_some() { "tool" } else { "notification" },
+            "requested_tool": requested_tool.map(|tool| &tool.tool_name),
+            "limit": MAX_OUTSTANDING_CALLBACKS_PER_CELL,
+            "outstanding_callbacks": state.outstanding_callbacks(),
+        }));
+    }
+    // Preserve the caught Error's message while exposing the same typed
+    // descriptor as a nested tool failure.
+    let error = super::value::error_value(scope, &failure.message);
+    if let Ok(detail) = serde_json::to_value(failure)
+        && let Ok(object) = v8::Local::<v8::Object>::try_from(error)
+        && let Some(value) = super::value::json_to_v8(scope, &detail)
+        && let Some(key) = v8::String::new(scope, "tool_failure")
+    {
+        object.create_data_property(scope, key.into(), value);
+    }
     resolver.reject(scope, error);
     retval.set(promise.into());
 }

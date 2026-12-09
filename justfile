@@ -231,10 +231,6 @@ release package:
 cargo-lane lane *args:
     @$lane = $args[1]; if ($lane -eq "--") { $lane = "auto" }; python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane $lane --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- @($args | Select-Object -Skip 2); exit $LASTEXITCODE
 
-[windows]
-cargo-lane-isolated-home lane *args:
-    @powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:KD4_JUST_ROOT "scripts\build\cargo-lane.ps1") -Lane "{{ lane }}" -IsolateCargoHome -WarmWaitSeconds "{{ rust_validation_wait_seconds }}" @($args | Select-Object -Skip 2); exit $LASTEXITCODE
-
 # Print the existing frozen build receipt for an exact Cargo command; never build.
 [windows]
 cargo-artifacts *args:

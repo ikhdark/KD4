@@ -228,7 +228,7 @@ const __codex_paginate_search = (search) => {
     let currentScope;
     const incomplete = (pattern, reason, message) => ({
       pattern, semantics, files: [], file_count: 0, match_count: 0,
-      complete: false, search_complete: false, continuation: null,
+      success: false, complete: false, search_complete: false, continuation: null,
       coverage: { complete: false, lower_bound: true, consistent: false,
         scope: currentScope, scope_exhausted: null, result_limit_hit: null,
         read_errors: { present: null }, reasons: [reason] },
@@ -303,7 +303,7 @@ const __codex_paginate_search = (search) => {
       if (state && !same(scope, await inventory(opts))) return incomplete(pattern, "search_scope_changed");
       if (!state) {
         const result = await search(request.pattern, opts, true);
-        if (!result.search_complete) return present({ ...result, continuation: null,
+        if (!result.search_complete) return present({ ...result, success: false, continuation: null,
           coverage: { ...result.coverage, scope: currentScope },
           pagination: { consistent: false, reason: "search_incomplete", count_scope: "search" } }, request.pattern);
         const after = await inventory(opts);

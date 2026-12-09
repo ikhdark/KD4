@@ -2,6 +2,7 @@ use crate::FunctionCallError;
 use crate::context_manager::estimate_image_bytes;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use crate::tools::context::FunctionToolFailureOutput;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::code_mode::VISIBLE_OUTPUT_TRUNCATED_KEY;
 use crate::tools::context::ToolCallSource;
@@ -24,6 +25,9 @@ use codex_protocol::items::TurnItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ImageUrlKind;
 use codex_protocol::models::classify_image_url;
+use codex_protocol::tool_failure::ToolDispatchState;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
@@ -165,13 +169,12 @@ impl DynamicToolHandler {
         let (response, missing_failure_detail, unscreened_images) = request_dynamic_tool(
             &session,
             &turn,
-            call_id,
+            call_id.clone(),
             self.tool_name.clone(),
             args,
             cancellation_token,
         )
-        .await
-        .map_err(FunctionCallError::RespondToModel)?;
+        .await?;
 
         let DynamicToolResponse {
             content_items,
@@ -227,7 +230,23 @@ impl DynamicToolHandler {
                 Value::from(unscreened_count),
             );
         }
-        Ok(boxed_tool_output(output))
+        if success {
+            Ok(boxed_tool_output(output))
+        } else {
+            // The client ended the request, but success=false supplies no
+            // claim about what it already did. Keep its content verbatim.
+            let failure = dynamic_failure_receipt(
+                ToolFailure::new(
+                    ToolFailureCode::Failed,
+                    "The dynamic client reported failure; external effects are unknown.",
+                )
+                .with_completed_execution(),
+                &turn,
+                &call_id,
+                "response_failure",
+            );
+            Ok(boxed_tool_output(FunctionToolFailureOutput { output, failure }))
+        }
     }
 }
 
@@ -433,6 +452,25 @@ async fn validate_dynamic_response(
     }
 }
 
+fn dynamic_failure_receipt(
+    mut failure: ToolFailure,
+    turn_context: &TurnContext,
+    call_id: &str,
+    phase: &'static str,
+) -> ToolFailure {
+    failure.details = Some(serde_json::json!({
+        "owner_call_id": format!("{}/{call_id}", turn_context.sub_id),
+        "phase": phase,
+    }));
+    failure
+}
+
+fn dynamic_not_admitted(code: ToolFailureCode, message: impl Into<String>) -> ToolFailure {
+    let mut failure = ToolFailure::no_effects(code, message);
+    failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
+    failure
+}
+
 #[expect(
     clippy::await_holding_invalid_type,
     reason = "active turn checks and dynamic tool response registration must remain atomic"
@@ -444,36 +482,53 @@ async fn request_dynamic_tool(
     tool_name: ToolName,
     arguments: Value,
     cancellation_token: CancellationToken,
-) -> Result<(DynamicToolResponse, Option<&'static str>, DeferredDynamicImages), String> {
+) -> Result<(DynamicToolResponse, Option<&'static str>, DeferredDynamicImages), FunctionCallError> {
     let namespace = tool_name.namespace;
     let tool = tool_name.name;
     let cleanup = tokio_util::sync::CancellationToken::new();
     let _cleanup_on_drop = cleanup.clone().drop_guard();
     let (tx_response, mut rx_response) = oneshot::channel();
     let event_id = call_id.clone();
+    let failure = |failure, phase| {
+        FunctionCallError::structured(dynamic_failure_receipt(
+            failure,
+            turn_context,
+            &event_id,
+            phase,
+        ))
+    };
     let originating_turn_state = {
         let mut active = session.active_turn.lock().await;
-        match active.as_mut() {
-            Some(at) => {
-                if crate::session::active_turn_has_other_id(at, &turn_context.sub_id) {
-                    return Err("dynamic tool originating turn is no longer active".to_string());
-                }
-                let mut ts = at.turn_state.lock().await;
-                ts.try_insert_pending_dynamic_tool(
-                    call_id.clone(),
-                    turn_context.sub_id.clone(),
-                    tx_response,
-                )
-                .ok()
-                .map(|()| Arc::clone(&at.turn_state))
-            }
-            None => None,
-        }
-    };
-    let Some(originating_turn_state) = originating_turn_state else {
-        return Err(format!(
-            "dynamic tool call id {event_id} is already pending or the turn is no longer active"
-        ));
+        let Some(at) = active
+            .as_mut()
+            .filter(|at| !crate::session::active_turn_has_other_id(at, &turn_context.sub_id))
+        else {
+            return Err(failure(
+                dynamic_not_admitted(
+                    ToolFailureCode::StaleInput,
+                    "dynamic tool originating turn is no longer active",
+                ),
+                "originating_turn_inactive",
+            ));
+        };
+        let mut ts = at.turn_state.lock().await;
+        ts.try_insert_pending_dynamic_tool(
+            call_id.clone(),
+            turn_context.sub_id.clone(),
+            tx_response,
+        )
+        .map_err(|_| {
+            // No second request was started, but the existing response owner
+            // still owns this call ID and may already have dispatched it.
+            failure(
+                ToolFailure::new(
+                    ToolFailureCode::UncertainEffects,
+                    format!("dynamic tool call id {event_id} is already pending"),
+                ),
+                "existing_response_owner",
+            )
+        })?;
+        Arc::clone(&at.turn_state)
     };
     let cleanup_turn_state = Arc::clone(&originating_turn_state);
     let cleanup_key = call_id.clone();
@@ -525,6 +580,7 @@ async fn request_dynamic_tool(
     };
     let mut early_response = None;
     let mut pending_legacy = None;
+    let legacy_dispatch_possible = canonical_start.is_some();
     let (canonical_accepted, legacy_accepted, dispatch_finished) =
         if let Some((canonical_accepted, legacy_events)) = canonical_start {
             let legacy_session = Arc::clone(session);
@@ -573,7 +629,33 @@ async fn request_dynamic_tool(
             "dynamic tool legacy request was accepted but the canonical start was not; completion unknown; inspect before retrying"
         }
         (false, false, true) => "dynamic tool start was rejected by the event channel; not dispatched",
+        (false, false, false) if legacy_dispatch_possible => {
+            "dynamic tool dispatch was interrupted without an acceptance receipt; completion unknown; inspect before retrying"
+        }
         (false, false, false) => "dynamic tool call was cancelled before dispatch; not dispatched",
+    };
+    let missing_failure = || {
+        if dispatched {
+            failure(
+                ToolFailure::new(ToolFailureCode::UncertainEffects, missing_response),
+                "response_missing_after_dispatch",
+            )
+        } else if dispatch_finished {
+            failure(
+                dynamic_not_admitted(ToolFailureCode::Failed, missing_response),
+                "start_rejected",
+            )
+        } else if legacy_dispatch_possible {
+            failure(
+                ToolFailure::new(ToolFailureCode::Cancelled, missing_response),
+                "start_interrupted",
+            )
+        } else {
+            failure(
+                dynamic_not_admitted(ToolFailureCode::Cancelled, missing_response),
+                "cancelled_before_dispatch",
+            )
+        }
     };
     let response = match response {
         Some(response) => {
@@ -623,7 +705,7 @@ async fn request_dynamic_tool(
         .await
         .remove_closed_pending_dynamic_tool(&event_id);
     if !dispatched && recorded == Some(false) {
-        return Err(missing_response.to_string());
+        return Err(missing_failure());
     }
     let terminal_session = Arc::clone(session);
     let terminal_turn = Arc::clone(turn_context);
@@ -665,6 +747,6 @@ async fn request_dynamic_tool(
         }
     }
 
-    response.ok_or_else(|| missing_response.to_string())
+    response.ok_or_else(missing_failure)
 }
 

@@ -289,14 +289,16 @@ where
         attempt,
         start,
     };
-    let (result, timing) = if telemetry.is_some() {
-        let interval_telemetry = telemetry.clone();
-        let observer: codex_http_client::TransportIntervalObserver = Arc::new(move |interval| {
-            if let Some(telemetry) = interval_telemetry.as_ref() {
-                telemetry.on_transport_interval(attempt, interval);
-            }
-        });
-        codex_http_client::capture_transport_timing_observed(send(req), Some(observer)).await
+    let (result, timing) = if let Some(telemetry) = telemetry.as_ref() {
+        let health = Arc::new(codex_http_client::TransportObserverHealth::default());
+        // Register before sending so cancellation can leave an observation.
+        // The native owner keeps only the health handle, not this callback.
+        telemetry.on_transport_observer_health(attempt, &health);
+        let interval_telemetry = Arc::clone(telemetry);
+        let observer: codex_http_client::TransportIntervalObserver =
+            Arc::new(move |interval| interval_telemetry.on_transport_interval(attempt, interval));
+        codex_http_client::capture_transport_timing_with_health(send(req), Some(observer), Some(health))
+            .await
     } else {
         (
             send(req).await,

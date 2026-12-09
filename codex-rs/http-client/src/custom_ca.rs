@@ -701,8 +701,7 @@ fn build_blocking_reqwest_client_with_env_and_policy(
 
 /// Reads environment values without mutating process-wide variables.
 impl ProcessEnv {
-    /// Absent and unreadable values both mean no override. Precedence and
-    /// empty-string handling below use the unmodified environment value.
+    /// Reads the value for the empty-string diagnostic, not for path selection.
     fn var(&self, key: &str) -> Option<String> {
         env::var(key).ok()
     }
@@ -714,7 +713,7 @@ impl ProcessEnv {
     /// attempt to open the current working directory or some other platform-specific oddity once
     /// it is converted into a path.
     fn non_empty_path(&self, key: &str) -> Option<PathBuf> {
-        self.var(key)
+        env::var_os(key)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     }
@@ -745,7 +744,8 @@ fn validate_rustls_ca_environment(
     env_source: &ProcessEnv,
 ) -> Result<(), BuildCustomCaTransportError> {
     if env_source.non_empty_path(CODEX_CA_CERT_ENV).is_none()
-        && env_source.var(SSL_CERT_FILE_ENV).as_deref() == Some("") {
+        && env_source.var(SSL_CERT_FILE_ENV).as_deref() == Some("")
+    {
         return Err(BuildCustomCaTransportError::InvalidCaFile {
             source_env: SSL_CERT_FILE_ENV,
             path: PathBuf::new(),

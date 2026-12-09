@@ -62,14 +62,21 @@ impl WasmStore {
     }
 
     pub fn load_language(&mut self, name: &str, bytes: &[u8]) -> Result<Language, WasmError> {
-        let name = CString::new(name).unwrap();
+        let name = CString::new(name).map_err(|_| WasmError {
+            kind: WasmErrorKind::Other,
+            message: "Language name contains a NUL byte".to_string(),
+        })?;
+        let length = u32::try_from(bytes.len()).map_err(|_| WasmError {
+            kind: WasmErrorKind::Parse,
+            message: "Wasm module exceeds the supported byte length".to_string(),
+        })?;
         unsafe {
             let mut error = MaybeUninit::<ffi::TSWasmError>::uninit();
             let language = ffi::ts_wasm_store_load_language(
                 self.0,
                 name.as_ptr(),
                 bytes.as_ptr().cast::<c_char>(),
-                bytes.len() as u32,
+                length,
                 error.as_mut_ptr(),
             );
             if language.is_null() {

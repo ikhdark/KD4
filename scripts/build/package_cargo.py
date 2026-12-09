@@ -37,6 +37,7 @@ PACKAGE_TARGET_DIR_ENV = "CODEX_PACKAGE_TARGET_DIR"
 RIPGREP_PROFILE = "release-lto"
 SOURCE_BUILD_STAMP = "codex-package-source-builds.json"
 DISCOVERY_TIMEOUT_SECONDS = 15
+SOURCE_GIT_STDERR_BYTES = 4096
 WINDOWS_LLVM_LLD_LINK_DEFAULT = shared_rust_tool_env.WINDOWS_LLVM_LLD_LINK_DEFAULT
 
 
@@ -750,8 +751,31 @@ def effective_tool_contents(spec, env, *, config_graph=None):
             unavailable["linker"] = {"status": "unavailable"}
     if linker:
         commands[linker_name] = linker
+    for name in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+        if name in commands:
+            # Even a native wrapper can dispatch to a different compiler or
+            # transform its arguments without changing the wrapper's bytes.
+            unavailable[name] = {
+                **executable_content_identity(commands.pop(name), env),
+                "status": "unavailable",
+                "error": "compiler wrapper dispatch cannot be qualified",
+            }
+    flags = [
+        value for name, value in env.items()
+        if name.endswith("RUSTFLAGS") or name in {"RUSTDOCFLAGS", "CARGO_ENCODED_RUSTFLAGS"}
+    ]
+    if any(
+        "codegen-backend" in value or "--sysroot" in value
+        for value in [*flags, *(json.dumps(config, default=str) for _, config in configs)]
+    ) or any(name.endswith("_CODEGEN_BACKEND") for name in env):
+        unavailable["compiler_flags"] = {
+            "status": "unavailable",
+            "error": "compiler backend or sysroot override cannot be qualified",
+        }
     return unavailable | {
-        name: executable_content_identity(command, env)
+        name: executable_content_identity(
+            command, env, rust_tool="rustc" if name == "rustc" else None
+        )
         for name, command in commands.items()
     }
 
@@ -1101,14 +1125,20 @@ def write_source_build_stamp(
         or stamp["build_recipe"] != recipe_before
     ):
         path.unlink(missing_ok=True)
-        raise RuntimeError("package build inputs changed during build; retry packaging")
+        detail = package_input_diagnostic(stamp["source"], stamp["build_recipe"])
+        raise RuntimeError(
+            "package build inputs changed during build; retry packaging"
+            + (f": {detail!a}" if detail else "")
+        )
     if source_before is not None and (
         source_before.get("status") != "ok"
         or not recipe_inputs_qualified(stamp["build_recipe"])
     ):
         path.unlink(missing_ok=True)
+        detail = package_input_diagnostic(source_before, stamp["build_recipe"])
         print(
             "package cargo reuse disabled: build inputs changed or could not be verified"
+            + (f": {detail!a}" if detail else "")
         )
         return
     entrypoints = {}
@@ -1165,23 +1195,33 @@ def source_build_stamp_matches(
     release_version: str | None = None,
 ) -> bool:
     stamp = read_source_build_stamp(target_dir, variant=variant)
-    if stamp is None:
+    if stamp is None or stamp.get("target") != spec.target or stamp.get("profile") != profile:
         return False
 
+    recipe = build_recipe_fingerprint(
+        spec=spec, profile=profile, cargo=cargo, release_version=release_version
+    )
     if not source_build_stamp_metadata_matches(
         stamp,
         spec=spec,
         profile=profile,
         variant=variant,
-        cargo=cargo,
-        release_version=release_version,
+        recipe=recipe,
     ):
+        detail = package_input_diagnostic({"status": "ok"}, recipe)
+        if detail:
+            print(f"package Cargo recipe unavailable: {detail!a}", file=sys.stderr)
         return False
 
     if not source_outputs_match_fingerprints(outputs, stamp.get("outputs")):
         return False
 
-    return source_build_stamp_source_matches(stamp)
+    source = source_tree_fingerprint()
+    if source.get("status") != "ok":
+        detail = package_input_diagnostic(source, recipe)
+        if detail:
+            print(f"package Cargo source unavailable: {detail!a}", file=sys.stderr)
+    return source_build_stamp_source_matches(stamp, source=source)
 
 
 def source_build_stamp_metadata_matches(
@@ -1209,6 +1249,22 @@ def source_build_stamp_metadata_matches(
         )
     )
     return recipe_inputs_qualified(recipe) and stamp.get("build_recipe") == recipe
+
+
+def package_input_diagnostic(source: dict, recipe: dict) -> str | None:
+    if source.get("status") != "ok":
+        return source.get("detail", source.get("reason"))
+    for name, evidence in (
+        ("external inputs", recipe["external_inputs"]),
+        ("Cargo config", recipe["cargo_config"]),
+        ("Cargo", recipe["cargo"]),
+        ("rustc", recipe["rustc"]),
+        *recipe["tools"].items(),
+    ):
+        if evidence.get("status") == "unavailable":
+            detail = evidence.get("reason") or evidence.get("error") or "not observed"
+            return f"{name}: {detail}"
+    return None
 
 
 def recipe_inputs_qualified(recipe: dict) -> bool:
@@ -1282,7 +1338,26 @@ def build_recipe_fingerprint(
         portable_target_config(spec),
     ]
 
-    cargo_identity = command_identity(cargo, "--version", "--verbose", env=effective_env)
+    cargo_identity = command_identity(
+        cargo, "--version", "--verbose", env=effective_env, rust_tool="cargo"
+    )
+    cargo_payload = selected_tool_payload(cargo_identity)
+    rustc_payload = selected_tool_payload(tools.get("rustc", {}))
+    sysroot = rustc_payload.get("sysroot")
+    if cargo_identity.get("status") != "unavailable" and (
+        sysroot is None
+        or (
+            Path(cargo_payload["dispatch_rustc"]) != Path(rustc_payload["path"])
+            if "dispatch_rustc" in cargo_payload
+            else Path(cargo_payload["path"]).parent != Path(sysroot) / "bin"
+        )
+    ):
+        # The compiler probed from this environment must be the physical
+        # toolchain associated with Cargo. A launcher that supplies a different
+        # effective toolchain cannot authorize skipping Cargo.
+        cargo_identity.update(
+            status="unavailable", error="Cargo compiler dispatch cannot be qualified"
+        )
     configs, config_fingerprint = config_graph
     if config_fingerprint["status"] == "ok" and any("include" in data for _, data in configs):
         version = re.match(r"cargo (\d+)\.(\d+)\.", cargo_identity.get("version", ""))
@@ -1300,7 +1375,9 @@ def build_recipe_fingerprint(
         "target": spec.target,
         "profile": profile,
         "cargo": cargo_identity,
-        "rustc": command_identity(rustc, "-Vv", env=effective_env),
+        "rustc": command_identity(
+            rustc, "-Vv", env=effective_env, content_identity=tools.get("rustc")
+        ),
         "tools": tools,
         "external_inputs": external_inputs,
         "environment": environment,
@@ -1501,6 +1578,10 @@ def external_input_fingerprint(
         if not manifest.is_file():
             raise ValueError(f"missing local dependency manifest: {manifest}")
         document = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        if path == root and '"codegen-backend":' in json.dumps(
+            document.get("profile", {}), default=str
+        ):
+            raise ValueError("Cargo profile codegen backend cannot be qualified")
         if path.is_relative_to(root) and (path != root or "package" in document):
             checkout_packages.add(path)
         local_edges(document, path)
@@ -1590,18 +1671,18 @@ def external_input_fingerprint(
                 path for path in sorted(checkout_packages)
                 if not any(parent in checkout_packages for parent in path.parents)
             ]
-            git_env = source_git_environment()
+            git = shutil.which("git")
+            if git is None:
+                raise ValueError("git-not-found while listing ignored Cargo inputs")
             batch: list[str] = []
             for path in package_roots:
                 batch.append(path.relative_to(root).as_posix())
                 if sum(len(item) + 3 for item in batch) >= 8_000 or path == package_roots[-1]:
-                    ignored = run_owned(
-                        ["git", "--literal-pathspecs", "ls-files", "--others", "--ignored",
-                         "--exclude-standard", "-z", "--", *batch],
-                        cwd=root, env=git_env, capture_output=True, check=True,
-                        timeout=DISCOVERY_TIMEOUT_SECONDS,
+                    ignored = run_git_bytes(
+                        git, "ignored Cargo inputs", "--literal-pathspecs", "ls-files",
+                        "--others", "--ignored", "--exclude-standard", "-z", "--", *batch,
                     )
-                    for entry in ignored.stdout.split(b"\0"):
+                    for entry in ignored.split(b"\0"):
                         if not entry:
                             continue
                         child = root / os.fsdecode(entry)
@@ -1644,17 +1725,23 @@ def resolve_command(command: str, *, env: dict[str, str] | None = None) -> str |
 
 
 def command_identity(
-    command: str, *args: str, env: dict[str, str] | None = None
+    command: str,
+    *args: str,
+    env: dict[str, str] | None = None,
+    content_identity: dict | None = None,
+    rust_tool: str | None = None,
 ) -> dict[str, object]:
     executable = resolve_command(command, env=env)
     if executable is None:
         return {"path": command, "status": "unavailable", "error": "tool not found"}
+    probe_env = dict(os.environ if env is None else env)
+    probe_env["RUSTUP_AUTO_INSTALL"] = "0"
     try:
         completed = run_owned(
             [executable, *args],
             check=True,
             cwd=CODEX_RS_ROOT,
-            env=env,
+            env=probe_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -1665,13 +1752,19 @@ def command_identity(
     return {
         "path": str(Path(executable).resolve()),
         "version": completed.stdout.strip(),
-        **executable_content_identity(
-            executable, env or dict(os.environ), resolved=True
+        **(
+            content_identity
+            if content_identity is not None
+            else executable_content_identity(
+                executable, probe_env, resolved=True, rust_tool=rust_tool
+            )
         ),
     }
 
 
-def executable_content_identity(command, env, *, resolved=False, _seen=frozenset()):
+def executable_content_identity(
+    command, env, *, resolved=False, rust_tool=None, _seen=frozenset()
+):
     executable = command if resolved else resolve_command(command, env=env)
     if executable is None or not Path(executable).is_file():
         return {"status": "unavailable", "path": command}
@@ -1699,7 +1792,9 @@ def executable_content_identity(command, env, *, resolved=False, _seen=frozenset
                 identity["status"] = "unavailable"
                 return identity
             target_identity = executable_content_identity(
-                str(target), env, resolved=True, _seen=_seen | {canonical}
+                str(target), env, resolved=True,
+                rust_tool=None if fields.get("args") else rust_tool,
+                _seen=_seen | {canonical},
             )
             identity["shim_target"] = target_identity
             # Argument-bearing launchers can load arbitrary scripts/configs.
@@ -1707,9 +1802,177 @@ def executable_content_identity(command, env, *, resolved=False, _seen=frozenset
             # must not authorize the fingerprint-only skip path.
             if fields.get("args") or target_identity.get("status") == "unavailable":
                 identity["status"] = "unavailable"
+        elif rust_tool is not None:
+            identify_rust_tool_payload(canonical, identity, env, rust_tool)
+        elif canonical.suffix.lower() in {".bat", ".cmd", ".ps1"}:
+            identity["status"] = "unavailable"
         return identity
     except (OSError, UnicodeError):
         return {"status": "unavailable", "path": str(canonical)}
+
+
+def selected_tool_payload(identity: dict) -> dict:
+    while True:
+        target = identity.get("shim_target") or identity.get("rustup_target")
+        if target is None:
+            return identity
+        identity = target
+
+
+def identify_rust_tool_payload(path: Path, identity: dict, env: dict, tool: str) -> None:
+    """Bind known Rustup proxies to their selected native toolchain on Windows."""
+    probe_env = {**env, "RUSTUP_AUTO_INSTALL": "0"}
+    probe_env.pop("RUSTUP_COMPLETE", None)
+
+    def probe(executable, *args):
+        completed = run_owned(
+            [str(executable), *args],
+            cwd=CODEX_RS_ROOT,
+            env=probe_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=DISCOVERY_TIMEOUT_SECONDS,
+        )
+        reported = Path(completed.stdout.decode("utf-8").strip())
+        if not reported.is_absolute():
+            raise ValueError("probe did not report an absolute toolchain path")
+        return reported.resolve(strict=True)
+
+    try:
+        name = f"{tool}.exe"
+        if path.name.lower() != name:
+            raise ValueError(f"opaque {tool} launcher")
+        rustup = path.with_name("rustup.exe")
+        if rustup.is_file() and (
+            rustup.samefile(path) or sha256_file(rustup) == identity["sha256"]
+        ):
+            selected = probe(rustup, "which", tool)
+            if selected.samefile(path) or selected.name.lower() != name:
+                raise ValueError(f"Rustup did not resolve a native {tool}")
+            payload = executable_content_identity(str(selected), env, resolved=True)
+            identity["rustup_target"] = payload
+            if payload.get("status") == "unavailable" or "shim_target" in payload:
+                raise ValueError(f"Rustup {tool} payload is unavailable")
+            path = selected
+        else:
+            payload = identity
+
+        if tool == "cargo":
+            locator = path.with_name("rustup-path.txt")
+            real_cargo = path.with_name("cargo-real.exe")
+            if locator.exists() or real_cargo.exists():
+                if "rustup_target" in identity:
+                    raise ValueError("Rustup Cargo payload has opaque dispatch")
+                if locator.resolve(strict=True) != locator or (
+                    real_cargo.resolve(strict=True) != real_cargo
+                    or real_cargo.samefile(path)
+                ):
+                    raise ValueError("Cargo dispatcher siblings are not independently bound")
+                with locator.open("rb") as handle:
+                    locator_bytes = handle.read(131_073)
+                if len(locator_bytes) > 131_072:
+                    raise ValueError("Cargo dispatcher Rustup locator exceeds its limit")
+                rustup = cargo_dispatch_rustup(path, real_cargo, locator_bytes, env)
+                identity["dispatch_locator_sha256"] = hashlib.sha256(locator_bytes).hexdigest()
+                identity["dispatch_rustup"] = source_output_fingerprint(rustup)
+                identity["dispatch_cargo"] = source_output_fingerprint(real_cargo)
+                if identity["dispatch_rustup"] is None or identity["dispatch_cargo"] is None:
+                    raise ValueError("Cargo dispatcher payload is missing")
+                identity["dispatch_rustc"] = str(probe(rustup, "which", "rustc"))
+            return
+
+        sysroot = probe(path, "--print", "sysroot")
+        if (sysroot / "bin" / name).resolve(strict=True) != path:
+            raise ValueError("rustc launcher is not the reported native compiler")
+        # Windows installs the compiler driver and LLVM DLLs alongside rustc.
+        # A toolchain can also ship DLLs and dynamically loaded backends in its
+        # rustlib subtree without changing the rustc launcher or its version.
+        rustlib = sysroot / "lib" / "rustlib"
+        def optional_children(directory):
+            try:
+                return list(directory.iterdir())
+            except FileNotFoundError:
+                return []
+
+        runtime = {
+            item for item in (sysroot / "bin").iterdir()
+            if item.suffix.lower() == ".dll"
+        }
+        for platform in rustlib.iterdir():
+            if platform.is_dir():
+                runtime.update(
+                    item for item in optional_children(platform / "lib")
+                    if item.suffix.lower() == ".dll"
+                )
+                runtime.update(optional_children(platform / "codegen-backends"))
+        payload["runtime"] = [
+            [item.relative_to(sysroot).as_posix(), sha256_file(item)]
+            for item in sorted(runtime)
+        ]
+        payload["sysroot"] = str(sysroot)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        identity.update(status="unavailable", error=str(error))
+
+
+def cargo_dispatch_rustup(path: Path, real_cargo: Path, locator: bytes, env: dict) -> Path:
+    """Use the locator contract in cargo_dispatch.rs, without starting Cargo."""
+    line = locator.decode("utf-8-sig")
+    line = line[:-2] if line.endswith("\r\n") else line.removesuffix("\n")
+    if not line or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in line):
+        raise ValueError("invalid Cargo dispatcher Rustup locator")
+
+    def local_absolute(candidate):
+        drive = candidate.drive.removeprefix("\\\\?\\")
+        return (
+            candidate.is_absolute()
+            and re.fullmatch("[a-zA-Z]:", drive) is not None
+            and all(part != ".." and ":" not in part for part in candidate.parts[1:])
+        )
+
+    def caller_path_entries(search):
+        # Match Rust's Windows env::split_paths: semicolons inside double
+        # quotes are literal, and quote characters are not part of entries.
+        quoted = False
+        entry = []
+        for char in search:
+            if char == '"':
+                quoted = not quoted
+            elif char == ";" and not quoted:
+                yield Path("".join(entry))
+                entry.clear()
+            else:
+                entry.append(char)
+        yield Path("".join(entry))
+
+    if line == "caller-path":
+        for entry in caller_path_entries(env.get("PATH", "")):
+            if not local_absolute(entry):
+                continue
+            candidate = entry / "rustup.exe"
+            try:
+                candidate.lstat()
+            except FileNotFoundError:
+                continue
+            if entry.resolve(strict=True) != path.parent:
+                break
+        else:
+            raise ValueError("Cargo dispatcher Rustup is absent on the caller's PATH")
+    else:
+        candidate = Path(line)
+        if not local_absolute(candidate) or candidate.name.lower() != "rustup.exe":
+            raise ValueError("Cargo dispatcher Rustup locator must name a local rustup.exe")
+    rustup = candidate.resolve(strict=True)
+    if (
+        not local_absolute(rustup)
+        or rustup.parent == path.parent
+        or rustup.name.lower() != "rustup.exe"
+        or rustup.samefile(path)
+        or rustup.samefile(real_cargo)
+    ):
+        raise ValueError("Cargo dispatcher Rustup path is recursive or opaque")
+    return rustup
 
 
 def files_fingerprint(paths: tuple[Path, ...]) -> dict[str, object]:
@@ -1738,13 +2001,16 @@ def source_tree_fingerprint() -> dict[str, str]:
 
     try:
         head = (
-            run_git_bytes(git, "rev-parse", "HEAD")
+            run_git_bytes(git, "rev-parse HEAD", "rev-parse", "HEAD")
             .decode("utf-8", "surrogateescape")
             .strip()
         )
-        tracked_names = run_git_bytes(git, "ls-files", "--cached", "-z", "--", ".")
+        tracked_names = run_git_bytes(
+            git, "list tracked Cargo sources", "ls-files", "--cached", "-z", "--", "."
+        )
         untracked_names = run_git_bytes(
-            git, "ls-files", "--others", "--exclude-standard", "-z", "--", "."
+            git, "list untracked Cargo sources", "ls-files", "--others",
+            "--exclude-standard", "-z", "--", "."
         )
         # Git display diffs do not bind raw worktree bytes: for example,
         # filters or checkout links can hide their changes. Hash ordinary
@@ -1781,10 +2047,10 @@ def source_tree_fingerprint() -> dict[str, str]:
             worktree.update(b"file\0" + (info.st_mode & 0o111).to_bytes(1, "big"))
             with path.open("rb") as source:
                 worktree.update(hashlib.file_digest(source, "sha256").digest())
-    except ValueError as error:
+    except (ValueError, SourceGitError) as error:
         return {"status": "unavailable", "reason": str(error)}
-    except (OSError, subprocess.SubprocessError):
-        return {"status": "unavailable", "reason": "unreadable-source"}
+    except (OSError, subprocess.SubprocessError) as error:
+        return {"status": "unavailable", "reason": "unreadable-source", "detail": str(error)}
 
     return {
         "status": "ok",
@@ -1805,23 +2071,39 @@ def source_git_environment() -> dict[str, str]:
     return env
 
 
-def run_git_bytes(git: str, *args: str) -> bytes:
-    process = subprocess.Popen(
-        [git, *args],
-        cwd=CODEX_RS_ROOT,
-        env=source_git_environment(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        stdout, _ = process.communicate(timeout=DISCOVERY_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.communicate(timeout=DISCOVERY_TIMEOUT_SECONDS)
-        raise
-    if process.returncode != 0:
-        raise subprocess.CalledProcessError(process.returncode, [git, *args])
-    return stdout
+class SourceGitError(OSError):
+    """A Git source probe failed without producing usable evidence."""
+
+
+def run_git_bytes(git: str, phase: str, *args: str) -> bytes:
+    # Successful stdout can contain a full NUL-delimited file list. Keep it
+    # separate from stderr and retain only the diagnostic tail on failure.
+    with tempfile.TemporaryFile() as stderr:
+        try:
+            completed = run_owned(
+                [git, *args],
+                cwd=CODEX_RS_ROOT,
+                env=source_git_environment(),
+                stdout=subprocess.PIPE,
+                stderr=stderr,
+                check=True,
+                timeout=DISCOVERY_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            if isinstance(error, subprocess.CalledProcessError):
+                cause = f"exit code {error.returncode}"
+            elif isinstance(error, subprocess.TimeoutExpired):
+                cause = f"timed out after {error.timeout}s"
+            else:
+                cause = str(error)
+            size = stderr.seek(0, os.SEEK_END)
+            stderr.seek(max(0, size - SOURCE_GIT_STDERR_BYTES))
+            tail = stderr.read(SOURCE_GIT_STDERR_BYTES).decode("utf-8", "replace").strip()
+            if tail:
+                prefix = "…" if size > SOURCE_GIT_STDERR_BYTES else ""
+                cause += f": {prefix}{tail}"
+            raise SourceGitError(f"Git {phase}: {cause}") from error
+        return completed.stdout
 
 
 def source_output_fingerprints(outputs: SourceBuildOutputs) -> dict[str, dict | None]:

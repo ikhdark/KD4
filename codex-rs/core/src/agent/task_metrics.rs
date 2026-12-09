@@ -18,6 +18,7 @@ use codex_agent_task_store::CriterionStatus;
 use codex_agent_task_store::GateKind;
 use codex_agent_task_store::GateStatus;
 use codex_otel::SessionTelemetry;
+use codex_protocol::protocol::TokenUsage;
 use std::collections::BTreeMap;
 use std::time::Duration;
 use std::time::Instant;
@@ -141,10 +142,9 @@ pub(crate) struct RoleUsage {
 
 /// Per-class token accounting for one agent's model requests.
 ///
-/// `total` is reported by the provider rather than derived, so a provider whose total
-/// does not equal the sum of its classes is preserved as measured instead of silently
-/// reconciled. Aggregate parent-plus-child comparisons need the classes separated:
-/// cached input and reasoning output have materially different costs from fresh input.
+/// Provider-reported subtotals are kept without reconciliation; only classes with
+/// canonical receipt coverage are exported. Cached input, cache writes and reasoning
+/// output are separate observations, not additional tokens to add to the total.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TokenClassTotals {
     pub coverage: Option<codex_protocol::protocol::TokenUsageCoverage>,
@@ -156,26 +156,34 @@ pub(crate) struct TokenClassTotals {
 }
 
 impl TokenClassTotals {
-    pub(crate) fn from_usage(usage: &codex_protocol::protocol::TokenUsage) -> Self {
+    pub(crate) fn from_usage(usage: &TokenUsage) -> Self {
+        let counts = [
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.output_tokens,
+            usage.reasoning_output_tokens,
+            usage.total_tokens,
+        ];
+        if counts.iter().any(|&count| count < 0) {
+            let mut usage = usage.clone();
+            usage.discard_negative_counts();
+            return Self::from_usage(&usage);
+        }
         Self {
-            coverage: usage.coverage,
-            input: usage.input_tokens.max(0) as u64,
-            cached_input: usage.cached_input_tokens.max(0) as u64,
-            output: usage.output_tokens.max(0) as u64,
-            reasoning_output: usage.reasoning_output_tokens.max(0) as u64,
-            total: usage.total_tokens.max(0) as u64,
+            // An interval or an unbacked subtotal must not acquire coverage when
+            // a later measured receipt is added.
+            coverage: usage.coverage.filter(|coverage| {
+                usage.interval_coverage.is_none()
+                    && (coverage.receipts != 0
+                        || (coverage.cache_write_input_tokens == 0 && counts == [0; 5]))
+            }),
+            input: usage.input_tokens as u64,
+            cached_input: usage.cached_input_tokens as u64,
+            output: usage.output_tokens as u64,
+            reasoning_output: usage.reasoning_output_tokens as u64,
+            total: usage.total_tokens as u64,
         }
     }
-
-    fn known(
-        self,
-        value: u64,
-        field: impl FnOnce(&codex_protocol::protocol::TokenUsageCoverage) -> u64,
-    ) -> Option<u64> {
-        let coverage = self.coverage?;
-        (!coverage.saturated && field(&coverage) == coverage.receipts).then_some(value)
-    }
-
 
     fn checked_add(self, other: Self) -> Option<Self> {
         Some(Self {
@@ -194,31 +202,29 @@ impl TokenClassTotals {
         })
     }
 
-    fn classes(self) -> [(&'static str, Option<u64>); 5] {
-        let non_cached_input = (|| {
-            let usage = codex_protocol::protocol::TokenUsage {
+    pub(super) fn known_classes(self) -> [(&'static str, Option<u64>); 7] {
+        let usage = (|| {
+            Some(TokenUsage {
+                coverage: self.coverage,
                 input_tokens: i64::try_from(self.input).ok()?,
                 cached_input_tokens: i64::try_from(self.cached_input).ok()?,
-                coverage: self.coverage,
+                output_tokens: i64::try_from(self.output).ok()?,
+                reasoning_output_tokens: i64::try_from(self.reasoning_output).ok()?,
+                total_tokens: i64::try_from(self.total).ok()?,
                 ..Default::default()
-            };
-            u64::try_from(usage.known_non_cached_input()?).ok()
+            })
         })();
+        let known = |read: fn(&TokenUsage) -> Option<i64>| {
+            usage.as_ref().and_then(read).map(|value| value as u64)
+        };
         [
-            ("input", self.known(self.input, |c| c.input_tokens)),
-            (
-                "cached_input",
-                self.known(self.cached_input, |c| c.cached_input_tokens),
-            ),
-            (
-                "uncached_input",
-                non_cached_input,
-            ),
-            ("output", self.known(self.output, |c| c.output_tokens)),
-            (
-                "reasoning_output",
-                self.known(self.reasoning_output, |c| c.reasoning_output_tokens),
-            ),
+            ("total", known(TokenUsage::known_total)),
+            ("input", known(TokenUsage::known_input)),
+            ("cached_input", known(TokenUsage::known_cached_input)),
+            ("uncached_input", known(TokenUsage::known_non_cached_input)),
+            ("cache_write_input", known(TokenUsage::known_cache_write_input)),
+            ("output", known(TokenUsage::known_output)),
+            ("reasoning_output", known(TokenUsage::known_reasoning_output)),
         ]
     }
 }
@@ -397,7 +403,12 @@ impl TaskMetrics {
 
     /// Emit a terminal metric set. This is private so callers must pass through the recorder's
     /// emit-once terminal transition.
-    fn emit(&self, session_telemetry: &SessionTelemetry, usage_history_partial: bool) {
+    fn emit(
+        &self,
+        session_telemetry: &SessionTelemetry,
+        usage_history_partial: bool,
+        usage_recording_gap: bool,
+    ) {
         let outcome = self.final_outcome.as_str();
         let outcome_tags = [(OUTCOME_TAG, outcome)];
         // Keep the original series comparable even for consumers that aggregate
@@ -446,7 +457,9 @@ impl TaskMetrics {
             TASK_INFERENCE_CALLS_METRIC,
             "codex.multi_agent.task.partial_process_history.inference_calls",
         );
-        for (role_capability, usage) in &self.usage_by_role {
+        // A lost delta invalidates the task usage subtotal, not the unrelated
+        // timing or outcome series.
+        for (role_capability, usage) in self.usage_by_role.iter().filter(|_| !usage_recording_gap) {
             let tags = [
                 (ROLE_TAG, role_capability.role.as_str()),
                 (CAPABILITY_TAG, role_capability.capability.as_str()),
@@ -454,14 +467,15 @@ impl TaskMetrics {
             // Report the provider-reported total and each class separately. A single
             // collapsed scalar cannot distinguish a child that re-read the repository
             // from one that reused a cached prompt prefix.
-            if let Some(total) = usage.tokens.known(usage.tokens.total, |c| c.total_tokens) {
+            let [(_, total), classes @ ..] = usage.tokens.known_classes();
+            if let Some(total) = total {
                 session_telemetry.histogram(
                     token_usage_metric,
                     saturating_metric_value(total),
                     &tags,
                 );
             }
-            for (token_class, value) in usage.tokens.classes() {
+            for (token_class, value) in classes {
                 let Some(value) = value else { continue };
                 session_telemetry.histogram(
                     token_usage_metric,
@@ -690,6 +704,7 @@ pub(crate) struct TaskMetricRuntime {
     pub(super) attempt_id: AttemptId,
     pub(super) terminal: bool,
     pub(super) usage_history_partial: bool,
+    usage_recording_gap: bool,
     started_at: Instant,
     role: AgentRole,
     capability: CapabilityProfile,
@@ -707,6 +722,7 @@ impl TaskMetricRuntime {
             attempt_id,
             terminal: false,
             usage_history_partial: false,
+            usage_recording_gap: false,
             started_at: Instant::now(),
             role: assignment.role,
             capability: assignment.capability_profile,
@@ -731,8 +747,17 @@ impl TaskMetricRuntime {
         tokens: TokenClassTotals,
         calls: u64,
     ) -> Result<(), MetricsError> {
-        self.recorder
-            .record_store_role_usage(self.role, self.capability, tokens, calls)
+        let result = self
+            .recorder
+            .record_store_role_usage(self.role, self.capability, tokens, calls);
+        if result.is_err() {
+            self.mark_usage_recording_gap();
+        }
+        result
+    }
+
+    pub(super) fn mark_usage_recording_gap(&mut self) {
+        self.usage_recording_gap = true;
     }
 
     pub(super) fn finish(
@@ -746,6 +771,7 @@ impl TaskMetricRuntime {
                     metrics,
                     state: facts.state,
                     usage_history_partial: self.usage_history_partial,
+                    usage_recording_gap: self.usage_recording_gap,
                 })
             })
     }
@@ -773,11 +799,16 @@ pub(super) struct TerminalTaskMetrics {
     metrics: TaskMetrics,
     state: AttemptState,
     usage_history_partial: bool,
+    usage_recording_gap: bool,
 }
 
 impl TerminalTaskMetrics {
     pub(super) fn emit(self, session_telemetry: &SessionTelemetry) {
-        self.metrics.emit(session_telemetry, self.usage_history_partial);
+        self.metrics.emit(
+            session_telemetry,
+            self.usage_history_partial,
+            self.usage_recording_gap,
+        );
         session_telemetry.counter(
             TASK_TERMINAL_STATE_METRIC,
             1,
@@ -785,7 +816,9 @@ impl TerminalTaskMetrics {
                 ("state", attempt_state_metric_label(self.state)),
                 (
                     "usage_scope",
-                    if self.usage_history_partial {
+                    if self.usage_recording_gap {
+                        "partial_recording"
+                    } else if self.usage_history_partial {
                         "partial_process_history"
                     } else {
                         "observed_attempt_deltas"
@@ -794,6 +827,14 @@ impl TerminalTaskMetrics {
             ],
         );
     }
+}
+
+pub(super) fn emit_task_usage_runtime_unavailable(session_telemetry: &SessionTelemetry) {
+    session_telemetry.counter(
+        "codex.multi_agent.task.usage_accounting_gap",
+        1,
+        &[("reason", "runtime_unavailable")],
+    );
 }
 
 const fn attempt_state_metric_label(state: AttemptState) -> &'static str {

@@ -11,6 +11,8 @@ extern "C" {
 bool ts_wasm_store_start(TSWasmStore *self, TSLexer *lexer, const TSLanguage *language);
 void ts_wasm_store_reset(TSWasmStore *self);
 bool ts_wasm_store_has_error(const TSWasmStore *self);
+// Returns the first operation failure, valid until the next store reset.
+const char *ts_wasm_store_error(const TSWasmStore *self);
 
 bool ts_wasm_store_call_lex_main(TSWasmStore *self, TSStateId state);
 bool ts_wasm_store_call_lex_keyword(TSWasmStore *self, TSStateId state);

@@ -329,6 +329,7 @@ _rg() {
       complete-zsh\:"shell completions for zsh"
       complete-fish\:"shell completions for fish"
       complete-powershell\:"shell completions for PowerShell"
+      complete-nushell\:"shell completions for Nushell"
     ))'
     '--hostname-bin=[specify executable for getting system hostname]:hostname executable:_command_names -e'
     '--hyperlink-format=[specify pattern for hyperlinks]: :_rg_hyperlink_formats'

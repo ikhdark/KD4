@@ -1649,13 +1649,16 @@ WHERE thread_id = ?1 AND sequence = ?2 AND publication_checkpoint IS NOT NULL
             .transpose()
     }
 
-    pub async fn reconcile_thread_metadata(
+    /// The source owner supplies a bounded, nonblocking fence. It is taken
+    /// only after SQLite admits the write, and the returned guard stays held
+    /// until the committed observation settles.
+    pub async fn reconcile_thread_metadata<G: Send + 'static>(
         &self,
         extracted: &crate::ThreadMetadata,
         expected: Option<&crate::ThreadMetadata>,
-        source_version: &(PathBuf, u64, Option<std::time::SystemTime>),
+        source_fence: impl FnOnce() -> anyhow::Result<G> + Send + 'static,
     ) -> anyhow::Result<()> {
-        self.reconcile_thread_metadata_inner(extracted, expected, source_version, None)
+        self.reconcile_thread_metadata_inner(extracted, expected, source_fence, None, None)
             .await
     }
 
@@ -1681,56 +1684,75 @@ WHERE thread_id = ?1 AND sequence = ?2 AND publication_checkpoint IS NOT NULL
     /// and edge commits separate so retryable inference failures don't discard
     /// indexed metadata. A handoff between commits prevents the old worker from
     /// writing the edge; the successor resumes from the durable checkpoint.
-    pub async fn reconcile_backfill_thread_metadata(
+    pub async fn reconcile_backfill_thread_metadata<G: Send + 'static>(
         &self,
         claim: &crate::BackfillClaim,
         extracted: &crate::ThreadMetadata,
         expected: Option<&crate::ThreadMetadata>,
-        source_version: &(PathBuf, u64, Option<std::time::SystemTime>),
+        source_fence: impl FnOnce() -> anyhow::Result<G> + Send + 'static,
         parent_thread_id: Option<ThreadId>,
     ) -> anyhow::Result<()> {
-        self.reconcile_thread_metadata_inner(extracted, expected, source_version, Some(claim))
-            .await?;
-        if let Some(parent_thread_id) = parent_thread_id
-            && !Self::thread_spawn_edge_exists(self.pool.as_ref(), extracted.id).await?
-        {
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            Self::ensure_backfill_claim_on_writer(&mut tx, claim).await?;
-            if let Err(err) = Self::insert_thread_spawn_edge_if_absent_on_writer(
-                &mut tx,
-                parent_thread_id,
-                extracted.id,
-            )
-            .await
-                && !Self::has_deleted_thread_spawn_owner(&mut *tx, parent_thread_id, extracted.id)
-                    .await?
-            {
-                return Err(err.into());
-            }
-            tx.commit().await?;
-        }
-        Ok(())
+        self.reconcile_thread_metadata_inner(
+            extracted, expected, source_fence, Some(claim), parent_thread_id,
+        )
+        .await
     }
 
-    async fn reconcile_thread_metadata_inner(
+    async fn reconcile_thread_metadata_inner<G: Send + 'static>(
         &self,
         extracted: &crate::ThreadMetadata,
         expected: Option<&crate::ThreadMetadata>,
-        source_version: &(PathBuf, u64, Option<std::time::SystemTime>),
+        source_fence: impl FnOnce() -> anyhow::Result<G> + Send + 'static,
+        claim: Option<&crate::BackfillClaim>,
+        parent_thread_id: Option<ThreadId>,
+    ) -> anyhow::Result<()> {
+        let runtime = self.clone();
+        let extracted = extracted.clone();
+        let expected = expected.cloned();
+        let claim = claim.cloned();
+        // Dropping the request must not release file custody while SQLx can
+        // still settle an already-dispatched commit on its worker.
+        tokio::spawn(async move {
+            runtime.reconcile_thread_metadata_on_writer(
+                &extracted, expected.as_ref(), source_fence, claim.as_ref(),
+            )
+            .await?;
+            if let (Some(claim), Some(parent_thread_id)) = (claim.as_ref(), parent_thread_id)
+                && !Self::thread_spawn_edge_exists(runtime.pool.as_ref(), extracted.id).await?
+            {
+                let mut tx = runtime.pool.begin_with("BEGIN IMMEDIATE").await?;
+                Self::ensure_backfill_claim_on_writer(&mut tx, claim).await?;
+                if let Err(err) = Self::insert_thread_spawn_edge_if_absent_on_writer(
+                    &mut tx,
+                    parent_thread_id,
+                    extracted.id,
+                )
+                .await
+                    && !Self::has_deleted_thread_spawn_owner(&mut *tx, parent_thread_id, extracted.id)
+                        .await?
+                {
+                    return Err(err.into());
+                }
+                tx.commit().await?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn reconcile_thread_metadata_on_writer<G: Send + 'static>(
+        &self,
+        extracted: &crate::ThreadMetadata,
+        expected: Option<&crate::ThreadMetadata>,
+        source_fence: impl FnOnce() -> anyhow::Result<G> + Send + 'static,
         claim: Option<&crate::BackfillClaim>,
     ) -> anyhow::Result<()> {
-        // Filesystem I/O is not fenced by SQLite. Observe the extracted source
-        // first; then verify the database snapshot and backfill claim on the writer.
-        let source = tokio::fs::metadata(&source_version.0).await?;
-        anyhow::ensure!(
-            source.len() == source_version.1 && source.modified().ok() == source_version.2,
-            "rollout changed during metadata extraction; reconciliation remains pending"
-        );
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(claim) = claim {
             Self::ensure_backfill_claim_on_writer(&mut tx, claim).await?;
         }
         let current = Self::get_thread_on_connection(&mut tx, extracted.id).await?;
+        let _source_guard = tokio::task::spawn_blocking(source_fence).await??;
         if expected.is_none()
             && let Some(mut current) = current.clone()
             && current.rollout_path != extracted.rollout_path

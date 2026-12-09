@@ -399,6 +399,8 @@ TSLogger ts_parser_logger(const TSParser *self);
  * during parsing. The graphs are formatted in the DOT language. You may want
  * to pipe these graphs directly to a `dot(1)` process in order to generate
  * SVG output. You can turn off this logging by passing a negative number.
+ * The parser takes ownership of a nonnegative descriptor and closes it on
+ * stream creation failure, with the next call, or when the parser is deleted.
  */
 void ts_parser_print_dot_graphs(TSParser *self, int fd);
 
@@ -1106,15 +1108,10 @@ void ts_query_cursor_exec_with_options(
 );
 
 /**
- * Manage the maximum number of in-progress matches allowed by this query
- * cursor.
- *
- * Query cursors have an optional maximum capacity for storing lists of
- * in-progress captures. If this capacity is exceeded, then the
- * earliest-starting match will silently be dropped to make room for further
- * matches. This maximum capacity is optional — by default, query cursors allow
- * any number of pending matches, dynamically allocating new space for them as
- * needed as the query is executed.
+ * Manage the maximum number of pending capture lists this query cursor can use.
+ * The default does not impose a smaller concurrency limit. Results may be
+ * incomplete because a pending match was discarded at this limit or a match
+ * exceeded the TSQueryMatch capture count. This flag is reset on execution.
  */
 bool ts_query_cursor_did_exceed_match_limit(const TSQueryCursor *self);
 uint32_t ts_query_cursor_match_limit(const TSQueryCursor *self);

@@ -6,6 +6,12 @@
 //! When a later launch has the identical key, its exact `-Command` script is handed
 //! to such a host over a private named pipe.
 //!
+//! The process command line still contains the bootstrap, not the requested script.
+//! Only a bounded, self-contained literal or literal exit status is eligible (with
+//! the exact KD4 launch wrappers). Any cmdlet, native child or dynamic script can
+//! observe invocation state directly or indirectly and goes through the ordinary
+//! launch. Warm startup is not transparent for general PowerShell programs.
+//!
 //! Spares live in one process-wide pool shared by all app-server threads. The two
 //! slots can warm the same key for back-to-back launches or hold one host each for
 //! two keys. `CODEX_THREAD_ID` is the only per-thread variable, so it
@@ -88,6 +94,45 @@ fn enabled() -> bool {
     *ENABLED
 }
 
+/// A positive grammar, not a list of introspection APIs: a child process, helper
+/// or dynamically built expression could observe this process's startup arguments.
+fn is_invocation_insensitive_script(script: &str) -> bool {
+    use codex_shell_command::powershell::NATIVE_EXIT_CODE_EPILOGUE;
+    use codex_shell_command::powershell::NATIVE_EXIT_CODE_PROLOGUE;
+    use codex_shell_command::powershell::UTF8_OUTPUT_PREFIX;
+
+    // Keep the whole invocation body well below Windows' command-line limit.
+    // None of the admitted source can contain a Win32 argument-quoting escape.
+    if script.len() > 1024 {
+        return false;
+    }
+    let script = script.strip_prefix(UTF8_OUTPUT_PREFIX).unwrap_or(script);
+    let script = script
+        .strip_prefix(NATIVE_EXIT_CODE_PROLOGUE)
+        .and_then(|body| body.strip_suffix(NATIVE_EXIT_CODE_EPILOGUE))
+        .unwrap_or(script)
+        .trim_matches([' ', '\t']);
+
+    if let Some(literal) = script
+        .strip_prefix('\'')
+        .and_then(|body| body.strip_suffix('\''))
+    {
+        return literal.bytes().all(|byte| {
+            matches!(byte, b' '..=b'~') && !matches!(byte, b'\'' | b'"' | b'`' | b'\\')
+        });
+    }
+
+    let Some((keyword, status)) = script.split_once(' ') else {
+        return false;
+    };
+    keyword.eq_ignore_ascii_case("exit")
+        && !status.is_empty()
+        && status.len() <= 3
+        && (status.len() == 1 || !status.starts_with('0'))
+        && status.bytes().all(|byte| byte.is_ascii_digit())
+        && status.parse::<u8>().is_ok()
+}
+
 /// Everything that shapes a launch except the script and the late-bound thread id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpeculativeShellKey {
@@ -106,7 +151,7 @@ pub(crate) struct SpeculativeLaunch<'a> {
 }
 
 impl SpeculativeShellKey {
-    /// Accepts only the inline pwsh `-Command` forms produced by `Shell::derive_exec_args`.
+    /// Accepts only invocation-insensitive inline pwsh `-Command` launches.
     pub(crate) fn for_launch<'a>(
         command: &'a [String],
         cwd: &Path,
@@ -136,6 +181,18 @@ impl SpeculativeShellKey {
                     || key.eq_ignore_ascii_case(BOOTSTRAP_LOGIN_ENV)
             })
         {
+            return None;
+        }
+        if !is_invocation_insensitive_script(script) {
+            tracing::debug!(target: "codex_speculative_shell", outcome = "ineligible_script", "speculative shell not used");
+            return None;
+        }
+        // A same-named wrapper executable can inspect its arguments before any
+        // PowerShell code runs. Match the trusted host in the actual launch state.
+        if !codex_shell_command::powershell::is_trusted_powershell_executable_in_state(
+            program, cwd, env,
+        ) {
+            tracing::debug!(target: "codex_speculative_shell", outcome = "untrusted_executable", "speculative shell not used");
             return None;
         }
         let mut thread_ids = env
