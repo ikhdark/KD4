@@ -2973,7 +2973,8 @@ function Test-DesktopRuntimeProof {
         if ($PublishForkFrontend) {
             # Select the expected peer, not an attestation: doctor still verifies
             # live stdio handles, executable and creation identities itself.
-            $overrides["CODEX_DOCTOR_DESKTOP_PATH"] = Get-CodexDesktopExecutableProof
+            # BoundedProcess casts each value to string; a Join-Path result keeps its PSObject wrapper.
+            $overrides["CODEX_DOCTOR_DESKTOP_PATH"] = [string](Get-CodexDesktopExecutableProof)
         }
         if (-not [string]::IsNullOrWhiteSpace($LocalCodexHome)) { $overrides["CODEX_HOME"] = $LocalCodexHome }
         $probe = Invoke-CodexPublishProbe -Executable $TargetPath -Arguments @("doctor", "--json", "--summary", "--runtime-only") `
