@@ -1,3 +1,0 @@
-Open
-
-[S034.0005] open CR-002: observe the native producer receipts and actual run_graph dependency admission without bypassing recovery or changing graph caller control.

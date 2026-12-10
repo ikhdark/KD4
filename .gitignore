@@ -286,3 +286,5 @@ __pycache__/
 # Retired LTO benchmark.
 /scripts/build/benchmark_lto_runtime.py
 /scripts/build/lto-runtime-benchmark.md
+
+/.local/
