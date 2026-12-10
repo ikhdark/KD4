@@ -271,7 +271,7 @@ pub struct ThreadSettingsUpdateRejectedNotification {
 /// Empty string path values are treated as absent.
 ///
 /// Rejoining a subscribed or busy thread does not change its permissions.
-/// A named `permissions` override and conflicting typed overrides are rejected;
+/// Reasserting the active `:danger-full-access` profile is a no-op; other named `permissions` overrides and conflicting typed overrides are rejected;
 /// stale `approvalPolicy` hints are ignored. Cold resume applies configuration overrides.
 ///
 /// Prefer using thread_id whenever possible.

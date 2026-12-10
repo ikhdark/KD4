@@ -7,7 +7,7 @@
 - Write new KDR code in Rust. Do not add Python scripts or extend legacy Python.
 - Make narrow, additive edits that preserve existing code and behavior; create code only where none exists for the need.
 - Keep KDR outputs in the checkout and temporary work in `.local/scratch/`, not Windows Temp, unless the user names a destination. Leave read-only inputs untouched.
-- READMEs hold usage and navigation only. Keep both root `AGENTS.md` files byte-identical.
+- README's are not allowed. Keep both root `AGENTS.md` files byte-identical.
 - Bug fixes need the affected path reproduced and verified, not a benchmark. A claimed improvement needs a live benchmark of the affected path on a representative workload, meeting criteria set beforehand and preserving required behavior.
 - Use an A/B when the claim is comparative: run both arms live on the same workload with matched controls. Report unrun or inconclusive comparisons as such, never as gains.
 

@@ -24,8 +24,7 @@ const __codex_search_scope = (options, result) => {
     limits: { max_depth: null, max_directories: null,
       max_matches_per_file: options.page_size !== undefined ? null : options.lines ? options.max_per_file ?? 10 : null,
       page_size: options.page_size ?? null, inventory_files: options.page_size !== undefined ? 128 : null,
-      diagnostic_lines: 20, exact_capture: result?.search_backend === "native_file_search"
-        ? "bounded_by_native_file_search" : "bounded_by_exec_command_and_await_command" } };
+      diagnostic_lines: 20, exact_capture: "bounded_by_native_file_search" } };
 };
 
 // Key rg records by the launch owner's lexical roots, without changing rg argv,
@@ -71,6 +70,12 @@ const __codex_search_semantics = (pattern, {
     case_folding: !ignore_case ? "none" : fixed && (Array.isArray(pattern) || overlapping)
       ? "ascii" : "ripgrep_unicode" };
 };
+const __codex_native_search = () => {
+  const search = globalThis.resolve_tool("inspect_files", { operation: "search" });
+  if (typeof search !== "function")
+    throw new TypeError("search_files requires the admitted inspect_files/search operation; use read_file search selectors for known files");
+  return search;
+};
 const __codex_paginate_search = (search) => {
   const legacyPrefix = "__search_files_v1_";
   const prefix = "__search_files_v2_";
@@ -78,33 +83,11 @@ const __codex_paginate_search = (search) => {
   const ttl = 15 * 60 * 1000;
   const token = () => Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
   const inventory = async (options) => {
-    const args = ["--no-config", "--files", "--null", "--path-separator", "/"];
-    if (options.hidden) args.push("--hidden");
-    if (options.no_ignore) args.push("--no-ignore");
-    for (const glob of options.glob) args.push("--glob", glob);
-    args.push("--", ...options.path);
-    const nativeSearch = typeof globalThis.resolve_tool === "function"
-      ? globalThis.resolve_tool("inspect_files") : undefined;
-    let result = typeof nativeSearch === "function"
-      ? await nativeSearch({ operation: "search", arguments: {
-          paths: options.path, globs: options.glob,
-          hidden: options.hidden, no_ignore: options.no_ignore, inventory: true } })
-      : await tools.exec_command({ program: "rg", args, force_fresh: true });
-    if (result?.session_id != null) {
-      try {
-        const collected = await await_command(result);
-        result = collected.streams_complete === true ? {
-          ...collected.terminal, stdout: collected.stdout, stderr: collected.stderr, streams_complete: true,
-        } : collected.terminal;
-      } catch (cause) {
-        const terminal = cause?.evidence?.terminal;
-        if (!cause?.message?.startsWith("command did not succeed (") ||
-            terminal?.execution_state !== "exited" || terminal.process_exited !== true ||
-            terminal.session_id != null || terminal.exit_code !== 1) throw cause;
-        result = cause.evidence.streams_complete === true ? {
-          ...terminal, stdout: cause.evidence.stdout, stderr: cause.evidence.stderr, streams_complete: true,
-        } : terminal;
-      }
+    const nativeSearch = __codex_native_search();
+    const result = await nativeSearch({ operation: "search", arguments: {
+      paths: options.path, globs: options.glob,
+      hidden: options.hidden, no_ignore: options.no_ignore, inventory: true,
+    } });
     }
     if (![0, 1].includes(result?.exit_code) || result.streams_complete !== true ||
         typeof result.stdout !== "string" || result.stderr ||

@@ -345,7 +345,7 @@ fn resolve_tool_callback(
             _ => {
                 throw_type_error(
                     scope,
-                    "resolve_tool options must be { diagnostic?: boolean, expect_section?: { name: string, text: string } }",
+                    "resolve_tool options must be { diagnostic?: boolean, operation?: string, expect_section?: { name: string, text: string } }",
                 );
                 return;
             }
@@ -359,6 +359,16 @@ fn resolve_tool_callback(
             (Some(name), Some(text)) if !name.is_empty() => Some((name, text)),
             _ => {
                 throw_type_error(scope, "expect_section requires a nonempty name and exact text");
+                return;
+            }
+        },
+    };
+    let required_operation = match options.get("operation") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(operation) if !operation.is_empty() => Some(operation),
+            _ => {
+                throw_type_error(scope, "operation must be a nonempty native operation name");
                 return;
             }
         },
@@ -388,6 +398,27 @@ fn resolve_tool_callback(
         retval.set(v8::undefined(scope).into());
         return;
     };
+    if let Some(operation) = required_operation
+        && !enabled_tools.as_deref().is_some_and(|catalog| {
+            catalog
+                .operation_semantics
+                .get(&index)
+                .is_some_and(|operations| operations.contains_key(operation))
+        })
+    {
+        if diagnostic {
+            let value = serde_json::json!({
+                "status": "operation_unavailable", "name": requested_name, "operation": operation,
+            });
+            match super::value::json_to_v8(scope, &value) {
+                Some(value) => retval.set(value),
+                None => throw_type_error(scope, "failed to create operation diagnostic"),
+            }
+        } else {
+            retval.set(v8::undefined(scope).into());
+        }
+        return;
+    }
     if let Some((name, expected)) = expected_section {
         let Some(tool) = enabled_tools.as_deref().and_then(|catalog| catalog.get(index)) else {
             throw_type_error(scope, "missing enabled tool");

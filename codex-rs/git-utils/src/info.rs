@@ -703,7 +703,7 @@ impl<'a> GitOutputReservation<'a> {
         if extra != 0 {
             if let Some(remaining) = self.remaining {
                 remaining
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                         left.checked_sub(extra)
                     })
                     .map_err(|_| git_output_limit_error())?;
@@ -1766,7 +1766,7 @@ fn append_validated_untracked_batch(
         .map(|path| parts.remove(path.to_str()?))
         .collect::<Option<Vec<_>>>()?;
     remaining
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
             left.checked_sub(patch.len())
         })
         .ok()?;

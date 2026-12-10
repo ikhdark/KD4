@@ -485,6 +485,7 @@ pub(crate) fn run_turn<'a>(
             }
         }
         let input = inspected.items;
+        let mut accepted_user_prompt = inspected.outcome.accepted_user_prompt;
         if inspected.outcome.should_stop {
             record_inspected_inputs(&sess, &turn_context, &input).await?;
             return Ok(TurnTaskResult::default());
@@ -740,9 +741,11 @@ pub(crate) fn run_turn<'a>(
                     accepted_context_input: false,
                     instructions_changed: false,
                     renews_generation_budget: false,
+                    accepted_user_prompt: false,
                 }
             };
 
+            accepted_user_prompt |= recorded_input.accepted_user_prompt;
             if recorded_input.accepted_context_input {
                 pending_soft_limit_waiver = false;
                 one_request_soft_limit_waiver = None;
@@ -1769,10 +1772,12 @@ pub(crate) fn run_turn<'a>(
                             let assessment = turn_execution.obligation_stop_assessment(
                                 settled_state.mutation_revision, None,
                             );
-                            let message = plan_blocker::stop_message(
-                                "Completion was withheld at a terminal runtime boundary; the original requirements are still open.",
-                                &assessment,
-                            );
+                            let reason = if stop_hook_active {
+                                plan_blocker::StopReason::FinalReview
+                            } else {
+                                plan_blocker::StopReason::ReportOnly
+                            };
+                            let message = plan_blocker::stop_message(reason, &turn_execution, &assessment);
                             completion_assessment = Some(assessment);
                             last_agent_message = None;
                             emit_status_affecting_turn_error(
@@ -1881,13 +1886,23 @@ pub(crate) fn run_turn<'a>(
                             last_agent_message = None;
                             break 'sampling_loop;
                         }
+                        let recover_pending_validation = ordinary_root
+                            && ordinary_final_reconciliation
+                            && !validation_stop_recovery_attempted
+                            && turn_execution.has_pending_validation_for_stop()
+                            && turn_context.extension_data
+                                .get::<crate::stream_events_utils::DeferredFinalOutput>()
+                                .is_some()
+                            && !generation_budget_error_reported
+                            && logical_generation_budget.can_admit(/*terminal_requested*/ false);
                         if ordinary_final_reconciliation {
                             let user_intent_epoch = sess.input_queue.incorporated_user_intent_epoch();
                             let retry = match turn_execution.decide_obligation_stop(
                                 sess.as_ref(),
                                 &step_context,
-                                settled_state.mutation_revision,
+                                &settled_state,
                                 user_intent_epoch,
+                                accepted_user_prompt,
                             ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?? {
                                 ObligationStoppingDecision::Allow => None,
                                 ObligationStoppingDecision::Continue(mut text) => {
@@ -1908,10 +1923,13 @@ pub(crate) fn run_turn<'a>(
                                     }
                                     Some(text)
                                 }
+                                // An existing validation owner still gets its bounded recovery
+                                // opportunity; exhausting draft repair doesn't settle that work.
+                                ObligationStoppingDecision::Suspend if recover_pending_validation => None,
                                 ObligationStoppingDecision::Suspend => {
                                     // Exhausting the draft-reconciliation strategy does not
                                     // invalidate a live, explicitly declared user decision.
-                                    let detail = if logical_generation_budget.has_regular_generation_capacity() {
+                                    let (reason, detail) = if logical_generation_budget.has_regular_generation_capacity() {
                                         match plan_blocker::handoff(
                                             &sess, &turn_context, step_context.user_intent_epoch,
                                             None, &cancellation_token,
@@ -1926,18 +1944,20 @@ pub(crate) fn run_turn<'a>(
                                                 can_drain_pending_input = true;
                                                 continue 'sampling_loop;
                                             }
-                                            plan_blocker::Handoff::Stop(detail) => detail,
+                                            plan_blocker::Handoff::Stop(detail) => {
+                                                (plan_blocker::StopReason::RecoveryStalled, detail)
+                                            }
                                         }
                                     } else {
-                                        "The turn has no remaining generation capacity.".into()
+                                        (
+                                            plan_blocker::StopReason::NoMoreAttempts,
+                                            "The turn has no remaining generation capacity.".into(),
+                                        )
                                     };
                                     let mut assessment = turn_execution.obligation_stop_assessment(
                                         settled_state.mutation_revision, None,
                                     );
-                                    let message = plan_blocker::stop_message(
-                                        &format!("The current recovery strategy stalled. {detail}"),
-                                        &assessment,
-                                    );
+                                    let message = plan_blocker::stop_message(reason, &turn_execution, &assessment);
                                     assessment.verification_gaps.push(detail);
                                     completion_assessment = Some(assessment);
                                     defer_pending_input |= has_pending_input;
@@ -2028,16 +2048,7 @@ pub(crate) fn run_turn<'a>(
                         // new check, and the hook has not run yet. A pending check
                         // tracked by this completion owner does not become optional at
                         // the generation limit.
-                        if ordinary_root
-                            && allows_ordinary_final_reconciliation()
-                            && !validation_stop_recovery_attempted
-                            && turn_execution.has_pending_validation_for_stop()
-                            && turn_context.extension_data
-                                .get::<crate::stream_events_utils::DeferredFinalOutput>()
-                                .is_some()
-                            && !generation_budget_error_reported
-                            && logical_generation_budget.can_admit(/*terminal_requested*/ false)
-                        {
+                        if recover_pending_validation {
                             validation_stop_recovery_attempted = true;
                             sess.record_conversation_items(&turn_context, &[ResponseItem::Message {
                                 id: None,
@@ -3625,6 +3636,7 @@ struct RecordedInputOutcome {
     accepted_context_input: bool,
     instructions_changed: bool,
     renews_generation_budget: bool,
+    accepted_user_prompt: bool,
 }
 
 /// Extraction and recorder registration share the expected active-task lock.
@@ -3666,6 +3678,7 @@ async fn drain_and_record_pending_inputs(
                 accepted_context_input: false,
                 instructions_changed: false,
                 renews_generation_budget: false,
+                accepted_user_prompt: false,
             });
         }
         let owner = Arc::clone(sess);
@@ -3789,6 +3802,7 @@ async fn inspect_inputs(
     let mut blocked_input = false;
     let mut accepted_context_input = false;
     let mut renews_budget = false;
+    let mut accepted_user_prompt = false;
     for (index, input_item) in input.iter().enumerate() {
         // Admission pairs each supplied snapshot with the following prompt.
         // Inspect them as one submission: a rejected prompt cannot leave its
@@ -3834,6 +3848,7 @@ async fn inspect_inputs(
             }
             renews_budget |= effective_input && renews_generation_budget(input_item);
             if let TurnInput::UserInput { content, .. } = input_item {
+                accepted_user_prompt |= effective_input;
                 // Prompt telemetry can carry the full text, so emit it only after the
                 // UserPromptSubmit inspection accepts it (upstream #8c7affbe).
                 turn_context.session_telemetry.user_prompt(content);
@@ -3856,6 +3871,7 @@ async fn inspect_inputs(
             // passive evidence; reports still invalidate completion and caches.
             instructions_changed: renews_budget,
             renews_generation_budget: renews_budget,
+            accepted_user_prompt,
         },
     })
 }

@@ -11,6 +11,8 @@ use std::sync::Mutex;
 use codex_file_system::ExecutorFileSystem;
 use codex_file_system::FileSystemSandboxContext;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
@@ -126,26 +128,47 @@ pub(crate) fn submit(invocation: &ToolInvocation, declaration: TurnDeclaration) 
 pub(crate) fn admit_questions(
     invocation: &ToolInvocation,
     questions: &[RequestUserInputQuestion],
-) -> Result<QuestionAdmission, String> {
+) -> Result<QuestionAdmission, ToolFailure> {
     let turn = &invocation.step_context.turn;
-    if !required(turn) { return Ok(QuestionAdmission(None)); }
+    if !required(turn) {
+        return Ok(QuestionAdmission(None));
+    }
     let epoch = invocation.step_context.user_intent_epoch;
-    let refusal = "User input not requested: declare each genuine unresolved user decision in declare_turn_scope with handoff=request_user_input and the same id and exact question. Resolve routine choices from available context instead.";
     let owner = turn.extension_data.get_or_init(DeclarationState::default);
     let mut state = owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if invocation.cancellation_token.is_cancelled()
-        || !invocation.session.input_queue.is_current_user_intent(epoch)
-        || state.asked.values().any(|asking_epoch| *asking_epoch == epoch)
-        || !state.declaration.as_ref().is_some_and(|(revision, declaration)| {
-            *revision == epoch && questions.iter().all(|question| {
-                declaration.unresolved_user_decisions.iter().any(|decision| {
-                    decision.handoff == Handoff::RequestUserInput && decision.id == question.id
-                        && decision.question == question.question
-                })
+    if invocation.cancellation_token.is_cancelled() {
+        return Err(ToolFailure::no_effects(
+            ToolFailureCode::Cancelled,
+            "User input not requested: the call was cancelled before admission.",
+        ));
+    }
+    if !invocation.session.input_queue.is_current_user_intent(epoch) {
+        return Err(ToolFailure::handler_refusal(
+            ToolFailureCode::StaleInput,
+            "User input not requested: the current user input changed before admission.",
+            "user_intent_changed",
+        ));
+    }
+    if state.asked.values().any(|asking_epoch| *asking_epoch == epoch) {
+        return Err(ToolFailure::handler_refusal(
+            ToolFailureCode::Failed,
+            "User input not requested: an earlier question is already awaiting a response for the current user input.",
+            "user_input_already_pending",
+        ));
+    }
+    if !state.declaration.as_ref().is_some_and(|(revision, declaration)| {
+        *revision == epoch && questions.iter().all(|question| {
+            declaration.unresolved_user_decisions.iter().any(|decision| {
+                decision.handoff == Handoff::RequestUserInput && decision.id == question.id
+                    && decision.question == question.question
             })
         })
-    {
-        return Err(refusal.into());
+    }) {
+        return Err(ToolFailure::handler_refusal(
+            ToolFailureCode::InvalidInput,
+            "User input not requested: declare each genuine unresolved user decision in declare_turn_scope with handoff=request_user_input and the same id and exact question. Resolve routine choices from available context instead.",
+            "undeclared_user_decision",
+        ));
     }
     state.asked.insert(invocation.call_id.clone(), epoch);
     drop(state);

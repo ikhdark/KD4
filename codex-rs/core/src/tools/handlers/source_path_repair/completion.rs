@@ -572,10 +572,15 @@ fn endpoints(
     let mut endpoints = BTreeMap::new();
     let mut keys = std::collections::BTreeSet::new();
     let case = inventory::CaseKeys::new(root);
+    let image_limit = if super::transitions::large_js_in_place(root, action) {
+        inventory::LARGE_JS_IMAGE_LIMIT
+    } else {
+        inventory::PER_FILE_LIMIT
+    };
     let mut insert = |path: &PathUri, before: Option<&str>, after: Option<&str>| {
         let relative = super::relative_path(root, path)?;
         if relative.len() > 2048 || !inventory::diagnostic_path(&relative)
-            || before.into_iter().chain(after).any(|text| text.len() > inventory::PER_FILE_LIMIT)
+            || before.into_iter().chain(after).any(|text| text.len() > image_limit)
             || !keys.insert(case.path(&relative)) || endpoints.len() == MAX_ENDPOINTS
         {
             return None;
@@ -1101,7 +1106,7 @@ fn is_windows_reparse(_metadata: &std::fs::Metadata) -> bool {
 
 fn verify_endpoint(root: &Path, path: &str, expected: Option<Hash>) -> bool {
     match expected {
-        Some(expected) => inventory::diagnostic_hash(root, path) == Some(expected),
+        Some(expected) => inventory::endpoint_hash(root, path) == Some(expected),
         None => exact_absence(root, path),
     }
 }

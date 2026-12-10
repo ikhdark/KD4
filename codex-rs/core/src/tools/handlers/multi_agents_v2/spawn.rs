@@ -88,6 +88,7 @@ struct AdmittedLaunchGuard {
     session: Arc<crate::session::session::Session>,
     telemetry: SessionTelemetry,
     assignment_id: AssignmentId,
+    attempt_id: codex_agent_task_store::AttemptId,
     launch_lease: Option<crate::agent::task_coordinator::TaskLaunchLease>,
 }
 
@@ -98,6 +99,7 @@ impl Drop for AdmittedLaunchGuard {
         };
         let session = Arc::clone(&self.session);
         let assignment_id = self.assignment_id;
+        let attempt_id = self.attempt_id;
         let telemetry = self.telemetry.clone();
         self.session.terminal_tasks.spawn(async move {
             // Keep the attempt fenced until rollback has settled or ownership is lost.
@@ -105,6 +107,7 @@ impl Drop for AdmittedLaunchGuard {
             let control = &session.services.agent_control;
             let coordinator = control.task_coordinator();
             if let Some(binding) = coordinator.binding_for_assignment(assignment_id)
+                && binding.attempt_id == attempt_id
                 && let Some(thread) = binding
                     .thread_id
                     .as_deref()
@@ -118,16 +121,17 @@ impl Drop for AdmittedLaunchGuard {
             }
             if let (Some(store), Ok(actor)) = (coordinator.store(), coordinator.root_actor()) {
                 if let Err(error) = store
-                    .abandon_agent_task(
+                    .abandon_agent_task_checked(
                         actor,
                         assignment_id,
+                        Some(attempt_id),
                         "spawn observer ended before launch committed; no work was replayed".into(),
                     )
                     .await
                 {
                     tracing::warn!(%error, %assignment_id, "failed to settle cancelled agent launch");
                 }
-                if let Err(error) = coordinator.remove_agent_task_binding(assignment_id).await {
+                if let Err(error) = coordinator.remove_agent_task_binding(assignment_id, attempt_id).await {
                     tracing::warn!(%error, %assignment_id, "failed to remove cancelled agent launch binding");
                 }
                 coordinator
@@ -575,6 +579,7 @@ async fn spawn_agent_with_coverage(
             session: Arc::clone(&session),
             telemetry: turn.session_telemetry.clone(),
             assignment_id: assignment.assignment_id,
+            attempt_id: attempt.attempt_id,
             launch_lease: Some(launch_lease),
         };
         let canonical_capsule = match construct_and_attach_task_capsule(
@@ -589,9 +594,10 @@ async fn spawn_agent_with_coverage(
             Ok(payload) => payload,
             Err(error) => {
                 let assignment_abandoned = match store
-                    .abandon_agent_task(
+                    .abandon_agent_task_checked(
                         TaskActor::RootSession(assignment.root_session_id.clone()),
                         assignment.assignment_id,
+                        Some(attempt.attempt_id),
                         format!("TaskCapsule construction failed before launch: {error}"),
                     )
                     .await
@@ -606,16 +612,38 @@ async fn spawn_agent_with_coverage(
                         false
                     }
                 };
+                let binding_cleanup = if assignment_abandoned {
+                    match coordinator
+                        .remove_agent_task_binding(assignment.assignment_id, attempt.attempt_id)
+                        .await
+                    {
+                        Ok(true) => "removed",
+                        Ok(false) => "already_absent",
+                        Err(cleanup_error) => {
+                            tracing::warn!(
+                                assignment_id = %assignment.assignment_id,
+                                %cleanup_error,
+                                "failed to remove binding after TaskCapsule failure"
+                            );
+                            "unconfirmed"
+                        }
+                    }
+                } else {
+                    "unconfirmed"
+                };
                 coordinator
                     .maybe_emit_terminal_metrics(assignment.assignment_id, &turn.session_telemetry)
                     .await;
-                // Returning drops the logical reservation. The launch guard still
-                // owns deferred binding cleanup and retries abandonment if needed.
+                // Keep rollback armed only when settlement still needs recovery.
+                if binding_cleanup != "unconfirmed" {
+                    drop(admitted_launch_guard.launch_lease.take());
+                }
                 return Err(prelaunch_capsule_failure(
                     error,
                     assignment.assignment_id,
                     attempt.attempt_id,
                     assignment_abandoned,
+                    binding_cleanup,
                 ));
             }
         };
@@ -686,8 +714,10 @@ async fn spawn_agent_with_coverage(
         Ok(spawned_agent) => spawned_agent,
         Err(error) => {
             let assignment_id = typed_task.0.assignment_id;
+            let attempt_id = typed_task.1.attempt_id;
             let control = session.services.agent_control.clone();
             let child_thread_id = control.task_coordinator().binding_for_assignment(assignment_id)
+                .filter(|binding| binding.attempt_id == attempt_id)
                 .and_then(|binding| binding.thread_id)
                 .and_then(|id| ThreadId::from_string(&id).ok());
             coverage.child_started = child_thread_id.is_some();
@@ -704,9 +734,10 @@ async fn spawn_agent_with_coverage(
                     let coordinator = control.task_coordinator();
                     if let Some(store) = coordinator.store() {
                         if let Err(rollback_error) = store
-                            .abandon_agent_task(
+                            .abandon_agent_task_checked(
                                 TaskActor::RootSession(control.session_id().to_string()),
                                 assignment_id,
+                                Some(attempt_id),
                                 format!(
                                     "spawn failed before the typed agent was returned: {failure_reason}"
                                 ),
@@ -722,7 +753,7 @@ async fn spawn_agent_with_coverage(
                         // The child may have sealed its own terminal receipt during shutdown.
                         // Removal checks terminal state independently of explicit abandonment.
                         if let Err(cleanup_error) =
-                            coordinator.remove_agent_task_binding(assignment_id).await
+                            coordinator.remove_agent_task_binding(assignment_id, attempt_id).await
                         {
                             tracing::warn!(
                                 assignment_id = %assignment_id,
@@ -1403,6 +1434,7 @@ fn prelaunch_capsule_failure(
     assignment_id: AssignmentId,
     attempt_id: codex_agent_task_store::AttemptId,
     assignment_abandoned: bool,
+    binding_cleanup: &'static str,
 ) -> FunctionCallError {
     use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
 
@@ -1415,7 +1447,7 @@ fn prelaunch_capsule_failure(
     let mut failure = ToolFailure::new(
         ToolFailureCode::Failed,
         format!(
-            "{detail}\nNo worker launched. The spawn reservation was released. {cleanup_message} Binding cleanup is not confirmed."
+            "{detail}\nNo worker launched. The spawn reservation was released. {cleanup_message} Binding cleanup: {binding_cleanup}."
         ),
     )
     .with_completed_execution();
@@ -1428,7 +1460,7 @@ fn prelaunch_capsule_failure(
         "assignment_id": assignment_id,
         "attempt_id": attempt_id,
         "assignment_cleanup": assignment_cleanup,
-        "binding_cleanup": "unconfirmed",
+        "binding_cleanup": binding_cleanup,
     }));
     FunctionCallError::structured(failure)
 }

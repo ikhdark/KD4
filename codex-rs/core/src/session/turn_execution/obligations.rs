@@ -12,6 +12,7 @@ use sha2::Sha256;
 
 use crate::tools::context::RequiredToolTerminal;
 
+use super::SamplingRequestSettledState;
 use super::SamplingRequestSignalCollector;
 use super::TurnExecutionControl;
 
@@ -613,6 +614,10 @@ pub(super) struct ObligationStoppingState {
     renewed_invalidations: BTreeSet<(String, String)>,
     #[serde(default)]
     reviewed_blockers: BTreeSet<String>,
+    #[serde(default)]
+    last_deferral_input: Option<(String, u64)>,
+    #[serde(default)]
+    progress_recovery_turn: Option<String>,
 }
 
 impl ObligationStoppingState {
@@ -861,8 +866,9 @@ impl TurnExecutionControl {
         &mut self,
         session: &crate::session::Session,
         step: &crate::session::step_context::StepContext,
-        mutation: u64,
+        settled_state: &SamplingRequestSettledState,
         epoch: u64,
+        accepted_user_prompt: bool,
     ) -> std::io::Result<ObligationStoppingDecision> {
         let Some(plan) = self.plan.as_ref().filter(|plan| !plan.obligations.unresolved.is_empty()) else {
             return Ok(ObligationStoppingDecision::Allow);
@@ -901,12 +907,27 @@ impl TurnExecutionControl {
         let settled = state.attempts.keys().filter(|id| {
             plan.completed_requirement_ids.contains(*id) && !plan.obligations.unresolved.contains(*id)
         }).fold(false, |credited, id| state.credited_settlements.insert(id.clone()) || credited);
-        state.observe_exact_reads(plan, step, mutation, epoch).await;
+        state.observe_exact_reads(plan, step, settled_state.mutation_revision, epoch).await;
         state.observe_invalidated_dependencies(plan);
         let recoverable = plan.obligations.unresolved.iter().any(|id| {
             state.attempts.get(id).is_some_and(|attempts| *attempts < MAX_STAGNANT_FINAL_DEFERRALS)
         });
-        let blocker_review = if !settled && !recoverable {
+        let turn_id = &step.turn.sub_id;
+        let current_input = (accepted_user_prompt && session.input_queue.is_current_user_intent(epoch))
+            .then_some((turn_id, epoch));
+        let fresh_input = current_input.is_some_and(|(turn_id, epoch)| {
+            state.last_deferral_input.as_ref().is_none_or(|(previous_turn, previous_epoch)| {
+                previous_turn != turn_id || epoch > *previous_epoch
+            })
+        });
+        // Only attributed workspace changes earn this extra opportunity, not
+        // arbitrary commands, repeated reads, or changes to the plan display.
+        // Keep it one-shot for this turn even if more edits occur afterward.
+        let attributed_mutation = settled_state.attributed_mutation_revision;
+        let progress_recovery = attributed_mutation > self.last_obligation_deferral_mutation
+            && state.progress_recovery_turn.as_ref() != Some(turn_id);
+        let alternate_recovery = !settled && !recoverable && (fresh_input || progress_recovery);
+        let blocker_review = if !settled && !recoverable && !alternate_recovery {
             state.attempts.keys().fold(false, |new, id| {
                 let open = plan.obligations.unresolved.contains(id)
                     || (!plan.completed_requirement_ids.contains(id)
@@ -916,7 +937,7 @@ impl TurnExecutionControl {
         } else {
             false
         };
-        if !settled && !recoverable && !blocker_review {
+        if !settled && !recoverable && !blocker_review && !alternate_recovery {
             return Ok(ObligationStoppingDecision::Suspend);
         }
         let mut directive = format!(
@@ -936,6 +957,20 @@ impl TurnExecutionControl {
                 }
             }
         }
+        if alternate_recovery {
+            if fresh_input {
+                directive.push_str(" New user input was accepted since the last deferral. Address the current request within its scope without closing unrelated obligations.");
+            }
+            if progress_recovery {
+                state.progress_recovery_turn = Some(turn_id.clone());
+                directive.push_str(" The workspace advanced since the last deferral. Continue from the attributed changes and use the owner workflow for any missing verification; do not replay the edit.");
+            }
+        }
+        if let Some((turn_id, epoch)) = current_input
+            && fresh_input
+        {
+            state.last_deferral_input = Some((turn_id.clone(), epoch));
+        }
         if blocker_review {
             directive.push_str(" This strategy is stalled. Do not repeat the failed approach or draft another handoff. Recover an existing owner operation, choose a different applicable recovery route, or complete independent obligations. If a verified user-only prerequisite remains, invoke the appropriate user input path; if no permitted route exists, retain the concrete blocker and leave its obligation open.");
         }
@@ -949,6 +984,7 @@ impl TurnExecutionControl {
             obligation_recovery_store::save(session, &record).await?;
             self.obligation_stopping = Some(state);
         }
+        self.last_obligation_deferral_mutation = attributed_mutation;
         Ok(ObligationStoppingDecision::Continue(directive))
     }
 

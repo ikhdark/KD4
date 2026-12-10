@@ -51,14 +51,70 @@
           !Array.isArray(files) || !files.length || files.length > patchLimit)
         throw new TypeError("expected a nonempty search literal, replacement text and 1–64 file selections");
       const search = JSON.stringify(from), replacement = JSON.stringify(to);
-      const body = Array.from(files, file => {
+      const edits = Array.from(files, file => {
         const { path, source_sha256, count = 1 } = file ?? {};
-        if (!patchPath(path) || !patchHash(source_sha256) || !Number.isSafeInteger(count) || count < 0)
-          throw new TypeError("expected a patch-safe path, full source hash and nonnegative count");
-        return "*** Update File: " + path + "\n@@ codex-replace " + count +
-          " sha256:" + source_sha256 + "\n-" + search + "\n+" + replacement + "\n";
+        if (!patchPath(path) || (source_sha256 !== undefined && !patchHash(source_sha256)) ||
+            !Number.isSafeInteger(count) || count < 0)
+          throw new TypeError("expected a patch-safe path, optional full source hash and nonnegative count");
+        return {path, source_sha256, count};
+      });
+      // Exact preimages don't require delivery of the rest of a generated
+      // bundle. Acquire the original-byte guard through the native checksum
+      // owner; the normal patch owner still checks scope, revision, and count.
+      const paths = [...new Set(edits.filter(edit => edit.source_sha256 === undefined).map(edit => edit.path))];
+      const sources = new Map();
+      const checksum = (path, if_sha256) => tools.inspect_files({
+        operation: "checksum", arguments: {path, ...(if_sha256 === undefined ? {} : {if_sha256})},
+      });
+      if (paths.length) {
+        const observed = await Promise.allSettled(paths.map(path => checksum(path)));
+        for (const [i, row] of observed.entries()) {
+          const source = row.value;
+          if (row.status !== "fulfilled" || !patchHash(source?.sha256) ||
+              !patchPath(source.path) || publishedPathKey(source.path) === undefined ||
+              typeof source.environment_id !== "string" ||
+              source.environment_id !== observed[0]?.value?.environment_id)
+            throw Object.assign(new Error("source checksum unavailable; no edit attempted"), {evidence: observed});
+          sources.set(paths[i], source);
+        }
+      }
+      const body = edits.map(({path, source_sha256, count}) => {
+        const source = sources.get(path);
+        return "*** Update File: " + (source_sha256 === undefined ? source.path : path) +
+          "\n@@ codex-replace " + count + " sha256:" + (source_sha256 ?? source.sha256) +
+          "\n-" + search + "\n+" + replacement + "\n";
       }).join("");
-      return apply(body);
+      const patch = await apply(body);
+      if (!sources.size || patch.success !== true) return patch;
+
+      const unverified = readback => Object.assign(
+        new Error("patch succeeded but readback was not verified; do not retry"),
+        {evidence: {patch, readback}},
+      );
+      if (!["committed", "unchanged"].includes(patch.outcome) || patch.changes_exact !== true ||
+          !Array.isArray(patch.changes)) throw unverified(null);
+      const reads = await Promise.allSettled([...sources.values()].map(async source => {
+        const key = publishedPathKey(source.path);
+        const matches = patch.changes.filter(change => publishedPathKey(change.path) === key);
+        const change = matches[0];
+        if (patch.environment_id !== source.environment_id || matches.length > 1 ||
+            (change && (change.kind !== "update" || change.move_path != null || change.outcome !== "committed")))
+          throw new Error("native receipt did not confirm this in-place update");
+        // The changes list omits no-op hunks. Verify the original guard
+        // against live bytes instead of treating an empty list as proof.
+        const receipt = change
+          ? change.write_receipt : {sha256: source.sha256, bytes: source.bytes_hashed};
+        if (!patchHash(receipt?.sha256) || !Number.isSafeInteger(receipt.bytes) || receipt.bytes < 0)
+          throw new Error("native receipt did not confirm final bytes");
+        const current = await checksum(source.path, receipt.sha256);
+        if (current.unchanged !== true || current.sha256 !== receipt.sha256 ||
+            current.bytes_hashed !== receipt.bytes || publishedPathKey(current.path) !== key ||
+            current.environment_id !== source.environment_id)
+          throw Object.assign(new Error("readback differs from the native receipt"), {evidence: current});
+        return current;
+      }));
+      if (reads.some(row => row.status !== "fulfilled")) throw unverified(reads);
+      return {...patch, readbacks: reads.map(row => row.value)};
     },
   });
 

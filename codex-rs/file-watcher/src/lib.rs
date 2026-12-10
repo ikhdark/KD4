@@ -2411,7 +2411,7 @@ impl RawEventIngress {
         });
         if self
             .reserved_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(bytes)
                     .filter(|total| *total <= RAW_EVENT_BYTE_BUDGET)
             })

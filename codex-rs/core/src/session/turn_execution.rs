@@ -501,6 +501,7 @@ struct SamplingRequestSignalState {
     validation_check_identities: BTreeMap<u64, String>,
     compilation_check_scopes: BTreeMap<u64, crate::validation::CompilationCheckScope>,
     validation_check_descriptions: BTreeMap<u64, String>,
+    validation_check_labels: BTreeMap<u64, String>,
     suppressed_blocked_wait: bool,
     deterministic_continuation_receipts: BTreeSet<String>,
     registered_count: usize,
@@ -550,6 +551,8 @@ impl SamplingRequestSignalState {
             ordinal,
             bounded_validation_detail(&format!("{}: {arguments}", tool_name.name)),
         );
+        self.validation_check_labels
+            .insert(ordinal, tool_name.name.replace('_', " "));
     }
 
     fn observe_command_validation(&mut self, ordinal: u64, signal: Option<&Value>) {
@@ -581,6 +584,9 @@ impl SamplingRequestSignalState {
                 ordinal,
                 bounded_validation_detail(&format!("Execution: {context}")),
             );
+            if let Some(label) = context["command"].as_array().and_then(|argv| validation_command_label(argv)) {
+                self.validation_check_labels.insert(ordinal, label);
+            }
         }
         self.qualification.observe_command(validation);
         if validation["validation"] == true {
@@ -2343,6 +2349,28 @@ fn value_evidence_identity(value: &Value) -> Option<String> {
     serialized_evidence_identity(&canonicalize_json(value))
 }
 
+fn validation_command_label(argv: &[Value]) -> Option<String> {
+    let (program, args) = argv.split_first()?;
+    let program = std::path::Path::new(program.as_str()?).file_name()?.to_str()?;
+    // Shell payloads can be multiline or encoded. Name the launcher without
+    // copying the script, environment, or raw execution context into the notice.
+    match program.to_ascii_lowercase().as_str() {
+        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => return Some("PowerShell command".into()),
+        "cmd" | "cmd.exe" => return Some("Command Prompt command".into()),
+        _ => {}
+    }
+    let mut label = program.to_string();
+    for arg in args.iter().map_while(Value::as_str) {
+        if arg == "--" || arg.contains(['\n', '\r']) || label.len() + arg.len() > 124 {
+            label.push_str(" …");
+            break;
+        }
+        label.push(' ');
+        label.push_str(arg);
+    }
+    Some(label)
+}
+
 fn bounded_validation_detail(text: &str) -> String {
     let mut end = text.len().min(1024);
     while !text.is_char_boundary(end) {
@@ -2846,6 +2874,7 @@ pub(crate) struct TurnExecutionControl {
     /// An inherited completed checklist is not a final-answer hint for new input.
     plan_updated_since_input: bool,
     obligation_stopping: Option<obligations::ObligationStoppingState>,
+    last_obligation_deferral_mutation: u64,
     plan_revision: u64,
     input_revision: u64,
     /// Passive cycle identity excludes reports, unlike completion/dispatch authority.
@@ -2863,6 +2892,7 @@ pub(crate) struct TurnExecutionControl {
     /// Last terminal result for each check, retained only within this turn.
     failed_validation_checks: BTreeSet<String>,
     validation_check_descriptions: BTreeMap<String, String>,
+    validation_check_labels: BTreeMap<String, String>,
     validation_check_orders: BTreeMap<String, (u64, u64)>,
     compilation_check_scopes: BTreeMap<String, crate::validation::CompilationCheckScope>,
     successful_compilation_scopes: BTreeMap<crate::validation::CompilationCheckScope, (u64, u64)>,
@@ -2890,6 +2920,15 @@ pub(crate) struct TurnExecutionControl {
 
 
 impl TurnExecutionControl {
+    pub(super) fn unresolved_validation_labels(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.failed_validation_checks.iter().map(|check| ("Check failed", check))
+            .chain(self.pending_validation_processes.values().map(|pending| ("No result yet", &pending.check)))
+            .map(|(status, check)| {
+                let label = self.validation_check_labels.get(check).map_or("check name unavailable", String::as_str);
+                (status, label)
+            })
+    }
+
 
     pub(crate) fn new_with_timing(timing: Arc<TurnTimingState>) -> Self {
         Self {
@@ -2901,6 +2940,7 @@ impl TurnExecutionControl {
             plan: None,
             plan_updated_since_input: false,
             obligation_stopping: Default::default(),
+            last_obligation_deferral_mutation: 0,
             plan_revision: 0,
             input_revision: 0,
             instruction_revision: 0,
@@ -2914,6 +2954,7 @@ impl TurnExecutionControl {
             artifact_source_coverage: BTreeMap::new(),
             failed_validation_checks: BTreeSet::new(),
             validation_check_descriptions: BTreeMap::new(),
+            validation_check_labels: BTreeMap::new(),
 
             validation_check_orders: BTreeMap::new(),
             compilation_check_scopes: BTreeMap::new(),
@@ -3190,6 +3231,9 @@ impl TurnExecutionControl {
                     {
                         let call = state.call_for_ordinal(outcome.ordinal).map(String::as_str).unwrap_or("unavailable");
                         self.validation_check_descriptions.insert(check.clone(), format!("call {call}; {description}"));
+                        if let Some(label) = state.validation_check_labels.get(&outcome.ordinal) {
+                            self.validation_check_labels.insert(check.clone(), label.clone());
+                        }
                     }
                     let compilation_scope = pending.as_ref()
                         .map(|pending| pending.compilation_scope.clone())

@@ -180,6 +180,7 @@ use crate::thread_state::clone_turn_with_items_view;
 use crate::thread_state::turn_summary_item_indices;
 use base64::Engine as _;
 use codex_app_server_protocol_types::SelectedCapabilityRoot;
+use codex_app_server_protocol_types::SessionSource as ApiSessionSource;
 use codex_app_server_protocol_types::ThreadCommandOutputReadParams;
 use codex_app_server_protocol_types::ThreadCommandOutputReadResponse;
 use codex_app_server_protocol_types::ThreadCommandOutputReadStatus;
@@ -190,9 +191,13 @@ use codex_core::config::PermissionProfileSnapshot;
 use codex_core::read_retained_command_output_page;
 use codex_extension_api::ExtensionDataInit;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
+use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
+use codex_protocol::models::PermissionProfile;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettings;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettingsOverrideMask;
 use codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings;
+use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
 use codex_tools::validate_dynamic_tools;
 use futures::StreamExt as _;
 use std::collections::VecDeque;
@@ -296,7 +301,16 @@ fn collect_resume_override_mismatches(
             ));
         }
     }
-    if let Some(requested_permissions) = &request.permissions {
+    // Only this fixed built-in can be recognized without reloading policy.
+    // A custom profile can keep its name while its effective permissions change.
+    if let Some(requested_permissions) = request.permissions.as_deref()
+        && !(requested_permissions == BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS
+            && config_snapshot.permission_profile == PermissionProfile::Disabled
+            && config_snapshot
+                .active_permission_profile
+                .as_ref()
+                .is_some_and(|active| active.id == requested_permissions && active.extends.is_none()))
+    {
         mismatch_details.push(format!(
             "permissions override {requested_permissions:?} requires a cold resume; active={:?}",
             config_snapshot.active_permission_profile
@@ -2842,11 +2856,16 @@ impl ThreadRequestProcessor {
                     reason: ThreadErrorReason::NotFound,
                 });
             }
-        } else if let Some(thread) = self
+        } else if let Some(mut thread) = self
             .load_persisted_thread_for_read(thread_id, include_turns)
             .await?
         {
-            // Persisted metadata-only read: no live thread state is needed.
+            // Keep persisted metadata, but prefer a loaded child's current settings.
+            if let Some(loaded_thread) = loaded_thread.as_ref()
+                && is_spawned_subagent(&thread)
+            {
+                apply_live_subagent_model(&mut thread, &loaded_thread.config_snapshot().await);
+            }
             thread
         } else if let Some(loaded_thread) = loaded_thread.as_ref() {
             // Loaded metadata-only read before persistence is materialized: build
@@ -2955,6 +2974,10 @@ impl ThreadRequestProcessor {
                 thread.path = fallback_thread.path.clone();
             }
             thread.session_id.clone_from(&fallback_thread.session_id);
+            if fallback_thread.model.is_some() {
+                thread.model = fallback_thread.model;
+                thread.reasoning_effort = fallback_thread.reasoning_effort;
+            }
             thread
         } else {
             fallback_thread
@@ -3703,7 +3726,7 @@ impl ThreadRequestProcessor {
         connection_ids: &[ConnectionId],
     ) {
         let config_snapshot = thread.config_snapshot().await;
-        let loaded_thread = build_thread_from_snapshot(
+        let mut loaded_thread = build_thread_from_snapshot(
             thread_id,
             thread.session_configured().session_id.to_string(),
             &config_snapshot,
@@ -3713,6 +3736,34 @@ impl ThreadRequestProcessor {
         self.thread_watch_manager
             .upsert_thread(&loaded_thread)
             .await;
+        if is_spawned_subagent(&loaded_thread) {
+            let subscribed = self
+                .thread_state_manager
+                .subscribed_connection_ids(thread_id)
+                .await;
+            let new_recipients: Vec<_> = connection_ids
+                .iter()
+                .copied()
+                .filter(|id| !subscribed.contains(id))
+                .collect();
+            if !new_recipients.is_empty() {
+                // A spawned thread has no thread/start response to establish its
+                // conversation before the listener forwards turn and item events.
+                // Use the same notification lane, only for newly attached recipients.
+                loaded_thread.status = self
+                    .thread_watch_manager
+                    .loaded_status_for_thread(&loaded_thread.id)
+                    .await;
+                self.outgoing
+                    .send_server_notification_to_connections(
+                        &new_recipients,
+                        ServerNotification::ThreadStarted(thread_started_notification(
+                            &mut loaded_thread,
+                        )),
+                    )
+                    .await;
+            }
+        }
         let raw_events_enabled = if let Some(parent_thread_id) = config_snapshot.parent_thread_id {
             self.thread_state_manager
                 .thread_state(parent_thread_id)
@@ -4428,18 +4479,14 @@ impl ThreadRequestProcessor {
             let active_path = existing_thread_rollout_path
                 .as_ref()
                 .or(source_thread.rollout_path.as_ref());
-            if let (Some(requested_path), Some(active_path)) = (params.path.as_ref(), active_path) {
-                let matches = path_utils::paths_match_after_normalization(
-                    codex_rollout::plain_rollout_path(requested_path),
-                    codex_rollout::plain_rollout_path(active_path),
-                );
-                if !matches {
-                    return Err(invalid_request(format!(
-                        "cannot resume running thread {existing_thread_id} with stale path: requested `{}`, active `{}`",
-                        requested_path.display(),
-                        active_path.display()
-                    )));
-                }
+            if let (Some(requested_path), Some(active_path)) = (params.path.as_ref(), active_path)
+                && !self.resume_rollout_paths_match(requested_path, active_path)
+            {
+                return Err(invalid_request(format!(
+                    "cannot resume running thread {existing_thread_id} with stale path: requested `{}`, active `{}`",
+                    requested_path.display(),
+                    active_path.display()
+                )));
             }
             let config_snapshot = existing_thread.config_snapshot().await;
             let mismatch_details = collect_resume_override_mismatches(params, &config_snapshot);
@@ -4529,6 +4576,7 @@ impl ThreadRequestProcessor {
                 /*include_turns*/ false,
             );
             thread_summary.session_id = existing_thread.session_configured().session_id.to_string();
+            apply_live_subagent_model(&mut thread_summary, &config_snapshot);
             let instruction_sources = existing_thread.legacy_instruction_sources().await;
 
             let (
@@ -4640,6 +4688,17 @@ impl ThreadRequestProcessor {
         Ok((history, stored_thread))
     }
 
+    fn resume_rollout_paths_match(&self, requested_path: &Path, active_path: &Path) -> bool {
+        // LocalThreadStore resolves relative rollout paths against codex_home.
+        let resolved_path = requested_path
+            .is_relative()
+            .then(|| self.config.codex_home.join(requested_path));
+        path_utils::paths_match_after_normalization(
+            codex_rollout::plain_rollout_path(resolved_path.as_deref().unwrap_or(requested_path)),
+            codex_rollout::plain_rollout_path(active_path),
+        )
+    }
+
     async fn read_stored_thread_for_resume(
         &self,
         thread_id: &ParsedThreadId,
@@ -4665,9 +4724,18 @@ impl ThreadRequestProcessor {
         };
 
         let result = match result {
-            Err(ThreadStoreError::ThreadNotFound { thread_id })
-                if self.thread_manager.get_thread(thread_id).await.is_ok() =>
-            {
+            Err(err @ ThreadStoreError::ThreadNotFound { thread_id }) => {
+                let Ok(thread) = self.thread_manager.get_thread(thread_id).await else {
+                    return Err(thread_store_resume_read_error(err));
+                };
+                if let Some(path) = path
+                    && !thread
+                        .rollout_path()
+                        .is_some_and(|active_path| self.resume_rollout_paths_match(path, &active_path))
+                {
+                    return Err(thread_store_resume_read_error(err));
+                }
+
                 // Explicit reattachment needs an authoritative history snapshot even
                 // before the first turn. Settle the existing writer, never create a
                 // replacement runtime or synthesize empty history on a failed read.
@@ -4676,13 +4744,63 @@ impl ThreadRequestProcessor {
                     .persist_thread(thread_id)
                     .await
                     .map_err(thread_store_resume_read_error)?;
-                self.thread_store
-                    .read_thread(StoreReadThreadParams {
-                        thread_id,
-                        include_archived: true,
-                        include_history,
-                    })
-                    .await
+                if let Some(path) = path {
+                    // Do not silently switch from an explicit path to lookup by ID.
+                    match self
+                        .thread_store
+                        .read_thread_by_rollout_path(
+                            path.clone(),
+                            /*include_archived*/ true,
+                            include_history,
+                        )
+                        .await
+                    {
+                        Ok(thread) if thread.thread_id != thread_id => Err(err),
+                        result => result,
+                    }
+                } else {
+                    self.thread_store
+                        .read_thread(StoreReadThreadParams {
+                            thread_id,
+                            include_archived: true,
+                            include_history,
+                        })
+                        .await
+                }
+            }
+            Err(err @ ThreadStoreError::RolloutNotMaterialized { .. }) if !include_history => {
+                // Desktop sends the rollout path returned with the thread metadata.
+                // Before the first turn it can name a deferred live writer, not a
+                // file yet. Only that writer may materialize it; keep validating
+                // the requested path and identity after persistence.
+                if let Some(path) = path
+                    && let Some(id) = thread_id.valid()
+                    && let Ok(thread) = self.thread_manager.get_thread(id).await
+                    && thread.is_running()
+                    && let Some(live_path) = thread.rollout_path()
+                    && self.resume_rollout_paths_match(path, &live_path)
+                {
+                    match self.thread_store.persist_thread(id).await {
+                        Ok(()) => match self
+                            .thread_store
+                            .read_thread_by_rollout_path(
+                                path.clone(),
+                                /*include_archived*/ true,
+                                /*include_history*/ false,
+                            )
+                            .await
+                        {
+                            Ok(thread) if thread.thread_id != id => Err(err),
+                            result => result,
+                        },
+                        Err(error) => {
+                            warn!(%id, %error, "failed to materialize live thread rollout for resume");
+                            Err(err)
+                        }
+                    }
+                } else {
+                    Err(err)
+                }
             }
             other => other,
         };
@@ -4863,6 +4981,7 @@ impl ThreadRequestProcessor {
         thread.id = thread_id.to_string();
         thread.session_id = session_id;
         thread.path = rollout_path.map(Path::to_path_buf);
+        apply_live_subagent_model(&mut thread, &config_snapshot);
         let token_usage_snapshot = match (include_turns, &mut *response_history) {
             (true, ResumeResponseHistory::Resumed(history)) => {
                 // Resumed history shares its rollout Vec through Arc. Preserve
@@ -6023,6 +6142,10 @@ pub(crate) fn thread_from_stored_thread(
         thread.agent_nickname.clone(),
         thread.agent_role.clone(),
     );
+    let is_subagent = thread.parent_thread_id.is_some()
+        || matches!(source, SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }));
+    let model = thread.model.filter(|model| is_subagent && !model.is_empty());
+    let reasoning_effort = model.as_ref().map(|_| thread.reasoning_effort);
     let history = thread.history;
     let thread_id = thread.thread_id.to_string();
     let name = thread.name.map(|name| {
@@ -6044,6 +6167,8 @@ pub(crate) fn thread_from_stored_thread(
         forked_from_id: thread.forked_from_id.map(|id| id.to_string()),
         parent_thread_id: thread.parent_thread_id.map(|id| id.to_string()),
         preview: thread.preview,
+        model,
+        reasoning_effort,
         model_provider: thread.model_provider,
         created_at: thread.created_at.timestamp(),
         updated_at: thread.updated_at.timestamp(),
@@ -6119,6 +6244,21 @@ pub(super) fn preview_from_rollout_items(items: &[RolloutItem]) -> String {
         .unwrap_or_default()
 }
 
+fn is_spawned_subagent(thread: &Thread) -> bool {
+    thread.parent_thread_id.is_some()
+        || matches!(
+            &thread.source,
+            ApiSessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+        )
+}
+
+fn apply_live_subagent_model(thread: &mut Thread, config_snapshot: &ThreadConfigSnapshot) {
+    if is_spawned_subagent(thread) {
+        thread.model = Some(config_snapshot.model.clone());
+        thread.reasoning_effort = Some(config_snapshot.reasoning_effort.clone());
+    }
+}
+
 fn build_thread_from_snapshot(
     thread_id: ThreadId,
     session_id: String,
@@ -6127,6 +6267,11 @@ fn build_thread_from_snapshot(
     timestamps: (i64, i64),
 ) -> Thread {
     let (created_at, updated_at) = timestamps;
+    let is_subagent = config_snapshot.parent_thread_id.is_some()
+        || matches!(
+            config_snapshot.session_source,
+            SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+        );
     Thread {
         project_id: None,
         id: thread_id.to_string(),
@@ -6135,6 +6280,8 @@ fn build_thread_from_snapshot(
         forked_from_id: None,
         parent_thread_id: config_snapshot.parent_thread_id.map(|id| id.to_string()),
         preview: String::new(),
+        model: is_subagent.then(|| config_snapshot.model.clone()),
+        reasoning_effort: is_subagent.then(|| config_snapshot.reasoning_effort.clone()),
         model_provider: OPENAI_PROVIDER_ID.to_string(),
         created_at,
         updated_at,

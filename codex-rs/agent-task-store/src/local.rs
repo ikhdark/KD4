@@ -1290,6 +1290,7 @@ LIMIT 1
         &self,
         actor: TaskActor,
         assignment_id: AssignmentId,
+        expected_attempt_id: Option<AttemptId>,
     ) -> StoreResult<bool> {
         actor.require_root()?;
         let mut transaction = self.pool.begin().await?;
@@ -1297,6 +1298,11 @@ LIMIT 1
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         actor.require_root_for(&assignment.root_session_id)?;
         let attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
+        if let Some(expected) = expected_attempt_id
+            && attempt.attempt_id != expected
+        {
+            return Err(StoreError::AttemptNotActive(expected));
+        }
         if !attempt.state.is_terminal() || attempt.sealed_at.is_none() {
             return Err(StoreError::InvalidAssignment(
                 "an agent task binding may be removed only after the current attempt is sealed"
@@ -3661,9 +3667,18 @@ impl LocalAgentTaskStore {
         actor: TaskActor,
         assignment_id: AssignmentId,
     ) -> TaskStoreFuture<'_, bool> {
+        self.remove_agent_task_binding_checked(actor, assignment_id, None)
+    }
+
+    pub fn remove_agent_task_binding_checked(
+        &self,
+        actor: TaskActor,
+        assignment_id: AssignmentId,
+        expected_attempt_id: Option<AttemptId>,
+    ) -> TaskStoreFuture<'_, bool> {
         Box::pin(async move {
             let result = self
-                .remove_agent_task_binding_impl(actor, assignment_id)
+                .remove_agent_task_binding_impl(actor, assignment_id, expected_attempt_id)
                 .await;
             if result.is_ok() {
                 self.notify_wake_waiters();

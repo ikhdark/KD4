@@ -18,6 +18,8 @@ use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputDisposition;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
 use codex_protocol::request_user_input::RequestUserInputResponse;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
@@ -48,8 +50,10 @@ impl RequestUserInputHandler {
         let session = &invocation.session;
         let turn = &invocation.step_context.turn;
         if !turn.supports_interactive_user_input() {
-            return Err(FunctionCallError::RespondToModel(
-                "request_user_input is unavailable in this noninteractive session".into(),
+            return Err(user_input_not_started(
+                ToolFailureCode::Failed,
+                "request_user_input is unavailable in this noninteractive session",
+                "noninteractive_session",
             ));
         }
         let arguments = match &invocation.payload {
@@ -63,7 +67,9 @@ impl RequestUserInputHandler {
 
         let (args, handoff, scope_reduction) = parse_tool_args(arguments)?;
         let mut args =
-            normalize_request_user_input_args(args).map_err(FunctionCallError::RespondToModel)?;
+            normalize_request_user_input_args(args).map_err(|error| {
+                user_input_not_started(ToolFailureCode::InvalidInput, error, "invalid_questions")
+            })?;
         if args.questions.iter().any(|question| question.id.starts_with(SCOPE_REDUCTION_QUESTION_PREFIX)) {
             return Err(scope_reduction_error("the generated question ID namespace is reserved"));
         }
@@ -123,7 +129,7 @@ impl RequestUserInputHandler {
         };
         let decision_admission = crate::session::turn_execution::declarations::admit_questions(
             &invocation, &args.questions,
-        ).map_err(FunctionCallError::RespondToModel)?;
+        ).map_err(FunctionCallError::structured)?;
         // A user-owned decision stays pending even if no plan has been
         // recorded. Keep the dedicated artifact picker's lifecycle separate.
         let auto_resolution_ms = offered.as_ref().map(|_| ARTIFACT_PICKER_TIMEOUT_MS);
@@ -262,12 +268,28 @@ struct ScopeReductionBinding {
     target_ids: Vec<String>,
 }
 
+fn user_input_not_started(
+    code: ToolFailureCode,
+    message: impl Into<String>,
+    kind: &str,
+) -> FunctionCallError {
+    FunctionCallError::structured(ToolFailure::handler_refusal(code, message, kind))
+}
+
 fn scope_reduction_error(message: &str) -> FunctionCallError {
-    FunctionCallError::RespondToModel(format!("Scope reduction not authorized: {message}"))
+    user_input_not_started(
+        ToolFailureCode::InvalidInput,
+        format!("Scope reduction not authorized: {message}"),
+        "scope_reduction_question_rejected",
+    )
 }
 
 fn handoff_error(message: &str) -> FunctionCallError {
-    FunctionCallError::RespondToModel(format!("No artifact selected: {message}"))
+    user_input_not_started(
+        ToolFailureCode::InvalidInput,
+        format!("No artifact selected: {message}"),
+        "artifact_handoff_rejected",
+    )
 }
 
 fn parse_tool_args(

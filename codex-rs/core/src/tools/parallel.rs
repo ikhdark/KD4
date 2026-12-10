@@ -470,7 +470,7 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
         let first_poll = std::future::poll_fn(|cx| {
             if let Some(effects) = dispatch_hook_effects.as_ref() {
                 use std::sync::atomic::Ordering;
-                if effects.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                if effects.try_update(Ordering::AcqRel, Ordering::Acquire,
                     |state| (state & TOOL_HOOK_CLOSED == 0).then_some(state | TOOL_HOOK_ENTERED))
                     .is_err()
                 {

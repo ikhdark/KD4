@@ -17,6 +17,19 @@ use super::relative_path;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TRANSITIONS: usize = 128;
 
+/// Only a single verified in-place JavaScript edit can use the larger
+/// reconciliation budget. Moves, creates, deletes, and batches retain the
+/// ordinary budgets; all dependency and endpoint checks still run.
+pub(super) fn large_js_in_place(root: &Path, action: &ApplyPatchAction) -> bool {
+    let mut changes = action.changes().iter();
+    let Some((path, ApplyPatchFileChange::Update { move_path: None, .. })) = changes.next()
+    else {
+        return false;
+    };
+    changes.next().is_none()
+        && relative_path(root, path).is_some_and(|path| super::inventory::is_js_source(&path))
+}
+
 pub(super) struct Impact {
     pub transitions: Vec<Transition>,
     pub projected: BTreeMap<String, Option<String>>,
@@ -66,6 +79,11 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
     };
     let mut added = BTreeMap::<&str, Vec<String>>::new();
     let mut deleted = BTreeMap::<&str, Vec<String>>::new();
+    let max_bytes = if managed && large_js_in_place(root, action) {
+        2 * super::inventory::LARGE_JS_IMAGE_LIMIT
+    } else {
+        MAX_BYTES
+    };
     let mut bytes = 0usize;
     let declaration_deadline = Instant::now() + Duration::from_millis(500);
     for (source, change) in action.changes() {
@@ -100,7 +118,7 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
         bytes = bytes
             .saturating_add(old.map_or(0, str::len))
             .saturating_add(new.map_or(0, str::len));
-        if bytes > MAX_BYTES {
+        if bytes > max_bytes {
             return Err("submitted preimages/postimages exceed the reconciliation byte budget");
         }
         if let ApplyPatchFileChange::Update {

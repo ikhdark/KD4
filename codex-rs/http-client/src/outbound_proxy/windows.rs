@@ -238,7 +238,7 @@ impl ProxyCallbackRegistration {
         // Zero is WinHTTP's no-context value. Never reuse a token, as WinHTTP
         // can deliver a final notification after close has returned.
         let id = NEXT_PROXY_CONTEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("WinHTTP proxy callback tokens exhausted");
         completions.insert(id, sender);
         (Self(id), receiver)

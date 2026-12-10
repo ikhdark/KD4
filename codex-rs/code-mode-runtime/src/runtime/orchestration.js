@@ -1546,7 +1546,7 @@
       // previews: one bounded read per file, normalized/deduplicated selectors,
       // whole-source hashes and immutable recovery for oversized selections.
       const read = hydrate ? capability("read_file") : undefined;
-      const inspect = capability("inspect_files");
+      const inspect = __codex_native_search();
       // Fixed flags keep the record format independent of user configuration:
       // Search NUL-containing files as text: otherwise rg can silently stop at
       // a NUL without a per-file JSON event, even for a negative result.

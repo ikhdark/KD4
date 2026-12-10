@@ -5,6 +5,7 @@ use super::ThreadStatus;
 use super::TurnStatus;
 use super::TurnTiming;
 use codex_experimental_api_macros::ExperimentalApi;
+use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::SessionSource as CoreSessionSource;
 use codex_protocol::protocol::SubAgentSource as CoreSubAgentSource;
 pub use codex_protocol::protocol::ThreadSource;
@@ -104,6 +105,19 @@ pub struct Thread {
     pub parent_thread_id: Option<String>,
     /// Usually the first user message in the thread, if available.
     pub preview: String,
+    /// Model configured for a spawned subagent, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
+    /// Reasoning effort for that model. Absent when the model is unknown.
+    #[serde(
+        default,
+        deserialize_with = "crate::protocol::serde_helpers::deserialize_double_option",
+        serialize_with = "crate::protocol::serde_helpers::serialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub reasoning_effort: Option<Option<ReasoningEffort>>,
     /// Recorded provider provenance for this thread; not a provider selector.
     pub model_provider: String,
     /// Unix timestamp (in seconds) when the thread was created.

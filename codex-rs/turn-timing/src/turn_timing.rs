@@ -3769,7 +3769,7 @@ impl TurnTimingState {
             Ok(state) => state,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                let _ = self.missed_process_wait_attributions.fetch_update(
+                let _ = self.missed_process_wait_attributions.try_update(
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                     |count| {
@@ -4714,13 +4714,13 @@ impl TurnTimingState {
     }
 
     pub fn record_projection_source_dependencies_reuse(&self) {
-        let _ = self.projection_source_reuse.fetch_update(
+        let _ = self.projection_source_reuse.try_update(
             Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_add(1),
         );
     }
 
     pub fn record_projection_source_dependencies_fallback(&self) {
-        let _ = self.projection_source_fallback.fetch_update(
+        let _ = self.projection_source_fallback.try_update(
             Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_add(1),
         );
     }

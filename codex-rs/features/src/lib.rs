@@ -626,12 +626,18 @@ pub fn unknown_features_warning_event_with_origins(
         .iter()
         .map(|key| (key.clone(), feature_key_origin(key)))
         .collect::<BTreeMap<_, _>>();
-    // Name the layer each key came from, so the warning points at something the
-    // reader can actually change.
+    // Do not point at the user's file when CLI or managed layers set the keys.
+    let has_other_origins = origins.values().any(Option::is_some);
+    let location = if has_other_origins {
+        "the effective configuration"
+    } else {
+        config_path
+    };
     let keys = unknown
         .iter()
         .map(|key| match origins.get(key).and_then(Option::as_deref) {
             Some(origin) => format!("{key} (from {origin})"),
+            None if has_other_origins => format!("{key} (from {config_path})"),
             None => key.clone(),
         })
         .collect::<Vec<_>>()
@@ -640,7 +646,7 @@ pub fn unknown_features_warning_event_with_origins(
         id: String::new(),
         msg: EventMsg::Warning(WarningEvent {
             message: format!(
-                "Unknown feature keys in {config_path}: {keys}. These settings have no effect in this build.",
+                "Unknown feature keys in {location}: {keys}. These settings have no effect in this build.",
             ),
         }),
     })

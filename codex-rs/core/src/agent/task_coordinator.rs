@@ -896,6 +896,7 @@ impl AgentTaskCoordinator {
     pub(crate) async fn remove_agent_task_binding(
         &self,
         assignment_id: AssignmentId,
+        attempt_id: AttemptId,
     ) -> StoreResult<bool> {
         let update = self.assignment_update(assignment_id);
         let _guard = update.lock().await;
@@ -904,7 +905,7 @@ impl AgentTaskCoordinator {
             .map(|binding| binding.attempt_id);
         let removed = self
             .required_store()?
-            .remove_agent_task_binding(self.root_actor()?, assignment_id)
+            .remove_agent_task_binding_checked(self.root_actor()?, assignment_id, Some(attempt_id))
             .await?;
         if let Some(attempt) = terminal_attempt {
             self.mark_attempt_terminal(assignment_id, attempt);

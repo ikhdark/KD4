@@ -4,7 +4,8 @@
 //! nonempty byte-identical add/delete pairs prove file transitions. A directory
 //! redirect requires a checkout inventory proving the corresponding complete
 //! subtree transition. Only unambiguous checkout-local text references are
-//! edited, using existing patch authority and exact source guards. Historical
+//! edited in the mutation endpoints' owning checkout, using existing patch
+//! authority and exact source guards. Historical
 //! records, build outputs, and vendored inputs are excluded; unrelated defects
 //! are reported separately, not repaired here.
 //!
@@ -27,12 +28,15 @@ mod rust_interfaces;
 mod transitions;
 use std::collections::BTreeSet;
 use std::fmt::Write;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
+use codex_apply_patch::Hunk;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use serde_json::json;
@@ -172,6 +176,7 @@ pub(super) async fn prepare(
     ctx: &ToolCtx,
     environment: &TurnEnvironment,
     cancellation: &CancellationToken,
+    checkout: Option<Checkout>,
 ) -> (ApplyPatchAction, Reconciliation) {
     let mut state = Reconciliation {
         completion: None,
@@ -190,16 +195,31 @@ pub(super) async fn prepare(
         return (action, state);
     }
     state.active = true;
+    let Some(checkout) = checkout else {
+        state.diagnostics.push(
+            "checkout reconciliation requires a local environment with unrestricted reads".into(),
+        );
+        return (action, state);
+    };
+    let root = checkout.root.as_path();
     let analyzed = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err("turn cancelled before reconciliation"),
         analysis = tokio::time::timeout(NATIVE_DEADLINE, async {
-            let root = checkout(&action, ctx).await?;
-            let impact = transitions::derive(&root, &action, managed)?;
-            Ok((root, impact))
+            // Check again under the admitted lease in case an endpoint's
+            // ownership changed while we waited for the workspace.
+            let endpoints = action.changes().iter().flat_map(|(path, change)| {
+                let destination = match change {
+                    ApplyPatchFileChange::Update { move_path, .. } => move_path.as_ref(),
+                    _ => None,
+                };
+                std::iter::once(path.clone()).chain(destination.cloned())
+            }).collect();
+            checkout.validate_endpoints(endpoints).await?;
+            transitions::derive(root, &action, managed)
         }) => analysis.unwrap_or(Err("checkout or operation analysis timed out")),
     };
-    let (root, mut impact) = match analyzed {
+    let mut impact = match analyzed {
         Ok(value) => value,
         Err(reason) => {
             state.diagnostics.push(reason.into());
@@ -222,7 +242,7 @@ pub(super) async fn prepare(
         .all(|change| matches!(change, ApplyPatchFileChange::Add { .. }));
     let generated_writes = !has_patch_pre_hook(ctx);
     let (action, legacy_note) = if generated_writes {
-        prepare_legacy_moves(action, ctx, environment, cancellation).await
+        prepare_legacy_moves(action, ctx, environment, cancellation, &checkout).await
     } else {
         (action, None)
     };
@@ -238,14 +258,14 @@ pub(super) async fn prepare(
             move_path: None,
             ..
         } = change
-            && let Some(path) = relative_path(&root, path)
+            && let Some(path) = relative_path(root, path)
             && !impact.projected.contains_key(&path)
         {
             impact.projected.insert(path, Some(new_content.to_string()));
         }
     }
 
-    let scan_root = root.clone();
+    let scan_root = root.to_path_buf();
     let transitions = impact.transitions.clone();
     let scanned = tokio::select! {
         biased;
@@ -268,7 +288,7 @@ pub(super) async fn prepare(
     };
     if managed {
         match completion::prepare(
-            root.clone(), impact.transitions, std::mem::take(&mut scan.proven_directories),
+            root.to_path_buf(), impact.transitions, std::mem::take(&mut scan.proven_directories),
             impact.rust_consumers,
         ).await {
             Ok(preparation) => state.completion = Some(preparation),
@@ -288,19 +308,19 @@ pub(super) async fn prepare(
             let mut excluded = action
                 .changes()
                 .keys()
-                .filter_map(|path| relative_path(&root, path))
+                .filter_map(|path| relative_path(root, path))
                 .collect::<BTreeSet<_>>();
             if let Ok(args) = args {
                 excluded.extend(args.revision_guards.iter().filter_map(|guard| {
                     let endpoint = action.cwd.join(guard.path.to_str()?).ok()?;
-                    relative_path(&root, &endpoint)
+                    relative_path(root, &endpoint)
                 }));
             }
             let edits = scan.edits.clone();
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err("turn cancelled before generated guards could be admitted"),
-                result = tokio::time::timeout(NATIVE_DEADLINE, append_edits(&action, ctx, environment, &root, excluded, edits)) => {
+                result = tokio::time::timeout(NATIVE_DEADLINE, append_edits(&action, ctx, environment, &checkout, excluded, edits)) => {
                     result.unwrap_or(Err("generated guards could not be admitted within the deadline"))
                 }
             }
@@ -315,7 +335,7 @@ pub(super) async fn prepare(
     }
     state.diagnostics.append(&mut scan.diagnostics);
     state.unrelated.append(&mut scan.unrelated);
-    state.scan = Some((root, scan));
+    state.scan = Some((root.to_path_buf(), scan));
     (candidate.unwrap_or(action), state)
 }
 
@@ -331,36 +351,122 @@ fn has_patch_pre_hook(ctx: &ToolCtx) -> bool {
         .any(|name| hooks.has_pre_tool_use_handler_for(name.name(), name.matcher_aliases()))
 }
 
-async fn checkout(
-    action: &ApplyPatchAction,
+#[derive(Clone)]
+pub(super) struct Checkout {
+    root: AbsolutePathBuf,
+    git: bool,
+    override_workspace: bool,
+}
+
+impl Checkout {
+    pub(super) fn workspace_override(&self) -> Option<&AbsolutePathBuf> {
+        self.override_workspace.then_some(&self.root)
+    }
+
+    async fn validate_endpoints(&self, endpoints: Vec<PathUri>) -> Result<(), &'static str> {
+        let checkout = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let root = checkout.root.as_path();
+            for endpoint in endpoints {
+                let absolute = endpoint.to_abs_path().map_err(|_| "invalid patch endpoint")?;
+                let parent = absolute.as_path().parent().ok_or("invalid patch endpoint")?;
+                if relative_path(root, &endpoint).is_none()
+                    || git_checkout(parent)?.as_deref() != checkout.git.then_some(root)
+                {
+                    return Err("an operation endpoint is outside the selected checkout");
+                }
+            }
+            Ok(())
+        }).await.map_err(|_| "checkout lookup could not complete")?
+    }
+}
+
+/// Select a single owner before acquiring the workspace lease. The submission
+/// cwd is still the base for relative paths, permission checks and retries.
+pub(super) async fn checkout_for_admission(
+    hunks: &[Hunk],
+    cwd: &PathUri,
     ctx: &ToolCtx,
-) -> Result<PathBuf, &'static str> {
+    cancellation: &CancellationToken,
+) -> Result<Option<Checkout>, &'static str> {
     let turn = &ctx.turn;
-    let policy = turn.file_system_sandbox_policy();
-    if !cfg!(windows)
-        || !policy.has_full_disk_read_access()
+    if hunks.is_empty()
+        || !completion::managed(turn)
+        || !turn.file_system_sandbox_policy().has_full_disk_read_access()
         || matches!(
             turn.permission_profile(),
             codex_protocol::models::PermissionProfile::External { .. }
         )
     {
-        return Err("checkout reconciliation requires a local environment with unrestricted reads");
+        return Ok(None);
     }
-    let cwd = action
-        .cwd
-        .to_abs_path()
-        .map_err(|_| "local patch directory unavailable")?;
-    let managed = completion::managed(turn);
-    tokio::task::spawn_blocking(move || {
-        // A missing Git owner is not by itself a coverage gap for an exact
-        // local patch: the selected directory bounds its supported scope.
-        // Do not widen to a sibling, home, or filesystem root.
-        codex_git_utils::get_git_repo_root(cwd.as_path())
-            .or_else(|| managed.then(|| cwd.as_path().to_path_buf()))
-    })
-    .await
-    .map_err(|_| "checkout lookup could not complete")?
-    .ok_or("patch directory is not in a Git checkout")
+    if hunks.len() > FILE_LIMIT {
+        return Err("submitted endpoint count exceeds the reconciliation budget");
+    }
+    let mut endpoints = Vec::with_capacity(hunks.len());
+    for hunk in hunks {
+        endpoints.push(hunk.resolve_path(cwd).map_err(|_| "invalid patch endpoint")?);
+        if let Hunk::UpdateFile { move_path: Some(destination), .. } = hunk {
+            endpoints.push(cwd.join(destination.to_str().ok_or("non-Unicode move path")?)
+                .map_err(|_| "invalid move destination")?);
+        }
+    }
+    let cwd = cwd.to_abs_path().map_err(|_| "local patch directory unavailable")?;
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err("turn cancelled before reconciliation"),
+        result = tokio::time::timeout(NATIVE_DEADLINE, tokio::task::spawn_blocking(move || {
+            let cwd = cwd.as_path();
+            let cwd_checkout = git_checkout(cwd)?;
+            let cwd_root = cwd_checkout.as_deref().unwrap_or(cwd);
+            let mut owner = None;
+            for endpoint in endpoints {
+                let absolute = endpoint.to_abs_path().map_err(|_| "invalid patch endpoint")?;
+                let parent = absolute.as_path().parent().ok_or("invalid patch endpoint")?;
+                let root = match git_checkout(parent)? {
+                    Some(root) => root,
+                    None if cwd_checkout.is_none() && absolute.as_path().starts_with(cwd) => {
+                        // Keep the existing bounded fallback for non-Git cwd.
+                        cwd.to_path_buf()
+                    }
+                    None => return Err("an operation endpoint is outside the selected checkout"),
+                };
+                if relative_path(&root, &endpoint).is_none() {
+                    return Err("an operation endpoint is outside the selected checkout");
+                }
+                if owner.as_ref().is_some_and(|selected| selected != &root) {
+                    return Err("operation endpoints span multiple checkouts");
+                }
+                owner = Some(root);
+            }
+            let root = owner.ok_or("patch has no mutation endpoints")?;
+            let override_workspace = root != cwd_root;
+            if override_workspace {
+                let canonical = root.canonicalize().map_err(|_| "cannot resolve the owning checkout")?;
+                if dunce::simplified(&canonical) != root.as_path() {
+                    return Err("the owning checkout must be addressed by its canonical local path");
+                }
+            }
+            let git = cwd_checkout.is_some() || override_workspace;
+            let root = AbsolutePathBuf::from_absolute_path(root).map_err(|_| "invalid checkout path")?;
+            Ok(Some(Checkout { root, git, override_workspace }))
+        })) => result
+            .map_err(|_| "checkout lookup timed out")?
+            .map_err(|_| "checkout lookup could not complete")?,
+    }
+}
+
+fn git_checkout(directory: &Path) -> Result<Option<PathBuf>, &'static str> {
+    // Match the workspace gate's marker semantics and do not treat errors
+    // as absence. Walking lexical parents also supports not-yet-created dirs.
+    for root in directory.ancestors() {
+        match std::fs::symlink_metadata(root.join(".git")) {
+            Ok(_) => return Ok(Some(root.to_path_buf())),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err("owning checkout marker could not be inspected"),
+        }
+    }
+    Ok(None)
 }
 
 async fn prepare_legacy_moves(
@@ -368,6 +474,7 @@ async fn prepare_legacy_moves(
     ctx: &ToolCtx,
     environment: &TurnEnvironment,
     cancellation: &CancellationToken,
+    checkout: &Checkout,
 ) -> (ApplyPatchAction, Option<String>) {
     // Ordinary patches, including deletes with no proven destination, do not
     // even probe for KDR. Never guess a move from an add/delete pair.
@@ -385,7 +492,7 @@ async fn prepare_legacy_moves(
     let planned = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err("turn cancelled"),
-        result = tokio::time::timeout(DEADLINE, plan(&action, ctx, environment)) => {
+        result = tokio::time::timeout(DEADLINE, plan(&action, ctx, environment, checkout)) => {
             result.unwrap_or(Err("repair planning deadline exceeded"))
         }
     };
@@ -405,6 +512,7 @@ async fn plan(
     action: &ApplyPatchAction,
     ctx: &ToolCtx,
     environment: &TurnEnvironment,
+    checkout: &Checkout,
 ) -> Result<(Option<ApplyPatchAction>, bool), &'static str> {
     let turn = &ctx.turn;
     let policy = turn.file_system_sandbox_policy();
@@ -431,17 +539,10 @@ async fn plan(
         return Err("a pre-tool hook governs the submitted patch");
     }
 
-    let cwd = action
-        .cwd
-        .to_abs_path()
-        .map_err(|_| "local patch directory unavailable")?;
-    let local_cwd = cwd.clone();
-    let root = tokio::task::spawn_blocking(move || {
-        codex_git_utils::get_git_repo_root(local_cwd.as_path())
-    })
-    .await
-    .map_err(|_| "checkout lookup could not complete")?
-    .ok_or("patch directory is not in a Git checkout")?;
+    if !checkout.git {
+        return Err("patch directory is not in a Git checkout");
+    }
+    let root = checkout.root.as_path();
     let root_text = root.to_str().ok_or("checkout path is not Unicode")?;
     let args =
         codex_apply_patch::parse_patch(&action.patch).map_err(|_| "patch cannot be extended")?;
@@ -451,7 +552,7 @@ async fn plan(
     let mut moves = Vec::new();
     let mut excluded = BTreeSet::new();
     for (source, change) in action.changes() {
-        if let Some(relative) = relative_path(&root, source) {
+        if let Some(relative) = relative_path(root, source) {
             excluded.insert(relative);
         }
         if let ApplyPatchFileChange::Update {
@@ -462,8 +563,8 @@ async fn plan(
             // Overwrites, case-only renames and paths outside the selected
             // checkout don't provide a fresh unambiguous destination.
             let old =
-                relative_path(&root, source).ok_or("move is outside the selected checkout")?;
-            let new = relative_path(&root, dest).ok_or("move is outside the selected checkout")?;
+                relative_path(root, source).ok_or("move is outside the selected checkout")?;
+            let new = relative_path(root, dest).ok_or("move is outside the selected checkout")?;
             if path_key(&old) == path_key(&new) || action.destination_preimage(dest).is_some() {
                 return Err("move does not have a fresh distinct destination");
             }
@@ -515,7 +616,7 @@ async fn plan(
             _ => None,
         };
         for endpoint in std::iter::once(source).chain(dest) {
-            if let Some(path) = relative_path(&root, &endpoint) {
+            if let Some(path) = relative_path(root, &endpoint) {
                 let key = path_key(&path);
                 if move_paths.contains(&key) && !seen_move_paths.insert(key) {
                     return Err("another hunk also changes a move endpoint");
@@ -528,7 +629,7 @@ async fn plan(
             .path
             .to_str()
             .and_then(|path| action.cwd.join(path).ok())
-            && let Some(relative) = relative_path(&root, &path)
+            && let Some(relative) = relative_path(root, &path)
         {
             excluded.insert(relative);
         }
@@ -546,7 +647,7 @@ async fn plan(
     if request.len() > INPUT_LIMIT {
         return Err("patch exceeds the repair input budget");
     }
-    let response = run_kdr(root.clone(), request).await?;
+    let response = run_kdr(root.to_path_buf(), request).await?;
     if response.version != 1
         || response.edits.len() > FILE_LIMIT
         || response
@@ -563,7 +664,7 @@ async fn plan(
         return Ok((None, incomplete));
     }
 
-    let candidate = append_edits(action, ctx, environment, &root, excluded, response.edits).await?;
+    let candidate = append_edits(action, ctx, environment, checkout, excluded, response.edits).await?;
     Ok((Some(candidate), incomplete))
 }
 
@@ -571,10 +672,11 @@ async fn append_edits(
     action: &ApplyPatchAction,
     ctx: &ToolCtx,
     environment: &TurnEnvironment,
-    root: &Path,
+    checkout: &Checkout,
     excluded: BTreeSet<String>,
     edits: Vec<Edit>,
 ) -> Result<ApplyPatchAction, &'static str> {
+    let root = checkout.root.as_path();
     let turn = &ctx.turn;
     let policy = turn.file_system_sandbox_policy();
     let sandbox = codex_file_system::FileSystemSandboxContext::default();
@@ -676,6 +778,7 @@ async fn append_edits(
             .map_err(|_| "cannot encode repair patch")?;
         }
     }
+    checkout.validate_endpoints(endpoints.clone()).await?;
     if !ApplyPatchRuntime::automatic_updates_authorized(ctx, endpoints).await {
         return Err("repair endpoints are outside the active assignment");
     }

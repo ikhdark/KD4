@@ -49,6 +49,8 @@ use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::FileChange;
 use codex_protocol::protocol::PatchApplyUpdatedEvent;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use codex_sandboxing::policy_transforms::effective_file_system_sandbox_policy;
 use codex_sandboxing::policy_transforms::merge_uri_permission_profiles;
 use codex_sandboxing::policy_transforms::normalize_additional_permissions;
@@ -577,10 +579,7 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                             &Default::default(),
                             operation_id,
                             None,
-                        ).with_failure(codex_protocol::tool_failure::ToolFailure::new(
-                            codex_protocol::tool_failure::ToolFailureCode::Cancelled,
-                            PATCH_WORKSPACE_CANCELLED,
-                        ));
+                        ).with_failure(patch_workspace_cancelled());
                         Some(no_effect.structured_result())
                     }
                     Err(_) => None,
@@ -736,9 +735,26 @@ impl ApplyPatchHandler {
             }
             let fs = turn_environment.environment.get_filesystem();
             let sandbox = codex_file_system::FileSystemSandboxContext::default();
+            let checkout = super::source_path_repair::checkout_for_admission(
+                &args.hunks, turn_environment.cwd(), &refusal_ctx, &cancellation_token,
+            ).await.map_err(|reason| {
+                if cancellation_token.is_cancelled() {
+                    *cancelled_waiting_for_workspace = true;
+                    return FunctionCallError::from(PatchWorkspaceWaitError::Cancelled);
+                }
+                patch_admission_refused(
+                    format!("apply_patch did not start: {reason}"),
+                    "checkout_admission",
+                )
+            })?;
+            let owner = checkout.as_ref().and_then(|checkout| checkout.workspace_override());
+            // A cross-checkout edit still resolves relative headers against
+            // the original cwd. Claim the actual owner without a narrow
+            // footprint computed relative to the wrong directory.
+            let additions = owner.is_none().then(|| native_addition_paths(&args.hunks)).flatten();
             let workspace_operation_permit = match acquire_patch_workspace(
-                turn_environment.native_cwd(),
-                native_addition_paths(&args.hunks).as_deref(),
+                owner.unwrap_or_else(|| turn_environment.native_cwd()),
+                additions.as_deref(),
                 &cancellation_token,
                 &turn.turn_timing_state,
                 crate::scoped_workspace_gate::WorkspaceGateCall {
@@ -805,7 +821,7 @@ impl ApplyPatchHandler {
             match verified {
                 Ok(changes) => {
                     let (changes, reconciliation) = super::source_path_repair::prepare(
-                        changes, &refusal_ctx, turn_environment, &cancellation_token,
+                        changes, &refusal_ctx, turn_environment, &cancellation_token, checkout,
                     ).await;
                     refuse_test_creation(&changes, fs.as_ref(), &sandbox).await?;
                     let (file_paths, effective_additional_permissions, file_system_sandbox_policy) =
@@ -1129,7 +1145,23 @@ impl CoreToolRuntime for ApplyPatchHandler {
     }
 }
 
+fn patch_admission_refused(message: String, kind: &str) -> FunctionCallError {
+    let mut failure = ToolFailure::handler_refusal(ToolFailureCode::Failed, message, kind);
+    failure.safe_next_actions = vec![
+        "Resolve the reported admission issue through the owning checkout and native guarded workflow before submitting a patch.".into(),
+    ];
+    FunctionCallError::structured(failure)
+}
+
 const PATCH_WORKSPACE_CANCELLED: &str = "apply_patch cancelled while waiting for the workspace";
+
+fn patch_workspace_cancelled() -> ToolFailure {
+    let mut failure = ToolFailure::no_effects(ToolFailureCode::Cancelled, PATCH_WORKSPACE_CANCELLED);
+    failure.safe_next_actions = vec![
+        "Respect the cancellation; do not reissue the patch automatically.".into(),
+    ];
+    failure
+}
 
 enum PatchWorkspaceWaitError {
     Cancelled,
@@ -1138,10 +1170,12 @@ enum PatchWorkspaceWaitError {
 
 impl From<PatchWorkspaceWaitError> for FunctionCallError {
     fn from(error: PatchWorkspaceWaitError) -> Self {
-        Self::RespondToModel(match error {
-            PatchWorkspaceWaitError::Cancelled => PATCH_WORKSPACE_CANCELLED.to_string(),
-            PatchWorkspaceWaitError::Admission(error) => error,
-        })
+        match error {
+            PatchWorkspaceWaitError::Cancelled => Self::structured(patch_workspace_cancelled()),
+            PatchWorkspaceWaitError::Admission(error) => {
+                patch_admission_refused(error, "workspace_admission")
+            }
+        }
     }
 }
 
@@ -1225,9 +1259,10 @@ async fn run_owned_patch(
         );
         // Register completion evidence before native mutation, including additions-only.
         let admission = reconciliation.register(&req.action, &tool_ctx).await.map_err(|error| {
-            FunctionCallError::RespondToModel(format!(
-                "apply_patch did not start: could not register completion evidence: {error}",
-            ))
+            patch_admission_refused(
+                format!("apply_patch did not start: could not register completion evidence: {error}"),
+                "completion_evidence_admission",
+            )
         })?;
         if let Err(error) = emitter.begin(event_ctx).await {
             if let Some(admission) = admission

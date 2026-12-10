@@ -580,35 +580,44 @@ fn inventory(root: &Path, notes: &mut Notes) -> Inventory {
     census
 }
 
+fn open_ordinary_file(
+    root: &Path,
+    path: &str,
+    limit: usize,
+) -> std::io::Result<(fs::File, fs::Metadata)> {
+    let metadata = guarded_metadata(root, path)?;
+    if !metadata.is_file() || reparse(&metadata) {
+        return Err(std::io::Error::other("not an ordinary file"));
+    }
+    if metadata.len() > limit as u64 {
+        return Err(std::io::Error::other(format!(
+            "file exceeds per-file or remaining byte budget ({limit} bytes)"
+        )));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(root.join(path))?;
+    let opened = file.metadata()?;
+    if !opened.is_file()
+        || reparse(&opened)
+        || !guarded_metadata(root, path).is_ok_and(|meta| meta.is_file() && !reparse(&meta))
+    {
+        return Err(std::io::Error::other(
+            "file changed or became a reparse point",
+        ));
+    }
+    Ok((file, metadata))
+}
+
 fn read(root: &Path, path: &str, remaining: &mut usize, notes: &mut Notes) -> Option<Vec<u8>> {
     let result = (|| -> std::io::Result<_> {
-        let metadata = guarded_metadata(root, path)?;
-        if !metadata.is_file() || reparse(&metadata) {
-            return Err(std::io::Error::other("not an ordinary file"));
-        }
         let limit = PER_FILE_LIMIT.min(*remaining);
-        if metadata.len() > limit as u64 {
-            return Err(std::io::Error::other(format!(
-                "file exceeds per-file or remaining byte budget ({limit} bytes)"
-            )));
-        }
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-        }
-        let file = options.open(root.join(path))?;
-        let opened = file.metadata()?;
-        if !opened.is_file()
-            || reparse(&opened)
-            || !guarded_metadata(root, path).is_ok_and(|meta| meta.is_file() && !reparse(&meta))
-        {
-            return Err(std::io::Error::other(
-                "file changed or became a reparse point",
-            ));
-        }
+        let (file, metadata) = open_ordinary_file(root, path, limit)?;
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
         file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
         *remaining = remaining.saturating_sub(bytes.len());
@@ -639,6 +648,51 @@ pub(super) fn diagnostic_read(root: &Path, path: &str, mut limit: usize) -> Opti
 
 pub(super) fn diagnostic_hash(root: &Path, path: &str) -> Option<Hash> {
     diagnostic_read(root, path, PER_FILE_LIMIT).map(|bytes| hash(&bytes))
+}
+
+
+pub(super) const LARGE_JS_IMAGE_LIMIT: usize = 8 * 1024 * 1024;
+
+pub(super) fn is_js_source(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|extension| {
+        ["js", "mjs", "cjs"]
+            .iter()
+            .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+    })
+}
+
+/// Authenticates an exact managed mutation image without materializing its
+/// bytes or raising the per-file budget for inventory and diagnostic scans.
+pub(super) fn endpoint_hash(root: &Path, path: &str) -> Option<Hash> {
+    if !valid_path(path) {
+        return None;
+    }
+    if !is_js_source(path) {
+        return diagnostic_hash(root, path);
+    }
+    let (file, before) = open_ordinary_file(root, path, LARGE_JS_IMAGE_LIMIT).ok()?;
+    let mut reader = (&file).take(LARGE_JS_IMAGE_LIMIT as u64 + 1);
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut count = 0;
+    loop {
+        let read = reader.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        count += read as u64;
+        digest.update(&buffer[..read]);
+    }
+    let after = file.metadata().ok()?;
+    let current = guarded_metadata(root, path).ok()?;
+    (current.is_file()
+        && !reparse(&current)
+        && count == before.len()
+        && count == after.len()
+        && count == current.len()
+        && before.modified().ok()? == after.modified().ok()?
+        && before.modified().ok()? == current.modified().ok()?)
+        .then(|| digest.finalize().into())
 }
 
 pub(super) fn diagnostic_program_hash(path: &Path) -> Option<Hash> {

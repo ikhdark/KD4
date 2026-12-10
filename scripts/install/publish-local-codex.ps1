@@ -2218,20 +2218,9 @@ function Invoke-ForkFrontendPublish {
     # Never copy app.asar here or close the fork to bypass its running-app guard.
     $arguments = @("-B", (Join-Path $ForkRoot "patches\deployment.py"), "publish")
     if ($DryRun) { $arguments += "--dry-run" }
-    $releaseRuntime = Join-Path $PSScriptRoot "..\..\..\KDR\scripts\frontend\frontend_release.py"
-    if (-not (Test-Path -LiteralPath $releaseRuntime -PathType Leaf)) {
-        $releaseRuntime = Join-Path $PSScriptRoot "..\..\..\KDR\frontend\scripts\frontend_release.py"
-    }
-    $previousReleaseRuntime = $env:KDR_FRONTEND_RELEASE_RUNTIME
-    try {
-        if ([string]::IsNullOrEmpty($previousReleaseRuntime) -and (Test-Path -LiteralPath $releaseRuntime -PathType Leaf)) {
-            $env:KDR_FRONTEND_RELEASE_RUNTIME = (Resolve-Path -LiteralPath $releaseRuntime).Path
-        }
-        $output = @(& python @arguments)
-        $frontendExit = $LASTEXITCODE
-    } finally {
-        $env:KDR_FRONTEND_RELEASE_RUNTIME = $previousReleaseRuntime
-    }
+    # Let the frontend owner select its canonical runtime or inherit an explicit override.
+    $output = @(& python @arguments)
+    $frontendExit = $LASTEXITCODE
     if ($frontendExit -ne 0) {
         throw "Fork frontend publish failed; no Desktop restart attempted. $($output -join [Environment]::NewLine)"
     }

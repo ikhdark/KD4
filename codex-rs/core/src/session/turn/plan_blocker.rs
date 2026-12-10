@@ -13,6 +13,7 @@ use codex_protocol::request_user_input::RequestUserInputQuestion;
 use tokio_util::sync::CancellationToken;
 
 use super::super::Session;
+use super::super::turn_execution::TurnExecutionControl;
 use super::super::turn_context::TurnContext;
 
 #[derive(Default)]
@@ -147,19 +148,86 @@ pub(super) async fn handoff(
     Ok(Handoff::Resume)
 }
 
-pub(super) fn stop_message(detail: &str, assessment: &TurnCompletionAssessment) -> String {
-    let mut message = format!("Work remains incomplete. {detail}");
-    for gap in assessment.verification_gaps.iter().take(4) {
-        message.push_str("\n- ");
-        message.push_str(gap);
+pub(super) enum StopReason {
+    RecoveryStalled,
+    NoMoreAttempts,
+    ReportOnly,
+    FinalReview,
+}
+
+fn requirement_label(requirement: &str) -> String {
+    let mut work = Vec::new();
+    let mut standalone_paths = Vec::new();
+    for line in requirement.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let unquoted = line.trim_matches(['"', '\'', '`']);
+        let path = std::path::Path::new(unquoted);
+        if (unquoted != line || !line.contains(char::is_whitespace))
+            && path.is_absolute()
+            && let Some(name) = path.file_name().and_then(|name| name.to_str())
+        {
+            // Standalone attachment paths are context, not the work to do.
+            standalone_paths.push(name);
+        } else {
+            work.extend(line.split_whitespace());
+        }
     }
-    let remaining = assessment.verification_gaps.len().saturating_sub(4);
-    if remaining != 0 {
-        message.push_str(&format!("\n- {remaining} additional unresolved items remain in the completion assessment."));
+    let label = if work.is_empty() {
+        standalone_paths.join(", ")
+    } else {
+        work.join(" ")
+    };
+    if let Some((end, _)) = label.char_indices().nth(220) {
+        let prefix = &label[..end];
+        let end = prefix.rfind(' ').filter(|end| *end >= 160).unwrap_or(end);
+        format!("{}…", &label[..end])
+    } else {
+        label
     }
-    if !assessment.failed_checks.is_empty() {
-        message.push_str("\nFailed validation: ");
-        message.push_str(&assessment.failed_checks.iter().take(4).cloned().collect::<Vec<_>>().join("; "));
+}
+
+pub(super) fn stop_message(
+    reason: StopReason,
+    execution: &TurnExecutionControl,
+    assessment: &TurnCompletionAssessment,
+) -> String {
+    let why = match reason {
+        StopReason::RecoveryStalled => "Trying again did not move the remaining work forward.",
+        StopReason::NoMoreAttempts => "This turn could not take any more steps.",
+        StopReason::ReportOnly => "This turn could only report progress, not do more work.",
+        StopReason::FinalReview => "The final review ended before all the work was finished.",
+    };
+    // Read the actual open requirements. The completion record keeps their
+    // IDs, revisions, and full diagnostic details for later use.
+    let mut what = Vec::new();
+    if let Some(plan) = execution.unresolved_plan() {
+        for id in &plan.obligations.unresolved {
+            let label = plan.requirement_texts.get(id).map(|text| requirement_label(text));
+            let label = label.as_deref().filter(|text| !text.is_empty());
+            let item = match (label, plan.stale_validation_ids.contains(id)) {
+                (Some(label), true) => format!("Needs a fresh check: {label}"),
+                (Some(label), false) => format!("Unfinished: {label}"),
+                (None, _) => "An item is still open, but its description is missing.".to_string(),
+            };
+            what.push(item);
+        }
     }
+    for (status, label) in execution.unresolved_validation_labels() {
+        what.push(format!("{status}: {label}"));
+    }
+    if assessment.validation_uncertainty.as_ref().is_some_and(|validation| validation.capture_incomplete) {
+        what.push("Some check output is missing.".to_string());
+    }
+    let mut message = format!("Why: {why}\nWhat:");
+    if what.is_empty() {
+        message.push_str(" The work is not complete.");
+    }
+    let mut seen = BTreeSet::new();
+    for item in what {
+        if seen.insert(item.clone()) {
+            message.push_str("\n- ");
+            message.push_str(&item);
+        }
+    }
+    message.push_str("\nHow: Ask Codex to continue the unfinished work.\nWhen: After you send a follow-up. This turn won’t retry on its own.");
     message
 }
