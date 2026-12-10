@@ -2,7 +2,6 @@ approval_policy = "never"
 developer_instructions = "Use repository runners for authorized validation."
 
 
-sandbox_mode = "danger-full-access"
 allow_login_shell = false
 background_terminal_max_timeout = 300000
 

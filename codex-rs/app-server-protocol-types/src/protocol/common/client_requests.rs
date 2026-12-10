@@ -1029,6 +1029,12 @@ client_request_definitions! {
         serialization: global("remote-control-clients"),
         response: v2::RemoteControlClientsRevokeResponse,
     },
+    /// Lists collaboration mode presets.
+    CollaborationModeList => "collaborationMode/list" {
+        params: v2::CollaborationModeListParams,
+        serialization: None,
+        response: v2::CollaborationModeListResponse,
+    },
     McpServerRefresh => "config/mcpServer/reload" {
         params: #[ts(optional, type = "null | Record<string, never>")] #[schemars(default, schema_with = "crate::schema_support::no_params_schema")] #[serde(skip_serializing_if = "Option::is_none")] Option<()>,
         serialization: global("mcp-registry"),

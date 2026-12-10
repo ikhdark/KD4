@@ -40,6 +40,8 @@ use codex_app_server_protocol_types::ClientInfo;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::ClientResponsePayload;
 use codex_app_server_protocol_types::CodexErrorInfo;
+use codex_app_server_protocol_types::CollaborationModeListParams;
+use codex_app_server_protocol_types::CollaborationModeListResponse;
 use codex_app_server_protocol_types::ConfigWarningNotification;
 use codex_app_server_protocol_types::ConversationGitInfo;
 use codex_app_server_protocol_types::ConversationSummary;
