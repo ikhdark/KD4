@@ -4,7 +4,6 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
-use std::time::Instant;
 
 use codex_protocol::ThreadId;
 use tokio::sync::OwnedMutexGuard;
@@ -110,22 +109,7 @@ impl ThreadResumePermit {
     }
 
     pub(super) async fn reacquire_state(&mut self) {
-        let started = wait_start();
         self._state = Some(Arc::clone(&self.state).read_owned().await);
-        record_wait("resume_revalidate", started);
-    }
-}
-
-fn wait_start() -> Option<Instant> {
-    tracing::enabled!(target: "codex_app_server::desktop_benchmark", tracing::Level::DEBUG)
-        .then(Instant::now)
-}
-
-fn record_wait(gate: &'static str, started: Option<Instant>) {
-    if let Some(started) = started {
-        tracing::debug!(target: "codex_app_server::desktop_benchmark",
-            kdr_desktop_event = "gate_wait", gate,
-            wait_us = started.elapsed().as_micros() as u64);
     }
 }
 
@@ -228,26 +212,17 @@ impl ThreadListState {
     }
 
     pub(super) async fn acquire_publication(&self) -> OwnedRwLockReadGuard<()> {
-        let started = wait_start();
-        let guard = Arc::clone(&self.state).read_owned().await;
-        record_wait("publication", started);
-        guard
+        Arc::clone(&self.state).read_owned().await
     }
 
     pub(crate) async fn acquire(&self) -> RwLockWriteGuard<'_, ()> {
-        let started = wait_start();
-        let guard = self.state.write().await;
-        record_wait("mutation", started);
-        guard
+        self.state.write().await
     }
 
     pub(crate) async fn acquire_owned(
         self: Arc<Self>,
     ) -> OwnedRwLockWriteGuard<()> {
-        let started = wait_start();
-        let guard = Arc::clone(&self.state).write_owned().await;
-        record_wait("owned_mutation", started);
-        guard
+        Arc::clone(&self.state).write_owned().await
     }
 
     pub(super) async fn acquire_resume(&self, identity: String) -> ThreadResumePermit {
@@ -258,9 +233,7 @@ impl ThreadListState {
             .get_or_insert_with(identity, || tokio::sync::Mutex::new(()));
         // Never wait on the same-thread queue while holding shared admission:
         // a queued exclusive mutation must be able to settle first.
-        let started = wait_start();
         let thread = gate.lock_owned().await;
-        record_wait("resume_identity", started);
         ThreadResumePermit {
             state: Arc::clone(&self.state),
             _state: Some(self.acquire_publication().await),
@@ -277,9 +250,7 @@ impl ThreadListState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(identity);
         if let Some(gate) = gate {
-            let started = wait_start();
             let _parent = gate.lock_owned().await;
-            record_wait("resume_parent", started);
         }
     }
 }

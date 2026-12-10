@@ -273,12 +273,6 @@ impl CommandExecRequestProcessor {
         let sandbox_cwd = config.cwd.clone();
         let effective_permission_profile = config.permissions.effective_permission_profile();
         let windows_sandbox_workspace_roots = config.effective_workspace_roots();
-        tracing::debug!(target: "codex_app_server::desktop_benchmark",
-            kdr_desktop_event = "command_config",
-            permissions_disabled = matches!(&effective_permission_profile,
-                codex_protocol::models::PermissionProfile::Disabled),
-            environment_keys = env.len(),
-            workspace_roots = windows_sandbox_workspace_roots.len());
         let exec_params = ExecParams {
             command,
             codex_home: config.codex_home.clone(),

@@ -4109,8 +4109,6 @@ impl ThreadRequestProcessor {
                 || source.project_id != current.project_id
                 || persisted_fallback != persisted_settings_fallback(&current)
             {
-                tracing::debug!(target: "codex_app_server::desktop_benchmark",
-                    kdr_desktop_event = "resume_revalidation_restart");
                 // Persisted sources come only from history-less requests, which
                 // retain their parameters for this restart.
                 let Some(retry_params) = running_resume_params else {
@@ -4199,8 +4197,6 @@ impl ThreadRequestProcessor {
                             // The live owner may have retired an idle cache for
                             // overrides. Restart cold preparation with fresh history;
                             // leaving this iteration releases its list-state permit.
-                            tracing::debug!(target: "codex_app_server::desktop_benchmark",
-                                kdr_desktop_event = "resume_runtime_restart");
                             record_resume_restart(diagnostic_operation, "borrowed_runtime_not_available");
                             params = live_params;
                             continue 'resume;

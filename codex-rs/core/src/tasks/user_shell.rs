@@ -39,32 +39,6 @@ use codex_protocol::models::PermissionProfile;
 
 const USER_SHELL_TIMEOUT_MS: u64 = 60 * 60 * 1000; // 1 hour
 
-#[derive(Clone, Copy)]
-enum ShellOutputStage {
-    Persist = 1,
-    Completed = 2,
-}
-
-fn observe_shell_output(operation: Uuid, stage: ShellOutputStage) {
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    {
-        let (high, low) = operation.as_u64_pair();
-        codex_kdr_user_shell_order_v2(stage as u64, high, low);
-    }
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
-    let _ = (operation, stage);
-}
-
-// KDR reads these three integer arguments at the Windows x64 ABI entry.
-// Keep the symbol, argument order, and phase values stable. No logging,
-// command data or registration is needed on the production path.
-#[cfg(all(windows, target_arch = "x86_64"))]
-#[unsafe(no_mangle)]
-#[inline(never)]
-extern "C" fn codex_kdr_user_shell_order_v2(stage: u64, high: u64, low: u64) {
-    std::hint::black_box((stage, high, low));
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UserShellCommandMode {
     /// Executes as an independent turn lifecycle (emits TurnStarted/TurnComplete
@@ -209,8 +183,7 @@ pub(crate) async fn execute_user_shell_command(
     };
     let cwd = turn_environment.cwd().clone();
 
-    let operation_id = Uuid::new_v4();
-    let call_id = operation_id.to_string();
+    let call_id = Uuid::new_v4().to_string();
     let raw_command = command;
 
     let parsed_cmd = parse_command(&display_command);
@@ -268,10 +241,8 @@ pub(crate) async fn execute_user_shell_command(
                 duration,
                 aborted_message.clone(),
                 mode,
-                operation_id,
             )
             .await;
-            observe_shell_output(operation_id, ShellOutputStage::Completed);
             session
                 .emit_turn_item_completed(
                     turn_context.as_ref(),
@@ -314,7 +285,6 @@ pub(crate) async fn execute_user_shell_command(
                     output.duration,
                     formatted_output.clone(),
                     mode,
-                    operation_id,
                 )
             };
             if cancelled {
@@ -322,7 +292,6 @@ pub(crate) async fn execute_user_shell_command(
                 // live completion delivery, as for cancellation before startup.
                 persist().await;
             }
-            observe_shell_output(operation_id, ShellOutputStage::Completed);
             session
                 .emit_turn_item_completed(
                     turn_context.as_ref(),
@@ -385,7 +354,6 @@ pub(crate) async fn execute_user_shell_command(
                 &exec_output,
                 turn_context.model_info.truncation_policy.into(),
             );
-            observe_shell_output(operation_id, ShellOutputStage::Completed);
             session
                 .emit_turn_item_completed(
                     turn_context.as_ref(),
@@ -421,7 +389,6 @@ pub(crate) async fn execute_user_shell_command(
                 exec_output.duration,
                 formatted_output,
                 mode,
-                operation_id,
             )
             .await;
         }
@@ -527,9 +494,7 @@ async fn persist_user_shell_output(
     duration: Duration,
     formatted_output: String,
     mode: UserShellCommandMode,
-    operation_id: Uuid,
 ) {
-    observe_shell_output(operation_id, ShellOutputStage::Persist);
     let output_item = user_shell_command_record_item_from_formatted_output(
         raw_command,
         exit_code,

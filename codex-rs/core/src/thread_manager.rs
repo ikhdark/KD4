@@ -2350,17 +2350,6 @@ impl ThreadManagerState {
                 .persist_thread_settings_snapshot()
                 .await?;
         }
-        if tracing::enabled!(target: "codex_app_server::desktop_benchmark", tracing::Level::DEBUG) {
-            let effective = new_thread.thread.config_snapshot().await;
-            tracing::debug!(target: "codex_app_server::desktop_benchmark",
-                kdr_desktop_event = "reconstructed_runtime_settings",
-                "KDR_RUNTIME_SETTINGS_V1 {}", serde_json::json!({
-                    "schema": 1,
-                    "thread_id": new_thread.thread_id.to_string(),
-                    "windows_sandbox_level": effective.windows_sandbox_level,
-                    "reasoning_effort": effective.reasoning_effort,
-                }));
-        }
         Ok(())
     }
 

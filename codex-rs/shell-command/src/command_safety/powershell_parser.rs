@@ -641,8 +641,6 @@ pub(crate) fn try_parse_powershell_ast_commands(
 pub(crate) struct PossiblePowershellCommands {
     pub commands: Vec<Vec<String>>,
     pub validation_argv: Option<Vec<String>>,
-    /// Optional selector syntax, only for reservation identity and never for admission.
-    pub context_network_selection: Option<(String, Vec<String>)>,
 }
 
 /// Literal command prefixes from valid source that could not be lowered.
@@ -757,9 +755,6 @@ impl PowershellParseOutcome {
             Self::Unsupported(possible) => {
                 commands_size(&possible.commands)
                     + possible.validation_argv.as_ref().map_or(0, argv_size)
-                    + possible.context_network_selection.as_ref().map_or(0, |(kind, argv)| {
-                        kind.capacity() + argv_size(argv)
-                    })
             }
             Self::SyntaxError(diagnostic) => diagnostic.capacity(),
             Self::Failed => 0,
@@ -1288,7 +1283,6 @@ struct PowershellParserResponse {
     #[serde(default)]
     inspection_argv: Option<Vec<String>>,
     validation_argv: Option<Vec<String>>,
-    context_network_selection: Option<(String, Vec<String>)>,
     native_argument_mode: Option<String>,
     powershell_version: Option<String>,
     resolved_application: Option<String>,
@@ -1349,7 +1343,6 @@ impl PowershellParserResponse {
             "unsupported" => PowershellParseOutcome::Unsupported(PossiblePowershellCommands {
                 commands: self.commands.unwrap_or_default(),
                 validation_argv: self.validation_argv,
-                context_network_selection: self.context_network_selection,
             }),
             "parse_errors" => {
                 PowershellParseOutcome::SyntaxError(self.syntax_error.unwrap_or_default())

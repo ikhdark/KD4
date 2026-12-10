@@ -294,7 +294,6 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
     base_instructions: &BaseInstructions,
     prepared_items: Option<&[ResponseItem]>,
     request_overhead_tokens: i64,
-    observation_id: Option<u64>,
 ) -> (usize, i64) {
     let Some(context_window) = turn_context.model_context_window() else {
         return (0, 0);
@@ -308,15 +307,6 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
     }
     let estimated_tokens_before = estimated_tokens;
     let context_window = i128::from(remote_compaction_input_limit(context_window));
-    if let Some(id) = observation_id {
-        use std::io::Write;
-        let value = serde_json::json!({
-            "phase": "trim_budget", "id": id,
-            "local_trim_tokens": estimated_tokens.to_string(),
-            "effective_window": context_window.to_string(),
-        });
-        let _ = writeln!(std::io::stderr().lock(), "kdr_compaction_budget {value}");
-    }
     if estimated_tokens < context_window {
         return (0, 0);
     }
@@ -386,15 +376,6 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
     }
 
     let rewritten_outputs = replacements.len();
-    if let Some(id) = observation_id {
-        use std::io::Write;
-        let indices = replacements
-            .iter()
-            .map(|(index, _)| *index)
-            .collect::<Vec<_>>();
-        let value = serde_json::json!({"phase": "rewrites", "id": id, "indices": indices});
-        let _ = writeln!(std::io::stderr().lock(), "kdr_compaction_budget {value}");
-    }
     if rewritten_outputs > 0 {
         let mut items = history.raw_items().to_vec();
         for (index, rewritten_item) in replacements {

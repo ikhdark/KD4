@@ -16,7 +16,6 @@ use crate::tools::handlers::ClassifyPathsHandler;
 use crate::tools::handlers::CodeModeExecuteHandler;
 use crate::tools::handlers::CodeModeWaitHandler;
 use crate::tools::handlers::CompareArtifactsHandler;
-use crate::tools::handlers::DeclareTurnScopeHandler;
 use crate::tools::handlers::DynamicToolHandler;
 use crate::tools::handlers::ExecCommandHandler;
 use crate::tools::handlers::ExecCommandHandlerOptions;
@@ -614,7 +613,6 @@ fn build_code_mode_executors(
                         | "read_file"
                         | "read_tool_output"
                         | "update_plan"
-                        | "declare_turn_scope"
                 )
                 && let Some(mut definition) = codex_tools::code_mode_tool_definition_for_spec(&spec)
             {
@@ -1223,10 +1221,6 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
             crate::tools::handlers::SaveTurnDiffHandler,
             TypedToolClass::StructuredEdit,
         );
-    }
-
-    if crate::session::turn_execution::declarations::required(turn_context) {
-        planned_tools.add_with_authorization_class(DeclareTurnScopeHandler, TypedToolClass::OwnTask);
     }
 
     planned_tools.add_with_authorization_class(

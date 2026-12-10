@@ -9,9 +9,6 @@ use std::sync::Mutex;
 
 
 use codex_protocol::protocol::ValidationAttempt;
-use codex_shell_command::validation::KDR_CONTEXT_NETWORK_COARSE_SELECTION;
-use codex_shell_command::validation::KdrContextNetworkSelection;
-use codex_shell_command::validation::kdr_context_network_reservation;
 
 /// Shared launch ownership and duplicate suppression for one root turn.
 #[derive(Debug, Default)]
@@ -147,26 +144,10 @@ struct SuiteReservation {
 
 #[derive(Debug)]
 struct PolicyAttempt {
-    // Always the original scoped selection; only live reservations can refine it.
     selection: String,
-    context_network_selection: Option<KdrContextNetworkSelection>,
     source_revision: Arc<String>,
     compilation_inputs: Option<CompilationInputs>,
     retry: CompilationRetry,
-}
-
-/// Peel the optional selector out of the existing scoped selection wire shape.
-fn split_context_network_selection(
-    selection: String,
-) -> (String, Option<KdrContextNetworkSelection>) {
-    if selection.contains(r#"\"kdr_context_network_selection_v1\""#)
-        && let Ok((scope, inner)) = serde_json::from_str::<(String, String)>(&selection)
-        && let Some(refinement) = kdr_context_network_reservation(&inner)
-    {
-        let coarse = serde_json::json!([scope, KDR_CONTEXT_NETWORK_COARSE_SELECTION]).to_string();
-        return (coarse, Some(refinement));
-    }
-    (selection, None)
 }
 
 /// Compilation kind travels inside the opaque selection, preserving the
@@ -425,11 +406,6 @@ impl FullSuiteBudget {
         compilation_only: bool,
         retry_command: Option<&[String]>,
     ) -> Result<FullSuitePermit, String> {
-        let (selection, context_network_selection) = if compilation_only {
-            (selection, None)
-        } else {
-            split_context_network_selection(selection)
-        };
         let compilation_inputs = if compilation_only {
             serde_json::from_str(&source_revision).ok()
         } else {
@@ -450,8 +426,6 @@ impl FullSuiteBudget {
                 } else {
                     previous.source_revision.as_str() == source_revision.as_str()
                         && previous.selection == selection
-                        && previous.context_network_selection.zip(context_network_selection)
-                            .is_none_or(|(prior, current)| prior.conflicts_with(current))
                 }
             });
         let previous = unchanged.next();
@@ -483,7 +457,7 @@ impl FullSuiteBudget {
         state.insert(owner.clone(), SuiteReservation {
             generation: Some(Arc::clone(&generation)), started: false,
             policy: Some(PolicyAttempt {
-                selection, context_network_selection, source_revision: Arc::new(source_revision),
+                selection, source_revision: Arc::new(source_revision),
                 compilation_inputs, retry,
             }),
             compilation_only, success: None,
@@ -517,8 +491,6 @@ impl FullSuiteBudget {
                 let selection = if entry.compilation_only {
                     serde_json::json!({"compilation_selection_v1": policy.selection}).to_string()
                 } else {
-                    // Restored work cannot prove a live selector. Checkpoint
-                    // the original coarse identity so old and new launches collide.
                     policy.selection.clone()
                 };
                 Some((selection, Arc::clone(&policy.source_revision)))
@@ -557,9 +529,7 @@ impl FullSuiteBudget {
         let unique = (attempts.len() > 1 && compare_bound > 512 * 512).then(|| {
             let mut seen: HashSet<_> = state.values().filter_map(|entry| {
                 let policy = entry.policy.as_ref()?;
-                policy.context_network_selection.is_none().then_some((
-                    entry.compilation_only, policy.selection.as_str(), policy.source_revision.as_str(),
-                ))
+                Some((entry.compilation_only, policy.selection.as_str(), policy.source_revision.as_str()))
             }).collect();
             parsed_attempts.iter().map(|(attempt, compilation, _)| {
                 let selection = compilation.as_ref().map_or(attempt.0.as_str(), |value| {
@@ -576,8 +546,7 @@ impl FullSuiteBudget {
             let duplicate = unique.as_ref().map_or_else(|| {
                 state.values().any(|entry| entry.compilation_only == compilation_only
                     && entry.policy.as_ref().is_some_and(|policy|
-                        policy.selection == selection && policy.source_revision == attempt.1
-                            && policy.context_network_selection.is_none()))
+                        policy.selection == selection && policy.source_revision == attempt.1))
             }, |unique| !unique[index]);
             if duplicate {
                 continue;
@@ -602,7 +571,6 @@ impl FullSuiteBudget {
                 generation: None, started: true,
                 policy: Some(PolicyAttempt {
                     selection,
-                    context_network_selection: None,
                     source_revision: Arc::clone(&attempt.1),
                     compilation_inputs: if compilation_only { inputs } else { None },
                     retry,
@@ -707,14 +675,7 @@ mod audit_command_tests {
         let live = budget.reserve_policy(
             "recovered-policy:2".into(), first.clone(), (*legacy).clone(), false, None,
         ).unwrap();
-        let coarse = serde_json::json!(["local", KDR_CONTEXT_NETWORK_COARSE_SELECTION]).to_string();
-        let refined = budget.reserve_policy(
-            "refined".into(), coarse.clone(), (*legacy).clone(), false, None,
-        ).unwrap();
-        budget.0.lock().unwrap().get_mut("refined").unwrap().policy.as_mut().unwrap()
-            .context_network_selection = Some(KdrContextNetworkSelection::Context(1));
         let distinct = [
-            (coarse, Arc::clone(&legacy)),
             (first.clone(), different),
             (compilation, Arc::clone(&legacy)),
             (equivalent, Arc::clone(&legacy)),
@@ -732,7 +693,6 @@ mod audit_command_tests {
         expected.sort();
         assert_eq!(budget.persisted_attempts(), expected);
         assert!(budget.reserved_for("recovered-policy:2"));
-        assert!(budget.reserved_for("refined"));
-        drop((live, refined));
+        drop(live);
     }
 }

@@ -88,7 +88,6 @@ const __codex_paginate_search = (search) => {
       paths: options.path, globs: options.glob,
       hidden: options.hidden, no_ignore: options.no_ignore, inventory: true,
     } });
-    }
     if (![0, 1].includes(result?.exit_code) || result.streams_complete !== true ||
         typeof result.stdout !== "string" || result.stderr ||
         (result.stdout && !result.stdout.endsWith("\0"))) {

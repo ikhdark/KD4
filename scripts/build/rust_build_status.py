@@ -3517,7 +3517,6 @@ def _qualify_retained_cargo_messages(
         write_json_atomic(path.with_name(path.name + ".retention.json"), {
             "version": 1,
             "completedUnixSeconds": time.time_ns() // 1_000_000_000,
-            "caseBound": resource_retention["caseBound"],
             "fileSha256": digest.hexdigest(),
             "fileBytes": before[0],
         }, exclusive=True)
@@ -5123,8 +5122,8 @@ def run_in_cargo_lane(
             if skipped is not None and (freeze or timing_path is not None) else None
         )
         if timing_path is not None:
-            # The KDR comparison and mixed-build workflows consume this
-            # source/tool attestation as part of --timing-json.
+            # Comparison and mixed-build workflows consume this source/tool
+            # attestation as part of --timing-json.
             timing_evidence = {
                 "schemaVersion": 1,
                 "sourceManifest": source.summary() if source is not None else source_tree_manifest(repo_root),

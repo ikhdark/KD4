@@ -839,13 +839,6 @@ async fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> O
     }).await.ok().flatten()
 }
 
-pub(crate) fn is_pending(turn: &TurnContext) -> bool {
-    turn.extension_data.get::<TurnLedger>().is_some_and(|state| {
-        let pending = state.0.pending();
-        state.0.loaded.get().is_none() || pending.history_error.is_some() || !pending.entries.is_empty()
-    })
-}
-
 /// Acquire current source and executable fingerprints, without starting the
 /// registered program or granting its execution any special authority.
 /// A branch must be a synchronous direct native exec (also via Code Mode
@@ -1275,12 +1268,6 @@ fn current(
         issues.truncate(24);
         Err(issues)
     }
-}
-
-/// Early check for bounded recovery. Do not retire obligations here: steering,
-/// answer repair and effectful hooks may still intervene before publication.
-pub(crate) async fn completion_diagnostic(session: &Session, turn: &TurnContext) -> Option<String> {
-    check_completion(session, turn, false).await
 }
 
 /// Final producer-side checkpoint, after any effectful completion hooks and

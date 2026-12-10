@@ -319,7 +319,6 @@ impl ValidationPolicyClassification {
         match self {
             Self::Tests => Some("Full .5 prohibits test execution, including test workflows and wrappers."),
             Self::TestCreation => Some("Full .5 prohibits creating test-framework code."),
-            Self::Checks => Some("Full .5 requires KDR for non-compilation verification. Run .\\kdr.cmd from the KDR root."),
             _ => None,
         }
     }
@@ -2593,86 +2592,13 @@ pub fn analyze_validation_policy_script_with_runner_lookup<R: AsRef<[RepositoryR
     )
     .then(load_runners);
     let runners = runners.as_ref().map(AsRef::as_ref).unwrap_or_default();
-    let mut context_network_selection = None;
-    let policy = policy_script_with_selection(
-        script,
-        runners,
-        powershell,
-        0,
-        &mut leaves,
-        &mut context_network_selection,
-    );
+    let policy = policy_script(script, runners, powershell, 0, &mut leaves);
     let selection = policy_selection(
         leaves,
         if powershell { "powershell-script" } else { "script" },
         &[script.to_owned()],
     );
-    let selection = if policy == ValidationPolicyClassification::Restricted
-        && selection == KDR_CONTEXT_NETWORK_COARSE_SELECTION
-        && let Some(kdr_context_network_selection_v1) = context_network_selection
-    {
-        serde_json::to_string(&KdrContextNetworkReservation { kdr_context_network_selection_v1 })
-            .unwrap_or(selection)
-    } else {
-        selection
-    };
     (policy, selection)
-}
-
-
-
-/// Original partial policy leaf. Unproved and restored launches keep this identity.
-pub const KDR_CONTEXT_NETWORK_COARSE_SELECTION: &str = r#"[["kdr","benchmark","app-server","--codex"]]"#;
-
-// Closed, order-independent case sets. Add no discriminator for an unknown or
-// duplicate case; the original prefix must still collide with refined attempts.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KdrContextNetworkSelection {
-    Context(u8),
-    Steer(u8),
-}
-
-impl KdrContextNetworkSelection {
-    fn from_cases(kind: &str, selected: &[String]) -> Option<Self> {
-        let (names, build): (&[&str], fn(u8) -> Self) = match kind {
-            "context" => (&["context-short", "context-ascii", "context-escaped"], Self::Context),
-            "steer" => (&[
-                "steer-stop", "steer-loss", "steer-recorded",
-                "steer-held-artifact", "steer-held-complete",
-            ], Self::Steer),
-            _ => return None,
-        };
-        let mut mask = 0;
-        for name in selected {
-            let bit = 1 << names.iter().position(|known| *known == name.as_str())?;
-            if mask & bit != 0 { return None; }
-            mask |= bit;
-        }
-        (mask != 0).then(|| build(mask))
-    }
-
-    pub fn conflicts_with(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Context(a), Self::Context(b)) | (Self::Steer(a), Self::Steer(b)) => a & b != 0,
-            _ => false,
-        }
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KdrContextNetworkReservation {
-    kdr_context_network_selection_v1: KdrContextNetworkSelection,
-}
-
-pub fn kdr_context_network_reservation(selection: &str) -> Option<KdrContextNetworkSelection> {
-    let reservation: KdrContextNetworkReservation = serde_json::from_str(selection).ok()?;
-    match reservation.kdr_context_network_selection_v1 {
-        selection @ (KdrContextNetworkSelection::Context(1..=7)
-        | KdrContextNetworkSelection::Steer(1..=31)) => Some(selection),
-        _ => None,
-    }
 }
 
 fn policy_selection(mut leaves: Vec<Vec<String>>, program: &str, args: &[String]) -> String {
@@ -2689,17 +2615,6 @@ fn policy_script(
     powershell: bool,
     depth: usize,
     leaves: &mut Vec<Vec<String>>,
-) -> ValidationPolicyClassification {
-    policy_script_with_selection(script, runners, powershell, depth, leaves, &mut None)
-}
-
-fn policy_script_with_selection(
-    script: &str,
-    runners: &[RepositoryRunner],
-    powershell: bool,
-    depth: usize,
-    leaves: &mut Vec<Vec<String>>,
-    context_network_selection: &mut Option<KdrContextNetworkSelection>,
 ) -> ValidationPolicyClassification {
     use ValidationPolicyClassification as Policy;
     if depth > MAX_WRAPPER_DEPTH {
@@ -2720,8 +2635,6 @@ fn policy_script_with_selection(
                 {
                     return policy_argv(program, args, &[], depth + 1, leaves);
                 }
-                *context_network_selection = possible.context_network_selection
-                    .and_then(|(kind, cases)| KdrContextNetworkSelection::from_cases(&kind, &cases));
                 return policy_possible_commands(possible.commands, depth, leaves);
             };
             commands
@@ -2936,14 +2849,6 @@ fn policy_argv_inner(
     }
     if matches!(binary.as_str(), "cargo-kda" | "kda") {
         return policy_kda(args);
-    }
-    if matches!(binary.as_str(), "kdr" | "rolloutdetect") {
-        return policy_kdr(args, depth, leaves);
-    }
-    if is_python_launcher(&binary) && !python_interactive(args)
-        && let Some(kdr_args) = kdr_python_args(args)
-    {
-        return policy_kdr(kdr_args, depth, leaves);
     }
     if matches!(binary.as_str(), "cargo-clippy" | "cargo-shear") {
         return policy_lint(args);
@@ -3318,44 +3223,6 @@ fn policy_lint(args: &[String]) -> ValidationPolicyClassification {
     } else {
         ValidationPolicyClassification::Checks
     }
-}
-
-fn policy_kdr(args: &[String], depth: usize, leaves: &mut Vec<Vec<String>>) -> ValidationPolicyClassification {
-    use ValidationPolicyClassification as Policy;
-    if args.iter().take_while(|arg| arg.as_str() != "--")
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version"))
-    {
-        return Policy::ReadOnly;
-    }
-    // KDR is the verification owner, but its managed Cargo entrypoint is a
-    // transport. It must not turn an arbitrary test child into KDR verification.
-    if let [command, lane_command, tail @ ..] = args
-        && command == "managed-cargo" && lane_command == "run-lane"
-        && let Some((program, args)) = tail.iter().position(|arg| arg == "--")
-            .and_then(|index| tail[index + 1..].split_first())
-    {
-        let policy = policy_argv(program, args, &[], depth + 1, leaves);
-        if matches!(policy, Policy::Tests | Policy::TestCreation) { return policy; }
-    }
-    Policy::Tooling
-}
-
-fn kdr_python_args(args: &[String]) -> Option<&[String]> {
-    // Use the actual interpreter operand, not a later argument or -c payload.
-    let tail = if let Some((module, tail)) = python_module(args) {
-        matches!(module, "kdr" | "rolloutdetect"
-            | "tools.benchmark_frozen_analysis" | "tools.rollout_analysis.benchmark_scan")
-            .then_some(tail)?
-    } else {
-        let index = python_script_index(args)?;
-        let script = args[index].replace('\\', "/");
-        ["tools/benchmark_frozen_analysis.py",
-            "tools/rollout_analysis/benchmark_scan.py",
-        ].iter().any(|path| {
-                script == *path || script.strip_suffix(*path).is_some_and(|prefix| prefix.ends_with('/'))
-            }).then_some(&args[index + 1..])?
-    };
-    Some(tail)
 }
 
 fn policy_kda(mut args: &[String]) -> ValidationPolicyClassification {

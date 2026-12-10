@@ -35,7 +35,6 @@ const MAX_DELEGATION_ROWS: usize = 64;
 const MAX_PATH_ROWS: usize = 8;
 const MAX_REASONS: usize = 16;
 const MAX_CLASS_NAME_BYTES: usize = 96;
-const COMPARISON: &str = "kdr tools diagnose wall-clock-profile --rollout CANDIDATE --baseline-rollout BASELINE";
 
 type Span = (u64, u64);
 
@@ -969,7 +968,7 @@ fn critical_share(path: &Result<PathAnalysis<'_>, Value>, duration: u64) -> (Val
         "factor": ratio(duration, analysis.execution()),
         "turnDurationNs": duration, "baselineNs": analysis.execution(),
         "baseline": "execution_time_on_elapsed_critical_path",
-        "crossRunBaseline": {"status": "requires_matched_comparison", "comparison": COMPARISON}});
+        "crossRunBaseline": {"status": "requires_matched_comparison"}});
     (utilization, work_span, amplification)
 }
 
@@ -1098,7 +1097,6 @@ fn regression_components(timing: &TurnTiming, path: &Result<PathAnalysis<'_>, Va
             "additive": timing.profile_valid && sum == timing.inclusive_duration_ns,
             "criticalPath": critical,
         },
-        "comparison": COMPARISON,
     })
 }
 
@@ -1331,8 +1329,7 @@ fn delegation(ops: &Operations<'_>, timing: &TurnTiming, inputs: &Inputs<'_>) ->
             "spawnOrSelectedJoinEnvelope": length(&merged(spawn_spans)), "lowerBound": !gaps.is_empty()},
         "rows": rows,
         "omittedRows": omitted,
-        "childWorkComparison": {"status": "requires_child_capture",
-            "comparison": "kdr tools diagnose wall-clock-profile --rollout ROOT --descendant-rollout CHILD"},
+        "childWorkComparison": {"status": "requires_child_capture"},
     })
 }
 
@@ -1430,7 +1427,6 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Value {
             "delegationBreakEvenLatency": delegation(&ops, timing, &inputs),
             "endToEndSpeedupEfficiency": {
                 "status": "requires_matched_comparison",
-                "comparison": COMPARISON,
                 "inputs": ["turnDurationNs", "metrics.wallClockRegressionAttribution.components",
                     "metrics.inclusiveExecutionLatency.classes"],
             },

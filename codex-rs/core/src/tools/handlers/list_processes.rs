@@ -82,10 +82,10 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
-                ("names".into(), strings("Image names, case-insensitive; .exe is optional and * matches any run (python, rustc.exe, wall-clock-*). At most 64.")),
+                ("names".into(), strings("Image names, case-insensitive; .exe is optional and * matches any run (python, rustc.exe, cargo-*). At most 64.")),
                 ("pids".into(), JsonSchema::array(JsonSchema::integer(None), Some("Process ids. At most 64.".into()))),
                 ("parent_pid".into(), JsonSchema::integer(Some("Only direct children of this process id.".into()))),
-                ("command_line_regex".into(), JsonSchema::string(Some("Case-insensitive Rust regex searched in each command line (benchmark_|rolloutdetect).".into()))),
+                ("command_line_regex".into(), JsonSchema::string(Some("Case-insensitive Rust regex searched in each command line (cargo|rustc).".into()))),
                 ("include_command_line".into(), JsonSchema::boolean(Some("Return a prefix of up to 4096 characters per command line and a bounded excerpt if the first regex match extends outside that prefix. Explicit false suppresses all command-line text even when filtering; omission defaults to true with a regex and false otherwise.".into()))),
                 ("after_pid".into(), JsonSchema {
                     minimum: Some(0.into()),

@@ -285,8 +285,6 @@ impl PreparedAuthLogout {
     }
 
     fn retire(&self) -> std::io::Result<(bool, bool)> {
-        let started = tracing::enabled!(target: "codex_login::desktop_benchmark", tracing::Level::DEBUG)
-            .then(Instant::now);
         let mut removed = false;
         let mut changed = false;
         match self.storage.delete_if_lifecycle_unchanged() {
@@ -295,11 +293,6 @@ impl PreparedAuthLogout {
             // to a newer lifecycle and must survive this logout.
             Err(err) if crate::auth::storage::is_auth_changed(&err) => changed = true,
             Err(err) => return Err(err),
-        }
-        if let Some(started) = started {
-            tracing::debug!(target: "codex_login::desktop_benchmark",
-                kdr_desktop_event = "credential_retirement",
-                removed, changed, elapsed_us = started.elapsed().as_micros() as u64);
         }
         Ok((removed, changed))
     }

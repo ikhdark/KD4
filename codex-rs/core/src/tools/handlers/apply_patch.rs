@@ -735,18 +735,21 @@ impl ApplyPatchHandler {
             }
             let fs = turn_environment.environment.get_filesystem();
             let sandbox = codex_file_system::FileSystemSandboxContext::default();
-            let checkout = super::source_path_repair::checkout_for_admission(
+            // Dependency tracking is advisory. A patch that no single checkout
+            // owns is still an ordinary patch under the normal permission checks.
+            let (checkout, untracked) = match super::source_path_repair::checkout_for_admission(
                 &args.hunks, turn_environment.cwd(), &refusal_ctx, &cancellation_token,
-            ).await.map_err(|reason| {
-                if cancellation_token.is_cancelled() {
+            ).await {
+                Ok(checkout) => (checkout, false),
+                Err(_) if cancellation_token.is_cancelled() => {
                     *cancelled_waiting_for_workspace = true;
-                    return FunctionCallError::from(PatchWorkspaceWaitError::Cancelled);
+                    return Err(FunctionCallError::from(PatchWorkspaceWaitError::Cancelled));
                 }
-                patch_admission_refused(
-                    format!("apply_patch did not start: {reason}"),
-                    "checkout_admission",
-                )
-            })?;
+                Err(reason) => {
+                    tracing::debug!(reason, "patch is not tracked for dependency reconciliation");
+                    (None, true)
+                }
+            };
             let owner = checkout.as_ref().and_then(|checkout| checkout.workspace_override());
             // A cross-checkout edit still resolves relative headers against
             // the original cwd. Claim the actual owner without a narrow
@@ -821,7 +824,7 @@ impl ApplyPatchHandler {
             match verified {
                 Ok(changes) => {
                     let (changes, reconciliation) = super::source_path_repair::prepare(
-                        changes, &refusal_ctx, turn_environment, &cancellation_token, checkout,
+                        changes, &refusal_ctx, turn_environment, &cancellation_token, checkout, untracked,
                     ).await;
                     refuse_test_creation(&changes, fs.as_ref(), &sandbox).await?;
                     let (file_paths, effective_additional_permissions, file_system_sandbox_policy) =
@@ -1257,13 +1260,16 @@ async fn run_owned_patch(
             &tool_ctx.call_id,
             tracker.as_ref(),
         );
-        // Register completion evidence before native mutation, including additions-only.
-        let admission = reconciliation.register(&req.action, &tool_ctx).await.map_err(|error| {
-            patch_admission_refused(
-                format!("apply_patch did not start: could not register completion evidence: {error}"),
-                "completion_evidence_admission",
-            )
-        })?;
+        // Register reconciliation evidence before native mutation, including
+        // additions-only. A patch whose evidence cannot be registered is applied
+        // untracked; tracking never decides whether a patch may run.
+        let admission = match reconciliation.register(&req.action, &tool_ctx).await {
+            Ok(admission) => admission,
+            Err(error) => {
+                tracing::debug!(%error, "managed-patch evidence not registered; applying untracked");
+                None
+            }
+        };
         if let Err(error) = emitter.begin(event_ctx).await {
             if let Some(admission) = admission
                 && let Err(evidence_error) = admission.finish(

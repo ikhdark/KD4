@@ -12,7 +12,7 @@ WINDOWS_LLVM_LLD_LINK_DEFAULT = Path("C:/Program Files/LLVM/bin/lld-link.exe")
 _SCOOP_LLVM_LLD_LINK = Path("apps/llvm/current/bin/lld-link.exe")
 # Keep core compilation in its existing warm lane family.
 CORE_BUILD_PACKAGES = ("codex-core",)
-# The Cargo settings shared by KD4, KDR and KDA builds live beside this file.
+# The Cargo settings shared by KD4 and KDA builds live beside this file.
 SHARED_RUST_SETTINGS = Path(__file__).resolve().parent
 SHARED_CARGO_CONFIG = SHARED_RUST_SETTINGS / "cargo-config.toml"
 

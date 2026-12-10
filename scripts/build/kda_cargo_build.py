@@ -222,8 +222,8 @@ def main(argv=None):
     if not cwd.is_dir():
         parser.error("--cwd must name an existing directory")
 
-    # KDR reads the same pin. Keep explicit Cargo/rustup selections and
-    # preserve the foreign checkout's toolchain for --cwd build workloads.
+    # Keep explicit Cargo/rustup selections and preserve the foreign
+    # checkout's toolchain for --cwd build workloads.
     toolchain_source = None
     if (cwd.is_relative_to(checkout) and not command[1].startswith("+")
             and not os.environ.get("RUSTUP_TOOLCHAIN")):

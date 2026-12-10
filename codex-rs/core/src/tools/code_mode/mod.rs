@@ -1,8 +1,7 @@
 //! Code Mode service, nested dispatch, and packet admission.
 //!
-//! The source-bound KDR replays select packet reservation and the deferred
-//! canonical write here. Observation, delivery, and rendering have separate
-//! owners below.
+//! Packet reservation and the deferred canonical write are selected here.
+//! Observation, delivery, and rendering have separate owners below.
 
 mod command_control;
 mod delegate;

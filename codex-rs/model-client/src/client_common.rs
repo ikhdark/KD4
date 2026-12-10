@@ -574,14 +574,13 @@ pub struct PromptCalibrationBasis {
 
 impl PromptCalibrationBasis {
     pub fn extends(&self, previous: &Self) -> bool {
-        let observe = std::env::var_os("CODEX_KDR_COMPACTION_BUDGET_OBSERVE").as_deref()
-            == Some(std::ffi::OsStr::new("1"));
         let tools_match = self.tools == previous.tools;
-        let instructions_match = (observe || tools_match)
+        let instructions_match = tools_match
             && self.base_instructions == previous.base_instructions;
         // Equivalent schema syntax uses one basis, but a changed output
         // property order is provider-visible. Unknown wire state cannot match.
-        let schema_matches = (observe || (tools_match && instructions_match))
+        let schema_matches = tools_match
+            && instructions_match
             && self.output_schema_wire.matches(&previous.output_schema_wire);
         let strict_matches = self.strict == previous.strict;
         let tool_choice_matches = self.tool_choice == previous.tool_choice;
@@ -591,23 +590,10 @@ impl PromptCalibrationBasis {
             && strict_matches
             && tool_choice_matches;
         let previous_len = previous.input.len() - previous.input_start;
-        let prefix_matches = (observe || settings_match)
+        let prefix_matches = settings_match
             && self.input.len() - self.input_start >= previous_len
             && self.input.iter().skip(self.input_start).take(previous_len)
                 .eq(previous.input.iter().skip(previous.input_start));
-        if observe {
-            // KDR reads the exact prefixed JSON line from stderr.
-            use std::io::Write as _;
-            let _ = writeln!(std::io::stderr().lock(), "kdr_compaction_budget {}", serde_json::json!({
-                "phase": "calibration_extension", "tools": tools_match,
-                "instructions": instructions_match,
-                "schema": schema_matches, "strict": strict_matches,
-                "tool_choice": tool_choice_matches,
-                "prefix": prefix_matches,
-                "input_items": self.input.len() - self.input_start,
-                "previous_items": previous.input.len() - previous.input_start,
-            }));
-        }
         settings_match && prefix_matches
     }
 }

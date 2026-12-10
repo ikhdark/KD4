@@ -496,12 +496,6 @@ impl TurnDiffTracker {
             .collect()
     }
 
-    /// Known endpoints of committed patch operations, including adds, moves,
-    /// and edits later reverted. Opaque commands do not prove any endpoint.
-    pub(crate) fn observed_patch_paths(&self) -> &BTreeSet<PathBuf> {
-        &self.observed_patch_paths
-    }
-
     pub(crate) fn uncertain_content_paths(&self) -> Vec<String> {
         self.unavailable_paths
             .iter()

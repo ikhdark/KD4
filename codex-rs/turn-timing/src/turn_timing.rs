@@ -4403,24 +4403,6 @@ impl TurnTimingState {
                     .is_some_and(|usage| usage.input_tokens == input as u64),
             )
         };
-        if std::env::var_os("CODEX_KDR_COMPACTION_BUDGET_OBSERVE").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-        {
-            use std::io::Write as _;
-
-            // Keep the ordered KDR receipt, but never hold turn timing state
-            // while writing stderr. A failed diagnostic sink cannot fail accounting.
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "kdr_compaction_budget {}",
-                serde_json::json!({
-                    "phase": "calibration_gate", "completed": completed,
-                    "primary": primary, "single_attempt": single_attempt,
-                    "estimator_matches": estimator_matches, "usage_matches": usage_matches,
-                    "local_tokens": local, "measured_input": input,
-                }),
-            );
-        }
         (completed && primary && single_attempt && estimator_matches && usage_matches
             && input > 0 && local > 0)
             .then_some((local as u64, input as u64))

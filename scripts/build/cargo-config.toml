@@ -1,4 +1,4 @@
-# Cargo target rustflags and dev profile shared by KD4, KDR, and KDA.
+# Cargo target rustflags and dev profile shared by KD4 and KDA.
 # Keep repository-specific settings in each repository's Cargo files.
 
 # Use Cargo's profile defaults for incremental compilation: dev/test enable it,

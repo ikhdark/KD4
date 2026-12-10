@@ -1,7 +1,7 @@
 # KD4 and KDR
 
 - Windows only; maintain only Windows build and run workflows.
-- KD4 owns the harness, the backend, and the shared Windows and Cargo build tooling in `scripts/build/`; other projects keep only thin entrypoints and their own Cargo configuration. KDR owns offline analysis, verification, replay, and benchmarks. Fix defects in the owning repo and trace both sides of cross-repo changes.
+- KD4 owns the harness, the backend, and the shared Windows and Cargo build tooling in `scripts/build/`; other projects keep only thin entrypoints and their own Cargo configuration. KDR is a separate project that owns offline rollout metrics and matched A/B benchmarks; the harness never calls it, and it never gates or verifies work. Fix defects in the owning repo and trace both sides of cross-repo changes.
 - Run KDR from its root with `.\kdr.cmd`; `catalog` lists its commands.
 - No opt-ins: behavior applies automatically when its conditions are met. Keep explicit authorization and safety gates.
 - Write new KDR code in Rust. Do not add Python scripts or extend legacy Python.

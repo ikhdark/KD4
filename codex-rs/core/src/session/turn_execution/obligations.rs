@@ -5,14 +5,12 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use serde::Deserialize;
-use serde::Serialize;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 
 use crate::tools::context::RequiredToolTerminal;
 
-use super::SamplingRequestSettledState;
 use super::SamplingRequestSignalCollector;
 use super::TurnExecutionControl;
 
@@ -169,7 +167,6 @@ pub(crate) async fn record_missing_prerequisite_read(
     if user_intent_epoch != invocation.session.input_queue.incorporated_user_intent_epoch() {
         return;
     }
-    super::declarations::observe_case_read(turn, &canonical_uri, requested_path);
     let entry = MissingPrerequisiteRead {
         receipt_call_id: invocation.call_id.clone(),
         requested_path: requested_path.to_string(),
@@ -206,7 +203,6 @@ pub(crate) async fn record_complete_obligation_read(
     if epoch != invocation.session.input_queue.incorporated_user_intent_epoch() {
         return;
     }
-    super::declarations::observe_case_read(turn, canonical_uri, requested_path);
     let plan = if complete_digest.is_some() {
         invocation.session.services.plan_store.execution_snapshot().await
     } else {
@@ -297,51 +293,6 @@ fn exact_user_read_path(text: &str) -> Option<&str> {
         && !path.contains(['*', '?', '<', '>', '|', '\r', '\n'])
         && tail.chars().next().is_none_or(|c| c.is_whitespace() || matches!(c, '.' | ',' | ';')))
         .then_some(path)
-}
-
-/// Preserve the explicit exact-read requirement when rejecting an ordinary
-/// final. Other requirement types keep their existing plan owner's semantics.
-pub(crate) async fn hold_exact_read_for_obligation(
-    session: &crate::session::Session,
-    turn: &crate::session::turn_context::TurnContext,
-    plan: &crate::plan_store::PlanExecutionSnapshot,
-    epoch: u64,
-) {
-    let owner = turn.extension_data.get_or_init(ObligationPrerequisites::default);
-    if owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .held_exact_read.as_ref().is_some_and(|held| held.user_intent_epoch == epoch)
-    {
-        return;
-    }
-    let history = session.clone_history().await;
-    let Some(content) = history.raw_items().iter().rev().find_map(|item| match item {
-        codex_protocol::models::ResponseItem::Message { id: Some(id), role, content, .. }
-            if role == "user" && codex_conversation::event_mapping::is_user_input_item_id(id) =>
-        {
-            Some(content)
-        }
-        _ => None,
-    }) else {
-        return;
-    };
-    let Some((text, path)) = content.iter().find_map(|part| match part {
-        codex_protocol::models::ContentItem::InputText { text } => {
-            exact_user_read_path(text).map(|path| (text, path))
-        }
-        _ => None,
-    }) else {
-        return;
-    };
-    // Reuse only the accepted, still-unresolved request pin. A model-authored
-    // row cannot fabricate a new source-bound acceptance gate.
-    let requirements = plan.requirement_texts.iter()
-        .filter(|(_, requirement)| *requirement == text)
-        .map(|(id, requirement)| (id.clone(), requirement.clone()))
-        .collect::<BTreeMap<_, _>>();
-    if !requirements.is_empty() {
-        owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).held_exact_read =
-            Some(HeldExactRead { user_intent_epoch: epoch, path: path.to_string(), requirements });
-    }
 }
 
 pub(crate) async fn check_exact_read_plan_closure(
@@ -592,95 +543,6 @@ pub(crate) async fn report_blocked_prerequisite(
     Ok(output)
 }
 
-/// The gate can ask for another ordinary model decision; it cannot dispatch tools.
-pub(crate) enum ObligationStoppingDecision {
-    Allow,
-    Continue(String),
-    Suspend,
-}
-
-// The two ordinary deferrals concern one unsuccessful strategy: trying to
-// finish without changing an outstanding requirement. Reaching the limit
-// doesn't revoke tool or mutation authority; it changes the recovery route.
-const MAX_STAGNANT_FINAL_DEFERRALS: u8 = 2;
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ObligationStoppingState {
-    attempts: BTreeMap<String, u8>,
-    credited_reads: BTreeSet<(String, String, String)>,
-    credited_settlements: BTreeSet<String>,
-    #[serde(default)]
-    renewed_invalidations: BTreeSet<(String, String)>,
-    #[serde(default)]
-    reviewed_blockers: BTreeSet<String>,
-    #[serde(default)]
-    last_deferral_input: Option<(String, u64)>,
-    #[serde(default)]
-    progress_recovery_turn: Option<String>,
-}
-
-impl ObligationStoppingState {
-    fn renew(&mut self, id: &str) {
-        if let Some(attempts) = self.attempts.get_mut(id) {
-            *attempts = 0;
-            self.reviewed_blockers.remove(id);
-        }
-    }
-
-    async fn observe_exact_reads(
-        &mut self,
-        plan: &crate::plan_store::PlanExecutionSnapshot,
-        step: &crate::session::step_context::StepContext,
-        mutation: u64,
-        epoch: u64,
-    ) {
-        let Some(owner) = step.turn.extension_data.get::<ObligationPrerequisites>() else {
-            return;
-        };
-        let reads = {
-            let state = owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.recovery_reads.iter().filter_map(|((id, path), read)| {
-                // Only a still-current, explicitly required acquisition renews its allowance.
-                let credit = (id.clone(), path.clone(), read.digest.clone());
-                (read.epoch == epoch && self.attempts.contains_key(id)
-                    && plan.requirement_texts.get(id).and_then(|text| exact_user_read_path(text)) == Some(path)
-                    && !self.credited_reads.contains(&credit))
-                    .then(|| (credit, read.clone()))
-            }).collect::<Vec<_>>()
-        };
-        let mut current = BTreeMap::new();
-        for (credit, read) in reads {
-            let (id, path, digest) = &credit;
-            let key = (path.clone(), read.environment_id.clone(), read.canonical_uri.clone(), digest.clone());
-            let matches = if let Some(matches) = current.get(&key) {
-                *matches
-            } else {
-                let matches = read.is_current(step.environments.primary(), path, mutation).await;
-                current.insert(key, matches);
-                matches
-            };
-            if matches {
-                self.renew(id);
-                self.credited_reads.insert(credit);
-            }
-        }
-    }
-
-    fn observe_invalidated_dependencies(&mut self, plan: &crate::plan_store::PlanExecutionSnapshot) {
-        // Only the current native validity check can reopen this receipt. The
-        // same invalidated proof is one transition, even across cold resume.
-        for receipt in &*plan.validation_receipts {
-            if plan.changed_validation_dependencies.contains(&receipt.obligation_id)
-                && self.renewed_invalidations.insert((receipt.obligation_id.clone(), receipt.artifact_id.clone()))
-            {
-                self.attempts.entry(receipt.obligation_id.clone()).or_insert(0);
-                self.renew(&receipt.obligation_id);
-            }
-        }
-    }
-}
-
 impl TurnExecutionControl {
     pub(crate) fn with_active_plan(
         mut self,
@@ -860,132 +722,6 @@ impl TurnExecutionControl {
             // observations of the original launches tracked on this turn.
             self.settle(&SamplingRequestSignalCollector::default(), receipts);
         }
-    }
-
-    pub(crate) async fn decide_obligation_stop(
-        &mut self,
-        session: &crate::session::Session,
-        step: &crate::session::step_context::StepContext,
-        settled_state: &SamplingRequestSettledState,
-        epoch: u64,
-        accepted_user_prompt: bool,
-    ) -> std::io::Result<ObligationStoppingDecision> {
-        let Some(plan) = self.plan.as_ref().filter(|plan| !plan.obligations.unresolved.is_empty()) else {
-            return Ok(ObligationStoppingDecision::Allow);
-        };
-        use super::obligation_recovery_store;
-        if self.obligation_stopping.is_none() {
-            self.obligation_stopping = Some(obligation_recovery_store::load(session).await?
-                .map(serde_json::from_value).transpose()
-                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?
-                .unwrap_or_default());
-        }
-        let prior = self.obligation_stopping.as_ref().expect("obligation checkpoint is loaded");
-        let mut state = prior.clone();
-
-        // Display renames and splits keep the original debt. While old debt
-        // is open, only newly accepted, source-bound original work may open
-        // another allowance, and it never resets the old requirement's count.
-        let previous_debt_settled = prior.attempts.keys().all(|id| {
-            !plan.obligations.unresolved.contains(id)
-                && (plan.completed_requirement_ids.contains(id)
-                    || plan.retired_requirement_ids.contains(id))
-        });
-        let tracked_sources: BTreeSet<&str> = prior.attempts.keys().filter_map(|id| {
-            plan.original_input_sources.get(id).map(|source| source.sha256())
-        }).collect();
-        for id in &plan.obligations.unresolved {
-            let new_source = plan.original_input_sources.get(id)
-                .is_some_and(|source| !tracked_sources.contains(source.sha256()));
-            if previous_debt_settled || new_source {
-                state.attempts.entry(id.clone()).or_insert(0);
-            }
-        }
-
-        // A previously open ID completed through the plan owner grants one
-        // reconciliation opportunity, not another allowance for its siblings.
-        let settled = state.attempts.keys().filter(|id| {
-            plan.completed_requirement_ids.contains(*id) && !plan.obligations.unresolved.contains(*id)
-        }).fold(false, |credited, id| state.credited_settlements.insert(id.clone()) || credited);
-        state.observe_exact_reads(plan, step, settled_state.mutation_revision, epoch).await;
-        state.observe_invalidated_dependencies(plan);
-        let recoverable = plan.obligations.unresolved.iter().any(|id| {
-            state.attempts.get(id).is_some_and(|attempts| *attempts < MAX_STAGNANT_FINAL_DEFERRALS)
-        });
-        let turn_id = &step.turn.sub_id;
-        let current_input = (accepted_user_prompt && session.input_queue.is_current_user_intent(epoch))
-            .then_some((turn_id, epoch));
-        let fresh_input = current_input.is_some_and(|(turn_id, epoch)| {
-            state.last_deferral_input.as_ref().is_none_or(|(previous_turn, previous_epoch)| {
-                previous_turn != turn_id || epoch > *previous_epoch
-            })
-        });
-        // Only attributed workspace changes earn this extra opportunity, not
-        // arbitrary commands, repeated reads, or changes to the plan display.
-        // Keep it one-shot for this turn even if more edits occur afterward.
-        let attributed_mutation = settled_state.attributed_mutation_revision;
-        let progress_recovery = attributed_mutation > self.last_obligation_deferral_mutation
-            && state.progress_recovery_turn.as_ref() != Some(turn_id);
-        let alternate_recovery = !settled && !recoverable && (fresh_input || progress_recovery);
-        let blocker_review = if !settled && !recoverable && !alternate_recovery {
-            state.attempts.keys().fold(false, |new, id| {
-                let open = plan.obligations.unresolved.contains(id)
-                    || (!plan.completed_requirement_ids.contains(id)
-                        && !plan.retired_requirement_ids.contains(id));
-                (open && state.reviewed_blockers.insert(id.clone())) || new
-            })
-        } else {
-            false
-        };
-        if !settled && !recoverable && !blocker_review && !alternate_recovery {
-            return Ok(ObligationStoppingDecision::Suspend);
-        }
-        let mut directive = format!(
-            "Final answer deferred: unresolved requirement IDs {} (revision {}). Use the normal tools to advance the outstanding work, or recover an existing operation through its owner. Keep obligations not established as finished unresolved. Results already retained in this turn remain valid; do not repeat a completed read, search or check whose inputs have not changed. For a prerequisite explicitly reserved to the user, use update_plan.report_blocked with fresh native NotFound evidence and the authentic source. An unchanged failed attempt or generic blocker claim does not resolve this debt.",
-            plan.obligations.unresolved.join(", "), plan.revision,
-        );
-        if !plan.stale_validation_ids.is_empty() {
-            directive.push_str(" Retained native validation for some unresolved inventory IDs is not current; do not reuse those historical receipts.");
-            for receipt in plan.validation_receipts.iter().filter(|receipt| {
-                plan.stale_validation_reasons.contains_key(&receipt.obligation_id)
-            }).take(4) {
-                if let Some(reason) = plan.stale_validation_reasons.get(&receipt.obligation_id) {
-                    directive.push_str(&format!(
-                        " Validation for {} (receipt {}) was rejected: {reason}.",
-                        receipt.obligation_id, receipt.artifact_id,
-                    ));
-                }
-            }
-        }
-        if alternate_recovery {
-            if fresh_input {
-                directive.push_str(" New user input was accepted since the last deferral. Address the current request within its scope without closing unrelated obligations.");
-            }
-            if progress_recovery {
-                state.progress_recovery_turn = Some(turn_id.clone());
-                directive.push_str(" The workspace advanced since the last deferral. Continue from the attributed changes and use the owner workflow for any missing verification; do not replay the edit.");
-            }
-        }
-        if let Some((turn_id, epoch)) = current_input
-            && fresh_input
-        {
-            state.last_deferral_input = Some((turn_id.clone(), epoch));
-        }
-        if blocker_review {
-            directive.push_str(" This strategy is stalled. Do not repeat the failed approach or draft another handoff. Recover an existing owner operation, choose a different applicable recovery route, or complete independent obligations. If a verified user-only prerequisite remains, invoke the appropriate user input path; if no permitted route exists, retain the concrete blocker and leave its obligation open.");
-        }
-        for id in &plan.obligations.unresolved {
-            if let Some(attempts) = state.attempts.get_mut(id) {
-                *attempts = attempts.saturating_add(1).min(MAX_STAGNANT_FINAL_DEFERRALS);
-            }
-        }
-        if &state != prior {
-            let record = serde_json::to_value(&state).map_err(std::io::Error::other)?;
-            obligation_recovery_store::save(session, &record).await?;
-            self.obligation_stopping = Some(state);
-        }
-        self.last_obligation_deferral_mutation = attributed_mutation;
-        Ok(ObligationStoppingDecision::Continue(directive))
     }
 
     pub(crate) fn obligation_stop_assessment(

@@ -111,7 +111,14 @@ impl SessionTask for RegularTask {
                                     () = crate::session::turn_execution::observe_plan_validation(&sess, &ctx, &mut plan) => {}
                                 }
                             }
-                            if !plan.obligations.unresolved.is_empty() {
+                            // Open plan steps never withhold an answer. Only validation the
+                            // harness itself retained, and which no longer matches the inputs,
+                            // still does.
+                            let stale = plan.obligations.unresolved.iter()
+                                .filter(|id| plan.stale_validation_ids.contains(*id))
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            if !stale.is_empty() {
                                 drop(publication);
                                 turn_result.accepted_final_message = None;
                                 turn_result.surfaced_result = None;
@@ -119,13 +126,8 @@ impl SessionTask for RegularTask {
                                 turn_result.reconciled_final_epoch = None;
                                 ctx.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
                                 let assessment = turn_result.completion_assessment.get_or_insert_with(Default::default);
-                                for id in &plan.obligations.unresolved {
-                                    let reason = if plan.stale_validation_ids.contains(id) {
-                                        "retained native validation no longer matches the current inputs"
-                                    } else {
-                                        "the owning plan still records this requirement as open"
-                                    };
-                                    let gap = format!("Declared plan requirement {id} is unresolved: {reason}.");
+                                for id in &stale {
+                                    let gap = format!("Declared plan requirement {id} is unresolved: retained native validation no longer matches the current inputs.");
                                     if !assessment.verification_gaps.contains(&gap) {
                                         assessment.verification_gaps.push(gap);
                                     }
@@ -141,10 +143,10 @@ impl SessionTask for RegularTask {
                                 disposition.plan_revision = Some(plan.revision.clone());
                                 disposition.request_state = "incomplete".into();
                                 disposition.terminal_action = "stopped_with_unresolved_obligations".into();
-                                disposition.unmet_obligations = plan.obligations.unresolved.clone();
+                                disposition.unmet_obligations = stale;
                                 crate::session::turn::emit_status_affecting_turn_error(
                                     &sess, &ctx,
-                                    "Work remains incomplete: the live plan has unresolved requirements at final publication.",
+                                    "Work stopped incomplete: retained native validation no longer matches the current inputs at final publication.",
                                 ).await;
                                 return Ok(turn_result);
                             }

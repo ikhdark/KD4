@@ -127,9 +127,6 @@ impl RequestUserInputHandler {
         } else {
             None
         };
-        let decision_admission = crate::session::turn_execution::declarations::admit_questions(
-            &invocation, &args.questions,
-        ).map_err(FunctionCallError::structured)?;
         // A user-owned decision stays pending even if no plan has been
         // recorded. Keep the dedicated artifact picker's lifecycle separate.
         let auto_resolution_ms = offered.as_ref().map(|_| ARTIFACT_PICKER_TIMEOUT_MS);
@@ -158,24 +155,8 @@ impl RequestUserInputHandler {
             })?;
 
         let response = match response {
-            UserInputOutcome::Response(response) => {
-                // A returned scope question settles the interaction only.
-                // Refusal, timeout and free text leave the original work in
-                // force; they do not authorize an unstructured second question.
-                // Generic legacy/partial replies retain their prior behavior.
-                decision_admission.settle(&questions, |id| {
-                    if reduction_question.is_some() {
-                        !response.interrupted
-                    } else {
-                        !response.interrupted && response.answers.get(id).is_some_and(|answer| {
-                            answer.answers.iter().any(|value| !value.trim().is_empty())
-                        })
-                    }
-                });
-                response
-            }
+            UserInputOutcome::Response(response) => response,
             UserInputOutcome::Dismissed => {
-                decision_admission.settle(&questions, |_| true);
                 let receipt = serde_json::json!({"status": "dismissed"});
                 let content = serde_json::json!({
                     "answers": {},

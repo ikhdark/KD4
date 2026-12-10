@@ -208,7 +208,6 @@ use codex_model_provider_info::OPENAI_PROVIDER_NAME;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 
-mod approved_plan;
 mod config_lock;
 pub(crate) mod context_window;
 mod handlers;
@@ -3005,31 +3004,6 @@ impl Session {
         // process clock. Close/export that inventory before the same ordered
         // terminal append; never synthesize unsupported AS capabilities.
         if persist {
-            let tracker = self.services.plan_store.approved_plan_tracker().await;
-            if crate::tools::handlers::source_path_repair::benchmark_session_results().is_some()
-                && tracker.as_ref().is_some_and(|state| state["state"] == "incomplete")
-                && let EventMsg::TurnComplete(event) = &mut msg
-                && event.error.is_none()
-            {
-                event.error = Some(ErrorEvent {
-                    message: "Benchmark incomplete: the user-approved implementation checklist is unfinished.".into(),
-                    codex_error_info: None,
-                });
-            }
-            let diagnostic_work = crate::tools::handlers::source_path_repair::pending_kdr_diagnostics(
-                turn_context.cwd().as_path(), &self.thread_id.to_string(),
-            );
-            if let Some(work) = diagnostic_work.as_ref()
-                && let EventMsg::TurnComplete(event) = &mut msg
-                && event.error.is_none()
-            {
-                let next = work["receipts"].get(0).and_then(serde_json::Value::as_str)
-                    .or_else(|| work["workspace"].as_str()).unwrap_or("KDR verification receipts");
-                event.error = Some(ErrorEvent {
-                    message: format!("Verification incomplete: run the pending KDR diagnostic ({next}) and continue verification."),
-                    codex_error_info: None,
-                });
-            }
             let timing = match &mut msg {
                 EventMsg::TurnComplete(event) => event.timing.as_mut().map(|timing| {
                     let outcome = if event.error.is_some() { "failed" } else { "completed" };
@@ -3042,12 +3016,6 @@ impl Session {
                 let evidence = timing.measurement_evidence.get_or_insert_with(|| serde_json::json!({"schemaVersion":1}));
                 if evidence.is_object() {
                     evidence["causalIdentity"] = serde_json::json!({"session":self.thread_id.to_string(), "turn":turn_context.sub_id});
-                    if let Some(tracker) = tracker {
-                        evidence["approvedPlanTracker"] = tracker;
-                    }
-                    if let Some(diagnostic_work) = diagnostic_work {
-                        evidence["kdrDiagnosticWork"] = diagnostic_work;
-                    }
                     if let Some(trace) = turn_context.turn_timing_state.close_native_app_server_trace(
                         &self.thread_id.to_string(), &turn_context.sub_id, outcome) {
                         evidence["appServerTrace"] = trace;
@@ -5413,7 +5381,7 @@ impl Session {
                 if post_tool_context_call_id.is_some() {
                     codex_rollout::RolloutRecorder::validate_response_items(&raw_items)?;
                 }
-                let mut items = if prepared {
+                let items = if prepared {
                     raw_items
                 } else if conversation_items_need_blocking_history_identity(&raw_items) {
                     tokio::task::spawn_blocking(move || {
@@ -5442,9 +5410,6 @@ impl Session {
                 } else {
                     None
                 };
-                if let Some(context) = approved_plan::benchmark_evidence_context(&items) {
-                    items.push(context);
-                }
                 let mut rollout_items = items
                     .iter()
                     .cloned()

@@ -1,13 +1,9 @@
 mod convergence;
-pub(crate) mod declarations;
-mod obligation_recovery_store;
 mod obligations;
 
 pub(crate) use convergence::ConvergenceGuardKind;
 pub(crate) use convergence::SamplingConvergenceDecision;
-pub(crate) use obligations::ObligationStoppingDecision;
 pub(crate) use obligations::check_exact_read_plan_closure;
-pub(crate) use obligations::hold_exact_read_for_obligation;
 pub(crate) use obligations::load_plan_validation_receipt;
 pub(crate) use obligations::observe_plan_validation;
 pub(crate) use obligations::record_complete_obligation_read;
@@ -496,7 +492,6 @@ struct SamplingRequestSignalState {
 
 
 
-    qualification: declarations::Observations,
     validation_ordinals: BTreeSet<u64>,
     validation_check_identities: BTreeMap<u64, String>,
     compilation_check_scopes: BTreeMap<u64, crate::validation::CompilationCheckScope>,
@@ -588,7 +583,6 @@ impl SamplingRequestSignalState {
                 self.validation_check_labels.insert(ordinal, label);
             }
         }
-        self.qualification.observe_command(validation);
         if validation["validation"] == true {
             self.saw_validation = true;
             self.validation_ordinals.insert(ordinal);
@@ -754,13 +748,6 @@ impl SamplingRequestSignalCollector {
                 &ToolName::plain(crate::tools::EXEC_COMMAND_TOOL_NAME),
                 arguments,
             )
-    }
-
-    pub(crate) fn accumulate_qualification(&self, observed: &mut declarations::Observations) {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        observed.command_dirs.extend(state.qualification.command_dirs.iter().cloned());
-        observed.verification |= state.qualification.verification;
-        observed.benchmark |= state.qualification.benchmark;
     }
 
     pub(crate) fn completion_evidence_key(&self) -> Option<String> {
@@ -1577,36 +1564,6 @@ impl SamplingRequestSignalCollector {
 
 
 
-
-    /// Exactly one successful native status update, either direct or alone
-    /// inside one settled exec. No sibling evidence or interpretation is covered.
-    /// The request did nothing but update the plan: every call was a successful
-    /// plan update, made directly or inside code-mode cells that ran no other tool.
-    pub(crate) fn only_plan_bookkeeping(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let expected = state.registered_count.saturating_add(state.code_mode_nested_tool_count);
-        if state.outcomes.len() != expected || state.explicit_completion.is_some() {
-            return false;
-        }
-        let mut updates = 0usize;
-        let mut cells = 0usize;
-        for outcome in &state.outcomes {
-            if outcome.kind != SamplingToolOutcomeKind::Success
-                || outcome.background_process_id.is_some()
-                || outcome.canonical_artifact_required
-            {
-                return false;
-            }
-            if outcome.plan.is_some() {
-                updates += 1;
-            } else if !outcome.nested_in_code_mode {
-                cells += 1;
-            } else {
-                return false;
-            }
-        }
-        updates > 0 && cells == state.direct_code_mode_exec_count
-    }
 
     pub(crate) fn reconciled_only_plan_status(&self, revision: &str) -> bool {
         let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2873,8 +2830,6 @@ pub(crate) struct TurnExecutionControl {
     plan: Option<crate::plan_store::PlanExecutionSnapshot>,
     /// An inherited completed checklist is not a final-answer hint for new input.
     plan_updated_since_input: bool,
-    obligation_stopping: Option<obligations::ObligationStoppingState>,
-    last_obligation_deferral_mutation: u64,
     plan_revision: u64,
     input_revision: u64,
     /// Passive cycle identity excludes reports, unlike completion/dispatch authority.
@@ -2920,14 +2875,6 @@ pub(crate) struct TurnExecutionControl {
 
 
 impl TurnExecutionControl {
-    pub(super) fn unresolved_validation_labels(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        self.failed_validation_checks.iter().map(|check| ("Check failed", check))
-            .chain(self.pending_validation_processes.values().map(|pending| ("No result yet", &pending.check)))
-            .map(|(status, check)| {
-                let label = self.validation_check_labels.get(check).map_or("check name unavailable", String::as_str);
-                (status, label)
-            })
-    }
 
 
     pub(crate) fn new_with_timing(timing: Arc<TurnTimingState>) -> Self {
@@ -2939,8 +2886,6 @@ impl TurnExecutionControl {
             delivered_agent_events: BTreeSet::new(),
             plan: None,
             plan_updated_since_input: false,
-            obligation_stopping: Default::default(),
-            last_obligation_deferral_mutation: 0,
             plan_revision: 0,
             input_revision: 0,
             instruction_revision: 0,

@@ -11,5 +11,4 @@ pub(crate) use codex_conversation::plan_store::{
     SCOPE_REDUCTION_QUESTION_PREFIX,
     checklist_completion_authority,
     plan_revision_with_lineage,
-    plan_snapshot_from_item,
 };

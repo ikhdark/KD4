@@ -28,8 +28,6 @@ mod request_measurements;
 
 #[cfg(test)]
 mod prompt_cache_comparison_tests;
-#[cfg(test)]
-mod prompt_cache_key_tests;
 
 use request_measurements::LogicalInputMeasurementCache;
 use request_measurements::MATCHED_TASK_CACHE_COVERAGE_BASELINE_BPS;
@@ -165,15 +163,7 @@ const X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY: &str =
 const WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY: &str =
     "ws_request_header_x_openai_internal_codex_responses_lite";
 const RESPONSES_ENDPOINT: &str = "/responses";
-const KDR_PROMPT_CACHE_KEY: &str = "KDR_PROMPT_CACHE_KEY";
 
-fn kdr_prompt_cache_key() -> Option<Arc<str>> {
-    // Accept only an unambiguous wire value; do not trim or rewrite the key.
-    std::env::var(KDR_PROMPT_CACHE_KEY)
-        .ok()
-        .filter(|key| !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()))
-        .map(Arc::from)
-}
 fn new_sampling_request_id() -> String {
     Uuid::now_v7().to_string()
 }
@@ -1854,7 +1844,6 @@ struct ModelClientState {
     provider: SharedModelProvider,
     auth_env_telemetry: AuthEnvTelemetry,
     exec_cache_group: Option<Uuid>,
-    kdr_prompt_cache_key: Option<Arc<str>>,
     session_source: SessionSource,
     originator: String,
     model_verbosity: Option<VerbosityConfig>,
@@ -2056,7 +2045,6 @@ struct CurrentClientSetup {
     auth_policy_epoch: Option<u64>,
     api_auth: SharedAuthProvider,
     include_attestation: bool,
-    kdr_prompt_cache_key: Option<Arc<str>>,
 }
 
 impl CurrentClientSetup {
@@ -2082,13 +2070,9 @@ impl CurrentClientSetup {
     /// ChatGPT route. A distinct value can still get a warm prefix; it does not
     /// guarantee a cache miss. Within the shared accounting scope KD4 sends one
     /// value across threads. A WebSocket keeps its handshake value, so this
-    /// policy does not depend on the request kind. The explicit KDR cache key
-    /// takes precedence on this carrier. `thread-id` and request metadata still
-    /// carry the caller's own identities.
+    /// policy does not depend on the request kind. `thread-id` and request
+    /// metadata still carry the caller's own identities.
     fn transport_session_id(&self, model: &str, metadata: &CodexResponsesMetadata) -> String {
-        if let Some(key) = self.kdr_prompt_cache_key.as_deref() {
-            return key.to_owned();
-        }
         match self.shared_cache_scope(model, metadata) {
             Some((installation, identity)) => {
                 let name = format!("codex:shared-transport-session:v1:{identity}");
@@ -2905,8 +2889,6 @@ impl ModelClient {
                 } else {
                     None
                 },
-                // Snapshot the harness input once for all clones, turns, and retries.
-                kdr_prompt_cache_key: kdr_prompt_cache_key(),
                 session_source,
                 originator,
                 model_verbosity,
@@ -3420,8 +3402,7 @@ impl ModelClient {
             Vec::new()
         };
         let prompt_cache_key = Some(
-            setup.kdr_prompt_cache_key.as_deref().map(str::to_owned)
-                .or(named_cache_key)
+            named_cache_key
                 .or_else(|| setup.shared_prompt_cache_key(&model_info.slug, responses_metadata))
                 .unwrap_or_else(|| responses_metadata.prompt_cache_routing_id()),
         );
@@ -3511,14 +3492,12 @@ impl ModelClient {
         // identity; an accepted managed setup also carries its epoch at send.
         self.check_expected_managed_auth_epoch()?;
         let include_attestation = self.state.provider.supports_attestation_for_auth(setup.auth.as_ref());
-        let kdr_prompt_cache_key = self.state.kdr_prompt_cache_key.clone();
         Ok(CurrentClientSetup {
             auth: setup.auth,
             include_attestation,
             api_provider: setup.api_provider,
             api_auth: setup.resolved_auth.auth,
             auth_policy_epoch: setup.resolved_auth.policy_epoch,
-            kdr_prompt_cache_key,
         })
     }
 
@@ -6254,43 +6233,6 @@ where
                             // a backpressured relay can suspend this task. Pending
                             // diagnostics enrich it; they do not own its existence.
                             attempt.record_success_before_relay(&response_id, token_usage.as_ref());
-                        }
-                        // Explicit, bounded KDR rendezvous: observe producer truth
-                        // before cancellation can prevent terminal relay delivery.
-                        if response_id == "usage-1"
-                            && let (Some(ready), Some(release)) = (
-                                std::env::var_os("CODEX_KDR_TERMINAL_USAGE_READY"),
-                                std::env::var_os("CODEX_KDR_TERMINAL_USAGE_RELEASE"),
-                            )
-                        {
-                            let ready = std::path::PathBuf::from(ready);
-                            let release = std::path::PathBuf::from(release);
-                            let observe = async {
-                                if ready == release || ready.parent() != release.parent()
-                                    || ready.exists() || release.exists()
-                                {
-                                    return Err(std::io::Error::other("invalid KDR usage rendezvous paths"));
-                                }
-                                let pending = ready.with_extension("pending");
-                                let marker = br#"{"phase":"terminal_usage_recorded_before_relay","response_id":"usage-1"}"#;
-                                tokio::fs::write(&pending, marker).await?;
-                                tokio::fs::rename(&pending, &ready).await?;
-                                while !release.exists() {
-                                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                                }
-                                Ok::<(), std::io::Error>(())
-                            };
-                            if !matches!(tokio::time::timeout(std::time::Duration::from_secs(90), observe).await, Ok(Ok(()))) {
-                                tracing::error!("KDR terminal usage rendezvous failed or timed out");
-                                finish_model_attempt_with_usage(
-                                    &mut attempt,
-                                    selected_tools,
-                                    Some(response_id),
-                                    token_usage,
-                                    ModelAttemptOutcome::Cancelled,
-                                );
-                                return;
-                            }
                         }
                         // Publish authoritative WebSocket history before releasing
                         // the consumer. Diagnostics retain selected tool keys only.

@@ -1,4 +1,4 @@
-//! Default-off, bounded native client observations for KDR. No message bodies.
+//! Default-off, bounded native client observations. No message bodies.
 //!
 //! Records use the existing process clock domain, not a second wall/QPC clock.
 //! Missing files, partial writes, overflow (stage 0) and missing endpoints fail

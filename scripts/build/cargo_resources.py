@@ -59,37 +59,19 @@ def _main_checkout(checkout):
     return common.parent if common.name == ".git" else checkout
 
 
-def _kdr_checkout(owner):
-    if owner.parent.name.casefold() == "workspaces":
-        for ancestor in (owner.parent.parent, owner.parent.parent.parent):
-            if ancestor.name.casefold() in {".builds", ".local"} and ancestor.parent.name.casefold() == "kdr":
-                return ancestor.parent
-    return owner if owner.name.casefold() == "kdr" else owner.parent / "KDR"
-
-
 def resource_root(env):
-    owner = _main_checkout(Path(__file__).resolve().parents[2])
     if PREFIX + "RESOURCE_ROOT" in env:
         path = Path(env[PREFIX + "RESOURCE_ROOT"])
         if not path.is_absolute():
             raise ValueError(f"{PREFIX}RESOURCE_ROOT must be an absolute path: {path}")
         return Path(os.path.abspath(path))
-    kdr = _kdr_checkout(owner)
-    current = kdr / ".local/builds/resources"
-    previous = kdr / ".builds/resources"
-    obsolete = kdr / ".local/benchmarks/builds"
-    if obsolete.exists():
-        raise ValueError(f"managed build storage must be moved from {obsolete} to {current.parent}; refusing a second resource pool")
-    if previous.exists():
-        if not current.exists():
-            return previous.absolute()  # Existing pool is authoritative until relocation.
-        if not previous.samefile(current):
-            raise ValueError("separate legacy and current Cargo resource pools exist; refusing split admission")
-    return current.absolute()
+    # One pool per machine: the main checkout's own ignored build state.
+    owner = _main_checkout(Path(__file__).resolve().parents[2])
+    return (owner / ".local/builds/resources").absolute()
 
 
 def shared_defaults():
-    """Pool defaults for KD4, KDR and KDA: KD4's scripts/build/build-resources.toml."""
+    """Pool defaults for KD4 and KDA: KD4's scripts/build/build-resources.toml."""
     owner = _main_checkout(Path(__file__).resolve().parents[2])
     for root in (owner, owner.parent / "kd4"):
         try:
@@ -585,7 +567,7 @@ _POLICY_FIELDS = ("maxActive", "maxCold", "cpuPercent", "memoryPerJobBytes", "co
 
 
 def _arrival_ticket(folder, token):
-    """Allocate a monotone arrival ticket under coordination, using KDR's sequence."""
+    """Allocate a monotone arrival ticket under coordination, using the pool's sequence."""
     _safe_directory(folder)
     sequence_path = folder / "sequence"
     try:
@@ -1409,29 +1391,6 @@ def _publication_error(record, label, path, error):
         print(f"could not publish {label} to {path}: {detail}", file=sys.stderr)
 
 
-def _retention_case_bound(lease_env, child_env, lease_cwd, child_cwd):
-    case_keys = {"KDR_ACTIVE_CASE_PATH", "KDR_CASE_RUN_PATH", "KDR_REGISTERED_BENCHMARK_CASE"}
-    if any(key.upper() in case_keys for env in (os.environ, lease_env, child_env) for key in env):
-        return True
-
-    try:
-        owner = _main_checkout(Path(__file__).resolve().parents[2])
-        kdr_roots = {_kdr_checkout(owner)}
-        kdr_roots.update(parent for parent in owner.parents if parent.name.casefold() == "kdr")
-        case_roots = [root / "open-cases" for root in kdr_roots]
-        for cwd in (Path.cwd(), lease_cwd, child_cwd):
-            absolute = Path(os.path.abspath(cwd))
-            if any(absolute.is_relative_to(root) for root in case_roots):
-                return True
-            resolved = absolute.resolve(strict=True)
-            if any(resolved.is_relative_to(root.resolve()) for root in case_roots):
-                return True
-    except (OSError, RuntimeError, ValueError):
-        # Unknown path identity is not evidence of an unbound run.
-        return True
-    return False
-
-
 class BuildLease:
     PROGRESS_SECONDS = 60.0
     RETAINED_SAMPLES = 240  # Two minutes at the normal 0.5 s sampling cadence.
@@ -1966,13 +1925,9 @@ class BuildLease:
                 and self.waiter_cold is None and not record.get("releaseDeferred")):
             with contextlib.suppress(CancelledError, TimeoutError):
                 check_operation()
-                child_env, child_cwd = completed_child
-                case_bound = _retention_case_bound(self.env, child_env, self.cwd, child_cwd)
-                check_operation()
                 retention = {
                     "version": 1,
                     "completedUnixSeconds": time.time_ns() // 1_000_000_000,
-                    "caseBound": case_bound,
                 }
         try:
             record["receiptStatus"] = "published"

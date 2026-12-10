@@ -1,7 +1,6 @@
-# Defaults for the one Windows build-admission pool that KD4, KDR and KDA
-# builds share. This is the only copy: each repo's
-# scripts/build/cargo_resources.py and kdr-native/resources.rs
-# read it. CODEX_CARGO_BUILD_<NAME> still overrides a value for one run.
+# Defaults for the one Windows build-admission pool that KD4 and KDA builds
+# share. This is the only copy: scripts/build/cargo_resources.py reads it.
+# CODEX_CARGO_BUILD_<NAME> still overrides a value for one run.
 # MAX_COLD defaults to MAX_ACTIVE. Keep it a flat list of integers.
 #
 # Sized from 208 receipts on the 32-thread, 64 GiB host (2026-12-04): peak commit

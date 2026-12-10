@@ -2119,56 +2119,6 @@ impl PlanStore {
         self.current.lock().await.plan.clone()
     }
 
-    /// Durable checklist state, not independent verification or terminal success.
-    pub async fn approved_plan_tracker(&self) -> Option<serde_json::Value> {
-        #[derive(Default, Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Approval<'a> {
-            input_id: &'a str,
-            sha256: &'a str,
-            completed: usize,
-            superseded: usize,
-            unresolved: Vec<&'a str>,
-        }
-
-        let current = self.current.lock().await;
-        let mut approvals = BTreeMap::new();
-        for (id, requirement) in current.lineage.requirements.range(APPROVED_PLAN_ID_PREFIX.to_owned()..) {
-            if !id.starts_with(APPROVED_PLAN_ID_PREFIX) {
-                break;
-            }
-            let Some(source) = &requirement.source else {
-                continue;
-            };
-            let approval = approvals.entry((&source.input_id, &source.sha256)).or_insert_with(|| Approval {
-                input_id: &source.input_id,
-                sha256: &source.sha256,
-                ..Approval::default()
-            });
-            if requirement.superseded_reason.is_some()
-                && current.lineage.authorized_supersession(id).is_some()
-            {
-                approval.superseded += 1;
-            } else if PlanLineage::requirement_completed(requirement) {
-                approval.completed += 1;
-            } else {
-                approval.unresolved.push(id);
-            }
-        }
-        if approvals.is_empty() {
-            return None;
-        }
-        let incomplete = current.lineage.lineage_gap
-            || approvals.values().any(|approval| !approval.unresolved.is_empty());
-        Some(serde_json::json!({
-            "schemaVersion": 1,
-            "authority": "native_checklist_state_not_independent_verification",
-            "planRevision": current.revision(),
-            "state": if incomplete { "incomplete" } else { "complete" },
-            "approvals": approvals.into_values().collect::<Vec<_>>(),
-        }))
-    }
-
     pub async fn execution_snapshot(&self) -> Option<PlanExecutionSnapshot> {
         let current = self.current.lock().await;
         current

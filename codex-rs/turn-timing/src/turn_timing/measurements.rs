@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 
 const LIMIT: usize = 1024;
 
-// These are caller assertions, including the referenced duplicate-work inputs
-// understood by KDR. Prompt-context provenance and selector bookkeeping are not.
+// These are caller assertions, including the referenced duplicate-work inputs.
+// Prompt-context provenance and selector bookkeeping are not.
 const REQUEST_ANNOTATION_FIELDS: &[&str] = &[
     "workKind", "revision", "unnecessary", "necessityEvidenceRef", "operationId",
     "duplicateOf", "modelTimeAttribution", "effectiveInputSha256", "workspaceStateSha256",

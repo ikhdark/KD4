@@ -228,7 +228,6 @@ function Invoke-ParseRequest {
                 $response['validation_argv'] = $argv
             }
         }
-        $response['context_network_selection'] = Get-KdrContextNetworkSelection $ast
         return $response
     }
 
@@ -294,57 +293,6 @@ function New-UnsupportedResponse {
         $commands.Add($words.ToArray())
     }
     return @{ id = $requestId; status = 'unsupported'; commands = $commands.ToArray() }
-}
-
-# Reservation metadata only. Prove the entire supported launch shape, including
-# the two path bindings; merely finding selector flags after a dynamic argument
-# would let mixed or ambiguous scripts claim independent reservations.
-function Get-KdrContextNetworkSelection {
-    param($ast)
-
-    $statements = $ast.EndBlock.Statements
-    if ($statements.Count -ne 3 -or
-        $statements[0].Extent.Text -cnotmatch '\A\$d\s*=\s*\(Resolve-Path ''benchmarks[\\/][A-Za-z0-9_.\\/-]{1,300}''\)\.Path\z' -or
-        $statements[1].Extent.Text -cnotmatch '\A\$catalog\s*=\s*\(Resolve-Path ''benchmarks[\\/][A-Za-z0-9_.\\/-]{1,300}''\)\.Path\z') {
-        return $null
-    }
-
-    $command = Get-SinglePipelineCommand $statements[2]
-    if ($null -eq $command) { return $null }
-    $elements = $command.CommandElements
-    $prefix = @(
-        '.\kdr.cmd', 'benchmark', 'app-server', '--codex', '"$d\codex.exe"',
-        '--host', '"$d\codex-code-mode-host.exe"', '--catalog', '$catalog',
-        '--repo', '(Resolve-Path ''..\kd4'').Path', '--out'
-    )
-    $tail = @('--repetitions', '1', '--verified-workload', 'context_network', '--verified-context_network-kind')
-    $kindIndex = $prefix.Count + 1 + $tail.Count
-    $caseIndex = $kindIndex + 2
-    if ($elements.Count -lt ($caseIndex + 1) -or $elements.Count -gt ($caseIndex + 5)) {
-        return $null
-    }
-    for ($i = 0; $i -lt $prefix.Count; $i++) {
-        if ($elements[$i].Extent.Text -cne $prefix[$i]) { return $null }
-    }
-    if ($elements[$prefix.Count].Extent.Text -cnotmatch '\A''benchmarks[\\/][A-Za-z0-9_.\\/-]{1,300}''\z') {
-        return $null
-    }
-    for ($i = 0; $i -lt $tail.Count; $i++) {
-        if ($elements[$prefix.Count + 1 + $i].Extent.Text -cne $tail[$i]) { return $null }
-    }
-    $kind = $elements[$kindIndex].Extent.Text
-    if ($kind -cnotin @('context', 'steer') -or
-        $elements[$kindIndex + 1].Extent.Text -cne '--verified-context_network-case') {
-        return $null
-    }
-
-    $cases = [System.Collections.Generic.List[string]]::new()
-    for ($i = $caseIndex; $i -lt $elements.Count; $i++) {
-        $case = $elements[$i].Extent.Text
-        if ($case -cnotmatch '\A[a-z-]{1,32}\z') { return $null }
-        $cases.Add($case)
-    }
-    return ,@($kind, $cases.ToArray())
 }
 
 function Test-NativeExitGuard {
