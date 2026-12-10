@@ -1,4 +1,5 @@
-//! Default-off, bounded native client observations. No message bodies.
+//! Bounded native client observations, written beside the runtime
+//! observations journal whenever this process has one. No message bodies.
 //!
 //! Records use the existing process clock domain, not a second wall/QPC clock.
 //! Missing files, partial writes, overflow (stage 0) and missing endpoints fail
@@ -123,13 +124,15 @@ impl Journal {
 }
 
 fn probe() -> Option<&'static Probe> {
+    if let Some(probe) = JOURNAL.get() {
+        return probe.as_ref();
+    }
+    // Records beside this process's runtime observations. An unselected
+    // journal is asked again later, never latched off.
+    let directory: PathBuf = super::observations::journal_directory()?.to_path_buf();
     JOURNAL
         .get_or_init(|| {
-            if std::env::var("CODEX_CLIENT_OBSERVATIONS").as_deref() != Ok("1") {
-                return None;
-            }
-            let directory = PathBuf::from(std::env::var_os("CODEX_CLIENT_OBSERVATIONS_DIR")?);
-            if !directory.is_absolute() || !directory.is_dir() {
+            if !directory.is_dir() {
                 return None;
             }
             let clock_domain = super::process_clock_domain_id();
@@ -167,7 +170,7 @@ fn probe() -> Option<&'static Probe> {
         .as_ref()
 }
 
-/// Prepare the writer on the cold/owner path; a destination alone never arms it.
+/// Prepare the writer on the cold/owner path.
 pub fn enabled() -> bool {
     probe().is_some()
 }

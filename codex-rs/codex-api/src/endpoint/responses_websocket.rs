@@ -71,10 +71,18 @@ struct WsStream {
     tx_command: mpsc::Sender<WsCommand>,
     last_write_id: Arc<AtomicUsize>,
     rx_message: WsIngressReceiver,
-    rx_failure: Option<oneshot::Receiver<WsError>>,
-    pending_failure: Option<WsError>,
+    rx_failure: Option<oneshot::Receiver<WsReceiveFailure>>,
+    pending_failure: Option<WsReceiveFailure>,
     response_history: crate::responses_stream::ConnectionResponseHistory,
     pump_task: tokio::task::JoinHandle<()>,
+}
+
+/// The ingress channel can end for a local reason without the socket reaching EOF.
+#[derive(Debug)]
+enum WsReceiveFailure {
+    Socket(WsError),
+    Local(WsError),
+    Eof,
 }
 
 const WEBSOCKET_INGRESS_CAPACITY: usize = 1600;
@@ -408,9 +416,11 @@ impl WsStream {
                             }
                             Err(WsIngressSendError::Full) => {
                                 if let Some(tx_failure) = tx_failure.take() {
-                                    let _ = tx_failure.send(WsError::Io(std::io::Error::other(
-                                        WEBSOCKET_INGRESS_OVERFLOW_MESSAGE,
-                                    )));
+                                    let _ = tx_failure.send(WsReceiveFailure::Local(
+                                        WsError::Io(std::io::Error::other(
+                                            WEBSOCKET_INGRESS_OVERFLOW_MESSAGE,
+                                        )),
+                                    ));
                                 }
                                 break;
                             }
@@ -492,6 +502,9 @@ impl WsStream {
                             WsPumpEvent::Read(Some(message)) => message,
                             WsPumpEvent::Read(None) => {
                                 pump_retired.store(true, Ordering::Release);
+                                if let Some(tx_failure) = tx_failure.take() {
+                                    let _ = tx_failure.send(WsReceiveFailure::Eof);
+                                }
                                 break;
                             }
                         };
@@ -529,7 +542,7 @@ impl WsStream {
                             }
                             Err(err) => {
                                 if let Some(tx_failure) = tx_failure.take() {
-                                    let _ = tx_failure.send(err);
+                                    let _ = tx_failure.send(WsReceiveFailure::Socket(err));
                                 }
                                 break;
                             }
@@ -543,9 +556,12 @@ impl WsStream {
                         let now = Instant::now();
                         if pong_deadline.is_some_and(|deadline| now >= deadline) {
                             if let Some(tx_failure) = tx_failure.take() {
-                                let _ = tx_failure.send(WsError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut, "websocket pong write timed out",
-                                )));
+                                let _ = tx_failure.send(WsReceiveFailure::Local(
+                                    WsError::Io(std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "websocket pong write timed out",
+                                    )),
+                                ));
                             }
                             break;
                         }
@@ -664,7 +680,7 @@ impl WsStream {
         rx_observed
     }
 
-    async fn next(&mut self) -> Option<Result<StagedWsMessage, WsError>> {
+    async fn next(&mut self) -> Option<Result<StagedWsMessage, WsReceiveFailure>> {
         loop {
             if let Some(error) = self.pending_failure.take() {
                 if let Some(message) = self.rx_message.try_recv() {
@@ -1350,16 +1366,19 @@ impl ResponsesWebsocketClient {
                 break None;
             }
             let message = match tokio::time::timeout_at(deadline, stream.next()).await {
-                Ok(Some(message)) => message.map_err(|err| ResponsesWebsocketProbeError {
-                    error: Box::new(ApiError::Stream(format!(
-                        "failed to read websocket probe event: {err}"
-                    ))),
-                    stage: ResponsesWebsocketProbeFailureStage::Unknown,
-                    status: Some(status),
-                    rejection_observed,
-                    headers: Some(headers.clone()),
-                })?.message,
-                Ok(None) | Err(_) => break None,
+                Ok(Some(Ok(message))) => message.message,
+                Ok(Some(Err(WsReceiveFailure::Socket(err) | WsReceiveFailure::Local(err)))) => {
+                    return Err(ResponsesWebsocketProbeError {
+                        error: Box::new(ApiError::Stream(format!(
+                            "failed to read websocket probe event: {err}"
+                        ))),
+                        stage: ResponsesWebsocketProbeFailureStage::Unknown,
+                        status: Some(status),
+                        rejection_observed,
+                        headers: Some(headers.clone()),
+                    });
+                }
+                Ok(Some(Err(WsReceiveFailure::Eof)) | None) | Err(_) => break None,
             };
             rejection_observed |= is_probe_rejection(&message);
             if let Some(close) = immediate_close_from_message(message) {
@@ -1749,7 +1768,7 @@ async fn run_websocket_response_stream(
     loop {
         if tokio::time::Instant::now() >= progress_deadline {
             report_silence(silence.as_ref().map(SilenceMonitor::timed_out));
-            return Err(ApiError::Stream(
+            return Err(ApiError::WebsocketStreamInterrupted(
                 "model progress timeout waiting for websocket".into(),
             ));
         }
@@ -1800,7 +1819,7 @@ async fn run_websocket_response_stream(
                 }
                 report_silence(Some(silence.timed_out()));
             }
-            break Err(ApiError::Stream(format!(
+            break Err(ApiError::WebsocketStreamInterrupted(format!(
                 "idle timeout waiting for websocket after {}ms",
                 idle_timeout.as_millis()
             )));
@@ -1809,13 +1828,23 @@ async fn run_websocket_response_stream(
         let mut raw_ingress_residence = None;
         // Every successful message below replaces this value with its original receipt.
         let mut received_at = dequeued_at;
+        let mut socket_ended = false;
         let response = response.map(|result| {
-            result.map(|result| {
-                result.map(|staged| {
+            result.and_then(|result| match result {
+                Ok(staged) => {
                     raw_ingress_residence = Some(dequeued_at.duration_since(staged.received_at));
                     received_at = staged.received_at;
-                    staged.message
-                })
+                    Some(Ok(staged.message))
+                }
+                Err(WsReceiveFailure::Socket(error)) => {
+                    socket_ended = true;
+                    Some(Err(error))
+                }
+                Err(WsReceiveFailure::Eof) => {
+                    socket_ended = true;
+                    None
+                }
+                Err(WsReceiveFailure::Local(error)) => Some(Err(error)),
             })
         });
         // Before the poll telemetry: a `tracing::enabled!` check there can make a filtered
@@ -1845,7 +1874,12 @@ async fn run_websocket_response_stream(
         }
         let message = match response {
             Ok(Some(Ok(msg))) => msg,
-            Ok(Some(Err(err))) => return Err(websocket_read_error(err)),
+            Ok(Some(Err(err))) => return Err(websocket_read_error(err, socket_ended)),
+            Ok(None) if socket_ended => {
+                return Err(ApiError::WebsocketStreamInterrupted(
+                    "stream closed before response.completed".into(),
+                ));
+            }
             Ok(None) => {
                 return Err(ApiError::Stream(
                     "stream closed before response.completed".into(),
@@ -1993,7 +2027,24 @@ fn websocket_closed_before_dispatch() -> ApiError {
     }
 }
 
-fn websocket_read_error(err: WsError) -> ApiError {
+fn websocket_read_error(err: WsError, from_socket: bool) -> ApiError {
+    let connection_interrupted = from_socket
+        && match &err {
+            WsError::ConnectionClosed
+            | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+            WsError::Io(error) => {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::TimedOut
+                ) || (cfg!(windows) && error.raw_os_error() == Some(10054)) // WSAECONNRESET
+            }
+            _ => false,
+        };
     let message = match err {
         WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
             "websocket closed before response.completed".to_string()
@@ -2003,7 +2054,11 @@ fn websocket_read_error(err: WsError) -> ApiError {
         WsError::Utf8(_) => return ApiError::invalid_response("invalid websocket UTF-8 message"),
         err => err.to_string(),
     };
-    ApiError::Stream(message)
+    if connection_interrupted {
+        ApiError::WebsocketStreamInterrupted(message)
+    } else {
+        ApiError::Stream(message)
+    }
 }
 
 async fn send_websocket_request(

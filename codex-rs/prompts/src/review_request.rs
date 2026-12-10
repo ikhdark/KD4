@@ -17,6 +17,8 @@ Output precedence: return only the applicable exact JSON schema below. Return ev
 
 Report every discrete, actionable correctness, performance, security, or maintainability defect. Intentional changes remain reportable when direct evidence establishes a defect or violation of an applicable requirement. Missing requested behavior and violations of preserved invariants qualify. Derive requirements from this conversation, the commit message, or repository documentation. Ignore cosmetics unless they obscure behavior or violate a documented requirement.
 
+When reviewing an existing case, cover every open finding in the assigned scope without changing case status or original obligations. Reconcile prior and worker evidence with current source. Distinguish verified fixes, unverified changes, disproved candidates, exclusions, unexamined scope, and blockers; report findings and coverage only through the applicable output schema. Link repeat occurrences to the same defect rather than counting them separately. Leave raw and frozen evidence with its owner.
+
 Check generated/schema counterparts and added/edited tests for contract drift and plausible regressions. Missing validation evidence alone is not a defect.
 
 For each finding:

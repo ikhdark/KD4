@@ -216,6 +216,13 @@ impl Connection {
         if !process_has_console() {
             command.creation_flags(/*flags*/ 0x0800_0000); // CREATE_NO_WINDOW
         }
+        // The host has no runtime home of its own: it journals where its
+        // owner does.
+        if let Some(directory) = codex_protocol::timing::observations::journal_directory() {
+            command
+                .env("CODEX_RUNTIME_OBSERVATIONS", "1")
+                .env("CODEX_RUNTIME_OBSERVATIONS_DIR", directory);
+        }
 
         let managed = ManagedRootProcess::reserve_with_reclaim()
             .await

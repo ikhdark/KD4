@@ -51,6 +51,7 @@ pub(super) async fn maybe_record_workflow_checkpoint(
     turn_context: &TurnContext,
     base_policy: &str,
     activity: WorkflowCheckpointActivity,
+    uses_embedded_policy: bool,
 ) -> CodexResult<()> {
     // Authored replacements are eligible only for references they actually
     // carry. The compiled policy's host-side reference source is selected by
@@ -68,6 +69,7 @@ pub(super) async fn maybe_record_workflow_checkpoint(
                     state.history.raw_items(),
                     base_policy,
                     activity,
+                    uses_embedded_policy,
                 )
             })
     };
@@ -75,6 +77,7 @@ pub(super) async fn maybe_record_workflow_checkpoint(
         let item = ContextualUserFragment::into(checkpoint);
         sess.record_conversation_items(turn_context, std::slice::from_ref(&item))
             .await?;
+        sess.note_steering(turn_context, "developer_message", "workflow_checkpoint").await;
     }
     Ok(())
 }

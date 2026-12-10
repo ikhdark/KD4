@@ -412,6 +412,18 @@ pub(super) async fn handle_runtime_response(
         !pending_effects_possible && canonical_states.is_empty()
             && packet.settled_no_effect_calls + packet.unsettled_nested_calls.len() == packet.nested_calls_admitted,
     );
+    // A terminal cell is not proof that nested callbacks or processes settled.
+    // The existing cumulative owner accounting can prove the no-effects case.
+    if packet.owner_observed
+        && completed_cleanly
+        && !observation_failed
+        && canonical_states.is_empty()
+        && packet.unsettled_nested_calls.is_empty()
+        && packet.settled_no_effect_calls == packet.nested_calls_admitted
+        && let Some(signal) = output.sampling_request_signal.as_mut()
+    {
+        signal[super::INTERRUPTION_CHECKPOINT_SIGNAL] = JsonValue::Bool(true);
+    }
     if quiet_code_mode_result {
         output = merge_code_mode_signal(output, serde_json::json!({"quiet_code_mode_result": true}));
     }
@@ -597,6 +609,9 @@ pub(super) async fn publish_code_mode_cell_item(exec: &ExecContext, item: Dynami
 }
 
 pub(super) fn attach_pending_retention(output: &mut FunctionToolOutput, cell_id: &CellId, call_id: &str) {
+    if let Some(signal) = output.sampling_request_signal.as_mut().and_then(JsonValue::as_object_mut) {
+        signal.remove(super::INTERRUPTION_CHECKPOINT_SIGNAL);
+    }
     let receipt = serde_json::json!({"canonical_retention": {
         "status": "pending", "cell_id": cell_id.as_str(), "observation_call_id": call_id,
         "retry_safe": false,

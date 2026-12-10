@@ -140,6 +140,7 @@ pub(super) async fn handoff(
         Some(cancellation),
         None,
     ).await?;
+    sess.note_steering(turn, "developer_message", "plan_blocker_answer").await;
     if cancellation.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }

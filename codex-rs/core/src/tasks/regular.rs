@@ -145,7 +145,7 @@ impl SessionTask for RegularTask {
                                 disposition.terminal_action = "stopped_with_unresolved_obligations".into();
                                 disposition.unmet_obligations = stale;
                                 crate::session::turn::emit_status_affecting_turn_error(
-                                    &sess, &ctx,
+                                    &sess, &ctx, "stopped_incomplete",
                                     "Work stopped incomplete: retained native validation no longer matches the current inputs at final publication.",
                                 ).await;
                                 return Ok(turn_result);

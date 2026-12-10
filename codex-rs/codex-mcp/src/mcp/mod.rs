@@ -1,10 +1,5 @@
-mod status_session;
-pub use status_session::McpStatusSessionCache;
-pub use status_session::McpStatusSessionRequest;
-
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use async_channel::unbounded;
 use codex_config::Constrained;
@@ -24,7 +19,6 @@ use tokio_util::sync::CancellationToken;
 use crate::ResolvedMcpCatalog;
 use crate::connection_manager::McpConnectionManager;
 use crate::connection_manager::McpServerCollectionError;
-use crate::connection_manager::StatusCatalogRefreshError;
 use crate::runtime::McpRuntimeContext;
 /// Separator shared by model-name budgeting and legacy hook names.
 pub const MCP_TOOL_NAME_DELIMITER: &str = "__";
@@ -81,8 +75,6 @@ pub struct McpPermissionPromptAutoApproveContext {
 /// Long-lived settings for MCP process launch, approvals and discovery.
 #[derive(Debug, Clone)]
 pub struct McpConfig {
-    /// Codex home scope for retained stdio status sessions.
-    pub codex_home: PathBuf,
     /// Approval policy used for MCP tool calls and MCP elicitation requests.
     pub approval_policy: Constrained<AskForApproval>,
     /// Whether model-visible MCP tool namespaces should keep the legacy
@@ -235,7 +227,6 @@ pub async fn collect_mcp_server_status_snapshot_with_detail(
         runtime_context,
         detail,
         None,
-        None,
     )
     .await
 }
@@ -253,7 +244,6 @@ pub async fn collect_mcp_server_status_snapshot_for_servers_with_detail(
         runtime_context,
         detail,
         Some(selected_server_names),
-        None,
     )
     .await
 }
@@ -264,50 +254,11 @@ async fn collect_mcp_server_status_snapshot_impl(
     runtime_context: McpRuntimeContext,
     detail: McpSnapshotDetail,
     selected_server_names: Option<&[String]>,
-    reuse: Option<(&McpStatusSessionCache, McpStatusSessionRequest)>,
 ) -> McpServerStatusSnapshot {
     let mcp_servers = match selected_server_names {
         Some(names) => selected_mcp_servers(config, names.iter().map(String::as_str)),
         None => configured_mcp_servers(config),
     };
-    let mut slot = None;
-    let mut warm_listing_error = None;
-    let mut reuse_context = None;
-    if let Some((cache, request)) = reuse {
-        if let Ok(mut locked) = cache.slot.try_lock() {
-            let retained = locked.take();
-            let key = status_session::eligible_status_key(config, &mcp_servers, &request).await;
-            let retained = match retained {
-                Some(retained) if retained.matches(key.as_ref(), &request)
-                    && retained.manager.status_scope_matches(
-                        &retained.key.server, config, &runtime_context,
-                    ) =>
-                {
-                    // A stale pipe can look healthy until its first write.
-                    // Do the required tool discovery before starting the other
-                    // servers, so a cold replacement never replays their work.
-                    match retained.manager.refresh_status_tools(&retained.key.server).await {
-                        Ok(()) => Some(retained),
-                        Err(StatusCatalogRefreshError::Disconnected) => {
-                            retained.manager.shutdown().await;
-                            None
-                        }
-                        Err(StatusCatalogRefreshError::Listing(error)) => {
-                            warm_listing_error = Some(error);
-                            Some(retained)
-                        }
-                    }
-                }
-                Some(retained) => {
-                    retained.manager.shutdown().await;
-                    None
-                }
-                None => None,
-            };
-            slot = Some(locked);
-            reuse_context = key.map(|key| (cache, request, key, retained));
-        }
-    }
     if mcp_servers.is_empty() {
         return McpServerStatusSnapshot {
             server_infos: HashMap::new(),
@@ -327,9 +278,8 @@ async fn collect_mcp_server_status_snapshot_impl(
     drop(rx_event);
 
     let cancel_token = CancellationToken::new();
-    let cancel_on_exit = cancel_token.clone().drop_guard();
-    let previous = reuse_context.as_ref().and_then(|(_, _, _, retained)| retained.as_ref());
-    let mut mcp_connection_manager = McpConnectionManager::new_with_tool_discovery(
+    let _cancel_on_exit = cancel_token.clone().drop_guard();
+    let mcp_connection_manager = McpConnectionManager::new_with_tool_discovery(
         &mcp_servers,
         &config.approval_policy,
         submit_id,
@@ -343,26 +293,14 @@ async fn collect_mcp_server_status_snapshot_impl(
         ToolPluginProvenance::for_servers(config, Some(&mcp_servers)),
         /*elicitation_lifecycle*/ None,
         crate::elicitation::ElicitationRequestRouter::default(),
-        previous.map(|entry| &entry.manager),
+        /*previous_manager*/ None,
         /*discover_tools*/ true,
         /*defer_optional_servers*/ false,
     )
     .await;
-    let reused = previous.filter(|entry| {
-        mcp_connection_manager.shares_status_client(&entry.manager, &entry.key.server)
-    });
-    let warm_server = reused.map(|entry| entry.key.server.as_str());
-
     let server_observations = futures::future::join_all(mcp_servers.keys().map(|name| {
         let manager = &mcp_connection_manager;
-        let warm_error = warm_listing_error.as_ref();
-        async move {
-            if warm_server == Some(name.as_str()) {
-                warm_error.cloned()
-            } else {
-                manager.wait_for_status_tool_catalog(name).await.err()
-            }
-        }
+        async move { manager.wait_for_status_tool_catalog(name).await.err() }
     }));
     // Resource operations start independently and already wait per server.
     // Keep the tool view after its own readiness observations.
@@ -383,10 +321,7 @@ async fn collect_mcp_server_status_snapshot_impl(
             }
         },
     );
-    let warm_listing_failed = warm_server.is_some_and(|server| {
-        tool_errors.iter().flatten().any(|error| error.server == server)
-    });
-    let mut snapshot = collect_mcp_server_status_snapshot_from_manager(
+    let snapshot = collect_mcp_server_status_snapshot_from_manager(
         &mcp_connection_manager,
         server_names,
         resources,
@@ -395,43 +330,6 @@ async fn collect_mcp_server_status_snapshot_impl(
     )
     .await;
 
-    if let Some(warm_server) = warm_server.filter(|_| warm_listing_failed) {
-        // A failed fresh discovery must not publish metadata or inventories
-        // from the older negotiated session.
-        snapshot.server_infos.remove(warm_server);
-        snapshot.tools_by_server.remove(warm_server);
-        snapshot.resources.remove(warm_server);
-        snapshot.resource_templates.remove(warm_server);
-    }
-    let shared_client = reused.is_some();
-    if let Some((cache, request, key, previous)) = reuse_context {
-        let server = &key.server;
-        let valid = snapshot.server_infos.contains_key(server)
-            && !snapshot.tool_errors.iter().any(|error| error.server == *server)
-            && !snapshot.resource_errors.iter().any(|error| error.server == *server)
-            && request.is_current()
-            && mcp_connection_manager.can_retain_status_client(server).await;
-        if valid {
-            // Retain one client, never the other servers selected on the same page.
-            mcp_connection_manager.retain_status_client(server);
-            let retained_until = if shared_client {
-                previous.as_ref().map(|entry| entry.max_age)
-            } else {
-                None
-            };
-            let startup_guard = if shared_client {
-                // The reused client is a child of the original startup token.
-                previous.expect("shared client has a previous owner").startup_guard
-            } else {
-                cancel_on_exit
-            };
-            if let Some(ref mut slot) = slot {
-                cache.publish(slot, key, mcp_connection_manager, startup_guard, request, retained_until);
-                return snapshot;
-            }
-        }
-    }
-    // A borrowed client must also be retired on a mid-request error.
     cancel_token.cancel();
     snapshot
 }

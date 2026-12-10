@@ -14,7 +14,6 @@ import type { TurnTimingLocal } from "./TurnTimingLocal";
 import type { TurnTimingMilestones } from "./TurnTimingMilestones";
 import type { TurnTimingModelRequest } from "./TurnTimingModelRequest";
 import type { TurnTimingPreFirstModelOutput } from "./TurnTimingPreFirstModelOutput";
-import type { TurnTimingTerminalization } from "./TurnTimingTerminalization";
 import type { TurnTimingTimeline } from "./TurnTimingTimeline";
 import type { TurnTimingToolCall } from "./TurnTimingToolCall";
 import type { TurnTimingToolClosure } from "./TurnTimingToolClosure";
@@ -69,24 +68,14 @@ measurementEvidence?: unknown,
 recoveryTelemetry?: unknown,
 /**
  * Same-clock native transport/connection observations and current-process
- * resource accounting. Missing endpoints remain unknown. Explicit runner
- * cohort labels do not independently certify matched workloads.
+ * resource accounting. Missing endpoints remain unknown. The process turn
+ * order under `execution` does not certify matched workloads.
  */
-performanceObservations?: unknown,
-/**
- * Content identity of tracked and non-ignored untracked files captured
- * before this turn's tools ran. Absent means capture was unavailable.
- */
-checkoutSnapshotSha256?: string, schemaVersion: number, profileValid: boolean, classificationComplete: boolean, startedAtUnixMs: number | null, completedAtUnixMs: number | null, inclusiveDurationNs: number, inclusiveDurationMs: number,
+performanceObservations?: unknown, schemaVersion: number, profileValid: boolean, classificationComplete: boolean, startedAtUnixMs: number | null, completedAtUnixMs: number | null, inclusiveDurationNs: number, inclusiveDurationMs: number,
 /**
  * Inclusive duration minus only the interactive-only wait partition.
  */
 machineDurationNs: number, machineDurationMs: number, exclusive: TurnTimingExclusive, unions: TurnTimingUnions, local: TurnTimingLocal, milestones: TurnTimingMilestones, counters: TurnTimingCounters,
-/**
- * Legacy timings from the retired turn-finalization pipeline.
- * Absent or null means not measured; current runtimes omit this field.
- */
-terminalization?: TurnTimingTerminalization,
 /**
  * Per-sampling-request milestones, ordered by request. Times are offsets
  * from turn start and are diagnostic only; they are not additive buckets.

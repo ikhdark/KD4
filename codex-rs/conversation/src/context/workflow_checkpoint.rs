@@ -19,18 +19,22 @@ const RETAINED_REMINDER: &str = concat!(
     "AGENTS.md guidance. No deadline or change to scope, permissions, or completion status.",
 );
 
-const WORKFLOW_POLICIES: [PolicyReference; 5] = [
+const WORKFLOW_POLICIES: [PolicyReference; 4] = [
     PolicyReference("scope.requested-outcome"),
     PolicyReference("scope.in-scope-findings"),
     PolicyReference("changes.workflow-recovery"),
     PolicyReference("evidence.reuse"),
-    PolicyReference("review.coverage"),
 ];
+const AUTHORED_REVIEW_POLICY: PolicyReference = PolicyReference("review.coverage");
 const FILE_EDIT_POLICY: PolicyReference = PolicyReference("changes.code-preservation");
 const GUIDANCE_EDIT_POLICY: PolicyReference = PolicyReference("changes.guidance-preservation");
-const VERIFICATION_CLOSURE_POLICIES: [PolicyReference; 6] = [
+const VERIFICATION_POLICIES: [PolicyReference; 2] = [
     PolicyReference("validation.contract"),
     PolicyReference("validation.final-source"),
+];
+const EMBEDDED_COMPLETION_POLICY: PolicyReference = PolicyReference("completion.finish-and-report");
+// Authored policies keep the established annotation IDs and checkpoint text.
+const AUTHORED_COMPLETION_POLICIES: [PolicyReference; 4] = [
     PolicyReference("completion.requested-outcome"),
     PolicyReference("completion.stop-verified-fix"),
     PolicyReference("completion.reconcile"),
@@ -52,6 +56,7 @@ impl WorkflowCheckpoint {
         items: &[ResponseItem],
         base_policy: &str,
         activity: WorkflowCheckpointActivity,
+        uses_embedded_policy: bool,
     ) -> Self {
         // Check the retained bytes, not a delivery flag: resume, rollback and
         // compaction can remove the policy without resetting reminder counters.
@@ -64,6 +69,9 @@ impl WorkflowCheckpoint {
         text.push('\n');
         for policy in WORKFLOW_POLICIES {
             policy.append_to(&mut text, &definitions);
+        }
+        if !uses_embedded_policy {
+            AUTHORED_REVIEW_POLICY.append_to(&mut text, &definitions);
         }
         if activity.file_edits_observed {
             text.push_str("Task activity: file edits observed.\n");
@@ -84,8 +92,15 @@ impl WorkflowCheckpoint {
         }
         text.push_str(VERIFICATION_CLOSURE_INTRO);
         text.push('\n');
-        for policy in VERIFICATION_CLOSURE_POLICIES {
+        for policy in VERIFICATION_POLICIES {
             policy.append_to(&mut text, &definitions);
+        }
+        if uses_embedded_policy {
+            EMBEDDED_COMPLETION_POLICY.append_to(&mut text, &definitions);
+        } else {
+            for policy in AUTHORED_COMPLETION_POLICIES {
+                policy.append_to(&mut text, &definitions);
+            }
         }
         let checkpoint = Self {
             text: text.trim().to_string(),

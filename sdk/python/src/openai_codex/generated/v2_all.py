@@ -6307,60 +6307,6 @@ class TurnTimingRequestDiagnosticsStatus(Enum):
     unavailable = "unavailable"
 
 
-class TurnTimingTerminalization(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    delivery_attempt_ns: Annotated[
-        int | None, Field(alias="deliveryAttemptNs", ge=0, le=18446744073709551615)
-    ] = 0
-    diff_refresh_count: Annotated[
-        int | None, Field(alias="diffRefreshCount", ge=0, le=4294967295)
-    ] = 0
-    diff_reuse_count: Annotated[int | None, Field(alias="diffReuseCount", ge=0, le=4294967295)] = 0
-    durable_commit_ns: Annotated[
-        int | None, Field(alias="durableCommitNs", ge=0, le=18446744073709551615)
-    ] = 0
-    fence_ns: Annotated[int | None, Field(alias="fenceNs", ge=0, le=18446744073709551615)] = 0
-    final_mutation_to_seal_ns: Annotated[
-        int | None, Field(alias="finalMutationToSealNs", ge=0, le=18446744073709551615)
-    ] = 0
-    freshness_ns: Annotated[
-        int | None, Field(alias="freshnessNs", ge=0, le=18446744073709551615)
-    ] = 0
-    gate_ns: Annotated[int | None, Field(alias="gateNs", ge=0, le=18446744073709551615)] = 0
-    hooks_quiescence_ns: Annotated[
-        int | None, Field(alias="hooksQuiescenceNs", ge=0, le=18446744073709551615)
-    ] = 0
-    interaction_release_ns: Annotated[
-        int | None, Field(alias="interactionReleaseNs", ge=0, le=18446744073709551615)
-    ] = 0
-    post_cleanup_ns: Annotated[
-        int | None, Field(alias="postCleanupNs", ge=0, le=18446744073709551615)
-    ] = 0
-    preparation_ns: Annotated[
-        int | None, Field(alias="preparationNs", ge=0, le=18446744073709551615)
-    ] = 0
-    terminal_memo_hit_count: Annotated[
-        int | None, Field(alias="terminalMemoHitCount", ge=0, le=4294967295)
-    ] = 0
-    unclassified_ns: Annotated[
-        int | None, Field(alias="unclassifiedNs", ge=0, le=18446744073709551615)
-    ] = 0
-    validation_aggregate_count: Annotated[
-        int | None, Field(alias="validationAggregateCount", ge=0, le=4294967295)
-    ] = 0
-    validation_aggregate_ns: Annotated[
-        int | None, Field(alias="validationAggregateNs", ge=0, le=18446744073709551615)
-    ] = 0
-    validation_launch_count: Annotated[
-        int | None, Field(alias="validationLaunchCount", ge=0, le=4294967295)
-    ] = 0
-    validation_process_ns: Annotated[
-        int, Field(alias="validationProcessNs", ge=0, le=18446744073709551615)
-    ]
-
-
 class TurnTimingTokenCategoryBasis(RootModel[Literal["full_logical_prompt"]]):
     root: Annotated[
         Literal["full_logical_prompt"],
@@ -11388,24 +11334,6 @@ class TurnTimingCounters(_WireDefaultModel):
     tool_output_artifact_reuse_count: Annotated[
         int | None, Field(alias="toolOutputArtifactReuseCount", ge=0, le=4294967295)
     ] = 0
-    tool_output_budget_drop_count: Annotated[
-        int | None,
-        Field(
-            alias="toolOutputBudgetDropCount",
-            description="Tool results the aggregate output budget dropped across every request this turn actually sent. Preparing an unchanged projection again adds nothing; only a dispatched request contributes.",
-            ge=0,
-            le=4294967295,
-        ),
-    ] = 0
-    tool_output_budget_dropped_token_count: Annotated[
-        int | None,
-        Field(
-            alias="toolOutputBudgetDroppedTokenCount",
-            description="Tokens those dropped results would have occupied.",
-            ge=0,
-            le=18446744073709551615,
-        ),
-    ] = 0
     tool_output_canonical_byte_count: Annotated[
         int | None, Field(alias="toolOutputCanonicalByteCount", ge=0, le=18446744073709551615)
     ] = 0
@@ -11441,9 +11369,6 @@ class TurnTimingCounters(_WireDefaultModel):
     ] = 0
     tool_output_recovery_retruncation_count: Annotated[
         int | None, Field(alias="toolOutputRecoveryRetruncationCount", ge=0, le=4294967295)
-    ] = 0
-    tool_output_recursive_spill_count: Annotated[
-        int | None, Field(alias="toolOutputRecursiveSpillCount", ge=0, le=4294967295)
     ] = 0
     tool_output_truncation_count: Annotated[
         int | None, Field(alias="toolOutputTruncationCount", ge=0, le=4294967295)
@@ -11636,24 +11561,6 @@ class TurnTimingRequestTokenCategories(_WireDefaultModel):
         int | None, Field(alias="repositoryContext", ge=0, le=18446744073709551615)
     ] = 0
     skills: Annotated[int | None, Field(ge=0, le=18446744073709551615)] = 0
-    tool_output_budget_drop_count: Annotated[
-        int | None,
-        Field(
-            alias="toolOutputBudgetDropCount",
-            description="Tool results the aggregate output budget dropped from the representation this request actually sent.\n\nAttributed to one request and one representation: the budget runs over several candidate projections, and summing them would count drops that never reached the model.",
-            ge=0,
-            le=4294967295,
-        ),
-    ] = 0
-    tool_output_budget_dropped_token_count: Annotated[
-        int | None,
-        Field(
-            alias="toolOutputBudgetDroppedTokenCount",
-            description="Tokens those dropped results would have occupied.",
-            ge=0,
-            le=18446744073709551615,
-        ),
-    ] = 0
     tool_output_serialized_bytes: Annotated[
         int | None,
         Field(
@@ -12982,13 +12889,6 @@ class TurnTimingModelRequest(_WireDefaultModel):
         populate_by_name=True,
     )
     attempt_kind: Annotated[TurnTimingAttemptKind | None, Field(validate_default=True, alias="attemptKind")] = "primary"
-    cache_comparison_key: Annotated[
-        str | None,
-        Field(
-            alias="cacheComparisonKey",
-            description="Explicit controlled-run comparison key, not inferred from cache hits.",
-        ),
-    ] = None
     completed_ms: Annotated[
         int | None, Field(alias="completedMs", ge=0, le=18446744073709551615)
     ] = None
@@ -13507,13 +13407,6 @@ class TurnTiming(_WireDefaultModel):
             description="Bounded occurrence intervals in a named process clock domain. Missing evidence must not be reconstructed from scalar totals or wall epochs.",
         ),
     ] = None
-    checkout_snapshot_sha256: Annotated[
-        str | None,
-        Field(
-            alias="checkoutSnapshotSha256",
-            description="Content identity of tracked and non-ignored untracked files captured before this turn's tools ran. Absent means capture was unavailable.",
-        ),
-    ] = None
     classification_complete: Annotated[bool, Field(alias="classificationComplete")]
     completed_at_unix_ms: Annotated[
         int | None,
@@ -13635,7 +13528,7 @@ class TurnTiming(_WireDefaultModel):
         TurnTimingPerformanceObservationsSchema | None,
         Field(
             alias="performanceObservations",
-            description="Same-clock native transport/connection observations and current-process resource accounting. Missing endpoints remain unknown. Explicit runner cohort labels do not independently certify matched workloads.",
+            description="Same-clock native transport/connection observations and current-process resource accounting. Missing endpoints remain unknown. The process turn order under `execution` does not certify matched workloads.",
         ),
     ] = None
     pre_first_model_output: Annotated[
@@ -13665,12 +13558,6 @@ class TurnTiming(_WireDefaultModel):
         Field(
             alias="terminalPublicationDurationExcluded",
             description="Frozen-core duration excludes subsequent detail export and event enqueue; it is not a client-delivery or terminal-publication latency measurement.",
-        ),
-    ] = None
-    terminalization: Annotated[
-        TurnTimingTerminalization | None,
-        Field(
-            description="Legacy timings from the retired turn-finalization pipeline. Absent or null means not measured; current runtimes omit this field."
         ),
     ] = None
     tool_call_details_artifact_id: Annotated[

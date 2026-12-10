@@ -1,6 +1,5 @@
 use super::config_errors::ConfigLoadResultExt;
 use super::Arc;
-use super::AuthManager;
 use super::ClientResponsePayload;
 use super::CodexThread;
 use super::Config;
@@ -30,10 +29,7 @@ use super::invalid_request;
 use super::read_mcp_resource_without_thread;
 use codex_app_server_protocol_types::MCP_STATUS_MAX_PAGE_SIZE;
 use codex_mcp::McpResourceReadResult;
-use codex_mcp::McpStatusSessionCache;
-use codex_mcp::McpStatusSessionRequest;
 use std::future::Future;
-use tokio_util::sync::CancellationToken;
 
 async fn await_mcp_response<F, T>(
     response: F,
@@ -47,23 +43,18 @@ where
 
 #[derive(Clone)]
 pub(crate) struct McpRequestProcessor {
-    auth_manager: Arc<AuthManager>,
     thread_manager: Arc<ThreadManager>,
     config_manager: ConfigManager,
-    status_sessions: McpStatusSessionCache,
 }
 
 impl McpRequestProcessor {
     pub(crate) fn new(
-        auth_manager: Arc<AuthManager>,
         thread_manager: Arc<ThreadManager>,
         config_manager: ConfigManager,
     ) -> Self {
         Self {
-            auth_manager,
             thread_manager,
             config_manager,
-            status_sessions: McpStatusSessionCache::default(),
         }
     }
 
@@ -79,14 +70,13 @@ impl McpRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         params: ListMcpServerStatusParams,
-        cancellation: CancellationToken,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         if params.limit.is_some_and(|limit| limit > MCP_STATUS_MAX_PAGE_SIZE) {
             return Err(invalid_request(format!(
                 "limit must be between 0 and {MCP_STATUS_MAX_PAGE_SIZE}"
             )));
         }
-        await_mcp_response(self.list_mcp_server_status(request_id, params, cancellation)).await
+        await_mcp_response(self.list_mcp_server_status(request_id, params)).await
     }
 
     pub(crate) async fn mcp_resource_read(
@@ -147,7 +137,6 @@ impl McpRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         params: ListMcpServerStatusParams,
-        cancellation: CancellationToken,
     ) -> Result<ListMcpServerStatusResponse, JSONRPCErrorError> {
         let (config, thread) = match params.thread_id.as_deref() {
             Some(thread_id) => {
@@ -161,8 +150,7 @@ impl McpRequestProcessor {
                 (config, Some(thread))
             }
             None => {
-                // A retained catalog cannot rely on the short config cache:
-                // the next status request must see edits even inside its TTL.
+                // Read the latest catalog without inheriting the server process's project config.
                 let config = self
                     .config_manager
                     .load_non_project_config()
@@ -172,12 +160,6 @@ impl McpRequestProcessor {
             }
         };
         let mcp_manager = self.thread_manager.mcp_manager();
-        let auth_changes = self.auth_manager.auth_change_receiver();
-        let auth = self.auth_manager.auth().await;
-        // Reuse is limited to an anonymous, live status channel with no credential
-        // load error. The authenticated path keeps per-request startup.
-        let status_request = (thread.is_none() && auth.is_none() && self.auth_manager.check_auth_load().is_ok())
-            .then(|| McpStatusSessionRequest::new(request_id.connection_id.0, cancellation, auth_changes));
         let (mcp_config, runtime_context) = match thread {
             Some(thread) => {
                 let mcp_config = thread.runtime_mcp_config(&config).await;
@@ -199,7 +181,6 @@ impl McpRequestProcessor {
             params,
             mcp_config,
             runtime_context,
-            status_request,
         )
         .await
     }
@@ -210,7 +191,6 @@ impl McpRequestProcessor {
         params: ListMcpServerStatusParams,
         mcp_config: codex_mcp::McpConfig,
         runtime_context: McpRuntimeContext,
-        status_request: Option<McpStatusSessionRequest>,
     ) -> Result<ListMcpServerStatusResponse, JSONRPCErrorError> {
         let detail = match params.detail.unwrap_or(McpServerStatusDetail::Full) {
             McpServerStatusDetail::Full => McpSnapshotDetail::Full,
@@ -241,23 +221,14 @@ impl McpRequestProcessor {
         let end = start.saturating_add(limit).min(total);
         let selected_server_names = server_names[start..end].to_vec();
 
-        let snapshot = match status_request {
-            Some(request) => self.status_sessions.collect(
-                &mcp_config,
-                request_id,
-                runtime_context,
-                detail,
-                &selected_server_names,
-                request,
-            ).await,
-            None => collect_mcp_server_status_snapshot_for_servers_with_detail(
-                &mcp_config,
-                request_id,
-                runtime_context,
-                detail,
-                &selected_server_names,
-            ).await,
-        };
+        let snapshot = collect_mcp_server_status_snapshot_for_servers_with_detail(
+            &mcp_config,
+            request_id,
+            runtime_context,
+            detail,
+            &selected_server_names,
+        )
+        .await;
 
         let McpServerStatusSnapshot {
             mut server_infos,

@@ -515,7 +515,7 @@ impl<'a> LaneDependencies<'a> {
 fn project_lanes(
     retained: &mut RetainedNodes, lanes: &mut BTreeMap<String, Lane>,
     retry_attempts: &BTreeMap<String, Vec<Attempt<'_>>>,
-    parent_joins: &BTreeMap<&str, ParentJoin<'_>>, duration: u64,
+    parent_joins: &BTreeMap<&str, Vec<ParentJoin<'_>>>, duration: u64,
 ) -> Option<()> {
     // Keep both endpoints even when only a prefix of the lanes can be retained.
     retained.insert(node("start".into(), Kind::Boundary, 0, 0, Vec::new()))?;
@@ -535,23 +535,22 @@ fn project_lanes(
             let zero_length = (lane.cuts.len() == 1).then_some(lane.start);
             let ends = zero_length.into_iter().chain(lane.cuts.iter().copied().skip(1));
             let mut start = lane.start;
-            let join = parent_joins.get(id.as_str());
+            let joins = parent_joins.get(id.as_str()).map(Vec::as_slice).unwrap_or_default();
+            let mut pending = joins.iter().peekable();
             for (index, end) in ends.enumerate() {
-                if let Some(join) = join {
-                    if start == join.suspended {
-                        // The paused wrapper has no work edge through this
-                        // span. Resume from the child and the pre-wait lane.
-                        let boundary = format!("{id}:at-{}", join.resumed);
-                        let mut resume = node(boundary.clone(), Kind::Boundary,
-                            join.resumed, join.resumed, vec![format!("{}:end", join.child), previous]);
-                        resume.evidence_ref = Some(format!("nestedParentJoins:{}", join.child));
-                        retained.insert(resume)?;
-                        previous = boundary;
-                        start = join.resumed;
-                    }
-                    if end <= start {
-                        continue;
-                    }
+                while let Some(join) = pending.next_if(|join| join.suspended == start) {
+                    // The paused wrapper has no work edge through this
+                    // span. Resume from the child and the pre-wait lane.
+                    let boundary = format!("{id}:at-{}", join.resumed);
+                    let mut resume = node(boundary.clone(), Kind::Boundary,
+                        join.resumed, join.resumed, vec![format!("{}:end", join.child), previous]);
+                    resume.evidence_ref = Some(format!("nestedParentJoins:{}", join.child));
+                    retained.insert(resume)?;
+                    previous = boundary;
+                    start = join.resumed;
+                }
+                if !joins.is_empty() && end <= start {
+                    continue;
                 }
                 let segment = if index == 0 { id.clone() } else { format!("{id}:segment-{index}") };
                 let kind = if lane.kind == Kind::Model {
@@ -794,7 +793,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
         }).is_some() { reasons.insert("ambiguous_tool_identity"); }
     }
 
-    let mut parent_joins = BTreeMap::new();
+    let mut parent_joins = BTreeMap::<&str, Vec<ParentJoin<'_>>>::new();
     let mut joined_children = BTreeSet::new();
     for child in timing.tool_calls.iter().filter(|call| call.source == TurnTimingToolCallSource::CodeMode) {
         let Some(row) = nested_key(child).and_then(|key| inputs.parent_joins.get(&key).copied().flatten()) else {
@@ -807,7 +806,8 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
         let (Some(suspended), Some(resumed)) =
             (row["suspendedAtNs"].as_u64(), row["resumedAtNs"].as_u64())
         else { continue; };
-        if row["basis"] != "runtime_top_level_promise_settled"
+        if !matches!(row["basis"].as_str(),
+                Some("runtime_resumed_by_nested_result" | "runtime_top_level_promise_settled"))
             || row["parentExecutionId"].as_str() != Some(parent.execution_id.0.as_str())
             || outer.owner_end || inner.owner_end
             || !(outer.start <= suspended && suspended < resumed)
@@ -843,11 +843,16 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
             lane.cuts.insert(delivery);
             lane.end = delivery;
         }
-        if parent_joins.insert(parent_id, ParentJoin { child: child_id, suspended, resumed }).is_some() {
-            reasons.insert("ambiguous_nested_parent_join");
-        }
+        parent_joins.entry(parent_id).or_default().push(ParentJoin { child: child_id, suspended, resumed });
         joined_children.insert(child_id);
     }
+    // One runtime thread waits for one delivery at a time.
+    parent_joins.retain(|_, joins| {
+        joins.sort_unstable_by_key(|join| join.suspended);
+        let disjoint = joins.windows(2).all(|pair| pair[0].resumed <= pair[1].suspended);
+        if !disjoint { reasons.insert("ambiguous_nested_parent_join"); }
+        disjoint
+    });
     // Earlier children linked by exact runtime predecessor edges are also
     // joined transitively. Parallel siblings without proof stay unqualified.
     let mut pending = joined_children.iter().copied().collect::<Vec<_>>();
@@ -880,9 +885,9 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
         }
         for call in timing.tool_calls.iter().filter(|call| call.source == TurnTimingToolCallSource::CodeMode) {
             let row = inputs.nested_row(call);
-            let Some(predecessors) = row.and_then(|row| row["predecessors"].as_array()) else {
-                reasons.insert("nested_async_dependencies_not_recorded"); continue;
-            };
+            // Unknown result inputs do not make the emitting cell unknown.
+            let predecessors = row.and_then(|row| row["predecessors"].as_array());
+            if predecessors.is_none() { reasons.insert("nested_async_dependencies_not_recorded"); }
             let child_lane = lanes.get(&call.execution_id.0);
             let parent = inputs.nested_parent(call, false)
                 .filter(|parent| child_lane.zip(lanes.get(&parent.execution_id.0))
@@ -893,15 +898,15 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
             // The cell cannot emit while its runtime is suspended. An
             // invocation admitted by core during that interval was already
             // emitted at the suspension, even if dispatch was queued.
-            let fork_not_after = parent_joins.get(parent.execution_id.0.as_str())
-                .filter(|join| child_lane.is_some_and(|child| child.start < join.resumed))
+            let fork_not_after = parent_joins.get(parent.execution_id.0.as_str()).zip(child_lane)
+                .and_then(|(joins, child)| joins.iter().find(|join| child.start < join.resumed))
                 .map(|join| join.suspended);
             dependencies.bind(&mut lanes, &mut reasons, &call.execution_id.0,
                 &parent.execution_id.0, "nested_emitted_by", fork_not_after);
             if !joined_children.contains(call.execution_id.0.as_str()) {
                 reasons.insert("nested_parent_join_not_recorded");
             }
-            for prior in predecessors {
+            for prior in predecessors.into_iter().flatten() {
                 let prior = call.parent_cell_id.as_deref().zip(prior.as_str())
                     .and_then(|key| inputs.nested_calls.get(&key)).copied().flatten();
                 let Some(prior) = prior else {
@@ -929,15 +934,18 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
             if point.is_none() { reasons.insert("agent_spawn_execution_or_endpoint_not_retained"); }
         }
     }
-    parent_joins.retain(|id, join| {
+    parent_joins.retain(|id, joins| {
         let Some(lane) = lanes.get_mut(*id) else { return false; };
-        if lane.releases.iter().any(|at| join.suspended < *at && *at < join.resumed) {
-            reasons.insert("nested_parent_release_during_suspension");
-            return false;
-        }
-        lane.cuts.extend([join.suspended, join.resumed]);
-        lane.releases.insert(join.suspended);
-        true
+        joins.retain(|join| {
+            if lane.releases.iter().any(|at| join.suspended < *at && *at < join.resumed) {
+                reasons.insert("nested_parent_release_during_suspension");
+                return false;
+            }
+            lane.cuts.extend([join.suspended, join.resumed]);
+            lane.releases.insert(join.suspended);
+            true
+        });
+        !joins.is_empty()
     });
     let mut retained = RetainedNodes::default();
     let lanes_fit = project_lanes(&mut retained, &mut lanes, &retry_attempts, &parent_joins,

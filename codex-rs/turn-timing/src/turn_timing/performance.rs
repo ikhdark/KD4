@@ -23,7 +23,6 @@ pub(super) struct Capture {
     dropped_connections: u64,
     dropped_transport_phases: u64,
     execution: Option<Value>,
-    pub(super) cache_comparison_key: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -64,28 +63,16 @@ struct ResourceSample {
     processors: u32,
 }
 
-fn label(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty() && value.len() <= 256)
-}
-
 impl Capture {
     pub(super) fn start(&mut self) {
         self.baseline = sample_resources();
         self.latest = None;
-        self.cache_comparison_key = label("CODEX_DIAGNOSTIC_CACHE_COMPARISON_KEY");
-        if let (Some(cohort), Some(run), Some(state)) = (
-            label("CODEX_DIAGNOSTIC_COHORT_ID"),
-            label("CODEX_DIAGNOSTIC_RUN_ID"),
-            label("CODEX_DIAGNOSTIC_PROCESS_STATE"),
-        ) && matches!(
-            state.as_str(),
-            "fresh_process" | "initialized_process" | "reused_connection"
-        ) {
-            self.execution = Some(json!({"cohortId":cohort, "runId":run, "state":state,
-                "basis":"explicit_runner_labels_not_inferred_from_timing"}));
-        }
+        // The first turn a process starts pays its cold-start costs.
+        static PROCESS_TURNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ordinal = PROCESS_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.execution = Some(json!({"processId":std::process::id(), "processTurnOrdinal":ordinal,
+            "state":if ordinal == 1 { "fresh_process" } else { "initialized_process" },
+            "basis":"process_turn_start_order"}));
     }
 
     pub(super) fn finish(&mut self) {

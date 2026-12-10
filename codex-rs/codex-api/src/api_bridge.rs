@@ -79,35 +79,21 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                     message,
                 }
             } else {
+                let reconnectable_close = matches!(code, Some(1000 | 1001 | 1012 | 1013));
                 CodexErr::ResponseStreamFailed(ResponseStreamFailed {
                     message,
                     status: None,
                     request_id: None,
                     idle_timeout: false,
-                    reconnectable_close: matches!(code, Some(1000 | 1001 | 1012 | 1013)),
+                    reconnectable_close,
+                    connection_interrupted: reconnectable_close,
                     // RFC 6455 7.1.5: a close frame without a code is 1005.
                     close_code: Some(code.unwrap_or(1005)),
                 })
             }
         }
-        ApiError::Stream(message) => {
-            // Identify transport symptoms without inferring replay safety.
-            // The retry owner uses the request's dispatch evidence.
-            let idle_timeout = crate::error::is_stream_idle_timeout_message(&message);
-            let reconnectable_close = crate::error::is_reconnectable_close_message(&message);
-            // The marker carried the close code past the frame; it is routing
-            // state, not something to show a user.
-            let message = crate::error::strip_reconnectable_close_marker(message);
-            CodexErr::ResponseStreamFailed(ResponseStreamFailed {
-                message,
-                status: None,
-                request_id: None,
-                idle_timeout,
-                reconnectable_close,
-                // The marker keeps only the reconnect decision, not the code.
-                close_code: None,
-            })
-        }
+        ApiError::Stream(message) => map_stream_error(message, false),
+        ApiError::WebsocketStreamInterrupted(message) => map_stream_error(message, true),
         ApiError::ServerOverloaded { retry_after } => CodexErr::ServerOverloaded { retry_after },
         ApiError::Api { status, message } => {
             let user_message = api_error_user_message(status, &message);
@@ -281,6 +267,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                     idle_timeout: false,
                     // The transport broke; the provider never closed the stream.
                     reconnectable_close: false,
+                    connection_interrupted: false,
                     close_code: None,
                 })
             }
@@ -301,6 +288,23 @@ const OAI_REQUEST_ID_HEADER: &str = "x-oai-request-id";
 const CF_RAY_HEADER: &str = "cf-ray";
 const CLOUDFLARE_BLOCKED_MESSAGE: &str = "Access blocked by Cloudflare";
 
+
+fn map_stream_error(message: String, connection_interrupted: bool) -> CodexErr {
+    // Preserve the existing retry diagnostics independently of continuation evidence.
+    let idle_timeout = crate::error::is_stream_idle_timeout_message(&message);
+    let reconnectable_close = crate::error::is_reconnectable_close_message(&message);
+    let message = crate::error::strip_reconnectable_close_marker(message);
+    CodexErr::ResponseStreamFailed(ResponseStreamFailed {
+        message,
+        status: None,
+        request_id: None,
+        idle_timeout,
+        reconnectable_close,
+        connection_interrupted,
+        // The marker keeps only the reconnect decision, not the code.
+        close_code: None,
+    })
+}
 
 fn api_error_user_message(status: http::StatusCode, body: &str) -> Option<String> {
     if is_cloudflare_access_block(status, body) {

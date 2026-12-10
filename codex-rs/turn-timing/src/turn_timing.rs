@@ -91,7 +91,6 @@ const MAX_TOOL_CALL_TIMINGS: usize = 1_024;
 const MAX_MODEL_REQUEST_TIMINGS: usize = 1_024;
 const MAX_MODEL_REQUEST_PHYSICAL_ATTEMPT_IDS: usize = 64;
 const MAX_MODEL_REQUEST_PROGRESS_KINDS: usize = 64;
-const RESERVED_TOOL_OUTPUT_RECURSIVE_SPILL_COUNT: u32 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolActionClass {
@@ -259,6 +258,8 @@ type ModelUsageIdentity = (String, String);
 struct ModelUsageReceipts {
     seen: BTreeSet<ModelUsageIdentity>,
     pending: BTreeMap<ModelUsageIdentity, TokenUsage>,
+    /// Attempts already handed out as unreported, so each is named once.
+    unreported: BTreeSet<ModelUsageIdentity>,
 }
 
 impl ModelUsageReceipts {
@@ -758,10 +759,7 @@ impl TurnTimingSnapshot {
             .iter()
             .filter(|request| prior_requests.is_none_or(|prior|
                 !prior.contains(&Arc::as_ptr(&request.0))))
-            .map(|request| request.protocol_model_request(
-                profile.measurements.performance.cache_comparison_key.as_deref(),
-                &mut saturation_count,
-            ))
+            .map(|request| request.protocol_model_request(&mut saturation_count))
             .collect();
         // A different next command is not itself external or causal progress.
         // Keep action-change telemetry, but do not let it hide unchanged state.
@@ -807,9 +805,6 @@ impl TurnTimingSnapshot {
             executed_validation_count: profile.counters.executed_validation_count,
             executed_validation_duration_ns: profile.counters.executed_validation_duration_ns,
             ready_startup_prewarm_count: profile.counters.ready_startup_prewarm_count,
-            // No aggregate tool-output budget runs; the fields stay for the wire schema.
-            tool_output_budget_drop_count: 0,
-            tool_output_budget_dropped_token_count: 0,
             purpose_aggregates,
             same_purpose_continuation_count: profile.counters.same_purpose_continuation_count,
             wait_generations_with_same_revision_count,
@@ -874,7 +869,6 @@ impl TurnTimingSnapshot {
             tool_output_recovery_retruncation_count: profile
                 .counters
                 .tool_output_recovery_retruncation_count,
-            tool_output_recursive_spill_count: RESERVED_TOOL_OUTPUT_RECURSIVE_SPILL_COUNT,
             attributable_recovery_generation_count: profile
                 .counters
                 .attributable_recovery_generation_count,
@@ -926,8 +920,6 @@ impl TurnTimingSnapshot {
             measurement_evidence,
             recovery_telemetry,
             performance_observations: Some(profile.measurements.performance.snapshot(&self.activity_timeline)),
-            // No checkout capture runs; the wire field stays for older records.
-            checkout_snapshot_sha256: None,
             schema_version: profile.schema_version,
             profile_valid,
             classification_complete: profile.classification_complete,
@@ -942,7 +934,6 @@ impl TurnTimingSnapshot {
             local,
             milestones,
             counters,
-            terminalization: None,
             model_requests,
             model_request_history_truncated: Some(profile.model_request_history_truncated),
             terminal_publication_duration_excluded: Some(true),
@@ -1169,7 +1160,6 @@ struct ModelAttemptUsage {
 impl ModelRequestTiming {
     fn protocol_model_request(
         &self,
-        cache_comparison_key: Option<&str>,
         saturation_count: &mut u32,
     ) -> TurnTimingModelRequest {
         let request = self;
@@ -1200,7 +1190,6 @@ impl ModelRequestTiming {
                 categories
             });
         TurnTimingModelRequest {
-            cache_comparison_key: cache_comparison_key.map(str::to_owned),
             logical_context_sha256: request.logical_context_sha256.clone(),
             stream_delivery_by_attempt: request.stream_delivery_by_attempt.clone(),
             response_queue_timing_by_attempt: request
@@ -4863,8 +4852,7 @@ impl TurnTimingState {
             state.current_request_dispatched_ids.clear();
             if state.model_requests.len() >= MAX_MODEL_REQUEST_TIMINGS {
                 let request = state.model_requests.remove(0);
-                let cache_comparison_key = state.measurements.performance.cache_comparison_key.as_deref();
-                let archived = detail_archive::ArchivedRequest::new(request, cache_comparison_key);
+                let archived = detail_archive::ArchivedRequest::new(request);
                 state.archive_model_record(&mut archive, || ArchiveEvent::ModelRequest { request: archived });
                 state.model_request_history_truncated = true;
                 state.counters.model_request_detail_eviction_count = state
@@ -5494,6 +5482,28 @@ impl TurnTimingState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .seen.contains(identity)
+    }
+
+    /// Dispatched attempts the provider never reported usage for, each with the
+    /// local prompt estimate of the request it carried and whether the provider
+    /// had acknowledged the response. Each is returned once.
+    pub fn take_unreported_model_attempts(&self) -> Vec<(String, String, Option<u64>, bool)> {
+        let state = self.state();
+        let mut receipts = self.model_usage_receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rows = Vec::new();
+        for request in &state.model_requests {
+            let Some(sampling) = request.sampling_request_id.as_ref() else { continue };
+            let estimate = request.request_token_categories.as_ref().map(|tokens| tokens.local_input_estimate);
+            for attempt in &request.dispatched_attempt_ids {
+                let identity = (sampling.clone(), attempt.clone());
+                if !receipts.seen.contains(&identity) && receipts.unreported.insert(identity) {
+                    let created = request.response_id_by_attempt.contains_key(attempt)
+                        || request.retry_source_response_created_ids.contains(attempt);
+                    rows.push((sampling.clone(), attempt.clone(), estimate, created));
+                }
+            }
+        }
+        rows
     }
 
     /// Last physical entry reported by the transport dispatch owner, not stream creation.

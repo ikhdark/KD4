@@ -2326,7 +2326,7 @@ fn websocket_error_detail(err: &ApiError) -> String {
             return format!("handshake transport error: {category} [redacted]");
         }
         ApiError::Api { status, .. } => return format!("handshake API error: {status} [redacted]"),
-        ApiError::Stream(_) => "stream",
+        ApiError::Stream(_) | ApiError::WebsocketStreamInterrupted(_) => "stream",
         ApiError::WebsocketConnect(_) => "connection",
         ApiError::ContextWindowExceeded => "context window exceeded",
         ApiError::QuotaExceeded => "quota exceeded",

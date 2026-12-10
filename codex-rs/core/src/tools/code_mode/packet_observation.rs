@@ -233,7 +233,7 @@ impl CodeModeService {
                 unsettled_nested_calls.push(entry);
             }
         }
-        let mut metrics = admission
+        let metrics = admission
             .cells
             .get_mut(cell_id)
             .map(|metrics| {
@@ -284,13 +284,15 @@ impl CodeModeService {
                     metrics.first_required_terminal = packet.first_required_terminal.clone();
                 }
                 packet
-            })
-            .unwrap_or_default();
+            });
+        let owner_observed = metrics.is_some();
+        let mut metrics = metrics.unwrap_or_default();
         metrics
             .nested_results
             .sort_unstable_by_key(|result| result.ordinal);
         nested_call_transitions.append(&mut metrics.settled_call_transitions);
         CodeModePacketReceipt {
+            owner_observed,
             command_states: metrics.command_states,
             post_tool_use_feedback: metrics.post_tool_use_feedback,
             nested_results: metrics.nested_results,

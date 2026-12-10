@@ -6,6 +6,8 @@ When authorized, delegate bounded outcomes using the advertised spawn entrypoint
 
 Apply the scope-based delegation policy before choosing how to divide the task. Required delegation (including an explicit user request) bypasses the cost test, not the other authority limits. For discretionary delegation, require enough independent overlap to repay startup, transfer and integration. Keep and advance independent root work before waiting. Keep short, blocking and tightly coupled work local. Split substantial work by mechanism and transferable complexity, not files or phases.
 
+For an independent review, give the agent the exact change or revision, review question, applicable requirements, and relevant evidence. Use the read-only `reviewer` role with an eligible sealed worker assignment and its required review relation. For root-owned changes or other work without an eligible sealed assignment, use an `explorer` with an empty write scope and mark the assignment as independent verification. Root evaluates the findings against the source and owns any follow-through.
+
 Consolidate equivalent work before spawning. Combine complementary questions requiring the same inspection, with separate answers and evidence. Keep different snapshots, owners or independent proofs separate. Make the scope, revision and required evidence explicit.
 
 For broad audits, reconcile relevant prior audits/fixes with current source. Use ordinary workers for discovery; do not repeat completed discovery or impose finding quotas. Reserve benchmark resources through the designated harness, separately from parallel investigation.

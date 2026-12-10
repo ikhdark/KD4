@@ -66,7 +66,11 @@ pub type SpawnedPty = SpawnedProcess;
 pub use pty::spawn_process as spawn_pty_process;
 
 #[cfg(windows)]
+pub use win::JobCustodyDiagnostic;
+#[cfg(windows)]
 pub use win::JobObject;
+#[cfg(windows)]
+pub use win::set_job_custody_sink;
 
 #[cfg(windows)]
 pub use win::PsuedoCon;

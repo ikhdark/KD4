@@ -46,16 +46,6 @@ executedValidationDurationNs: number,
  */
 readyStartupPrewarmCount: number,
 /**
- * Tool results the aggregate output budget dropped across every request
- * this turn actually sent. Preparing an unchanged projection again adds
- * nothing; only a dispatched request contributes.
- */
-toolOutputBudgetDropCount: number,
-/**
- * Tokens those dropped results would have occupied.
- */
-toolOutputBudgetDroppedTokenCount: number,
-/**
  * Bounded to the stable purpose enum's cardinality.
  */
 purposeAggregates?: Array<TurnTimingGenerationPurposeAggregate>, samePurposeContinuationCount: number,
@@ -81,7 +71,7 @@ progressAssessmentCount: number, batchingAdviceCount: number, waitAdviceCount: n
  * Recovery transactions performed inside code-mode cells, without a
  * separate provider tool-result generation.
  */
-toolOutputInCellRecoveryCallCount: number, toolOutputRecoveryRetruncationCount: number, toolOutputRecursiveSpillCount: number,
+toolOutputInCellRecoveryCallCount: number, toolOutputRecoveryRetruncationCount: number,
 /**
  * Tool-result generations immediately following an observed
  * direct `read_tool_output` recovery transaction. In-cell reads are

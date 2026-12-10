@@ -60,7 +60,9 @@ mod procthreadattr;
 mod psuedocon;
 
 pub use conpty::ConPtySystem;
+pub use job::JobCustodyDiagnostic;
 pub use job::JobObject;
+pub use job::set_job_custody_sink;
 pub use psuedocon::PsuedoCon;
 
 // These kernel32 declarations mirror winapi's optional threadpoolapiset

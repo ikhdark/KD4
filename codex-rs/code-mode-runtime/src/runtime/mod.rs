@@ -1262,6 +1262,13 @@ fn run_runtime<'s>(
         };
         let wait = suspended_at.map(|suspended_at| (suspended_at, Instant::now()));
         let mut settled_tool_call = None;
+        if let RuntimeCommand::ToolResponse { id, .. }
+        | RuntimeCommand::ToolError { id, .. }
+        | RuntimeCommand::ToolResponseAfterDeadline { id, .. } = &command
+            && let Some(state) = scope.get_slot_mut::<RuntimeState>()
+        {
+            state.causal.waking(Some(id));
+        }
         match command {
             RuntimeCommand::Terminate => break,
             RuntimeCommand::ToolResponse { id, result } => {
@@ -1345,19 +1352,21 @@ fn run_runtime<'s>(
         }
 
         scope.perform_microtask_checkpoint();
-        // Attribute the wake only if this command took the actual module
-        // promise out of Pending, even if notifications still need draining.
-        if let (Some((runtime_tool_call_id, outcome)), Some((suspended_at, resumed_at)), Some(root)) =
-            (settled_tool_call, wait, root)
+        if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
+            state.causal.waking(None);
+        }
+        // Every result delivered while the module promise was pending woke
+        // the suspended module, whether or not it also settled that promise.
+        if let (Some((runtime_tool_call_id, outcome)), Some((suspended_at, resumed_at))) =
+            (settled_tool_call, wait)
             && !module_loader::exit_requested(scope)
             && !scope.is_execution_terminating()
-            && root.state() != v8::PromiseState::Pending
         {
             tracing::debug!(
                 event.name = "codex.code_mode_nested_tool.runtime_parent_join",
                 runtime_tool_call_id = %runtime_tool_call_id,
                 outcome = ?outcome,
-                "nested tool settlement woke the pending module promise"
+                "nested tool settlement woke the pending module"
             );
             let _ = event_tx.send(RuntimeEvent::NestedParentJoined {
                 runtime_tool_call_id,

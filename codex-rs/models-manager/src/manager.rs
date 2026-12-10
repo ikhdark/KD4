@@ -181,6 +181,7 @@ fn replay_discovery_error(error: &CodexErr) -> Option<CodexErr> {
                 request_id: error.request_id.clone(),
                 idle_timeout: error.idle_timeout,
                 reconnectable_close: error.reconnectable_close,
+                connection_interrupted: error.connection_interrupted,
                 close_code: error.close_code,
             })
         }

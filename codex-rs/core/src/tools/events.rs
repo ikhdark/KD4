@@ -1012,6 +1012,7 @@ async fn emit_patch_end(
                     }),
                 )
                 .await;
+            ctx.session.note_steering(ctx.turn, "warning", "turn_diff_notice").await;
         }
         if let Some(unified_diff) = unified_diff {
             ctx.session

@@ -1,6 +1,5 @@
 use filedescriptor::OwnedHandle;
 use std::io;
-use std::io::Write as _;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::io::RawHandle;
@@ -40,13 +39,24 @@ enum JobState {
     Terminated,
 }
 
-struct JobCustodyDiagnostic {
-    elapsed_us: u128,
-    job: usize,
-    phase: &'static str,
-    flags: u32,
-    queried: i32,
-    active: u32,
+/// One Job Object custody phase, as handed to the process's record sink.
+pub struct JobCustodyDiagnostic {
+    pub elapsed_us: u128,
+    pub job: usize,
+    pub phase: &'static str,
+    pub flags: u32,
+    pub queried: i32,
+    pub active: u32,
+    /// Phases lost to a full queue since the previous delivered one.
+    pub dropped_before: u64,
+}
+
+static CUSTODY_SINK: OnceLock<fn(JobCustodyDiagnostic)> = OnceLock::new();
+
+/// Custody phases are recorded once the process owner installs where they go.
+/// The first installation stays.
+pub fn set_job_custody_sink(sink: fn(JobCustodyDiagnostic)) {
+    let _ = CUSTODY_SINK.set(sink);
 }
 
 impl JobCustodyDiagnostic {
@@ -62,18 +72,11 @@ impl JobCustodyDiagnostic {
             std::thread::Builder::new()
                 .name("codex-job-custody-diagnostics".into())
                 .spawn(move || {
-                    while let Ok(record) = receiver.recv() {
-                        let Self { elapsed_us, job, phase, flags, queried, active } = record;
-                        let mut stderr = io::stderr().lock();
-                        let dropped = DROPPED.swap(0, Ordering::Relaxed);
-                        if dropped != 0 {
-                            let _ = writeln!(stderr, "job_custody_diagnostic_drop count={dropped}");
+                    while let Ok(mut record) = receiver.recv() {
+                        record.dropped_before = DROPPED.swap(0, Ordering::Relaxed);
+                        if let Some(sink) = CUSTODY_SINK.get() {
+                            sink(record);
                         }
-                        let _ = writeln!(
-                            stderr,
-                            "job_custody observer_pid={} t_us={elapsed_us} job={job} phase={phase} flags={flags} query={queried} active={active}",
-                            std::process::id(),
-                        );
                     }
                 })
                 .ok()?;
@@ -88,9 +91,7 @@ impl JobCustodyDiagnostic {
 
 impl JobObject {
     fn custody_diagnostic(&self, phase: &'static str, flags: u32) -> Option<JobCustodyDiagnostic> {
-        if std::env::var("CODEX_SANDBOX_CUSTODY_DIAGNOSTICS").ok().as_deref() != Some("1") {
-            return None;
-        }
+        CUSTODY_SINK.get()?;
         // SAFETY: The accounting structure is valid when zeroed. This owner
         // retains both the job and the exact accounting output for the query.
         let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
@@ -111,6 +112,7 @@ impl JobObject {
             flags,
             queried,
             active: accounting.ActiveProcesses,
+            dropped_before: 0,
         })
     }
 

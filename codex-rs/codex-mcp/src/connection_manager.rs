@@ -450,11 +450,6 @@ struct CachedToolCatalog {
     tools: Arc<Vec<ToolInfo>>,
 }
 
-pub(crate) enum StatusCatalogRefreshError {
-    Disconnected,
-    Listing(McpServerCollectionError),
-}
-
 struct ShutdownCompletion(tokio::sync::watch::Sender<bool>);
 
 impl Drop for ShutdownCompletion {
@@ -824,8 +819,7 @@ impl McpConnectionManager {
                 continue;
             }
             let cancel_token = startup_cancellation_token.child_token();
-            // Ad hoc status clients are never catalog donors for a thread or
-            // another peer, even when an eligible status transport stays idle.
+            // Ad hoc status clients are never catalog donors for threads.
             let deferred_key = (discover_tools && !server.required && defer_optional_servers)
                 .then(|| deferred_catalog_key(
                     &server_name,
@@ -1226,94 +1220,6 @@ impl McpConnectionManager {
         self.elicitation_requests
             .resolve(server_name, id, response)
             .await
-    }
-
-    pub(crate) fn shares_status_client(&self, previous: &Self, server: &str) -> bool {
-        self.clients.get(server).zip(previous.clients.get(server)).is_some_and(
-            |(current, previous)| Arc::ptr_eq(&current.manager_owners, &previous.manager_owners),
-        )
-    }
-
-    pub(crate) async fn can_retain_status_client(&self, server: &str) -> bool {
-        let Some(owner) = self.clients.get(server) else {
-            return false;
-        };
-        let Ok(client) = owner.client().await else {
-            return false;
-        };
-        client.client.is_healthy().await
-            && client.current_catalog().is_some_and(|catalog| catalog.supports_status_session_reuse)
-    }
-
-    pub(crate) fn retain_status_client(&mut self, server: &str) {
-        self.clients.retain(|name, client| {
-            if name == server {
-                true
-            } else {
-                client.release_manager_without_shutdown();
-                false
-            }
-        });
-        self.server_definitions.retain(|name, _| name == server);
-        self.server_metadata.retain(|name, _| name == server);
-        self.required_servers.retain(|name| name == server);
-        *self.tool_catalog_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            None;
-    }
-
-    pub(crate) fn status_scope_matches(
-        &self,
-        name: &str,
-        config: &crate::McpConfig,
-        runtime: &McpRuntimeContext,
-    ) -> bool {
-        let scope = &self.client_reuse_context;
-        self.server_definitions.get(name).is_some_and(|definition| {
-            scope.runtime_context.is_compatible_with(runtime)
-                && scope.runtime_context.server_scope_matches(runtime, definition)
-                && scope.client_elicitation_capability == config.client_elicitation_capability
-                && self.prefix_mcp_tool_names == config.prefix_mcp_tool_names
-                && self.elicitation_requests.approval_policy.lock()
-                    .is_ok_and(|policy| *policy == config.approval_policy.value())
-        })
-    }
-
-    pub(crate) async fn refresh_status_tools(
-        &self,
-        server: &str,
-    ) -> Result<(), StatusCatalogRefreshError> {
-        let failure = || StatusCatalogRefreshError::Listing(McpServerCollectionError::new(
-            server.to_owned(),
-            "MCP tool discovery failed on the retained connection",
-        ));
-        let owner = self.clients.get(server).ok_or(StatusCatalogRefreshError::Disconnected)?;
-        let client = owner.client().await.map_err(|_| StatusCatalogRefreshError::Disconnected)?;
-        if !client.client.is_healthy().await {
-            return Err(StatusCatalogRefreshError::Disconnected);
-        }
-        tokio::time::timeout(client.tool_timeout, async {
-            let _publication = client.catalog_refresh_lock.lock().await;
-            let catalog = client.current_catalog().ok_or_else(failure)?;
-            let tools = if catalog.server_supports_tools_capability {
-                crate::rmcp_client::list_tools_for_status_client(server, &client, &catalog)
-                    .await
-                    .map_err(|error| if codex_rmcp_client::is_transport_failure(&error) {
-                        StatusCatalogRefreshError::Disconnected
-                    } else {
-                        failure()
-                    })?
-            } else {
-                Vec::new()
-            };
-            client
-                .commit_tools(tools, &self.tool_catalog_revision)
-                .map_err(|_| failure())
-        })
-        .await
-        .map_err(|_| StatusCatalogRefreshError::Listing(McpServerCollectionError::new(
-            server.to_owned(),
-            "MCP tool discovery timed out on the retained connection",
-        )))?
     }
 
     pub(crate) async fn wait_for_status_tool_catalog(

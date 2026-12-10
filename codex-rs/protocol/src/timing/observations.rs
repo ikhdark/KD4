@@ -366,7 +366,8 @@ fn selection() -> &'static JournalSelection {
     APP_SERVER_SELECTION.get().unwrap_or_else(|| legacy_selection())
 }
 
-fn journal_directory() -> Option<&'static Path> {
+/// Where this process keeps its observation journals, once one is selected.
+pub fn journal_directory() -> Option<&'static Path> {
     let selection = selection();
     let directory = selection.directory.as_deref().filter(|path| path.is_absolute())?;
     static HOME_DIRECTORY_READY: OnceLock<bool> = OnceLock::new();

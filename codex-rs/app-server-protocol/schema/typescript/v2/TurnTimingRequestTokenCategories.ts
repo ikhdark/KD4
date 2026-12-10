@@ -68,17 +68,4 @@ historyPrefixItemsReused?: number,
 /**
  * First input index whose digest differs from the preceding request's.
  */
-historyFirstDivergentIndex?: number,
-/**
- * Tool results the aggregate output budget dropped from the representation
- * this request actually sent.
- *
- * Attributed to one request and one representation: the budget runs over
- * several candidate projections, and summing them would count drops that
- * never reached the model.
- */
-toolOutputBudgetDropCount: number,
-/**
- * Tokens those dropped results would have occupied.
- */
-toolOutputBudgetDroppedTokenCount: number, };
+historyFirstDivergentIndex?: number, };

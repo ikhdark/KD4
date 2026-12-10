@@ -1746,17 +1746,12 @@ pub struct TurnTiming {
     #[ts(optional, type = "unknown")]
     pub recovery_telemetry: Option<serde_json::Value>,
     /// Same-clock native transport/connection observations and current-process
-    /// resource accounting. Missing endpoints remain unknown. Explicit runner
-    /// cohort labels do not independently certify matched workloads.
+    /// resource accounting. Missing endpoints remain unknown. The process turn
+    /// order under `execution` does not certify matched workloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<TurnTimingPerformanceObservationsSchema>")]
     #[ts(optional, type = "unknown")]
     pub performance_observations: Option<serde_json::Value>,
-    /// Content identity of tracked and non-ignored untracked files captured
-    /// before this turn's tools ran. Absent means capture was unavailable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub checkout_snapshot_sha256: Option<String>,
     pub schema_version: u16,
     pub profile_valid: bool,
     pub classification_complete: bool,
@@ -1776,11 +1771,6 @@ pub struct TurnTiming {
     pub local: TurnTimingLocal,
     pub milestones: TurnTimingMilestones,
     pub counters: TurnTimingCounters,
-    /// Legacy timings from the retired turn-finalization pipeline.
-    /// Absent or null means not measured; current runtimes omit this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub terminalization: Option<TurnTimingTerminalization>,
     /// Per-sampling-request milestones, ordered by request. Times are offsets
     /// from turn start and are diagnostic only; they are not additive buckets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2520,47 +2510,6 @@ pub struct TurnTimingToolCall {
     pub next_sample_block_reason: NextSampleBlockReason,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct TurnTimingTerminalization {
-    #[serde(default)]
-    pub final_mutation_to_seal_ns: u64,
-    pub validation_process_ns: u64,
-    #[serde(default)]
-    pub validation_aggregate_ns: u64,
-    #[serde(default)]
-    pub validation_launch_count: u32,
-    #[serde(default)]
-    pub validation_aggregate_count: u32,
-    #[serde(default)]
-    pub terminal_memo_hit_count: u32,
-    #[serde(default)]
-    pub diff_reuse_count: u32,
-    #[serde(default)]
-    pub diff_refresh_count: u32,
-    #[serde(default)]
-    pub preparation_ns: u64,
-    #[serde(default)]
-    pub hooks_quiescence_ns: u64,
-    #[serde(default)]
-    pub fence_ns: u64,
-    #[serde(default)]
-    pub freshness_ns: u64,
-    #[serde(default)]
-    pub gate_ns: u64,
-    #[serde(default)]
-    pub durable_commit_ns: u64,
-    #[serde(default)]
-    pub delivery_attempt_ns: u64,
-    #[serde(default)]
-    pub interaction_release_ns: u64,
-    #[serde(default)]
-    pub post_cleanup_ns: u64,
-    #[serde(default)]
-    pub unclassified_ns: u64,
-}
-
 /// Semantic basis used by request token-category accounting.
 ///
 /// Categories describe the complete logical prompt presented to the model.
@@ -2653,17 +2602,6 @@ pub struct TurnTimingRequestTokenCategories {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub history_first_divergent_index: Option<u32>,
-    /// Tool results the aggregate output budget dropped from the representation
-    /// this request actually sent.
-    ///
-    /// Attributed to one request and one representation: the budget runs over
-    /// several candidate projections, and summing them would count drops that
-    /// never reached the model.
-    #[serde(default)]
-    pub tool_output_budget_drop_count: u32,
-    /// Tokens those dropped results would have occupied.
-    #[serde(default)]
-    pub tool_output_budget_dropped_token_count: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -2680,10 +2618,6 @@ pub enum TurnTimingRequestDiagnosticsStatus {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct TurnTimingModelRequest {
-    /// Explicit controlled-run comparison key, not inferred from cache hits.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub cache_comparison_key: Option<String>,
     /// SHA256 of the full logical instructions/input/tools, before transport
     /// delta normalization, independently of optional heavy diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3476,14 +3410,6 @@ pub struct TurnTimingCounters {
     /// Ready startup prewarms observed by the first model request.
     #[serde(default)]
     pub ready_startup_prewarm_count: u32,
-    /// Tool results the aggregate output budget dropped across every request
-    /// this turn actually sent. Preparing an unchanged projection again adds
-    /// nothing; only a dispatched request contributes.
-    #[serde(default)]
-    pub tool_output_budget_drop_count: u32,
-    /// Tokens those dropped results would have occupied.
-    #[serde(default)]
-    pub tool_output_budget_dropped_token_count: u64,
     /// Bounded to the stable purpose enum's cardinality.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub purpose_aggregates: Vec<TurnTimingGenerationPurposeAggregate>,
@@ -3578,8 +3504,6 @@ pub struct TurnTimingCounters {
     pub tool_output_in_cell_recovery_call_count: u32,
     #[serde(default)]
     pub tool_output_recovery_retruncation_count: u32,
-    #[serde(default)]
-    pub tool_output_recursive_spill_count: u32,
     /// Tool-result generations immediately following an observed
     /// direct `read_tool_output` recovery transaction. In-cell reads are
     /// counted separately. This is independent of

@@ -1296,6 +1296,7 @@ name = "codex-code-mode"
 version = "0.0.0"
 dependencies = [
  "codex-code-mode-protocol",
+ "codex-protocol",
  "codex-utils-pty",
  "futures",
  "tokio",

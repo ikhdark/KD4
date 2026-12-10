@@ -110,9 +110,13 @@ pub(super) struct Capture {
     helpers: BTreeMap<String, Option<Vec<String>>>,
     helper_calls: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     helper_graphs: BTreeMap<String, GraphContext>,
+    waking: Option<String>,
 }
 
 impl Capture {
+    /// The nested result whose delivery is running the current reaction chain.
+    pub(super) fn waking(&mut self, id: Option<&str>) { self.waking = id.map(str::to_owned); }
+
     pub(super) fn helper(&mut self, id: String, context: Option<&str>) {
         if self.dropped { return; }
         if self.helpers.len() >= 1024 { self.dropped = true; return; }
@@ -466,7 +470,11 @@ pub(super) fn tool(
         row.tool = Some(id.to_owned());
         row.parent = None;
     }
-    if state.causal.dropped { None } else { predecessors }
+    let proven = if state.causal.dropped { None } else { predecessors };
+    // The microtask queue is empty between deliveries, so a dispatch made
+    // while one result is delivered ran in that result's reaction chain even
+    // when the promise shape is unproven.
+    proven.or_else(|| state.causal.waking.clone().filter(|waking| waking != id).map(|waking| vec![waking]))
 }
 
 pub(super) fn bind_helper(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<'_, v8::Value>, group: String) {

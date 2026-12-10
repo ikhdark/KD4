@@ -1928,6 +1928,7 @@ impl Session {
         if usage_changed {
             self.send_token_count_event(turn_context.as_ref()).await;
         }
+        self.record_unreported_model_usage(turn_context.as_ref()).await;
 
         // Accepted tool completions can still own context extraction and identity
         // preparation after the sampling worker stops. Let their ordered commits

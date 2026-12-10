@@ -162,6 +162,28 @@ impl Session {
             .mark_model_responses_accounted(count);
     }
 
+    /// Names every dispatched attempt that ended without a provider usage
+    /// receipt, with the local estimate of the prompt it sent. The provider
+    /// reports usage only when a response completes, so these are estimates.
+    pub(crate) async fn record_unreported_model_usage(&self, turn_context: &TurnContext) {
+        for (sampling_request_id, physical_attempt_id, local, response_created) in
+            turn_context.turn_timing_state.take_unreported_model_attempts()
+        {
+            let calibrated = match local {
+                Some(local) => Some(self.calibrated_prompt_tokens(turn_context, local as i64).await),
+                None => None,
+            };
+            self.record_diagnostic("unreported_model_usage", serde_json::json!({
+                "turn_id": turn_context.sub_id,
+                "sampling_request_id": sampling_request_id,
+                "physical_attempt_id": physical_attempt_id,
+                "response_created": response_created,
+                "local_input_estimate": local,
+                "calibrated_input_estimate": calibrated,
+            })).await;
+        }
+    }
+
     async fn record_token_usage_with_context(
         &self,
         turn_context: &TurnContext,

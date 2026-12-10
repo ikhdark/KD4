@@ -158,10 +158,17 @@ pub(super) async fn drain_in_flight_with_buffer(
     in_flight: &mut FuturesOrdered<BoxFuture<'static, InFlightToolResult>>,
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
-) -> CodexResult<(Option<RequiredToolTerminal>, Vec<BackgroundCommandCompletion>)> {
+    reconcile_interruption: bool,
+) -> CodexResult<(
+    Option<RequiredToolTerminal>,
+    Vec<BackgroundCommandCompletion>,
+    bool,
+)> {
     let mut first_error = None;
     let mut first_required_terminal = None;
     let mut background_completions = Vec::new();
+    // None means the interrupted generation has no committed tool completions.
+    let mut interruption_checkpoint = None;
     let mut active_without_pending_passes = 0_u8;
     loop {
         let pending_tool_count = completed.len().saturating_add(in_flight.len());
@@ -204,33 +211,36 @@ pub(super) async fn drain_in_flight_with_buffer(
                     completion.timing.snapshot(tokio::time::Instant::now()),
                 );
         }
-        let (response_input, required_terminal, completion_error, failure_detail, pending_continuation_ack) =
-            match stale_relay_error {
-                Some(err) => {
-                    let response_input = ToolCallRuntime::failure_response_for_message(
-                        &completion.call,
-                        err.to_string(),
-                    );
-                    (response_input, None, Some(err), None, None)
+        let (
+            response_input,
+            required_terminal,
+            completion_error,
+            failure_detail,
+            pending_continuation_ack,
+            settled_for_interruption,
+        ) = match stale_relay_error {
+            Some(err) => {
+                let response_input =
+                    ToolCallRuntime::failure_response_for_message(&completion.call, err.to_string());
+                (response_input, None, Some(err), None, None, false)
+            }
+            None => match completion.result {
+                Ok(completion) => (
+                    completion.response,
+                    completion.required_terminal,
+                    None,
+                    completion.failure_detail,
+                    completion.pending_continuation_ack,
+                    completion.settled_for_interruption,
+                ),
+                Err(err) => {
+                    error!(target: "codex_core::session::turn", "in-flight tool future failed during drain: {err}");
+                    let response_input =
+                        ToolCallRuntime::failure_response_for_message(&completion.call, err.to_string());
+                    (response_input, None, Some(err), None, None, false)
                 }
-                None => match completion.result {
-                    Ok(completion) => (
-                        completion.response,
-                        completion.required_terminal,
-                        None,
-                        completion.failure_detail,
-                        completion.pending_continuation_ack,
-                    ),
-                    Err(err) => {
-                        error!(target: "codex_core::session::turn", "in-flight tool future failed during drain: {err}");
-                        let response_input = ToolCallRuntime::failure_response_for_message(
-                            &completion.call,
-                            err.to_string(),
-                        );
-                        (response_input, None, Some(err), None, None)
-                    }
-                },
-            };
+            },
+        };
         let mut response_items = vec![response_input.into()];
         response_items.extend(failure_detail);
         // Event-driven completion delivery: after the generation's final result,
@@ -300,7 +310,16 @@ pub(super) async fn drain_in_flight_with_buffer(
             }
         };
         match commit_result {
-            Ok(receipts) => background_completions.extend(receipts),
+            Ok(receipts) => {
+                background_completions.extend(receipts);
+                if reconcile_interruption {
+                    interruption_checkpoint = Some(
+                        interruption_checkpoint.unwrap_or(true)
+                            && settled_for_interruption
+                            && required_terminal.is_none(),
+                    );
+                }
+            }
             Err(err) => {
                 let interrupt_terminal = sess
                     .active_turn
@@ -341,7 +360,14 @@ pub(super) async fn drain_in_flight_with_buffer(
             first_required_terminal = required_terminal;
         }
     }
-    first_error.map_or(Ok((first_required_terminal, background_completions)), Err)
+    first_error.map_or(
+        Ok((
+            first_required_terminal,
+            background_completions,
+            interruption_checkpoint.unwrap_or(false),
+        )),
+        Err,
+    )
 }
 
 pub(super) fn reconcile_turn_progress(

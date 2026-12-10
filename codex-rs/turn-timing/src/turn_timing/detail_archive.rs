@@ -218,12 +218,11 @@ pub(super) struct ArchivedPhysicalAttempt {
 #[derive(Debug)]
 pub(super) struct ArchivedRequest {
     request: ModelRequestTiming,
-    cache_comparison_key: Option<String>,
 }
 
 impl ArchivedRequest {
-    pub(super) fn new(request: ModelRequestTiming, cache_comparison_key: Option<&str>) -> Self {
-        Self { request, cache_comparison_key: cache_comparison_key.map(str::to_owned) }
+    pub(super) fn new(request: ModelRequestTiming) -> Self {
+        Self { request }
     }
 
     fn heap_bytes(&self) -> usize {
@@ -235,7 +234,6 @@ impl ArchivedRequest {
         });
         [
             size_of::<super::ModelRequestTimingFields>(),
-            string_bytes(&self.cache_comparison_key),
             string_bytes(&request.logical_context_sha256),
             string_bytes(&request.relevant_state_fingerprint),
             string_bytes(&request.failure_fingerprint),
@@ -266,7 +264,7 @@ impl Serialize for ArchivedRequest {
         // Use the canonical request projection on the blocking writer. Do not
         // clone/encode nested maps on the live path that evicts the row.
         let mut saturated_fields = 0;
-        let row = self.request.protocol_model_request(self.cache_comparison_key.as_deref(), &mut saturated_fields);
+        let row = self.request.protocol_model_request(&mut saturated_fields);
         #[derive(Serialize)]
         struct Record<'a> {
             timing: codex_protocol::protocol::TurnTimingModelRequest,

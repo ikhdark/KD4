@@ -819,9 +819,6 @@ impl ModelRequestMeasurements {
             history_first_divergent_index: self
                 .history_divergence
                 .map(|divergence| divergence.first_divergent_index),
-            // No aggregate tool-output budget runs; the fields stay for the wire schema.
-            tool_output_budget_drop_count: 0,
-            tool_output_budget_dropped_token_count: 0,
         }
     }
 

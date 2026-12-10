@@ -1089,7 +1089,6 @@ impl Config {
         }
 
         McpConfig {
-            codex_home: self.codex_home.to_path_buf(),
             approval_policy: self.permissions.approval_policy.clone(),
             prefix_mcp_tool_names: true,
             client_elicitation_capability: if self.features.enabled(Feature::AuthElicitation) {

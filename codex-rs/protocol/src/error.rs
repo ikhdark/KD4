@@ -226,6 +226,13 @@ impl CodexErr {
         }
     }
 
+    /// Whether the response endpoint observed a post-dispatch transport
+    /// interruption. Call on stream errors before unwrapping terminal accounting;
+    /// a provider terminal result never authorizes continuation or replay.
+    pub fn is_response_connection_interrupted(&self) -> bool {
+        matches!(self, Self::ResponseStreamFailed(error) if error.connection_interrupted)
+    }
+
     /// Call only after observing terminal accounting, before outcome dispatch.
     pub fn into_response_error(self) -> Self {
         match self {
@@ -458,6 +465,9 @@ pub struct ResponseStreamFailed {
     /// The close code invites another connection. This describes the socket,
     /// not whether the model request was accepted or is safe to repeat.
     pub reconnectable_close: bool,
+    /// Post-dispatch interruption identified by the response transport, not by
+    /// parsing an error message or inferring that replay is safe.
+    pub connection_interrupted: bool,
     /// RFC 6455 connection close code (1005 when the frame carried none).
     pub close_code: Option<u16>,
 }

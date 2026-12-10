@@ -108,6 +108,9 @@ pub(crate) fn is_orchestration_tool_name(tool_name: &ToolName) -> bool {
         && matches!(tool_name.name.as_str(), PUBLIC_TOOL_NAME | WAIT_TOOL_NAME)
 }
 
+/// Internal owner proof; never accepted from script output or model input.
+pub(crate) const INTERRUPTION_CHECKPOINT_SIGNAL: &str = "code_mode_interruption_checkpoint";
+
 #[derive(Clone)]
 pub(crate) struct ExecContext {
     pub(super) session: Arc<Session>,
@@ -258,6 +261,7 @@ struct CodeModeNestedResultEvidence {
 }
 
 struct CodeModePacketReceipt {
+    owner_observed: bool,
     command_states: Vec<JsonValue>,
     post_tool_use_feedback: Vec<FunctionCallOutputContentItem>,
     nested_results: Vec<CodeModeNestedResultEvidence>,

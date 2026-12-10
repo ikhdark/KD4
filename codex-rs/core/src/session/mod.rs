@@ -6988,6 +6988,34 @@ impl Session {
         }
     }
 
+    /// Append one machine-readable diagnostic row. Readers key on `kind`.
+    pub(crate) async fn record_diagnostic(&self, kind: &'static str, data: serde_json::Value) {
+        self.persist_rollout_items(&[RolloutItem::SessionDiagnostics(
+            codex_protocol::protocol::SessionDiagnosticsItem {
+                schema_version: 1,
+                thread_id: self.thread_id,
+                startup_id: Uuid::new_v4(),
+                first_observation_index: 0,
+                observations: vec![serde_json::json!({"kind": kind, "data": data})],
+                runtime_journal: None,
+            },
+        )]).await;
+    }
+
+    /// Names the harness-authored steering just recorded in this turn: the row
+    /// follows the `record` it names (`developer_message`, `error` or `warning`).
+    pub(crate) async fn note_steering(
+        &self,
+        turn_context: &TurnContext,
+        record: &'static str,
+        kind: &'static str,
+    ) {
+        turn_context.turn_timing_state.record_steering_notice(kind);
+        self.record_diagnostic("steering", serde_json::json!({
+            "turn_id": turn_context.sub_id, "record": record, "steering_kind": kind,
+        })).await;
+    }
+
     /// Append rollout items and wait for the configured persistence barrier. Unlike the
     /// best-effort event path, a failed writer must fail closed.
     pub(crate) async fn persist_rollout_items_durable(

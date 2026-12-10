@@ -2309,6 +2309,7 @@ impl ToolRegistry {
                 ).await;
                 return Err(error);
             }
+            invocation.session.note_steering(&invocation.step_context.turn, "developer_message", "retry_memory").await;
         }
 
         let invocation_for_tool = invocation.clone();

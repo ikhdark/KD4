@@ -65,6 +65,7 @@ use prepared_prompt::PreparedPromptAdmission;
 use prepared_prompt::choose_provider_read_prompt;
 use prepared_prompt::prepared_prompt_admission;
 use sampling_retry::SamplingAttemptProgress;
+use sampling_retry::StreamInterruptionRecovery;
 use sampling_retry::run_sampling_request;
 
 use std::collections::HashMap;
@@ -324,6 +325,7 @@ pub(crate) fn run_turn<'a>(
         let mut stop_hook_bookkeeping_revisions = 0_u64;
         let mut completion_evidence = None;
         let mut provider_overflow_recovery_attempted = false;
+        let mut stream_interruption_recovery = StreamInterruptionRecovery::default();
         // How the overflow arm last relieved the context, until a request
         // completes. A summary leaves no smaller history to summarize.
         let mut unsampled_overflow_relief: Option<ContextPressureRelief> = None;
@@ -622,6 +624,7 @@ pub(crate) fn run_turn<'a>(
                 emit_status_affecting_turn_error(
                     sess.as_ref(),
                     turn_context.as_ref(),
+                    "hook_stopped_turn",
                     "The UserPromptSubmit hook stopped the turn before a model response was produced.",
                 )
                 .await;
@@ -837,6 +840,7 @@ pub(crate) fn run_turn<'a>(
                     turn_context.as_ref(),
                     checkpoint_policy,
                     checkpoint_activity,
+                    embedded_policy_source.is_some(),
                 )
                 .await?;
 
@@ -952,6 +956,7 @@ pub(crate) fn run_turn<'a>(
                     generation_id.clone(),
                     request_signals.clone(),
                     &mut pending_continuation_cause,
+                    &mut stream_interruption_recovery,
                     cancellation_token.child_token(),
                 ))
                 .instrument(trace_span!("run_sampling_request",
@@ -1102,6 +1107,7 @@ pub(crate) fn run_turn<'a>(
                             }],
                         )
                         .await?;
+                        sess.note_steering(&turn_context, "developer_message", "terminal_feedback").await;
                     }
                     let output_revision = turn_execution
                         .baselines_with_tool_exposure_revision(
@@ -1569,6 +1575,7 @@ pub(crate) fn run_turn<'a>(
                                 phase: None,
                                 internal_chat_message_metadata_passthrough: None,
                             }]).await?;
+                            sess.note_steering(&turn_context, "developer_message", "final_answer_deferred").await;
                             output_state.invalidate_for_repair();
                             let _ = turn_context.extension_data
                                 .remove::<crate::stream_events_utils::DeferredFinalOutput>();
@@ -1594,7 +1601,7 @@ pub(crate) fn run_turn<'a>(
                                 settled_state.mutation_revision, None,
                             ));
                             emit_status_affecting_turn_error(
-                                sess.as_ref(), turn_context.as_ref(),
+                                sess.as_ref(), turn_context.as_ref(), "remains_incomplete",
                                 "Work remains incomplete: the existing validation launch has not delivered a terminal result. Resume it through its owner; do not relaunch it.",
                             ).await;
                             break 'sampling_loop;
@@ -1628,6 +1635,7 @@ pub(crate) fn run_turn<'a>(
                                             internal_chat_message_metadata_passthrough: None,
                                         }],
                                     ).await?;
+                                    sess.note_steering(&turn_context, "developer_message", "schema_repair").await;
                                     pending_generation_request = Some(GenerationRequestDisposition {
                                         purpose: Some(TurnTimingGenerationPurpose::Repair),
                                         relevant_state_fingerprint: turn_execution
@@ -1676,6 +1684,7 @@ pub(crate) fn run_turn<'a>(
                                         internal_chat_message_metadata_passthrough: None,
                                     }],
                                 ).await?;
+                                sess.note_steering(&turn_context, "developer_message", "missing_answer_repair").await;
                                 let fingerprint = turn_execution.baselines_with_tool_exposure_revision(
                                     repair_revision, settled_state.tool_exposure_revision,
                                 ).relevant_state_fingerprint();
@@ -1695,6 +1704,7 @@ pub(crate) fn run_turn<'a>(
                                 emit_status_affecting_turn_error(
                                     sess.as_ref(),
                                     turn_context.as_ref(),
+                                    "no_final_answer",
                                     "The model stopped without delivering a final answer after the bounded answer-repair attempt.",
                                 ).await;
                             }
@@ -1730,7 +1740,7 @@ pub(crate) fn run_turn<'a>(
                             assessment.verification_gaps.push(message.to_string());
                             completion_assessment = Some(assessment);
                             emit_status_affecting_turn_error(
-                                sess.as_ref(), turn_context.as_ref(), message,
+                                sess.as_ref(), turn_context.as_ref(), "stop_hook_failed", message,
                             ).await;
                             break 'sampling_loop;
                         }
@@ -1800,7 +1810,7 @@ pub(crate) fn run_turn<'a>(
                             );
                             if seen_stop_repairs.contains(&repair) {
                                 emit_status_affecting_turn_error(
-                                    sess.as_ref(), turn_context.as_ref(),
+                                    sess.as_ref(), turn_context.as_ref(), "stop_hook_repeated",
                                     "Stop hook repeated the same blocking feedback without changed state or evidence after a repair attempt.",
                                 ).await;
                                 return Ok(rejected_completion_result(defer_pending_input));
@@ -1819,6 +1829,7 @@ pub(crate) fn run_turn<'a>(
                                     hook_prompt_message,
                                 )
                                 .await?;
+                                sess.note_steering(&turn_context, "hook_prompt", "stop_hook").await;
                                 stop_hook_active = true;
                                 pending_generation_request = None;
                                 pending_continuation_cause = Some(ContinuationCause::StopHook);
@@ -1830,6 +1841,7 @@ pub(crate) fn run_turn<'a>(
                             emit_status_affecting_turn_error(
                                 sess.as_ref(),
                                 turn_context.as_ref(),
+                                "stop_hook_blocked",
                                 "Stop hook blocked completion; no actionable repair could be admitted.",
                             )
                             .await;
@@ -1876,6 +1888,7 @@ pub(crate) fn run_turn<'a>(
                             emit_status_affecting_turn_error(
                                 sess.as_ref(),
                                 turn_context.as_ref(),
+                                "stopped_incomplete",
                                 "Work stopped incomplete: retained native validation no longer matches the inputs after completion hooks. The hooks and validation were not replayed.",
                             ).await;
                             break 'sampling_loop;
@@ -1921,6 +1934,7 @@ pub(crate) fn run_turn<'a>(
                             emit_status_affecting_turn_error(
                                 sess.as_ref(),
                                 turn_context.as_ref(),
+                                "completion_hooks_changed_state",
                                 "Completion hooks changed the answer's task state. A current final answer is unavailable; effectful hooks were not replayed.",
                             ).await;
                             return Ok(rejected_completion_result(defer_pending_input));
@@ -1970,6 +1984,7 @@ pub(crate) fn run_turn<'a>(
                             }],
                         )
                         .await?;
+                        sess.note_steering(&turn_context, "developer_message", "delivery_held").await;
                     }
                     blocked_delivery = next_delivery_proof;
                     pending_continuation_cause = ordinary_continuation_cause(
@@ -2707,6 +2722,7 @@ async fn record_sampling_notices(
 pub(crate) async fn emit_status_affecting_turn_error(
     sess: &Session,
     turn_context: &TurnContext,
+    kind: &'static str,
     message: impl Into<String>,
 ) {
     let error = CodexErrorInfo::Other;
@@ -2720,6 +2736,7 @@ pub(crate) async fn emit_status_affecting_turn_error(
         }),
     )
     .await;
+    sess.note_steering(turn_context, "error", kind).await;
 }
 
 async fn report_logical_generation_budget_exhausted(
@@ -2733,6 +2750,7 @@ async fn report_logical_generation_budget_exhausted(
     emit_status_affecting_turn_error(
         sess,
         turn_context,
+        "terminal_response_used",
         "This turn already used its required terminal response. Work is suspended before all requested work completed. Send another message to resume.",
     )
     .await;
@@ -2812,6 +2830,13 @@ async fn record_convergence_decision(
             }],
         )
         .await?;
+        sess.note_steering(turn_context, "developer_message", match guard {
+            Some(ConvergenceGuardKind::ProgressAssessment) => "progress_assessment",
+            Some(ConvergenceGuardKind::BatchingAdvice) => "batching_advice",
+            Some(ConvergenceGuardKind::WaitAdvice) => "wait_advice",
+            None if proven_loop_activated => "loop_recovery",
+            None => "owner_notice",
+        }).await;
         turn_context
             .turn_timing_state
             .record_no_progress_directive();
@@ -2915,6 +2940,7 @@ async fn assess_completion_state(
         // verified task completion. Do not auto-loop on a genuine blocker.
         sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message }))
             .await;
+        sess.note_steering(turn_context, "warning", "unverified_completion_warning").await;
     }
     if !assessment.advisories.is_empty() {
         sess.send_event(
@@ -2924,6 +2950,7 @@ async fn assess_completion_state(
             }),
         )
         .await;
+        sess.note_steering(turn_context, "warning", "completion_advisory").await;
     }
     assessment
 }
@@ -3437,7 +3464,7 @@ struct UnsettledSamplingRequestResult {
 }
 
 impl UnsettledSamplingRequestResult {
-    fn steered(tool_result_continuation: bool) -> Self {
+    fn continuation(tool_result_continuation: bool) -> Self {
         Self {
             needs_follow_up: true,
             generation_cache_warm: false,
@@ -3581,6 +3608,7 @@ fn try_run_sampling_request<'a>(
     authoring_epoch: u64,
     cancellation_token: CancellationToken,
     accepted_tool_items: &'a mut HashMap<ResponseItemId, ResponseItem>,
+    allow_interruption_continuation: bool,
     attempt_progress: &'a mut SamplingAttemptProgress,
 ) -> impl std::future::Future<Output = CodexResult<SamplingRequestResult>> + 'a {
     Box::pin(async move {
@@ -4061,6 +4089,8 @@ fn try_run_sampling_request<'a>(
         };
         let mut stream_retry_source = client_session.take_stream_retry_source();
         let mut stream_failure_source = None;
+        let mut reconcile_interruption = false;
+        let mut interruption_tool_identities_known = true;
         drop(model_request_timing_guard);
         let attempt_identity = stream
             .as_ref()
@@ -4104,9 +4134,9 @@ fn try_run_sampling_request<'a>(
         let waiting_tool_cancellation_token = cancellation_token.child_token();
         let receiving_span = trace_span!("receiving_stream");
         let mut model_stream_processing_handoff: Option<TurnTimingGuard> = None;
-        let outcome: CodexResult<UnsettledSamplingRequestResult> = loop {
+        let mut outcome: CodexResult<UnsettledSamplingRequestResult> = loop {
             let Some(stream) = stream.as_mut() else {
-                break Ok(UnsettledSamplingRequestResult::steered(
+                break Ok(UnsettledSamplingRequestResult::continuation(
                     tool_result_continuation,
                 ));
             };
@@ -4134,7 +4164,7 @@ fn try_run_sampling_request<'a>(
                 biased;
                 _ = &mut steering => {
                     was_steered = true;
-                    break Ok(UnsettledSamplingRequestResult::steered(
+                    break Ok(UnsettledSamplingRequestResult::continuation(
                         tool_result_continuation,
                     ));
                 }
@@ -4171,6 +4201,12 @@ fn try_run_sampling_request<'a>(
                             break Err(accounting_error);
                         }
                     }
+                    // Decide from the original transport outcome, before losing the
+                    // distinction between a provider terminal and a connection loss.
+                    reconcile_interruption = allow_interruption_continuation
+                        && interruption_tool_identities_known
+                        && client_session.request_may_have_been_dispatched()
+                        && err.is_response_connection_interrupted();
                     stream_failure_source = stream_retry_source.take();
                     break Err(err.into_response_error());
                 }
@@ -4292,6 +4328,7 @@ fn try_run_sampling_request<'a>(
                         Err(err) => break Err(err),
                     };
                     if let Some(tool_future) = output_result.tool_future {
+                        interruption_tool_identities_known &= accepted_tool_candidate.is_some();
                         if let Some((id, item)) = accepted_tool_candidate {
                             accepted_tool_items.insert(id, item);
                         }
@@ -4652,10 +4689,12 @@ fn try_run_sampling_request<'a>(
             &mut in_flight,
             sess.clone(),
             turn_context.clone(),
+            reconcile_interruption,
         )
         .await;
         drop(tool_blocking_timing_guard);
-        let (required_tool_terminal, background_completions) = required_tool_terminal?;
+        let (required_tool_terminal, background_completions, settled_interruption_checkpoint) =
+            required_tool_terminal?;
 
         let terminal = {
             let active_turn = sess.active_turn.lock().await;
@@ -4704,6 +4743,47 @@ fn try_run_sampling_request<'a>(
             return Err(CodexErr::TurnAborted);
         }
 
+        if reconcile_interruption
+            && tool_result_continuation
+            && settled_interruption_checkpoint
+            && required_tool_terminal.is_none()
+            && turn_context.post_tool_stop_reason.get().is_none()
+        {
+            // The old consumer is gone; no more calls from that response can
+            // be admitted. Only continue after its complete tool prefix is saved.
+            let checkpoint = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                sess.flush_rollout_after_ordered_commits(turn_context.as_ref()),
+            )
+            .or_cancel(&cancellation_token)
+            .await
+            .map_err(|_| CodexErr::TurnAborted)?;
+            match checkpoint {
+                Ok(Ok(())) => {
+                    client_session.replace_websocket_for_recovery();
+                    tracing::info!(
+                        event.name = "codex.responses_interruption_continuation",
+                        turn_id = %turn_context.sub_id,
+                        "continuing from settled tool results without replaying the interrupted request"
+                    );
+                    attempt_progress.continued_after_interruption = true;
+                    // The provider did not complete this response. Don't treat its
+                    // streamed draft as a turn result or acknowledge consumption.
+                    final_message_candidate = None;
+                    should_emit_turn_diff = true;
+                    outcome = Ok(UnsettledSamplingRequestResult::continuation(true));
+                }
+                Ok(Err(error)) => tracing::warn!(
+                    turn_id = %turn_context.sub_id, %error,
+                    "interruption recovery could not persist the tool checkpoint"
+                ),
+                Err(_) => tracing::warn!(
+                    turn_id = %turn_context.sub_id,
+                    "interruption recovery timed out persisting the tool checkpoint"
+                ),
+            }
+        }
+
         let settled_state = {
             let tracker = turn_diff_tracker.lock().await;
             SamplingRequestSettledState {
@@ -4748,6 +4828,7 @@ fn try_run_sampling_request<'a>(
                     }),
                 )
                 .await;
+                sess.note_steering(&turn_context, "warning", "turn_diff_notice").await;
             }
             if let Some(unified_diff) = unified_diff {
                 let msg = EventMsg::TurnDiff(TurnDiffEvent { unified_diff });

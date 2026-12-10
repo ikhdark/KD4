@@ -569,7 +569,6 @@ impl MessageProcessor {
             Arc::clone(&thread_manager),
         );
         let mcp_processor = McpRequestProcessor::new(
-            auth_manager.clone(),
             Arc::clone(&thread_manager),
             config_manager.clone(),
         );
@@ -2086,7 +2085,7 @@ impl MessageProcessor {
                     }
                     ClientRequest::McpServerStatusList { params, .. } => {
                         self.mcp_processor
-                            .mcp_server_status_list(&request_id, params, rpc_gate.cancellation_token())
+                            .mcp_server_status_list(&request_id, params)
                             .await
                     }
                     ClientRequest::McpResourceRead { params, .. } => {

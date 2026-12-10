@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use codex_analytics::SkillInvocation;
 use codex_async_utils::OrCancelExt;
+use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
@@ -45,9 +46,19 @@ use super::tool_surface::built_tools;
 use super::tool_surface::finalized_router_matches_current_exposure;
 use super::try_run_sampling_request;
 
+/// One new logical generation from a confirmed tool checkpoint per turn.
+#[derive(Default)]
+pub(super) struct StreamInterruptionRecovery {
+    used: bool,
+    // Move the abandoned response's accepted identities into its successor.
+    // This is not a ledger keyed by arguments or by provider call ID alone.
+    accepted_tool_items: HashMap<ResponseItemId, ResponseItem>,
+}
+
 #[derive(Default)]
 pub(super) struct SamplingAttemptProgress {
     pub(super) accepted_output: bool,
+    pub(super) continued_after_interruption: bool,
     pub(super) retry_source: Option<codex_model_client::client_common::ResponseAttemptIdentity>,
 }
 
@@ -76,6 +87,7 @@ pub(super) fn run_sampling_request<'a>(
     generation_id: ModelGenerationId,
     request_signals: SamplingRequestSignalCollector,
     pending_continuation_cause: &'a mut Option<ContinuationCause>,
+    stream_interruption_recovery: &'a mut StreamInterruptionRecovery,
     cancellation_token: CancellationToken,
 ) -> impl std::future::Future<Output = CodexResult<(SamplingRequestResult, Arc<[ResponseItem]>)>> + 'a
 {
@@ -204,7 +216,8 @@ pub(super) fn run_sampling_request<'a>(
         let mut accepted_attempt_input = prepared_input.shared_items();
         // Keep provider item identities across physical attempts. Ordered
         // delivery and call ID remapping still belong to each response.
-        let mut accepted_tool_items = HashMap::new();
+        let mut accepted_tool_items =
+            std::mem::take(&mut stream_interruption_recovery.accepted_tool_items);
         // Set once a tool-free terminal request still produced a tool call.
         let mut provider_enforced_tool_ban = false;
         let prompt_construction_guard = turn_context
@@ -271,6 +284,7 @@ pub(super) fn run_sampling_request<'a>(
                 step_context.user_intent_epoch,
                 cancellation_token.child_token(),
                 &mut accepted_tool_items,
+                !stream_interruption_recovery.used && !terminal_completion_only,
                 &mut attempt_progress,
             ))
             .instrument(trace_span!(target: "codex_core::session::turn", "try_run_sampling_request",
@@ -298,6 +312,10 @@ pub(super) fn run_sampling_request<'a>(
                 .await;
             let err = match attempt_result {
                 Ok(output) => {
+                    if attempt_progress.continued_after_interruption {
+                        stream_interruption_recovery.used = true;
+                        stream_interruption_recovery.accepted_tool_items = accepted_tool_items;
+                    }
                     return Ok((output, accepted_attempt_input));
                 }
                 Err(err) if turn_context.post_tool_stop_reason.get().is_some() => {

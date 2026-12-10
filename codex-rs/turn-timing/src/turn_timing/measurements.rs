@@ -35,6 +35,7 @@ pub(super) struct Capture {
     nested_cell_parents: BTreeMap<String, ToolExecutionId>,
     nested_parent_joins: BTreeMap<String, Value>,
     actual_nested_parent_joins: u64,
+    steering_notices: BTreeMap<&'static str, u32>,
     tool_relay_deliveries: BTreeMap<String, u64>,
     tool_handler_lifecycle_omissions: BTreeMap<String, u32>,
     causal_agents: Vec<Value>,
@@ -500,13 +501,14 @@ impl Capture {
             "nestedParentJoins":{"schemaVersion":1,
                 "complete":self.nested_parent_joins.len() as u64 == self.actual_nested_parent_joins,
                 "actualCount":self.actual_nested_parent_joins,
-                "rows":self.nested_parent_joins.iter().map(|(cell, row)| {
+                "rows":self.nested_parent_joins.values().map(|row| {
                     let mut row = row.clone();
-                    if let Some(parent) = self.nested_cell_parents.get(cell) {
+                    if let Some(parent) = row["cellId"].as_str().and_then(|id| self.nested_cell_parents.get(id)) {
                         row["parentExecutionId"] = json!(parent.0);
                     }
                     row
                 }).collect::<Vec<_>>()},
+            "steeringNotices":{"byKind":self.steering_notices},
             "toolRelayDeliveries":{"basis":"relay_delivery_turn_monotonic_ns",
                 "byExecutionId":self.tool_relay_deliveries},
             "toolHandlerLifecycleOmissions":{"byExecutionId": self.tool_handler_lifecycle_omissions},
@@ -650,8 +652,16 @@ impl TurnTimingState {
         }
     }
 
-    /// Recorded only when a host callback wakes the pending in-process
-    /// module and settles its top-level Promise in that microtask checkpoint.
+    /// Harness-authored steering delivered this turn, counted per kind.
+    pub fn record_steering_notice(&self, kind: &'static str) {
+        let mut state = self.state();
+        if state.completed_snapshot.is_some() { return; }
+        let count = state.measurements.steering_notices.entry(kind).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    /// Recorded when a nested result is delivered to the suspended in-process
+    /// module: one row per result, with the span the module waited for it.
     pub fn record_nested_parent_join(
         &self,
         cell: &str,
@@ -684,11 +694,12 @@ impl TurnTimingState {
         let capture = &mut state.measurements;
         capture.enabled = true;
         capture.actual_nested_parent_joins = capture.actual_nested_parent_joins.saturating_add(1);
-        if capture.nested_parent_joins.len() >= LIMIT || capture.nested_parent_joins.contains_key(cell) {
+        let key = format!("{cell}:{runtime_call}");
+        if capture.nested_parent_joins.len() >= LIMIT || capture.nested_parent_joins.contains_key(&key) {
             return;
         }
-        capture.nested_parent_joins.insert(cell.to_owned(), json!({
-            "basis":"runtime_top_level_promise_settled",
+        capture.nested_parent_joins.insert(key, json!({
+            "basis":"runtime_resumed_by_nested_result",
             "cellId":cell, "runtimeCallId":runtime_call,
             "suspendedAtNs":start, "resumedAtNs":end,
         }));

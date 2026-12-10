@@ -13,10 +13,6 @@ import type { TurnTimingRequestTokenCategories } from "./TurnTimingRequestTokenC
 
 export type TurnTimingModelRequest = {
 /**
- * Explicit controlled-run comparison key, not inferred from cache hits.
- */
-cacheComparisonKey?: string,
-/**
  * SHA256 of the full logical instructions/input/tools, before transport
  * delta normalization, independently of optional heavy diagnostics.
  */

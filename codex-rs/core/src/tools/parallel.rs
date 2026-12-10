@@ -59,6 +59,8 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ToolLifecycleBoundary;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnTimingToolCallSource;
+use codex_protocol::tool_failure::ToolEffectsState;
+use codex_protocol::tool_failure::ToolExecutionState;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputOutcomeContext;
 use codex_tools::ToolOutputSkipDisposition;
@@ -81,6 +83,8 @@ pub(crate) struct ToolCallCompletion {
     pub(crate) response: ResponseInputItem,
     pub(crate) required_terminal: Option<RequiredToolTerminal>,
     pub(crate) failure_detail: Option<ResponseItem>,
+    /// This dispatch owns a settled result that can be relayed after a stream interruption.
+    pub(crate) settled_for_interruption: bool,
     pub(crate) pending_continuation_ack: Option<crate::tools::code_mode::PendingContinuationAcknowledgment>,
 }
 
@@ -90,8 +94,39 @@ impl ToolCallCompletion {
             response,
             required_terminal: None,
             failure_detail: None,
+            settled_for_interruption: false,
             pending_continuation_ack: None,
         }
+    }
+}
+
+/// Use registry-owned settlement for this exact invocation, never the model-facing
+/// response or a synthetic cancellation. A successful carrier is only the cell
+/// observer's outcome; it does not attest to every nested execution or effect.
+fn settles_interrupted_tool_call(
+    call: &ToolCall,
+    settlement: Option<&ToolDispatchSettlement>,
+    outcome: ToolOutputOutcome,
+    nested_effects_settled: bool,
+) -> bool {
+    if outcome == ToolOutputOutcome::Yielded || !nested_effects_settled {
+        return false;
+    }
+    let Some(settlement) = settlement.filter(|settlement| {
+        settlement.operation_history(&call.call_id).is_some()
+    }) else {
+        return false;
+    };
+    match settlement.failure() {
+        Some(failure) => {
+            failure.live_operations.is_empty()
+                && matches!(
+                    (failure.execution_state, failure.effects),
+                    (ToolExecutionState::NotStarted, ToolEffectsState::None)
+                        | (ToolExecutionState::Completed, ToolEffectsState::None | ToolEffectsState::Reported)
+                )
+        }
+        None => outcome == ToolOutputOutcome::Success,
     }
 }
 
@@ -2037,6 +2072,7 @@ impl ToolCallRuntime {
                     }
                     return Ok(ToolCallCompletion {
                         failure_detail: None,
+                        settled_for_interruption: false,
                         pending_continuation_ack: None,
                         // The owner revision proves this retry is redundant;
                         // it cannot terminate the caller or its other work.
@@ -2208,6 +2244,24 @@ impl ToolCallRuntime {
                     let failure_detail = response.result.model_delivery_unavailable().then(|| {
                         crate::tools::registry::model_delivery_unavailable_receipt(&error_call.call_id)
                     });
+                    let handler_started = dispatch_state.handler_started();
+                    let result_settlement = dispatch_state.result_settlement();
+                    let settled_for_interruption = handler_started
+                        && required_terminal.is_none()
+                        && failure_detail.is_none()
+                        && signal.as_ref().is_none_or(|signal| {
+                            signal.get("post_tool_context_error").is_none()
+                                && signal.get("required_accounting_error").is_none()
+                        })
+                        && settles_interrupted_tool_call(
+                            &error_call,
+                            result_settlement,
+                            outcome_context.outcome,
+                            !crate::tools::code_mode::is_orchestration_tool_name(&owner_tool_name)
+                                || signal.as_ref().is_some_and(|signal| {
+                                    signal[crate::tools::code_mode::INTERRUPTION_CHECKPOINT_SIGNAL] == true
+                                }),
+                        );
                     response.reconcile_settled_history_candidate(&self.session).await;
                     let producer_response = (signal_collector.is_some()
                         && signal_ordinal.is_some()
@@ -2264,7 +2318,7 @@ impl ToolCallRuntime {
                             )
                         };
 
-                    let workspace_evidence_deferred = dispatch_state.handler_started() && if passive_poll {
+                    let workspace_evidence_deferred = handler_started && if passive_poll {
                         Self::register_passive_poll_evidence(
                             &self.session, &self.step_context.turn, &response, workspace_revision_before,
                         ).await
@@ -2296,13 +2350,14 @@ impl ToolCallRuntime {
                             signal,
                             producer_response.as_ref().unwrap_or(&response),
                             canonical_artifact_required,
-                            dispatch_state.result_settlement(),
+                            result_settlement,
                         );
                     }
                     Ok(ToolCallCompletion {
                         response,
                         failure_detail,
                         required_terminal,
+                        settled_for_interruption,
                         pending_continuation_ack,
                     })
                 }
@@ -2316,6 +2371,16 @@ impl ToolCallRuntime {
                 }
                 Err(other) => {
                     let terminal_cause = required_tool_error_terminal_cause(&other);
+                    let handler_started = dispatch_state.handler_started();
+                    let error_settlement = dispatch_state.error_settlement();
+                    let settled_for_interruption = handler_started
+                        && terminal_cause.is_none()
+                        && settles_interrupted_tool_call(
+                            &error_call,
+                            error_settlement,
+                            ToolOutputOutcome::Failure,
+                            !crate::tools::code_mode::is_orchestration_tool_name(&owner_tool_name),
+                        );
                     let mutation_advanced = if let Some(before) = mutation_revision_before {
                         crate::tools::tool_dispatch_trace::observe_resource_wait(
                             "resource:diff_tracker",
@@ -2330,7 +2395,7 @@ impl ToolCallRuntime {
                             ordinal,
                             &owner_failure.model_message(),
                             terminal_cause.is_some(),
-                            dispatch_state.error_settlement(),
+                            error_settlement,
                             Some(&owner_failure),
                         );
                     }
@@ -2338,7 +2403,7 @@ impl ToolCallRuntime {
                     let terminal_reason = other.failure().message;
                     let response = Self::failure_response(error_call.clone(), other);
                     let evidence_capture_started = Instant::now();
-                    let workspace_evidence_deferred = dispatch_state.handler_started() && if passive_poll {
+                    let workspace_evidence_deferred = handler_started && if passive_poll {
                         Self::register_passive_poll_evidence(
                             &self.session, &self.step_context.turn, &response, workspace_revision_before,
                         ).await
@@ -2359,6 +2424,7 @@ impl ToolCallRuntime {
                     Ok(ToolCallCompletion {
                         response,
                         failure_detail,
+                        settled_for_interruption,
                         pending_continuation_ack: None,
                         required_terminal: terminal_cause.map(|cause| RequiredToolTerminal {
                             call_id: error_call.call_id,

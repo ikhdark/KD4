@@ -168,7 +168,6 @@ pub(crate) struct ManagedClient {
     tool_catalog_refresh: Sender<()>,
     live_deferred_catalog: Option<Arc<LiveDeferredCatalog>>,
     catalog_refresh_cancel: CancellationToken,
-    pub(crate) catalog_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) tool_filter: ToolFilter,
     pub(crate) tool_timeout: Duration,
 }
@@ -187,7 +186,6 @@ pub(crate) struct NegotiatedCatalog {
     pub(crate) server_supports_sandbox_state_meta_capability: bool,
     pub(crate) server_supports_resources_capability: bool,
     pub(crate) server_supports_tools_capability: bool,
-    pub(crate) supports_status_session_reuse: bool,
 }
 
 impl NegotiatedCatalog {
@@ -210,7 +208,6 @@ impl NegotiatedCatalog {
                 .server_supports_sandbox_state_meta_capability,
             server_supports_resources_capability: self.server_supports_resources_capability,
             server_supports_tools_capability: self.server_supports_tools_capability,
-            supports_status_session_reuse: self.supports_status_session_reuse,
         }
     }
 
@@ -266,23 +263,6 @@ impl ManagedClient {
     pub(crate) fn current_catalog(&self) -> Option<Arc<NegotiatedCatalog>> {
         (!self.catalog_refresh_cancel.is_cancelled()).then(|| self.catalog.load_full())
     }
-
-    pub(crate) fn commit_tools(
-        &self,
-        tools: Vec<ToolInfo>,
-        revision: &AtomicU64,
-    ) -> Result<()> {
-        if self.catalog_refresh_cancel.is_cancelled() {
-            return Err(anyhow!("MCP client shut down during tool discovery"));
-        }
-        // The refresh lock serializes per-connection discovery/publication.
-        let previous = self.catalog.load_full();
-        if !equivalent_tool_list(&previous.tools, &tools) {
-            self.catalog.store(Arc::new(previous.with_replaced_tools(tools)));
-            revision.fetch_add(1, Ordering::AcqRel);
-        }
-        Ok(())
-    }
 }
 
 // Tool schemas are server-controlled. Local references are supported, but
@@ -312,13 +292,6 @@ fn negotiated_catalog(
     tools: Vec<ToolInfo>,
 ) -> NegotiatedCatalog {
     NegotiatedCatalog {
-        // A backend declaring this contract promises that fresh status listings
-        // on its live transport do not depend on startup-only credentials or
-        // privileges. Require an explicit server declaration.
-        supports_status_session_reuse: result.capabilities.experimental.as_ref()
-            .and_then(|values| values.get("io.kdr.statusSessionReuse"))
-            .and_then(|capability| capability.get("version"))
-            .and_then(serde_json::Value::as_u64) == Some(1),
         server_supports_sandbox_state_meta_capability: result
             .capabilities
             .experimental
@@ -748,25 +721,6 @@ struct ToolDiscoveryTimeout {
     budget: Duration,
 }
 
-#[instrument(level = "trace", skip_all, fields(server_name = %name))]
-pub(crate) async fn list_tools_for_status_client(
-    name: &str,
-    client: &ManagedClient,
-    catalog: &NegotiatedCatalog,
-) -> Result<Vec<ToolInfo>> {
-    let mut remaining = client.tool_timeout;
-    let tools = list_tools_for_session_uncached(
-        name,
-        "status",
-        &client.client,
-        client.tool_timeout,
-        &mut remaining,
-        catalog.server_instructions.as_deref(),
-    )
-    .await?;
-    Ok(filter_tools(tools, &client.tool_filter))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn list_tools_for_session_uncached(
     server_name: &str,
@@ -965,7 +919,6 @@ fn spawn_tool_catalog_refresh_worker(
     tool_filter: ToolFilter,
     catalog: Arc<ArcSwap<NegotiatedCatalog>>,
     tool_catalog_revision: Arc<AtomicU64>,
-    catalog_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     catalog_refresh_cancel: CancellationToken,
     notifications: Receiver<()>,
     live_deferred_catalog: Option<Weak<LiveDeferredCatalog>>,
@@ -974,7 +927,6 @@ fn spawn_tool_catalog_refresh_worker(
         run_tool_catalog_refresh_worker(&server_name, notifications, || async {
             let client = client.upgrade()?;
             let refresh: Result<()> = async {
-                let _catalog_refresh = catalog_refresh_lock.lock().await;
                 let deferred_refresh = live_deferred_catalog
                     .as_ref()
                     .and_then(Weak::upgrade)
@@ -1238,7 +1190,6 @@ async fn start_server_task(
             refreshed_revision: AtomicU64::new(deferred_revision),
         })
     });
-    let catalog_refresh_lock = Arc::new(tokio::sync::Mutex::new(()));
     {
         spawn_tool_catalog_refresh_worker(
             server_name.clone(),
@@ -1247,7 +1198,6 @@ async fn start_server_task(
             tool_filter.clone(),
             Arc::clone(&catalog),
             tool_catalog_revision,
-            Arc::clone(&catalog_refresh_lock),
             catalog_refresh_cancel.clone(),
             tool_list_changed_rx,
             live_deferred_catalog.as_ref().map(Arc::downgrade),
@@ -1260,7 +1210,6 @@ async fn start_server_task(
         tool_catalog_refresh,
         live_deferred_catalog,
         catalog_refresh_cancel,
-        catalog_refresh_lock,
         tool_timeout,
         tool_filter,
     };
