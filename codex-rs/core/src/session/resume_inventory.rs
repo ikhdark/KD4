@@ -466,6 +466,19 @@ impl Session {
             }
         }
 
+        // The visit reads the whole rollout whichever handles it keeps, and each
+        // handle's rows are selected independently. Keep the handles the cached
+        // projection already answers, within the same bound, so alternating
+        // lookups of different retired handles stop evicting each other.
+        let widened_handles = source.as_ref().and_then(|_| {
+            let cache = self.durable_process_cache.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retained = &cache.as_ref()?.handles;
+            let union = terminal_handles.union(retained).copied().collect::<ProcessHandles>();
+            (union.len() > terminal_handles.len() && union.len() <= MAX_CACHED_HANDLES)
+                .then_some(union)
+        });
+        let terminal_handles = widened_handles.as_ref().unwrap_or(terminal_handles);
         let mut history_records = BTreeMap::new();
         let observe = |index, item| {
             observe_command_record(index, &item, &mut history_records, Some(terminal_handles));

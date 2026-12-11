@@ -1733,23 +1733,35 @@ fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map<String, Va
     let plain = serde_json::json!({"output": stdout}).to_string();
     let mut plain_tokens = None;
     let mut best = None;
-    for candidate in [
-        Some(runs),
-        compact_stdout_line_paths(stdout),
-        compact_stdout_search_hits(stdout),
-        compact_stdout_git_rows(stdout, GitStdoutLayout::ShortStatus),
-        compact_stdout_git_rows(stdout, GitStdoutLayout::NameStatus),
-        compact_stdout_git_rows(stdout, GitStdoutLayout::Numstat),
-    ].into_iter().flatten()
-    {
+    // Every layout but line runs starts from the same regular-line split, so
+    // it is made once. Layouts are built in the same preference order, each
+    // only when its turn comes, so a rejected one is dropped before the next.
+    let regular = stdout_regular_lines(stdout);
+    let regular = regular.as_ref().map(|(ending, lines)| (*ending, lines.as_slice()));
+    let candidates = std::iter::once_with(|| Some(runs))
+        .chain(std::iter::once_with(|| {
+            regular.and_then(|(ending, lines)| compact_stdout_line_paths(ending, lines))
+        }))
+        .chain(std::iter::once_with(|| {
+            regular.and_then(|(ending, lines)| compact_stdout_search_hits(ending, lines))
+        }))
+        .chain(
+            [GitStdoutLayout::ShortStatus, GitStdoutLayout::NameStatus, GitStdoutLayout::Numstat]
+                .into_iter()
+                .map(|layout| {
+                    regular.and_then(|(ending, lines)| compact_stdout_git_rows(ending, lines, layout))
+                }),
+        );
+    for candidate in candidates.flatten() {
         let mut candidate = candidate;
         candidate["raw_output_artifact_id"] = Value::from(artifact_id);
-        let bytes = candidate.to_string().len();
+        let serialized = candidate.to_string();
+        let bytes = serialized.len();
         if bytes * 4 > plain.len() * 3 {
             continue;
         }
         use codex_utils_output_truncation::model_token_count;
-        let tokens = model_token_count(&candidate.to_string());
+        let tokens = model_token_count(&serialized);
         let plain_tokens = *plain_tokens.get_or_insert_with(|| model_token_count(&plain));
         if tokens.saturating_add(8) <= plain_tokens
             && best.as_ref().is_none_or(|(previous, _)| (tokens, bytes) < *previous)
@@ -1780,8 +1792,7 @@ fn stdout_regular_lines(stdout: &str) -> Option<(&'static str, Vec<&str>)> {
 
 // The string is kept verbatim in native data. This merely factors a common
 // directory prefix out of a complete, newline-delimited path listing.
-fn compact_stdout_line_paths(stdout: &str) -> Option<Value> {
-    let (ending, lines) = stdout_regular_lines(stdout)?;
+fn compact_stdout_line_paths(ending: &'static str, lines: &[&str]) -> Option<Value> {
     fn parts(line: &str) -> Option<(&str, &str)> {
         let at = line.rfind(['/', '\\'])?;
         let (dir, name) = line.split_at(at + 1);
@@ -1795,7 +1806,7 @@ fn compact_stdout_line_paths(stdout: &str) -> Option<Value> {
     let mut parents = Vec::new();
     let mut dictionary = std::collections::HashMap::new();
     let mut entries = Vec::with_capacity(lines.len());
-    for line in lines {
+    for &line in lines {
         let (parent, name) = parts(line)?;
         let index = *dictionary.entry(parent).or_insert_with(|| {
             let index = parents.len();
@@ -1812,12 +1823,11 @@ fn compact_stdout_line_paths(stdout: &str) -> Option<Value> {
 
 // Match only complete path:decimal:text rows. Keep every delimiter, the
 // exact decimal spelling, line order and text after the second colon.
-fn compact_stdout_search_hits(stdout: &str) -> Option<Value> {
-    let (ending, lines) = stdout_regular_lines(stdout)?;
+fn compact_stdout_search_hits(ending: &'static str, lines: &[&str]) -> Option<Value> {
     let mut paths = Vec::new();
     let mut dictionary = std::collections::HashMap::new();
     let mut rows = Vec::with_capacity(lines.len());
-    for line in lines {
+    for &line in lines {
         // A leading Windows drive colon cannot delimit a line number.
         let offset = if line.as_bytes().get(1) == Some(&b':') { 2 } else { 0 };
         let separator = offset + line[offset..].find(':')?;
@@ -1892,8 +1902,11 @@ impl GitStdoutLayout {
     }
 }
 
-fn compact_stdout_git_rows(stdout: &str, layout: GitStdoutLayout) -> Option<Value> {
-    let (ending, lines) = stdout_regular_lines(stdout)?;
+fn compact_stdout_git_rows(
+    ending: &'static str,
+    lines: &[&str],
+    layout: GitStdoutLayout,
+) -> Option<Value> {
     fn intern<'a>(
         key: &'a str,
         lookup: &mut std::collections::HashMap<&'a str, usize>,
@@ -1908,7 +1921,7 @@ fn compact_stdout_git_rows(stdout: &str, layout: GitStdoutLayout) -> Option<Valu
     let (mut prefix_indices, mut dir_indices) = (std::collections::HashMap::new(), std::collections::HashMap::new());
     let (mut prefixes, mut directories) = (Vec::new(), Vec::new());
     let mut rows = Vec::with_capacity(lines.len());
-    for line in lines {
+    for &line in lines {
         let (prefix, path) = layout.columns(line)?;
         let name_start = path.rfind(['/', '\\']).map_or(0, |offset| offset + 1);
         let (directory, basename) = path.split_at(name_start);
@@ -1980,13 +1993,17 @@ fn boxed_value_kind_callback(
     retval.set_int32(kind);
 }
 
+// Every one-use isolate compiles the projector. Later isolates take the first
+// one's compilation from the bootstrap scripts' process-wide code cache.
+static PROJECTOR_SCRIPT: super::globals::BootstrapScript =
+    super::globals::BootstrapScript::new(PROJECTOR, "output projector");
+
 pub(super) fn prepare(
     scope: &mut v8::PinScope<'_, '_>,
 ) -> Result<v8::Global<v8::Function>, String> {
-    let source = v8::String::new(scope, PROJECTOR)
-        .ok_or_else(|| "failed to allocate output projector".to_string())?;
-    let factory = v8::Script::compile(scope, source, None)
-        .and_then(|script| script.run(scope))
+    let factory = PROJECTOR_SCRIPT
+        .prepare(scope)?
+        .run(scope)
         .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok())
         .ok_or_else(|| "failed to install output projector".to_string())?;
     let is_proxy = v8::Function::new(scope, is_proxy_callback)

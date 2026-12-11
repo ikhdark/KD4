@@ -22,6 +22,9 @@ use std::collections::HashSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+const ATTEMPT_READS_IN_FLIGHT: usize = 8;
+const ATTEMPT_READS_BUFFERED: usize = 64;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CompletionMode {
@@ -119,19 +122,40 @@ impl AgentControl {
                     })
                     .map(|(index, binding)| (index, binding.assignment_id, binding.attempt_id))
                     .collect::<Vec<_>>();
-                let reads = futures::stream::iter(reads)
-                    .map(|(index, assignment, attempt)| {
+                // A finished read behind a slower earlier target is parked in
+                // `arrived` instead of holding one of the read slots, so later
+                // reads keep starting. Parked plus running reads stay bounded,
+                // and results still leave strictly in target order.
+                let mut reads = reads.into_iter().enumerate();
+                let mut in_flight = futures::stream::FuturesUnordered::new();
+                let mut arrived = std::collections::BTreeMap::new();
+                let mut next = 0_usize;
+                loop {
+                    while in_flight.len() < ATTEMPT_READS_IN_FLIGHT
+                        && in_flight.len() + arrived.len() < ATTEMPT_READS_BUFFERED
+                    {
+                        let Some((position, (index, assignment, attempt))) = reads.next() else {
+                            break;
+                        };
                         let store = &store;
-                        async move {
-                            store
+                        in_flight.push(async move {
+                            let read = store
                                 .get_agent_attempt(assignment, attempt)
                                 .await
-                                .map(|(attempt, receipt)| (index, attempt, receipt))
-                        }
-                    })
-                    .buffered(8);
-                tokio::pin!(reads);
-                while let Some(read) = reads.next().await {
+                                .map(|(attempt, receipt)| (index, attempt, receipt));
+                            (position, read)
+                        });
+                    }
+                    let Some(read) = arrived.remove(&next) else {
+                        // Reads start in order, so with nothing running the
+                        // next position has no parked successor either.
+                        let Some((position, read)) = in_flight.next().await else {
+                            break;
+                        };
+                        arrived.insert(position, read);
+                        continue;
+                    };
+                    next += 1;
                     let (index, attempt, receipt) = read?;
                     let binding = &result.pending[index];
                     let join_state = match attempt.state {

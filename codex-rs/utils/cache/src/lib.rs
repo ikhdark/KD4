@@ -95,6 +95,27 @@ where
         Some(callback(&mut guard))
     }
 
+    /// Like [`Self::with_mut`], but a contended lock is retried for a short,
+    /// bounded number of thread yields before giving up. For callers whose
+    /// fallback costs far more than waiting out a holder that only reads or
+    /// inserts an entry. Returns `None` if the lock stayed contended.
+    pub fn with_mut_after_contention<R>(
+        &self,
+        callback: impl FnOnce(&mut LruCache<K, V>) -> R,
+    ) -> Option<R> {
+        const CONTENDED_ATTEMPTS: usize = 128;
+        let mut guard = self.try_lock();
+        for _ in 0..CONTENDED_ATTEMPTS {
+            if guard.is_some() {
+                break;
+            }
+            std::thread::yield_now();
+            guard = self.try_lock();
+        }
+        let mut guard = guard?;
+        Some(callback(&mut guard))
+    }
+
     /// Provides direct, nonblocking access to the cache guard.
     /// Keep the guard in synchronous code and release it before awaiting.
     pub fn try_lock(&self) -> Option<MutexGuard<'_, LruCache<K, V>>> {

@@ -17,6 +17,21 @@ function makeSourceRetrieval(search) {
         byId.has(id) ? [{ path: file.path, line: line.line, literal: byId.get(id), occurrences }] : [])));
   }
 
+  // When rg finished the scope with no read error or unrepresentable output,
+  // only a per-file line cap can hide an exact hit behind related ones. Files
+  // under the cap already hold every exact line; name the capped ones so the
+  // exact-only pass reads just those. Any other shape keeps the whole scope.
+  function cappedFiles(result) {
+    const coverage = result.coverage;
+    if (coverage?.result_limit_hit !== true || coverage.read_errors?.present !== false ||
+        coverage.reasons?.length !== 1 || coverage.reasons[0] !== "line_limit" ||
+        !Number.isSafeInteger(coverage.observed?.files_searched)) return null;
+    const paths = result.files.filter(file => file.capped === true).map(file => file.path);
+    return paths.length >= 1 && paths.length <= 32 && paths.every(path =>
+      typeof path === "string" && path.trim() && path !== "-" && !path.includes("\0"))
+      ? paths : null;
+  }
+
   return async function retrieve_source({ exact, related = [], relax = false }, options = {}) {
     if (!options || typeof options !== "object" || Array.isArray(options) ||
         Object.keys(options).some(key => !allowedOptions.has(key))) {
@@ -49,10 +64,27 @@ function makeSourceRetrieval(search) {
     // If traversal finished and only a read error remains, narrowing the
     // literals cannot recover the failed path. Keep the original partial hits.
     const skipFallback = failedScope && (relax || combined.coverage.scope_exhausted === true);
-    const exactFallback = relatedPatterns.length && !combined.search_complete && !skipFallback
-      ? await search(exactPatterns, searchOptions) : null;
+    const needExact = relatedPatterns.length > 0 && !combined.search_complete && !skipFallback;
+    const capped = needExact ? cappedFiles(combined) : null;
+    let narrowed = null;
+    if (capped) {
+      try {
+        const receipt = await search(exactPatterns, { ...searchOptions, path: capped });
+        // rg searches a named file whatever the globs and ignore rules say. Its
+        // own count must still show every capped file was read before those
+        // files' exact coverage replaces the whole-scope pass.
+        if (receipt.coverage?.observed?.files_searched === capped.length) narrowed = receipt;
+      } catch {
+        // The whole-scope pass below runs as before and reports what failed.
+      }
+    }
+    const exactFallback = needExact ? narrowed ?? await search(exactPatterns, searchOptions) : null;
     const exactReceipt = exactFallback ?? combined;
-    const exactMatches = hits(exactReceipt, exactPatterns);
+    const exactMatches = narrowed
+      ? [...hits({ files: combined.files.filter(file => file.capped !== true) }, exactPatterns),
+        ...hits(narrowed, exactPatterns)]
+        .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+      : hits(exactReceipt, exactPatterns);
     const relatedMatches = hits(combined, relatedPatterns);
     const selection = !relax ? "mixed" : exactMatches.length ? "exact" :
       !exactReceipt.search_complete ? "incomplete" : relatedMatches.length ? "relaxed" :
@@ -60,6 +92,9 @@ function makeSourceRetrieval(search) {
     return {
       combined,
       exact_fallback: exactFallback,
+      // That receipt then covers the capped files only; exact_matches joins it
+      // with the uncapped files' exact lines from the combined receipt.
+      ...(narrowed ? { exact_fallback_scope: "capped_files" } : {}),
       exact_matches: exactMatches,
       exact_complete: exactReceipt.search_complete === true,
       related_matches: !relax || selection === "relaxed" ? relatedMatches : [],

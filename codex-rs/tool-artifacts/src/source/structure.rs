@@ -27,6 +27,42 @@ static PARSED_SOURCES: std::sync::LazyLock<std::sync::Mutex<std::collections::Ve
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
 const PARSED_SOURCE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
+// The newest error-free tree for a path, with the exact text it was parsed
+// from, so a later version of that file reparses only what changed. Derived
+// syntax like the items above: it authenticates nothing, and what can be
+// reused is decided from the retained text, never from the path.
+struct RetainedTree {
+    path: String,
+    source: std::sync::Arc<str>,
+    tree: tree_sitter::Tree,
+}
+
+static RETAINED_TREES: std::sync::LazyLock<std::sync::Mutex<std::collections::VecDeque<RetainedTree>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+// Bounds the retained text, which bounds the trees. Counting the vendored
+// parser's allocations over this repository's Rust, Python and JavaScript, a
+// tree takes 23 to 27 bytes per byte of text (39 for the worst file), so
+// this holds about 20 MiB, on the order of the item cache above.
+const RETAINED_TREE_SOURCE_BYTES: usize = 768 * 1024;
+const RETAINED_TREE_LIMIT: usize = 8;
+
+fn retain_tree(path: &str, source: &str, tree: tree_sitter::Tree) {
+    let entry = RetainedTree { path: path.into(), source: source.into(), tree };
+    // Declared before the guard: displaced trees free their nodes unlocked.
+    let mut displaced = Vec::new();
+    let mut retained = RETAINED_TREES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(index) = retained.iter().position(|other| other.path == entry.path) {
+        displaced.extend(retained.remove(index));
+    }
+    while retained.len() >= RETAINED_TREE_LIMIT || retained.iter().map(|other| other.source.len())
+        .sum::<usize>().saturating_add(entry.source.len()) > RETAINED_TREE_SOURCE_BYTES
+    {
+        let Some(oldest) = retained.pop_front() else { break };
+        displaced.push(oldest);
+    }
+    retained.push_back(entry);
+}
+
 
 fn parsed_source(path: &str, source: &str, sha256: &str, deadline: Instant) -> Option<(std::sync::Arc<[CodeItem]>, bool)> {
     if let Some(items) = PARSED_SOURCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -37,9 +73,16 @@ fn parsed_source(path: &str, source: &str, sha256: &str, deadline: Instant) -> O
     }
     // Parsing and allocation never hold the cache lock. Concurrent cold misses
     // may parse twice rather than serialize unrelated readers behind a parser.
-    let (items, complete) = code_sections::parse_with_completeness(
+    // An earlier version of this path seeds the parse. The copies taken under
+    // the lock share the retained text and tree nodes.
+    let basis = RETAINED_TREES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter().find(|entry| entry.path == path)
+        .map(|entry| (entry.source.clone(), entry.tree.clone()));
+    let (items, complete, tree) = code_sections::parse_with_basis(
         path, source, sha256, deadline,
+        basis.as_ref().map(|(source, tree)| (&**source, tree)),
     )?;
+    drop(basis);
     if Instant::now() >= deadline {
         return None;
     }
@@ -63,6 +106,11 @@ fn parsed_source(path: &str, source: &str, sha256: &str, deadline: Instant) -> O
             { cache.pop_front(); }
             cache.push_back(ParsedSource { path: path.into(), sha256: sha256.into(), items: items.clone(), bytes });
         }
+    }
+    // By the same rule a recovered tree never seeds a later parse. One file
+    // takes at most half of the retained text.
+    if complete && source.len() <= RETAINED_TREE_SOURCE_BYTES / 2 {
+        retain_tree(path, source, tree);
     }
     Some((items, complete))
 }
@@ -106,7 +154,7 @@ impl<'de> Deserialize<'de> for FileSelector {
             Some("symbol" | "enclosing") => structure.to_string(),
             Some("bytes" | "lines" | "tail" | "section" | "json_pointer" | "structured" | "search") => exact.to_string(),
             Some(other) => format!(
-                "unsupported read_file selector kind `{}`; use one of {FILE_SELECTOR_KINDS} ({{\"kind\":\"section\",\"id\":\"outline\"}} lists Rust/Python items or Markdown headings)",
+                "unsupported read_file selector kind `{}`; use one of {FILE_SELECTOR_KINDS} ({{\"kind\":\"section\",\"id\":\"outline\"}} lists Rust/Python/JavaScript items or Markdown headings)",
                 other.chars().take(64).collect::<String>()
             ),
             None => {
@@ -286,7 +334,7 @@ fn display_symbol(name: &str) -> String {
 
 fn ambiguous_symbol(name: &str) -> ReadToolOutputError {
     ReadToolOutputError::InvalidRange(format!(
-        "symbol {} is ambiguous; use a qualified name such as Type::method or <Type as Trait>::method (Python: Class.method), or enclosing with a known line",
+        "symbol {} is ambiguous; use a qualified name such as Type::method or <Type as Trait>::method (Python/JavaScript: Class.method), or enclosing with a known line",
         display_symbol(name),
     ))
 }
@@ -298,7 +346,7 @@ fn within_deadline(items: &[CodeItem], deadline: Instant) -> impl Iterator<Item 
     }).map(|(_, item)| item)
 }
 
-const PARSE_LIMIT_MESSAGE: &str = "symbol, enclosing and enclosing search require .rs or .py; sections also support .md and .markdown. Parsing and selection must finish within the time limit; use lines or ordinary search otherwise";
+const PARSE_LIMIT_MESSAGE: &str = "symbol, enclosing and enclosing search require .rs, .py or JavaScript (.js, .mjs, .cjs, .jsx); sections also support .md and .markdown. Parsing and selection must finish within the time limit; use lines or ordinary search otherwise";
 
 pub fn resolve_batch(
     path: &str,

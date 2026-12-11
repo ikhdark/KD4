@@ -62,6 +62,17 @@ pub(super) const THREAD_UNLOADING_DELAY: Duration = Duration::from_secs(5 * 60);
 pub(super) const THREAD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_INACTIVE_THREADS: usize = 8;
 
+pub(super) fn thread_closing_error(thread_id: ThreadId) -> JSONRPCErrorError {
+    JSONRPCErrorError {
+        // Desktop retries transient unloads using this message; keep every
+        // admission stage on the same wire contract.
+        data: Some(serde_json::json!({"reason": "threadClosing"})),
+        ..invalid_request(format!(
+            "thread {thread_id} is closing; retry thread/resume after the thread is closed"
+        ))
+    }
+}
+
 async fn release_turn_start_for_event(
     thread_state_manager: &ThreadStateManager,
     thread_id: ThreadId,
@@ -609,9 +620,7 @@ pub(super) async fn ensure_conversation_listener_for_instance(
             return Ok(EnsureConversationListenerResult::ConnectionClosed);
         }
         ThreadConnectionAdmission::ThreadClosing => {
-            return Err(invalid_request(format!(
-                "thread {conversation_id} is closing; retry after the thread is closed"
-            )));
+            return Err(thread_closing_error(conversation_id));
         }
     };
     // The private history index needs input provenance even for clients that
@@ -759,9 +768,7 @@ pub(super) async fn ensure_listener_task_running(
     )
     .await
     else {
-        return Err(invalid_request(format!(
-            "thread {conversation_id} is closing; retry after the thread is closed"
-        )));
+        return Err(thread_closing_error(conversation_id));
     };
     {
         let thread_state = thread_state.lock().await;
@@ -843,6 +850,16 @@ pub(super) async fn ensure_listener_task_running(
                                 listener_command_rx.close();
                                 if !shutdown_observed {
                                     tracing::warn!("thread.next_event() failed with: {err}");
+                                    // Distinguish a stalled live consumer from agent death:
+                                    // the unload below leaves resume to the durable history.
+                                    if let Some(reason) = conversation.delivery_incomplete_reason() {
+                                        tracing::warn!(
+                                            event.name = "codex.event_channel.delivery_incomplete",
+                                            thread_id = %conversation_id,
+                                            reason,
+                                            "thread event stream closed after incomplete live delivery; completed work remains in durable history"
+                                        );
+                                    }
                                     for connection_id in thread_state_manager.subscribed_connection_ids(conversation_id).await {
                                         outgoing_for_task.fail_connection_delivery(connection_id).await;
                                     }
@@ -1620,9 +1637,9 @@ pub(super) async fn handle_pending_thread_resume_request(
                     .await?
                 {
                     ThreadConnectionAdmission::Admitted(publish) => Ok(Some(publish)),
-                    ThreadConnectionAdmission::ThreadClosing => Err(invalid_request(format!(
-                        "thread {conversation_id} is closing; retry thread/resume after the thread is closed"
-                    ))),
+                    ThreadConnectionAdmission::ThreadClosing => {
+                        Err(thread_closing_error(conversation_id))
+                    }
                     ThreadConnectionAdmission::ConnectionClosed => {
                         tracing::debug!(
                             thread_id = %conversation_id,

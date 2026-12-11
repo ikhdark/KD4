@@ -2224,6 +2224,8 @@ impl LockedRolloutFile {
         JsonlWriter {
             path: self.path,
             file: tokio::fs::File::from_std(self.file),
+            settled_end: None,
+            synced_end: None,
             _payload_sync_owner: self.payload_sync_owner,
             _append_lock: Arc::new(self.append_lock),
             _payload_retention: Arc::new(self.payload_retention),
@@ -2402,8 +2404,8 @@ impl RolloutWriterState {
         };
         self.flush().await?;
         crate::payload_artifact::sync_payload_artifacts(&self.rollout_path).await?;
-        if let Some(writer) = self.writer.as_ref() {
-            writer.file.sync_data().await?;
+        if let Some(writer) = self.writer.as_mut() {
+            writer.sync_data_unless_covered().await?;
             if self.namespace_sync_pending {
                 let path = self.rollout_path.clone();
                 tokio::task::spawn_blocking(move || sync_rollout_namespace(&path))
@@ -2531,6 +2533,8 @@ impl RolloutWriterState {
             JsonlWriter {
                 path: self.rollout_path.clone(),
                 file: tokio::fs::File::from_std(file),
+                settled_end: None,
+                synced_end: None,
                 _payload_sync_owner: Arc::clone(&self.payload_sync_owner),
                 _append_lock: Arc::clone(append_lock),
                 _payload_retention: Arc::clone(payload_retention),
@@ -3489,6 +3493,13 @@ fn sync_rollout_namespace(path: &Path) -> std::io::Result<()> {
 struct JsonlWriter {
     path: PathBuf,
     file: tokio::fs::File,
+    /// End of this handle's last successful append. It was established under
+    /// the rollout write lock, so no other append was in flight and no rollback
+    /// can cut below it. Every append attempt clears it first.
+    settled_end: Option<u64>,
+    /// `settled_end` as covered by the last successful `sync_data` on this
+    /// handle, with no append attempted through it since.
+    synced_end: Option<u64>,
     _payload_sync_owner: Arc<crate::payload_artifact::PayloadSyncOwner>,
     _append_lock: Arc<compression::RolloutAppendLock>,
     _payload_retention: Arc<std::fs::File>,
@@ -3828,10 +3839,15 @@ impl JsonlWriter {
     }
 
     async fn write_transaction(&mut self, bytes: &[u8], append_start: u64) -> std::io::Result<u64> {
+        // Every append attempt voids the sync frontier, including one that
+        // fails, is cancelled, or is only established by recovery.
+        self.settled_end = None;
+        self.synced_end = None;
         let committed_end = append_start.checked_add(bytes.len() as u64)
             .ok_or_else(|| IoError::other("rollout append offset overflow"))?;
         let write_result = self.write_line_bytes(bytes).await;
         let Err(append_error) = write_result else {
+            self.settled_end = Some(committed_end);
             return Ok(committed_end);
         };
 
@@ -3844,6 +3860,31 @@ impl JsonlWriter {
                 recovery_error,
             })),
         }
+    }
+
+    /// Durable barrier for this data handle. `sync_data` is skipped only when
+    /// the file is exactly as long as the settled end the last successful sync
+    /// covered and nothing was appended through this handle since. Any other
+    /// owner's append changes the length, and no rollback reaches below a
+    /// settled end, so equal length means the synced bytes are the whole file.
+    /// A new handle starts without a frontier.
+    async fn sync_data_unless_covered(&mut self) -> std::io::Result<()> {
+        // An unreadable length proves nothing; sync as before.
+        let len = self.file.metadata().await.ok().map(|metadata| metadata.len());
+        if len.is_some() && self.synced_end == len {
+            return Ok(());
+        }
+        // A failed or cancelled sync must leave no frontier behind.
+        self.synced_end = None;
+        self.file.sync_data().await?;
+        // Only a file that ended exactly at the settled end earns a frontier.
+        // A shorter file was cut by something outside the append protocol. A
+        // longer one holds another owner's bytes; if that append is rolled
+        // back to this end, the next barrier must still sync the truncation.
+        self.synced_end = self
+            .settled_end
+            .filter(|settled_end| len == Some(*settled_end));
+        Ok(())
     }
 
     async fn write_line_bytes(&mut self, line: &[u8]) -> std::io::Result<()> {

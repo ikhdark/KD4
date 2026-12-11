@@ -39,9 +39,11 @@ authored or run. Nothing was installed or published; PATH was not changed.
 KDR's path-specific implementation discovery returned `uncovered` (exit 3,
 zero admitted procedures). Source inspection found a staged Cargo verifier
 under development in KDR, but no live entrypoint for it in the catalog.
-Behavioral verification needs an admitted KDR workload bound to the binary,
-with the actual Cargo operation and a preserved valid path; an executable
-identity check does not cover failure, restart, concurrency or consumers.
+That historical attempt did not verify behavior. For any still-open finding,
+use the narrowest permitted real Cargo operation bound to the built binary
+and cover the affected valid path. If no existing workflow covers it, use a
+disposable non-test workload in `.local/scratch/`. An executable identity
+check does not cover failure, restart, concurrency or consumers.
 
 The native completion ledger also reported a discontinuity between managed
 PowerShell patch receipts: the builder received a concurrent, complementary

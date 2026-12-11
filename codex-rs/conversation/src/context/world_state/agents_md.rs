@@ -27,6 +27,36 @@ const UPDATE_IDENTITY: &str = "(diff identity: base ";
 /// A changed body is sent as a line diff only when the diff is at most this
 /// large and at most half the size of the body.
 const MAX_UPDATE_BYTES: usize = 4 * 1024;
+/// Past this the diff is coarser but still exact.
+const DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Why a changed body is delivered complete instead of as a line diff.
+/// Attribution for diagnostics only; it never takes part in the choice.
+#[derive(Clone, Copy)]
+struct FullBodyFallback {
+    reason: &'static str,
+    /// How long the diff ran, when one was computed. The diff library does not
+    /// report a coarsened result, so reaching `DIFF_DEADLINE` here is the only
+    /// evidence that the deadline shaped a diff refused for its size.
+    diff_elapsed: Option<std::time::Duration>,
+}
+
+impl FullBodyFallback {
+    const fn before_diff(reason: &'static str) -> Self {
+        Self {
+            reason,
+            diff_elapsed: None,
+        }
+    }
+}
+
+/// Why the compact prompt format could not carry a computed diff.
+enum LineDiffRefusal {
+    Size,
+    /// A CR line ending, or a changed line without its terminator.
+    LineTerminators,
+    Empty,
+}
 
 /// The AGENTS.md instructions currently visible to the model.
 #[derive(Clone, Debug)]
@@ -205,30 +235,47 @@ impl AgentsMdState {
 
     /// A body change within one verified scope as a bounded line diff from the
     /// accepted body, so a mid-turn edit does not append another complete copy.
-    /// `None` selects the complete replacement: unverified, recovered or legacy
+    /// An error selects the complete replacement: unverified, recovered or legacy
     /// state, a changed scope, or a diff that is large or not much smaller than
-    /// the body.
+    /// the body. It names which of those applied.
     fn render_update(
         &self,
         previous: &AgentsMdSnapshot,
         current: &AgentsMdSnapshot,
         remaining_diff_bytes: usize,
-    ) -> Option<Box<dyn ContextualUserFragment>> {
+    ) -> Result<Box<dyn ContextualUserFragment>, FullBodyFallback> {
         if previous.freshness != AgentsMdFreshness::Refreshed
             || current.freshness != AgentsMdFreshness::Refreshed
-            || previous.has_retained_contributions()
+        {
+            return Err(FullBodyFallback::before_diff("freshness"));
+        }
+        if previous.has_retained_contributions()
             || current.has_retained_contributions()
             || self.instructions_are_recovered_aggregate
-            || previous.directory != current.directory
         {
-            return None;
+            return Err(FullBodyFallback::before_diff("retained_contributions"));
         }
-        let (old, new) = (instruction_body(previous)?, instruction_body(current)?);
-        let limit = MAX_UPDATE_BYTES
-            .min(UserInstructions::escaped_text_len(new) / 2)
-            .min(remaining_diff_bytes);
+        if previous.directory != current.directory {
+            return Err(FullBodyFallback::before_diff("scope_changed"));
+        }
+        let (Some(old), Some(new)) = (instruction_body(previous), instruction_body(current))
+        else {
+            return Err(FullBodyFallback::before_diff("body_added_or_removed"));
+        };
+        let half_body = UserInstructions::escaped_text_len(new) / 2;
+        let limit = MAX_UPDATE_BYTES.min(half_body).min(remaining_diff_bytes);
+        // The bound that produced `limit`, named for a size refusal below.
+        let size = FullBodyFallback::before_diff(
+            if remaining_diff_bytes < MAX_UPDATE_BYTES.min(half_body) {
+                "cumulative_allowance"
+            } else if half_body < MAX_UPDATE_BYTES {
+                "half_body"
+            } else {
+                "max_update_bytes"
+            },
+        );
         if old.len().abs_diff(new.len()) > limit {
-            return None;
+            return Err(size);
         }
         const INTRO: &str = "AGENTS.md changed. Apply this line diff to the most recent complete AGENTS.md instructions";
         const GUIDANCE: &str = " above, after any earlier diffs to them: \"-\" lines no longer apply, \"+\" lines now apply, and all other lines are unchanged.\n";
@@ -236,16 +283,32 @@ impl AgentsMdState {
         let fixed = UPDATE_OPEN.len() + UPDATE_CLOSE.len() + 2 // wrapper newlines
             + INTRO.len() + GUIDANCE.len() + 1 // newline before the identity
             + UPDATE_IDENTITY.len() + 2 * DIGEST_BYTES + ", result ".len() + ")".len();
-        let mut allowance = limit.checked_sub(fixed)?;
+        let mut allowance = limit.checked_sub(fixed).ok_or(size)?;
         let scope = match current.directory.as_deref() {
             Some(directory) => {
-                allowance = allowance.checked_sub(" for ".len())?;
-                allowance = allowance.checked_sub(escaped_update_len(directory, allowance)?)?;
+                allowance = allowance.checked_sub(" for ".len()).ok_or(size)?;
+                allowance = allowance
+                    .checked_sub(escaped_update_len(directory, allowance).ok_or(size)?)
+                    .ok_or(size)?;
                 format!(" for {directory}")
             }
             None => String::new(),
         };
-        let diff = line_diff(old, new, allowance)?;
+        let mut diff_elapsed = std::time::Duration::ZERO;
+        let after_diff = |reason, diff_elapsed| FullBodyFallback {
+            reason,
+            diff_elapsed: Some(diff_elapsed),
+        };
+        let diff = line_diff(old, new, allowance, &mut diff_elapsed).map_err(|refusal| {
+            after_diff(
+                match refusal {
+                    LineDiffRefusal::Size => size.reason,
+                    LineDiffRefusal::LineTerminators => "line_terminators",
+                    LineDiffRefusal::Empty => "empty_diff",
+                },
+                diff_elapsed,
+            )
+        })?;
         let update = InternalModelContextFragment::new(
             InternalContextSource::from_static(UPDATE_SOURCE),
             format!(
@@ -254,8 +317,11 @@ impl AgentsMdState {
                 state_digest(current.directory.as_deref(), new),
             ),
         );
-        (update.render().len() <= limit)
-            .then(|| Box::new(update) as Box<dyn ContextualUserFragment>)
+        if update.render().len() <= limit {
+            Ok(Box::new(update) as Box<dyn ContextualUserFragment>)
+        } else {
+            Err(after_diff(size.reason, diff_elapsed))
+        }
     }
 }
 
@@ -451,12 +517,22 @@ impl AgentsMdState {
             ));
         }
 
-        if let PreviousSectionState::Known(previous) = previous
-            && let Some(remaining_diff_bytes) = remaining_diff_bytes
-            && let Some(update) = self.render_update(previous, current, remaining_diff_bytes)
-        {
-            return Some(update);
-        }
+        // Why the compact path was not taken; reported only if a complete body
+        // then replaces earlier instructions.
+        let full_body_fallback = match previous {
+            PreviousSectionState::Known(previous) => match remaining_diff_bytes {
+                Some(remaining_diff_bytes) => {
+                    match self.render_update(previous, current, remaining_diff_bytes) {
+                        Ok(update) => return Some(update),
+                        Err(fallback) => Some(fallback),
+                    }
+                }
+                None => Some(FullBodyFallback::before_diff("retained_context_unavailable")),
+            },
+            // No accepted snapshot, or retained history could not certify it.
+            PreviousSectionState::Unknown => Some(FullBodyFallback::before_diff("previous_unknown")),
+            PreviousSectionState::Absent => None,
+        };
 
         let previous_may_contain_instructions = match previous {
             PreviousSectionState::Known(previous) => previous.text.is_some(),
@@ -464,10 +540,27 @@ impl AgentsMdState {
             PreviousSectionState::Absent => false,
         };
         let instructions = match (instruction_body(current), previous_may_contain_instructions) {
-            (Some(body), true) => UserInstructions {
-                directory: current.directory.clone(),
-                text: format!("{REPLACEMENT_NOTICE}\n\n{body}"),
-            },
+            (Some(body), true) => {
+                if let Some(fallback) = full_body_fallback {
+                    tracing::debug!(target: "codex_core::context::world_state",
+                        section_id = <Self as WorldStateSection>::ID,
+                        reason = fallback.reason,
+                        diff_computed = fallback.diff_elapsed.is_some(),
+                        diff_elapsed_ms = fallback.diff_elapsed.map_or(0, |elapsed| {
+                            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+                        }),
+                        // Elapsed time only: the diff does not report coarsening.
+                        diff_reached_deadline =
+                            fallback.diff_elapsed.is_some_and(|elapsed| elapsed >= DIFF_DEADLINE),
+                        body_bytes = body.len() as u64,
+                        "AGENTS.md delivered as a complete replacement instead of a line diff"
+                    );
+                }
+                UserInstructions {
+                    directory: current.directory.clone(),
+                    text: format!("{REPLACEMENT_NOTICE}\n\n{body}"),
+                }
+            }
             (Some(body), false) => UserInstructions {
                 directory: current.directory.clone(),
                 text: body.to_owned(),
@@ -587,13 +680,21 @@ fn escaped_update_len(text: &str, allowance: usize) -> Option<usize> {
     Some(bytes)
 }
 
-/// Unified-diff hunks with one line of context and no file headers.
-fn line_diff(old: &str, new: &str, mut allowance: usize) -> Option<String> {
+/// Unified-diff hunks with one line of context and no file headers. `elapsed`
+/// receives how long the diff itself ran, whatever the outcome.
+fn line_diff(
+    old: &str,
+    new: &str,
+    mut allowance: usize,
+    elapsed: &mut std::time::Duration,
+) -> Result<String, LineDiffRefusal> {
     let mut config = similar::TextDiff::configure();
     // Past the deadline the diff is coarser but still exact; the size limit
     // then selects the complete body.
-    config.timeout(std::time::Duration::from_millis(100));
+    config.timeout(DIFF_DEADLINE);
+    let started = std::time::Instant::now();
     let diff = config.diff_lines(old, new);
+    *elapsed = started.elapsed();
     let mut output = String::new();
     for group in diff.grouped_ops(1) {
         let (Some(first), Some(last)) = (group.first(), group.last()) else {
@@ -604,20 +705,28 @@ fn line_diff(old: &str, new: &str, mut allowance: usize) -> Option<String> {
             hunk_range(first.old_range().start, last.old_range().end),
             hunk_range(first.new_range().start, last.new_range().end),
         );
-        allowance = allowance.checked_sub(header.len() + usize::from(!output.is_empty()))?;
+        allowance = allowance
+            .checked_sub(header.len() + usize::from(!output.is_empty()))
+            .ok_or(LineDiffRefusal::Size)?;
         if !output.is_empty() {
             output.push('\n');
         }
         output.push_str(&header);
         for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
-            allowance = allowance.checked_sub(2)?; // newline and operation marker
+            // newline and operation marker
+            allowance = allowance.checked_sub(2).ok_or(LineDiffRefusal::Size)?;
             // This compact prompt format cannot represent mixed or missing
             // terminators. Send the complete body rather than omit byte changes.
-            let line = change.value().strip_suffix('\n')?;
+            let line = change
+                .value()
+                .strip_suffix('\n')
+                .ok_or(LineDiffRefusal::LineTerminators)?;
             if line.ends_with('\r') {
-                return None;
+                return Err(LineDiffRefusal::LineTerminators);
             }
-            allowance = allowance.checked_sub(escaped_update_len(line, allowance)?)?;
+            allowance = allowance
+                .checked_sub(escaped_update_len(line, allowance).ok_or(LineDiffRefusal::Size)?)
+                .ok_or(LineDiffRefusal::Size)?;
             output.push('\n');
             output.push(match change.tag() {
                 similar::ChangeTag::Equal => ' ',
@@ -627,7 +736,11 @@ fn line_diff(old: &str, new: &str, mut allowance: usize) -> Option<String> {
             output.push_str(line);
         }
     }
-    (!output.is_empty()).then_some(output)
+    if output.is_empty() {
+        Err(LineDiffRefusal::Empty)
+    } else {
+        Ok(output)
+    }
 }
 
 /// A unified-diff line range: the 1-based first line and the line count, or

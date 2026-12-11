@@ -200,15 +200,22 @@ pub fn repository_runners(cwd: &std::path::Path) -> Runners {
         runner.path_context = Some((root.clone(), cwd.to_path_buf()));
     }
     if root_justfile_selected && cached.justfile.as_ref().is_some_and(|source| {
-        // The declaration owns clippy-lane; only this exact committed body
-        // proves that the undeclared clippy alias has the same script owner.
-        const SHELL: &str = "set working-directory := \"codex-rs\"\nset positional-arguments\nexport JUST_SHELL := justfile_directory() / \"scripts/build/just-shell.py\"\nset shell := [\"python\", \"-c\", 'import os, runpy; runpy.run_path(os.environ[\"JUST_SHELL\"], run_name=\"__main__\")']\nset windows-shell := [\"python\", \"-c\", 'import os, runpy; runpy.run_path(os.environ[\"JUST_SHELL\"], run_name=\"__main__\")']\n";
-        const BODY: &str = r#"    $forwarded_args = @($args | Select-Object -Skip 1); python "{{ justfile_directory() }}\scripts\build\rust_build_status.py" run-lane --lane auto --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going @forwarded_args; exit $LASTEXITCODE"#;
+        // The declaration owns clippy-lane; the exact committed header and
+        // recipe must also bind the undeclared clippy entrypoint to that owner.
+        const SETTINGS: &str = "set working-directory := \"codex-rs\"\nset positional-arguments\n";
+        const ROOT_BINDING: &str = "export KD4_JUST_ROOT := justfile_directory()\n";
+        const SHELL: &str = "export JUST_SHELL := justfile_directory() / \"scripts/build/just-shell.py\"\nset shell := [\"python\", \"-c\", 'import os, runpy; runpy.run_path(os.environ[\"JUST_SHELL\"], run_name=\"__main__\")']\nset windows-shell := [\"python\", \"-c\", 'import os, runpy; runpy.run_path(os.environ[\"JUST_SHELL\"], run_name=\"__main__\")']\n";
+        const BODY: &str = r#"    $forwarded_args = @($args | Select-Object -Skip 1); python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane auto --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going @forwarded_args; exit $LASTEXITCODE"#;
+        const LITERAL_ROOT_BODY: &str = r#"    $forwarded_args = @($args | Select-Object -Skip 1); python "{{ justfile_directory() }}\scripts\build\rust_build_status.py" run-lane --lane auto --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going @forwarded_args; exit $LASTEXITCODE"#;
+        let source = source.replace("\r\n", "\n");
+        let Some(settings) = source.strip_prefix(SETTINGS) else { return false; };
+        let (settings, body) = settings.strip_prefix(ROOT_BINDING)
+            .map_or((settings, LITERAL_ROOT_BODY), |settings| (settings, BODY));
         let lines = source.lines().collect::<Vec<_>>();
-        source.replace("\r\n", "\n").starts_with(SHELL)
+        settings.starts_with(SHELL)
             && lines.contains(&"rust_validation_wait_seconds := \"0\"")
             && lines.windows(5).any(|lines| !lines[0].starts_with('[')
-                && lines[1] == "[windows]" && lines[2] == "clippy *args:" && lines[3] == BODY
+                && lines[1] == "[windows]" && lines[2] == "clippy *args:" && lines[3] == body
                 && !lines[4].starts_with(char::is_whitespace))
     }) {
         let script = root.join("scripts/build/rust_build_status.py").to_string_lossy().into_owned();

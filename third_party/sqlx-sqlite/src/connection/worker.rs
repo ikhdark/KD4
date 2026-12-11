@@ -1,11 +1,14 @@
+use std::cell::Cell;
 use std::future::Future;
 use std::io::Write;
+use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
 use futures_channel::oneshot;
 use futures_intrusive::sync::{Mutex, MutexGuard};
+use libsqlite3_sys::{sqlite3, sqlite3_get_autocommit, sqlite3_progress_handler};
 use sqlx_core::sql_str::SqlStr;
 use tracing::span::Span;
 
@@ -104,6 +107,57 @@ enum Command {
     },
 }
 
+/// VM instructions between checks for an abandoned read.
+const ABANDONED_READ_CHECK_OPS: c_int = 1000;
+
+/// Stops a read-only statement once its caller has dropped the row receiver.
+///
+/// The progress handler is registered only while the owning `Command::Execute` runs on the
+/// worker thread, so it cannot reach a later command on a reused connection. It interrupts
+/// only a read-only statement in autocommit mode: a write always runs to completion, and no
+/// open transaction exists that the interrupt could roll back.
+struct AbandonedRead<'a> {
+    rows: &'a flume::Sender<Result<Either<SqliteQueryResult, SqliteRow>, Error>>,
+    db: *mut sqlite3,
+    stepping_read_only: Cell<bool>,
+}
+
+impl AbandonedRead<'_> {
+    fn watch(&self) -> AbandonedReadWatch<'_> {
+        // SAFETY: the worker thread has exclusive use of `db`, and the returned guard borrows
+        // `self` until it has unregistered the handler.
+        unsafe {
+            sqlite3_progress_handler(
+                self.db,
+                ABANDONED_READ_CHECK_OPS,
+                Some(abandoned_read_progress),
+                (self as *const Self).cast_mut().cast::<c_void>(),
+            );
+        }
+        AbandonedReadWatch(self)
+    }
+}
+
+struct AbandonedReadWatch<'a>(&'a AbandonedRead<'a>);
+
+impl Drop for AbandonedReadWatch<'_> {
+    fn drop(&mut self) {
+        // SAFETY: same thread and database handle as `AbandonedRead::watch`.
+        unsafe { sqlite3_progress_handler(self.0.db, 0, None, std::ptr::null_mut()) };
+    }
+}
+
+extern "C" fn abandoned_read_progress(probe: *mut c_void) -> c_int {
+    // SAFETY: registered only while the owning `Command::Execute` keeps the probe alive, and
+    // invoked on that worker thread from inside its own SQLite calls.
+    let probe = unsafe { &*probe.cast::<AbandonedRead<'_>>() };
+    c_int::from(
+        probe.stepping_read_only.get()
+            && probe.rows.is_disconnected()
+            && unsafe { sqlite3_get_autocommit(probe.db) } != 0,
+    )
+}
+
 impl ConnectionWorker {
     pub(crate) async fn establish(params: EstablishParams) -> Result<Self, Error> {
         let (establish_tx, establish_rx) = oneshot::channel();
@@ -175,8 +229,21 @@ impl ConnectionWorker {
                         tx,
                         limit,
                     } => {
+                        let abandoned_read = AbandonedRead {
+                            rows: &tx,
+                            db: conn.handle.as_ptr(),
+                            stepping_read_only: Cell::new(false),
+                        };
+                        // SQLite has one progress-handler slot per connection; a handler set
+                        // through `LockedSqliteHandle` keeps it.
+                        let _abandoned_read_watch = conn
+                            .progress_handler_callback
+                            .is_none()
+                            .then(|| abandoned_read.watch());
                         let iter = match execute::iter(&mut conn, query, arguments, persistent) {
-                            Ok(iter) => iter,
+                            Ok(iter) => {
+                                iter.mark_read_only_steps(&abandoned_read.stepping_read_only)
+                            }
                             Err(e) => {
                                 tx.send(Err(e)).ok();
                                 continue;

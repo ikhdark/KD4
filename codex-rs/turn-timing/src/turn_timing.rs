@@ -884,7 +884,7 @@ impl TurnTimingSnapshot {
             .and_then(|request: &TurnTimingModelRequest| request.sampling_request_id.as_deref())
             .map(str::to_owned).unwrap_or_else(|| self.started_at_unix_ms.unwrap_or_default().to_string()));
         let (mut measurement_evidence, recovery_telemetry) = profile.measurements.snapshot(
-            &model_requests, inclusive_duration_ms,
+            &model_requests, profile.inclusive_duration_ns,
             self.activity_timeline.clock_domain_id.as_deref(), &scope,
             &profile.retry_measurements,
         );
@@ -5578,9 +5578,11 @@ impl TurnTimingState {
         ));
         // The sampling owner advances generations only after the preceding
         // request closes. Retain that control edge, including continuations
-        // without a tool result; physical retries do not add it again.
+        // without a tool result; physical retries do not add it again. An
+        // earlier generation that was dispatched and cut short closed too.
         let previous_generation = first_dispatch.then(|| state.model_requests.iter().rev().skip(1)
-            .find(|request| request.completed_ns.is_some())
+            .find(|request| request.completed_ns.is_some()
+                || (request.generation_index != generation_index && request.dispatch_ns.is_some()))
             .map(|request| format!("generation-{}", request.generation_index))).flatten();
         let sample = self.clock.sample();
         state.retry_decisions.finish(sample.time.monotonic_ns, Some(retries::RetryExecution {
@@ -5598,7 +5600,7 @@ impl TurnTimingState {
         if let Some(elapsed_ns) = elapsed_ns {
             let at_ms = u128_to_u64_ms(elapsed_ns);
             let recovery_induced = attempt_kind != TurnTimingAttemptKind::Primary;
-            if !state.measurements.dispatch(sampling_request_id, physical_attempt_id, at_ms, recovery_induced) {
+            if !state.measurements.dispatch(sampling_request_id, physical_attempt_id, elapsed_ns, recovery_induced) {
                 state.archive_model_record(&mut archive, || ArchiveEvent::ModelAttemptDispatch {
                     sampling_request_id: sampling_request_id.to_owned(),
                     physical_attempt_id: physical_attempt_id.to_owned(),

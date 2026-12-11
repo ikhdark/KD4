@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_WAKE_EVENT_DRAIN_PAGES: usize =
     MAX_WAKE_EVENTS_PER_ROOT.div_ceil(MAX_WAKE_EVENTS_PER_READ);
+const SELECTED_TARGET_RESOLUTIONS: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct Handler {
@@ -237,9 +238,20 @@ impl Handler {
             })?;
             if let Some(targets) = &args.targets {
                 let resolve = async {
-                    let mut children = Vec::new();
-                    for target in targets {
-                        children.push(resolve_agent_target(&session, &turn, target).await?);
+                    // Each target resolves on its own; overlap any cold
+                    // recoveries, but keep the caller's order and report the
+                    // first failing target in that order.
+                    use futures::StreamExt as _;
+                    let mut unresolved = targets.iter();
+                    let mut resolving = futures::stream::FuturesOrdered::new();
+                    let mut children = Vec::with_capacity(targets.len());
+                    loop {
+                        while resolving.len() < SELECTED_TARGET_RESOLUTIONS {
+                            let Some(target) = unresolved.next() else { break };
+                            resolving.push_back(resolve_agent_target(&session, &turn, target));
+                        }
+                        let Some(child) = resolving.next().await else { break };
+                        children.push(child?);
                     }
                     Ok::<_, FunctionCallError>(children)
                 };

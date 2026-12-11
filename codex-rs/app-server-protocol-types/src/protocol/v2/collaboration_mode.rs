@@ -10,6 +10,8 @@ use ts_rs::TS;
 #[ts(export_to = "v2/")]
 pub struct CollaborationModeListParams {}
 
+pub type NullableCollaborationModeListParams = Option<CollaborationModeListParams>;
+
 /// Collaboration mode reported to clients. KD4 runs every turn in the default mode.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]

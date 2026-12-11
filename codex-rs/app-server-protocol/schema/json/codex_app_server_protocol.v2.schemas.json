@@ -2943,13 +2943,19 @@
               "type": "string"
             },
             "params": {
-              "$ref": "#/definitions/CollaborationModeListParams"
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CollaborationModeListParams"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
             "id",
-            "method",
-            "params"
+            "method"
           ],
           "title": "CollaborationMode/listRequest",
           "type": "object"
@@ -3904,9 +3910,7 @@
       "type": "string"
     },
     "CollaborationModeListParams": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
       "description": "List collaboration mode presets.",
-      "title": "CollaborationModeListParams",
       "type": "object"
     },
     "CollaborationModeListResponse": {
@@ -10947,6 +10951,18 @@
         "compact"
       ],
       "type": "string"
+    },
+    "NullableCollaborationModeListParams": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/CollaborationModeListParams"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Nullable_CollaborationModeListParams"
     },
     "OverloadErrorData": {
       "$schema": "http://json-schema.org/draft-07/schema#",

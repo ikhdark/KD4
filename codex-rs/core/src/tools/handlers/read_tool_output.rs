@@ -935,7 +935,7 @@ fn parse_read_tool_output_args(arguments: &str) -> Result<ReadToolOutputArgs, Fu
 /// reports only the schema's accepted selector kinds.
 pub(crate) fn file_only_selector_hint(arguments: &str) -> Option<String> {
     file_only_selector_kind(arguments).map(|kind| format!(
-        "`{kind}` selectors are read_file-only; snapshots take bytes, lines, tail, section, json_pointer, structured or search selectors. On a Rust/Python or Markdown snapshot saved with an outline, select {{\"kind\":\"section\",\"id\":\"outline\"}} for item IDs, then {{\"kind\":\"section\",\"id\":\"<item id>\"}}; otherwise search or select lines here, or use read_file on the current file"
+        "`{kind}` selectors are read_file-only; snapshots take bytes, lines, tail, section, json_pointer, structured or search selectors. On a Rust/Python/JavaScript or Markdown snapshot saved with an outline, select {{\"kind\":\"section\",\"id\":\"outline\"}} for item IDs, then {{\"kind\":\"section\",\"id\":\"<item id>\"}}; otherwise search or select lines here, or use read_file on the current file"
     ))
 }
 

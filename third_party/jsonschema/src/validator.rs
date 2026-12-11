@@ -85,6 +85,51 @@ pub struct ValidationContext {
     /// Outcomes this run assumes for regex matches the engine could not finish; boxed and only
     /// created once one is met, so validation without them carries a single null pointer.
     matches: Option<Box<MatchAssumptions>>,
+    /// Set only by [`Validator::iter_errors_bounded`]; every other run collects without a bound.
+    error_bound: Option<ErrorBound>,
+}
+
+/// Where one [`Validator::iter_errors_bounded`] run stops collecting.
+struct ErrorBound {
+    /// Address of the list the run returns. Any other list holds the errors of one nested
+    /// schema, such as an `anyOf` branch, and is bounded on its own.
+    root: usize,
+    limit: usize,
+    /// Length of the returned list when the run stopped. Errors pushed past it come from
+    /// keywords whose subschemas were no longer visited.
+    stopped_at: Option<usize>,
+    nested_truncated: bool,
+}
+
+impl ErrorBound {
+    // The list's own address identifies it; its buffer moves as it grows.
+    #[allow(clippy::ptr_arg)]
+    fn stopped(&mut self, errors: &Vec<ValidationError<'_>>) -> bool {
+        if self.stopped_at.is_some() {
+            return true;
+        }
+        if errors.len() < self.limit {
+            return false;
+        }
+        if std::ptr::from_ref(errors) as usize == self.root {
+            self.stopped_at = Some(errors.len());
+        } else {
+            self.nested_truncated = true;
+        }
+        true
+    }
+}
+
+/// The result of [`Validator::iter_errors_bounded`].
+pub struct BoundedErrors<'i> {
+    /// The leading top-level errors, in the order validation met them.
+    pub errors: Vec<ValidationError<'i>>,
+    /// Collection stopped at the bound: the instance may have further top-level errors.
+    pub truncated: bool,
+    /// A nested error list, such as one `anyOf` or `oneOf` branch, stopped at the bound. This
+    /// covers the whole run: it stays set when that list was discarded, as for an `anyOf` branch
+    /// once a later branch accepts. A stopped list that is returned holds at least `limit` errors.
+    pub nested_truncated: bool,
 }
 
 /// Runs `run` in a fresh context that assumes the outcomes in `matches`.
@@ -170,6 +215,16 @@ impl ValidationContext {
         self.matches
             .get_or_insert_with(Box::default)
             .resolve(subject, error, site)
+    }
+
+    /// Whether a bounded run takes no further errors into `errors`. Always `false` otherwise.
+    #[allow(clippy::ptr_arg)]
+    #[inline]
+    pub(crate) fn collection_stopped(&mut self, errors: &Vec<ValidationError<'_>>) -> bool {
+        match &mut self.error_bound {
+            None => false,
+            Some(bound) => bound.stopped(errors),
+        }
     }
 
     #[inline]
@@ -670,6 +725,53 @@ impl<F: Json> Validator<F> {
             errors = self.errors_under_every_outcome(&instance, *first);
         }
         ErrorIterator::from_iterator(errors.into_iter())
+    }
+    /// Collect errors like [`Validator::iter_errors`], but stop visiting subschemas once an
+    /// error list holds `limit` errors.
+    ///
+    /// The bound applies to the returned list and separately to each nested list, such as one
+    /// `anyOf` or `oneOf` branch, so an error that is returned keeps the shape of its context.
+    /// A list can exceed `limit` by what one keyword reports at once. The flags on the result
+    /// say which lists stopped early; an unset flag means that part is complete.
+    ///
+    /// A regex match the engine could not finish is resolved over complete runs, as in
+    /// [`Validator::iter_errors`], and that result is returned whole. A run that stops before
+    /// meeting one returns the errors it proved, which no later match can withdraw; an unbounded
+    /// run of the same instance could instead report the unfinished match.
+    #[must_use]
+    pub fn iter_errors_bounded<'i>(
+        &'i self,
+        instance: F::Node<'i>,
+        limit: usize,
+    ) -> BoundedErrors<'i> {
+        let mut errors = Vec::new();
+        let mut ctx = ValidationContext::new();
+        ctx.error_bound = Some(ErrorBound {
+            root: std::ptr::from_ref(&errors) as usize,
+            limit: limit.max(1),
+            stopped_at: None,
+            nested_truncated: false,
+        });
+        self.root
+            .collect_errors(&instance, &LazyLocation::new(), None, &mut ctx, &mut errors);
+        if let Some(first) = ctx.matches {
+            return BoundedErrors {
+                errors: self.errors_under_every_outcome(&instance, *first),
+                truncated: false,
+                nested_truncated: false,
+            };
+        }
+        let (stopped_at, nested_truncated) = ctx
+            .error_bound
+            .map_or((None, false), |bound| (bound.stopped_at, bound.nested_truncated));
+        if let Some(stopped_at) = stopped_at {
+            errors.truncate(stopped_at);
+        }
+        BoundedErrors {
+            errors,
+            truncated: stopped_at.is_some(),
+            nested_truncated,
+        }
     }
     /// Run validation against `instance` but return a boolean result instead of an iterator.
     /// It is useful for cases, where it is important to only know the fact if the data is valid or not.

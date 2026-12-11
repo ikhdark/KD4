@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -308,6 +309,30 @@ enum ClientOperationError {
 /// Upper bound for the liveness ping that gates a call after a timeout.
 const LIVENESS_PROBE_MAX: Duration = Duration::from_secs(10);
 
+/// Upper bound for handing one request cancellation to the transport: control
+/// capacity, queue admission and the local frame write. A draining stdio
+/// transport takes this small control frame at once, so the ceiling matches the
+/// liveness ping. Expiry is neither an acknowledgement nor proof of no delivery.
+const CANCELLATION_DELIVERY_MAX: Duration = LIVENESS_PROBE_MAX;
+
+/// Cancellation deliveries still waiting on any MCP transport in this process.
+static PENDING_CANCELLATION_DELIVERIES: AtomicUsize = AtomicUsize::new(0);
+
+struct PendingCancellationDelivery;
+
+impl PendingCancellationDelivery {
+    fn begin() -> (Self, usize) {
+        let outstanding = PENDING_CANCELLATION_DELIVERIES.fetch_add(1, Ordering::Relaxed) + 1;
+        (Self, outstanding)
+    }
+}
+
+impl Drop for PendingCancellationDelivery {
+    fn drop(&mut self) {
+        PENDING_CANCELLATION_DELIVERIES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Copy)]
 enum LivenessProbeOutcome {
     Responsive,
@@ -520,10 +545,44 @@ impl OperationRequestTracker {
             return;
         };
         let notification = ClientNotification::CancelledNotification(CancelledNotification::new(
-            CancelledNotificationParam::new(Some(id), Some(reason.to_string())),
+            CancelledNotificationParam::new(Some(id.clone()), Some(reason.to_string())),
         ));
-        if let Err(error) = service.send_notification(notification).await {
-            warn!("failed to send MCP request cancellation: {error}");
+        // Requested, written to the transport and expired are separate
+        // observations. None is a remote acknowledgement or replay permission;
+        // the caller's completion-unknown result stands in every case.
+        let (_pending, outstanding) = PendingCancellationDelivery::begin();
+        let requested = Instant::now();
+        tracing::debug!(%id, reason, outstanding, "MCP request cancellation requested");
+        match time::timeout(CANCELLATION_DELIVERY_MAX, service.send_notification(notification)).await {
+            Ok(Ok(())) => tracing::debug!(
+                %id,
+                reason,
+                elapsed = ?requested.elapsed(),
+                "MCP request cancellation written to transport; remote outcome unknown"
+            ),
+            Ok(Err(error)) => warn!("failed to send MCP request cancellation: {error}"),
+            Err(_) => {
+                // A frame already queued may still be written later. Closing the
+                // transport would fail unrelated in-flight calls on this service,
+                // so only gate the next tools/call on the existing liveness ping.
+                if self.pause_registry.is_some() {
+                    let mut liveness = service
+                        .service()
+                        .liveness()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !liveness.suspect {
+                        liveness.mark_timeout();
+                    }
+                }
+                warn!(
+                    %id,
+                    reason,
+                    outstanding,
+                    bound = ?CANCELLATION_DELIVERY_MAX,
+                    "MCP request cancellation not written to transport within its bound; remote outcome unknown"
+                );
+            }
         }
     }
 }

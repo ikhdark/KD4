@@ -84,6 +84,10 @@ impl<F: Json> Validate<F> for PropertyNamesObjectValidator<F> {
         let mut buffer = F::StringBuffer::default();
         let mut name_errors = Vec::new();
         for (name, _) in object.members() {
+            // Each name collects into its own list, so only this check sees `errors` fill up.
+            if ctx.collection_stopped(errors) {
+                return;
+            }
             F::with_string_node(&mut buffer, name.as_ref(), |node| {
                 let mut collected = Vec::new();
                 self.node

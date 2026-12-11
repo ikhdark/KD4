@@ -246,7 +246,9 @@ impl From<&CodexErr> for CodexErrKind {
             CodexErr::UsageNotIncluded => CodexErrKind::UsageNotIncluded,
             CodexErr::InternalServerError { .. } => CodexErrKind::InternalServerError,
             CodexErr::RetryLimit(_) => CodexErrKind::RetryLimit,
-            CodexErr::InternalAgentDied => CodexErrKind::InternalAgentDied,
+            CodexErr::InternalAgentDied | CodexErr::AgentDeliveryIncomplete { .. } => {
+                CodexErrKind::InternalAgentDied
+            }
             CodexErr::Sandbox(_) => CodexErrKind::Sandbox,
             CodexErr::UnsupportedOperation(_) => CodexErrKind::UnsupportedOperation,
             CodexErr::RefreshTokenFailed(_) => CodexErrKind::RefreshTokenFailed,

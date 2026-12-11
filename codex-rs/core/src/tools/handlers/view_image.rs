@@ -7,10 +7,13 @@ use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::openai_models::InputModality;
+use codex_utils_image::ImageProcessingError;
 use codex_utils_image::MAX_PROMPT_IMAGE_SOURCE_BYTES;
 use codex_utils_image::PromptImageMode;
+use codex_utils_image::PromptImageRegion;
 use codex_utils_image::data_url_from_bytes;
 use codex_utils_image::load_for_prompt_bytes;
+use codex_utils_image::load_region_for_prompt_bytes;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -60,6 +63,31 @@ const VIEW_IMAGE_UNSUPPORTED_MESSAGE: &str =
 struct ViewImageArgs {
     path: String,
     detail: Option<String>,
+    region: Option<ViewImageRegionArgs>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewImageRegionArgs {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// A decoder-accepted region the source cannot satisfy. Nothing was shown.
+fn region_refusal(message: String, expected: String) -> FunctionCallError {
+    use codex_protocol::tool_failure::ToolFailure;
+    use codex_protocol::tool_failure::ToolFailureCode;
+    use codex_protocol::tool_failure::ToolFieldError;
+    let mut failure =
+        ToolFailure::handler_refusal(ToolFailureCode::InvalidInput, message, "view_image_region");
+    failure.field_errors.push(ToolFieldError {
+        path: "/region".into(),
+        expected,
+        correction: "Choose a rectangle inside the source, or omit `region` to view the whole image.".into(),
+    });
+    FunctionCallError::structured(failure)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -145,7 +173,7 @@ impl ViewImageHandler {
             }
         };
 
-        let ViewImageArgs { path, detail } = parse_arguments(&arguments)?;
+        let ViewImageArgs { path, detail, region } = parse_arguments(&arguments)?;
         // `high` is the explicit spelling of the default resized path.
         // Other string values remain invalid rather than being silently reinterpreted.
         let detail = match detail.as_deref() {
@@ -226,7 +254,72 @@ impl ViewImageHandler {
                 ))
             })?;
 
-        if matches!(source, ToolCallSource::CodeMode { .. }) {
+        let mut selection = None;
+        let mut selected_bytes: Option<Arc<[u8]>> = None;
+        if let Some(ViewImageRegionArgs { x, y, width, height }) = region {
+            // Cut the region from the decoded source at source resolution and
+            // keep it lossless; the history insertion path then applies `detail`
+            // to the selection. This decode also validates the source.
+            let region = PromptImageRegion { x, y, width, height };
+            let selection_path = model_visible_path.clone();
+            let source_bytes = std::mem::take(&mut file_bytes);
+            let selected = tokio::task::spawn_blocking(move || {
+                load_region_for_prompt_bytes(
+                    std::path::Path::new(&selection_path),
+                    source_bytes,
+                    PromptImageMode::Original,
+                    region,
+                )
+            });
+            let image = tokio_util::task::AbortOnDropHandle::new(selected)
+                .await
+                .map_err(|error| {
+                    FunctionCallError::RespondToModel(format!(
+                        "unable to select image region at `{model_visible_path}`: {error}"
+                    ))
+                })?
+                .map_err(|error| match &error {
+                    ImageProcessingError::InvalidRegion { source_width, source_height, .. } => {
+                        region_refusal(
+                            format!("view_image.region rejected for `{model_visible_path}`: {error}"),
+                            format!(
+                                "a non-empty pixel rectangle inside the {source_width}x{source_height} source image"
+                            ),
+                        )
+                    }
+                    _ => FunctionCallError::RespondToModel(format!(
+                        "unable to decode image at `{model_visible_path}`: {error}"
+                    )),
+                })?;
+            if image.bytes.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES {
+                return Err(region_refusal(
+                    format!(
+                        "view_image.region rejected for `{model_visible_path}`: the selection encodes to {} bytes, above the view_image limit of {MAX_PROMPT_IMAGE_SOURCE_BYTES} bytes",
+                        image.bytes.len()
+                    ),
+                    "a smaller pixel rectangle".to_string(),
+                ));
+            }
+            let (source_width, source_height) = image.source_dimensions;
+            let orientation_notice = image.region_exif_orientation.map_or_else(String::new, |orientation| {
+                format!(
+                    " The source carries EXIF orientation {orientation}, retained here; the region addresses stored pixels before that orientation."
+                )
+            });
+            let animation_notice = if image.animation_present {
+                " The source contains animation; the region comes from its static first/default image and other frames have not been analyzed."
+            } else {
+                ""
+            };
+            selection = Some(ViewImageSelection {
+                region,
+                source_dimensions: image.source_dimensions,
+                notice: format!(
+                    "This image is only the {width}x{height} region at ({x}, {y}) of the {source_width}x{source_height} source, in stored pixel coordinates; the rest of the source is not shown.{orientation_notice}{animation_notice}"
+                ),
+            });
+            selected_bytes = Some(image.bytes);
+        } else if matches!(source, ToolCallSource::CodeMode { .. }) {
             // Nested results can be inspected without entering image history.
             // Validate before reporting success, while preserving source bytes;
             // direct output already decodes once in the history insertion path.
@@ -254,7 +347,10 @@ impl ViewImageHandler {
         }
 
         // The history insertion path owns image decoding and resizing.
-        let image_url = data_url_from_bytes("application/octet-stream", &file_bytes);
+        let image_url = data_url_from_bytes(
+            "application/octet-stream",
+            selected_bytes.as_deref().unwrap_or(&file_bytes),
+        );
 
         let item = TurnItem::ImageView(ImageViewItem {
             environment: Some(turn_environment.provenance()),
@@ -267,6 +363,7 @@ impl ViewImageHandler {
         Ok(boxed_tool_output(ViewImageOutput {
             image_url,
             image_detail,
+            selection,
         }))
     }
 }
@@ -276,6 +373,14 @@ impl CoreToolRuntime for ViewImageHandler {}
 pub struct ViewImageOutput {
     image_url: String,
     image_detail: ImageDetail,
+    selection: Option<ViewImageSelection>,
+}
+
+/// What a region view shows, so a crop is never mistaken for the whole source.
+struct ViewImageSelection {
+    region: PromptImageRegion,
+    source_dimensions: (u32, u32),
+    notice: String,
 }
 
 impl ToolOutput for ViewImageOutput {
@@ -288,11 +393,16 @@ impl ToolOutput for ViewImageOutput {
     }
 
     fn to_response_item(&self, call_id: &str, _payload: &ToolPayload) -> ResponseInputItem {
-        let body =
-            FunctionCallOutputBody::ContentItems(vec![FunctionCallOutputContentItem::InputImage {
-                image_url: self.image_url.clone(),
-                detail: Some(self.image_detail),
-            }]);
+        let mut content = vec![FunctionCallOutputContentItem::InputImage {
+            image_url: self.image_url.clone(),
+            detail: Some(self.image_detail),
+        }];
+        if let Some(selection) = &self.selection {
+            content.push(FunctionCallOutputContentItem::InputText {
+                text: selection.notice.clone(),
+            });
+        }
+        let body = FunctionCallOutputBody::ContentItems(content);
         let output = FunctionCallOutputPayload {
             body,
             success: Some(true),
@@ -305,10 +415,18 @@ impl ToolOutput for ViewImageOutput {
     }
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> serde_json::Value {
-        serde_json::json!({
+        let mut result = serde_json::json!({
             "image_url": self.image_url,
             "detail": self.image_detail
-        })
+        });
+        if let Some(selection) = &self.selection {
+            let PromptImageRegion { x, y, width, height } = selection.region;
+            result["region"] = serde_json::json!({"x": x, "y": y, "width": width, "height": height});
+            result["source_width"] = selection.source_dimensions.0.into();
+            result["source_height"] = selection.source_dimensions.1.into();
+            result["notice"] = selection.notice.clone().into();
+        }
+        result
     }
 }
 

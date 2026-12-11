@@ -342,6 +342,25 @@ impl StateRuntime {
         Ok(())
     }
 
+    /// The same certificate, scoped to one thread's row and read in the same
+    /// snapshot as that row. A move or publication witness names the only thread
+    /// whose rollout it lets run ahead of the index, so another thread's witness
+    /// does not bear on this row. Invalidation names no thread and withholds
+    /// every row. This covers a row that exists; an absence needs full coverage.
+    pub(super) async fn thread_index_covers_thread_on_reader(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        id: ThreadId,
+    ) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM backfill_state WHERE id = 1 AND last_success_at IS NOT NULL)
+             AND NOT EXISTS(SELECT 1 FROM pending_indexed_rollout_moves WHERE thread_id = ?1)
+             AND NOT EXISTS(SELECT 1 FROM pending_rollout_publications WHERE thread_id = ?1 AND abandoned = 1)",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
     /// Reuse the leased backfill owner for continuing reconciliation, including
     /// files written by supported older writers and repaired damaged rollouts.
     pub async fn request_backfill_refresh(&self, minimum_age_seconds: i64) -> anyhow::Result<()> {

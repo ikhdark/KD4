@@ -9,7 +9,9 @@ use crate::endpoint::responses_websocket_probe::probe_tracking_headers;
 use crate::endpoint::responses_websocket_silence::ConnectionEnd;
 use crate::endpoint::responses_websocket_silence::LinkProbe;
 use crate::endpoint::responses_websocket_silence::SilenceMonitor;
+use crate::endpoint::session::SMALL_JSON_REQUEST_BYTES;
 use crate::endpoint::session::run_blocking_json;
+use crate::endpoint::session::run_small_blocking_json;
 use crate::error::ApiError;
 use crate::provider::Provider;
 use crate::response_event_channel::ResponseEventSender;
@@ -63,6 +65,9 @@ use tracing::instrument;
 use tungstenite::extensions::ExtensionsConfig;
 use tungstenite::extensions::compression::deflate::DeflateConfig;
 use tungstenite::protocol::WebSocketConfig;
+use tungstenite::protocol::frame::Fragment;
+use tungstenite::protocol::frame::Frame;
+use tungstenite::protocol::frame::coding::Data as OpData;
 use url::Url;
 
 struct WsStream {
@@ -97,6 +102,8 @@ const WEBSOCKET_PROBE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const WEBSOCKET_OBSERVE_TIMEOUT: Duration = Duration::from_secs(1);
 const WEBSOCKET_INGRESS_OVERFLOW_MESSAGE: &str =
     "responses websocket ingress queue exceeded its bounded capacity";
+/// Request text the socket task compresses in one poll before it yields.
+const WEBSOCKET_COMPRESSION_STEP_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct StagedWsMessage {
@@ -264,11 +271,33 @@ enum WsSendError {
 
 struct PendingWsSend {
     message: Option<Message>,
+    /// A large text for a compressed connection and the offset of its next
+    /// piece. The socket joins the pieces into the one frame an unsplit send
+    /// produces, so each poll compresses a bounded amount and the peer is sent
+    /// nothing before the last piece.
+    pieces: Option<(Bytes, usize)>,
     dispatch_guard: Option<Arc<dyn codex_http_client::RequestDispatchGuard>>,
     receipt: WsSendReceipt,
 }
 
 impl PendingWsSend {
+    fn new(
+        message: Message,
+        compressed: bool,
+        dispatch_guard: Option<Arc<dyn codex_http_client::RequestDispatchGuard>>,
+        receipt: WsSendReceipt,
+    ) -> Self {
+        let (message, pieces) = match message {
+            Message::Text(text)
+                if compressed && text.len() > WEBSOCKET_COMPRESSION_STEP_BYTES =>
+            {
+                (None, Some((Bytes::from(text), 0)))
+            }
+            message => (Some(message), None),
+        };
+        Self { message, pieces, dispatch_guard, receipt }
+    }
+
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
@@ -278,8 +307,38 @@ impl PendingWsSend {
         if !self.receipt.dispatch_started && self.receipt.is_closed() {
             return Poll::Ready(Err(WsSendError::NotSent));
         }
-        let guard = self.dispatch_guard.take();
+        // Earlier pieces are local compression. Admission still orders the poll
+        // that can queue the request for the peer.
+        let dispatching = self.pieces.as_ref().is_none_or(|(text, next)| {
+            text.len() - next <= WEBSOCKET_COMPRESSION_STEP_BYTES
+        });
+        let guard = if dispatching { self.dispatch_guard.take() } else { None };
         let mut write = || {
+            if let Some((text, next)) = self.pieces.as_mut() {
+                std::task::ready!(socket.as_mut().poll_ready(cx)).map_err(WsSendError::Socket)?;
+                let end = text.len().min(*next + WEBSOCKET_COMPRESSION_STEP_BYTES);
+                let last = end == text.len();
+                let piece = Frame::message_part(
+                    text.slice(*next..end),
+                    if *next == 0 { OpData::Text } else { OpData::Continue },
+                    if last { Fragment::Final } else { Fragment::More },
+                );
+                *next = end;
+                if last {
+                    self.receipt.dispatch_started = true;
+                    last_write_id.fetch_add(1, Ordering::AcqRel);
+                }
+                socket
+                    .as_mut()
+                    .start_send(Message::Frame(piece))
+                    .map_err(WsSendError::Socket)?;
+                if !last {
+                    // Let reads, control frames and other tasks run between pieces.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                self.pieces = None;
+            }
             if self.message.is_some() {
                 std::task::ready!(socket.as_mut().poll_ready(cx)).map_err(WsSendError::Socket)?;
                 self.receipt.dispatch_started = true;
@@ -311,7 +370,8 @@ enum WsPumpEvent {
 }
 
 impl WsStream {
-    fn new(inner: WebSocketConnection) -> Self {
+    /// `compressed` is whether the handshake negotiated permessage-deflate.
+    fn new(inner: WebSocketConnection, compressed: bool) -> Self {
         let retired = Arc::new(AtomicBool::new(false));
         let pump_retired = Arc::clone(&retired);
         let last_write_id = Arc::new(AtomicUsize::new(0));
@@ -391,11 +451,8 @@ impl WsStream {
                         if active_probe.take().is_some() {
                             inner.set_tcp_resend_limit(None);
                         }
-                        pending_write = Some(PendingWsSend {
-                            message: Some(message),
-                            dispatch_guard,
-                            receipt,
-                        });
+                        pending_write =
+                            Some(PendingWsSend::new(message, compressed, dispatch_guard, receipt));
                     }
                     // Pause reads at the ingress bounds, but keep dispatch commands
                     // runnable: a reused connection sends before draining ingress.
@@ -955,11 +1012,28 @@ impl ResponsesWebsocketConnection {
         // The serialized size is not known without traversing the request (an
         // individual item may carry a large tool result or data URL). Admit the
         // job before taking its owned snapshot; request history is shared.
-        let (request_text, digest) = run_blocking_json(|| {
+        // A frame proven small is encoded in the short lane instead of waiting
+        // behind bulk jobs. The proof stops at the small bound, so a large
+        // request costs at most that much extra work before the bulk job.
+        let small = run_small_blocking_json(|| {
             let request = request.clone();
-            move || serialize_websocket_request(&request, capture_digest)
+            move || {
+                websocket_request_fits(&request, SMALL_JSON_REQUEST_BYTES)
+                    .then(|| serialize_websocket_request(&request, capture_digest))
+                    .transpose()
+            }
         })
         .await?;
+        let (request_text, digest) = match small {
+            Some(serialized) => serialized,
+            None => {
+                run_blocking_json(|| {
+                    let request = request.clone();
+                    move || serialize_websocket_request(&request, capture_digest)
+                })
+                .await?
+            }
+        };
         let encoded_request: Bytes = request_text.clone().into();
         let (tx_send_complete, rx_send_complete) = oneshot::channel();
         queue_started();
@@ -1520,8 +1594,14 @@ async fn connect_websocket(
 
     let metadata = ResponsesStreamMetadata::from_headers(response.headers());
     metadata.apply_turn_state(turn_state.as_deref());
+    // The handshake already rejected any extension this client did not offer.
+    let compressed = response
+        .headers()
+        .get_all(http::header::SEC_WEBSOCKET_EXTENSIONS)
+        .iter()
+        .any(|value| value.to_str().is_ok_and(|value| value.contains("permessage-deflate")));
     Ok(ConnectedWebsocket {
-        stream: WsStream::new(stream),
+        stream: WsStream::new(stream, compressed),
         response,
         metadata,
     })
@@ -2088,6 +2168,31 @@ async fn send_websocket_request(
     result?;
 
     Ok(())
+}
+
+/// Whether the request encodes to at most `limit` bytes. Encoding stops at the
+/// first write past the limit, which bounds the bytes produced but not the
+/// bytes scanned: one long escape-free string is scanned whole before that
+/// write. An encoding error also reports `false`, leaving the bulk path to
+/// produce the request or its error.
+fn websocket_request_fits(request: &ResponsesWsRequest, limit: usize) -> bool {
+    struct Budget(usize);
+
+    impl std::io::Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::Other)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    serde_json::to_writer(Budget(limit), request).is_ok()
 }
 
 fn serialize_websocket_request(

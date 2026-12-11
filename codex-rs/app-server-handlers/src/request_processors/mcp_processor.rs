@@ -18,7 +18,6 @@ use super::McpServerStatusSnapshot;
 use super::McpServerToolCallParams;
 use super::McpServerToolCallResponse;
 use super::McpSnapshotDetail;
-use super::PathBuf;
 use super::Result;
 use super::ThreadId;
 use super::ThreadManager;
@@ -107,12 +106,11 @@ impl McpRequestProcessor {
         })
     }
 
-    async fn load_latest_config(
-        &self,
-        fallback_cwd: Option<PathBuf>,
-    ) -> Result<Config, JSONRPCErrorError> {
+    async fn load_threadless_mcp_config(&self) -> Result<Config, JSONRPCErrorError> {
+        // Keep threadless inventory and resource reads on the same fresh, non-project
+        // config. A resource read must not start a server from a cached older edit.
         self.config_manager
-            .load_latest_config(fallback_cwd)
+            .load_non_project_config()
             .await
             .map_config_load_error()
     }
@@ -149,15 +147,7 @@ impl McpRequestProcessor {
                     .map_config_load_error()?;
                 (config, Some(thread))
             }
-            None => {
-                // Read the latest catalog without inheriting the server process's project config.
-                let config = self
-                    .config_manager
-                    .load_non_project_config()
-                    .await
-                    .map_config_load_error()?;
-                (config, None)
-            }
+            None => (self.load_threadless_mcp_config().await?, None),
         };
         let mcp_manager = self.thread_manager.mcp_manager();
         let (mcp_config, runtime_context) = match thread {
@@ -294,7 +284,7 @@ impl McpRequestProcessor {
             return Self::mcp_resource_read_response(result);
         }
 
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
+        let config = self.load_threadless_mcp_config().await?;
         let mcp_manager = self.thread_manager.mcp_manager();
         let mcp_config = mcp_manager.runtime_config(&config).await;
         let environment_manager = self.thread_manager.environment_manager();

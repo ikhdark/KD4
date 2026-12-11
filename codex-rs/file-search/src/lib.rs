@@ -36,6 +36,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
 
 
@@ -1002,6 +1003,13 @@ fn matcher_worker(
     mut nucleo: Nucleo<IndexedPath>,
 ) -> anyhow::Result<()> {
     const TICK_TIMEOUT_MS: u64 = 10;
+    // Every publication ranks the whole matched set. While the walk or the
+    // matcher is still running, a repeat publication of the same query
+    // generation waits for a multiple of what the previous one cost. The first
+    // publication of a generation and the terminal one are never deferred.
+    const RANK_COOLDOWN_FACTOR: u32 = 4;
+    const MAX_RANK_COOLDOWN: Duration = Duration::from_millis(200);
+    let mut last_rank: Option<(Instant, Duration)> = None;
     let config = Config::DEFAULT.match_paths();
     let mut indices_matcher = inner.compute_indices.then(|| Matcher::new(config.clone()));
     let mut rank_matcher = Matcher::new(config);
@@ -1065,7 +1073,10 @@ fn matcher_worker(
                     }
                     WorkSignal::NucleoNotify => {
                         nucleo_notify_queued.store(false, Ordering::Release);
-                        if !will_notify {
+                        // After the walk, a matcher notification may be the
+                        // one that settles the search, so it replaces a
+                        // deferred tick instead of waiting behind it.
+                        if !will_notify || walk_finished {
                             will_notify = true;
                             next_notify = after(Duration::from_millis(TICK_TIMEOUT_MS));
                         }
@@ -1075,10 +1086,10 @@ fn matcher_worker(
                         walk_diagnostics = inner.walk_diagnostics.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                         metadata_changed = true;
-                        if !will_notify {
-                            will_notify = true;
-                            next_notify = after(Duration::from_millis(0));
-                        }
+                        // Replace any pending tick: the terminal publication
+                        // must not wait behind a deferred intermediate one.
+                        will_notify = true;
+                        next_notify = after(Duration::from_millis(0));
                     }
                     WorkSignal::Shutdown => {
                         break;
@@ -1102,7 +1113,24 @@ fn matcher_worker(
                 }
                 let current_pattern = &nucleo.pattern.column_pattern(0).atoms;
                 let snapshot_pattern = &nucleo.snapshot().pattern().column_pattern(0).atoms;
+                let settled = walk_finished && !status.running;
+                if metadata_changed
+                    && current_pattern == snapshot_pattern
+                    && !settled
+                    && last_snapshot.generation == query.generation
+                    && let Some((ranked_at, rank_cost)) = last_rank
+                    && let Some(wait) = (rank_cost * RANK_COOLDOWN_FACTOR)
+                        .min(MAX_RANK_COOLDOWN)
+                        .checked_sub(ranked_at.elapsed())
+                    && !wait.is_zero()
+                {
+                    // `metadata_changed` stays set for the rescheduled tick.
+                    will_notify = true;
+                    next_notify = after(wait);
+                    continue;
+                }
                 if metadata_changed && current_pattern == snapshot_pattern {
+                    let rank_started = Instant::now();
                     let snapshot = nucleo.snapshot();
                     let limit = inner.limit.min(snapshot.matched_item_count() as usize);
                     let pattern = snapshot.pattern().column_pattern(0);
@@ -1174,6 +1202,7 @@ fn matcher_worker(
                     last_snapshot = result;
                     inner.reporter.on_update(&last_snapshot);
                     metadata_changed = false;
+                    last_rank = Some((Instant::now(), rank_started.elapsed()));
                 } else if current_pattern == snapshot_pattern
                     && last_snapshot.generation != query.generation
                 {

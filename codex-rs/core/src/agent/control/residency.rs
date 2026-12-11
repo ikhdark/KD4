@@ -28,6 +28,15 @@ use tracing::warn;
 const RESIDENCY_MATERIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const RESIDENCY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const RESIDENCY_ACQUISITION_TIMEOUT: Duration = Duration::from_secs(60);
+// Idle residents beyond the execution limit are a reload cache only: active
+// turns stay bounded by the execution limiter. This fixed ceiling on the extra
+// idle residents is a chosen constant, not a measured memory budget.
+const RESIDENT_IDLE_HEADROOM_MAX: usize = 8;
+
+/// As many idle residents again as there are execution slots, up to the ceiling.
+fn resident_capacity(execution_capacity: usize) -> usize {
+    execution_capacity.saturating_add(execution_capacity.min(RESIDENT_IDLE_HEADROOM_MAX))
+}
 
 #[derive(Default)]
 pub(super) struct V2Residency {
@@ -122,10 +131,17 @@ impl AgentControl {
         state: &Arc<ThreadManagerState>,
         protected_thread_id: Option<ThreadId>,
     ) -> CodexResult<V2ResidencySlot> {
-        let capacity = self.agent_execution_limiter.max_threads();
+        let execution_capacity = self.agent_execution_limiter.max_threads();
         Arc::clone(&self.v2_residency)
-            .reserve_slot(state, capacity, protected_thread_id)
+            .reserve_slot(state, resident_capacity(execution_capacity), protected_thread_id)
             .await
+            .map_err(|error| match error {
+                // Report the configured execution limit, as before.
+                CodexErr::AgentLimitReached { .. } => CodexErr::AgentLimitReached {
+                    max_threads: execution_capacity,
+                },
+                error => error,
+            })
     }
 
     pub(super) async fn touch_loaded_v2_residency(

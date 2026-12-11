@@ -1168,18 +1168,74 @@ async fn find_project_root(
         return Ok(None);
     }
 
+    // Listed up front: a lazily mapped walk would hold a borrowing closure
+    // across the probes below, and this future must stay `Send`.
+    let mut candidates = Vec::new();
     for ancestor in cwd.ancestors() {
         for marker in project_root_markers {
             let marker_path = ancestor.join(marker);
-            if cached_discovery_metadata(fs, &marker_path, probes)
-                .await?
-                .is_some()
-            {
-                return Ok(Some(ancestor));
-            }
+            candidates.push((ancestor.clone(), marker_path));
         }
     }
-    Ok(None)
+    first_present_discovery_probe(fs, candidates, probes).await
+}
+
+// Marker probes in flight at once while walking toward the filesystem root.
+// Unmeasured; kept small because probes past the eventual hit are discarded.
+const MAX_CONCURRENT_DISCOVERY_PROBES: usize = 4;
+
+/// Returns the owner of the first `(owner, probed path)` candidate whose path
+/// exists. Results are consumed strictly in candidate order, so the nearest
+/// hit and the first error win exactly as in a one-at-a-time walk; a probe
+/// started past that point is dropped and its outcome never observed. The
+/// first candidate is probed alone: it is the common hit and then costs one
+/// metadata request, as before.
+async fn first_present_discovery_probe(
+    fs: &dyn ExecutorFileSystem,
+    candidates: Vec<(AbsolutePathBuf, AbsolutePathBuf)>,
+    probes: &mut DiscoveryProbes,
+) -> io::Result<Option<AbsolutePathBuf>> {
+    use futures::StreamExt;
+
+    let mut candidates = candidates.into_iter();
+    let Some((owner, path)) = candidates.next() else {
+        return Ok(None);
+    };
+    if cached_discovery_metadata(fs, &path, probes)
+        .await?
+        .is_some()
+    {
+        return Ok(Some(owner));
+    }
+
+    let mut in_flight = futures::stream::FuturesOrdered::new();
+    loop {
+        while in_flight.len() < MAX_CONCURRENT_DISCOVERY_PROBES {
+            let Some((owner, path)) = candidates.next() else {
+                break;
+            };
+            // Reuse is decided when the probe starts; it holds no borrow of
+            // `probes` while in flight.
+            let known = probes.get(&path).cloned();
+            in_flight.push_back(async move {
+                let metadata = match known {
+                    Some(metadata) => Ok(metadata),
+                    None => discovery_metadata(fs, &path).await,
+                };
+                (owner, path, metadata)
+            });
+        }
+        let Some((owner, path, metadata)) = in_flight.next().await else {
+            return Ok(None);
+        };
+        let metadata = metadata?;
+        let present = metadata.is_some();
+        // Keep the request-local reuse for every probe this walk did observe.
+        probes.insert(path, metadata);
+        if present {
+            return Ok(Some(owner));
+        }
+    }
 }
 
 async fn find_git_checkout_root(
@@ -1195,15 +1251,12 @@ async fn find_git_checkout_root(
         },
     };
 
+    let mut candidates = Vec::new();
     for dir in base.ancestors() {
-        if cached_discovery_metadata(fs, &dir.join(".git"), probes)
-            .await?
-            .is_some()
-        {
-            return Ok(Some(dir));
-        }
+        let dot_git = dir.join(".git");
+        candidates.push((dir, dot_git));
     }
-    Ok(None)
+    first_present_discovery_probe(fs, candidates, probes).await
 }
 
 type DiscoveryProbes =
@@ -1276,6 +1329,8 @@ async fn load_project_layers(
     codex_home: &Path,
     strict_config: bool,
 ) -> io::Result<LoadedProjectLayers> {
+    use futures::StreamExt;
+
     let codex_home_abs = AbsolutePathBuf::from_absolute_path(codex_home)?;
     let codex_home_normalized = fs
         .canonicalize(&PathUri::from_abs_path(&codex_home_abs), None)
@@ -1296,166 +1351,34 @@ async fn load_project_layers(
         .collect::<Vec<_>>();
     dirs.reverse();
 
+    // Each directory's layer depends only on its own trust decision and its own
+    // files, so read-only acquisition overlaps across directories. Outcomes are
+    // taken root-to-cwd, which keeps layer precedence, warning order and the
+    // first reported error exactly as in a one-directory-at-a-time walk.
+    let mut dirs = dirs.into_iter();
+    let mut in_flight = futures::stream::FuturesOrdered::new();
     let mut layers = Vec::new();
     let mut startup_warnings = Vec::new();
-    for dir in dirs {
-        let decision = trust_context.decision_for_dir(&dir);
-        let disabled_reason = trust_context.disabled_reason_for_decision(&decision);
-        let dot_codex_abs = dir.join(".codex");
-        let hooks_config_folder_override = trust_context.root_checkout_hooks_folder_for_dir(&dir);
-        let dot_codex_uri = PathUri::from_abs_path(&dot_codex_abs);
-        let (local_exists, local_missing) = match fs.get_metadata(&dot_codex_uri, None).await {
-            Ok(metadata) => (metadata.is_directory, false),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (false, true),
-            Err(err) if err.kind() == io::ErrorKind::NotADirectory => (false, false),
-            // Keep a disabled placeholder for an inaccessible project, but
-            // do not let irrelevant filesystem errors reject trusted layers.
-            Err(_) if disabled_reason.is_some() => (true, false),
-            Err(err) => {
-                return Err(io::Error::new(
-                    err.kind(),
-                    format!("Failed to inspect {}: {err}", dot_codex_abs.display()),
-                ));
-            }
-        };
-        let hooks_exist = if !local_exists {
-            if let Some(folder) = &hooks_config_folder_override {
-                match discovery_metadata(fs, folder).await {
-                    Ok(metadata) => metadata.is_some_and(|metadata| metadata.is_directory),
-                    Err(_) if disabled_reason.is_some() => true,
-                    Err(error) => return Err(error),
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if !local_exists && !hooks_exist {
-            continue;
-        }
-
-        // A missing worktree-local directory cannot alias CODEX_HOME or
-        // contain config.toml. Keep probing present or non-directory paths
-        // so symlink and read-error behavior is unchanged for those cases.
-        let dot_codex_normalized = if local_missing {
-            dot_codex_uri
-        } else {
-            fs.canonicalize(&dot_codex_uri, None)
-                .await
-                .unwrap_or(dot_codex_uri)
-        };
-        if dot_codex_abs == codex_home_abs || dot_codex_normalized == codex_home_normalized {
-            continue;
-        }
-        if disabled_reason.is_some() {
-            layers.push(project_layer_entry(
-                &dot_codex_abs,
-                TomlValue::Table(toml::map::Map::new()),
-                disabled_reason,
-                hooks_config_folder_override,
+    loop {
+        while in_flight.len() < MAX_CONCURRENT_PROJECT_LAYER_LOADS {
+            let Some(dir) = dirs.next() else {
+                break;
+            };
+            in_flight.push_back(load_project_layer(
+                fs,
+                dir,
+                trust_context,
+                &codex_home_abs,
+                &codex_home_normalized,
+                strict_config,
             ));
-            continue;
         }
-        let config_file = dot_codex_abs.join(CONFIG_TOML_FILE);
-        let contents = if local_missing {
-            None
-        } else {
-            let config_file_uri = PathUri::from_abs_path(&config_file);
-            match fs.read_file_text(&config_file_uri, /*sandbox*/ None).await {
-                Ok(contents) => Some(contents),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-                Err(err) => {
-                    let config_file_display = config_file.as_path().display();
-                    return Err(io::Error::new(
-                        err.kind(),
-                        format!("Failed to read project config file {config_file_display}: {err}"),
-                    ));
-                }
-            }
+        let Some(outcome) = in_flight.next().await else {
+            break;
         };
-        match contents {
-            Some(contents) => {
-                let config: TomlValue = match toml::from_str(&contents) {
-                    Ok(config) => config,
-                    Err(e) => {
-                        if decision.is_trusted() {
-                            let config_file_display = config_file.as_path().display();
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "Error parsing project config file {config_file_display}: {e}"
-                                ),
-                            ));
-                        }
-                        layers.push(project_layer_entry(
-                            &dot_codex_abs,
-                            TomlValue::Table(toml::map::Map::new()),
-                            disabled_reason.clone(),
-                            hooks_config_folder_override.clone(),
-                        ));
-                        continue;
-                    }
-                };
-                let mut config = config;
-                let ignored_project_config_keys = sanitize_project_config(&mut config);
-                // Linked worktrees never use their local hooks. The effective
-                // root-checkout subtree is validated against its own source.
-                if decision.is_trusted() && hooks_config_folder_override.is_some()
-                    && let Some(table) = config.as_table_mut()
-                {
-                    table.remove("hooks");
-                }
-                if disabled_reason.is_none() && strict_config {
-                    validate_config_toml_strictly(
-                        config_file.as_path(),
-                        &contents,
-                        &config,
-                        dot_codex_abs.as_path(),
-                    )?;
-                }
-                let config =
-                    resolve_relative_paths_in_config_toml(config, dot_codex_abs.as_path())?;
-                let config = merge_root_checkout_project_hooks(
-                    fs,
-                    config,
-                    hooks_config_folder_override.as_ref(),
-                    decision.is_trusted(),
-                    strict_config,
-                )
-                .await?;
-                if disabled_reason.is_none() && !ignored_project_config_keys.is_empty() {
-                    startup_warnings.push(project_ignored_config_keys_warning(
-                        &dot_codex_abs,
-                        &ignored_project_config_keys,
-                    ));
-                }
-                let entry = project_layer_entry(
-                    &dot_codex_abs,
-                    config,
-                    disabled_reason.clone(),
-                    hooks_config_folder_override.clone(),
-                );
-                layers.push(entry.with_raw_toml(contents, dot_codex_abs.clone()));
-            }
-            None => {
-                // With no config.toml, keep the project layer for inherited
-                // hooks and any subfolders significant to the ConfigLayerStack.
-                let config = merge_root_checkout_project_hooks(
-                    fs,
-                    TomlValue::Table(toml::map::Map::new()),
-                    hooks_config_folder_override.as_ref(),
-                    decision.is_trusted(),
-                    strict_config,
-                )
-                .await?;
-                layers.push(project_layer_entry(
-                    &dot_codex_abs,
-                    config,
-                    disabled_reason,
-                    hooks_config_folder_override,
-                ));
-            }
+        if let Some((layer, startup_warning)) = outcome? {
+            layers.push(layer);
+            startup_warnings.extend(startup_warning);
         }
     }
 
@@ -1463,6 +1386,189 @@ async fn load_project_layers(
         layers,
         startup_warnings,
     })
+}
+
+// Directories between the project root and cwd acquired at once. Unmeasured;
+// each slot is a few metadata requests and at most two small file reads.
+const MAX_CONCURRENT_PROJECT_LAYER_LOADS: usize = 4;
+
+/// Loads the project layer of one directory: `None` when it contributes no
+/// layer, otherwise the layer and its startup warning, if any.
+async fn load_project_layer(
+    fs: &dyn ExecutorFileSystem,
+    dir: AbsolutePathBuf,
+    trust_context: &ProjectTrustContext,
+    codex_home_abs: &AbsolutePathBuf,
+    codex_home_normalized: &PathUri,
+    strict_config: bool,
+) -> io::Result<Option<(ConfigLayerEntry, Option<String>)>> {
+    let decision = trust_context.decision_for_dir(&dir);
+    let disabled_reason = trust_context.disabled_reason_for_decision(&decision);
+    let dot_codex_abs = dir.join(".codex");
+    let hooks_config_folder_override = trust_context.root_checkout_hooks_folder_for_dir(&dir);
+    let dot_codex_uri = PathUri::from_abs_path(&dot_codex_abs);
+    let (local_exists, local_missing) = match fs.get_metadata(&dot_codex_uri, None).await {
+        Ok(metadata) => (metadata.is_directory, false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (false, true),
+        Err(err) if err.kind() == io::ErrorKind::NotADirectory => (false, false),
+        // Keep a disabled placeholder for an inaccessible project, but
+        // do not let irrelevant filesystem errors reject trusted layers.
+        Err(_) if disabled_reason.is_some() => (true, false),
+        Err(err) => {
+            return Err(io::Error::new(
+                err.kind(),
+                format!("Failed to inspect {}: {err}", dot_codex_abs.display()),
+            ));
+        }
+    };
+    let hooks_exist = if !local_exists {
+        if let Some(folder) = &hooks_config_folder_override {
+            match discovery_metadata(fs, folder).await {
+                Ok(metadata) => metadata.is_some_and(|metadata| metadata.is_directory),
+                Err(_) if disabled_reason.is_some() => true,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !local_exists && !hooks_exist {
+        return Ok(None);
+    }
+
+    // A missing worktree-local directory cannot alias CODEX_HOME or
+    // contain config.toml. Keep probing present or non-directory paths
+    // so symlink and read-error behavior is unchanged for those cases.
+    let dot_codex_normalized = if local_missing {
+        dot_codex_uri
+    } else {
+        fs.canonicalize(&dot_codex_uri, None)
+            .await
+            .unwrap_or(dot_codex_uri)
+    };
+    if dot_codex_abs == *codex_home_abs || dot_codex_normalized == *codex_home_normalized {
+        return Ok(None);
+    }
+    if disabled_reason.is_some() {
+        return Ok(Some((
+            project_layer_entry(
+                &dot_codex_abs,
+                TomlValue::Table(toml::map::Map::new()),
+                disabled_reason,
+                hooks_config_folder_override,
+            ),
+            None,
+        )));
+    }
+    let config_file = dot_codex_abs.join(CONFIG_TOML_FILE);
+    let contents = if local_missing {
+        None
+    } else {
+        let config_file_uri = PathUri::from_abs_path(&config_file);
+        match fs.read_file_text(&config_file_uri, /*sandbox*/ None).await {
+            Ok(contents) => Some(contents),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                let config_file_display = config_file.as_path().display();
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("Failed to read project config file {config_file_display}: {err}"),
+                ));
+            }
+        }
+    };
+    match contents {
+        Some(contents) => {
+            let config: TomlValue = match toml::from_str(&contents) {
+                Ok(config) => config,
+                Err(e) => {
+                    if decision.is_trusted() {
+                        let config_file_display = config_file.as_path().display();
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "Error parsing project config file {config_file_display}: {e}"
+                            ),
+                        ));
+                    }
+                    return Ok(Some((
+                        project_layer_entry(
+                            &dot_codex_abs,
+                            TomlValue::Table(toml::map::Map::new()),
+                            disabled_reason.clone(),
+                            hooks_config_folder_override.clone(),
+                        ),
+                        None,
+                    )));
+                }
+            };
+            let mut config = config;
+            let ignored_project_config_keys = sanitize_project_config(&mut config);
+            // Linked worktrees never use their local hooks. The effective
+            // root-checkout subtree is validated against its own source.
+            if decision.is_trusted() && hooks_config_folder_override.is_some()
+                && let Some(table) = config.as_table_mut()
+            {
+                table.remove("hooks");
+            }
+            if disabled_reason.is_none() && strict_config {
+                validate_config_toml_strictly(
+                    config_file.as_path(),
+                    &contents,
+                    &config,
+                    dot_codex_abs.as_path(),
+                )?;
+            }
+            let config =
+                resolve_relative_paths_in_config_toml(config, dot_codex_abs.as_path())?;
+            let config = merge_root_checkout_project_hooks(
+                fs,
+                config,
+                hooks_config_folder_override.as_ref(),
+                decision.is_trusted(),
+                strict_config,
+            )
+            .await?;
+            let startup_warning = (disabled_reason.is_none()
+                && !ignored_project_config_keys.is_empty())
+            .then(|| {
+                project_ignored_config_keys_warning(&dot_codex_abs, &ignored_project_config_keys)
+            });
+            let entry = project_layer_entry(
+                &dot_codex_abs,
+                config,
+                disabled_reason.clone(),
+                hooks_config_folder_override.clone(),
+            );
+            Ok(Some((
+                entry.with_raw_toml(contents, dot_codex_abs.clone()),
+                startup_warning,
+            )))
+        }
+        None => {
+            // With no config.toml, keep the project layer for inherited
+            // hooks and any subfolders significant to the ConfigLayerStack.
+            let config = merge_root_checkout_project_hooks(
+                fs,
+                TomlValue::Table(toml::map::Map::new()),
+                hooks_config_folder_override.as_ref(),
+                decision.is_trusted(),
+                strict_config,
+            )
+            .await?;
+            Ok(Some((
+                project_layer_entry(
+                    &dot_codex_abs,
+                    config,
+                    disabled_reason,
+                    hooks_config_folder_override,
+                ),
+                None,
+            )))
+        }
+    }
 }
 
 /// For linked worktrees, preserve ordinary worktree-local project config while

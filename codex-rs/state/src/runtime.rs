@@ -532,6 +532,11 @@ pub async fn connect_sqlite_pool_with_retry(
     loop {
         let result = SqlitePoolOptions::new()
             .max_connections(max_connections)
+            // An idle connection's worker is an in-process thread that the
+            // on-release ping already found alive with an empty command queue,
+            // and nothing can send to it while idle. A dead worker still fails
+            // its first command with WorkerCrashed and is discarded on release.
+            .test_before_acquire(false)
             .connect_with(options.clone())
             .await;
         match result {

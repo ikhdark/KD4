@@ -1937,11 +1937,9 @@
         hydration.files_read = selected.size;
         // All started native calls settle before propagating an unexpected
         // processing error. Ordinary per-file read errors remain in the rows.
-        for (let offset = 0; offset < order.length; offset += 8) {
-          const batch = await Promise.allSettled(order.slice(offset, offset + 8)
-            .map(entry => hydrateFile(entry, selected.has(entry))));
-          for (const result of batch) if (result.status === "rejected") throw result.reason;
-        }
+        // At most eight are in flight; a slot refills as soon as its read ends.
+        await __codex_bounded_in_order(order, 8,
+          entry => hydrateFile(entry, selected.has(entry)));
         for (const entry of order) {
           hydration.complete &&= entry.hydration.complete;
           hydration.truncated ||= entry.hydration.truncated;

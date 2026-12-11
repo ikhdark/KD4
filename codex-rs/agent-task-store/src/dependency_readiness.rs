@@ -83,6 +83,9 @@ impl LocalAgentTaskStore {
             if eager { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" }
         ).await?;
         let mut proofs = Vec::with_capacity(targets.len());
+        // One batch is one read-only operation in this transaction, until the
+        // promotion below. A retry begins a new transaction and a new observation.
+        let mut observation = DependencyObservation::default();
         for target in targets {
             proofs.push(
                 Self::verify_plan_worker_proof_tx(
@@ -90,6 +93,7 @@ impl LocalAgentTaskStore {
                     root_session_id,
                     repository,
                     target,
+                    &mut observation,
                 )
                 .await?,
             );
@@ -106,6 +110,7 @@ impl LocalAgentTaskStore {
         root_session_id: &str,
         repository: &RepositoryIdentity,
         target: &PlanWorkerProofTarget,
+        observation: &mut DependencyObservation,
     ) -> StoreResult<VerifiedPlanWorkerProof> {
         let assignment = load_assignment_tx(transaction, target.assignment_id).await?;
         if assignment.root_session_id != root_session_id {
@@ -152,7 +157,9 @@ impl LocalAgentTaskStore {
             })?;
 
         let admissions = load_dependency_admissions_tx(transaction, assignment.assignment_id).await?;
-        let blockers = dependency_authority_blockers_tx(transaction, &assignment, &admissions).await?;
+        let blockers = observe_dependency_authority_observed_tx(
+            transaction, &assignment, &admissions, &mut false, observation,
+        ).await?;
         if !blockers.is_empty() {
             return Err(StoreError::DependencyBlocked { blockers });
         }
@@ -202,7 +209,7 @@ impl LocalAgentTaskStore {
         let call: ValidationCall = decode(&call_body)?;
         // Supply only the selected result and call: unrelated criteria cannot
         // select an uncited call or force extra live-source checks.
-        let (assessments, _) = source_inspection::assess_with_calls_tx(
+        let (assessments, _) = source_inspection::assess_with_calls_observed_tx(
             transaction,
             &assignment,
             &attempt,
@@ -210,6 +217,7 @@ impl LocalAgentTaskStore {
             &receipt.validation_call_ids,
             false,
             std::slice::from_ref(&call),
+            &mut observation.sources,
         )
         .await?;
         let assessment = assessments

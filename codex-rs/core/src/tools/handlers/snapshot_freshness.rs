@@ -7,10 +7,12 @@ use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
+use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::FunctionCallError;
+use crate::context_manager::ContextManager;
 use crate::tool_history::ReadStatusQuery;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
@@ -25,6 +27,10 @@ use crate::tools::registry::ToolExecutor;
 pub(crate) struct CheckSnapshotFreshnessHandler;
 
 const MAX_CHECKS: usize = 32;
+// Distinct paths hashed at once within one call. Unmeasured; sized below the
+// eight-wide metadata and hydration fan-outs because each slot streams a
+// whole file of any size.
+const MAX_CONCURRENT_ACQUISITIONS: usize = 4;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,10 +46,28 @@ struct Observation {
     observed_at: String,
 }
 
-// Invocation-local only. Serial acquisition bounds filesystem contention and
-// keeps cancellation/task lifetime with the existing checksum owner. Different
-// expected identities still share one authorized read of the same bound path.
+// Invocation-local only. A bounded number of distinct paths are hashed at once
+// to limit filesystem contention. Every acquisition stays a future of this
+// handler, never a spawned task, which keeps cancellation/task lifetime with
+// the existing checksum owner. Different expected identities still share one
+// authorized read of the same bound path.
 type Observations = BTreeMap<(String, String), Observation>;
+
+/// A check whose expected identity is resolved and whose outcome now depends
+/// only on the observation of its path.
+struct PendingCheck {
+    args: CheckInput,
+    value: serde_json::Value,
+    started: chrono::DateTime<chrono::Utc>,
+    key: (String, String),
+    paths: [PathBuf; 1],
+    expected: String,
+}
+
+enum Check {
+    Settled(serde_json::Value),
+    Pending(Box<PendingCheck>),
+}
 
 impl CheckInput {
     fn normalize(&mut self) -> Result<(), &'static str> {
@@ -101,7 +125,7 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
         });
         ToolSpec::Function(ResponsesApiTool {
             name: "check_snapshot_freshness".into(),
-            description: "Check current raw file bytes against an existing snapshot identity without redisplaying or retaining content. Supply single-file fields or checks (1–32); each item needs exactly one of source_sha256 or snapshot_id. Independent ordered matches/changed/unknown outcomes share one checksum acquisition per resolved environment/path within this call, even with different expected hashes. Acquisition is serial and bounded, not an atomic workspace snapshot. Source identity and UTC observation intervals are recorded; duplicate results retain the original interval, not a later freshness claim. Reuses checksum_file's authorized revision-guarded streaming SHA-256, including large/binary files: size/mtime alone never prove freshness. Unavailable/denied/unstable sources, missing/ambiguous attribution and unsupported backends remain unknown. HTML snapshot IDs are unknown, as is a mismatching hash that may identify rendered HTML or decoded UTF-16 text rather than raw bytes. Host/Git locators are not current filesystem sources. A match is point-in-time content equality, not acquisition/semantic coverage or a continuing guarantee. Never reruns a producer or refreshes historical snapshots.".into(),
+            description: "Check current raw file bytes against an existing snapshot identity without redisplaying or retaining content. Supply single-file fields or checks (1–32); each item needs exactly one of source_sha256 or snapshot_id. Independent ordered matches/changed/unknown outcomes share one checksum acquisition per resolved environment/path within this call, even with different expected hashes. Acquisition is bounded (at most 4 paths in flight; intervals may overlap), not an atomic workspace snapshot. Source identity and UTC observation intervals are recorded; duplicate results retain the original interval, not a later freshness claim. Reuses checksum_file's authorized revision-guarded streaming SHA-256, including large/binary files: size/mtime alone never prove freshness. Unavailable/denied/unstable sources, missing/ambiguous attribution and unsupported backends remain unknown. HTML snapshot IDs are unknown, as is a mismatching hash that may identify rendered HTML or decoded UTF-16 text rather than raw bytes. Host/Git locators are not current filesystem sources. A match is point-in-time content equality, not acquisition/semantic coverage or a continuing guarantee. Never reruns a producer or refreshes historical snapshots.".into(),
             strict: false, defer_loading: None,
             parameters: JsonSchema::object(properties, None, Some(false.into())),
             output_schema: Some(json!({"oneOf":[outcome, {
@@ -144,23 +168,74 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
             } else {
                 vec![raw]
             };
-            let mut observations = Observations::new();
-            let mut results = Vec::with_capacity(inputs.len());
-            for (index, input) in inputs.into_iter().enumerate() {
+            let invocation = &invocation;
+            // Expected identities resolve first, in input order and without
+            // hashing; a failure there settles its check with no acquisition.
+            let mut recorded = None;
+            let mut checks = Vec::with_capacity(inputs.len());
+            for input in inputs {
                 let parsed = serde_json::from_value::<CheckInput>(input.clone())
                     .map_err(|_| "invalid_check_fields")
                     .and_then(|mut args| {
                         args.normalize()?;
                         Ok(args)
                     });
-                let mut value = match parsed {
-                    Ok(args) => observe(&invocation, &args, &mut observations).await,
-                    Err(reason) if batch => json!({
+                checks.push(match parsed {
+                    Ok(args) => resolve(invocation, args, &mut recorded).await,
+                    Err(reason) if batch => Check::Settled(json!({
                         "path":input["path"].as_str().unwrap_or(""), "status":"unknown", "reason":reason,
                         "check_started_at":chrono::Utc::now().to_rfc3339(),
                         "observed_at":chrono::Utc::now().to_rfc3339(),
-                    }),
+                    })),
                     Err(reason) => return Err(FunctionCallError::RespondToModel(reason.into())),
+                });
+            }
+            // A history view held across the reads below would make a
+            // concurrent history write copy what it shares.
+            drop(recorded);
+            // One acquisition per resolved environment/path, admitted in
+            // first-use order under the first resolved spelling of that path.
+            let mut acquisitions: Vec<((String, String), String)> = Vec::new();
+            for check in &checks {
+                if let Check::Pending(pending) = check
+                    && !acquisitions.iter().any(|(key, _)| *key == pending.key)
+                {
+                    acquisitions.push((pending.key.clone(), pending.args.path.clone()));
+                }
+            }
+            // A slot refills as soon as its read settles, so one large file
+            // does not hold back the paths queued behind it.
+            let observations: Observations = futures::stream::iter(acquisitions)
+                .map(|(key, path)| async move {
+                    // A cancelled call starts no further acquisitions.
+                    if invocation.cancellation_token.is_cancelled() {
+                        return None;
+                    }
+                    let check_started_at = chrono::Utc::now().to_rfc3339();
+                    let checksum = checksum_source(invocation, &path)
+                        .await
+                        .map_err(|failure| failure.reason);
+                    Some((
+                        key,
+                        Observation {
+                            checksum,
+                            check_started_at,
+                            observed_at: chrono::Utc::now().to_rfc3339(),
+                        },
+                    ))
+                })
+                .buffer_unordered(MAX_CONCURRENT_ACQUISITIONS)
+                .filter_map(std::future::ready)
+                .collect()
+                .await;
+            let mut current = None;
+            let mut results = Vec::with_capacity(checks.len());
+            for (index, check) in checks.into_iter().enumerate() {
+                let mut value = match check {
+                    Check::Settled(value) => value,
+                    Check::Pending(pending) => {
+                        conclude(invocation, *pending, &observations, &mut current).await
+                    }
                 };
                 if batch {
                     value["input_index"] = json!(index);
@@ -173,7 +248,7 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
                 results.remove(0)
             };
             let result = JsonToolOutput::new(value);
-            crate::tools::context::ensure_exact_model_delivery(&result, &invocation)?;
+            crate::tools::context::ensure_exact_model_delivery(&result, invocation)?;
             Ok(boxed_tool_output(result))
         };
         // Checksums and history reads only observe; a legacy failure leaves no
@@ -186,11 +261,38 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
     }
 }
 
-async fn observe(
+/// One read-history view serves the lookups of a phase, which run back to back
+/// in memory: a view per lookup would only repeat the session-state lock.
+async fn shared_history<'a>(
     invocation: &ToolInvocation,
-    args: &CheckInput,
-    observations: &mut Observations,
+    view: &'a mut Option<ContextManager>,
+) -> &'a ContextManager {
+    let history = match view.take() {
+        Some(history) => history,
+        None => invocation.session.clone_history().await,
+    };
+    view.insert(history)
+}
+
+fn unknown(
+    mut value: serde_json::Value,
+    reason: &'static str,
+    started: chrono::DateTime<chrono::Utc>,
 ) -> serde_json::Value {
+    value["reason"] = json!(reason);
+    if value.get("observed_at").is_none() {
+        value["check_started_at"] = json!(started.to_rfc3339());
+        value["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    }
+    value
+}
+
+/// Resolve what one check expects before any path is hashed.
+async fn resolve(
+    invocation: &ToolInvocation,
+    args: CheckInput,
+    recorded: &mut Option<ContextManager>,
+) -> Check {
     let started = chrono::Utc::now();
     let mut value = json!({
         "path":args.path, "status":"unknown", "reason":"source_unavailable",
@@ -209,24 +311,27 @@ async fn observe(
     {
         Err("unsupported_source")
     } else {
-        check(invocation, args, &mut value, observations).await
+        expected_identity(invocation, &args, &mut value, recorded).await
     };
-    if let Err(reason) = result {
-        value["reason"] = json!(reason);
-        if value.get("observed_at").is_none() {
-            value["check_started_at"] = json!(started.to_rfc3339());
-            value["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
-        }
+    match result {
+        Ok((key, paths, expected)) => Check::Pending(Box::new(PendingCheck {
+            args,
+            value,
+            started,
+            key,
+            paths,
+            expected,
+        })),
+        Err(reason) => Check::Settled(unknown(value, reason, started)),
     }
-    value
 }
 
-async fn check(
+async fn expected_identity(
     invocation: &ToolInvocation,
     args: &CheckInput,
     value: &mut serde_json::Value,
-    observations: &mut Observations,
-) -> Result<(), &'static str> {
+    recorded: &mut Option<ContextManager>,
+) -> Result<((String, String), [PathBuf; 1], String), &'static str> {
     let environment = wait_for_tool_environment(
         &invocation.step_context.environments,
         &invocation.cancellation_token,
@@ -242,7 +347,9 @@ async fn check(
     value["canonical_uri"] = json!(path.to_string());
     let paths = [PathBuf::from(path.inferred_native_path_string())];
     let expected = if let Some(id) = &args.snapshot_id {
-        let history = invocation.session.clone_history().await;
+        // A snapshot ID is a digest of its recorded identity, source hash
+        // included, so any view that holds the record resolves it the same.
+        let history = shared_history(invocation, recorded).await;
         let status = history.read_status_page(
             &paths,
             Some(&environment.environment_id),
@@ -274,64 +381,84 @@ async fn check(
     };
     value["source_sha256"] = json!(expected);
     let key = (environment.environment_id.clone(), path.to_string());
-    if !observations.contains_key(&key) {
-        let check_started_at = chrono::Utc::now().to_rfc3339();
-        let checksum = checksum_source(invocation, &args.path)
-            .await
-            .map_err(|failure| failure.reason);
-        observations.insert(
-            key.clone(),
-            Observation {
-                checksum,
-                check_started_at,
-                observed_at: chrono::Utc::now().to_rfc3339(),
-            },
-        );
-    }
-    let observation = observations.get(&key).ok_or("source_unavailable")?;
-    // Failures and outcome-specific uncertainty still use the acquisition interval.
-    value["check_started_at"] = json!(observation.check_started_at);
-    value["observed_at"] = json!(observation.observed_at);
-    let checksum = observation.checksum.as_ref().map_err(|reason| *reason)?;
-    if invocation.cancellation_token.is_cancelled() {
-        return Err("cancelled");
-    }
-    let matches = checksum.sha256 == expected;
-    // Rendered HTML and decoded UTF-16 canonical hashes are not raw-file
-    // identities. A mismatch cannot establish a change in those representations.
-    if !matches && args.snapshot_id.is_none() {
-        if html_path(&args.path) {
-            return Err("representation_unavailable");
+    Ok((key, paths, expected))
+}
+
+/// Compare one resolved check with the observation of its path.
+async fn conclude(
+    invocation: &ToolInvocation,
+    pending: PendingCheck,
+    observations: &Observations,
+    current: &mut Option<ContextManager>,
+) -> serde_json::Value {
+    let PendingCheck {
+        args,
+        mut value,
+        started,
+        key,
+        paths,
+        expected,
+    } = pending;
+    let compared: Result<(), &'static str> = async {
+        // Only a call cancelled before this path's turn leaves it unobserved.
+        let observation = observations.get(&key).ok_or_else(|| {
+            if invocation.cancellation_token.is_cancelled() {
+                "cancelled"
+            } else {
+                "source_unavailable"
+            }
+        })?;
+        // Failures and outcome-specific uncertainty still use the acquisition interval.
+        value["check_started_at"] = json!(observation.check_started_at);
+        value["observed_at"] = json!(observation.observed_at);
+        let checksum = observation.checksum.as_ref().map_err(|reason| *reason)?;
+        if invocation.cancellation_token.is_cancelled() {
+            return Err("cancelled");
         }
-        let status = invocation.session.clone_history().await.read_status_page(
-            &paths,
-            Some(&environment.environment_id),
-            &ReadStatusQuery {
-                canonical_sha256: Some(expected.clone()),
-                ..Default::default()
-            },
-        );
-        if status["paths"][0]["snapshots"]
-            .as_array()
-            .is_some_and(|snapshots| {
-                snapshots
-                    .iter()
-                    .any(|snapshot| snapshot["source_sha256"] != expected)
-            })
-        {
-            return Err("representation_unavailable");
+        let matches = checksum.sha256 == expected;
+        // Rendered HTML and decoded UTF-16 canonical hashes are not raw-file
+        // identities. A mismatch cannot establish a change in those representations.
+        if !matches && args.snapshot_id.is_none() {
+            if html_path(&args.path) {
+                return Err("representation_unavailable");
+            }
+            // Taken after every acquisition, so never older than a view
+            // taken right after this path's own read.
+            let status = shared_history(invocation, current).await.read_status_page(
+                &paths,
+                Some(&key.0),
+                &ReadStatusQuery {
+                    canonical_sha256: Some(expected.clone()),
+                    ..Default::default()
+                },
+            );
+            if status["paths"][0]["snapshots"]
+                .as_array()
+                .is_some_and(|snapshots| {
+                    snapshots
+                        .iter()
+                        .any(|snapshot| snapshot["source_sha256"] != expected)
+                })
+            {
+                return Err("representation_unavailable");
+            }
         }
+        value["status"] = json!(if matches { "matches" } else { "changed" });
+        value["reason"] = json!(if matches {
+            "content_hash_matches"
+        } else {
+            "content_hash_changed"
+        });
+        value["checked_sha256"] = json!(checksum.sha256);
+        value["bytes_hashed"] = json!(checksum.bytes_hashed);
+        value["source_identity"] = json!(checksum.source_identity);
+        Ok(())
     }
-    value["status"] = json!(if matches { "matches" } else { "changed" });
-    value["reason"] = json!(if matches {
-        "content_hash_matches"
-    } else {
-        "content_hash_changed"
-    });
-    value["checked_sha256"] = json!(checksum.sha256);
-    value["bytes_hashed"] = json!(checksum.bytes_hashed);
-    value["source_identity"] = json!(checksum.source_identity);
-    Ok(())
+    .await;
+    match compared {
+        Ok(()) => value,
+        Err(reason) => unknown(value, reason, started),
+    }
 }
 
 /// Default reads of HTML outside the workspace may identify rendered text.

@@ -739,8 +739,20 @@ impl AgentControl {
                     task_message,
                 )
                 .await;
-            self.handle_thread_request_result(agent_id, state, Ok((receiver, submitted)))
-                .await
+            // Read the closure before the failed runtime is retired below; the
+            // sender's tool result then names it instead of an indistinct close.
+            let delivery_incomplete = matches!(submitted, Err(CodexErr::InternalAgentDied))
+                .then(|| receiver.delivery_incomplete_reason())
+                .flatten();
+            let result = self
+                .handle_thread_request_result(agent_id, state, Ok((receiver, submitted)))
+                .await;
+            match (result, delivery_incomplete) {
+                (Err(CodexErr::InternalAgentDied), Some(reason)) => {
+                    Err(CodexErr::AgentDeliveryIncomplete { reason })
+                }
+                (result, _) => result,
+            }
         };
         if let (Some(metadata), Ok(communication_id)) =
             (communication_log_metadata, result.as_ref())
@@ -799,6 +811,17 @@ impl AgentControl {
     ) -> CodexResult<String> {
         let (expected_thread, result) = request?;
         if matches!(result, Err(CodexErr::InternalAgentDied)) {
+            // A stream the event queue closed on a stalled consumer is not a
+            // lost task: attribute it before this runtime is retired, while
+            // the closed stream can still be identified.
+            if let Some(reason) = expected_thread.delivery_incomplete_reason() {
+                warn!(
+                    event.name = "codex.event_channel.delivery_incomplete",
+                    %agent_id,
+                    reason,
+                    "agent runtime ended after incomplete live delivery; its completed work remains in durable thread history"
+                );
+            }
             if Self::is_v2_resident_thread(&expected_thread) {
                 let retirement = tokio::time::timeout(
                     residency::RESIDENCY_ACQUISITION_TIMEOUT,

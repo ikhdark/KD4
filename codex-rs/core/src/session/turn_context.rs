@@ -233,7 +233,21 @@ impl PreparedOutputSchema {
         let mut errors = Vec::new();
         let mut charge = 0;
         let mut omitted = false;
-        for error in self.validator.iter_errors(&value) {
+        let collection_started = std::time::Instant::now();
+        let collected = self.validator.iter_errors(&value);
+        // The vendor materializes every error before returning this iterator;
+        // MAX_ERRORS bounds the report, not that work. Make it observable.
+        let materialized = collected.size_hint().0;
+        if materialized > MAX_ERRORS {
+            tracing::info!(
+                event.name = "codex.schema_validation.errors_materialized",
+                site = "final_output",
+                materialized,
+                shown_limit = MAX_ERRORS,
+                elapsed_us = u64::try_from(collection_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            );
+        }
+        for error in collected {
             if errors.len() == MAX_ERRORS {
                 omitted = true;
                 break;

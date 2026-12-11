@@ -748,7 +748,7 @@ fn build_code_mode_executors(
                     definition.description =
                         crate::tools::handlers::read_file::eager_read_file_description().into();
                 } else if definition.name == "update_plan" {
-                    definition.description = "Update a progress checklist or pin task requirements. Use exactly one non-null plan, set, or nonempty pin; at most one checklist step may be in_progress. To resolve against stored rows without a checklist action, pass nonempty resolve and exact current expected_revision only. Checklist statuses are not proof of task correctness. For inventory (including native or worker proof), report_blocked, measurements, or scope changes, use resolve_tool(\"update_plan\").description.".into();
+                    definition.description = "Update a progress checklist or pin task requirements. Use exactly one non-null plan, set, or nonempty pin; at most one checklist step may be in_progress. To resolve against stored rows without a checklist action, pass nonempty resolve and exact current expected_revision only. Checklist statuses are not proof of task correctness. The <codex_plan_state_v2> messages are the plan state: the latest has the current revision, and together they give each requirement's ID, text and status. No other tool reads the plan; every result returns the current revision and the IDs still unresolved. For an ordinary inventory:<id> obligation without a bound proof, pass only inventory: {dispositions: [{id: \"<id>\", status: \"verified\", evidence: \"<reference or concrete rationale>\"}]} (no_defect also closes; not_applicable, blocked and unverified leave it open). For registering inventory, native or worker proof, report_blocked, measurements, or scope changes, use resolve_tool(\"update_plan\").description.".into();
                 }
                 if read_task_eager_only
                     && !matches!(&*definition.name, "read_file" | "read_tool_output")
@@ -1344,9 +1344,6 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mu
                 TypedToolClass::RootTaskControl,
             );
         }
-        if agent_surface_stage == AgentSurfaceStage::SpawnOnly {
-            return;
-        }
         planned_tools.add_arc_with_exposure_and_authorization_class(
             multi_agent_v2_handler(SendMessageHandlerV2, tool_namespace),
             exposure,
@@ -1473,7 +1470,9 @@ fn add_mcp_runtime_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut 
 
     if let Some(deferred_mcp_tools) = context.deferred_mcp_tools {
         for tool in deferred_mcp_tools {
-            match McpHandler::new(tool.clone()) {
+            // Deferred exposure also defers compiling the input contract to the
+            // tool's first call; admission limits are still enforced here.
+            match McpHandler::deferred(tool.clone()) {
                 Ok(handler) => {
                     planned_tools.add_mcp_runtime(handler, ToolExposure::Deferred, authority(tool))
                 }

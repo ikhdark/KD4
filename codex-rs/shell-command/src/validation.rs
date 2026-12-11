@@ -2293,7 +2293,12 @@ fn is_direct_build_or_discovery(program: &str, args: &[String]) -> bool {
                     } else if argument.starts_with('-') || argument.contains('=') {
                         index += 1;
                     } else {
-                        return argument == "publish-local-codex-final";
+                        return matches!(
+                            argument.as_str(),
+                            "publish-local-codex-final"
+                                | "publish-local-codex-rebuild"
+                                | "publish-local-codex-pgo"
+                        );
                     }
                 }
                 false

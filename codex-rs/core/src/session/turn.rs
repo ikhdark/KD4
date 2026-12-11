@@ -1017,6 +1017,11 @@ pub(crate) fn run_turn<'a>(
                         &request_signals,
                         &settled_state,
                     );
+                    if let Some((guard, changed)) = turn_execution.take_guard_notice_outcome() {
+                        turn_context
+                            .turn_timing_state
+                            .record_steering_outcome(guard.steering_kind(), changed);
+                    }
                     // All owner outcomes have drained. Settle them even when a
                     // required sibling stops this generation; Drop can retain
                     // only settled failures and live validation questions.
@@ -1796,6 +1801,10 @@ pub(crate) fn run_turn<'a>(
                             // the hook or its descendants harmless.
                             repair_state.mutation_revision = current_revision
                                 .saturating_sub(stop_hook_bookkeeping_revisions);
+                            // The answer's wording is not part of the key: the first
+                            // block already bought the one repair that can fix answer
+                            // content. A reworded answer that draws the same feedback
+                            // against the same state and evidence is the repetition.
                             let repair = (
                                 completion_stop_report
                                     .continuation_feedback
@@ -1806,7 +1815,6 @@ pub(crate) fn run_turn<'a>(
                                     .collect::<Vec<_>>(),
                                 turn_execution.settled_revision_key(&repair_state),
                                 completion_evidence.clone(),
-                                completion_message.clone(),
                             );
                             if seen_stop_repairs.contains(&repair) {
                                 emit_status_affecting_turn_error(
@@ -2841,6 +2849,7 @@ async fn record_convergence_decision(
             .turn_timing_state
             .record_no_progress_directive();
         if let Some(guard) = guard {
+            turn_execution.guard_notice_delivered(guard);
             turn_context
                 .turn_timing_state
                 .record_convergence_guard_notice(match guard {

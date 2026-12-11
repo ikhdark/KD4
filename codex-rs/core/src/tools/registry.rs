@@ -2352,6 +2352,9 @@ impl ToolRegistry {
                                     &tool_name, input_schema, payload,
                                     parsed_function_arguments.as_ref(), true,
                                 )
+                                // The handler's rejection is proved; an
+                                // unevaluable pattern cannot explain it.
+                                && !is_validator_indeterminate(&failure)
                             {
                                 return FunctionCallError::structured(failure);
                             }
@@ -3023,7 +3026,7 @@ fn function_hook_tool_name_for(tool_name: &ToolName) -> HookToolName {
 /// Keeping the schema lets the rejection state the accepted shape, which is
 /// already known here, instead of spending another turn on a guess.
 struct CompiledArgumentValidator {
-    validator: jsonschema::Validator,
+    validator: Arc<jsonschema::Validator>,
     schema: Value,
 }
 
@@ -3034,15 +3037,16 @@ fn compile_code_mode_argument_validator(
     let Some(schema) = schema else {
         return Ok(None);
     };
-    codex_protocol::schema_validation::check_input_schema(schema).map_err(|error| {
+    // Same admission limits and compile inputs as before. When this effective
+    // schema is exactly a document another owner holds, as an MCP tool's
+    // canonical input schema is, that owner's compiled validator is reused;
+    // a schema that differs in any way gets its own.
+    let contract = codex_protocol::schema_validation::shared_schema_validator(schema).map_err(|error| {
         format!("tool `{tool_name}` rejected before execution: argument schema could not be compiled: {error}")
     })?;
-    let validator = jsonschema::options()
-        .with_retriever(codex_protocol::schema_validation::DenyExternalSchemaRetrieval)
-        .build(schema)
-        .map_err(|err| {
-            format!("tool `{tool_name}` rejected before execution: argument schema could not be compiled: {}", bounded_preflight_diagnostic(err.masked()))
-        })?;
+    let validator = contract.validator().map(Arc::clone).map_err(|err| {
+        format!("tool `{tool_name}` rejected before execution: argument schema could not be compiled: {}", bounded_preflight_diagnostic(err.masked()))
+    })?;
     Ok(Some(CompiledArgumentValidator {
         validator,
         schema: schema.clone(),
@@ -3247,7 +3251,7 @@ struct CodeModeArgumentPreflight {
 
 /// Bound formatting itself: truncating `error.to_string()` would first copy the
 /// entire rejected argument, and can hide the constraint behind a huge value.
-fn bounded_preflight_diagnostic(value: impl std::fmt::Display) -> String {
+pub(crate) fn bounded_preflight_diagnostic(value: impl std::fmt::Display) -> String {
     struct Bounded(String);
     impl std::fmt::Write for Bounded {
         fn write_str(&mut self, value: &str) -> std::fmt::Result {
@@ -3346,6 +3350,7 @@ impl CodeModeArgumentPreflight {
         })?;
         let focus_read_file_selectors =
             native_compatibility && tool_name.namespace.is_none() && tool_name.name == "read_file";
+        let mut tail_selector_errors = None;
         let (diagnostic, focused) = validator
             .as_ref()
             .and_then(|compiled| {
@@ -3354,17 +3359,26 @@ impl CodeModeArgumentPreflight {
                     &compiled.schema,
                     &value,
                     focus_read_file_selectors,
+                    Some(&mut tail_selector_errors),
                 )
             })
             .map_or((None, None), |(failure, focused)| (Some(failure), focused));
+        // An unresolved pattern evaluation proves nothing about the payload.
+        // A native decoder's rejection of the same payload does, so it keeps
+        // the explanation; selector rewrites apply only to proved violations.
+        let diagnostic = match diagnostic {
+            Some(failure) if is_validator_indeterminate(&failure) => {
+                let mut failure = native_rejection.map(reject).unwrap_or(failure);
+                failure.message = format!("tool `{tool_name}` rejected before execution: {}", failure.message);
+                return Err(failure);
+            }
+            diagnostic => diagnostic,
+        };
         match diagnostic.or_else(|| native_rejection.map(reject)) {
             Some(mut failure) => {
                 // A malformed tail selector is one error on that item, not
                 // a separate violation of every mutually exclusive branch.
-                if focus_read_file_selectors
-                    && let Some(compiled) = validator.as_ref()
-                    && let Some(indices) = read_file_snapshot_tail_errors(&compiled.validator, &value)
-                {
+                if let Some(indices) = tail_selector_errors {
                     let details = serde_json::json!({"message": failure.message, "field_errors": failure.field_errors,
                         "details": failure.details});
                     failure.message = "Invalid tail selector. Use kind=tail with optional integer lines (1..2000) and max_bytes (1..1048576). In Code Mode, the native error retains the full schema diagnostic in tool_failure.details.selector_branches.".into();
@@ -3502,8 +3516,10 @@ fn misplaced_resume_filter(value: &Value) -> bool {
 
 // Only summarize errors on tail selector items themselves. A root, array,
 // sibling, or member error still needs its original independent diagnostic.
+// `errors` must be the complete collection for `value`: one error elsewhere
+// withdraws the summary.
 fn read_file_snapshot_tail_errors(
-    validator: &jsonschema::Validator,
+    errors: &[jsonschema::ValidationError<'_>],
     value: &Value,
 ) -> Option<Vec<usize>> {
     let selectors = value.get("selectors")?.as_array()?;
@@ -3511,7 +3527,7 @@ fn read_file_snapshot_tail_errors(
         return None;
     }
     let mut indices = Vec::new();
-    for error in validator.iter_errors(value) {
+    for error in errors {
         let path = error.instance_path().as_str();
         let index = path.strip_prefix("/selectors/")?.parse::<usize>().ok()?;
         if selectors.get(index)?["kind"] != "tail" {
@@ -3531,8 +3547,31 @@ pub(crate) fn argument_schema_diagnostic(
     schema: &Value,
     value: &Value,
 ) -> Option<codex_protocol::tool_failure::ToolFailure> {
-    argument_schema_diagnostic_with_focus(validator, schema, value, false)
+    argument_schema_diagnostic_with_focus(validator, schema, value, false, None)
         .map(|(failure, _)| failure)
+}
+
+/// Names a regex match the validator could not finish. The vendor reports it
+/// as its whole result when the outcomes it tried disagree or exceed its
+/// search bound, so the value is neither accepted nor proved invalid.
+pub(crate) fn validator_indeterminate_reason(
+    error: &jsonschema::ValidationError<'_>,
+) -> Option<&'static str> {
+    use jsonschema::error::ValidationErrorKind;
+    match error.kind() {
+        ValidationErrorKind::BacktrackLimitExceeded { .. } => Some("backtrack_limit"),
+        ValidationErrorKind::RegexEngineFailure { .. } => Some("regex_engine_failure"),
+        _ => None,
+    }
+}
+
+/// An evaluator failure is rejected like any unadmitted call, but it is not
+/// `InvalidInput`: no argument correction is known to satisfy it.
+fn is_validator_indeterminate(failure: &codex_protocol::tool_failure::ToolFailure) -> bool {
+    failure
+        .details
+        .as_ref()
+        .is_some_and(|details| details.get("validator_indeterminate").is_some())
 }
 
 #[derive(Default)]
@@ -3546,6 +3585,9 @@ fn argument_schema_diagnostic_with_focus(
     schema: &Value,
     value: &Value,
     focus_read_file_selectors: bool,
+    // With the read_file focus, receives the tail-selector summary from this
+    // same collection, so the caller does not validate the payload again.
+    tail_selector_errors: Option<&mut Option<Vec<usize>>>,
 ) -> Option<(codex_protocol::tool_failure::ToolFailure, Option<SelectorFieldSummary>)> {
     use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode, ToolFieldError};
 
@@ -3725,16 +3767,68 @@ fn argument_schema_diagnostic_with_focus(
         omitted
     }
 
-    let errors = validator.iter_errors(value);
+    let collection_started = Instant::now();
+    // The display below reads at most MAX_FIELD_ERRORS errors from any one
+    // list and only notes whether another exists, so collection stops one
+    // past that: an oversized invalid payload no longer materializes every
+    // error just to show four. The read_file selector summaries read whole
+    // lists, so that one first-party schema keeps the complete collection.
+    let limit = if focus_read_file_selectors { usize::MAX } else { MAX_FIELD_ERRORS + 1 };
+    let jsonschema::BoundedErrors { errors, truncated, .. } =
+        validator.iter_errors_bounded(value, limit);
+    if focus_read_file_selectors && let Some(tail_selector_errors) = tail_selector_errors {
+        *tail_selector_errors = read_file_snapshot_tail_errors(&errors, value);
+    }
+    // Keep what was materialized beyond the four shown errors observable;
+    // `truncated` marks the count as a lower bound.
+    let materialized = errors.len();
+    if materialized > 4 {
+        tracing::info!(
+            event.name = "codex.schema_validation.errors_materialized",
+            site = "tool_arguments",
+            materialized,
+            truncated,
+            shown_limit = 4,
+            elapsed_us = u64::try_from(collection_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        );
+    }
     let mut messages = Vec::new();
     let mut fields = Vec::new();
     let mut remaining = MAX_FIELD_ERRORS;
-    let mut omitted = false;
+    // A nested list the bound cut holds more than MAX_FIELD_ERRORS errors,
+    // and `append` reads at most that many before reporting the next as
+    // omitted, so a cut list that is shown marks itself. One that is never
+    // shown (a branch the schema went on to accept, or a context this
+    // display does not enter) is not an omission of this diagnostic.
+    let mut omitted = truncated;
     let mut focused = focus_read_file_selectors.then(|| SelectorFieldSummary {
         complete: true,
         ..Default::default()
     });
-    for (index, error) in errors.enumerate() {
+    for (index, error) in errors.into_iter().enumerate() {
+        // Keep the evaluator failure distinct from a proved violation. It
+        // names no accepted shape to correct towards, so it carries no field
+        // errors and never asks the caller to satisfy the constraint.
+        if let Some(reason) = validator_indeterminate_reason(&error) {
+            let pointer = error.instance_path().as_str();
+            let schema_pointer = error.schema_path().as_str();
+            tracing::warn!(reason, schema_pointer, "argument validator indeterminate; not classified as invalid input");
+            let mut failure = ToolFailure::no_effects(ToolFailureCode::Failed, format!(
+                "{}; the argument validator could not evaluate this schema pattern for the supplied value, so the call was neither accepted nor proved invalid",
+                describe(&error, schema),
+            ));
+            failure.safe_next_actions = vec![
+                "This is a validator limitation on the advertised pattern, not a proved argument error; changing other arguments cannot resolve it. Resubmit only with a shorter or simpler equivalent value for the reported field if one is legitimate; otherwise continue without this call and report the unevaluable pattern to the tool contract's owner.".into(),
+            ];
+            // As with field paths, never put a truncated pointer on the wire.
+            let bounded_pointer = |pointer: &str| (pointer.len() <= MAX_FIELD_PATH_BYTES).then(|| pointer.to_string());
+            failure.details = Some(serde_json::json!({"validator_indeterminate": {
+                "reason": reason,
+                "instance_pointer": bounded_pointer(pointer),
+                "schema_pointer": bounded_pointer(schema_pointer),
+            }}));
+            return Some((failure, None));
+        }
         if index < 4 {
             omitted |= append(&error, schema, &mut messages, &mut fields, &mut remaining);
         } else {

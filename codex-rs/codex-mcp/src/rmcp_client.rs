@@ -44,7 +44,8 @@ use codex_protocol::mcp::decode_tool_call_progress_token;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::McpToolCallProgressEvent;
-use codex_protocol::schema_validation::check_input_schema;
+use codex_protocol::schema_validation::SharedSchemaValidator;
+use codex_protocol::schema_validation::shared_schema_validator;
 use codex_rmcp_client::RmcpClient;
 use codex_rmcp_client::SendProgress;
 use codex_rmcp_client::SendToolListChanged;
@@ -172,7 +173,7 @@ pub(crate) struct ManagedClient {
     pub(crate) tool_timeout: Duration,
 }
 
-type ContractValidator = Result<Arc<jsonschema::Validator>, ()>;
+type ContractValidator = Result<Arc<SharedSchemaValidator>, ()>;
 type ContractValidation = Shared<BoxFuture<'static, ContractValidator>>;
 type ContractValidators = HashMap<String, OnceLock<ContractValidation>>;
 
@@ -182,6 +183,10 @@ pub(crate) struct NegotiatedCatalog {
     pub(crate) tools: Vec<ToolInfo>,
     input_validators: Arc<ContractValidators>,
     output_validators: Arc<ContractValidators>,
+    /// Contracts the replaced catalog had compiled. Holding them keeps an
+    /// unchanged tool's validator alive until this catalog asks for the same
+    /// document again; nothing is looked up by name here.
+    retained_validators: Arc<[Arc<SharedSchemaValidator>]>,
     pub(crate) server_instructions: Option<String>,
     pub(crate) server_supports_sandbox_state_meta_capability: bool,
     pub(crate) server_supports_resources_capability: bool,
@@ -190,9 +195,19 @@ pub(crate) struct NegotiatedCatalog {
 
 impl NegotiatedCatalog {
     pub(crate) fn replace_tools(&mut self, tools: Vec<ToolInfo>) {
+        self.retained_validators = self.compiled_validators();
         self.input_validators = Arc::new(validator_slots(&tools, /*input*/ true));
         self.output_validators = Arc::new(validator_slots(&tools, /*input*/ false));
         self.tools = tools;
+    }
+
+    /// Contracts this catalog finished compiling, for its replacement to retain.
+    fn compiled_validators(&self) -> Arc<[Arc<SharedSchemaValidator>]> {
+        self.input_validators
+            .values()
+            .chain(self.output_validators.values())
+            .filter_map(|slot| slot.get()?.peek()?.as_ref().ok().cloned())
+            .collect()
     }
 
     fn with_replaced_tools(&self, tools: Vec<ToolInfo>) -> Self {
@@ -202,6 +217,7 @@ impl NegotiatedCatalog {
             server_info: Arc::clone(&self.server_info),
             input_validators: Arc::new(validator_slots(&tools, /*input*/ true)),
             output_validators: Arc::new(validator_slots(&tools, /*input*/ false)),
+            retained_validators: self.compiled_validators(),
             tools,
             server_instructions: self.server_instructions.clone(),
             server_supports_sandbox_state_meta_capability: self
@@ -230,13 +246,22 @@ impl NegotiatedCatalog {
             .map(Some)
     }
 
-    async fn contract_validator(
+    /// Start compiling the selected tool's output contract without waiting for
+    /// it, so it overlaps the input contract and the argument check.
+    pub(crate) fn prepare_output_validator(&self, name: &str, schema: Option<&Arc<JsonObject>>) {
+        if let Some(schema) = schema {
+            // The spawned job fills the slot; this observer does not wait for it.
+            drop(Self::contract_validation(&self.output_validators, name, schema, /*input*/ false));
+        }
+    }
+
+    fn contract_validation(
         slots: &Arc<ContractValidators>,
         name: &str,
         schema: &Arc<JsonObject>,
         input: bool,
-    ) -> Result<Arc<jsonschema::Validator>> {
-        let validation = slots[name].get_or_init(|| {
+    ) -> ContractValidation {
+        slots[name].get_or_init(|| {
             let schema = Arc::clone(schema);
             // Spawn once before handing a future to observers. Cancelling one
             // observer neither cancels compilation nor consumes a blocking worker.
@@ -246,16 +271,29 @@ impl NegotiatedCatalog {
                     schema.insert("properties".into(), serde_json::json!({}));
                 }
                 let schema = serde_json::Value::Object(schema);
-                check_input_schema(&schema).map_err(|_| ())?;
-                jsonschema::options()
-                    .with_retriever(NoExternalSchemaRetrieval)
-                    .build(&schema)
-                    .map(Arc::new)
-                    .map_err(|_| ())
+                // Admission and compilation are shared with every other owner
+                // of this exact document, under the same limits and with
+                // external retrieval denied.
+                let contract = shared_schema_validator(&schema).map_err(|_| ())?;
+                contract.validator().map_err(|_| ())?;
+                Ok(contract)
             });
             async move { job.await.map_err(|_| ())? }.boxed().shared()
-        });
-        validation.clone().await.map_err(|()| anyhow!("invalid or unsupported MCP tool schema"))
+        })
+        .clone()
+    }
+
+    async fn contract_validator(
+        slots: &Arc<ContractValidators>,
+        name: &str,
+        schema: &Arc<JsonObject>,
+        input: bool,
+    ) -> Result<Arc<jsonschema::Validator>> {
+        Self::contract_validation(slots, name, schema, input)
+            .await
+            .ok()
+            .and_then(|contract| contract.compiled()?.ok().cloned())
+            .ok_or_else(|| anyhow!("invalid or unsupported MCP tool schema"))
     }
 }
 
@@ -303,6 +341,7 @@ fn negotiated_catalog(
         server_instructions: result.instructions,
         input_validators: Arc::new(validator_slots(&tools, /*input*/ true)),
         output_validators: Arc::new(validator_slots(&tools, /*input*/ false)),
+        retained_validators: Arc::default(),
         tools,
     }
 }

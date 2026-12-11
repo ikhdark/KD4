@@ -181,6 +181,13 @@ impl SkillsWatcher {
                     let file_watcher = self.create_file_watcher()?;
                     let (subscriber, rx) = file_watcher.add_subscriber();
                     let shutdown_token = CancellationToken::new();
+                    // Before the first runtime exists, only a failed
+                    // initialization can have disabled reuse, and this observer
+                    // repairs it. Restore before the listener starts so its own
+                    // termination, or a failed spawn below, disables it again.
+                    if failure.is_some() && !self.shutdown_requested.load(Ordering::Acquire) {
+                        self.skills_service.restore_cache_reuse();
+                    }
                     Self::spawn_event_loop(
                         rx,
                         Arc::clone(&self.skills_service),

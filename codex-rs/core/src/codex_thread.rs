@@ -840,6 +840,13 @@ impl CodexThread {
         self.codex.next_event().await
     }
 
+    /// Why required live delivery ended this thread's event stream early, if
+    /// it did. That is not agent death: work persisted before live publication
+    /// stays in the durable history, and recovery resumes from that record.
+    pub fn delivery_incomplete_reason(&self) -> Option<&'static str> {
+        self.codex.delivery_incomplete_reason()
+    }
+
     /// Stable runtime metadata when no persistent record exists. Reads are not activity.
     pub fn fallback_metadata_timestamps(&self) -> (i64, i64) {
         (
@@ -900,7 +907,7 @@ impl CodexThread {
     }
 
     /// Record raw Responses API items without starting a new turn.
-    pub async fn inject_response_items(&self, mut items: Vec<ResponseItem>) -> CodexResult<()> {
+    pub async fn inject_response_items(&self, items: Vec<ResponseItem>) -> CodexResult<()> {
         if items.is_empty() {
             return Err(CodexErr::InvalidRequest(
                 "items must not be empty".to_string(),
@@ -910,12 +917,10 @@ impl CodexThread {
         // These are newly supplied user inputs, not restored optional history.
         // Prepare the complete batch before any context/history or queue mutation
         // so a required image cannot be silently omitted by history projection.
-        for item in &mut items {
-            if matches!(item, ResponseItem::Message { role, .. } if role == "user") {
-                crate::image_preparation::prepare_required_user_images(item)
-                    .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
-            }
-        }
+        // A cold decode runs on the bounded blocking stage, not on this task.
+        let items = crate::image_preparation::prepare_required_user_message_images_async(items)
+            .await
+            .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
         self.codex.session.input_queue.check_response_item_batch(&items)
             .map_err(|limit| CodexErr::InvalidRequest(format!(
                 "pending input limit exceeded ({max_items} items or {max_bytes} bytes); retry with smaller input",

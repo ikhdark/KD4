@@ -267,18 +267,72 @@ pub async fn flag_abandoned_rollout_publications(
     runtime: &codex_state::StateRuntime,
     codex_home: &Path,
 ) -> anyhow::Result<()> {
+    // One probe per thread, as in recovery: two handles of this process probing
+    // one lease at once would each read the other as a live owner.
+    let mut slots = std::collections::HashMap::new();
+    let mut threads: Vec<(ThreadId, Vec<i64>)> = Vec::new();
     for (id, generation, abandoned) in runtime.rollout_publication_witnesses().await? {
         if abandoned {
             continue;
         }
-        match crate::acquire_thread_writer(codex_home, id).await {
-            // Release at once: this probe must not delay a real owner's acquisition.
-            Ok(_free) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
-            Err(error) => {
-                warn!(%id, %error, "could not probe the writer lease of an unsettled rollout publication; withholding thread index coverage");
+        let slot = *slots.entry(id).or_insert_with(|| {
+            threads.push((id, Vec::new()));
+            threads.len() - 1
+        });
+        threads[slot].1.push(generation);
+    }
+    for batch in threads.chunks(PUBLICATION_LEASE_PROBE_CONCURRENCY) {
+        let ownerless = futures::future::join_all(
+            batch
+                .iter()
+                .map(|(id, _)| rollout_publication_owner_is_gone(codex_home, *id)),
+        )
+        .await;
+        // Only the epochs read before the probe, in witness order.
+        for ((id, generations), ownerless) in batch.iter().zip(ownerless) {
+            if !ownerless {
+                continue;
+            }
+            for generation in generations {
+                runtime.mark_rollout_publication_abandoned(*id, *generation).await?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Thread leases probed at once by [`flag_abandoned_rollout_publications`].
+const PUBLICATION_LEASE_PROBE_CONCURRENCY: usize = 8;
+
+/// Whether no live owner is left to settle this thread's publication witnesses.
+async fn rollout_publication_owner_is_gone(codex_home: &Path, id: ThreadId) -> bool {
+    match crate::acquire_thread_writer(codex_home, id).await {
+        // Release at once: this probe must not delay a real owner's acquisition.
+        Ok(free) => {
+            drop(free);
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(error) => {
+            warn!(%id, %error, "could not probe the writer lease of an unsettled rollout publication; withholding thread index coverage");
+            true
+        }
+    }
+}
+
+/// [`flag_abandoned_rollout_publications`] for one thread, for a reader that
+/// relies on that thread's row alone. It marks only the epochs read before the
+/// probe, and says nothing about any other thread.
+pub async fn flag_abandoned_rollout_publications_of(
+    runtime: &codex_state::StateRuntime,
+    codex_home: &Path,
+    id: ThreadId,
+) -> anyhow::Result<()> {
+    let witnesses = runtime.rollout_publications(id).await?;
+    if witnesses.is_empty() || !rollout_publication_owner_is_gone(codex_home, id).await {
+        return Ok(());
+    }
+    for (_, generation) in witnesses {
         runtime.mark_rollout_publication_abandoned(id, generation).await?;
     }
     Ok(())

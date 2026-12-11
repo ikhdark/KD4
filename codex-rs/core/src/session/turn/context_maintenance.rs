@@ -566,6 +566,19 @@ const PROACTIVE_RETIREMENT_TARGET_DENOMINATOR: i64 = 3;
 const CACHED_INPUT_COST_NUMERATOR: u128 = 1;
 const CACHED_INPUT_COST_DENOMINATOR: u128 = 10;
 
+/// The published Codex credit rate card (read 2026-12-10) bills cached input
+/// at a twentieth of the uncached rate for the GPT-6.1 and GPT-6.2 models and
+/// at a tenth for the other text models it lists. A cheaper cached token makes
+/// keeping outputs cheaper and the rewrite relatively dearer, so those models
+/// retire later. Models the card does not name keep the tenth.
+fn cached_input_cost_ratio(model_slug: &str) -> (u128, u128) {
+    if model_slug.starts_with("gpt-6.1") || model_slug.starts_with("gpt-6.2") {
+        (1, 20)
+    } else {
+        (CACHED_INPUT_COST_NUMERATOR, CACHED_INPUT_COST_DENOMINATOR)
+    }
+}
+
 /// Retires consumed tool results above the steady-state ceiling once
 /// re-sending them has cost more than the cache miss retiring them causes,
 /// instead of waiting for the automatic-compaction limit.
@@ -678,18 +691,20 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
         .saturating_sub(saved);
     let headroom =
         u64::try_from(limit.saturating_sub(status.auto_compact_scope_tokens)).unwrap_or(0);
+    let (cached_cost_numerator, cached_cost_denominator) =
+        cached_input_cost_ratio(&turn_context.model_info.slug);
     observation.supporting_state = serde_json::json!({
         "target_tokens":target, "excess_tokens":excess,
         "headroom_tokens":headroom,
         "carried_tokens":carried, "rewritten_tokens":rewritten,
         "charged_this_request_tokens":charged_this_request,
         "selection_saved_tokens_estimate":saved,
-        "cached_cost_numerator":CACHED_INPUT_COST_NUMERATOR,
-        "cached_cost_denominator":CACHED_INPUT_COST_DENOMINATOR,
+        "cached_cost_numerator":cached_cost_numerator,
+        "cached_cost_denominator":cached_cost_denominator,
     });
     let rent_covers_rewrite = |rent: u64, suffix: u64| {
-        u128::from(rent) * CACHED_INPUT_COST_NUMERATOR
-            >= u128::from(suffix) * (CACHED_INPUT_COST_DENOMINATOR - CACHED_INPUT_COST_NUMERATOR)
+        u128::from(rent) * cached_cost_numerator
+            >= u128::from(suffix) * (cached_cost_denominator - cached_cost_numerator)
     };
     if !rent_covers_rewrite(carried, rewritten) {
         trace!(target: "codex_core::session::turn",
@@ -1268,6 +1283,19 @@ pub(super) fn run_auto_compact<'a>(
             return Err(CodexErr::TurnAborted);
         }
         let turn_context = &step_context.turn;
+        // One diagnostic row per relief this boundary delivered, so a rollout
+        // shows how often the window was relieved, by which means and how long
+        // the turn waited for it. A failed or cancelled attempt writes none.
+        let relief_started = std::time::Instant::now();
+        let relief_row = |relief: &'static str| {
+            serde_json::json!({
+                "turn_id": turn_context.sub_id,
+                "relief": relief,
+                "reason": reason,
+                "phase": phase,
+                "elapsed_ms": u64::try_from(relief_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            })
+        };
         // Consumed results already have exact recovery pins. Retiring them
         // costs no model request; summarize only when that cannot bring the
         // window under its limit.
@@ -1284,6 +1312,8 @@ pub(super) fn run_auto_compact<'a>(
             return if cancellation_token.is_cancelled() {
                 Err(CodexErr::TurnAborted)
             } else {
+                sess.record_diagnostic("context_pressure_relief", relief_row("retirement"))
+                    .await;
                 Ok(ContextPressureRelief::RoutineRetirement)
             };
         }
@@ -1332,6 +1362,8 @@ pub(super) fn run_auto_compact<'a>(
                 ));
             }
         }
+        sess.record_diagnostic("context_pressure_relief", relief_row("compaction"))
+            .await;
         Ok(ContextPressureRelief::Compaction)
     })
 }

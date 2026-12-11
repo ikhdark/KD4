@@ -24,6 +24,9 @@ use tokio::sync::watch;
 
 const TOOL_HISTORY_JOURNAL_COMPACTION_RECORDS: u64 = 128;
 const TOOL_HISTORY_JOURNAL_COMPACTION_BYTES: u64 = 1024 * 1024;
+// Optional compaction may yield to already-queued commands only until the
+// journal reaches this multiple of either threshold.
+const TOOL_HISTORY_JOURNAL_DEFERRAL_FACTOR: u64 = 4;
 const TOOL_HISTORY_PENDING_COMMANDS: usize = 128;
 const TOOL_HISTORY_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
@@ -405,16 +408,30 @@ impl ToolHistoryPersistenceQueue {
                             }
                         }
                     }
+                    let compaction_due = journal_records >= TOOL_HISTORY_JOURNAL_COMPACTION_RECORDS
+                        || journal_bytes >= TOOL_HISTORY_JOURNAL_COMPACTION_BYTES;
+                    // Optional compaction yields to commands already queued behind
+                    // this batch: a queued checkpoint supersedes it and a queued
+                    // append is not stalled by it. The next batch re-evaluates, so
+                    // the worker never idles on a deferred compaction; the ceiling
+                    // bounds journal growth under sustained load. Probe without
+                    // waiting: the I/O permit is held, and a contended queue (a
+                    // writer mid-enqueue) compacts now, as before.
+                    let compaction_deferred = !checkpoint_required
+                        && compaction_due
+                        && journal_records < TOOL_HISTORY_JOURNAL_COMPACTION_RECORDS
+                            .saturating_mul(TOOL_HISTORY_JOURNAL_DEFERRAL_FACTOR)
+                        && journal_bytes < TOOL_HISTORY_JOURNAL_COMPACTION_BYTES
+                            .saturating_mul(TOOL_HISTORY_JOURNAL_DEFERRAL_FACTOR)
+                        && worker_state.try_lock().is_ok_and(|state| !state.pending.is_empty());
                     if failure.is_none()
-                        && (checkpoint_required
-                            || journal_records >= TOOL_HISTORY_JOURNAL_COMPACTION_RECORDS
-                            || journal_bytes >= TOOL_HISTORY_JOURNAL_COMPACTION_BYTES)
+                        && (checkpoint_required || (compaction_due && !compaction_deferred))
                     {
-                        let mirror = worker_mirror.lock().await.clone();
+                        let mirror = Arc::new(worker_mirror.lock().await.clone());
                         match crate::tool_history::persist_tool_history_state_with_writer(
                             &codex_home,
                             &thread_id,
-                            &mirror,
+                            Arc::clone(&mirror),
                             Arc::clone(&journal_writer),
                         )
                         .await
@@ -1644,6 +1661,10 @@ impl Session {
         }
         let mut runtime_init = SessionRuntimeInitGuard::default();
         let session_result: anyhow::Result<Arc<Self>> = async {
+            // Already settled by the join above. A rejected config lock fails
+            // the start here, through the same rollback as any later error,
+            // instead of after coordination, Git, instruction and skill work.
+            config_validation?;
             agent_control
                 .task_coordinator()
                 .initialize(state_db_ctx.clone(), session_id.to_string())
@@ -1771,25 +1792,6 @@ impl Session {
             );
             phases.mark("environments");
             let git_workspace = GitWorkspaceCache::new();
-            let initial_git_workspace = git_workspace
-                .snapshot_with_project_discovery(
-                    &resolved_environments,
-                    config.config_layer_stack.project_discovery(),
-                )
-                .await;
-            session_telemetry.counter(
-                THREAD_STARTED_METRIC,
-                /*inc*/ 1,
-                &[(
-                    "is_git",
-                    if initial_git_workspace.primary_is_git() == Some(true) {
-                        "true"
-                    } else {
-                        "false"
-                    },
-                )],
-            );
-            phases.mark("git_workspace");
             let agents_md_manager = Arc::new(
                 AgentsMdManager::new(user_instructions).with_thread_id(thread_id.to_string()),
             );
@@ -1808,9 +1810,45 @@ impl Session {
                 "session_init.plugin_skill_warmup",
                 otel.name = "session_init.plugin_skill_warmup",
             ));
-            let ((), plugin_skill_errors) = tokio::join!(
-                agents_md_manager.refresh(&config, &resolved_environments),
-                plugin_skill_warmup,
+            // Git discovery, instructions, skill warmup and hook discovery each
+            // read only the resolved environment and the configuration, so they
+            // overlap. Plugin loading is shared per configuration, so the two
+            // branches that need it wait on one load. Hook discovery only
+            // starts here: its outcome is taken where it was built before.
+            let (initial_git_workspace, (), plugin_skill_errors, hooks_result) = tokio::join!(
+                phases.observe_branch(
+                    "git_workspace",
+                    git_workspace.snapshot_with_project_discovery(
+                        &resolved_environments,
+                        config.config_layer_stack.project_discovery(),
+                    ),
+                ),
+                phases.observe_branch(
+                    "agents_md",
+                    agents_md_manager.refresh(&config, &resolved_environments),
+                ),
+                phases.observe_branch("plugin_skill_warmup", plugin_skill_warmup),
+                phases.observe_branch(
+                    "hooks",
+                    build_hooks_for_config(
+                        &config,
+                        plugins_manager.as_ref(),
+                        resolved_environments.primary(),
+                        &session_configuration.session_source,
+                    ),
+                ),
+            );
+            session_telemetry.counter(
+                THREAD_STARTED_METRIC,
+                /*inc*/ 1,
+                &[(
+                    "is_git",
+                    if initial_git_workspace.primary_is_git() == Some(true) {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )],
             );
             for err in &plugin_skill_errors {
                 if err.is_warning {
@@ -1819,9 +1857,8 @@ impl Session {
                     error!("failed to load skill {}: {}", err.path.display(), err.message);
                 }
             }
-            phases.mark("agents_md_skills");
+            phases.mark("git_agents_md_skills_hooks");
             session_configuration.thread_name = thread_name.clone();
-            config_validation?;
             export_config_lock_if_configured(&session_configuration, thread_id).await?;
             let mut state = SessionState::new_with_auto_compact_window_ids(
                 session_configuration.clone(),
@@ -1878,14 +1915,8 @@ impl Session {
                     }),
                 });
             }
-            let hooks = build_hooks_for_config(
-                &config,
-                plugins_manager.as_ref(),
-                resolved_environments.primary(),
-                &session_configuration.session_source,
-            )
-            .await
-            .map_err(|err| anyhow::Error::new(err).context("hook discovery worker failed"))?;
+            let hooks = hooks_result
+                .map_err(|err| anyhow::Error::new(err).context("hook discovery worker failed"))?;
             for warning in hooks.startup_warnings() {
                 post_session_configured_events.push(Event {
                     id: INITIAL_SUBMIT_ID.to_owned(),

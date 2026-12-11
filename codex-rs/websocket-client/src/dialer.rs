@@ -26,7 +26,9 @@ use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::runtime::Id;
+use tokio::sync::Semaphore;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio::time::sleep_until;
 use tokio::time::timeout_at;
@@ -50,6 +52,17 @@ use crate::ConnectionInner;
 use crate::TcpNodelay;
 
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+/// How long a dial leads with the address family that last beat the resolver's first choice.
+/// The age counts from that observation and later wins do not extend it, so the resolver's
+/// order is tried again at least this often, including after a network change.
+const FAMILY_LEAD_MAX_AGE: Duration = Duration::from_secs(60);
+const MAX_FAMILY_LEADS: usize = 64;
+
+/// System resolver calls this crate runs at once; the HTTP clients keep the same bound.
+const MAX_SYSTEM_LOOKUPS: usize = 8;
+/// A dial joins a lookup of the same name only this soon after it started. A later dial starts
+/// its own, so it cannot wait on a call that began before a network or hosts-file change.
+const LOOKUP_JOIN_WINDOW: Duration = Duration::from_secs(1);
 
 /// Pre-established transport streams (TCP, any proxy CONNECT and destination TLS) that await a
 /// WebSocket upgrade. No upgrade bytes have been written to them: each upgrade sends its own
@@ -636,22 +649,197 @@ async fn observe_dial_interval<T, E>(
     result
 }
 
+#[derive(Clone)]
+struct LookupFailure {
+    kind: io::ErrorKind,
+    message: Arc<str>,
+}
+
+type LookupOutcome = Result<Arc<[SocketAddr]>, LookupFailure>;
+type LookupKey = (Id, String);
+
+struct PendingLookup {
+    started_at: std::time::Instant,
+    outcome: Arc<watch::Sender<Option<LookupOutcome>>>,
+}
+
+/// Only lookups still in flight: a finished one leaves at once, so no address outlives its call.
+static PENDING_LOOKUPS: LazyLock<StdMutex<HashMap<LookupKey, PendingLookup>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+static SYSTEM_LOOKUPS: Semaphore = Semaphore::const_new(MAX_SYSTEM_LOOKUPS);
+
+fn pending_lookups() -> std::sync::MutexGuard<'static, HashMap<LookupKey, PendingLookup>> {
+    PENDING_LOOKUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Owns one system lookup on behalf of every dial that joined it. It runs detached, so a dial
+/// that gives up neither cancels the others nor frees the resolver slot of a running call.
+struct LookupOwner {
+    key: LookupKey,
+    outcome: Arc<watch::Sender<Option<LookupOutcome>>>,
+}
+
+impl LookupOwner {
+    async fn run(self) {
+        let Ok(_slot) = SYSTEM_LOOKUPS.acquire().await else {
+            return;
+        };
+        // Dials subscribe under the same lock, so none can join a lookup retired here.
+        if !self.retire_if(|outcome| outcome.receiver_count() == 0) {
+            let outcome = tokio::net::lookup_host(self.key.1.clone())
+                .await
+                .map(|addresses| addresses.collect())
+                .map_err(|error| LookupFailure {
+                    kind: error.kind(),
+                    message: error.to_string().into(),
+                });
+            self.retire_if(|_| true);
+            let _ = self.outcome.send(Some(outcome));
+        }
+    }
+
+    /// Removes this lookup's entry, never a newer one for the same name.
+    fn retire_if(&self, retire: impl FnOnce(&watch::Sender<Option<LookupOutcome>>) -> bool) -> bool {
+        let mut pending = pending_lookups();
+        let retire = retire(&self.outcome);
+        if retire
+            && pending
+                .get(&self.key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.outcome, &self.outcome))
+        {
+            pending.remove(&self.key);
+        }
+        retire
+    }
+}
+
+impl Drop for LookupOwner {
+    fn drop(&mut self) {
+        // Also covers a task dropped unpolled at runtime shutdown.
+        self.retire_if(|_| true);
+    }
+}
+
+/// Resolves through the system resolver. Dials of one name that start together share one call.
+async fn resolve_host(address: String) -> io::Result<Vec<SocketAddr>> {
+    // A numeric address never reaches the system resolver.
+    if address.parse::<SocketAddr>().is_ok() {
+        return Ok(tokio::net::lookup_host(address).await?.collect());
+    }
+    let runtime = Handle::current();
+    let key = (runtime.id(), address);
+    let (mut outcome, owner) = {
+        let mut pending = pending_lookups();
+        match pending
+            .get(&key)
+            .filter(|entry| entry.started_at.elapsed() < LOOKUP_JOIN_WINDOW)
+        {
+            Some(entry) => (entry.outcome.subscribe(), None),
+            None => {
+                let outcome = Arc::new(watch::channel(None).0);
+                let subscription = outcome.subscribe();
+                pending.insert(
+                    key.clone(),
+                    PendingLookup {
+                        started_at: std::time::Instant::now(),
+                        outcome: Arc::clone(&outcome),
+                    },
+                );
+                (subscription, Some(LookupOwner { key: key.clone(), outcome }))
+            }
+        }
+    };
+    // Spawn outside the lock: a runtime that is shutting down drops the owner at once.
+    if let Some(owner) = owner {
+        runtime.spawn(owner.run());
+    }
+    let shared = match outcome.wait_for(Option::is_some).await {
+        Ok(published) => (*published).clone(),
+        Err(_) => None,
+    };
+    match shared {
+        Some(Ok(addresses)) => Ok(addresses.to_vec()),
+        Some(Err(failure)) => Err(io::Error::new(failure.kind, failure.message.to_string())),
+        // The owner ended without an answer; resolve for this dial alone.
+        None => Ok(tokio::net::lookup_host(key.1).await?.collect()),
+    }
+}
+
+struct FamilyLead {
+    ipv4: bool,
+    observed_at: std::time::Instant,
+}
+
+static FAMILY_LEADS: LazyLock<StdMutex<HashMap<String, FamilyLead>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn family_leads() -> std::sync::MutexGuard<'static, HashMap<String, FamilyLead>> {
+    FAMILY_LEADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Moves the first address of the family that recently won for `target` to the front. Every
+/// other address keeps its place and is still raced after the usual delay. Returns the
+/// resolver's first family when the answer has both, which is the only case with a choice.
+fn lead_with_recent_family(target: &str, addresses: &mut [SocketAddr]) -> Option<bool> {
+    let resolver_first_ipv4 = addresses.first()?.is_ipv4();
+    if addresses.iter().all(|address| address.is_ipv4() == resolver_first_ipv4) {
+        return None;
+    }
+    let lead_ipv4 = family_leads()
+        .get(target)
+        .filter(|lead| lead.observed_at.elapsed() < FAMILY_LEAD_MAX_AGE)
+        .map(|lead| lead.ipv4);
+    if lead_ipv4.is_some_and(|ipv4| ipv4 != resolver_first_ipv4)
+        && let Some(index) = addresses
+            .iter()
+            .position(|address| address.is_ipv4() != resolver_first_ipv4)
+    {
+        addresses[..=index].rotate_right(1);
+    }
+    Some(resolver_first_ipv4)
+}
+
+fn record_family_outcome(target: &str, resolver_first_ipv4: bool, winner_ipv4: bool) {
+    let mut leads = family_leads();
+    if winner_ipv4 == resolver_first_ipv4 {
+        // The resolver's choice connected first again, whether or not it led.
+        leads.remove(target);
+        return;
+    }
+    let now = std::time::Instant::now();
+    let fresh = |lead: &FamilyLead| now.duration_since(lead.observed_at) < FAMILY_LEAD_MAX_AGE;
+    if leads.get(target).is_some_and(|lead| lead.ipv4 == winner_ipv4 && fresh(lead)) {
+        return;
+    }
+    leads.retain(|_, lead| fresh(lead));
+    if leads.len() < MAX_FAMILY_LEADS {
+        leads.insert(
+            target.to_string(),
+            FamilyLead {
+                ipv4: winner_ipv4,
+                observed_at: now,
+            },
+        );
+    }
+}
+
 async fn connect_tcp(
     address: String,
     tcp_nodelay: TcpNodelay,
     observer: Option<&TransportIntervalObserver>,
 ) -> io::Result<TcpStream> {
     // Numeric addresses do not run DNS. For names this measures resolver wall
-    // time (including cache/hosts-file resolution), not DNS packet time.
+    // time (including cache/hosts-file resolution and any wait for a shared
+    // or queued lookup), not DNS packet time.
     let resolver_observer = observer.filter(|_| address.parse::<SocketAddr>().is_err());
-    let addresses = observe_dial_interval(
+    let mut addresses = observe_dial_interval(
         resolver_observer,
         "dns_lookup",
         "websocket_host_resolver",
-        tokio::net::lookup_host(address),
+        resolve_host(address.clone()),
     )
-    .await?
-    .collect::<Vec<_>>();
+    .await?;
+    let resolver_first_ipv4 = lead_with_recent_family(&address, &mut addresses);
     // This is the elapsed Happy Eyeballs dial, not each parallel socket's RTT.
     let stream = observe_dial_interval(
         observer,
@@ -660,6 +848,11 @@ async fn connect_tcp(
         connect_happy_eyeballs(addresses, TcpStream::connect),
     )
     .await?;
+    if let Some(resolver_first_ipv4) = resolver_first_ipv4
+        && let Ok(peer) = stream.peer_addr()
+    {
+        record_family_outcome(&address, resolver_first_ipv4, peer.is_ipv4());
+    }
     if tcp_nodelay == TcpNodelay::Enabled {
         stream.set_nodelay(/*nodelay*/ true)?;
     }

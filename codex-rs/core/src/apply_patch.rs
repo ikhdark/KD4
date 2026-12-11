@@ -71,14 +71,24 @@ pub(crate) fn convert_apply_patch_to_protocol(
             // Add File replaces an existing file. Approval and history show the
             // verified content it displaces; application refuses if that changed.
             ApplyPatchFileChange::Add { content, .. } => match action.destination_preimage(path) {
-                Some(existing) => FileChange::Update {
-                    unified_diff: similar::TextDiff::from_lines(existing, content.as_str())
-                        .unified_diff()
-                        .context_radius(1)
-                        .to_string(),
-                    move_path: None,
-                    move_path_uri: None,
-                },
+                Some(existing) => {
+                    let mut config = similar::TextDiff::configure();
+                    // Same bound and threshold as large update previews: it
+                    // limits the search, and a timeout yields a coarser but
+                    // complete edit script holding every displaced and new byte.
+                    if existing.len().saturating_add(content.len()) >= 256 * 1024 {
+                        config.timeout(std::time::Duration::from_millis(100));
+                    }
+                    FileChange::Update {
+                        unified_diff: config
+                            .diff_lines(existing, content.as_str())
+                            .unified_diff()
+                            .context_radius(1)
+                            .to_string(),
+                        move_path: None,
+                        move_path_uri: None,
+                    }
+                }
                 None => FileChange::Add {
                     content: content.clone(),
                 },

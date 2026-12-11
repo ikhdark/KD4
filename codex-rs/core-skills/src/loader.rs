@@ -200,7 +200,7 @@ where
     I: IntoIterator<Item = SkillRoot> + Send,
     I::IntoIter: Send,
 {
-    load_skills_from_roots_with_repository_sandbox(roots, plugin_skill_snapshots, None).await
+    load_skills_from_roots_with_repository_sandbox(roots, plugin_skill_snapshots, None, None).await
 }
 
 /// Like [`load_skills_from_roots`], but discovers and later reads repository-scoped
@@ -209,6 +209,7 @@ pub(crate) async fn load_skills_from_roots_with_repository_sandbox<I>(
     roots: I,
     plugin_skill_snapshots: Option<&crate::PluginSkillSnapshots>,
     repository_sandbox: Option<&FileSystemSandboxContext>,
+    root_reuse: Option<&crate::service::RootSnapshotReuse<'_>>,
 ) -> SkillLoadOutcome
 where
     I: IntoIterator<Item = SkillRoot> + Send,
@@ -218,6 +219,7 @@ where
         roots,
         plugin_skill_snapshots,
         repository_sandbox,
+        root_reuse,
     )
     .boxed()
     .await
@@ -677,56 +679,77 @@ async fn load_skills_under_root(
         return;
     }
     let root_uri = PathUri::from_abs_path(root);
-    let mut resolved_skills = futures::stream::iter(skills.into_iter().enumerate())
-        .map(|(index, skill)| async move {
-            let (path_uri, retryable_error) = match fs.canonicalize(&skill.path, sandbox).await {
-                Ok(path) => (path, None),
-                Err(error) => (skill.path.clone(), retryable_skill_io(&error).then(|| error.to_string())),
-            };
-            let path = match path_uri.to_abs_path() {
-                Ok(path) => path,
-                Err(err) => {
-                    error!("failed to convert discovered skill path {path_uri}: {err}");
-                    return (index, None, Some(err.to_string()));
-                }
-            };
-            (
-                index,
-                Some(ResolvedDiscoveredSkill { skill, path, path_uri }),
-                retryable_error,
-            )
-        })
-        .buffer_unordered(MAX_CONCURRENT_SKILL_LOADS)
-        .collect::<Vec<_>>()
-        .await;
-    resolved_skills.sort_unstable_by_key(|(index, _, _)| *index);
-    let resolved_skills = resolved_skills
-        .into_iter()
-        .filter_map(|(_, skill, error)| {
-            if let Some(error) = error {
-                outcome.has_retryable_read_failures = true;
-                let path = skill.as_ref().map_or_else(|| root.clone(), |skill| skill.path.clone());
-                outcome.errors.push(SkillError {
-                    path,
-                    message: format!("skill path identity could not be established: {error}"),
-                    is_warning: true,
-                });
+    let skill_count = skills.len();
+    // Identity resolution and parsing share the one I/O bound instead of
+    // running as two phases. Slots are granted in request order and every
+    // skill asks for its identity slot first, so a parse only takes a slot no
+    // identity request is waiting for, and never waits for unrelated identities.
+    let io_slots = tokio::sync::Semaphore::new(MAX_CONCURRENT_SKILL_LOADS);
+    let (identity_tx, mut identity_rx) = tokio::sync::mpsc::unbounded_channel();
+    let skill_results = futures::stream::iter(skills.into_iter().enumerate())
+        .map(|(index, skill)| {
+            let plugin_root = plugin_root.as_ref();
+            let io_slots = &io_slots;
+            let identity_tx = identity_tx.clone();
+            async move {
+                let slot = io_slots.acquire().await;
+                let (path_uri, retryable_error) = match fs.canonicalize(&skill.path, sandbox).await {
+                    Ok(path) => (path, None),
+                    Err(error) => (skill.path.clone(), retryable_skill_io(&error).then(|| error.to_string())),
+                };
+                drop(slot);
+                let path = match path_uri.to_abs_path() {
+                    Ok(path) => path,
+                    Err(err) => {
+                        error!("failed to convert discovered skill path {path_uri}: {err}");
+                        let _ = identity_tx.send((index, None, Some(err.to_string())));
+                        return None;
+                    }
+                };
+                // Exactly one identity report per skill, sent before its parse.
+                let _ = identity_tx.send((
+                    index,
+                    Some((skill.path.clone(), path.clone(), path_uri.clone())),
+                    retryable_error,
+                ));
+                let skill = ResolvedDiscoveredSkill { skill, path, path_uri };
+                let _slot = io_slots.acquire().await;
+                let result = parse_skill_file(
+                    fs,
+                    &skill.skill,
+                    &skill.path,
+                    &skill.path_uri,
+                    scope,
+                    plugin_id,
+                    plugin_root,
+                    sandbox,
+                )
+                .await;
+                Some((index, skill.path, skill.path_uri, result))
             }
-            skill
         })
-        .collect::<Vec<_>>();
-    namespace_roots.extend(resolved_skills.iter().filter_map(|skill| {
-        (skill.path_uri != skill.skill.path)
-            .then(|| skill.path_uri.parent())
-            .flatten()
-    }));
-    outcome.discovery_dependencies.extend(resolved_skills.iter().map(|skill| skill.path.clone()));
-    let skill_paths = resolved_skills
-        .iter()
-        .map(|skill| skill.path_uri.clone())
-        .collect::<Vec<_>>();
+        .buffer_unordered(skill_count)
+        .filter_map(futures::future::ready)
+        .collect::<Vec<_>>()
+        .boxed();
     let namespace_resolver = async {
-        match plugin_namespace {
+        // Namespace discovery needs every identity; parsing does not wait for it.
+        let mut identities = Vec::with_capacity(skill_count);
+        while identities.len() < skill_count {
+            let Some(identity) = identity_rx.recv().await else {
+                break;
+            };
+            identities.push(identity);
+        }
+        identities.sort_unstable_by_key(|(index, _, _)| *index);
+        let resolved = identities.iter().filter_map(|(_, identity, _)| identity.as_ref());
+        namespace_roots.extend(resolved.clone().filter_map(|(discovered, _, path_uri)| {
+            (path_uri != discovered).then(|| path_uri.parent()).flatten()
+        }));
+        let skill_paths = resolved
+            .map(|(_, _, path_uri)| path_uri.clone())
+            .collect::<Vec<_>>();
+        let namespace = match plugin_namespace {
             Some(namespace) => (
                 SkillNamespaceResolver::with_provided_namespace(namespace),
                 Vec::new(),
@@ -742,31 +765,30 @@ async fn load_skills_under_root(
                 )
                 .await
             }
-        }
+        };
+        (namespace, identities)
     };
-    let skill_results = futures::stream::iter(resolved_skills.into_iter().enumerate())
-        .map(|(index, skill)| {
-            let plugin_root = plugin_root.as_ref();
-            async move {
-                let result = parse_skill_file(
-                    fs,
-                    &skill.skill,
-                    &skill.path,
-                    &skill.path_uri,
-                    scope,
-                    plugin_id,
-                    plugin_root,
-                    sandbox,
-                )
-                .await;
-                (index, skill.path, skill.path_uri, result)
-            }
-        })
-        .buffer_unordered(MAX_CONCURRENT_SKILL_LOADS)
-        .collect::<Vec<_>>()
-        .boxed();
-    let ((namespace_resolver, warnings), mut skill_results) =
+    let (((namespace_resolver, warnings), identities), mut skill_results) =
         tokio::join!(namespace_resolver, skill_results);
+    // Reported in discovery order ahead of namespace and parse results.
+    for (_, identity, error) in &identities {
+        if let Some(error) = error {
+            outcome.has_retryable_read_failures = true;
+            let path = identity
+                .as_ref()
+                .map_or_else(|| root.clone(), |(_, path, _)| path.clone());
+            outcome.errors.push(SkillError {
+                path,
+                message: format!("skill path identity could not be established: {error}"),
+                is_warning: true,
+            });
+        }
+    }
+    outcome.discovery_dependencies.extend(
+        identities
+            .iter()
+            .filter_map(|(_, identity, _)| identity.as_ref().map(|(_, path, _)| path.clone())),
+    );
     outcome.discovery_dependencies.extend(namespace_resolver.manifest_dependencies());
     outcome.has_retryable_read_failures |= !warnings.is_empty();
     for warning in warnings {

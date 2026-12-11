@@ -106,6 +106,12 @@ pub(crate) fn collab_agent_error(agent_id: ThreadId, err: CodexErr) -> FunctionC
         CodexErr::InternalAgentDied => {
             FunctionCallError::RespondToModel(format!("agent with id {agent_id} is closed"))
         }
+        // The runtime stopped on a stalled live stream, which says nothing
+        // about the agent's task; do not let it read as a closed or lost agent.
+        CodexErr::AgentDeliveryIncomplete { reason } => FunctionCallError::RespondToModel(format!(
+            "agent with id {agent_id} is not running: its runtime ended after its live event stream closed early ({reason}), which is not evidence that its task failed. {} Do not spawn a duplicate agent or repeat its task.",
+            codex_mcp::event_queue::DeliveryIncomplete::RECOVERY
+        )),
         CodexErr::UnsupportedOperation(message) if message == "thread manager dropped" => {
             FunctionCallError::RespondToModel("collab manager unavailable".to_string())
         }
@@ -535,7 +541,9 @@ fn find_default_spawn_agent_model_name(
         .or_else(|| available_models.first())
         .map(|model| {
             if defaults == SpawnAgentDefaults::ReadOnly && read_only_model.is_none() {
-                tracing::debug!(
+                // A different model can bill at a different rate; keep the
+                // substitution in the default log, not only at debug level.
+                tracing::warn!(
                     preferred = DEFAULT_READ_ONLY_AGENT_MODEL,
                     selected = %model.model,
                     "preferred read-only model was unavailable in the effective catalog",

@@ -181,6 +181,11 @@ pub enum CodexErr {
     /// Agent loop died unexpectedly
     #[error("internal error; agent loop died unexpectedly")]
     InternalAgentDied,
+    /// `InternalAgentDied` with its cause known: the runtime ended after its
+    /// live event stream closed on incomplete delivery, and `reason` names
+    /// that closure. Classified exactly like `InternalAgentDied`.
+    #[error("agent runtime ended after its live event stream closed early ({reason}); completed work remains in durable thread history")]
+    AgentDeliveryIncomplete { reason: &'static str },
     /// Sandbox error
     #[error("sandbox error: {0}")]
     Sandbox(#[from] SandboxErr),
@@ -340,7 +345,8 @@ impl CodexErr {
             // backoff instead of immediately ending the turn and its agents.
             | CodexErr::ServerOverloaded { .. }
             | CodexErr::InternalServerError { .. }
-            | CodexErr::InternalAgentDied => true,
+            | CodexErr::InternalAgentDied
+            | CodexErr::AgentDeliveryIncomplete { .. } => true,
         }
     }
 
@@ -381,7 +387,8 @@ impl CodexErr {
             CodexErr::RefreshTokenFailed(_) => CodexErrorInfo::Unauthorized,
             CodexErr::SessionConfiguredNotFirstEvent
             | CodexErr::InternalServerError { .. }
-            | CodexErr::InternalAgentDied => CodexErrorInfo::InternalServerError,
+            | CodexErr::InternalAgentDied
+            | CodexErr::AgentDeliveryIncomplete { .. } => CodexErrorInfo::InternalServerError,
             CodexErr::UnsupportedOperation(_)
             | CodexErr::InvalidRequest(_)
             | CodexErr::InvalidImageRequest()

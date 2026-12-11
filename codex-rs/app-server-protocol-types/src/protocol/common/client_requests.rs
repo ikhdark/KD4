@@ -1031,7 +1031,7 @@ client_request_definitions! {
     },
     /// Lists collaboration mode presets.
     CollaborationModeList => "collaborationMode/list" {
-        params: v2::CollaborationModeListParams,
+        params: #[ts(optional = nullable)] #[serde(skip_serializing_if = "Option::is_none")] v2::NullableCollaborationModeListParams,
         serialization: None,
         response: v2::CollaborationModeListResponse,
     },

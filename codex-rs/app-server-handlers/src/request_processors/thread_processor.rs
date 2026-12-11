@@ -3907,12 +3907,7 @@ impl ThreadRequestProcessor {
         if let Some(thread_id) = parsed_thread_id.valid()
             && self.pending_thread_unloads.contains(&thread_id).await
         {
-            return Err(JSONRPCErrorError {
-                data: Some(serde_json::json!({"reason": "threadClosing"})),
-                ..invalid_request(format!(
-                    "thread {thread_id} is closing; retry after the thread is closed"
-                ))
-            });
+            return Err(super::thread_lifecycle::thread_closing_error(thread_id));
         }
 
         // Use the outer queue's identity for the inner resume admission.
@@ -4527,9 +4522,9 @@ impl ThreadRequestProcessor {
                             return Ok(RunningThreadResumeResult::NotRunning);
                         }
                         IdleThreadShutdownResult::Closing => {
-                            return Err(invalid_request(format!(
-                                "thread {existing_thread_id} is closing; retry after the thread is closed"
-                            )));
+                            return Err(super::thread_lifecycle::thread_closing_error(
+                                existing_thread_id,
+                            ));
                         }
                     }
                 }

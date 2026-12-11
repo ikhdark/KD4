@@ -14,6 +14,8 @@ pub struct InputReceipt {
     pub payload: Option<String>,
 }
 
+const CONSUME_INPUT_RECEIPT_SQL: &str = "UPDATE input_receipts SET consumed = 1, payload = NULL WHERE thread_id = ? AND kind = ? AND scope = ? AND client_id = ? AND turn_id = ? AND fingerprint = ?";
+
 impl StateRuntime {
     /// Keep proven rejection evidence, but release only its unaccepted start key.
     pub async fn reject_unaccepted_start_receipt(&self, thread_id: ThreadId, turn_id: &str) -> anyhow::Result<()> {
@@ -134,10 +136,28 @@ impl StateRuntime {
     pub async fn consume_input_receipt(&self, thread_id: ThreadId, receipt: &InputReceipt) -> anyhow::Result<()> {
         // An unaccepted start key can be reused after rejection. A delayed
         // recovery consumer may only consume the original admission.
-        sqlx::query("UPDATE input_receipts SET consumed = 1, payload = NULL WHERE thread_id = ? AND kind = ? AND scope = ? AND client_id = ? AND turn_id = ? AND fingerprint = ?")
+        sqlx::query(CONSUME_INPUT_RECEIPT_SQL)
             .bind(thread_id.to_string()).bind(&receipt.kind).bind(&receipt.scope).bind(&receipt.client_id)
             .bind(&receipt.turn_id).bind(&receipt.fingerprint)
             .execute(&self.input_receipts_pool().await?).await?;
+        Ok(())
+    }
+
+    /// Consume several original admissions in one durable commit: all of them
+    /// or none. The caller's history barrier must already cover every receipt.
+    pub async fn consume_input_receipts(&self, thread_id: ThreadId, receipts: &[&InputReceipt]) -> anyhow::Result<()> {
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        let thread_id = thread_id.to_string();
+        let mut tx = self.input_receipts_pool().await?.begin_with("BEGIN IMMEDIATE").await?;
+        for receipt in receipts {
+            sqlx::query(CONSUME_INPUT_RECEIPT_SQL)
+                .bind(&thread_id).bind(&receipt.kind).bind(&receipt.scope).bind(&receipt.client_id)
+                .bind(&receipt.turn_id).bind(&receipt.fingerprint)
+                .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

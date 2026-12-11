@@ -36,6 +36,9 @@ pub(super) struct Capture {
     nested_parent_joins: BTreeMap<String, Value>,
     actual_nested_parent_joins: u64,
     steering_notices: BTreeMap<&'static str, u32>,
+    /// Per advice kind: next tool continuations that did, and did not, change
+    /// in the way the notice asked for.
+    steering_outcomes: BTreeMap<&'static str, [u32; 2]>,
     tool_relay_deliveries: BTreeMap<String, u64>,
     tool_handler_lifecycle_omissions: BTreeMap<String, u32>,
     causal_agents: Vec<Value>,
@@ -149,13 +152,20 @@ impl Capture {
         self.enabled = true;
         self.actual_quota_updates = self.actual_quota_updates.saturating_add(1);
         const QUOTA_LIMIT: usize = 128;
-        if self.quota_updates.len() == QUOTA_LIMIT { return; }
-        self.quota_updates.push(Arc::new(json!({
+        let update = Arc::new(json!({
             "atMs": elapsed_ms,
             "limitId": snapshot.limit_id.as_deref().filter(|id| !id.is_empty() && id.len() <= 128),
             "primary": snapshot.primary,
             "secondary": snapshot.secondary,
-        })));
+        }));
+        // A full inventory keeps its earliest samples and the latest one, so a
+        // long turn still ends on its final quota reading. The actual count
+        // above keeps the dropped intermediates visible.
+        if self.quota_updates.len() < QUOTA_LIMIT {
+            self.quota_updates.push(update);
+        } else if let Some(latest) = self.quota_updates.last_mut() {
+            *latest = update;
+        }
     }
 
     pub(super) fn logical_request(&mut self) -> u64 {
@@ -165,7 +175,14 @@ impl Capture {
     }
 
     /// Returns false when the canonical measurement inventory has no slot.
-    pub(super) fn dispatch(&mut self, request: &str, attempt: &str, at_ms: u64, retry: bool) -> bool {
+    pub(super) fn dispatch(
+        &mut self,
+        request: &str,
+        attempt: &str,
+        elapsed_ns: u128,
+        retry: bool,
+    ) -> bool {
+        let at_ms = u128_to_u64_ms(elapsed_ns);
         self.enabled = true;
         self.actual_attempts = self.actual_attempts.saturating_add(1);
         if self.annotations.get("next").is_some_and(|row| row["afterRequestId"].as_str() != Some(request))
@@ -188,7 +205,7 @@ impl Capture {
         }
         self.attempts.insert(attempt.to_owned(), json!({
             "request_id":request, "attempt_id":attempt, "parent_request_id":null,
-            "start_time":at_ms as f64 / 1000.0, "first_token_time":null,
+            "start_time":elapsed_ns as f64 / 1e9, "first_token_time":null,
             "end_time":null, "outcome":null, "retention_status":"incomplete",
             "recovery_reason":if retry { Some("native_model_retry") } else { None },
             "recovery_induced":retry,
@@ -202,13 +219,13 @@ impl Capture {
         self.dropped_attempts != 0 && !self.attempts.contains_key(attempt)
     }
 
-    pub(super) fn finish(&mut self, attempt: &str, at_ms: u64, outcome: &str, progress: bool, usage: Option<&TokenUsage>) {
+    pub(super) fn finish(&mut self, attempt: &str, elapsed_ns: u128, outcome: &str, progress: bool, usage: Option<&TokenUsage>) {
         // A request owner can outlive the physical attempt, for example during
         // retry backoff. Its later drop cannot revise an observed terminal row.
         if let Some(row) = self.attempts.get_mut(attempt)
             && row["outcome"].is_null()
         {
-            row["end_time"] = json!(at_ms as f64 / 1000.0);
+            row["end_time"] = json!(elapsed_ns as f64 / 1e9);
             row["outcome"] = json!(outcome);
             row["native_actionable_output_observed"] = json!(progress);
             row["retention_status"] = json!("complete");
@@ -247,8 +264,7 @@ impl Capture {
         if let Some(row) = self.attempts.get_mut(attempt)
             && row["request_id"].as_str() == Some(request)
         {
-            // Keep the same millisecond precision as dispatch and completion.
-            let seconds = (elapsed_ns / NANOS_PER_MILLISECOND) as f64 / 1000.0;
+            let seconds = elapsed_ns as f64 / 1e9;
             if row["no_output"] != true
                 && row["start_time"].as_f64().is_some_and(|start| start <= seconds)
                 && row["first_token_time"].as_f64().is_none_or(|first| seconds < first)
@@ -284,7 +300,7 @@ impl Capture {
             "basis":"tool_dispatch_owner_exit"}));
     }
 
-    pub(super) fn snapshot(&self, requests: &[TurnTimingModelRequest], duration_ms: u64,
+    pub(super) fn snapshot(&self, requests: &[TurnTimingModelRequest], duration_ns: u128,
                           clock: Option<&str>, scope: &str, retries: &Value) -> (Option<Value>, Option<Value>) {
         if !self.enabled { return (None, None); }
         let mut annotations = Vec::new();
@@ -424,9 +440,11 @@ impl Capture {
                 }
             }
         }
+        // Retry decisions and attempts share the same turn clock. Do not
+        // truncate the enclosing scope before projecting their exact offsets.
         let mut recovery = json!({
             "schema_version":1, "scope_id":scope, "clock_id":clock,
-            "start_time":0, "end_time":duration_ms as f64 / 1000.0,
+            "start_time":0, "end_time":duration_ns as f64 / 1e9,
             "scope_complete":self.dropped_attempts == 0,
             "actual_request_count":self.actual_attempts,
             "counter_basis":"independent_physical_attempt_counter",
@@ -508,7 +526,10 @@ impl Capture {
                     }
                     row
                 }).collect::<Vec<_>>()},
-            "steeringNotices":{"byKind":self.steering_notices},
+            "steeringNotices":{"byKind":self.steering_notices,
+                "nextToolContinuation":self.steering_outcomes.iter().map(|(kind, [changed, unchanged])| {
+                    (*kind, json!({"changed":changed, "unchanged":unchanged}))
+                }).collect::<BTreeMap<_, _>>()},
             "toolRelayDeliveries":{"basis":"relay_delivery_turn_monotonic_ns",
                 "byExecutionId":self.tool_relay_deliveries},
             "toolHandlerLifecycleOmissions":{"byExecutionId": self.tool_handler_lifecycle_omissions},
@@ -657,6 +678,17 @@ impl TurnTimingState {
         let mut state = self.state();
         if state.completed_snapshot.is_some() { return; }
         let count = state.measurements.steering_notices.entry(kind).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    /// What the first tool continuation after a delivered advice notice did:
+    /// `changed` is the notice's own criterion, decided by its owner. A notice
+    /// the turn ended on has no row, so delivered minus both counts is those.
+    pub fn record_steering_outcome(&self, kind: &'static str, changed: bool) {
+        let mut state = self.state();
+        if state.completed_snapshot.is_some() { return; }
+        let counts = state.measurements.steering_outcomes.entry(kind).or_default();
+        let count = &mut counts[usize::from(!changed)];
         *count = count.saturating_add(1);
     }
 
@@ -1200,11 +1232,11 @@ impl TurnTimingState {
                 row.and_then(|row| row["request_id"].as_str()).map(str::to_owned)
             })
         } else { None };
-        state.measurements.finish(attempt, at_ms, outcome, progress, usage);
+        state.measurements.finish(attempt, elapsed_ns, outcome, progress, usage);
         if let Some(snapshot) = state.completed_snapshot.as_mut()
             && elapsed_ns <= snapshot.profile.inclusive_duration_ns
         {
-            snapshot.profile.measurements.finish(attempt, at_ms, outcome, progress, usage);
+            snapshot.profile.measurements.finish(attempt, elapsed_ns, outcome, progress, usage);
         }
         if may_have_spilled && state.completed_snapshot.is_none() {
             state.archive_model_record(&mut archive, || ArchiveEvent::ModelAttemptOutcome {

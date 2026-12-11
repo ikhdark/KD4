@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 
@@ -27,10 +28,43 @@ use crate::outgoing_message::OutgoingMessageSender;
 const MATCH_LIMIT: usize = 50;
 const MAX_THREADS: usize = 12;
 
+/// One-shot and session fuzzy searches alive in this server.
+static LIVE_SEARCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// One search's share of the server-wide matcher thread budget. Each search
+/// still owns its matcher pool, index and cancellation; only the pool size
+/// depends on how many other searches were alive when it started.
+struct SearchThreadShare(());
+
+impl SearchThreadShare {
+    /// `replaces_live_search` leaves out the search this one supersedes, which
+    /// is still alive while its replacement starts.
+    fn acquire(replaces_live_search: bool) -> (Self, NonZero<usize>) {
+        let others = LIVE_SEARCHES
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_sub(usize::from(replaces_live_search));
+        let cores = std::thread::available_parallelism()
+            .map(std::num::NonZero::get)
+            .unwrap_or(1);
+        let threads = cores.min(MAX_THREADS) / (others + 1);
+        (
+            Self(()),
+            NonZero::new(threads).unwrap_or(NonZero::<usize>::MIN),
+        )
+    }
+}
+
+impl Drop for SearchThreadShare {
+    fn drop(&mut self) {
+        LIVE_SEARCHES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) async fn run_fuzzy_file_search(
     query: String,
     roots: Vec<String>,
     cancellation_flag: Arc<AtomicBool>,
+    replaces_live_search: bool,
 ) -> anyhow::Result<FuzzyFileSearchResponse> {
     if roots.is_empty() || query.is_empty() {
         return Ok(FuzzyFileSearchResponse {
@@ -44,15 +78,12 @@ pub(crate) async fn run_fuzzy_file_search(
     #[expect(clippy::expect_used)]
     let limit = NonZero::new(MATCH_LIMIT).expect("MATCH_LIMIT should be a valid non-zero usize");
 
-    let cores = std::thread::available_parallelism()
-        .map(std::num::NonZero::get)
-        .unwrap_or(1);
-    let threads = cores.min(MAX_THREADS);
-    #[expect(clippy::expect_used)]
-    let threads = NonZero::new(threads.max(1)).expect("threads should be non-zero");
+    let (thread_share, threads) = SearchThreadShare::acquire(replaces_live_search);
     let search_dirs: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
 
     let result = tokio::task::spawn_blocking(move || {
+        // Held until the search returns, including after its request is dropped.
+        let _thread_share = thread_share;
         file_search::run(
             query.as_str(),
             search_dirs,
@@ -80,6 +111,7 @@ pub(crate) struct FuzzyFileSearchSession {
     session: file_search::FileSearchSession,
     shared: Arc<SessionShared>,
     delivery_relay: DeliveryRelay,
+    _thread_share: SearchThreadShare,
 }
 
 impl FuzzyFileSearchSession {
@@ -121,15 +153,11 @@ pub(crate) fn start_fuzzy_file_search_session(
     session_id: String,
     roots: Vec<String>,
     outgoing: Arc<OutgoingMessageSender>,
+    replaces_live_session: bool,
 ) -> anyhow::Result<FuzzyFileSearchSession> {
     #[expect(clippy::expect_used)]
     let limit = NonZero::new(MATCH_LIMIT).expect("MATCH_LIMIT should be a valid non-zero usize");
-    let cores = std::thread::available_parallelism()
-        .map(std::num::NonZero::get)
-        .unwrap_or(1);
-    let threads = cores.min(MAX_THREADS);
-    #[expect(clippy::expect_used)]
-    let threads = NonZero::new(threads.max(1)).expect("threads should be non-zero");
+    let (thread_share, threads) = SearchThreadShare::acquire(replaces_live_session);
     let search_dirs: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
     let canceled = Arc::new(AtomicBool::new(false));
 
@@ -166,6 +194,7 @@ pub(crate) fn start_fuzzy_file_search_session(
         session,
         shared,
         delivery_relay,
+        _thread_share: thread_share,
     })
 }
 

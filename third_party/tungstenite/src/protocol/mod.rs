@@ -421,10 +421,19 @@ pub struct WebSocketContext {
     /// True indicates there is an additional message (like a pong)
     /// that failed to flush previously and we should try again.
     unflushed_additional: bool,
+    /// Send: a message written in pieces whose frame is not queued yet.
+    joined_send: Option<JoinedSend>,
     /// The configuration for the websocket session.
     config: WebSocketConfig,
     // Container for extensions.
     extensions: Extensions,
+}
+
+/// The pieces of one outgoing message accepted so far, after extension encoding.
+#[derive(Debug)]
+struct JoinedSend {
+    opcode: OpData,
+    payload: Vec<u8>,
 }
 
 impl WebSocketContext {
@@ -493,6 +502,7 @@ impl WebSocketContext {
             incomplete: None,
             additional_send: None,
             unflushed_additional: false,
+            joined_send: None,
             config,
             extensions,
         }
@@ -625,6 +635,22 @@ impl WebSocketContext {
             return Err(Error::Protocol(ProtocolError::SendAfterClosing));
         }
 
+        let message = match message {
+            Message::Frame(frame) if frame.is_joined_part() => {
+                return self.write_joined_part(stream, frame);
+            }
+            message => message,
+        };
+        // Another data message replaces a joined one that never got its final piece.
+        let is_data_message = match &message {
+            Message::Text(_) | Message::Binary(_) => true,
+            Message::Frame(frame) => matches!(frame.header().opcode, OpCode::Data(_)),
+            _ => false,
+        };
+        if is_data_message {
+            self.discard_joined_send();
+        }
+
         let mut used_compressor = false;
         let mut prepare_data_frame = |data, opdata, fragment| -> Result<Frame, ProtocolError> {
             let is_final = fragment == Fragment::Final;
@@ -690,6 +716,69 @@ impl WebSocketContext {
             self.flush(stream)?;
         }
         Ok(())
+    }
+
+    /// Accept one piece of a [`Frame::message_part`] message. Only the final
+    /// piece queues a frame; until then the peer has been sent nothing.
+    fn write_joined_part<Stream>(&mut self, stream: &mut Stream, part: Frame) -> Result<()>
+    where
+        Stream: Read + Write,
+    {
+        let is_final = part.header().is_final;
+        match part.header().opcode {
+            OpCode::Data(OpData::Continue) if self.joined_send.is_some() => {}
+            OpCode::Data(opcode @ (OpData::Text | OpData::Binary)) => {
+                self.discard_joined_send();
+                self.joined_send = Some(JoinedSend { opcode, payload: Vec::new() });
+            }
+            OpCode::Data(OpData::Reserved(opcode)) => {
+                return Err(ProtocolError::UnknownDataFrameType(opcode).into());
+            }
+            _ => return Err(ProtocolError::UnexpectedContinueFrame.into()),
+        }
+        let joined = self.joined_send.as_mut().expect("joined message in progress");
+        let fragment = if is_final { Fragment::Final } else { Fragment::More };
+        let compressed =
+            match self.extensions.join_message_part(part.payload(), fragment, &mut joined.payload)
+            {
+                Ok(compressed) => compressed,
+                Err(err) => {
+                    // The failed compressor has already been reset.
+                    self.joined_send = None;
+                    return Err(ProtocolError::from(err).into());
+                }
+            };
+        if !is_final {
+            return Ok(());
+        }
+
+        let JoinedSend { opcode, payload } =
+            self.joined_send.take().expect("joined message in progress");
+        let frame = if compressed {
+            Frame::compressed_message(payload.into(), opcode, true)
+        } else {
+            Frame::message(payload, OpCode::Data(opcode), true)
+        };
+        if let Err(err) = self.buffer_frame(stream, frame) {
+            if compressed && matches!(err, Error::WriteBufferFull(_)) {
+                // As in `write`: the peer will not see these bytes.
+                self.extensions.reset_message_compressor();
+            }
+            return Err(err);
+        }
+        if self.additional_send.is_some() || self.unflushed_additional {
+            self.flush(stream)?;
+        }
+        Ok(())
+    }
+
+    /// Drop a joined message that was never finished. Its pieces advanced the
+    /// compressor without reaching the peer, so the compressor starts over; every
+    /// message the peer did receive ended byte-aligned on a sync flush.
+    fn discard_joined_send(&mut self) {
+        if self.joined_send.take().is_some() {
+            self.extensions.reset_message_compressor();
+        }
     }
 
     /// Flush writes.

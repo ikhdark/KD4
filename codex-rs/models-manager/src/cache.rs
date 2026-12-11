@@ -59,6 +59,25 @@ pub(crate) struct ModelsCacheSnapshot {
     pub(crate) write_basis: Option<CacheWriteBasis>,
 }
 
+/// A cache write whose revision was already validated under the cross-process
+/// lock. Its blocking job owns that lock and the validated snapshot, so it
+/// finishes whether or not anyone waits for it.
+#[derive(Debug)]
+pub(crate) struct PendingCacheWrite(tokio::task::JoinHandle<io::Result<()>>);
+
+impl PendingCacheWrite {
+    /// Wait for the write. A cancelled wait may be repeated; a completed one
+    /// must not be.
+    pub(crate) async fn finish(&mut self) -> io::Result<()> {
+        (&mut self.0).await.map_err(|err| {
+            // The job logs its own write errors; a panicked or never-started
+            // job has no other report.
+            error!("models cache write task failed: {err}");
+            io::Error::other(format!("models cache write task failed: {err}"))
+        })?
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CacheWriteBasis {
     disk_revision: DiskRevision,
@@ -235,6 +254,9 @@ impl ModelsCacheManager {
         .map_err(|err| io::Error::other(format!("models cache read task failed: {err}")))?
     }
 
+    /// Validates the write against `expected_basis` under the cross-process
+    /// lock before returning. `Written` means that validation passed and the
+    /// returned job owns the write; every other outcome started no write.
     pub(crate) async fn persist_cache_for_identity_outcome(
         &self,
         models: &[ModelInfo],
@@ -242,19 +264,19 @@ impl ModelsCacheManager {
         client_version: String,
         expected_identity: &str,
         expected_basis: &CacheWriteBasis,
-    ) -> CacheWriteOutcome {
+    ) -> (CacheWriteOutcome, Option<PendingCacheWrite>) {
         let _permit = match self.acquire_io_permit().await {
             Ok(permit) => permit,
             Err(err) => {
                 error!("failed to acquire models cache I/O gate: {err}");
-                return CacheWriteOutcome::IoFailure;
+                return (CacheWriteOutcome::IoFailure, None);
             }
         };
         let _file_lock = match self.acquire_file_lock().await {
             Ok(lock) => lock,
             Err(err) => {
                 error!("failed to acquire models cache file lock: {err}");
-                return CacheWriteOutcome::IoFailure;
+                return (CacheWriteOutcome::IoFailure, None);
             }
         };
         let current_identity = self.current_identity();
@@ -264,13 +286,13 @@ impl ModelsCacheManager {
                 mismatch_category = "provider_cache_identity",
                 "models cache: skipped write after identity changed"
             );
-            return CacheWriteOutcome::IdentityChanged;
+            return (CacheWriteOutcome::IdentityChanged, None);
         }
         let contents = match self.read_contents().await {
             Ok(contents) => contents,
             Err(err) => {
                 error!("failed to read models cache before write: {err}");
-                return CacheWriteOutcome::IoFailure;
+                return (CacheWriteOutcome::IoFailure, None);
             }
         };
         let entry = contents
@@ -281,7 +303,7 @@ impl ModelsCacheManager {
                 cache_path = %self.cache_path.display(),
                 "models cache: skipped stale cross-process write"
             );
-            return CacheWriteOutcome::RevisionConflict;
+            return (CacheWriteOutcome::RevisionConflict, None);
         }
         let update = CachePublication::Catalog {
             fetched_at: Utc::now(),
@@ -298,22 +320,27 @@ impl ModelsCacheManager {
                 mismatch_category = "provider_cache_identity",
                 "models cache: skipped write after identity changed under file lock"
             );
-            return CacheWriteOutcome::IdentityChanged;
+            return (CacheWriteOutcome::IdentityChanged, None);
         }
-        if let Err(err) = self.save_internal(update, contents, _file_lock).await {
-            error!("failed to write models cache: {err}");
-            return CacheWriteOutcome::IoFailure;
-        }
-        CacheWriteOutcome::Written
+        let write = self.start_save(
+            update,
+            contents,
+            _file_lock,
+            "failed to write models cache",
+        );
+        (CacheWriteOutcome::Written, Some(write))
     }
 
+    /// Runs every renewal check under the cross-process lock before returning.
+    /// `Ok(Some(_))` is the validated rewrite, owned by its job; `Ok(None)`
+    /// means the entry is young enough that nothing is written.
     pub(crate) async fn renew_cache_ttl_for_identity_if_unchanged(
         &self,
         expected_version: &str,
         expected_etag: &str,
         expected_identity: &str,
         expected_basis: &CacheWriteBasis,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<PendingCacheWrite>> {
         let _permit = self.acquire_io_permit().await?;
         let _file_lock = self.acquire_file_lock().await?;
         if !self.identity_is_current(expected_identity) {
@@ -352,7 +379,7 @@ impl ModelsCacheManager {
         // cache for each would cost a durable write per response without extending
         // its useful life, so renew only once more than half the TTL has elapsed.
         if header.age().is_some_and(|age| age < self.cache_ttl / 2) {
-            return Ok(());
+            return Ok(None);
         }
         let DiskRevision::Entry(fields) = &expected_basis.disk_revision else {
             return Err(io::Error::new(
@@ -366,7 +393,7 @@ impl ModelsCacheManager {
                 "cache identity changed during TTL renewal",
             ));
         }
-        self.save_internal(
+        Ok(Some(self.start_save(
             CachePublication::Renewed {
                 fields: Arc::clone(fields),
                 client_version: expected_version.to_owned(),
@@ -375,24 +402,27 @@ impl ModelsCacheManager {
             },
             Some(snapshot),
             _file_lock,
-        )
-        .await
+            "failed to renew cache TTL after conditional refresh",
+        )))
     }
 
     async fn read_contents(&self) -> io::Result<Option<Vec<u8>>> {
         self.read_and_inspect(|_, contents| contents).await
     }
 
-    async fn save_internal(
+    /// Starts the merge and atomic write. The job reports its own failure with
+    /// `failure`, because the caller that validated it may no longer be waiting.
+    fn start_save(
         &self,
         update: CachePublication,
         contents: Option<Vec<u8>>,
         file_lock: AtomicWriteLock,
-    ) -> io::Result<()> {
+        failure: &'static str,
+    ) -> PendingCacheWrite {
         // Merge under the cross-process lock. The guard and retention match the
         // provider/account, client version and schema, not the whole file.
         let cache_path = self.cache_path.clone();
-        tokio::task::spawn_blocking(move || {
+        let write = move || -> io::Result<()> {
             // Ownership of the lock moves into the worker before its first wait.
             let _file_lock = file_lock;
             // Reuse the exact snapshot checked under this same lock. Moving it
@@ -437,9 +467,14 @@ impl ModelsCacheManager {
                 .collect();
             let json = update.serialize(revision, previous)?;
             write_bytes_atomically(&cache_path, &json)
-        })
-        .await
-        .map_err(|err| io::Error::other(format!("models cache write task failed: {err}")))?
+        };
+        PendingCacheWrite(tokio::task::spawn_blocking(move || {
+            let written = write();
+            if let Err(err) = &written {
+                error!("{failure}: {err}");
+            }
+            written
+        }))
     }
 }
 

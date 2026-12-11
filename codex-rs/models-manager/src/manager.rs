@@ -21,6 +21,10 @@ use tracing::info;
 
 const MODEL_CACHE_FILE: &str = "models_cache.json";
 const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
+// The periodic worker revalidates this long before the catalog expires, so its
+// conditional fetch settles while consumers still read the fresh snapshot.
+// Expiry itself is unchanged: an unrevalidated catalog is never served past it.
+const MODEL_REFRESH_AHEAD_MARGIN: Duration = Duration::from_secs(30);
 const MODEL_REFRESH_FAILURE_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// The fixed endpoint owns auth and transport; the manager owns publication.
@@ -89,10 +93,25 @@ pub type SharedModelsManager = Arc<OpenAiModelsManager>;
 pub struct OpenAiModelsManager {
     state: RwLock<ModelState>,
     // Serialize cache loads, discovery, publication and persistence.
-    refresh_gate: tokio::sync::Mutex<Option<ModelsRefreshFailure>>,
+    refresh_gate: tokio::sync::Mutex<RefreshGate>,
     cache_manager: ModelsCacheManager,
     endpoint_client: Arc<dyn ModelsEndpointClient>,
     model_catalog_activity: Arc<ModelCatalogActivity>,
+}
+
+#[derive(Debug, Default)]
+struct RefreshGate {
+    last_failure: Option<ModelsRefreshFailure>,
+    // The cache write the previous refresh validated and left to its own job.
+    // The next refresh settles it before reading the cache file.
+    pending_persistence: Option<PendingCatalogPersistence>,
+}
+
+#[derive(Debug)]
+struct PendingCatalogPersistence {
+    scope: CatalogScope,
+    renewal: bool,
+    write: crate::cache::PendingCacheWrite,
 }
 
 #[derive(Debug)]
@@ -331,7 +350,7 @@ impl OpenAiModelsManager {
         let state = ModelState::new(cache_manager.current_identity());
         Self {
             state: RwLock::new(state),
-            refresh_gate: tokio::sync::Mutex::new(None),
+            refresh_gate: tokio::sync::Mutex::new(RefreshGate::default()),
             cache_manager,
             endpoint_client,
             model_catalog_activity: Arc::new(ModelCatalogActivity::new()),
@@ -346,12 +365,33 @@ impl OpenAiModelsManager {
         Arc::clone(&self.model_catalog_activity)
     }
 
+    /// Revalidates a catalog that is expired or within the refresh-ahead margin
+    /// of expiring; a catalog fresh beyond the margin is left alone.
     pub async fn refresh_models_for_background(
         &self,
         http_client_factory: HttpClientFactory,
     ) -> CoreResult<()> {
-        self.refresh_available_models(&http_client_factory).await?;
+        self.refresh_available_models_ahead(&http_client_factory, MODEL_REFRESH_AHEAD_MARGIN)
+            .await?;
         Ok(())
+    }
+
+    /// When the periodic worker should next call
+    /// [`Self::refresh_models_for_background`]: the margin ahead of the current
+    /// catalog's expiry. `None` when no unexpired catalog is installed for the
+    /// current identity, where the worker keeps its ordinary interval.
+    pub async fn background_refresh_due_at(&self) -> Option<Instant> {
+        let state = self.state.read().await;
+        let fresh_until = state
+            .fresh_until
+            .filter(|deadline| Instant::now() < *deadline)?;
+        self.cache_manager
+            .identity_is_current(&state.active_cache_identity)
+            .then(|| {
+                fresh_until
+                    .checked_sub(MODEL_REFRESH_AHEAD_MARGIN)
+                    .unwrap_or(fresh_until)
+            })
     }
 
     pub async fn list_models(
@@ -478,11 +518,12 @@ impl OpenAiModelsManager {
         }
     }
 
-    async fn fresh_scope(&self) -> Option<CatalogScope> {
+    /// The current scope when its catalog stays fresh for longer than `margin`.
+    async fn fresh_scope(&self, margin: Duration) -> Option<CatalogScope> {
         let state = self.state.read().await;
         (state
             .fresh_until
-            .is_some_and(|deadline| Instant::now() < deadline)
+            .is_some_and(|deadline| Instant::now() + margin < deadline)
             && self
                 .cache_manager
                 .identity_is_current(&state.active_cache_identity))
@@ -504,21 +545,36 @@ impl OpenAiModelsManager {
         true
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Serializes model catalog and cache refresh transactions across network and disk awaits"
-    )]
     async fn refresh_available_models(
         &self,
         http_client_factory: &HttpClientFactory,
     ) -> CoreResult<CatalogScope> {
-        if let Some(scope) = self.fresh_scope().await {
+        self.refresh_available_models_ahead(http_client_factory, Duration::ZERO)
+            .await
+    }
+
+    /// `refresh_ahead` only moves the point at which revalidation starts: a
+    /// catalog within that margin of expiry takes the same conditional fetch,
+    /// scope checks and persistence as an expired one.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Serializes model catalog and cache refresh transactions across network and disk awaits"
+    )]
+    async fn refresh_available_models_ahead(
+        &self,
+        http_client_factory: &HttpClientFactory,
+        refresh_ahead: Duration,
+    ) -> CoreResult<CatalogScope> {
+        if let Some(scope) = self.fresh_scope(refresh_ahead).await {
             return Ok(scope);
         }
-        let mut last_failure = self.refresh_gate.lock().await;
-        if let Some(scope) = self.fresh_scope().await {
+        let mut gate = self.refresh_gate.lock().await;
+        if let Some(scope) = self.fresh_scope(refresh_ahead).await {
             return Ok(scope);
         }
+        // This refresh must observe the previous one's cache write, not
+        // conflict with it.
+        self.settle_catalog_persistence(&mut gate).await;
 
         self.endpoint_client.prepare_auth().await?;
         let (scope, mut current_etag) = self
@@ -535,7 +591,15 @@ impl OpenAiModelsManager {
                     .map(|remaining| Instant::now() + remaining);
                 if let Some(cache) = snapshot.cache {
                     match prepare_catalog(cache.models) {
-                        Ok(catalog) if fresh_until.is_some_and(|until| Instant::now() < until) => {
+                        // Ahead of expiry, a cache entry replaces the fetch only
+                        // if another process refreshed it. This process's own
+                        // entry expires a write latency after the in-memory
+                        // catalog, so it must outlast twice the margin.
+                        Ok(catalog)
+                            if fresh_until.is_some_and(|until| {
+                                Instant::now() + refresh_ahead * 2 < until
+                            }) =>
+                        {
                             if !self.publish_catalog(
                                 &scope,
                                 catalog,
@@ -566,7 +630,7 @@ impl OpenAiModelsManager {
         if !self.scope_is_current(&scope).await {
             return Err(catalog_scope_changed());
         }
-        if let Some(failure) = last_failure.as_ref()
+        if let Some(failure) = gate.last_failure.as_ref()
             && failure.matches(&scope, current_etag.as_deref(), http_client_factory)
             && let Some(error) = failure.error.as_ref().and_then(replay_discovery_error)
         {
@@ -600,8 +664,12 @@ impl OpenAiModelsManager {
         }.await;
         match result {
             Ok(persistence) => {
-                self.commit_catalog_persistence(&scope, client_version, write_basis, persistence).await;
-                *last_failure = None;
+                // Revision validation completes here; the write it admits is
+                // optional and finishes on its own job.
+                gate.pending_persistence = self
+                    .commit_catalog_persistence(&scope, client_version, write_basis, persistence)
+                    .await;
+                gate.last_failure = None;
                 self.with_fresh_snapshot(&scope, |_| ()).await?;
                 Ok(scope)
             }
@@ -609,7 +677,7 @@ impl OpenAiModelsManager {
                 if !self.scope_is_current(&scope).await {
                     return Err(catalog_scope_changed());
                 }
-                *last_failure = Some(ModelsRefreshFailure {
+                gate.last_failure = Some(ModelsRefreshFailure {
                     scope,
                     request_etag: current_etag,
                     http_client_factory: http_client_factory.clone(),
@@ -642,25 +710,54 @@ impl OpenAiModelsManager {
         true
     }
 
+    /// Validates the write against the observed cache revision before
+    /// returning, demoting the in-memory catalog on a conflict exactly as
+    /// before. Only the admitted write itself is left to its job.
     async fn commit_catalog_persistence(
         &self,
         scope: &CatalogScope,
         client_version: String,
         write_basis: Option<crate::cache::CacheWriteBasis>,
         persistence: CatalogPersistence,
-    ) {
-        let Some(write_basis) = write_basis else {
+    ) -> Option<PendingCatalogPersistence> {
+        let write_basis = write_basis?;
+        let (renewal, write) = match persistence {
+            CatalogPersistence::Save { models, etag } => (
+                false,
+                self.persist_catalog(scope, &models, etag, client_version, &write_basis)
+                    .await,
+            ),
+            CatalogPersistence::Renew { etag } => (
+                true,
+                self.renew_catalog(scope, &etag, &client_version, &write_basis)
+                    .await,
+            ),
+        };
+        write.map(|write| PendingCatalogPersistence {
+            scope: scope.clone(),
+            renewal,
+            write,
+        })
+    }
+
+    /// Waits for the write the previous refresh started and applies the one
+    /// outcome that affects memory. The caller holds the refresh gate, so no
+    /// publication can have replaced the catalog this write belongs to.
+    async fn settle_catalog_persistence(&self, gate: &mut RefreshGate) {
+        let Some(pending) = gate.pending_persistence.as_mut() else {
             return;
         };
-        match persistence {
-            CatalogPersistence::Save { models, etag } => {
-                self.persist_catalog(scope, &models, etag, client_version, &write_basis)
-                    .await;
-            }
-            CatalogPersistence::Renew { etag } => {
-                self.renew_catalog(scope, &etag, &client_version, &write_basis)
-                    .await;
-            }
+        // The entry stays in the gate until the wait returns, so a cancelled
+        // refresh leaves it for the next one.
+        let written = pending.write.finish().await;
+        let Some(pending) = gate.pending_persistence.take() else {
+            return;
+        };
+        if let Err(err) = written
+            && pending.renewal
+            && err.kind() == std::io::ErrorKind::InvalidData
+        {
+            self.mark_memory_unconfirmed(&pending.scope).await;
         }
     }
 
@@ -671,15 +768,15 @@ impl OpenAiModelsManager {
         etag: Option<String>,
         version: String,
         write_basis: &crate::cache::CacheWriteBasis,
-    ) {
-        if self
+    ) -> Option<crate::cache::PendingCacheWrite> {
+        let (outcome, write) = self
             .cache_manager
             .persist_cache_for_identity_outcome(models, etag, version, &scope.identity, write_basis)
-            .await
-            == crate::cache::CacheWriteOutcome::RevisionConflict
-        {
+            .await;
+        if outcome == crate::cache::CacheWriteOutcome::RevisionConflict {
             self.mark_memory_unconfirmed(scope).await;
         }
+        write
     }
 
     async fn renew_catalog(
@@ -688,15 +785,19 @@ impl OpenAiModelsManager {
         etag: &str,
         version: &str,
         write_basis: &crate::cache::CacheWriteBasis,
-    ) {
-        if let Err(err) = self
+    ) -> Option<crate::cache::PendingCacheWrite> {
+        match self
             .cache_manager
             .renew_cache_ttl_for_identity_if_unchanged(version, etag, &scope.identity, write_basis)
             .await
         {
-            error!("failed to renew cache TTL after conditional refresh: {err}");
-            if err.kind() == std::io::ErrorKind::InvalidData {
-                self.mark_memory_unconfirmed(scope).await;
+            Ok(write) => write,
+            Err(err) => {
+                error!("failed to renew cache TTL after conditional refresh: {err}");
+                if err.kind() == std::io::ErrorKind::InvalidData {
+                    self.mark_memory_unconfirmed(scope).await;
+                }
+                None
             }
         }
     }

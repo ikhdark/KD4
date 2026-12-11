@@ -22,8 +22,8 @@ use crate::tools::registry::ToolTelemetryTags;
 use codex_mcp::ToolInfo;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::openai_models::InputModality;
-use codex_protocol::schema_validation::DenyExternalSchemaRetrieval;
-use codex_protocol::schema_validation::check_input_schema;
+use codex_protocol::schema_validation::SharedSchemaValidator;
+use codex_protocol::schema_validation::shared_schema_validator;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ResponsesApiNamespace;
@@ -208,14 +208,33 @@ pub struct McpHandler {
     tool_info: ToolInfo,
     tool_name: ToolName,
     spec: Arc<codex_tools::LoadableToolSpec>,
-    input_validator: jsonschema::Validator,
-    canonical_input_schema: Value,
+    /// The canonical input schema and its validator, shared with every other
+    /// owner of the same document (other plans, registry preflight, the
+    /// negotiated catalog) so it is compiled once while any of them lives.
+    input_contract: Arc<SharedSchemaValidator>,
+}
+
+fn invalid_input_schema(error: impl std::fmt::Display) -> serde_json::Error {
+    <serde_json::Error as serde::de::Error>::custom(format!(
+        "invalid MCP tool input schema: {error}"
+    ))
 }
 
 impl McpHandler {
     /// MCP tools always run nested in Code Mode under their canonical
     /// namespaced name; the provider never addresses them directly.
     pub fn new(tool_info: ToolInfo) -> Result<Self, serde_json::Error> {
+        let handler = Self::deferred(tool_info)?;
+        // A directly exposed tool is either callable as planned or rejected here.
+        handler.input_contract.validator().map_err(invalid_input_schema)?;
+        Ok(handler)
+    }
+
+    /// A tool behind deferred exposure passes the same admission limits here,
+    /// but its input contract is compiled on its first call rather than for
+    /// every plan. A contract already known not to compile is still rejected
+    /// here; one found invalid later rejects the call before dispatch.
+    pub fn deferred(tool_info: ToolInfo) -> Result<Self, serde_json::Error> {
         let tool_name = tool_info.canonical_tool_name();
         let spec = Arc::new(create_tool_spec(&tool_info, &tool_name)?);
         let mut schema = Value::Object(tool_info.tool.input_schema.as_ref().clone());
@@ -223,25 +242,15 @@ impl McpHandler {
         if schema.get("properties").is_some_and(Value::is_null) {
             schema["properties"] = serde_json::json!({});
         }
-        check_input_schema(&schema).map_err(|error| {
-            <serde_json::Error as serde::de::Error>::custom(format!(
-                "invalid MCP tool input schema: {error}"
-            ))
-        })?;
-        let input_validator = jsonschema::options()
-            .with_retriever(DenyExternalSchemaRetrieval)
-            .build(&schema)
-            .map_err(|error| {
-                <serde_json::Error as serde::de::Error>::custom(format!(
-                    "invalid MCP tool input schema: {error}"
-                ))
-            })?;
+        let input_contract = shared_schema_validator(&schema).map_err(invalid_input_schema)?;
+        if let Some(Err(error)) = input_contract.compiled() {
+            return Err(invalid_input_schema(error));
+        }
         Ok(Self {
             tool_info,
             tool_name,
             spec,
-            input_validator,
-            canonical_input_schema: schema,
+            input_contract,
         })
     }
 
@@ -249,6 +258,32 @@ impl McpHandler {
         HookToolName::mcp(&self.tool_info.server_name, &self.tool_info.tool.name)
     }
 
+    /// The compiled canonical input contract. A deferred tool compiles it on
+    /// first use, off the async worker; an uncompilable one sends nothing.
+    async fn input_validator(&self) -> Result<Arc<jsonschema::Validator>, FunctionCallError> {
+        if self.input_contract.compiled().is_none() {
+            let contract = Arc::clone(&self.input_contract);
+            // Dropping this call does not cancel the compilation; the next
+            // owner of the contract finds it finished.
+            tokio::task::spawn_blocking(move || contract.validator().is_ok())
+                .await
+                .ok();
+        }
+        let reason = match self.input_contract.compiled() {
+            Some(Ok(validator)) => return Ok(Arc::clone(validator)),
+            Some(Err(error)) => {
+                crate::tools::registry::bounded_preflight_diagnostic(error.masked())
+            }
+            None => "compilation did not finish".to_string(),
+        };
+        Err(FunctionCallError::structured(ToolFailure::no_effects(
+            ToolFailureCode::Failed,
+            format!(
+                "tool `{}` rejected before execution: argument schema could not be compiled: {reason}",
+                self.tool_name()
+            ),
+        )))
+    }
 }
 impl ToolExecutor<ToolInvocation> for McpHandler {
     fn tool_name(&self) -> ToolName {
@@ -357,9 +392,10 @@ impl McpHandler {
                 "MCP arguments rejected before execution: $: expected a JSON object",
             )));
         }
+        let input_validator = self.input_validator().await?;
         if let Some(mut failure) = crate::tools::registry::argument_schema_diagnostic(
-            &self.input_validator,
-            &self.canonical_input_schema,
+            &input_validator,
+            self.input_contract.schema(),
             &tool_input_value,
         ) {
             failure.message = format!("tool `{}` rejected before execution: {}", self.tool_name(), failure.message);
@@ -433,7 +469,22 @@ impl McpHandler {
 
 impl CoreToolRuntime for McpHandler {
     fn code_mode_input_schema(&self) -> Option<Value> {
-        Some(self.canonical_input_schema.clone())
+        Some(self.input_contract.schema().clone())
+    }
+
+    // A deferred tool's contract first compiles here, before any hook or
+    // authorization sees the call, so one that cannot compile reaches neither.
+    // A compiled contract costs one load.
+    fn prepare_invocation<'a>(
+        &'a self,
+        invocation: ToolInvocation,
+    ) -> futures::future::BoxFuture<'a, Result<ToolInvocation, FunctionCallError>> {
+        Box::pin(async move {
+            if !matches!(self.input_contract.compiled(), Some(Ok(_))) {
+                self.input_validator().await?;
+            }
+            Ok(invocation)
+        })
     }
 
     fn waits_for_runtime_cancellation(&self) -> bool {

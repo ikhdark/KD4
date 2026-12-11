@@ -4580,8 +4580,11 @@ async fn source_sensitive_write<'a, T>(
 ) -> StoreResult<T> {
     const OPTIMISTIC_ATTEMPTS: usize = 2;
     for _ in 0..OPTIMISTIC_ATTEMPTS {
+        let started_at = Instant::now();
         match operation(false).await {
-            Err(StoreError::SourceSnapshotContention(_)) => {}
+            Err(StoreError::SourceSnapshotContention(error)) => record_coordination_timing(
+                "source_sensitive_write", "optimistic_promotion", started_at, Some(&error),
+            ),
             result => return result,
         }
     }
@@ -5113,6 +5116,22 @@ struct DependencyGraphCache {
     acyclic_subtrees: HashSet<AssignmentId>,
 }
 
+/// Rows of ONE validation operation that only reads inside a single
+/// transaction: each row of that snapshot is loaded at most once. The operation
+/// creates it and drops it; it is never carried into a retry, a later
+/// observation or another transaction. Source files are hashed every time.
+#[derive(Default)]
+struct DependencyObservation {
+    assignments: HashMap<AssignmentId, Arc<Assignment>>,
+    bound_repositories: HashMap<AssignmentId, Option<String>>,
+    receipts: HashMap<AssignmentId, Arc<(Attempt, Option<(AgentReceipt, String)>)>>,
+    gates: HashMap<AssignmentId, Arc<DependencyGates>>,
+    sources: source_inspection::SourceObservation,
+}
+
+/// Gates admitted with a dependency, and those that keep it from being cleared.
+type DependencyGates = (Vec<AgentGate>, Vec<(GateKind, GateStatus)>);
+
 async fn dependency_reaches_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     start: AssignmentId,
@@ -5175,10 +5194,26 @@ async fn validate_dependencies_tx(
     judged_targets: &[AssignmentId],
     observes_live_source: &mut bool,
 ) -> StoreResult<Vec<crate::DependencyAdmission>> {
+    validate_dependencies_observed_tx(
+        transaction, candidate_id, repository_id, dependencies, judged_targets,
+        observes_live_source, &mut DependencyObservation::default(),
+    ).await
+}
+
+/// `observation` belongs to the caller's one read-only operation in `transaction`.
+async fn validate_dependencies_observed_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    candidate_id: AssignmentId,
+    repository_id: Option<&str>,
+    dependencies: &[AssignmentId],
+    judged_targets: &[AssignmentId],
+    observes_live_source: &mut bool,
+    observation: &mut DependencyObservation,
+) -> StoreResult<Vec<crate::DependencyAdmission>> {
     let mut graph = DependencyGraphCache::default();
     let admitted = validate_direct_dependencies_tx(
         transaction, candidate_id, repository_id, dependencies, judged_targets, &mut graph,
-        observes_live_source,
+        observation, observes_live_source,
     ).await?;
     // Follow prerequisite provenance iteratively: a sealed intermediate result
     // cannot hide a superseded input. One database snapshot, no recursive tasks
@@ -5191,12 +5226,15 @@ async fn validate_dependencies_tx(
         if !visited.insert(dependency_id) {
             continue;
         }
-        let dependency = load_assignment_tx(transaction, dependency_id).await?;
+        let dependency = match observation.assignments.get(&dependency_id) {
+            Some(dependency) => dependency.clone(),
+            None => Arc::new(load_assignment_tx(transaction, dependency_id).await?),
+        };
         let judged_targets = judged_dependency_targets(&dependency);
         let current = validate_direct_dependencies_tx(
             transaction, dependency_id, Some(&dependency.repository_id), &dependency.dependencies,
             judged_targets, &mut graph,
-            observes_live_source,
+            observation, observes_live_source,
         ).await?;
         let captured = load_dependency_admissions_tx(transaction, dependency_id).await?;
         let blockers = compare_dependency_admissions(&dependency.dependencies, &captured, &current);
@@ -5267,15 +5305,29 @@ async fn observe_dependency_authority_tx(
     captured: &[crate::DependencyAdmission],
     observes_live_source: &mut bool,
 ) -> StoreResult<Vec<DependencyBlocker>> {
+    observe_dependency_authority_observed_tx(
+        transaction, assignment, captured, observes_live_source,
+        &mut DependencyObservation::default(),
+    ).await
+}
+
+/// `observation` belongs to the caller's one read-only operation in `transaction`.
+async fn observe_dependency_authority_observed_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment: &Assignment,
+    captured: &[crate::DependencyAdmission],
+    observes_live_source: &mut bool,
+    observation: &mut DependencyObservation,
+) -> StoreResult<Vec<DependencyBlocker>> {
     // A review/verification target is an immutable object being judged, not
     // an accepted input. Its own negative verdict must not prevent the judge
     // from sealing a report. A new target attempt still invalidates that pin.
     let judged_targets = judged_dependency_targets(assignment);
     let prerequisites = assignment.dependencies.iter().copied()
         .filter(|dependency| !judged_targets.contains(dependency)).collect::<Vec<_>>();
-    match validate_dependencies_tx(
+    match validate_dependencies_observed_tx(
         transaction, assignment.assignment_id, Some(&assignment.repository_id), &prerequisites, &[],
-        observes_live_source,
+        observes_live_source, observation,
     ).await {
         Ok(mut current) => {
             let mut blockers = Vec::new();
@@ -5304,6 +5356,7 @@ async fn observe_dependency_authority_tx(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn validate_direct_dependencies_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     candidate_id: AssignmentId,
@@ -5311,6 +5364,7 @@ async fn validate_direct_dependencies_tx(
     dependencies: &[AssignmentId],
     judged_targets: &[AssignmentId],
     graph: &mut DependencyGraphCache,
+    observation: &mut DependencyObservation,
     observes_live_source: &mut bool,
 ) -> StoreResult<Vec<crate::DependencyAdmission>> {
     let mut blockers = Vec::new();
@@ -5324,7 +5378,8 @@ async fn validate_direct_dependencies_tx(
             });
             continue;
         }
-        let exists = sqlx::query_scalar::<_, i64>(
+        let known = observation.assignments.get(dependency).cloned();
+        let exists = known.is_some() || sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM assignments WHERE assignment_id = ?",
         )
         .bind(dependency.to_string())
@@ -5339,16 +5394,30 @@ async fn validate_direct_dependencies_tx(
             });
             continue;
         }
-        let dependency_assignment = load_assignment_tx(transaction, *dependency).await?;
+        let dependency_assignment = match known {
+            Some(assignment) => assignment,
+            None => {
+                let assignment = Arc::new(load_assignment_tx(transaction, *dependency).await?);
+                observation.assignments.insert(*dependency, assignment.clone());
+                assignment
+            }
+        };
         graph.adjacency.entry(*dependency)
             .or_insert_with(|| dependency_assignment.dependencies.clone());
         if let Some(repository_id) = repository_id {
-            let bound_repository_id = sqlx::query_scalar::<_, String>(
-                "SELECT repository_id FROM assignment_repositories WHERE assignment_id = ?",
-            )
-            .bind(dependency.to_string())
-            .fetch_optional(&mut **transaction)
-            .await?;
+            let bound_repository_id = match observation.bound_repositories.get(dependency) {
+                Some(bound) => bound.clone(),
+                None => {
+                    let bound = sqlx::query_scalar::<_, String>(
+                        "SELECT repository_id FROM assignment_repositories WHERE assignment_id = ?",
+                    )
+                    .bind(dependency.to_string())
+                    .fetch_optional(&mut **transaction)
+                    .await?;
+                    observation.bound_repositories.insert(*dependency, bound.clone());
+                    bound
+                }
+            };
             if bound_repository_id.as_deref() != Some(repository_id)
                 || dependency_assignment.repository_id != repository_id
             {
@@ -5369,8 +5438,17 @@ async fn validate_direct_dependencies_tx(
             });
             continue;
         }
-        let dependency_attempt = load_current_attempt_tx(transaction, *dependency).await?;
-        let Some((receipt, receipt_json)) = load_receipt_tx(transaction, &dependency_attempt).await? else {
+        let sealed = match observation.receipts.get(dependency) {
+            Some(sealed) => sealed.clone(),
+            None => {
+                let attempt = load_current_attempt_tx(transaction, *dependency).await?;
+                let receipt = load_receipt_tx(transaction, &attempt).await?;
+                let sealed = Arc::new((attempt, receipt));
+                observation.receipts.insert(*dependency, sealed.clone());
+                sealed
+            }
+        };
+        let (dependency_attempt, Some((receipt, receipt_json))) = (&sealed.0, &sealed.1) else {
             blockers.push(DependencyBlocker {
                 assignment_id: *dependency,
                 state: DependencyState::Incomplete,
@@ -5411,9 +5489,10 @@ async fn validate_direct_dependencies_tx(
             });
             continue;
         }
-        let (assessments, observed) = source_inspection::assess_tx_with_freshness(
-            transaction, &dependency_assignment, &dependency_attempt,
+        let (assessments, observed) = source_inspection::assess_observed_tx(
+            transaction, &dependency_assignment, dependency_attempt,
             &receipt.criterion_results, &receipt.validation_call_ids, false,
+            &mut observation.sources,
         ).await?;
         *observes_live_source |= observed;
         if let Some(assessment) = assessments.iter().find(|assessment| !assessment.satisfied) {
@@ -5423,45 +5502,22 @@ async fn validate_direct_dependencies_tx(
             });
             continue;
         }
-        let gate_rows =
-            sqlx::query("SELECT body_json FROM gates WHERE assignment_id = ? ORDER BY kind")
-                .bind(dependency.to_string())
-                .fetch_all(&mut **transaction)
-                .await?;
-        let mut blocking_gates = Vec::new();
-        let mut accepted_gates = Vec::new();
-        for row in gate_rows {
-            let gate: AgentGate = decode(row.get::<String, _>("body_json").as_str())?;
-            if gate.assignment_id != *dependency {
-                return Err(StoreError::CorruptData(format!(
-                    "gate identity does not match dependency {dependency}"
-                )));
+        let gates = match observation.gates.get(dependency) {
+            Some(gates) => gates.clone(),
+            None => {
+                let gates = Arc::new(
+                    load_dependency_gates_tx(transaction, *dependency, dependency_attempt.attempt_id).await?,
+                );
+                observation.gates.insert(*dependency, gates.clone());
+                gates
             }
-            if matches!(gate.kind, GateKind::Review | GateKind::Verification) {
-                // Pending review remains deliberately speculative. Only an
-                // explicit verdict bound to the current attempt fences it.
-                if matches!(gate.status, GateStatus::Failed | GateStatus::ChangesRequested | GateStatus::Violated) {
-                    let verdict = sqlx::query_scalar::<_, String>(
-                        "SELECT body_json FROM gate_verdicts WHERE attempt_id = ? AND kind = ?",
-                    ).bind(dependency_attempt.attempt_id.to_string()).bind(encode(&gate.kind)?)
-                        .fetch_optional(&mut **transaction).await?;
-                    if verdict.as_deref() == Some(encode(&gate)?.as_str()) {
-                        blocking_gates.push((gate.kind, gate.status));
-                    }
-                }
-                continue;
-            }
-            if !matches!(gate.status, GateStatus::Passed | GateStatus::Waived)
-            {
-                blocking_gates.push((gate.kind, gate.status));
-            }
-            accepted_gates.push(gate);
-        }
+        };
+        let (accepted_gates, blocking_gates) = &*gates;
         admitted.push(crate::DependencyAdmission {
             assignment_id: *dependency,
             attempt_id: receipt.attempt_id,
             receipt_sha256: hash_bytes(receipt_json.as_bytes()),
-            gates: accepted_gates,
+            gates: accepted_gates.clone(),
         });
         if !blocking_gates.is_empty() {
             let state = if blocking_gates
@@ -5489,6 +5545,48 @@ async fn validate_direct_dependencies_tx(
     } else {
         Err(StoreError::DependencyBlocked { blockers })
     }
+}
+
+async fn load_dependency_gates_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    dependency: AssignmentId,
+    attempt_id: AttemptId,
+) -> StoreResult<DependencyGates> {
+    let gate_rows =
+        sqlx::query("SELECT body_json FROM gates WHERE assignment_id = ? ORDER BY kind")
+            .bind(dependency.to_string())
+            .fetch_all(&mut **transaction)
+            .await?;
+    let mut blocking_gates = Vec::new();
+    let mut accepted_gates = Vec::new();
+    for row in gate_rows {
+        let gate: AgentGate = decode(row.get::<String, _>("body_json").as_str())?;
+        if gate.assignment_id != dependency {
+            return Err(StoreError::CorruptData(format!(
+                "gate identity does not match dependency {dependency}"
+            )));
+        }
+        if matches!(gate.kind, GateKind::Review | GateKind::Verification) {
+            // Pending review remains deliberately speculative. Only an
+            // explicit verdict bound to the current attempt fences it.
+            if matches!(gate.status, GateStatus::Failed | GateStatus::ChangesRequested | GateStatus::Violated) {
+                let verdict = sqlx::query_scalar::<_, String>(
+                    "SELECT body_json FROM gate_verdicts WHERE attempt_id = ? AND kind = ?",
+                ).bind(attempt_id.to_string()).bind(encode(&gate.kind)?)
+                    .fetch_optional(&mut **transaction).await?;
+                if verdict.as_deref() == Some(encode(&gate)?.as_str()) {
+                    blocking_gates.push((gate.kind, gate.status));
+                }
+            }
+            continue;
+        }
+        if !matches!(gate.status, GateStatus::Passed | GateStatus::Waived)
+        {
+            blocking_gates.push((gate.kind, gate.status));
+        }
+        accepted_gates.push(gate);
+    }
+    Ok((accepted_gates, blocking_gates))
 }
 
 async fn seal_architecture_contract_for_receipt_tx(

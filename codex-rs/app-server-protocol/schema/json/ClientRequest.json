@@ -7073,13 +7073,19 @@
           "type": "string"
         },
         "params": {
-          "$ref": "#/definitions/CollaborationModeListParams"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CollaborationModeListParams"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
         "id",
-        "method",
-        "params"
+        "method"
       ],
       "title": "CollaborationMode/listRequest",
       "type": "object"

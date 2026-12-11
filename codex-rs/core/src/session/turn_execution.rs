@@ -2868,6 +2868,10 @@ pub(crate) struct TurnExecutionControl {
     /// Consecutive wait-only continuations that returned no new information.
     unproductive_wait_streak: u32,
     wait_advice_issued: bool,
+    /// A delivered guard notice whose next tool continuation has not settled.
+    guard_notice_pending: Option<ConvergenceGuardKind>,
+    /// Whether that continuation changed as the notice asked, until recorded.
+    guard_notice_outcome: Option<(ConvergenceGuardKind, bool)>,
 }
 
 
@@ -2915,6 +2919,8 @@ impl TurnExecutionControl {
             batching_advice_issued: false,
             unproductive_wait_streak: 0,
             wait_advice_issued: false,
+            guard_notice_pending: None,
+            guard_notice_outcome: None,
         }
     }
 
@@ -3026,6 +3032,8 @@ impl TurnExecutionControl {
         self.no_progress_streak = 0;
         self.continuations_without_progress = 0;
         self.source_actions_since_progress = 0;
+        // What follows new input is not attributable to an earlier notice.
+        self.guard_notice_pending = None;
         self.next_assessment_at = NO_PROGRESS_ASSESSMENT_THRESHOLD;
         self.serial_single_action_streak = 0;
         self.unproductive_wait_streak = 0;

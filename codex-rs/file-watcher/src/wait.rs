@@ -83,6 +83,29 @@ impl Subscription {
             io::ErrorKind::BrokenPipe, "filesystem watcher closed",
         ))
     }
+
+    /// Whether the shared watcher still has every native watch behind this
+    /// subscription installed. Read it after a rescan notification and before
+    /// rechecking authoritative state: losing coverage later publishes another
+    /// rescan notification, so a live answer followed by an unchanged recheck
+    /// leaves the subscription where a fresh one would be. A closed watcher or
+    /// a failed probe is reported as not live. The watcher locks can block
+    /// behind native registration, so the probe stays off async workers. The
+    /// returned future does not borrow this subscription.
+    pub fn coverage_live(&self) -> impl Future<Output = bool> + Send + 'static {
+        let probe = self
+            .handles
+            .as_ref()
+            .map(|(_, subscriber)| (Arc::clone(&subscriber.file_watcher), subscriber.id));
+        async move {
+            let Some((watcher, subscriber_id)) = probe else {
+                return false;
+            };
+            tokio::task::spawn_blocking(move || watcher.subscriber_coverage_live(subscriber_id))
+                .await
+                .unwrap_or(false)
+        }
+    }
 }
 
 impl Drop for Subscription {

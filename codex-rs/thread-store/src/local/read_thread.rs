@@ -76,16 +76,40 @@ async fn read_indexed_metadata(
     thread_id: ThreadId,
     include_archived: bool,
 ) -> ThreadStoreResult<ThreadMetadata> {
-    let db = require_thread_index(store).await?;
-    let metadata = db
-        .get_thread_certified(thread_id)
-        .await
-        .map_err(|error| ThreadStoreError::Internal {
-            message: format!("failed to read thread index for {thread_id}: {error}"),
-        })?;
+    let metadata = match indexed_metadata_certified_alone(store, thread_id).await {
+        Some(metadata) => Some(metadata),
+        None => {
+            let db = require_thread_index(store).await?;
+            db.get_thread_certified(thread_id)
+                .await
+                .map_err(|error| ThreadStoreError::Internal {
+                    message: format!("failed to read thread index for {thread_id}: {error}"),
+                })?
+        }
+    };
     metadata
         .filter(|row| include_archived || row.archived_at.is_none())
         .ok_or(ThreadStoreError::ThreadNotFound { thread_id })
+}
+
+/// A row answers for its own thread once that thread's publications and move
+/// are certified, whatever other threads still owe the index. The lease probe
+/// must precede the read, exactly as full coverage orders them. Whatever this
+/// cannot establish, absence and its own failures included, is left to full
+/// coverage.
+async fn indexed_metadata_certified_alone(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+) -> Option<ThreadMetadata> {
+    let db = store.state_db().await?;
+    codex_rollout::state_integration::flag_abandoned_rollout_publications_of(
+        &db,
+        &store.config.codex_home,
+        thread_id,
+    )
+    .await
+    .ok()?;
+    db.get_thread_certified_alone(thread_id).await.ok().flatten()
 }
 
 pub(super) async fn read_thread_by_rollout_path(

@@ -146,6 +146,22 @@ impl DeflateContext {
         })
     }
 
+    /// Compress one piece of a message that is sent as a single frame, appending
+    /// to `output`. Only [`Fragment::Final`] flushes, so the pieces form the same
+    /// kind of payload as one [`Self::compress`] call over the whole message.
+    pub(crate) fn compress_part(
+        &mut self,
+        data: &[u8],
+        fragment: Fragment,
+        output: &mut Vec<u8>,
+    ) -> Result<(), DeflateError> {
+        self.compress.compress_part(data, fragment, output).map_err(|e| {
+            self.reset_compressor();
+            log::debug!("compression failed: {e}");
+            DeflateError::Compress
+        })
+    }
+
     pub(crate) fn reset_compressor(&mut self) {
         self.compress.compressor.reset();
     }
@@ -227,6 +243,55 @@ impl DeflateCompress {
 
         log::trace!("finished compression into {} bytes", output.len());
         Ok(Bytes::from(output))
+    }
+
+    /// Feed `data` without flushing. On [`Fragment::Final`], end the message as
+    /// [`Self::compress`] does. `output` holds everything the message produced so far.
+    fn compress_part(
+        &mut self,
+        mut data: &[u8],
+        fragment: Fragment,
+        output: &mut Vec<u8>,
+    ) -> Result<(), std::io::Error> {
+        let mut scratch = [0; 4096];
+        while !data.is_empty() {
+            let (before_in, before_out) = (self.compressor.total_in(), self.compressor.total_out());
+            self.compressor.compress(data, &mut scratch, FlushCompress::None)?;
+            let read = (self.compressor.total_in() - before_in) as usize;
+            let written = (self.compressor.total_out() - before_out) as usize;
+            if read == 0 && written == 0 {
+                return Err(io::Error::other("deflate made no progress with pending input"));
+            }
+            output.extend_from_slice(&scratch[..written]);
+            data = &data[read..];
+        }
+        if fragment == Fragment::More {
+            return Ok(());
+        }
+
+        loop {
+            let before_out = self.compressor.total_out();
+            self.compressor.compress(&[], &mut scratch, FlushCompress::Sync)?;
+            let written = (self.compressor.total_out() - before_out) as usize;
+            if written == 0 {
+                break;
+            }
+            output.extend_from_slice(&scratch[..written]);
+        }
+
+        if output.is_empty() {
+            // No piece carried data, so there was nothing to flush: the message
+            // is the empty one that `compress` encodes without the compressor.
+            output.push(0x00);
+        } else if output.ends_with(ELIDED_TRAILER_BLOCK_CONTENTS) {
+            output.truncate(output.len() - ELIDED_TRAILER_BLOCK_CONTENTS.len());
+        } else {
+            return Err(io::Error::other("deflate did not complete its sync flush"));
+        }
+        if !self.own_context_takeover {
+            self.compressor.reset();
+        }
+        Ok(())
     }
 }
 

@@ -17,6 +17,9 @@ pub struct ExecuteIter<'a> {
     args_used: usize,
 
     goto_next: bool,
+
+    /// When set, holds `true` exactly while a read-only statement is inside `step()`.
+    read_only_step: Option<&'a std::cell::Cell<bool>>,
 }
 
 pub(crate) fn iter(
@@ -38,6 +41,7 @@ pub(crate) fn iter(
         args,
         args_used: 0,
         goto_next: true,
+        read_only_step: None,
     })
 }
 
@@ -62,6 +66,14 @@ impl ExecuteIter<'_> {
         }
 
         Ok(())
+    }
+}
+
+impl<'a> ExecuteIter<'a> {
+    /// Report through `flag` whenever a read-only statement is being stepped.
+    pub(crate) fn mark_read_only_steps(mut self, flag: &'a std::cell::Cell<bool>) -> Self {
+        self.read_only_step = Some(flag);
+        self
     }
 }
 
@@ -95,7 +107,15 @@ impl Iterator for ExecuteIter<'_> {
             self.statement.current()?
         };
 
-        match statement.handle.step() {
+        if let Some(flag) = self.read_only_step {
+            flag.set(statement.handle.read_only());
+        }
+        let stepped = statement.handle.step();
+        if let Some(flag) = self.read_only_step {
+            flag.set(false);
+        }
+
+        match stepped {
             Ok(true) => {
                 self.logger.increment_rows_returned();
 

@@ -7,6 +7,7 @@ use std::time::Duration;
 use tracing::Instrument;
 use tracing::info_span;
 
+use crate::session::PendingApproval;
 use crate::session::SteerInputError;
 use crate::session::TurnInput;
 use crate::session::session::Session;
@@ -575,13 +576,16 @@ async fn exec_approval(
     decision: ReviewDecision,
     tail: &mut ExecApprovalTail,
 ) {
-    let Some((originating_turn_id, approval)) = sess
-        .take_pending_approval(&approval_id, turn_id.as_deref())
+    let Some((originating_turn_id, pending)) = sess
+        .take_pending_approval(&approval_id, turn_id.as_deref(), |pending| {
+            matches!(pending, PendingApproval::Command { .. })
+        })
         .await
     else {
-        warn!(approval_id, "approval no longer belongs to the live turn");
+        warn!(approval_id, "no live command approval matches the response");
         return;
     };
+    let (approval, decision) = pending.admit_decision(&approval_id, decision);
     if matches!(decision, ReviewDecision::Abort) {
         let _ = sess.abort_turn_if_active(&originating_turn_id, TurnAbortReason::Interrupted).await;
         return;
@@ -644,8 +648,11 @@ async fn settle_exec_approval(sess: &Arc<Session>, event_turn_id: &str, decision
 }
 
 pub async fn patch_approval(sess: &Arc<Session>, id: String, decision: ReviewDecision) {
-    let Some((originating_turn_id, approval)) = sess.take_pending_approval(&id, None).await else {
-        warn!(id, "patch approval no longer belongs to the live turn");
+    let Some((originating_turn_id, PendingApproval::Patch(approval))) = sess
+        .take_pending_approval(&id, None, |pending| matches!(pending, PendingApproval::Patch(_)))
+        .await
+    else {
+        warn!(id, "no live patch approval matches the response");
         return;
     };
     match decision {

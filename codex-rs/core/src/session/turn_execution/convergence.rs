@@ -44,6 +44,17 @@ pub(crate) enum ConvergenceGuardKind {
     WaitAdvice,
 }
 
+impl ConvergenceGuardKind {
+    /// The steering kind this notice is recorded under.
+    pub(crate) fn steering_kind(self) -> &'static str {
+        match self {
+            Self::ProgressAssessment => "progress_assessment",
+            Self::BatchingAdvice => "batching_advice",
+            Self::WaitAdvice => "wait_advice",
+        }
+    }
+}
+
 /// What one settled continuation contributed, derived from existing signals.
 #[derive(Clone, Copy, Debug, Default)]
 struct ContinuationProgressObservation {
@@ -320,6 +331,18 @@ impl TurnExecutionControl {
         if observation.calls == 0 {
             return;
         }
+        // The first tool continuation after a delivered notice shows whether
+        // the advice changed what the model did; measured, never enforced.
+        if let Some(kind) = self.guard_notice_pending.take() {
+            let changed = match kind {
+                ConvergenceGuardKind::ProgressAssessment => observation.progressed,
+                ConvergenceGuardKind::BatchingAdvice => observation.calls > 1,
+                ConvergenceGuardKind::WaitAdvice => {
+                    !observation.wait_only || observation.wait_output
+                }
+            };
+            self.guard_notice_outcome = Some((kind, changed));
+        }
         if observation.progressed {
             self.no_progress_streak = 0;
             self.continuations_without_progress = 0;
@@ -360,6 +383,17 @@ impl TurnExecutionControl {
         } else {
             self.serial_single_action_streak = 0;
         }
+    }
+
+    /// A guard notice reached the model; its effect is read off the next tool
+    /// continuation. A later notice replaces one the model never acted on.
+    pub(crate) fn guard_notice_delivered(&mut self, kind: ConvergenceGuardKind) {
+        self.guard_notice_pending = Some(kind);
+    }
+
+    /// The observed effect of the latest delivered guard notice, taken once.
+    pub(crate) fn take_guard_notice_outcome(&mut self) -> Option<(ConvergenceGuardKind, bool)> {
+        self.guard_notice_outcome.take()
     }
 
     /// The next assessment is due one re-arm interval after this one. Without

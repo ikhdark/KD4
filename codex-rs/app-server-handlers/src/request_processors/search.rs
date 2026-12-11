@@ -86,6 +86,7 @@ impl SearchRequestProcessor {
         } = params;
 
         let cancellation_token = cancellation_token.map(|token| (connection_id, token));
+        let mut replaces_live_search = false;
         let cancel_flag = match cancellation_token.clone() {
             Some(token) => {
                 let mut pending_fuzzy_searches = self
@@ -96,6 +97,7 @@ impl SearchRequestProcessor {
                 // that token, cancel it
                 if let Some(existing) = pending_fuzzy_searches.get(&token) {
                     existing.store(true, Ordering::Relaxed);
+                    replaces_live_search = true;
                 }
                 let flag = Arc::new(AtomicBool::new(false));
                 pending_fuzzy_searches.insert(token, flag.clone());
@@ -111,7 +113,7 @@ impl SearchRequestProcessor {
             flag: Arc::clone(&cancel_flag),
         };
 
-        run_fuzzy_file_search(query, roots, cancel_flag.clone())
+        run_fuzzy_file_search(query, roots, cancel_flag.clone(), replaces_live_search)
             .await
             .map_err(|err| internal_error(format!("fuzzy file search failed: {err}")))
     }
@@ -131,7 +133,8 @@ impl SearchRequestProcessor {
         let mut sessions = self.fuzzy_search_sessions.lock().await;
         // Replacing a live session keeps the count; only a new key is admitted
         // against the same per-connection and per-server bounds as fs/watch.
-        if !sessions.contains_key(&key) {
+        let replaces_live_session = sessions.contains_key(&key);
+        if !replaces_live_session {
             let limit = if sessions.len() >= FUZZY_SESSIONS_PER_SERVER {
                 Some("server")
             } else if sessions
@@ -158,6 +161,7 @@ impl SearchRequestProcessor {
             session_id,
             roots,
             self.outgoing.clone(),
+            replaces_live_session,
         )
         .map_err(|err| {
             internal_error(format!("failed to start fuzzy file search session: {err}"))

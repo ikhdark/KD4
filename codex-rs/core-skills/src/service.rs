@@ -27,6 +27,7 @@ use crate::config_rules::SkillConfigRules;
 use crate::config_rules::resolve_disabled_skill_paths;
 use crate::config_rules::skill_config_rules_from_stack;
 use crate::loader::SkillRoot;
+use crate::loader::SkillRootSnapshot;
 use crate::loader::load_skills_from_roots_with_repository_sandbox;
 use crate::loader::skill_roots;
 use crate::system::install_system_skills;
@@ -86,15 +87,129 @@ pub struct SkillsService {
     extra_roots: RwLock<Vec<AbsolutePathBuf>>,
     cache_generation: AtomicU64,
     input_snapshot_cache: RwLock<HashMap<SkillsInputCacheKey, InputSnapshot>>,
-    snapshot_cache: RwLock<HashMap<SkillsCacheKey, HostSkillsSnapshot>>,
+    snapshot_cache: RwLock<HashMap<SkillsCacheKey, CachedSnapshot>>,
+    root_snapshot_cache: RwLock<HashMap<RootSnapshotCacheKey, CachedRootSnapshot>>,
     input_loads: std::sync::Mutex<HashMap<SkillsInputCacheKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     snapshot_loads: std::sync::Mutex<HashMap<SkillsCacheKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     cache_reuse_disabled: AtomicBool,
+    /// Orders cache uses so a full cache evicts its least recently used entry.
+    cache_clock: AtomicU64,
 }
 
 struct InputSnapshot {
     snapshot: HostSkillsSnapshot,
     roots: Vec<AbsolutePathBuf>,
+    last_used: AtomicU64,
+}
+
+struct CachedSnapshot {
+    snapshot: HostSkillsSnapshot,
+    last_used: AtomicU64,
+}
+
+const MAX_CACHED_SKILL_ROOTS: usize = 256;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RootSnapshotCacheKey {
+    generation: u64,
+    root: SkillRootCacheKey,
+    repository_sandbox: RepositorySandboxIdentity,
+}
+
+struct CachedRootSnapshot {
+    snapshot: Arc<SkillRootSnapshot>,
+    last_used: AtomicU64,
+}
+
+/// Lets one catalog load reuse and publish complete scans of non-plugin roots,
+/// so a catalog with an incomplete root retries that root without rescanning
+/// the complete ones. Entries follow the same generation fence and root
+/// invalidation as whole catalogs; an incomplete scan is never retained.
+pub(crate) struct RootSnapshotReuse<'a> {
+    service: &'a SkillsService,
+    generation: u64,
+}
+
+impl RootSnapshotReuse<'_> {
+    pub(crate) fn key(
+        &self,
+        root: &SkillRoot,
+        repository_sandbox: Option<&FileSystemSandboxContext>,
+    ) -> Option<RootSnapshotCacheKey> {
+        // Plugin roots change with plugin publication, not this generation.
+        if root.plugin_id.is_some() || root.plugin_namespace.is_some() || root.plugin_root.is_some() {
+            return None;
+        }
+        Some(RootSnapshotCacheKey {
+            generation: self.generation,
+            root: skill_root_cache_key(root),
+            // Only repository roots are scanned under the turn's authority.
+            repository_sandbox: RepositorySandboxIdentity(
+                repository_sandbox
+                    .filter(|_| root.scope == SkillScope::Repo)
+                    .cloned(),
+            ),
+        })
+    }
+
+    pub(crate) fn get(&self, key: &RootSnapshotCacheKey) -> Option<Arc<SkillRootSnapshot>> {
+        let service = self.service;
+        if service.cache_reuse_disabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let cache = service
+            .root_snapshot_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.get(key).map(|entry| {
+            entry.last_used.store(service.next_cache_use(), Ordering::Relaxed);
+            Arc::clone(&entry.snapshot)
+        })
+    }
+
+    pub(crate) fn put(&self, key: RootSnapshotCacheKey, snapshot: &Arc<SkillRootSnapshot>) {
+        let service = self.service;
+        if snapshot.has_retryable_read_failures
+            || service.cache_reuse_disabled.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let mut cache = service
+            .root_snapshot_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if key.generation != service.snapshot_generation()
+            || service.cache_reuse_disabled.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if !cache.contains_key(&key)
+            && cache.len() >= MAX_CACHED_SKILL_ROOTS
+            && let Some(evicted_key) =
+                least_recently_used_key(&cache, |entry: &CachedRootSnapshot| &entry.last_used)
+        {
+            cache.remove(&evicted_key);
+        }
+        cache.insert(
+            key,
+            CachedRootSnapshot {
+                snapshot: Arc::clone(snapshot),
+                last_used: AtomicU64::new(service.next_cache_use()),
+            },
+        );
+    }
+}
+
+/// Recency only selects the eviction victim; validity stays with the
+/// generation in each key.
+fn least_recently_used_key<K: Clone, V>(
+    cache: &HashMap<K, V>,
+    last_used: impl Fn(&V) -> &AtomicU64,
+) -> Option<K> {
+    cache
+        .iter()
+        .min_by_key(|(_, value)| last_used(value).load(Ordering::Relaxed))
+        .map(|(key, _)| key.clone())
 }
 
 impl SkillsService {
@@ -114,9 +229,11 @@ impl SkillsService {
             cache_generation: AtomicU64::new(0),
             input_snapshot_cache: RwLock::new(HashMap::new()),
             snapshot_cache: RwLock::new(HashMap::new()),
+            root_snapshot_cache: RwLock::new(HashMap::new()),
             input_loads: Default::default(),
             snapshot_loads: Default::default(),
             cache_reuse_disabled: AtomicBool::new(false),
+            cache_clock: AtomicU64::new(0),
         };
         // This cache may be in use by another service sharing CODEX_HOME.
         // Disabling discovery must not remove that service's bundled instructions.
@@ -346,6 +463,7 @@ impl SkillsService {
             &skill_config_rules,
             plugin_skill_preload,
             repository_sandbox,
+            generation,
         ).await;
         outcome.has_retryable_read_failures |= !discovery_errors.is_empty();
         outcome.errors.extend(discovery_errors);
@@ -366,13 +484,24 @@ impl SkillsService {
             }
             if !cache.contains_key(&cache_key)
                 && cache.len() >= MAX_CACHED_SKILL_SNAPSHOTS
-                && let Some(evicted_key) = cache.keys().next().cloned()
+                && let Some(evicted_key) =
+                    least_recently_used_key(&cache, |entry: &CachedSnapshot| &entry.last_used)
             {
                 cache.remove(&evicted_key);
             }
-            cache.insert(cache_key, snapshot.clone());
+            cache.insert(
+                cache_key,
+                CachedSnapshot {
+                    snapshot: snapshot.clone(),
+                    last_used: AtomicU64::new(self.next_cache_use()),
+                },
+            );
         }
         snapshot
+    }
+
+    fn next_cache_use(&self) -> u64 {
+        self.cache_clock.fetch_add(1, Ordering::Relaxed)
     }
 
     #[instrument(level = "trace", skip_all)]
@@ -383,11 +512,17 @@ impl SkillsService {
         skill_config_rules: &SkillConfigRules,
         plugin_skill_preload: Option<&PluginSkillSnapshots>,
         repository_sandbox: Option<&FileSystemSandboxContext>,
+        generation: u64,
     ) -> SkillLoadOutcome {
         let snapshots = input.plugin_skill_snapshots.as_ref().or(plugin_skill_preload);
-        let outcome =
-            load_skills_from_roots_with_repository_sandbox(roots, snapshots, repository_sandbox)
-                .await;
+        let root_reuse = RootSnapshotReuse { service: self, generation };
+        let outcome = load_skills_from_roots_with_repository_sandbox(
+            roots,
+            snapshots,
+            repository_sandbox,
+            Some(&root_reuse),
+        )
+        .await;
         let mut outcome =
             crate::filter_skill_load_outcome_for_product(outcome, self.restriction_product);
         crate::config_rules::apply_skill_metadata_overrides(&mut outcome.skills, skill_config_rules);
@@ -425,6 +560,10 @@ impl SkillsService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cleared = cache.len() + input_entries;
         cache.clear();
+        self.root_snapshot_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         info!("skills cache cleared ({cleared} entries)");
     }
 
@@ -448,8 +587,26 @@ impl SkillsService {
             .snapshot_cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut root_snapshots = self
+            .root_snapshot_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous_generation = self.cache_generation.fetch_add(1, Ordering::SeqCst);
         let generation = previous_generation + 1;
+        *root_snapshots = root_snapshots
+            .drain()
+            .filter_map(|(mut key, value)| {
+                if key.generation != previous_generation
+                    || affected(&key.root.path)
+                    || affected(&value.snapshot.root)
+                    || value.snapshot.discovery_dependencies.iter().any(&affected)
+                {
+                    return None;
+                }
+                key.generation = generation;
+                Some((key, value))
+            })
+            .collect();
         *inputs = inputs
             .drain()
             .filter_map(|(mut key, value)| {
@@ -475,9 +632,9 @@ impl SkillsService {
                     return None;
                 }
                 if key.roots.iter().any(|root| affected(&root.path))
-                    || value.outcome().discovery_dependencies.iter().any(&affected)
+                    || value.snapshot.outcome().discovery_dependencies.iter().any(&affected)
                 {
-                    if let Some(snapshots) = &value.outcome().plugin_installations {
+                    if let Some(snapshots) = &value.snapshot.outcome().plugin_installations {
                         snapshots.invalidate_parsed_roots();
                     }
                     return None;
@@ -495,27 +652,40 @@ impl SkillsService {
         self.clear_cache();
     }
 
+    /// Call only once a replacement observer exists. The generation advances
+    /// before reuse returns, so nothing loaded while unobserved is ever
+    /// published; coverage of each root is then reconciled by its registration.
+    pub fn restore_cache_reuse(&self) {
+        self.clear_cache();
+        self.cache_reuse_disabled.store(false, Ordering::Release);
+    }
+
     fn cached_snapshot(&self, cache_key: &SkillsCacheKey) -> Option<HostSkillsSnapshot> {
         if self.cache_reuse_disabled.load(Ordering::Acquire) {
             return None;
         }
-        match self.snapshot_cache.read() {
-            Ok(cache) => cache.get(cache_key).cloned(),
-            Err(err) => err.into_inner().get(cache_key).cloned(),
-        }
+        let cache = self
+            .snapshot_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.get(cache_key).map(|entry| {
+            entry.last_used.store(self.next_cache_use(), Ordering::Relaxed);
+            entry.snapshot.clone()
+        })
     }
 
     fn cached_input_snapshot(&self, cache_key: &SkillsInputCacheKey) -> Option<HostSkillsSnapshot> {
         if self.cache_reuse_disabled.load(Ordering::Acquire) {
             return None;
         }
-        match self.input_snapshot_cache.read() {
-            Ok(cache) => cache.get(cache_key).map(|value| value.snapshot.clone()),
-            Err(err) => err
-                .into_inner()
-                .get(cache_key)
-                .map(|value| value.snapshot.clone()),
-        }
+        let cache = self
+            .input_snapshot_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.get(cache_key).map(|entry| {
+            entry.last_used.store(self.next_cache_use(), Ordering::Relaxed);
+            entry.snapshot.clone()
+        })
     }
 
     fn cache_input_snapshot(
@@ -540,11 +710,13 @@ impl SkillsService {
         }
         if !cache.contains_key(&cache_key)
             && cache.len() >= MAX_CACHED_SKILL_SNAPSHOTS
-            && let Some(evicted_key) = cache.keys().next().cloned()
+            && let Some(evicted_key) =
+                least_recently_used_key(&cache, |entry: &InputSnapshot| &entry.last_used)
         {
             cache.remove(&evicted_key);
         }
-        cache.insert(cache_key, InputSnapshot { snapshot, roots });
+        let last_used = AtomicU64::new(self.next_cache_use());
+        cache.insert(cache_key, InputSnapshot { snapshot, roots, last_used });
     }
 
     fn extra_roots(&self) -> Vec<AbsolutePathBuf> {
@@ -685,6 +857,23 @@ struct SkillRootCacheKey {
     plugin_root: Option<AbsolutePathBuf>,
 }
 
+fn skill_root_cache_key(root: &SkillRoot) -> SkillRootCacheKey {
+    let scope_rank = match root.scope {
+        SkillScope::Repo => 0,
+        SkillScope::User => 1,
+        SkillScope::System => 2,
+        SkillScope::Admin => 3,
+    };
+    SkillRootCacheKey {
+        path: root.path.clone(),
+        scope_rank,
+        file_system_identity: FileSystemIdentity(Arc::clone(&root.file_system)),
+        plugin_id: root.plugin_id.clone(),
+        plugin_namespace: root.plugin_namespace.clone(),
+        plugin_root: root.plugin_root.clone(),
+    }
+}
+
 fn skills_cache_key(
     roots: &[SkillRoot],
     skill_config_rules: &SkillConfigRules,
@@ -700,22 +889,7 @@ fn skills_cache_key(
             .iter()
             // Cache file contents until reload, not changes to the effective discovery roots
             // or the executor that owns them.
-            .map(|root| {
-                let scope_rank = match root.scope {
-                    SkillScope::Repo => 0,
-                    SkillScope::User => 1,
-                    SkillScope::System => 2,
-                    SkillScope::Admin => 3,
-                };
-                SkillRootCacheKey {
-                    path: root.path.clone(),
-                    scope_rank,
-                    file_system_identity: FileSystemIdentity(Arc::clone(&root.file_system)),
-                    plugin_id: root.plugin_id.clone(),
-                    plugin_namespace: root.plugin_namespace.clone(),
-                    plugin_root: root.plugin_root.clone(),
-                }
-            })
+            .map(skill_root_cache_key)
             .collect(),
         skill_config_rules: skill_config_rules.clone(),
         plugin_skill_snapshots_identity: plugin_skill_snapshots

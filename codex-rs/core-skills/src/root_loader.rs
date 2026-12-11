@@ -177,6 +177,7 @@ pub(crate) async fn load_and_merge_skill_roots<I>(
     roots: I,
     plugin_skill_snapshots: Option<&PluginSkillSnapshots>,
     repository_sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
+    root_reuse: Option<&crate::service::RootSnapshotReuse<'_>>,
 ) -> SkillLoadOutcome
 where
     I: IntoIterator<Item = SkillRoot>,
@@ -228,11 +229,23 @@ where
                 .get(cache_key)
                 .cloned()
         });
+        // Non-plugin roots have no publication cache; a complete scan of one is
+        // reusable within the service generation that observed it.
+        let root_reuse_key =
+            root_reuse.and_then(|reuse| reuse.key(&root, repository_sandbox));
+        let cached_snapshot = cached_snapshot.or_else(|| {
+            root_reuse_key
+                .as_ref()
+                .and_then(|key| root_reuse?.get(key))
+        });
         let snapshot = match cached_snapshot {
             Some(snapshot) => snapshot,
             None => {
                 // Plugin-cached roots are never repository-scoped, so the cache stays valid.
                 let snapshot = Arc::new(load_skill_root(root, repository_sandbox).await);
+                if let (Some(reuse), Some(key)) = (root_reuse, root_reuse_key) {
+                    reuse.put(key, &snapshot);
+                }
                 if !snapshot.has_retryable_read_failures
                     && let Some(plugin_skill_snapshots) = plugin_skill_snapshots
                     && let Some(cache_key) = cache_key

@@ -433,12 +433,14 @@ fn agent_surface_stage_from_snapshot(
     child_graph_nonempty: bool,
     typed_bindings_present: bool,
 ) -> AgentSurfaceStage {
-    if typed_bindings_present {
+    // A session that may spawn advertises its whole agent surface from its
+    // first request. The tool list precedes the conversation in the prompt, so
+    // widening it at the first spawn, or narrowing it when the last binding is
+    // released, made the provider re-read every later item uncached.
+    if typed_bindings_present || spawn_eligible {
         AgentSurfaceStage::TypedAdministration
     } else if child_graph_nonempty {
         AgentSurfaceStage::Lifecycle
-    } else if spawn_eligible {
-        AgentSurfaceStage::SpawnOnly
     } else {
         AgentSurfaceStage::Prohibited
     }

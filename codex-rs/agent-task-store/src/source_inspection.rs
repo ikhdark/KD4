@@ -9,10 +9,22 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 // Match the native producer's bound. Unknown, unreadable, changed and oversized
 // targets fail closed; checking a hash never delivers source or acquires it.
 const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Rows ONE validation operation has read inside its single transaction: one
+/// DAG authority observation or one proof batch. That operation creates it and
+/// drops it; it is never carried into a retry, a later poll or another
+/// transaction. File contents are not rows: every assessment hashes them again.
+#[derive(Default)]
+pub(super) struct SourceObservation {
+    // Keyed by the statement's exact bindings.
+    roots: BTreeMap<String, Option<String>>,
+    calls: BTreeMap<(String, String, String), Arc<Vec<ValidationCall>>>,
+}
 
 async fn current_fingerprint(root: PathBuf, path: String) -> Option<(String, u64)> {
     tokio::task::spawn_blocking(move || {
@@ -81,6 +93,38 @@ pub(super) async fn assess_selected_tx(
     allow_uncited: bool,
     selected: Option<&[String]>,
 ) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
+    assess_selected_observed_tx(
+        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, selected, None,
+    ).await
+}
+
+/// `assess_tx_with_freshness` for one assessment of a larger operation.
+pub(super) async fn assess_observed_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment: &Assignment,
+    attempt: &Attempt,
+    results: &[CriterionResult],
+    cited_call_ids: &[String],
+    allow_uncited: bool,
+    observation: &mut SourceObservation,
+) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
+    assess_selected_observed_tx(
+        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, None,
+        Some(observation),
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assess_selected_observed_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment: &Assignment,
+    attempt: &Attempt,
+    results: &[CriterionResult],
+    cited_call_ids: &[String],
+    allow_uncited: bool,
+    selected: Option<&[String]>,
+    mut observation: Option<&mut SourceObservation>,
+) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
     let mut cited = Vec::new();
     let mut uncited = Vec::new();
     let mut has_policies = false;
@@ -104,19 +148,30 @@ pub(super) async fn assess_selected_tx(
     }
     if !has_policies { return Ok((Vec::new(), false)); }
     let calls = if cited.is_empty() && uncited.is_empty() {
-        Vec::new()
+        Arc::default()
     } else {
-        sqlx::query_scalar::<_, String>(
-            "SELECT body_json FROM validation_calls WHERE attempt_id = ?
-             AND (call_id IN (SELECT value FROM json_each(?))
-               OR json_extract(body_json, '$.command_summary') IN (SELECT value FROM json_each(?)))
-             ORDER BY julianday(json_extract(recorded_at, '$')), call_id",
-        ).bind(attempt.attempt_id.to_string()).bind(super::encode(&cited)?)
-         .bind(super::encode(&uncited)?).fetch_all(&mut **transaction).await?
-         .into_iter().map(|body| super::decode::<ValidationCall>(&body)).collect::<StoreResult<Vec<_>>>()?
+        let key = (attempt.attempt_id.to_string(), super::encode(&cited)?, super::encode(&uncited)?);
+        match observation.as_deref().and_then(|observation| observation.calls.get(&key)) {
+            Some(calls) => calls.clone(),
+            None => {
+                let calls = Arc::new(sqlx::query_scalar::<_, String>(
+                    "SELECT body_json FROM validation_calls WHERE attempt_id = ?
+                     AND (call_id IN (SELECT value FROM json_each(?))
+                       OR json_extract(body_json, '$.command_summary') IN (SELECT value FROM json_each(?)))
+                     ORDER BY julianday(json_extract(recorded_at, '$')), call_id",
+                ).bind(key.0.as_str()).bind(key.1.as_str())
+                 .bind(key.2.as_str()).fetch_all(&mut **transaction).await?
+                 .into_iter().map(|body| super::decode::<ValidationCall>(&body)).collect::<StoreResult<Vec<_>>>()?);
+                if let Some(observation) = observation.as_deref_mut() {
+                    observation.calls.insert(key, calls.clone());
+                }
+                calls
+            }
+        }
     };
     assess_selected_with_calls_tx(
         transaction, assignment, attempt, results, cited_call_ids, allow_uncited, &calls, selected,
+        observation,
     ).await
 }
 
@@ -131,10 +186,29 @@ pub(super) async fn assess_with_calls_tx(
     calls: &[ValidationCall],
 ) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
     assess_selected_with_calls_tx(
-        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, calls, None,
+        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, calls, None, None,
     ).await
 }
 
+/// `assess_with_calls_tx` for one assessment of a larger operation.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn assess_with_calls_observed_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment: &Assignment,
+    attempt: &Attempt,
+    results: &[CriterionResult],
+    cited_call_ids: &[String],
+    allow_uncited: bool,
+    calls: &[ValidationCall],
+    observation: &mut SourceObservation,
+) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
+    assess_selected_with_calls_tx(
+        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, calls, None,
+        Some(observation),
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn assess_selected_with_calls_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment: &Assignment,
@@ -144,6 +218,7 @@ async fn assess_selected_with_calls_tx(
     allow_uncited: bool,
     calls: &[ValidationCall],
     selected: Option<&[String]>,
+    mut observation: Option<&mut SourceObservation>,
 ) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
     let effective = effective_criteria(assignment, attempt.amendment.as_ref());
     let criteria = effective.iter()
@@ -157,9 +232,19 @@ async fn assess_selected_with_calls_tx(
             || (policy.kind == CriterionEvidenceRequirement::ValidationExecution
                 && policy.freshness == EvidenceFreshness::Current)
     }) {
-        sqlx::query_scalar::<_, String>(
-        "SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?",
-        ).bind(assignment.assignment_id.to_string()).fetch_optional(&mut **transaction).await?
+        let assignment_id = assignment.assignment_id.to_string();
+        match observation.as_deref().and_then(|observation| observation.roots.get(&assignment_id)) {
+            Some(root) => root.clone(),
+            None => {
+                let root = sqlx::query_scalar::<_, String>(
+                "SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?",
+                ).bind(assignment_id.as_str()).fetch_optional(&mut **transaction).await?;
+                if let Some(observation) = observation.as_deref_mut() {
+                    observation.roots.insert(assignment_id, root.clone());
+                }
+                root
+            }
+        }
     } else { None };
     let mut fingerprints = BTreeMap::new();
     let mut native_fingerprints = crate::model::NativeInputFingerprints::new();

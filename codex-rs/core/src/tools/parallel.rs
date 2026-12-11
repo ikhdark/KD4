@@ -586,6 +586,20 @@ pub(crate) fn native_workspace_analysis_cwd(
         .then(|| environment.native_cwd().clone())
 }
 
+/// A freeform payload cannot name an executor, so the analysis above never
+/// certifies it and an owner-declared native footprint could only take the
+/// global exclusive gate. The frozen primary executor owns such a call; require
+/// the same host-native filesystem and complete read policy before probing
+/// repository markers for it. This admits root discovery only: every endpoint
+/// must still be proven by `NativeAdditions`, or admission stays exclusive.
+fn native_footprint_custody(step: &StepContext, payload: &ToolPayload) -> bool {
+    matches!(payload, ToolPayload::Custom { .. })
+        && step.turn.file_system_sandbox_policy().has_full_disk_read_access()
+        && step.environments.primary().is_some_and(|environment| {
+            environment.environment.get_filesystem().uses_host_native_paths()
+        })
+}
+
 async fn classify_workspace_call_at_admission(
     tool_identity: String,
     payload: ToolPayload,
@@ -883,6 +897,19 @@ impl WorkspaceGateGuard {
         match self {
             Self::HookExclusive { .. } | Self::Exclusive { .. } => true,
             Self::Attributed { guard, .. } => guard.is_globally_exclusive(),
+            _ => false,
+        }
+    }
+
+    /// An owner-declared native footprint is still a writer's claim. It is kept
+    /// wherever the opaque exclusive lease it narrows would have been kept.
+    fn holds_native_footprint(&self) -> bool {
+        match self {
+            Self::ResourceScoped {
+                _resource: WorkspaceResourceGateGuard::Scoped { .. },
+                ..
+            } => true,
+            Self::Attributed { guard, .. } => guard.holds_native_footprint(),
             _ => false,
         }
     }
@@ -2797,7 +2824,9 @@ impl ToolCallRuntime {
                     &canonical_workspace_resources,
                     supports_parallel,
                     workspace_capable,
-                    native_workspace_analysis_cwd(&step_context, &dispatch_call.payload).is_some(),
+                    native_workspace_analysis_cwd(&step_context, &dispatch_call.payload).is_some()
+                        || (native_additions.as_ref().is_some_and(|paths| !paths.is_empty())
+                            && native_footprint_custody(&step_context, &dispatch_call.payload)),
                 )
                 .await;
                 let additions = if let (Some(root), Some(paths), Some(environment)) = (
@@ -3009,7 +3038,9 @@ impl ToolCallRuntime {
                 // deadline's journal write, even if cleanup releases the
                 // handler task first. Do not change shared/bypassed admission.
                 if let Some(slot) = dispatch_deadline_gate
-                    && gate_guard.as_ref().is_some_and(WorkspaceGateGuard::is_globally_exclusive)
+                    && gate_guard.as_ref().is_some_and(|guard| {
+                        guard.is_globally_exclusive() || guard.holds_native_footprint()
+                    })
                 {
                     let guard = Arc::new(gate_guard.take().expect("exclusive gate missing"));
                     let _ = slot.set(Arc::clone(&guard));

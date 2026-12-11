@@ -934,6 +934,24 @@ ON CONFLICT(child_thread_id) DO NOTHING
         Ok(metadata)
     }
 
+    /// Read one thread's row under the certificate scoped to that thread, in one
+    /// snapshot. `None` establishes nothing, least of all absence: the caller
+    /// must then decide through [`Self::get_thread_certified`]. The caller must
+    /// first have withdrawn this thread's ownerless publications.
+    pub async fn get_thread_certified_alone(
+        &self,
+        id: ThreadId,
+    ) -> anyhow::Result<Option<crate::ThreadMetadata>> {
+        let mut tx = self.pool.begin().await?;
+        let metadata = if Self::thread_index_covers_thread_on_reader(&mut tx, id).await? {
+            Self::get_thread_on_connection(&mut tx, id).await?
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(metadata)
+    }
+
     /// List an authoritative page from a single certified snapshot.
     pub async fn list_threads(
         &self,

@@ -9,6 +9,10 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const MODELS_REFRESH_INTERVAL: Duration = Duration::from_secs(3 * 60);
+// Spacing between attempts once the catalog is inside its refresh-ahead
+// margin. A failed revalidation is retried at this pace only until the catalog
+// expires; after that the ordinary interval applies again.
+const MODELS_REFRESH_AHEAD_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 pub(crate) struct ModelsRefreshWorker {
@@ -99,8 +103,20 @@ pub(crate) fn spawn(
                     }
                 }
             }
+            // Wake just ahead of the catalog's own expiry. A fixed interval
+            // checks while the catalog is still fresh, which does nothing, and
+            // again only after it expired, leaving a gap in which a
+            // model-dependent request owns the fetch.
+            let due_at = tokio::select! {
+                _ = worker_shutdown.cancelled() => break,
+                due_at = models_manager.background_refresh_due_at() => due_at,
+            };
             drop(models_manager);
-            next_refresh_at = Instant::now() + MODELS_REFRESH_INTERVAL;
+            let now = Instant::now();
+            next_refresh_at = match due_at {
+                Some(due_at) => due_at.max(now + MODELS_REFRESH_AHEAD_RETRY_INTERVAL),
+                None => now + MODELS_REFRESH_INTERVAL,
+            };
         }
     });
     ModelsRefreshWorker {

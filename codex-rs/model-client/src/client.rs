@@ -1576,9 +1576,27 @@ impl ModelAttemptState {
     // Only the post-dispatch diagnostic task may wait here, not transport,
     // stream relay or capture. The measurement worker releases the permit
     // before ordered comparison, which may itself need another measurement.
+    // Each permit is one CPU-bound blocking job. The bound follows the machine
+    // and leaves the two dispatch-serialization slots a core each, so a burst
+    // of diagnostics queues here instead of time-slicing against the request
+    // another agent is waiting to send. Every diagnostic still runs.
     async fn acquire_diagnostic_permit() -> Arc<tokio::sync::OwnedSemaphorePermit> {
+        const MAX_DIAGNOSTIC_JOBS: usize = 32;
+        const DISPATCH_SERIALIZATION_SLOTS: usize = 2;
         static DIAGNOSTICS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-            std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(32)));
+            std::sync::LazyLock::new(|| {
+                // Unknown parallelism keeps the fixed bound.
+                let jobs = std::thread::available_parallelism().map_or(
+                    MAX_DIAGNOSTIC_JOBS,
+                    |cores| {
+                        cores
+                            .get()
+                            .saturating_sub(DISPATCH_SERIALIZATION_SLOTS)
+                            .clamp(1, MAX_DIAGNOSTIC_JOBS)
+                    },
+                );
+                Arc::new(tokio::sync::Semaphore::new(jobs))
+            });
         Arc::new(
             Arc::clone(&DIAGNOSTICS)
                 .acquire_owned()
@@ -2427,6 +2445,29 @@ struct PendingWebsocketHistory {
     stable_context_fingerprint: [u8; 32],
 }
 
+/// A request input and the proven digest of exactly that input. A full replay
+/// that still begins with these items extends the digest over its new items
+/// instead of serializing and hashing the unchanged ones again. This is local
+/// hashing reuse only: it never selects `previous_response_id`, and any input it
+/// does not exactly prefix is hashed in full.
+#[derive(Debug, Clone)]
+struct WebsocketHistorySeed {
+    input: codex_api::ResponsesInput,
+    prefix: CanonicalPrefixHash,
+}
+
+impl WebsocketHistorySeed {
+    fn proves_prefix_of(&self, request: &ResponsesApiRequest) -> bool {
+        self.prefix.item_count == self.input.len()
+            && request.input.len() >= self.input.len()
+            && self
+                .input
+                .iter()
+                .zip(request.input.iter())
+                .all(|(previous, current)| websocket_history_items_match(previous, current))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct WebsocketHistoryBaseline {
     /// Monotonic diagnostic identity for the immutable request prefix. Equality
@@ -2456,9 +2497,28 @@ const STEER_REDIAL_CONNECT_FLOOR: Duration = Duration::from_secs(5);
 const STEER_REDIAL_WINDOW: Duration = Duration::from_secs(30);
 
 fn websocket_connection_expiring(connected_at: Option<Instant>, now: Instant) -> bool {
-    connected_at.is_some_and(|connected_at| {
-        now.saturating_duration_since(connected_at) >= WEBSOCKET_ROTATION_AGE
-    })
+    websocket_connection_expiring_for(connected_at, now, None)
+}
+
+/// The server lifetime `WEBSOCKET_ROTATION_AGE` assumes.
+const WEBSOCKET_SERVER_LIFETIME: Duration = Duration::from_secs(60 * 60);
+
+/// A request allowed to stay silent for `progress_deadline` can outlive the five
+/// minutes the fixed rotation age leaves, and the server limit would then fail it
+/// whole. Rotate before such a request while its deadline no longer fits. The
+/// floor keeps a long deadline from retiring a socket that was just dialed.
+fn websocket_connection_expiring_for(
+    connected_at: Option<Instant>,
+    now: Instant,
+    progress_deadline: Option<Duration>,
+) -> bool {
+    let rotation_age = progress_deadline.map_or(WEBSOCKET_ROTATION_AGE, |deadline| {
+        WEBSOCKET_SERVER_LIFETIME
+            .saturating_sub(deadline)
+            .clamp(WEBSOCKET_SERVER_LIFETIME / 2, WEBSOCKET_ROTATION_AGE)
+    });
+    connected_at
+        .is_some_and(|connected_at| now.saturating_duration_since(connected_at) >= rotation_age)
 }
 
 #[derive(Debug, Default)]
@@ -2485,6 +2545,8 @@ struct WebsocketSession {
     cached_accepted_ancestry: bool,
     last_request_history: Option<WebsocketHistoryBaseline>,
     pending_history: Option<PendingWebsocketHistory>,
+    /// Survives a transport reset, where `last_request` and its baseline do not.
+    history_seed: Option<WebsocketHistorySeed>,
     next_history_generation: u64,
     last_response_rx: Option<oneshot::Receiver<LastResponse>>,
     last_response: Option<Arc<LastResponse>>,
@@ -2742,6 +2804,15 @@ fn response_item_json_matches(previous: &ResponseItem, current: &ResponseItem) -
     }
 }
 
+/// The exact prefix rule: equal after wire normalization, and opaque JSON
+/// unchanged in key order and numeric lexeme.
+fn websocket_history_items_match(previous: &ResponseItem, current: &ResponseItem) -> bool {
+    (previous == current
+        || normalized_websocket_history_item(previous)
+            == normalized_websocket_history_item(current))
+        && response_item_json_matches(previous, current)
+}
+
 fn rebase_empty_startup_prewarm_stable_context(
     baseline: &mut WebsocketHistoryBaseline,
     previous_request_input_empty: bool,
@@ -2826,11 +2897,24 @@ impl WebsocketSession {
         self.setup_fingerprint == Some(setup_fingerprint) && !connection.is_closed().await
     }
 
+    /// The installed proof of `last_request`'s whole input, if there is one.
+    fn proven_history_seed(&self) -> Option<WebsocketHistorySeed> {
+        let request = self.last_request.as_ref()?;
+        let baseline = self.last_request_history.as_ref()?;
+        (baseline.normalization_policy_version == WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION
+            && baseline.request_prefix.item_count == request.input.len())
+        .then(|| WebsocketHistorySeed {
+            input: request.input.clone(),
+            prefix: baseline.request_prefix,
+        })
+    }
+
     fn into_transport_only(mut self) -> Self {
         self.last_request = None;
         self.cached_accepted_ancestry = false;
         self.last_request_history = None;
         self.pending_history = None;
+        self.history_seed = None;
         self.next_history_generation = 0;
         self.last_response_rx = None;
         self.last_response = None;
@@ -3798,7 +3882,7 @@ impl ModelClientSession {
         self.websocket_session.routing_hint = None;
         self.websocket_session.transport_session_id = None;
         self.websocket_session.setup_fingerprint = None;
-        self.invalidate_incremental_history("websocket reset");
+        self.invalidate_incremental_history_for_transport("websocket reset");
         self.websocket_session
             .set_connection_reused(/*connection_reused*/ false);
     }
@@ -3879,6 +3963,7 @@ impl ModelClientSession {
         self.websocket_session.cached_accepted_ancestry = false;
         self.websocket_session.last_request_history = None;
         self.websocket_session.pending_history = None;
+        self.websocket_session.history_seed = None;
         self.websocket_session.last_response_rx = None;
         self.websocket_session.last_response = None;
         self.websocket_session.last_response_from_untraced_warmup = false;
@@ -3887,6 +3972,18 @@ impl ModelClientSession {
             .next_history_generation
             .wrapping_add(1)
             .max(1);
+    }
+
+    /// Invalidation for a transport change alone. The conversation is untouched,
+    /// so the last proven input stays available to seed the replay's proof; every
+    /// provider-held inheritance path is invalidated exactly as above.
+    fn invalidate_incremental_history_for_transport(&mut self, reason: &'static str) {
+        let seed = self
+            .websocket_session
+            .proven_history_seed()
+            .or_else(|| self.websocket_session.history_seed.take());
+        self.invalidate_incremental_history(reason);
+        self.websocket_session.history_seed = seed;
     }
 
     /// Central invalidation for an unknown realized context baseline. This
@@ -3902,10 +3999,32 @@ impl ModelClientSession {
 
     fn compute_websocket_history(
         request: &ResponsesApiRequest,
+        seed: Option<&WebsocketHistorySeed>,
         cancellation: Option<&CancellationToken>,
     ) -> serde_json::Result<VerifiedRequestHistory> {
-        let mut prefix = CanonicalPrefixHash::empty();
-        prefix.extend_iter_cancellable(request.input.iter(), cancellation)?;
+        // An unknown, shorter or diverged lineage starts from the empty digest,
+        // which is the complete hash this always computed.
+        let mut prefix = seed
+            .filter(|seed| seed.proves_prefix_of(request))
+            .map_or_else(CanonicalPrefixHash::empty, |seed| seed.prefix);
+        if seed.is_some() {
+            if prefix.item_count > 0 {
+                trace!(target: "codex_core::client",
+                    reused_items = prefix.item_count,
+                    request_items = request.input.len(),
+                    "websocket history proof extended the previous proven input"
+                );
+            } else {
+                trace!(target: "codex_core::client",
+                    request_items = request.input.len(),
+                    "websocket history proof hashed in full; the previous proven input was not reused"
+                );
+            }
+        }
+        prefix.extend_iter_cancellable(
+            request.input.iter().skip(prefix.item_count),
+            cancellation,
+        )?;
         Ok(VerifiedRequestHistory {
             prefix,
             properties: responses_request_properties_fingerprint(request)?,
@@ -3916,7 +4035,16 @@ impl ModelClientSession {
         let Some(pending) = self.websocket_session.pending_history.take() else {
             return;
         };
-        let proof = match pending.task.await {
+        // Only an unfinished proof holds this dispatch; record how long.
+        let waited_from = (!pending.task.is_finished()).then(Instant::now);
+        let proof = pending.task.await;
+        if let Some(waited_from) = waited_from {
+            trace!(target: "codex_core::client",
+                elapsed = ?waited_from.elapsed(),
+                "dispatch waited for the websocket history proof"
+            );
+        }
+        let proof = match proof {
             Ok(proof) => proof,
             Err(err) => {
                 trace!(target: "codex_core::client", %err, "websocket history hashing task unavailable");
@@ -3943,6 +4071,8 @@ impl ModelClientSession {
                     prefix: request_prefix,
                     properties: request_properties_fingerprint,
                 }) => {
+                    // The installed proof supersedes one a reset retired.
+                    self.websocket_session.history_seed = None;
                     Some(WebsocketHistoryBaseline {
                         generation,
                         request_prefix,
@@ -4075,12 +4205,7 @@ impl ModelClientSession {
             .iter()
             .chain(response_items)
             .zip(request.input.iter().take(previous_len))
-            .all(|(previous, current)| {
-                (previous == current
-                    || normalized_websocket_history_item(previous)
-                        == normalized_websocket_history_item(current))
-                    && response_item_json_matches(previous, current)
-            })
+            .all(|(previous, current)| websocket_history_items_match(previous, current))
         {
             trace!(target: "codex_core::client", "incremental request failed, items didn't match");
             return None;
@@ -4575,7 +4700,10 @@ impl ModelClientSession {
         }
         match task.await {
             Ok(Ok(Some(transport))) => {
+                // The adopted socket replaces the transport, not the conversation.
+                let history_seed = self.websocket_session.history_seed.take();
                 self.websocket_session = transport;
+                self.websocket_session.history_seed = history_seed;
             }
             Ok(Err(error)) if opportunistic && !Self::has_pending_websocket_retry_advice(&error) => {
                 // Ignore ordinary speculative failures of the same transport.
@@ -4712,6 +4840,7 @@ impl ModelClientSession {
                     routing_hint,
                     transport_session_id,
                     preconnect: true,
+                    progress_deadline: None,
                 })
                 .await
             {
@@ -4762,6 +4891,7 @@ impl ModelClientSession {
             routing_hint,
             transport_session_id,
             preconnect,
+            progress_deadline,
         } = params;
         let setup_fingerprint = websocket_setup_fingerprint(&api_provider, api_auth.as_ref(), include_attestation);
         self.failed_websocket_setup = None;
@@ -4776,9 +4906,10 @@ impl ModelClientSession {
                     // response.create, not inherited from the handshake hint.
                     || self.websocket_session.routing_hint.as_ref().map(routing_hint_model)
                         != routing_hint.as_ref().map(routing_hint_model)
-                    || websocket_connection_expiring(
+                    || websocket_connection_expiring_for(
                         self.websocket_session.connected_at,
                         Instant::now(),
+                        progress_deadline,
                     )
                     || conn.is_closed().await
             }
@@ -4786,7 +4917,7 @@ impl ModelClientSession {
         };
 
         if needs_new {
-            self.invalidate_incremental_history("websocket reconnect");
+            self.invalidate_incremental_history_for_transport("websocket reconnect");
             self.websocket_session.diagnostic_connection_id = Some(Uuid::now_v7().to_string());
             self.websocket_session.preconnected_timing = None;
             // The first dial after a steer is the one the user is waiting on.
@@ -5096,6 +5227,7 @@ impl ModelClientSession {
                 responses_metadata,
                 auth_context: request_auth_context.clone(),
                 preconnect: false,
+                progress_deadline: prompt.stream_progress_timeout,
             }));
             let connection_result = if let Some(observer) = dial_observer {
                 codex_http_client::capture_transport_timing_with_health(
@@ -5417,11 +5549,21 @@ impl ModelClientSession {
             let stable_context_fingerprint = prompt.stable_context_manifest.fingerprint();
             let pending_history = (!warmup && verified_history.is_none()).then(|| {
                 let request = request.clone();
+                // The predecessor's proof when inheritance alone failed, or the
+                // one a transport reset retired. The worker verifies either.
+                let seed = self
+                    .websocket_session
+                    .proven_history_seed()
+                    .or_else(|| self.websocket_session.history_seed.clone());
                 let cancellation = CancellationToken::new();
                 let cancel_on_drop = cancellation.clone().drop_guard();
                 PendingWebsocketHistory {
                     task: AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-                        Self::compute_websocket_history(&request, Some(&cancellation))
+                        Self::compute_websocket_history(
+                            &request,
+                            seed.as_ref(),
+                            Some(&cancellation),
+                        )
                     })),
                     _cancel_on_drop: cancel_on_drop,
                     stable_context_fingerprint,
@@ -5662,6 +5804,14 @@ impl ModelClientSession {
             self.effective_input = Some(request.input.clone());
             self.effective_consumption_input = Some(selected_representation.source_input(prompt));
             if may_have_sent {
+                // This full replay's own proof is still pending. Keep its
+                // predecessor's, which a transport reset would otherwise lose
+                // with the baseline cleared here.
+                if pending_history.is_some()
+                    && let Some(seed) = self.websocket_session.proven_history_seed()
+                {
+                    self.websocket_session.history_seed = Some(seed);
+                }
                 self.websocket_session.last_request_history = None;
                 self.websocket_session.pending_history = pending_history;
                 if let Some(verified) = verified_history {
@@ -5670,6 +5820,7 @@ impl ModelClientSession {
                     // Startup compatibility consumes its empty proof immediately.
                     let proof = Self::compute_websocket_history(
                         &request,
+                        None,
                         None,
                     );
                     self.remember_verified_request_history(stable_context_fingerprint, proof);
@@ -6450,6 +6601,8 @@ struct WebsocketConnectParams<'a> {
     routing_hint: Option<HeaderValue>,
     transport_session_id: String,
     preconnect: bool,
+    /// Longest silence the request about to use this connection may take.
+    progress_deadline: Option<Duration>,
 }
 
 // Hints are constructed below as model=... with an optional ;tier=... suffix.

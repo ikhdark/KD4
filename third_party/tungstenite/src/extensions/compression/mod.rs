@@ -84,6 +84,26 @@ impl super::Extensions {
             context.reset_compressor();
         }
     }
+
+    /// Append one piece of a joined outgoing message to `output`, compressed
+    /// when a per-message compressor is negotiated. Returns whether it was.
+    pub(crate) fn join_message_part(
+        &mut self,
+        data: &[u8],
+        fragment: Fragment,
+        output: &mut Vec<u8>,
+    ) -> Result<bool, CompressionError> {
+        #[cfg(feature = "deflate")]
+        if let Some(PerMessageCompressionContext::Deflate(context)) =
+            &mut self.per_message_compression
+        {
+            context.compress_part(data, fragment, output).map_err(CompressionError::Deflate)?;
+            return Ok(true);
+        }
+        let _ = fragment;
+        output.extend_from_slice(data);
+        Ok(false)
+    }
 }
 
 impl<E> DecompressionError<E> {

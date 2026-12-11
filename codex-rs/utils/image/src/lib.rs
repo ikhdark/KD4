@@ -1,9 +1,12 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Mutex;
+use std::sync::Weak;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -96,6 +99,28 @@ pub struct EncodedImage {
     pub source_dimensions: (u32, u32),
     /// A static decoder does not establish the contents of later frames.
     pub animation_present: bool,
+    /// Non-identity EXIF orientation (2..=8) retained with a region selection.
+    /// Region coordinates address stored pixels, before that orientation.
+    pub region_exif_orientation: Option<u8>,
+}
+
+/// A pixel rectangle in the stored source grid, origin at the top-left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PromptImageRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PromptImageRegion {
+    /// Non-empty and entirely inside a source of the given dimensions.
+    fn fits(self, (source_width, source_height): (u32, u32)) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.x.checked_add(self.width).is_some_and(|right| right <= source_width)
+            && self.y.checked_add(self.height).is_some_and(|bottom| bottom <= source_height)
+    }
 }
 
 impl EncodedImage {
@@ -142,12 +167,34 @@ struct ImageMetadata {
 struct ImageCacheKey {
     digest: [u8; 20],
     mode: PromptImageMode,
+    // A selection is never served as the whole image, nor the reverse.
+    region: Option<PromptImageRegion>,
 }
 
 type ImageCache = BlockingLruCache<ImageCacheKey, EncodedImage>;
 
 static IMAGE_CACHE: LazyLock<ImageCache> =
     LazyLock::new(|| BlockingLruCache::new(NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN)));
+
+// The conversion in flight for each cache key. Its owner holds the lock while
+// it decodes; an identical concurrent request waits there and takes the image
+// left in the slot. Entries live only as long as a request holds them.
+type ImageFlight = Mutex<Option<EncodedImage>>;
+static IMAGE_FLIGHTS: LazyLock<Mutex<HashMap<ImageCacheKey, Weak<ImageFlight>>>> =
+    LazyLock::new(Mutex::default);
+
+fn image_flight(key: ImageCacheKey) -> Arc<ImageFlight> {
+    let mut flights = IMAGE_FLIGHTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    flights.retain(|_, flight| flight.strong_count() != 0);
+    if let Some(existing) = flights.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let flight = Arc::new(Mutex::new(None));
+    flights.insert(key, Arc::downgrade(&flight));
+    flight
+}
 
 fn validate_resize_mode(mode: PromptImageMode) -> Result<(), ImageProcessingError> {
     if let PromptImageMode::ResizeWithLimits(limits) = mode
@@ -163,6 +210,26 @@ pub fn load_for_prompt_bytes(
     file_bytes: Vec<u8>,
     mode: PromptImageMode,
 ) -> Result<EncodedImage, ImageProcessingError> {
+    load_selected_for_prompt_bytes(path, file_bytes, mode, None)
+}
+
+/// Decode the source under the same guards, keep only `region`, then apply
+/// `mode` to that selection. The whole image is still decoded first.
+pub fn load_region_for_prompt_bytes(
+    path: &Path,
+    file_bytes: Vec<u8>,
+    mode: PromptImageMode,
+    region: PromptImageRegion,
+) -> Result<EncodedImage, ImageProcessingError> {
+    load_selected_for_prompt_bytes(path, file_bytes, mode, Some(region))
+}
+
+fn load_selected_for_prompt_bytes(
+    path: &Path,
+    file_bytes: Vec<u8>,
+    mode: PromptImageMode,
+    region: Option<PromptImageRegion>,
+) -> Result<EncodedImage, ImageProcessingError> {
     if file_bytes.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES {
         return Err(ImageProcessingError::ImageTooLarge {
             representation: "source",
@@ -176,9 +243,27 @@ pub fn load_for_prompt_bytes(
     let key = ImageCacheKey {
         digest: sha1_digest(&file_bytes),
         mode,
+        region,
     };
 
     if let Some(image) = IMAGE_CACHE.get(&key) {
+        return Ok(image);
+    }
+
+    // One conversion per digest, mode and region at a time. A failed owner
+    // leaves the slot empty, so each waiter then converts its own bytes and
+    // reports its own error.
+    let flight = image_flight(key);
+    let mut landed = flight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The lookup above treats a momentarily held cache lock as a miss; that is
+    // not worth a full decode.
+    if let Some(image) = landed.clone().or_else(|| {
+        IMAGE_CACHE
+            .with_mut_after_contention(|cache| cache.get(&key).cloned())
+            .flatten()
+    }) {
         return Ok(image);
     }
 
@@ -217,6 +302,22 @@ pub fn load_for_prompt_bytes(
             .map_err(|source| ImageProcessingError::decode_error(&path_buf, source))?;
         let (width, height) = decoder.dimensions();
         let source_dimensions = (width, height);
+        // A selection is validated against the decoded grid; the mode's limits
+        // then apply to the selection instead of the whole source.
+        if let Some(region) = region
+            && !region.fits(source_dimensions)
+        {
+            return Err(ImageProcessingError::InvalidRegion {
+                x: region.x,
+                y: region.y,
+                width: region.width,
+                height: region.height,
+                source_width: width,
+                source_height: height,
+            });
+        }
+        let (width, height) =
+            region.map_or(source_dimensions, |region| (region.width, region.height));
         let target = match mode {
             PromptImageMode::ResizeToFit => prompt_image_output_dimensions_for_limits(
                 width,
@@ -231,28 +332,31 @@ pub fn load_for_prompt_bytes(
             }
             PromptImageMode::Original => (width, height),
         };
-        let preserved_format = format
-            .filter(|format| target == source_dimensions && can_preserve_source_bytes(*format));
+        let preserved_format = format.filter(|format| {
+            region.is_none() && target == source_dimensions && can_preserve_source_bytes(*format)
+        });
         let transform = preserved_format.is_none();
         let decoded_bytes = decoder.total_bytes();
         let color = decoder.color_type();
+        // The crop copies its selection while the full decode is still live.
+        let live_bytes = region.map_or(decoded_bytes, |region| {
+            decoded_bytes.saturating_add(
+                u64::from(region.width)
+                    .saturating_mul(u64::from(region.height))
+                    .saturating_mul(u64::from(color.bytes_per_pixel())),
+            )
+        });
         let source_bytes = file_bytes.capacity();
         let compressed_bytes = file_bytes.len() as u64;
-        // image 0.25's JPEG decoder owns a compressed copy while decoding pixels.
-        // That copy is gone before resizing or moving the original into its Arc.
-        if guessed_format == ImageFormat::Jpeg {
-            let decode_bytes = decoded_bytes
-                .saturating_add(source_bytes as u64)
-                .saturating_add(compressed_bytes)
-                .saturating_add(IMAGE_METADATA_WORKING_SET_BYTES);
-            check_working_set(decode_bytes, MAX_IMAGE_PROCESSING_BYTES)?;
-        }
+        // The vendored JPEG decoder streams from these borrowed source bytes and
+        // keeps no compressed copy while decoding pixels, so JPEG needs no term
+        // beyond the decoded pixels, source and metadata allowance checked below.
         if preserved_format.is_some() {
             let transfer_bytes = (source_bytes as u64).saturating_add(compressed_bytes);
             check_working_set(transfer_bytes, MAX_IMAGE_PROCESSING_BYTES)?;
         }
         check_processing_budget(
-            decoded_bytes,
+            live_bytes,
             color,
             (width, height),
             target,
@@ -305,8 +409,25 @@ pub fn load_for_prompt_bytes(
                 max: MAX_IMAGE_METADATA_BYTES as usize,
             });
         }
+        // Retained EXIF keeps its orientation tag; a selection discloses it
+        // because its coordinates address stored pixels.
+        let region_exif_orientation = region
+            .and(metadata.exif.as_deref())
+            .and_then(image::metadata::Orientation::from_exif_chunk)
+            .map(image::metadata::Orientation::to_exif)
+            .filter(|orientation| *orientation != 1);
         let dynamic = DynamicImage::from_decoder(decoder)
             .map_err(|source| ImageProcessingError::decode_error(&path_buf, source))?;
+        let dynamic = match region {
+            // crop_imm copies the validated selection; release the full decode
+            // before any resize or encode.
+            Some(region) => {
+                let selection = dynamic.crop_imm(region.x, region.y, region.width, region.height);
+                drop(dynamic);
+                selection
+            }
+            None => dynamic,
+        };
         if let Some(format) = preserved_format {
             // Decoding validates the default pixels, but only the original bytes
             // are returned. Release those pixels before the Vec-to-Arc copy.
@@ -318,6 +439,7 @@ pub fn load_for_prompt_bytes(
                 height,
                 source_dimensions,
                 animation_present,
+                region_exif_orientation,
             });
         }
 
@@ -327,7 +449,7 @@ pub fn load_for_prompt_bytes(
                 // Only translucent pixels take the premultiplied f32 path; decoding
                 // has now shown that this image needs those copies.
                 check_processing_budget(
-                    decoded_bytes
+                    live_bytes
                         .saturating_add(premultiplied_alpha_scratch((width, height), target)),
                     color,
                     (width, height),
@@ -359,6 +481,7 @@ pub fn load_for_prompt_bytes(
                 height,
                 source_dimensions,
                 animation_present,
+                region_exif_orientation,
             }
         } else {
             let (bytes, output_format) = encode_image(&dynamic, ImageFormat::Png, metadata)?;
@@ -370,6 +493,7 @@ pub fn load_for_prompt_bytes(
                 height,
                 source_dimensions,
                 animation_present,
+                region_exif_orientation,
             }
         };
 
@@ -377,11 +501,14 @@ pub fn load_for_prompt_bytes(
     })()?;
 
     cache_image(&IMAGE_CACHE, key, image.clone(), MAX_IMAGE_CACHE_BYTES);
+    *landed = Some(image.clone());
     Ok(image)
 }
 
 // Account for simultaneously live named buffers, not just decoded pixels.
-// image 0.25's vertical pass always uses source_width * target_height RGBA f32.
+// The vendored resize keeps one RGBA f32 intermediate and picks the smaller of
+// target_width * source_height (horizontal first) and source_width *
+// target_height (vertical first).
 // `live_bytes` is the decoded image plus any scratch specific to its resize path.
 fn check_processing_budget(
     live_bytes: u64,
@@ -399,12 +526,10 @@ fn check_processing_budget(
             .checked_add(source_bytes as u64)?
             .checked_add(IMAGE_METADATA_WORKING_SET_BYTES)?;
         if source != target {
+            let horizontal_first = u64::from(target.0).checked_mul(u64::from(source.1))?;
+            let vertical_first = u64::from(source.0).checked_mul(u64::from(target.1))?;
             total = total
-                .checked_add(
-                    u64::from(source.0)
-                        .checked_mul(u64::from(target.1))?
-                        .checked_mul(16)?,
-                )?
+                .checked_add(horizontal_first.min(vertical_first).checked_mul(16)?)?
                 .checked_add(output)?;
         }
         if transform {
@@ -535,8 +660,9 @@ fn cache_image(cache: &ImageCache, key: ImageCacheKey, image: EncodedImage, byte
         return;
     }
 
-    // Image caching is optional when the cache is contended.
-    let _ = cache.with_mut(|cache| {
+    // Image caching stays optional, but a skipped insert makes the next request
+    // decode again, so a momentarily held lock is waited out first.
+    let _ = cache.with_mut_after_contention(|cache| {
         cache.put(key, image);
         let mut cached_bytes = cache
             .iter()

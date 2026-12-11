@@ -106,6 +106,134 @@ pub fn prepare_response_items(items: &mut [ResponseItem]) {
     let _ = prepare_response_items_with_detail_policy(items, MessageImagePolicy::BestEffort);
 }
 
+// Cold preparation decodes, resizes and encodes on the calling thread. Async
+// owners hand the batch to these bounded blocking slots instead. Live required
+// ingress and best-effort history reconstruction are bounded separately, so a
+// long resume cannot hold a new user message behind it, and neither shares the
+// request projection's slots.
+static IMAGE_INGRESS_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static IMAGE_HISTORY_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+#[derive(Clone, Copy)]
+enum IngressPass {
+    /// [`prepare_required_user_images`] on each message, or only on user ones.
+    Required { user_only: bool },
+    /// [`prepare_response_items`].
+    BestEffort,
+}
+
+impl IngressPass {
+    fn has_work(self, items: &[ResponseItem]) -> bool {
+        match self {
+            IngressPass::Required { user_only } => items.iter().any(|item| {
+                matches!(item, ResponseItem::Message { role, content, .. }
+                    if (!user_only || role == "user")
+                        && content.iter().any(|part| matches!(part, ContentItem::InputImage { .. })))
+            }),
+            IngressPass::BestEffort => response_items_need_preparation(items),
+        }
+    }
+
+    fn run(
+        self,
+        items: &mut [ResponseItem],
+        cancellation: Option<&tokio_util::sync::CancellationToken>,
+    ) -> std::io::Result<()> {
+        match self {
+            IngressPass::Required { user_only } => {
+                for item in items {
+                    if let ResponseItem::Message { role, content, .. } = item
+                        && (!user_only || role == "user")
+                    {
+                        try_prepare_message_content(
+                            content,
+                            MessageImagePolicy::RequiredIngress,
+                            cancellation,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            IngressPass::BestEffort => prepare_response_items_until_cancelled(
+                items,
+                MessageImagePolicy::BestEffort,
+                cancellation,
+            ),
+        }
+    }
+}
+
+/// [`prepare_required_user_images`] for an async owner: the same required
+/// ingress contract, with a cold conversion kept off the async runtime.
+pub async fn prepare_required_user_images_async(item: ResponseItem) -> std::io::Result<ResponseItem> {
+    let pass = IngressPass::Required { user_only: false };
+    let (mut items, prepared) = prepare_off_runtime(&IMAGE_INGRESS_PERMITS, vec![item], pass).await;
+    prepared?;
+    items
+        .pop()
+        .ok_or_else(|| std::io::Error::other("image preparation lost its item"))
+}
+
+/// Required ingress for a newly supplied batch: every user message is prepared
+/// before the batch is returned, and the first failure rejects all of it.
+pub async fn prepare_required_user_message_images_async(
+    items: Vec<ResponseItem>,
+) -> std::io::Result<Vec<ResponseItem>> {
+    let pass = IngressPass::Required { user_only: true };
+    let (items, prepared) = prepare_off_runtime(&IMAGE_INGRESS_PERMITS, items, pass).await;
+    prepared.map(|()| items)
+}
+
+/// [`prepare_response_items`] for an async owner.
+pub async fn prepare_response_items_async(items: Vec<ResponseItem>) -> Vec<ResponseItem> {
+    prepare_off_runtime(&IMAGE_HISTORY_PERMITS, items, IngressPass::BestEffort)
+        .await
+        .0
+}
+
+// A batch without images never reaches the executor. Dropping the returned
+// future stops the pass at its next image; the abandoned batch is discarded
+// with it, so nothing partial is published.
+async fn prepare_off_runtime(
+    permits: &'static tokio::sync::Semaphore,
+    mut items: Vec<ResponseItem>,
+    pass: IngressPass,
+) -> (Vec<ResponseItem>, std::io::Result<()>) {
+    if !pass.has_work(&items) {
+        return (items, Ok(()));
+    }
+    let Ok(permit) = permits.acquire().await else {
+        let prepared = pass.run(&mut items, None);
+        return (items, prepared);
+    };
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let _cancel_on_drop = cancellation.clone().drop_guard();
+    let span = tracing::Span::current();
+    // The batch stays reachable from here, so a job that never starts cannot
+    // lose it.
+    let batch = Arc::new(Mutex::new(items));
+    let job_batch = Arc::clone(&batch);
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _span = span.enter();
+        let mut items = job_batch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pass.run(&mut items, Some(&cancellation))
+    });
+    let prepared = match tokio_util::task::AbortOnDropHandle::new(task).await {
+        Ok(prepared) => Some(prepared),
+        Err(error) => match error.try_into_panic() {
+            // As when the pass ran on this task, its panic belongs to the owner.
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => None,
+        },
+    };
+    let mut items =
+        std::mem::take(&mut *batch.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    // The job never started, so the batch is untouched: run the pass here.
+    let prepared = prepared.unwrap_or_else(|| pass.run(&mut items, None));
+    (items, prepared)
+}
+
 // Select wire detail after choosing the complete fallback representation.
 type PromptItemOverrides = crate::client_common::PromptItemOverrides;
 
@@ -279,10 +407,21 @@ fn prepare_response_items_with_detail_policy(
     items: &mut [ResponseItem],
     policy: MessageImagePolicy,
 ) -> std::io::Result<()> {
+    prepare_response_items_until_cancelled(items, policy, None)
+}
+
+fn prepare_response_items_until_cancelled(
+    items: &mut [ResponseItem],
+    policy: MessageImagePolicy,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+) -> std::io::Result<()> {
     for item in items {
+        if cancellation.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         match item {
             ResponseItem::Message { content, .. } => {
-                try_prepare_message_content(content, policy)?;
+                try_prepare_message_content(content, policy, cancellation)?;
             }
             ResponseItem::FunctionCallOutput { output, .. }
             | ResponseItem::CustomToolCallOutput { output, .. } => {
@@ -340,7 +479,7 @@ pub fn response_items_need_preparation(items: &[ResponseItem]) -> bool {
 
 pub fn prepare_required_user_images(item: &mut ResponseItem) -> std::io::Result<()> {
     if let ResponseItem::Message { content, .. } = item {
-        try_prepare_message_content(content, MessageImagePolicy::RequiredIngress)?;
+        try_prepare_message_content(content, MessageImagePolicy::RequiredIngress, None)?;
     }
     Ok(())
 }
@@ -361,12 +500,19 @@ pub fn image_input_count(items: &[ResponseItem]) -> usize {
 fn try_prepare_message_content(
     items: &mut Vec<ContentItem>,
     policy: MessageImagePolicy,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> std::io::Result<()> {
     let downgraded = matches!(policy, MessageImagePolicy::DowngradeOriginal);
     let required_at_ingress = matches!(policy, MessageImagePolicy::RequiredIngress);
     let mut image_index = 0;
     let mut notices = Vec::new();
     for index in 0..items.len() {
+        if matches!(items[index], ContentItem::InputImage { .. })
+            && cancellation.is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            insert_notices(items, notices);
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         if let ContentItem::InputImage {
             image_url,
             detail,

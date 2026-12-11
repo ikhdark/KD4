@@ -76,6 +76,29 @@ const __codex_native_search = () => {
     throw new TypeError("search_files requires the admitted inspect_files/search operation; use read_file search selectors for known files");
   return search;
 };
+// At most `limit` calls in flight, each slot refilled when its call settles
+// rather than when a fixed batch does. Results keep input order. After a
+// rejection nothing new starts, every started call settles, and the
+// lowest-index rejection is thrown: the one a fixed batch reported.
+const __codex_bounded_in_order = async (items, limit, run) => {
+  const results = new Array(items.length);
+  let next = 0, failedAt = -1, failure;
+  const worker = async () => {
+    while (failedAt < 0 && next < items.length) {
+      const index = next++;
+      try {
+        results[index] = await run(items[index]);
+      } catch (reason) {
+        if (failedAt < 0 || index < failedAt) { failedAt = index; failure = reason; }
+      }
+    }
+  };
+  const workers = [];
+  for (let slot = 0; slot < limit && slot < items.length; ++slot) workers.push(worker());
+  await Promise.all(workers);
+  if (failedAt >= 0) throw failure;
+  return results;
+};
 const __codex_paginate_search = (search) => {
   const legacyPrefix = "__search_files_v1_";
   const prefix = "__search_files_v2_";
@@ -122,16 +145,7 @@ const __codex_paginate_search = (search) => {
       return { path: source.path, environment_id: source.environment_id, sha256: source.sha256,
         source_identity: source.source_identity, bytes_hashed: source.bytes_hashed };
     };
-    const sources = [];
-    for (let offset = 0; offset < scope.paths.length; offset += 8) {
-      const requests = scope.paths.slice(offset, offset + 8);
-      const settled = await Promise.allSettled(requests.map(acquire));
-      for (const result of settled) {
-        if (result.status === "rejected") throw result.reason;
-        sources.push(result.value);
-      }
-    }
-    return sources;
+    return __codex_bounded_in_order(scope.paths, 8, acquire);
   };
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const identitiesMatch = async (scope, expected) => {

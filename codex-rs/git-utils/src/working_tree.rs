@@ -224,7 +224,10 @@ pub enum WorkingTreeWaitObservation {
 /// capture, compares an optional earlier baseline immediately, then rechecks
 /// after wakeups. Wakeups following an unchanged recheck can share a capture;
 /// identical observations are not changes.
-/// Overflow returns an explicit rescan observation even if the state is equal.
+/// Overflow with native coverage still installed is rechecked in place and an
+/// equal state keeps waiting. Degraded or closed coverage, changed watch routes
+/// and an overflow at expiry return an explicit rescan observation even if the
+/// state is equal.
 /// Dropping this future cancels Git children and releases native subscriptions.
 pub async fn observe_working_tree(
     cwd: PathBuf,
@@ -391,6 +394,18 @@ pub async fn observe_working_tree_with_wait_observer(
                 Err(_) => break,
             }
         }
+        // Lost exact paths are not a change. While the shared watcher still has
+        // this subscription's native coverage installed, the fresh capture
+        // below is the rescan: an equal state then keeps waiting on the same
+        // subscription, as a caller's resubscribe with this baseline would, and
+        // a later loss of coverage publishes another rescan notification.
+        // Probe before capturing so coverage is live before the state is read.
+        let rescan_rechecked = rescan_required && subscription.coverage_live().await;
+        if rescan_rechecked {
+            // Share the unchanged-capture interval rather than capturing once
+            // per overflow burst. Notifications arriving meanwhile stay queued.
+            tokio::time::sleep_until(coalesce_until).await;
+        }
         let final_capture = event.is_none() || Instant::now() >= deadline;
         // A queued event can win at expiry. Fold its rescan hint into the
         // one final fresh capture instead of restarting the watch.
@@ -404,7 +419,10 @@ pub async fn observe_working_tree_with_wait_observer(
         })
         .await?;
         observed.change_detected = observed.state_sha256 != baseline;
-        observed.rescan_required = rescan_required || observed.watch_routes != routes;
+        // Degraded or closed coverage, a hint folded into the final capture and
+        // changed watch routes still return the explicit rescan observation.
+        observed.rescan_required = (rescan_required && (!rescan_rechecked || final_capture))
+            || observed.watch_routes != routes;
         if observed.change_detected || observed.rescan_required || final_capture {
             observed.timed_out = final_capture && !observed.change_detected && !observed.rescan_required;
             return Ok(observed);

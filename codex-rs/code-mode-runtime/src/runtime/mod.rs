@@ -10,6 +10,7 @@ mod value;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -329,22 +330,84 @@ struct RuntimeStart {
     task_failure_handler: Option<TaskFailureHandler>,
 }
 
+/// Most idle prewarmed runtimes the process keeps. Each is a fresh isolate on
+/// its own thread that runs one cell and is never returned to the pool.
+const MAX_SPARE_RUNTIMES: usize = 4;
+/// A pool grown for a burst gives one spare back for each time this long
+/// passes without an arrival that found the pool empty.
+const SPARE_DEMAND_TTL: Duration = Duration::from_secs(60);
+
 struct SpareRuntime {
-    prewarming: bool,
-    sender: Option<std_mpsc::Sender<RuntimeStart>>,
+    prewarming: usize,
+    senders: VecDeque<std_mpsc::Sender<RuntimeStart>>,
+    /// Spares to keep ready: one, plus one for each recent arrival that found
+    /// none because cells were starting faster than a single spare refills.
+    target: usize,
+    demand_observed: Option<Instant>,
+}
+
+impl SpareRuntime {
+    fn take(&mut self) -> Option<std_mpsc::Sender<RuntimeStart>> {
+        let sender = self.senders.pop_front();
+        if sender.is_none() {
+            self.target = (self.target + 1).min(spare_runtime_ceiling());
+            self.demand_observed = Some(Instant::now());
+        }
+        sender
+    }
+
+    /// Reserves the prewarms still owed to the target. `senders` plus
+    /// `prewarming` never exceeds the ceiling, which bounds idle isolates.
+    ///
+    /// Also returns the ready spares beyond the target. Dropping a sender
+    /// closes its one-use channel, so that spare's thread drops its unused
+    /// isolate itself; the caller drops them after releasing the pool lock.
+    fn reserve(&mut self) -> (usize, VecDeque<std_mpsc::Sender<RuntimeStart>>) {
+        // The pool is only examined here, so one call settles every whole
+        // period that passed since the last miss.
+        let lapsed = self.demand_observed.map_or(0, |observed| {
+            observed.elapsed().as_secs() / SPARE_DEMAND_TTL.as_secs().max(1)
+        });
+        if self.target > 1 && lapsed > 0 {
+            self.target = self
+                .target
+                .saturating_sub(usize::try_from(lapsed).unwrap_or(usize::MAX))
+                .max(1);
+            self.demand_observed = Some(Instant::now());
+        }
+        let surplus = self
+            .senders
+            .split_off(self.target.min(self.senders.len()));
+        let wanted = self
+            .target
+            .saturating_sub(self.senders.len() + self.prewarming);
+        self.prewarming += wanted;
+        (wanted, surplus)
+    }
+}
+
+/// Prewarming competes with the cells that just started, so it may use at
+/// most half the cores and never more than the fixed idle-isolate ceiling.
+fn spare_runtime_ceiling() -> usize {
+    static CEILING: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CEILING.get_or_init(|| {
+        (thread::available_parallelism().map_or(2, usize::from) / 2).clamp(1, MAX_SPARE_RUNTIMES)
+    })
 }
 
 fn lock_spare_runtime() -> std::sync::MutexGuard<'static, SpareRuntime> {
     static SPARE: Mutex<SpareRuntime> = Mutex::new(SpareRuntime {
-        prewarming: false,
-        sender: None,
+        prewarming: 0,
+        senders: VecDeque::new(),
+        target: 1,
+        demand_observed: None,
     });
     SPARE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-// Own the sole prewarm reservation even if the executor discards queued work.
+// Own one prewarm reservation even if the executor discards queued work.
 struct SparePrewarm(Option<std_mpsc::Sender<RuntimeStart>>);
 
 impl SparePrewarm {
@@ -359,8 +422,8 @@ impl SparePrewarm {
 impl Drop for SparePrewarm {
     fn drop(&mut self) {
         let mut spare = lock_spare_runtime();
-        spare.sender = self.0.take();
-        spare.prewarming = false;
+        spare.senders.extend(self.0.take());
+        spare.prewarming = spare.prewarming.saturating_sub(1);
     }
 }
 
@@ -410,22 +473,25 @@ fn create_spare_runtime() -> std::io::Result<std_mpsc::Sender<RuntimeStart>> {
 }
 
 pub(crate) fn prewarm_runtime() {
-    let reservation = {
-        let mut spare = lock_spare_runtime();
-        if spare.prewarming || spare.sender.is_some() {
-            return;
-        }
-        spare.prewarming = true;
-        SparePrewarm(None)
+    let reservations = {
+        // The lock guard is a temporary of this statement only.
+        let (wanted, surplus) = lock_spare_runtime().reserve();
+        drop(surplus);
+        (0..wanted).map(|_| SparePrewarm(None)).collect::<Vec<_>>()
     };
+    if reservations.is_empty() {
+        return;
+    }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         // Even dispatch to Tokio's blocking pool can start a worker thread.
         // Defer it so an async caller can finish registering its session first.
         drop(handle.spawn(async move {
-            drop(tokio::task::spawn_blocking(move || reservation.run()));
+            for reservation in reservations {
+                drop(tokio::task::spawn_blocking(move || reservation.run()));
+            }
         }));
     } else {
-        reservation.run();
+        reservations.into_iter().for_each(SparePrewarm::run);
     }
 }
 
@@ -464,8 +530,8 @@ pub(crate) async fn spawn_runtime_with_catalog(
     };
 
     // A cell needs its own runtime now, not admission to the optional prewarm
-    // queue. Take the ready spare, or start a dedicated runtime without the lock.
-    let warm_sender = lock_spare_runtime().sender.take();
+    // queue. Take a ready spare, or start a dedicated runtime without the lock.
+    let warm_sender = lock_spare_runtime().take();
     let sender = warm_sender
         .map(Ok)
         .unwrap_or_else(create_spare_runtime)

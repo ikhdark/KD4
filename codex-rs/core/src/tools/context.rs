@@ -1282,9 +1282,11 @@ impl ApplyPatchToolOutput {
     ) -> Self {
         use codex_apply_patch::AppliedPatchFileChange;
         let mut diagnostics = Vec::new();
+        // The fourth member retains the display diff when it compares exactly
+        // this entry's before/after pair, so added-line diagnostics reuse it.
         let mut syntax_changes = std::collections::BTreeMap::<
             std::path::PathBuf,
-            (&std::path::Path, &str, &str),
+            (&std::path::Path, &str, &str, Option<similar::TextDiff<'_, '_, str>>),
         >::new();
         let mut remaining_diff_bytes = 32 * 1024usize;
         let changes = delta
@@ -1315,12 +1317,16 @@ impl ApplyPatchToolOutput {
                     }
                 };
                 let baseline = syntax_changes.remove(applied.path.as_path());
+                let mut display_diff_is_diagnostic_diff = false;
                 if !matches!(&applied.change, AppliedPatchFileChange::Delete { .. }) {
-                    let (before_path, before, _) =
-                        baseline.unwrap_or((applied.path.as_path(), old, new));
-                    syntax_changes.insert(diagnostic_path.to_path_buf(), (before_path, before, new));
+                    // Without an earlier section for this path, the diagnostic
+                    // pair is exactly this change's old/new text.
+                    display_diff_is_diagnostic_diff = baseline.is_none();
+                    let (before_path, before, _, _) =
+                        baseline.unwrap_or((applied.path.as_path(), old, new, None));
+                    syntax_changes
+                        .insert(diagnostic_path.to_path_buf(), (before_path, before, new, None));
                 }
-                let diff = similar::TextDiff::from_lines(old, new);
                 let (kind, move_path) = match &applied.change {
                     AppliedPatchFileChange::Add { .. } => ("add", None),
                     AppliedPatchFileChange::Delete { .. } => ("delete", None),
@@ -1346,6 +1352,7 @@ impl ApplyPatchToolOutput {
                         "write_receipt": applied.write_receipt,
                     });
                 }
+                let diff = similar::TextDiff::from_lines(old, new);
                 // Hunk +coordinates refer to the committed post-edit source,
                 // not the proposed patch or a later filesystem read.
                 let headers_only = success && delta.is_exact() && kind == "update";
@@ -1392,6 +1399,11 @@ impl ApplyPatchToolOutput {
                         change["overwritten_move_content"] = before.clone().into();
                     }
                 }
+                if display_diff_is_diagnostic_diff
+                    && let Some(entry) = syntax_changes.get_mut(diagnostic_path.as_path())
+                {
+                    entry.3 = Some(diff);
+                }
                 change
             })
             .collect();
@@ -1399,8 +1411,9 @@ impl ApplyPatchToolOutput {
         // original preimage to its final committed bytes, not intermediate writes.
         let syntax_deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
         let mut syntax_budget_reported = false;
-        for (path, (before_path, before, after)) in syntax_changes {
-            let diff = similar::TextDiff::from_lines(before, after);
+        for (path, (before_path, before, after, display_diff)) in syntax_changes {
+            let diff =
+                display_diff.unwrap_or_else(|| similar::TextDiff::from_lines(before, after));
         for change in diff.iter_all_changes() {
             if change.tag() != similar::ChangeTag::Insert {
                 continue;

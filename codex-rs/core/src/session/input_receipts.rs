@@ -191,8 +191,52 @@ impl Session {
         Ok(())
     }
 
+    /// Settle receipts whose history records are already appended: one rollout
+    /// durability barrier, then one commit consuming all of them.
+    async fn complete_input_receipts(&self, receipts: &[(InputReceipt, String)]) -> std::io::Result<()> {
+        if receipts.is_empty() { return Ok(()); }
+        // Never mark consumed before the corresponding model-visible history is
+        // on stable storage. This barrier covers every record appended so far.
+        self.live_thread().flush_durable().await.map_err(std::io::Error::other)?;
+        tracing::debug!(target: "codex_input_custody", phase = "rollout_barrier", thread_id = %self.thread_id, receipt_count = receipts.len(), "input custody boundary");
+        let keys = receipts.iter().map(|(receipt, _)| receipt).collect::<Vec<_>>();
+        self.receipt_db()?.consume_input_receipts(self.thread_id, &keys).await.map_err(std::io::Error::other)?;
+        for (receipt, suffix) in receipts {
+            tracing::debug!(target: "codex_input_custody", phase = "consumed", thread_id = %self.thread_id, turn_id = %receipt.turn_id, receipt_kind = %receipt.kind, "input custody boundary");
+            self.input_queue.forget_input_receipt(suffix);
+        }
+        Ok(())
+    }
+
     pub(super) async fn reconcile_input_receipts(&self, history: &[RolloutItem], turn_context: &TurnContext) -> std::io::Result<()> {
         if self.state_db().is_none() { return Ok(()); }
+        let mut completed = Vec::new();
+        let scanned = self.scan_pending_input_receipts(history, turn_context, &mut completed).await;
+        // A failed scan still settles the receipts it finished, as each
+        // per-receipt barrier did; the scan's own error is reported first.
+        let settled = self.complete_input_receipts(&completed).await;
+        if scanned.is_err()
+            && let Err(error) = &settled
+        {
+            // Only the scan's error is returned below; keep this one visible.
+            tracing::warn!(thread_id = %self.thread_id, %error, "settling recovered input receipts failed after a failed recovery scan");
+        }
+        let recovered_input = scanned?;
+        settled?;
+        // The queue's restoration API prepends one older batch. Preserve the
+        // database admission order within that batch rather than reversing it.
+        self.input_queue.restore_receipted_startup_input(recovered_input).await;
+        Ok(())
+    }
+
+    /// Append recovery history for pending receipts in admission order. Receipts
+    /// ready for consumption are returned in `completed`, not consumed here.
+    async fn scan_pending_input_receipts(
+        &self,
+        history: &[RolloutItem],
+        turn_context: &TurnContext,
+        completed: &mut Vec<(InputReceipt, String)>,
+    ) -> std::io::Result<Vec<(String, Vec<TurnInput>)>> {
         let db = self.receipt_db()?;
         let recorded = history.iter().filter_map(|item| match item {
             RolloutItem::ResponseItem(item) => item.id().map(ToString::to_string), _ => None,
@@ -267,13 +311,16 @@ impl Session {
                         }))]).await?;
                     }
                 }
-                self.complete_input_receipt(&receipt, payload.as_ref().map_or("", |payload| payload.item_id_suffix.as_str())).await?;
+                completed.push((
+                    InputReceipt { payload: None, ..receipt },
+                    payload.map_or_else(String::new, |payload| payload.item_id_suffix),
+                ));
                 continue;
             }
             let Some(payload) = payload else { continue; };
             let item_id = ResponseItemId::with_suffix(crate::event_mapping::USER_INPUT_ITEM_ID_BASE, &payload.item_id_suffix).to_string();
             if recorded.contains(&item_id) || cancelled.contains(&receipt.turn_id) {
-                self.complete_input_receipt(&receipt, &payload.item_id_suffix).await?;
+                completed.push((InputReceipt { payload: None, ..receipt }, payload.item_id_suffix));
             } else {
                 let identity = UserInputIdentity::Receipted(AcceptedInputReceipt::new(
                     receipt,
@@ -285,9 +332,6 @@ impl Session {
                 ]));
             }
         }
-        // The queue's restoration API prepends one older batch. Preserve the
-        // database admission order within that batch rather than reversing it.
-        self.input_queue.restore_receipted_startup_input(recovered_input).await;
-        Ok(())
+        Ok(recovered_input)
     }
 }

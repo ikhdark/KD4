@@ -26,6 +26,12 @@ use tracing::instrument;
 // endpoint concurrency cannot turn spawn_blocking into an unbounded CPU queue.
 const INLINE_JSON_RESPONSE_BYTES: usize = 64 * 1024;
 static ENDPOINT_JSON_JOBS: Semaphore = Semaphore::const_new(2);
+// A dispatch frame proven to fit this size is encoded in its own short lane, so
+// a continuation does not queue behind bulk serialization or response parsing.
+// A small job stops once it has produced this much output; anything larger
+// still runs under the bulk bound above.
+pub(super) const SMALL_JSON_REQUEST_BYTES: usize = INLINE_JSON_RESPONSE_BYTES;
+static SMALL_JSON_JOBS: Semaphore = Semaphore::const_new(2);
 
 struct JsonJob<T>(JoinHandle<T>);
 
@@ -42,7 +48,31 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ApiError> + Send + 'static,
 {
-    let permit = ENDPOINT_JSON_JOBS
+    run_json_job(&ENDPOINT_JSON_JOBS, prepare).await
+}
+
+/// Runs work the caller bounds to [`SMALL_JSON_REQUEST_BYTES`] of output. The
+/// work reports `None` when its input is larger; the caller then submits it to
+/// [`run_blocking_json`].
+pub(super) async fn run_small_blocking_json<T, F>(
+    prepare: impl FnOnce() -> F,
+) -> Result<Option<T>, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<Option<T>, ApiError> + Send + 'static,
+{
+    run_json_job(&SMALL_JSON_JOBS, prepare).await
+}
+
+async fn run_json_job<T, F>(
+    jobs: &'static Semaphore,
+    prepare: impl FnOnce() -> F,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ApiError> + Send + 'static,
+{
+    let permit = jobs
         .acquire()
         .await
         .expect("endpoint JSON semaphore is never closed");

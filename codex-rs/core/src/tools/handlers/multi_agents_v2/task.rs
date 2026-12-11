@@ -466,7 +466,7 @@ fn require_resolved_receipt_plan(
     if !plan.stale_validation_ids.is_empty() {
         failure.safe_next_actions.insert(
             0,
-            "Rerun the exact native validation for stale inventory claims and record the current receipt in update_plan inventory.dispositions.".into(),
+            "Recover any matching current native receipt for the stale inventory IDs first. Run the exact validation only if authorized and needed for missing proof; record current receipts in update_plan inventory.dispositions.".into(),
         );
     }
     Err(FunctionCallError::structured(failure))

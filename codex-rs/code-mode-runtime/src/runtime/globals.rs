@@ -25,18 +25,20 @@ use super::value::throw_type_error;
 const EXEC_COMMAND_ALIASES: &[&str] = &["exec", "exec_command", "execTool", "shell"];
 const EXEC_COMMAND_GLOBAL_NAME: &str = "exec_command";
 const CONSOLE_METHODS: &[&str] = &["log", "info", "warn", "error", "debug"];
-struct BootstrapScript {
+// An invariant script of this binary. The first isolate to compile one keeps
+// V8's code cache for the process; cell source is never compiled through it.
+pub(super) struct BootstrapScript {
     source: &'static str,
     label: &'static str,
     cache: OnceLock<Option<Box<[u8]>>>,
 }
 
 impl BootstrapScript {
-    const fn new(source: &'static str, label: &'static str) -> Self {
+    pub(super) const fn new(source: &'static str, label: &'static str) -> Self {
         Self { source, label, cache: OnceLock::new() }
     }
 
-    fn prepare<'s>(&self, scope: &mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Script>, String> {
+    pub(super) fn prepare<'s>(&self, scope: &mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Script>, String> {
         use v8::script_compiler::{self, CachedData, CompileOptions, NoCacheReason, Source};
 
         let source = v8::String::new(scope, self.source)
@@ -89,6 +91,9 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
     ),
     "orchestration helpers",
 );
+// Compiled only in a cell that reads `output_projections`, after admission.
+static OUTPUT_PROJECTIONS: BootstrapScript =
+    BootstrapScript::new(include_str!("output_projections.js"), "output projection helpers");
 
 // Prepared on the one-use isolate's thread beside the output projector. The
 // scripts are only run after admission, when cell-specific globals are bound.
@@ -500,8 +505,7 @@ fn output_projections_callback(
     mut retval: v8::ReturnValue<v8::Value>,
 ) {
     let value = (|| {
-        let source = v8::String::new(scope, include_str!("output_projections.js"))?;
-        let script = v8::Script::compile(scope, source, None)?;
+        let script = OUTPUT_PROJECTIONS.prepare(scope).ok()?;
         let factory = v8::Local::<v8::Function>::try_from(script.run(scope)?).ok()?;
         let count = v8::Function::new(scope, saves_evidence_tokens)?;
         let pack = v8::Function::new(scope, pack_evidence_sequence_callback)?;

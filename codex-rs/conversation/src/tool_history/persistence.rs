@@ -929,22 +929,29 @@ pub async fn persist_tool_history_state(
     thread_id: &str,
     state: &ToolHistoryState,
 ) -> Result<(), String> {
-    persist_tool_history_state_with_writer(codex_home, thread_id, state, Arc::default()).await
+    persist_tool_history_state_with_writer(
+        codex_home,
+        thread_id,
+        Arc::new(state.clone()),
+        Arc::default(),
+    )
+    .await
 }
 
+/// `state` is the caller's immutable snapshot; the blocking writer serializes
+/// that exact value rather than taking a second deep copy of it.
 pub async fn persist_tool_history_state_with_writer(
     codex_home: &std::path::Path,
     thread_id: &str,
-    state: &ToolHistoryState,
+    state: Arc<ToolHistoryState>,
     writer: Arc<std::sync::Mutex<ToolHistoryJournalWriter>>,
 ) -> Result<(), String> {
-    validate_operation_archive_extent(codex_home, thread_id, state).await?;
+    validate_operation_archive_extent(codex_home, thread_id, &state).await?;
     codex_tool_artifacts::sync_tool_output_artifacts(codex_home, thread_id)
         .await
         .map_err(|error| format!("failed to sync checkpoint artifacts: {error}"))?;
     let path = ledger_path(codex_home, thread_id);
     let journal_path = journal_path(codex_home, thread_id);
-    let state = state.clone();
     tokio::task::spawn_blocking(move || {
         // The transaction lock lives in the ledger directory; report its
         // creation failure as the ledger-directory failure it is.

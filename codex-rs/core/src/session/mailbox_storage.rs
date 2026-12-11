@@ -21,6 +21,13 @@ use super::session::SessionStorageOwnership;
 const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
 const STALE_FOLLOWUP_RECORD: &str = "mailbox_stale_followup_ids";
 const STALE_FOLLOWUP_BATCH: usize = 128;
+// Receiver-durable identities a failed index write may leave unpublished
+// before the index stops answering and lookups read the receiver rollout.
+const MAX_HISTORY_INDEX_DEBT: usize = 1024;
+// Consecutive failed index writes tolerated before the index stops answering.
+// Each attempt runs under the mailbox lock and may wait out the store's busy
+// timeout, so a store that keeps failing must not be retried on every message.
+const MAX_HISTORY_INDEX_WRITE_FAILURES: u8 = 3;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +65,11 @@ pub(super) struct MailboxStorage {
     id: ThreadId,
     owner: Weak<SessionStorageOwnership>,
     history_index: Option<Arc<codex_state::StateRuntime>>,
+    // Identities durable in the receiver rollout that the index has not
+    // accepted yet. While the index answers, a lookup consults these first:
+    // the index alone is incomplete until a later write publishes them.
+    history_index_debt: HashSet<String>,
+    history_index_write_failures: u8,
     rollout_path: PathBuf,
     unmaterialized_rollout: Option<LiveThread>,
     parent_sync_pending: bool,
@@ -125,6 +137,8 @@ impl MailboxStorage {
             id,
             owner: Arc::downgrade(owner),
             history_index,
+            history_index_debt: HashSet::new(),
+            history_index_write_failures: 0,
             rollout_path: rollout_path.to_path_buf(),
             unmaterialized_rollout: needs_materialization.then(|| rollout.clone()),
             // The installed name may have survived a process exit after an
@@ -169,6 +183,9 @@ impl MailboxStorage {
             return Ok(true);
         }
         if let Some(index) = &self.history_index {
+            if self.history_index_debt.contains(id.as_str()) {
+                return Ok(true);
+            }
             match index.mailbox_history_contains(self.id, id.as_str()).await {
                 Ok(found) => return Ok(found),
                 Err(error) => tracing::warn!(%error, "mailbox history lookup failed; reading receiver rollout"),
@@ -197,13 +214,39 @@ impl MailboxStorage {
     }
 
     pub(super) async fn remember_consumed_identity(&mut self, id: &ResponseItemId) {
-        if let Some(index) = &self.history_index
-            && let Err(error) = index.index_mailbox_history(self.id, &[id.to_string()]).await
-        {
-            // The caller has already confirmed the receiver item is durable.
-            // An incomplete index must no longer authorize a negative lookup.
-            tracing::warn!(%error, "mailbox history index write failed; using receiver rollout");
-            self.history_index = None;
+        // The caller has already confirmed the receiver item is durable.
+        self.index_durable_identities([id.to_string()]).await;
+    }
+
+    /// Publish receiver-durable identities together with any the index has
+    /// not accepted yet. A failed write retains all of them for the next
+    /// write; lookups consult the retained set while the index still answers.
+    async fn index_durable_identities(&mut self, ids: impl IntoIterator<Item = String>) {
+        let Some(index) = self.history_index.clone() else {
+            return;
+        };
+        self.history_index_debt.extend(ids);
+        let unpublished = self.history_index_debt.iter().cloned().collect::<Vec<_>>();
+        match index.index_mailbox_history(self.id, &unpublished).await {
+            Ok(()) => {
+                self.history_index_debt.clear();
+                self.history_index_write_failures = 0;
+            }
+            Err(error)
+                if unpublished.len() > MAX_HISTORY_INDEX_DEBT
+                    || self.history_index_write_failures + 1 >= MAX_HISTORY_INDEX_WRITE_FAILURES =>
+            {
+                // An incomplete index must no longer authorize a negative lookup.
+                tracing::warn!(%error, "mailbox history index write failed; using receiver rollout");
+                self.history_index = None;
+                self.history_index_debt.clear();
+                self.history_index_write_failures = 0;
+            }
+            Err(error) => {
+                self.history_index_write_failures += 1;
+                tracing::warn!(%error, unpublished = unpublished.len(),
+                    "mailbox history index write failed; identities retained for the next write");
+            }
         }
     }
 
@@ -232,14 +275,7 @@ impl MailboxStorage {
             rollout.append_items_ordered(&[row]).await.map_err(io::Error::other)?;
         }
         rollout.flush_durable().await.map_err(io::Error::other)?;
-        for ids in ids.chunks(STALE_FOLLOWUP_BATCH) {
-            if let Some(index) = &self.history_index
-                && let Err(error) = index.index_mailbox_history(self.id, &ids.iter().map(ToString::to_string).collect::<Vec<_>>()).await
-            {
-                tracing::warn!(%error, "mailbox terminal identity index write failed; using receiver rollout");
-                self.history_index = None;
-            }
-        }
+        self.index_durable_identities(ids.iter().map(ToString::to_string)).await;
         tracing::debug!(receiver = %self.id, stale_followup_count = ids.len(),
             "stale follow-up identities committed in receiver rollout");
         Ok(())

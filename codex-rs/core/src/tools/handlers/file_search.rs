@@ -370,6 +370,60 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 }));
                 return Err(FunctionCallError::structured(failure));
             }
+            // A timeout, uncertified stream end or failed cleanup keeps what the
+            // streams already delivered, through the same artifact route as an
+            // overflow. A retained prefix is evidence, never complete coverage or
+            // permission to replay the search.
+            if !cancelled_after_launch
+                && (cleanup_error.is_some() || result.is_err())
+                && !(stdout.is_empty() && stderr.is_empty())
+            {
+                let timed_out = matches!(&result, Err(message) if message == "file search timed out");
+                let capture_failure = if cleanup_error.is_some() {
+                    "cleanup_failed"
+                } else if timed_out {
+                    "timeout"
+                } else {
+                    "collection_failed"
+                };
+                let reason = cleanup_error
+                    .as_ref()
+                    .map(|error| format!("file search cleanup failed: {error}"))
+                    .or_else(|| result.as_ref().err().cloned())
+                    .unwrap_or_default();
+                let mut captures = Vec::new();
+                for (stream, bytes) in [("stdout", stdout), ("stderr", stderr)] {
+                    if !bytes.is_empty() {
+                        captures.push(retain_capture(&invocation, stream, bytes).await);
+                    }
+                }
+                let mut failure = ToolFailure::new(
+                    if capture_failure == "timeout" { ToolFailureCode::TimedOut } else { ToolFailureCode::Failed },
+                    format!("{reason}; recover the retained prefix, then narrow paths or globs"),
+                );
+                if cleanup_error.is_none() {
+                    // The process tree was confirmed terminated above.
+                    failure = failure.with_completed_execution();
+                }
+                failure.safe_next_actions = vec![
+                    "Inspect retained captured prefixes; they do not establish complete search coverage. Narrow paths/globs or omit lines for further authorized acquisition; do not automatically replay this search.".into(),
+                ];
+                failure.details = Some(json!({
+                    "search_backend":"native_file_search",
+                    "capture_failure":capture_failure,
+                    "streams_complete":false,
+                    "execution_state":if cleanup_error.is_none() { "exited" } else { "unknown" },
+                    "process_exited":cleanup_error.as_ref().map(|_| serde_json::Value::Null).unwrap_or(json!(true)),
+                    "cleanup_error":cleanup_error,
+                    "environment_receipt":environment_receipt,
+                    "coverage":{"complete":false,"lower_bound":true,"scope_exhausted":null,
+                        "result_limit_hit":null,"read_errors":{"present":null},
+                        "reasons":["exact_capture_incomplete"]},
+                    "delivery":{"complete":false,"truncated":true,"exact_capture_complete":false},
+                    "captures":captures,
+                }));
+                return Err(FunctionCallError::structured(failure));
+            }
             if let Some(error) = cleanup_error {
                 return Err(FunctionCallError::RespondToModel(format!("file search cleanup failed: {error}")));
             }

@@ -245,6 +245,14 @@ pub(super) fn run_sampling_request<'a>(
                 Some(generation_request.relevant_state_fingerprint.clone()),
                 generation_request.failure_fingerprint.clone(),
             );
+        if terminal_completion_only {
+            // One row per terminal-only generation. A first attempt that still
+            // called a tool adds a `terminal_tool_call_refused` row below, so
+            // the two kinds give the refusal rate without the turn's timing.
+            sess.record_diagnostic("terminal_generation", serde_json::json!({
+                "turn_id": turn_context.sub_id,
+            })).await;
+        }
         loop {
             // During a logout or account switch a dispatched request carries no
             // credentials and is rejected; wait for the login instead.
@@ -335,6 +343,11 @@ pub(super) fn run_sampling_request<'a>(
                     // ban. The socket may still be draining the refused response.
                     provider_enforced_tool_ban = true;
                     client_session.replace_websocket_for_recovery();
+                    // The refused call leaves no other record: this row is the
+                    // only trace of the generation that is about to be repeated.
+                    sess.record_diagnostic("terminal_tool_call_refused", serde_json::json!({
+                        "turn_id": turn_context.sub_id,
+                    })).await;
                     None
                 }
                 Err(CodexErr::UsageLimitReached(e)) => {

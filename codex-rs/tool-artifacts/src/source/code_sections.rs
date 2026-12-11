@@ -52,14 +52,57 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+const JAVASCRIPT: &str = "JavaScript";
+
+fn is_javascript(path: &str) -> bool {
+    [".js", ".mjs", ".cjs", ".jsx"].iter().any(|extension| path.ends_with(extension))
+}
+
 fn source_language(path: &str) -> Option<(&'static str, tree_sitter::Language)> {
     if path.ends_with(".rs") {
         Some(("Rust", tree_sitter_rust::LANGUAGE.into()))
     } else if path.ends_with(".py") {
         Some(("Python", tree_sitter_python::LANGUAGE.into()))
+    } else if is_javascript(path) {
+        Some((JAVASCRIPT, tree_sitter_javascript::LANGUAGE.into()))
     } else {
         None
     }
+}
+
+/// A JavaScript binding is an item only when an identifier names a function
+/// or class value; destructuring patterns and other values are not indexed.
+fn javascript_binding_kind(node: tree_sitter::Node<'_>) -> Option<&'static str> {
+    if node.child_by_field_name("name")?.kind() != "identifier" {
+        return None;
+    }
+    match node.child_by_field_name("value")?.kind() {
+        "arrow_function" | "function_expression" | "generator_function" => Some("function"),
+        "class" => Some("class"),
+        _ => None,
+    }
+}
+
+/// The exact JavaScript statement owning an item: the declaration of its only
+/// binding (keyword and terminator included), then a wrapping export.
+/// Decorators already belong to the class, method or export node.
+fn javascript_statement(node: tree_sitter::Node<'_>) -> tree_sitter::Node<'_> {
+    let mut statement = node;
+    if node.kind() == "variable_declarator"
+        && let Some(declaration) = node.parent().filter(|parent| {
+            matches!(parent.kind(), "lexical_declaration" | "variable_declaration")
+                && parent.named_child_count() == 1
+        })
+    {
+        statement = declaration;
+    }
+    if let Some(export) = statement
+        .parent()
+        .filter(|parent| parent.kind() == "export_statement")
+    {
+        statement = export;
+    }
+    statement
 }
 
 fn parse_source(path: &str, source: &str, deadline: Instant) -> Option<tree_sitter::Tree> {
@@ -81,6 +124,95 @@ fn parse_source(path: &str, source: &str, deadline: Instant) -> Option<tree_sitt
         None,
         Some(tree_sitter::ParseOptions::new().progress_callback(&mut cancelled)),
     )
+}
+
+/// Rows end at `\n` only and columns count bytes, as in the parser's lexer.
+fn advance_point(mut point: tree_sitter::Point, bytes: &[u8]) -> tree_sitter::Point {
+    match memchr::memrchr(b'\n', bytes) {
+        Some(last) => {
+            point.row += memchr::memchr_iter(b'\n', bytes).count();
+            point.column = bytes.len() - last - 1;
+        }
+        None => point.column += bytes.len(),
+    }
+    point
+}
+
+/// The one edit that turns `old` into `new`: everything between their common
+/// byte prefix and suffix. Both ends sit on character boundaries, as an
+/// editor's edits do. The lexer records one byte of lookahead past a token, so
+/// an edit starting deeper inside the next character would escape that token.
+fn spanning_edit(old: &str, new: &str) -> tree_sitter::InputEdit {
+    let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
+    let shared = old_bytes.iter().zip(new_bytes).take_while(|(a, b)| a == b).count();
+    // The shared bytes are the same text, so one boundary serves both sides.
+    let start = old.floor_char_boundary(shared);
+    let suffix = old_bytes[start..].iter().rev().zip(new_bytes[start..].iter().rev())
+        .take_while(|(a, b)| a == b).count();
+    let old_end = old.ceil_char_boundary(old.len() - suffix);
+    let new_end = new.len() - (old.len() - old_end);
+    let start_position = advance_point(tree_sitter::Point::default(), &old_bytes[..start]);
+    tree_sitter::InputEdit {
+        start_byte: start,
+        old_end_byte: old_end,
+        new_end_byte: new_end,
+        start_position,
+        old_end_position: advance_point(start_position, &old_bytes[start..old_end]),
+        new_end_position: advance_point(start_position, &new_bytes[start..new_end]),
+    }
+}
+
+/// Parse `source` reusing the unchanged subtrees of `old_tree`, an earlier
+/// parse of `old_source` in this path's language. None means the caller parses
+/// from nothing. Only an error-free tree built from an error-free tree is
+/// returned. The parser never reuses an ERROR or MISSING node itself, but it
+/// does reuse an unchanged ancestor that holds one, and recovery weighs its
+/// alternatives against the whole parse stack, so a tree with recovery in it
+/// is not known to equal a parse from nothing.
+fn reparse_source(
+    path: &str,
+    old_source: &str,
+    old_tree: &tree_sitter::Tree,
+    source: &str,
+    deadline: Instant,
+) -> Option<tree_sitter::Tree> {
+    if old_tree.root_node().has_error() || Instant::now() >= deadline {
+        return None;
+    }
+    // Tree coordinates are 32-bit.
+    if u32::try_from(old_source.len().max(source.len())).is_err() {
+        return None;
+    }
+    let edit = spanning_edit(old_source, source);
+    // An edit across most of the file leaves little to reuse, and marking it
+    // copies every old node it touches.
+    let replaced = edit.old_end_byte - edit.start_byte;
+    let inserted = edit.new_end_byte - edit.start_byte;
+    if replaced.max(inserted) > source.len() / 2 {
+        return None;
+    }
+    let (_, language) = source_language(path)?;
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&language).ok()?;
+    // The copy shares nodes with the caller's tree; the edit rewrites only its
+    // own copies of the nodes it touches.
+    let mut edited = old_tree.clone();
+    edited.edit(&edit);
+    let mut cancelled = |state: &tree_sitter::ParseState| {
+        // Once every candidate parse is recovering, the result holds an error
+        // and would be discarded below.
+        if state.has_error() || Instant::now() >= deadline {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    };
+    let tree = parser.parse_with_options(
+        &mut |offset, _| source.as_bytes().get(offset..).unwrap_or_default(),
+        Some(&edited),
+        Some(tree_sitter::ParseOptions::new().progress_callback(&mut cancelled)),
+    )?;
+    (!tree.root_node().has_error()).then_some(tree)
 }
 
 /// Count recovery nodes, not compiler diagnostics. Do not count nested ERROR
@@ -125,6 +257,12 @@ pub fn syntax_regression(
         return None;
     }
     let (language, _) = source_language(path)?;
+    // JavaScript is indexed for structure selection only. Files named .js
+    // routinely carry dialect syntax this grammar recovers from, so a larger
+    // recovery count there is not evidence that the edit broke anything.
+    if language == JAVASCRIPT {
+        return None;
+    }
     let skipped = |reason| json!({
         "kind": "syntax_check_skipped", "path": path, "language": language,
         "advisory": true, "reason": reason,
@@ -141,7 +279,11 @@ pub fn syntax_regression(
     let compare = || {
         let old = parse_source(path, before, deadline)?;
         let old_count = recovery_error_count(&old, deadline)?;
-        let new = parse_source(path, after, deadline)?;
+        // An error-free before tree seeds the after parse. A reparse that
+        // meets recovery is discarded, so a nonzero count always comes from
+        // a parse from nothing.
+        let new = reparse_source(path, before, &old, after, deadline)
+            .or_else(|| parse_source(path, after, deadline))?;
         let new_count = recovery_error_count(&new, deadline)?;
         Some((old_count, new_count))
     };
@@ -169,6 +311,9 @@ pub fn function_bodies<'a>(
     path: &str, source: &'a str, deadline: Instant,
 ) -> Option<Vec<(String, &'a str)>> {
     if source.len() > 256 * 1024 { return None; }
+    // JavaScript functions assigned to properties or passed as arguments are
+    // not indexed, so its items cannot stand for every function body.
+    if is_javascript(path) { return None; }
     let (items, complete) = parse_with_completeness(path, source, "", deadline)?;
     if !complete || items.len() > 2048 { return None; }
     Some(items.into_iter().filter(|item| matches!(item.kind, "fn" | "def"))
@@ -189,6 +334,30 @@ pub(super) fn parse_with_completeness(
     Some((items, complete))
 }
 
+/// `parse_with_completeness` for a caller that keeps trees between versions of
+/// one file. `basis` is an earlier tree with the exact text it was parsed
+/// from; the parse starts from it when that is sound. The new tree is returned
+/// for the next version to start from. The items are indexed from the whole
+/// tree either way.
+pub(super) fn parse_with_basis(
+    path: &str,
+    source: &str,
+    sha256: &str,
+    deadline: Instant,
+    basis: Option<(&str, &tree_sitter::Tree)>,
+) -> Option<(Vec<CodeItem>, bool, tree_sitter::Tree)> {
+    let tree = basis
+        .and_then(|(old_source, old_tree)| {
+            reparse_source(path, old_source, old_tree, source, deadline)
+        })
+        .or_else(|| parse_source(path, source, deadline))?;
+    let mut items = Vec::new();
+    let complete = index_tree(path, source, sha256, deadline, &tree, |item, _, _| {
+        items.push(item);
+    })?;
+    Some((items, complete, tree))
+}
+
 fn index_tree<'tree>(
     path: &str,
     source: &str,
@@ -198,6 +367,7 @@ fn index_tree<'tree>(
     mut emit_item: impl FnMut(CodeItem, tree_sitter::Node<'tree>, Option<tree_sitter::Node<'tree>>),
 ) -> Option<bool> {
     let rust = path.ends_with(".rs");
+    let javascript = is_javascript(path);
     let complete = !tree.root_node().has_error();
     // Charge owned identities before materialization, including repeated
     // ancestor prefixes. Cache admission happens later and cannot bound this.
@@ -244,24 +414,36 @@ fn index_tree<'tree>(
             "use_declaration" => Some("use"),
             "function_definition" => Some("def"),
             "class_definition" => Some("class"),
+            "function_declaration" | "generator_function_declaration" if javascript => Some("function"),
+            "class_declaration" if javascript => Some("class"),
+            "method_definition" if javascript => Some("method"),
+            "variable_declarator" if javascript => javascript_binding_kind(node),
             _ => None,
         };
         if let Some(kind) = kind {
-            let body = node.child_by_field_name("body");
+            // A JavaScript binding's body belongs to its function or class value.
+            let body = if javascript && node.kind() == "variable_declarator" {
+                node.child_by_field_name("value")
+                    .and_then(|value| value.child_by_field_name("body"))
+            } else {
+                node.child_by_field_name("body")
+            };
+            // The node itself, except for JavaScript's owning statement.
+            let extent = if javascript { javascript_statement(node) } else { node };
             let signature_end = body.map_or(node.end_byte(), |body| body.start_byte());
-            let signature = source[node.start_byte()..signature_end].trim();
+            let signature = source[extent.start_byte()..signature_end].trim();
             let name = node
                 .child_by_field_name("name")
                 .or_else(|| node.child_by_field_name("type"))
                 .map_or(kind, |name| &source[name.byte_range()]);
             charge(512 + name.len().saturating_mul(2))?;
             let name = name.to_owned();
-            let mut start = node.start_byte();
+            let mut start = extent.start_byte();
             let mut qualifiers = Vec::new();
             let mut trait_alias = None;
             let mut in_test_context = prefix.test_cfg;
             let mut in_test_cfg = prefix.test_cfg;
-            let mut syntax_error = node.has_error();
+            let mut syntax_error = extent.has_error();
             let mut ancestor = node.parent();
             while let Some(parent) = ancestor {
                 if Instant::now() >= deadline {
@@ -279,7 +461,16 @@ fn index_tree<'tree>(
                         | "function_item"
                         | "class_definition"
                         | "function_definition"
-                ) {
+                ) || javascript
+                    && matches!(
+                        parent.kind(),
+                        "class_declaration"
+                            | "function_declaration"
+                            | "generator_function_declaration"
+                            | "method_definition"
+                            | "variable_declarator"
+                    )
+                {
                     if rust && parent.has_error() {
                         // Qualifiers also depend on recovered owner syntax. Inspect
                         // only the header: another method's broken body must not
@@ -298,6 +489,10 @@ fn index_tree<'tree>(
                     } else {
                         parent.child_by_field_name("name")
                     };
+                    // A JavaScript destructuring pattern names no single owner.
+                    let owner = owner.filter(|owner| {
+                        parent.kind() != "variable_declarator" || owner.kind() == "identifier"
+                    });
                     if let Some(mut owner) = owner {
                         if parent.kind() == "impl_item"
                             && let Some(trait_name) = parent.child_by_field_name("trait")
@@ -366,11 +561,14 @@ fn index_tree<'tree>(
                 name.clone()
             });
             let qualified_name = qualifiers.join(if rust { "::" } else { "." });
-            let mut start_line = node.start_position().row + 1;
+            let mut start_line = extent.start_position().row + 1;
             let is_test = if rust {
                 kind == "mod" && name == "tests"
                     || prefix.test_attribute
                     || kind == "fn" && prefix.parameterized_test
+            } else if javascript {
+                // JavaScript tests are calls, not declarations named by convention.
+                false
             } else {
                 kind == "def" && name.starts_with("test_")
                     || kind == "class" && name.starts_with("Test")
@@ -456,7 +654,7 @@ fn index_tree<'tree>(
                 signature: signature[..signature_limit].to_owned(),
                 signature_truncated: signature_limit < signature.len(),
                 start_line,
-                end_line: node.end_position().row + 1,
+                end_line: extent.end_position().row + 1,
                 definition_line: node
                     .child_by_field_name("name")
                     .map_or(node.start_position().row + 1, |name| {
@@ -473,7 +671,7 @@ fn index_tree<'tree>(
                 trait_method_alias,
                 start,
                 header_end: signature_end,
-                end: node.end_byte(),
+                end: extent.end_byte(),
             }, node, body);
         }
         if cursor.goto_first_child() {

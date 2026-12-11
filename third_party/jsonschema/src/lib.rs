@@ -1386,7 +1386,7 @@ pub use referencing::{
 #[cfg(all(feature = "resolve-http", not(target_arch = "wasm32")))]
 pub use retriever::{HttpRetriever, HttpRetrieverError};
 pub use types::{JsonType, JsonTypeSet, JsonTypeSetIterator};
-pub use validator::{ValidationContext, Validator, ValidatorMap};
+pub use validator::{BoundedErrors, ValidationContext, Validator, ValidatorMap};
 
 #[cfg(feature = "resolve-async")]
 pub use referencing::AsyncRetrieve;

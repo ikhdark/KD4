@@ -235,6 +235,8 @@ pub enum Fragment {
 #[derive(Clone, Eq, PartialEq)]
 pub struct Frame {
     encode_extensions: bool,
+    /// A piece of a message the writer joins into one frame; see [`Frame::message_part`].
+    join: bool,
     header: FrameHeader,
     payload: Bytes,
 }
@@ -325,6 +327,7 @@ impl Frame {
         debug_assert!(matches!(opcode, OpCode::Data(_)), "Invalid opcode for data frame.");
         Frame {
             encode_extensions: false,
+            join: false,
             header: FrameHeader { is_final, opcode, ..FrameHeader::default() },
             payload: data.into(),
         }
@@ -341,6 +344,27 @@ impl Frame {
         frame
     }
 
+    /// Create one piece of a data message that the writer joins into a single frame.
+    ///
+    /// Send the first piece with `Data::Text` or `Data::Binary`, then
+    /// `Data::Continue` pieces until the final one. Each write does only that
+    /// piece's share of the extension work (permessage-deflate compression), so
+    /// the caller can yield between the pieces of a large message. Nothing is
+    /// queued for the peer before the final piece, and the peer then receives
+    /// one frame, as for an unsplit write. A message whose final piece is never
+    /// written is discarded when the next data message starts.
+    pub fn message_part(data: impl Into<Bytes>, opcode: Data, fragment: Fragment) -> Frame {
+        let mut frame = Self::message(data, OpCode::Data(opcode), fragment == Fragment::Final);
+        frame.join = true;
+        frame
+    }
+
+    /// Whether this is a piece created by [`Frame::message_part`].
+    #[inline]
+    pub(crate) fn is_joined_part(&self) -> bool {
+        self.join
+    }
+
     /// Create a new compressed data frame.
     ///
     /// `opcode` is of type `Data` because, per [RFC 7692 Section 6], "PMCEs
@@ -351,6 +375,7 @@ impl Frame {
     pub(crate) fn compressed_message(data: Bytes, opcode: Data, is_final: bool) -> Frame {
         Frame {
             encode_extensions: false,
+            join: false,
             header: FrameHeader {
                 is_final,
                 opcode: OpCode::Data(opcode),
@@ -373,6 +398,7 @@ impl Frame {
     pub fn pong(data: impl Into<Bytes>) -> Frame {
         Frame {
             encode_extensions: false,
+            join: false,
             header: FrameHeader {
                 opcode: OpCode::Control(Control::Pong),
                 ..FrameHeader::default()
@@ -386,6 +412,7 @@ impl Frame {
     pub fn ping(data: impl Into<Bytes>) -> Frame {
         Frame {
             encode_extensions: false,
+            join: false,
             header: FrameHeader {
                 opcode: OpCode::Control(Control::Ping),
                 ..FrameHeader::default()
@@ -406,13 +433,18 @@ impl Frame {
             <_>::default()
         };
 
-        Frame { encode_extensions: false, header: FrameHeader::default(), payload: payload.into() }
+        Frame {
+            encode_extensions: false,
+            join: false,
+            header: FrameHeader::default(),
+            payload: payload.into(),
+        }
     }
 
     /// Create a raw frame from a header and decoded (unmasked) data.
     /// The caller is responsible for using protocol-valid flags, opcode, and payload.
     pub fn from_payload(header: FrameHeader, payload: Bytes) -> Self {
-        Frame { encode_extensions: false, header, payload }
+        Frame { encode_extensions: false, join: false, header, payload }
     }
 
     /// Write a frame out to a buffer

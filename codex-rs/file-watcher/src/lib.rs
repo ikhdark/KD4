@@ -35,6 +35,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio::time::sleep;
 use tokio::time::sleep_until;
+use tracing::info;
 use tracing::warn;
 
 const RAW_EVENT_BUFFER_CAPACITY: usize = 1024;
@@ -211,6 +212,9 @@ impl WatchSender {
             if !insert_changed_path(&mut changed_paths, path.clone()) {
                 changed_paths.clear();
                 drop(changed_paths);
+                // Distinct from backend or ingress loss: this subscriber's own
+                // undrained path buffer could not retain an admitted change.
+                info!("file watcher subscriber path buffer overflowed; that subscriber must rescan");
                 self.mark_rescan_required();
                 return;
             }
@@ -670,6 +674,7 @@ impl FileWatcher {
         let raw_ingress = Arc::new(RawEventIngress {
             admission: Arc::clone(&state.admission),
             overflow: AtomicBool::new(false),
+            overflow_causes: std::array::from_fn(|_| AtomicUsize::new(0)),
             wake: Notify::new(),
             reserved_bytes: AtomicUsize::new(0),
         });
@@ -1429,6 +1434,46 @@ impl FileWatcher {
             })
     }
 
+    /// Whether this watcher's own bookkeeping shows every native watch the
+    /// subscriber relies on installed right now: no pending namespace, no
+    /// outstanding rebuild and no degraded path overlapping its coverage. This
+    /// is deliberately conservative and blocks on the watcher locks, so an
+    /// in-flight reconciliation pass finishes before the answer is read.
+    fn subscriber_coverage_live(&self, subscriber_id: SubscriberId) -> bool {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.terminal {
+            return false;
+        }
+        let Some(subscriber) = state.subscribers.get(&subscriber_id) else {
+            return false;
+        };
+        if state
+            .pending_requests
+            .iter()
+            .any(|(id, _)| *id == subscriber_id)
+        {
+            return false;
+        }
+        // An inert watcher has no native coverage to vouch for.
+        let Some(inner) = self.inner.as_ref() else {
+            return false;
+        };
+        let guard = inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !guard.needs_rebuild
+            && guard.raw_tx.upgrade().is_some_and(|tx| !tx.is_closed())
+            && !subscriber.watched_paths.values().any(|watch| {
+                guard
+                    .degraded_paths
+                    .iter()
+                    .any(|path| path_namespaces_overlap(path, &watch.actual.path))
+            })
+    }
+
     fn watch_backend(
         guard: &mut FileWatcherInner,
         path: &Path,
@@ -1724,6 +1769,21 @@ impl FileWatcher {
                     _ = raw_ingress.wake.notified() => false,
                 };
                 let overflow = raw_ingress.overflow.swap(false, Ordering::AcqRel);
+                if overflow {
+                    // Attribution only: the rescan below is the same for every
+                    // cause. A mark racing this drain can leave a later pass
+                    // with nothing new to report; its cause was counted here.
+                    let causes = raw_ingress.take_overflow_causes();
+                    if causes.iter().any(|count| *count != 0) {
+                        info!(
+                            backend_rescan = causes[RawOverflowCause::BackendRescan as usize],
+                            ingress_event_paths = causes[RawOverflowCause::IngressEventPaths as usize],
+                            ingress_queued_bytes = causes[RawOverflowCause::IngressQueuedBytes as usize],
+                            ingress_channel_full = causes[RawOverflowCause::IngressChannelFull as usize],
+                            "file watcher lost exact changes; every subscriber must rescan"
+                        );
+                    }
+                }
                 if overflow || !raw_events.is_empty() {
                     let inner = inner.as_ref().and_then(std::sync::Weak::upgrade);
                     Self::reconcile_changes(
@@ -2358,8 +2418,31 @@ impl RawEventAdmission {
 struct RawEventIngress {
     admission: Arc<RawEventAdmission>,
     overflow: AtomicBool,
+    /// Attribution only, indexed by [`RawOverflowCause`]. Every cause sets the
+    /// same `overflow` marker and forces the same rescan.
+    overflow_causes: [AtomicUsize; RawOverflowCause::COUNT],
     wake: Notify,
     reserved_bytes: AtomicUsize,
+}
+
+/// Where exact changes were lost before reconciliation. A backend rescan is
+/// loss inside the native watcher, reported before any admission filtering
+/// here, so harness filters and budgets cannot prevent it. The other causes
+/// are this ingress refusing an event the backend did deliver.
+#[derive(Clone, Copy)]
+enum RawOverflowCause {
+    /// The native backend dropped changes without naming their paths.
+    BackendRescan,
+    /// One admitted event named more paths than a subscriber can retain.
+    IngressEventPaths,
+    /// Queued and in-flight raw paths exhausted `RAW_EVENT_BYTE_BUDGET`.
+    IngressQueuedBytes,
+    /// The bounded raw event channel was full.
+    IngressChannelFull,
+}
+
+impl RawOverflowCause {
+    const COUNT: usize = 4;
 }
 
 struct QueuedRawEvent {
@@ -2379,9 +2462,17 @@ impl Drop for RawEventCharge {
 }
 
 impl RawEventIngress {
-    fn mark_overflow(&self) {
+    fn mark_overflow(&self, cause: RawOverflowCause) {
+        // Count before publishing the marker, so the pass that consumes the
+        // marker can attribute it. Relaxed: these never gate the rescan.
+        self.overflow_causes[cause as usize].fetch_add(1, Ordering::Relaxed);
         self.overflow.store(true, Ordering::Release);
         self.wake.notify_one();
+    }
+
+    /// Causes recorded since the previous drain, indexed by [`RawOverflowCause`].
+    fn take_overflow_causes(&self) -> [usize; RawOverflowCause::COUNT] {
+        std::array::from_fn(|cause| self.overflow_causes[cause].swap(0, Ordering::Relaxed))
     }
 
     fn enqueue(self: &Arc<Self>, raw_tx: &mpsc::Sender<QueuedRawEvent>, event: notify::Result<Event>) {
@@ -2390,7 +2481,7 @@ impl RawEventIngress {
                 // For example, Windows ReadDirectoryChangesW overflow
                 // discards changes without identifying their paths.
                 if event.need_rescan() {
-                    self.mark_overflow();
+                    self.mark_overflow(RawOverflowCause::BackendRescan);
                     return;
                 }
                 if !is_mutating_event(event) || !self.admission.allows(&event.paths) {
@@ -2401,7 +2492,7 @@ impl RawEventIngress {
             Err(err) => &err.paths,
         };
         if paths.len() > SUBSCRIBER_PATH_BUFFER_CAPACITY {
-            self.mark_overflow();
+            self.mark_overflow(RawOverflowCause::IngressEventPaths);
             return;
         }
         let bytes = paths.iter().fold(RAW_EVENT_PATH_OVERHEAD, |bytes, path| {
@@ -2417,7 +2508,7 @@ impl RawEventIngress {
             })
             .is_err()
         {
-            self.mark_overflow();
+            self.mark_overflow(RawOverflowCause::IngressQueuedBytes);
             return;
         }
         let charge = RawEventCharge {
@@ -2427,7 +2518,7 @@ impl RawEventIngress {
         if let Err(mpsc::error::TrySendError::Full(_)) =
             raw_tx.try_send(QueuedRawEvent { event, charge })
         {
-            self.mark_overflow();
+            self.mark_overflow(RawOverflowCause::IngressChannelFull);
         }
     }
 }

@@ -29,6 +29,17 @@ pub enum ImageProcessingError {
     InvalidDataUrl { reason: String },
     #[error("image resize limits must have a nonzero dimension and patch budget")]
     InvalidResizeLimits,
+    #[error(
+        "image region {width}x{height} at ({x}, {y}) is empty or outside the {source_width}x{source_height} source image"
+    )]
+    InvalidRegion {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        source_width: u32,
+        source_height: u32,
+    },
     #[error("image {representation} is too large ({size} bytes; max {max} bytes)")]
     ImageTooLarge {
         representation: &'static str,

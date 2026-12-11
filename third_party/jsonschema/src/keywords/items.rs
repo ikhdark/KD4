@@ -566,6 +566,10 @@ impl<T: ItemType, F: Json> Validate<F> for ItemsTypeValidator<T, F> {
             return;
         };
         for (idx, item) in array.elements().enumerate() {
+            // The type check is a leaf, so no subschema node stops a bounded run here.
+            if ctx.collection_stopped(errors) {
+                return;
+            }
             if !T::matches::<F>(&item) {
                 let start = errors.len();
                 self.type_validator.collect_errors(

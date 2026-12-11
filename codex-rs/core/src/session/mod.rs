@@ -349,6 +349,52 @@ pub(crate) fn active_turn_has_other_id(active: &crate::state::ActiveTurn, turn_i
         .is_some_and(|active_id| active_id != turn_id)
 }
 
+pub(crate) enum PendingApproval {
+    Command {
+        offered_decisions: Vec<ReviewDecision>,
+        sender: oneshot::Sender<ReviewDecision>,
+    },
+    Patch(oneshot::Sender<ReviewDecision>),
+}
+
+impl PendingApproval {
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            Self::Command { sender, .. } | Self::Patch(sender) => sender.is_closed(),
+        }
+    }
+
+    fn admit_decision(
+        self,
+        approval_id: &str,
+        decision: ReviewDecision,
+    ) -> (oneshot::Sender<ReviewDecision>, ReviewDecision) {
+        match self {
+            Self::Command {
+                offered_decisions,
+                sender,
+            } => {
+                // Denials and cancellations need no offer. All grants and policy
+                // changes must match the complete offered decision, including its payload.
+                let decision = if matches!(decision, ReviewDecision::Denied | ReviewDecision::Abort)
+                    || offered_decisions.contains(&decision)
+                {
+                    decision
+                } else {
+                    warn!(
+                        approval_id,
+                        decision = decision.to_opaque_string(),
+                        "denying unoffered command approval decision"
+                    );
+                    ReviewDecision::Denied
+                };
+                (sender, decision)
+            }
+            Self::Patch(sender) => (sender, decision),
+        }
+    }
+}
+
 fn interactive_approval_owner(
     active: Option<&crate::state::ActiveTurn>,
     turn_id: &str,
@@ -1271,6 +1317,13 @@ impl Codex {
             .inspect_err(|_| { self.tx_sub.close(); })
             .map_err(|_| CodexErr::InternalAgentDied)?;
         Ok(event)
+    }
+
+    /// The event queue's reason for closing this stream after a required
+    /// event could not be delivered; `None` for shutdown or consumer close.
+    pub(crate) fn delivery_incomplete_reason(&self) -> Option<&'static str> {
+        codex_mcp::event_queue::delivery_incomplete(&self.session.tx_event)
+            .map(codex_mcp::event_queue::DeliveryIncomplete::as_str)
     }
 
     pub async fn steer_input(
@@ -2336,7 +2389,8 @@ impl Session {
         // installing it, so legacy images are processed once for this resume or fork and
         // will be processed again if the rollout is reconstructed in a future session.
         // This meets image resizing requirements without modifying persisted rollouts.
-        prepare_response_items(&mut history);
+        // Those cold decodes run on the bounded blocking stage, not on this task.
+        let history = crate::image_preparation::prepare_response_items_async(history).await;
         self.services
             .plan_store
             .restore_reconstructed(plan, plan_lineage)
@@ -4081,31 +4135,6 @@ impl Session {
         //  command-level approvals use `call_id`.
         // `approval_id` is only present for subcommand callbacks (execve intercept)
         let effective_approval_id = approval_id.clone().unwrap_or_else(|| call_id.clone());
-        // Add the tx_approve callback to the map before sending the request.
-        let cleanup = CancellationToken::new();
-        let _cleanup_on_drop = cleanup.clone().drop_guard();
-        let (tx_approve, rx_approve) = oneshot::channel();
-        let (owner, turn_state, prev_entry) = {
-            let active = self.active_turn.lock().await;
-            let Some(owner) = interactive_approval_owner(active.as_ref(), &turn_context.sub_id) else {
-                return ReviewDecision::Abort;
-            };
-            let at = active.as_ref().expect("approval owner requires an active turn");
-            let mut ts = at.turn_state.lock().await;
-            let previous = ts.insert_pending_approval(effective_approval_id.clone(), tx_approve);
-            (owner, Arc::clone(&at.turn_state), previous)
-        };
-        let key = effective_approval_id.clone();
-        self.terminal_tasks.spawn(async move {
-            cleanup.cancelled().await;
-            // A stale requester must preserve a replacement with a live receiver.
-            turn_state.lock().await.remove_closed_pending_approval(&key);
-        });
-        if prev_entry.is_some() {
-            warn!("Overwriting existing pending approval for call_id: {effective_approval_id}");
-        }
-        drop(prev_entry);
-
         let proposed_network_policy_amendments = network_approval_context.as_ref().map(|context| {
             vec![
                 NetworkPolicyAmendment {
@@ -4131,7 +4160,7 @@ impl Session {
         let cwd = cwd_uri
             .to_abs_path()
             .unwrap_or_else(|_| turn_context.cwd().clone());
-        let event = EventMsg::ExecApprovalRequest(ExecApprovalRequestEvent {
+        let event = ExecApprovalRequestEvent {
             call_id,
             approval_id,
             turn_id: turn_context.sub_id.clone(),
@@ -4147,11 +4176,40 @@ impl Session {
             additional_permissions,
             available_decisions: Some(available_decisions),
             parsed_cmd,
+        };
+        // Add the tx_approve callback to the map before sending the request.
+        let cleanup = CancellationToken::new();
+        let _cleanup_on_drop = cleanup.clone().drop_guard();
+        let (tx_approve, rx_approve) = oneshot::channel();
+        let (owner, turn_state, prev_entry) = {
+            let active = self.active_turn.lock().await;
+            let Some(owner) = interactive_approval_owner(active.as_ref(), &turn_context.sub_id) else {
+                return ReviewDecision::Abort;
+            };
+            let at = active.as_ref().expect("approval owner requires an active turn");
+            let mut ts = at.turn_state.lock().await;
+            let pending = PendingApproval::Command {
+                offered_decisions: event.effective_available_decisions(),
+                sender: tx_approve,
+            };
+            let previous = ts.insert_pending_approval(effective_approval_id.clone(), pending);
+            (owner, Arc::clone(&at.turn_state), previous)
+        };
+        let key = effective_approval_id.clone();
+        self.terminal_tasks.spawn(async move {
+            cleanup.cancelled().await;
+            // A stale requester must preserve a replacement with a live receiver.
+            turn_state.lock().await.remove_closed_pending_approval(&key);
         });
+        if prev_entry.is_some() {
+            warn!("Overwriting existing pending approval for call_id: {effective_approval_id}");
+        }
+        drop(prev_entry);
+
         tokio::select! {
             biased;
             _ = owner.cancelled() => return ReviewDecision::Abort,
-            () = self.send_event(turn_context, event) => {}
+            () = self.send_event(turn_context, EventMsg::ExecApprovalRequest(event)) => {}
         }
         let _interactive_wait_guard = turn_context
             .turn_timing_state
@@ -4188,7 +4246,8 @@ impl Session {
             };
             let at = active.as_ref().expect("approval owner requires an active turn");
             let mut ts = at.turn_state.lock().await;
-            let previous = ts.insert_pending_approval(approval_id.clone(), tx_approve);
+            let previous =
+                ts.insert_pending_approval(approval_id.clone(), PendingApproval::Patch(tx_approve));
             (owner, Arc::clone(&at.turn_state), previous)
         };
         let key = approval_id.clone();
@@ -4876,7 +4935,8 @@ impl Session {
             }
         };
         match entry {
-            Some(tx_approve) => {
+            Some(pending) => {
+                let (tx_approve, decision) = pending.admit_decision(approval_id, decision);
                 if tx_approve.send(decision).is_err() {
                     warn!(approval_id, "approval arrived after its receiver closed");
                 }
@@ -4895,15 +4955,20 @@ impl Session {
         &self,
         approval_id: &str,
         expected_turn_id: Option<&str>,
-    ) -> Option<(String, tokio::sync::oneshot::Sender<ReviewDecision>)> {
+        matches_approval: impl FnOnce(&PendingApproval) -> bool,
+    ) -> Option<(String, PendingApproval)> {
         let mut active = self.active_turn.lock().await;
         let active = active.as_mut()?;
         let turn_id = active.terminal.as_ref()?.turn_id().to_owned();
         if expected_turn_id.is_some_and(|expected| expected != turn_id) {
             return None;
         }
-        let sender = active.turn_state.lock().await.remove_pending_approval(approval_id)?;
-        (!sender.is_closed()).then_some((turn_id, sender))
+        let pending = active
+            .turn_state
+            .lock()
+            .await
+            .remove_pending_approval_if(approval_id, matches_approval)?;
+        (!pending.is_closed()).then_some((turn_id, pending))
     }
 
     /// Records conversation items: append to history, persist to rollout, and
@@ -4989,62 +5054,94 @@ impl Session {
         input: Vec<UserInput>,
     ) -> std::io::Result<ResponseItem> {
         use codex_utils_image::MAX_PROMPT_IMAGE_SOURCE_BYTES;
-        let mut images = std::collections::VecDeque::new();
+        // Local images overlap their read and base64 conversion only while the
+        // sources in flight together fit the single-file limit, so the raw
+        // snapshots alive at once stay within what one maximum-size image
+        // already needs. Each source is charged at its observed size before it
+        // is read and until its conversion returns.
+        const LOCAL_IMAGE_ACQUISITION_WINDOW: usize = 4;
+        const SOURCE_BUDGET_UNIT_BYTES: u64 = 1024;
+        let source_budget_units =
+            (MAX_PROMPT_IMAGE_SOURCE_BYTES as u64).div_ceil(SOURCE_BUDGET_UNIT_BYTES) as u32;
+        let source_budget = tokio::sync::Semaphore::new(source_budget_units as usize);
+        let mut acquisitions = Vec::new();
         let mut image_index = 0;
         for item in &input {
             if matches!(item, UserInput::Image { .. } | UserInput::LocalImage { .. }) {
                 image_index += 1;
             }
             if let UserInput::LocalImage { path, detail } = item {
-                let acquired = async {
-                    let absolute = codex_utils_absolute_path::AbsolutePathBuf::try_from(
-                        std::path::absolute(path)?,
-                    )
-                    .map_err(std::io::Error::other)?;
-                    let uri = codex_utils_path_uri::PathUri::from(absolute);
-                    let fs = codex_exec_server::LOCAL_FS.as_ref();
-                    let metadata = fs.get_metadata(&uri, None).await?;
-                    if !metadata.is_file || metadata.size > MAX_PROMPT_IMAGE_SOURCE_BYTES as u64 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "image source must be a regular file no larger than 64 MiB",
-                        ));
+                let source_budget = &source_budget;
+                acquisitions.push(async move {
+                    let acquired = async {
+                        let absolute = codex_utils_absolute_path::AbsolutePathBuf::try_from(
+                            std::path::absolute(path)?,
+                        )
+                        .map_err(std::io::Error::other)?;
+                        let uri = codex_utils_path_uri::PathUri::from(absolute);
+                        let fs = codex_exec_server::LOCAL_FS.as_ref();
+                        let metadata = fs.get_metadata(&uri, None).await?;
+                        if !metadata.is_file || metadata.size > MAX_PROMPT_IMAGE_SOURCE_BYTES as u64 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "image source must be a regular file no larger than 64 MiB",
+                            ));
+                        }
+                        let units = u32::try_from(metadata.size.div_ceil(SOURCE_BUDGET_UNIT_BYTES))
+                            .unwrap_or(source_budget_units)
+                            .clamp(1, source_budget_units);
+                        let charge = source_budget
+                            .acquire_many(units)
+                            .await
+                            .map_err(std::io::Error::other)?;
+                        let bytes = fs
+                            .read_file_bounded(&uri, MAX_PROMPT_IMAGE_SOURCE_BYTES, None)
+                            .await?
+                            .ok_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "image source changed or exceeded its size limit",
+                                )
+                            })?;
+                        Ok((bytes, charge))
                     }
-                    fs.read_file_bounded(&uri, MAX_PROMPT_IMAGE_SOURCE_BYTES, None)
-                        .await?
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "image source changed or exceeded its size limit",
-                            )
-                        })
-                }
-                .await;
-                let acquired = acquired.map_err(|error| std::io::Error::new(error.kind(),
-                    format!("Required image attachment {image_index} at {} could not be read: {error}", path.display())))?;
-                let path = path.clone();
-                let detail = detail.unwrap_or(codex_protocol::models::DEFAULT_IMAGE_DETAIL);
-                let content = tokio::task::spawn_blocking(move || {
-                    codex_protocol::models::local_image_content_items_from_acquired_bytes(
-                        &path,
-                        Ok(acquired),
-                        image_index,
-                        detail,
-                        LocalImagePreparation::Defer,
-                    )
-                })
-                .await
-                .map_err(std::io::Error::other)?;
-                images.push_back(content);
+                    .await;
+                    let (acquired, charge) = acquired.map_err(|error| std::io::Error::new(error.kind(),
+                        format!("Required image attachment {image_index} at {} could not be read: {error}", path.display())))?;
+                    let path = path.clone();
+                    let detail = detail.unwrap_or(codex_protocol::models::DEFAULT_IMAGE_DETAIL);
+                    let content = tokio::task::spawn_blocking(move || {
+                        codex_protocol::models::local_image_content_items_from_acquired_bytes(
+                            &path,
+                            Ok(acquired),
+                            image_index,
+                            detail,
+                            LocalImagePreparation::Defer,
+                        )
+                    })
+                    .await
+                    .map_err(std::io::Error::other)?;
+                    drop(charge);
+                    Ok::<_, std::io::Error>(content)
+                });
             }
         }
-        let mut response_item = if images.is_empty() {
+        // Results are taken in input order, so the first image that fails in
+        // that order still decides the error, as when they were read one by one.
+        let mut images = std::collections::VecDeque::new();
+        {
+            let mut acquired =
+                futures::stream::iter(acquisitions).buffered(LOCAL_IMAGE_ACQUISITION_WINDOW);
+            while let Some(content) = acquired.next().await {
+                images.push_back(content?);
+            }
+        }
+        let response_item = if images.is_empty() {
             ResponseItem::from(ResponseInputItem::from_user_input(
                 input,
                 LocalImagePreparation::Defer,
             ))
         } else {
-        // Only one raw file snapshot coexists with its base64 conversion.
         // Keep the original source/detail labels while assembling pure content.
         ResponseItem::from(
             ResponseInputItem::from_user_input_with_local_image_content(
@@ -5065,8 +5162,8 @@ impl Session {
             ),
         )
         };
-        crate::image_preparation::prepare_required_user_images(&mut response_item)?;
-        Ok(response_item)
+        // A cold decode runs on the bounded blocking stage, not on this task.
+        crate::image_preparation::prepare_required_user_images_async(response_item).await
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(item_count = items.len()))]

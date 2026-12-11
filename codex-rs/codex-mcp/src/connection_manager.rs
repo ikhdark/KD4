@@ -1925,6 +1925,10 @@ impl McpConnectionManager {
                 return Err(anyhow!("MCP tool contract for `{server}/{tool}` changed since authorization; no call was sent. Refresh discovery before retrying"));
             }
         }
+        // The two contracts are independent, so the output one compiles while
+        // the input one is awaited and the arguments are checked. It is cached
+        // per catalog either way; nothing is dispatched before the input check.
+        catalog.prepare_output_validator(tool, contract.tool.output_schema.as_ref());
         let input_validator = catalog
             .input_validator(tool, &contract.tool.input_schema)
             .await

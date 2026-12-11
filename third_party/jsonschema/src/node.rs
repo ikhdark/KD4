@@ -898,9 +898,15 @@ impl<F: Json> Validate<F> for SchemaNode<F> {
         ctx: &mut ValidationContext,
         errors: &mut Vec<ValidationError<'i>>,
     ) {
+        // Collection reaches every subschema through here, so this is where a bounded run stops.
+        // A list reports stopped only once it holds errors (or after the returned list is
+        // full and later output is discarded), so an empty list still means a valid subschema.
         match &self.inner.validators {
             NodeValidators::Keyword(kvs) => {
                 for (entry, metadata) in kvs.validators.as_slice().iter().zip(&kvs.metadata) {
+                    if ctx.collection_stopped(errors) {
+                        return;
+                    }
                     if entry.is_leaf && entry.validator.is_valid(instance, ctx) {
                         continue;
                     }
@@ -917,6 +923,9 @@ impl<F: Json> Validate<F> for SchemaNode<F> {
             NodeValidators::Boolean {
                 validator: Some(v), ..
             } => {
+                if ctx.collection_stopped(errors) {
+                    return;
+                }
                 let start = errors.len();
                 v.collect_errors(instance, location, tracker, ctx, errors);
                 stamp_absolute_location(&mut errors[start..], self.absolute_path.as_ref());
@@ -926,6 +935,9 @@ impl<F: Json> Validate<F> for SchemaNode<F> {
             } => {}
             NodeValidators::Array { validators } => {
                 for entry in validators {
+                    if ctx.collection_stopped(errors) {
+                        return;
+                    }
                     let start = errors.len();
                     entry
                         .validator

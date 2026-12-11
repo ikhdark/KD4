@@ -10,7 +10,7 @@ For an independent review, give the agent the exact change or revision, review q
 
 Consolidate equivalent work before spawning. Combine complementary questions requiring the same inspection, with separate answers and evidence. Keep different snapshots, owners or independent proofs separate. Make the scope, revision and required evidence explicit.
 
-For broad audits, reconcile relevant prior audits/fixes with current source. Use ordinary workers for discovery; do not repeat completed discovery or impose finding quotas. Reserve benchmark resources through the designated harness, separately from parallel investigation.
+For broad audits, reconcile relevant prior audits/fixes with current source. Use ordinary workers for discovery; do not repeat completed discovery or impose finding quotas. When an A/B benchmark is required, coordinate shared build and run resources separately from parallel investigation.
 
 # Integration and continuation
 

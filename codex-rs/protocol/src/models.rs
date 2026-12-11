@@ -1696,6 +1696,7 @@ pub fn local_image_content_items_with_label_number(
             | ImageProcessingError::Encode { .. }
             | ImageProcessingError::InvalidDataUrl { .. }
             | ImageProcessingError::InvalidResizeLimits
+            | ImageProcessingError::InvalidRegion { .. }
             | ImageProcessingError::ImageTooLarge { .. } => {
                 vec![local_image_error_placeholder(path, &err)]
             }
@@ -1719,7 +1720,7 @@ pub enum LocalImagePreparation {
 }
 
 /// Formats an acquired snapshot without reopening the path. Shared by sync
-/// conversion and the session's sequential, cancellable acquisition owner.
+/// conversion and the session's bounded, cancellable acquisition owner.
 pub fn local_image_content_items_from_acquired_bytes(
     path: &Path,
     bytes: std::io::Result<Vec<u8>>,

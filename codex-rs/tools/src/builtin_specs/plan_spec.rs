@@ -148,7 +148,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ("criterion_id".into(), JsonSchema::string(None)),
     ]), Some(vec!["assignment_id".into(), "attempt_id".into(), "criterion_id".into()]), Some(false.into()));
     let inventory = JsonSchema {
-        description: Some("Register exact required IDs from an established inventory or record evidence-backed dispositions for individual IDs. Blocked, unverified and not_applicable remain unresolved; neither checklist completion nor a reclassification can remove an inventory obligation. A no_defect result requires actual completed examination of that in-scope item.".into()),
+        description: Some("Register exact required IDs from an established inventory or record evidence-backed dispositions for individual IDs. Blocked, unverified and not_applicable remain unresolved; neither checklist completion nor a reclassification can remove an inventory obligation. Ordinary rows use the evidence or rationale from the completed work without a native receipt; a no_defect result requires actual completed examination of that in-scope item. Rows explicitly bound to validation_argv or worker_evidence close only as verified with the matching proof.".into()),
         any_of: Some(vec![
             required_value("required", nonempty_array()),
             required_value("dispositions", nonempty_array()),

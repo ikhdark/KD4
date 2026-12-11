@@ -33,10 +33,10 @@ use tokio::sync::oneshot;
 
 use crate::agent::control::AgentExecutionGuard;
 use crate::session::InFlightTurnInput;
+use crate::session::PendingApproval;
 use crate::session::TurnInputQueue;
 use crate::session::turn_context::TurnContext;
 use crate::tasks::SessionTask;
-use codex_protocol::protocol::ReviewDecision;
 
 pub(crate) type ElicitationReply = Result<ElicitationResponse, ElicitationReplyFailure>;
 
@@ -545,7 +545,7 @@ pub(crate) struct PendingUserInput {
 /// Mutable state for a single turn.
 #[derive(Default)]
 pub(crate) struct TurnState {
-    pending_approvals: HashMap<String, oneshot::Sender<ReviewDecision>>,
+    pending_approvals: HashMap<String, PendingApproval>,
     pending_request_permissions: HashMap<String, PendingRequestPermissions>,
     pending_user_input: HashMap<String, PendingUserInput>,
     user_input_request_counts: HashMap<String, usize>,
@@ -572,23 +572,31 @@ impl TurnState {
     pub(crate) fn insert_pending_approval(
         &mut self,
         key: String,
-        tx: oneshot::Sender<ReviewDecision>,
-    ) -> Option<oneshot::Sender<ReviewDecision>> {
-        self.pending_approvals.insert(key, tx)
+        approval: PendingApproval,
+    ) -> Option<PendingApproval> {
+        self.pending_approvals.insert(key, approval)
     }
 
-    pub(crate) fn remove_pending_approval(
+    pub(crate) fn remove_pending_approval(&mut self, key: &str) -> Option<PendingApproval> {
+        self.pending_approvals.remove(key)
+    }
+
+    pub(crate) fn remove_pending_approval_if(
         &mut self,
         key: &str,
-    ) -> Option<oneshot::Sender<ReviewDecision>> {
-        self.pending_approvals.remove(key)
+        predicate: impl FnOnce(&PendingApproval) -> bool,
+    ) -> Option<PendingApproval> {
+        if !self.pending_approvals.get(key).is_some_and(predicate) {
+            return None;
+        }
+        self.remove_pending_approval(key)
     }
 
     pub(crate) fn remove_closed_pending_approval(&mut self, key: &str) {
         if self
             .pending_approvals
             .get(key)
-            .is_some_and(oneshot::Sender::is_closed)
+            .is_some_and(PendingApproval::is_closed)
         {
             self.pending_approvals.remove(key);
         }

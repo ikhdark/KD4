@@ -507,6 +507,26 @@ pub(super) fn stabilize_pending_turn_plan<'a>(
                 ));
             }
 
+            // A worker's request is held at dispatch until its environment is ready,
+            // so wait for that same startup before the step is captured. A worker
+            // given another working directory starts its own environment, and a
+            // step captured while that was starting advertised a tool list without
+            // the environment's tools; its second request then rewrote the list
+            // that precedes the conversation. A failed or cancelled start is
+            // reported by the existing paths below.
+            if turn_context.session_source.is_non_root_agent() {
+                let environments = sess.services.turn_environments.snapshot().await;
+                if environments.starting().is_some() {
+                    let _ = time_planning_step("environment_readiness", || {
+                        crate::tools::handlers::wait_for_tool_environment(
+                            &environments,
+                            cancellation_token,
+                        )
+                    })
+                    .await;
+                }
+            }
+
             let planning_generation = sess.services.planning_generation();
             if cancellation_token.is_cancelled() {
                 return Err(CodexErr::TurnAborted);
