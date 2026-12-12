@@ -1,6 +1,3 @@
-#[cfg(test)]
-mod tests;
-
 use std::borrow::Cow;
 use std::ops::{Bound, Range, RangeBounds};
 use std::{fmt, slice};

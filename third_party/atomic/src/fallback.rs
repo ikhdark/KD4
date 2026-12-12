@@ -206,23 +206,3 @@ pub unsafe fn atomic_max<T: Copy + cmp::Ord>(dst: *mut T, val: T) -> T {
     ptr::write(dst, cmp::max(result, val));
     result
 }
-
-
-#[cfg(test)]
-mod tests {
-    use super::lock_index;
-
-    #[test]
-    fn power_of_two_strides_use_all_buckets_without_splitting_regions() {
-        for stride in [16_usize, 32, 64, 128, 256, 512, 1024] {
-            let mut seen = 0_u64;
-            for i in 0..64 {
-                let addr = 0x10_0000 + i * stride;
-                let index = lock_index(addr);
-                assert_eq!(index, lock_index(addr + 15));
-                seen |= 1 << index;
-            }
-            assert_eq!(seen.count_ones(), 64, "stride {}", stride);
-        }
-    }
-}

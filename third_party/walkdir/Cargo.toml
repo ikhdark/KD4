@@ -45,6 +45,7 @@ repository = "BurntSushi/walkdir"
 repository = "BurntSushi/walkdir"
 
 [lib]
+doctest = false
 name = "walkdir"
 path = "src/lib.rs"
 

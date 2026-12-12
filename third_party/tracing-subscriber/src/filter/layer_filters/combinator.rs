@@ -21,8 +21,10 @@ pub struct And<A, B, S> {
     _s: PhantomData<fn(S)>,
 }
 
-/// Combines two [`Filter`]s so that spans and events are enabled if *either* filter
-/// returns `true`.
+/// Combines two [`Filter`]s with OR at each filtering stage.
+/// For events, different branches may pass metadata and field checks.
+/// If one complete rule must pass both, evaluate those conditions together
+/// in a single filter rather than combining independent stages.
 ///
 /// This type is typically returned by the [`FilterExt::or`] method. See that
 /// method's documentation for details.
@@ -207,8 +209,10 @@ where
     A: Filter<S>,
     B: Filter<S>,
 {
-    /// Combines two [`Filter`]s so that spans and events are enabled if *either* filter
-    /// returns `true`.
+    /// Combines two [`Filter`]s with OR at each filtering stage.
+    /// For events, different branches may pass metadata and field checks.
+    /// If one complete rule must pass both, evaluate those conditions together
+    /// in a single filter rather than combining independent stages.
     ///
     /// # Examples
     ///

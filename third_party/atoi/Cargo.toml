@@ -27,6 +27,9 @@ resolver = "2"
 [[bench]]
 name = "benches"
 harness = false
+[lib]
+doctest = false
+
 [dependencies.num-traits]
 version = "0.2.14"
 default-features = false

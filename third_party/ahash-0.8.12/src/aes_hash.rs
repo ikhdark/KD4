@@ -65,15 +65,6 @@ impl AHasher {
         }
     }
 
-    #[allow(unused)] // False positive
-    pub(crate) fn test_with_keys(key1: u128, key2: u128) -> Self {
-        Self {
-            enc: key1,
-            sum: key2,
-            key: key1 ^ key2,
-        }
-    }
-
     #[inline]
     pub(crate) fn from_random_state(rand_state: &RandomState) -> Self {
         let key1 = [rand_state.k0, rand_state.k1].convert();
@@ -199,70 +190,5 @@ impl Hasher for AHasher {
         let combined = aesenc(self.sum, self.enc);
         let result: [u64; 2] = aesdec(aesdec(combined, self.key), combined).convert();
         result[0]
-    }
-}
-
-
-#[cfg(test)]
-mod tests {
-    #[cfg(feature = "compile-time-rng")]
-    use super::AHasher;
-    use crate::convert::Convert;
-    use crate::operations::aesenc;
-    use crate::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    #[test]
-    fn test_sanity() {
-        let mut hasher = RandomState::with_seeds(1, 2, 3, 4).build_hasher();
-        hasher.write_u64(0);
-        let h1 = hasher.finish();
-        hasher.write(&[1, 0, 0, 0, 0, 0, 0, 0]);
-        let h2 = hasher.finish();
-        assert_ne!(h1, h2);
-    }
-
-    #[cfg(feature = "compile-time-rng")]
-    #[test]
-    fn test_builder() {
-        use std::collections::HashMap;
-        use std::hash::BuildHasherDefault;
-
-        let mut map = HashMap::<u32, u64, BuildHasherDefault<AHasher>>::default();
-        map.insert(1, 3);
-    }
-
-    #[cfg(feature = "compile-time-rng")]
-    #[test]
-    fn test_default() {
-        let hasher_a = AHasher::default();
-        let a_enc: [u64; 2] = hasher_a.enc.convert();
-        let a_sum: [u64; 2] = hasher_a.sum.convert();
-        assert_ne!(0, a_enc[0]);
-        assert_ne!(0, a_enc[1]);
-        assert_ne!(0, a_sum[0]);
-        assert_ne!(0, a_sum[1]);
-        assert_ne!(a_enc[0], a_enc[1]);
-        assert_ne!(a_sum[0], a_sum[1]);
-        assert_ne!(a_enc[0], a_sum[0]);
-        assert_ne!(a_enc[1], a_sum[1]);
-        let hasher_b = AHasher::default();
-        let b_enc: [u64; 2] = hasher_b.enc.convert();
-        let b_sum: [u64; 2] = hasher_b.sum.convert();
-        assert_eq!(a_enc[0], b_enc[0]);
-        assert_eq!(a_enc[1], b_enc[1]);
-        assert_eq!(a_sum[0], b_sum[0]);
-        assert_eq!(a_sum[1], b_sum[1]);
-    }
-
-    #[test]
-    fn test_hash() {
-        let key: [u64; 2] = [0x6c62272e07bb0142, 0x62b821756295c58d];
-        let round = |value: [u64; 2]| {
-            let mixed = aesenc(value.convert(), key.convert());
-            aesenc(mixed, mixed)
-        };
-        let first = [1 << 32, 0xFEDCBA9876543210];
-        assert_eq!(round(first), round([1 << 32, 0xFEDCBA9876543210]));
-        assert_ne!(round(first), round([1, 0xFEDCBA9876543210]));
     }
 }

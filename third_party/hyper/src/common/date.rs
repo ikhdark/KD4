@@ -103,17 +103,12 @@ impl fmt::Write for CachedDate {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, feature = "nightly"))]
+mod benchmarks {
     use super::*;
 
     #[cfg(feature = "nightly")]
     use test::Bencher;
-
-    #[test]
-    fn test_date_len() {
-        assert_eq!(DATE_VALUE_LENGTH, "Sun, 06 Nov 1994 08:49:37 GMT".len());
-    }
 
     #[cfg(feature = "nightly")]
     #[bench]

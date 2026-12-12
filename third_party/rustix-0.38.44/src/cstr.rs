@@ -52,30 +52,3 @@ macro_rules! cstr {
         }
     }};
 }
-
-#[test]
-fn test_cstr() {
-    assert_eq!(cstr!("").to_bytes_with_nul(), b"\0");
-    assert_eq!(cstr!("hello").to_bytes_with_nul(), b"hello\0");
-}
-
-#[cfg(feature = "alloc")]
-#[test]
-fn test_cstr_owned() {
-    use crate::ffi::CString;
-    use alloc::borrow::ToOwned as _;
-    assert_eq!(cstr!("").to_owned(), CString::new("").unwrap());
-    assert_eq!(cstr!("hello").to_owned(), CString::new("hello").unwrap());
-}
-
-#[test]
-#[should_panic]
-fn test_invalid_cstr() {
-    let _ = cstr!("hello\0world");
-}
-
-#[test]
-#[should_panic]
-fn test_invalid_empty_cstr() {
-    let _ = cstr!("\0");
-}

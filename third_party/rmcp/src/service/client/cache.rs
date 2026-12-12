@@ -393,7 +393,8 @@ impl<R: ServiceRole> Peer<R> {
         cache_scope: Option<CacheScope>,
         generation: CacheGeneration,
     ) {
-        let now = Instant::now();
+        // Lock contention consumes the response's TTL; it must not extend it.
+        let received_at = Instant::now();
         let mut cache = self.response_cache.write().await;
         if !cache.config.enabled
             || generation.generation != cache.generation
@@ -410,7 +411,7 @@ impl<R: ServiceRole> Peer<R> {
             .map(Duration::from_millis)
             .unwrap_or(cache.config.default_ttl);
         let ttl = requested_ttl.min(cache.config.max_ttl);
-        let Some(expires_at) = now.checked_add(ttl).filter(|_| !ttl.is_zero()) else {
+        let Some(expires_at) = received_at.checked_add(ttl).filter(|_| !ttl.is_zero()) else {
             Self::retire_cached_response(&mut cache, &logical_key);
             return;
         };
@@ -424,10 +425,17 @@ impl<R: ServiceRole> Peer<R> {
             CacheScope::Private => Self::cache_key(&logical_key, CachePartition::Public),
         };
 
-        if !cache.config.serve_stale_on_error {
-            cache.entries.retain(|_, entry| entry.expires_at > now);
-        }
         cache.entries.remove(&opposite_key);
+        if !cache.config.serve_stale_on_error {
+            let now = Instant::now();
+            cache.entries.retain(|_, entry| entry.expires_at > now);
+            if expires_at <= now {
+                // Supersede the previous value, but don't evict a fresh
+                // unrelated key to admit an already expired response.
+                cache.entries.remove(&target_key);
+                return;
+            }
+        }
 
         if cache.config.max_entries > 0
             && !cache.entries.contains_key(&target_key)
@@ -446,25 +454,10 @@ impl<R: ServiceRole> Peer<R> {
             CachedPeerResponse {
                 value,
                 expires_at,
-                inserted_at: now,
+                inserted_at: received_at,
                 scope,
             },
         );
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn cache_response(
-        &self,
-        logical_key: String,
-        value: R::PeerResp,
-        ttl_ms: Option<u64>,
-        cache_scope: Option<CacheScope>,
-    ) {
-        let generation = self
-            .capture_response_cache_generation(Some(&logical_key))
-            .await;
-        self.cache_response_with_generation(logical_key, value, ttl_ms, cache_scope, generation)
-            .await;
     }
 
     /// Retires an authoritative rejection's exact key and revokes older

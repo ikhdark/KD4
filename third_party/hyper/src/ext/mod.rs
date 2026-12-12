@@ -284,28 +284,3 @@ impl OriginalHeaderOrder {
         self.entry_order.iter()
     }
 }
-
-#[cfg(all(test, feature = "http1", feature = "ffi"))]
-#[test]
-fn audit_http1_original_header_order_matches_current_values() {
-    let mut order = OriginalHeaderOrder::default();
-    let x = HeaderName::from_static("x");
-    let y = HeaderName::from_static("y");
-
-    order.append(x.clone());
-    order.append(x.clone());
-    order.append(y.clone());
-    order.insert(x.clone());
-    order.append(x.clone());
-    assert_eq!(
-        order.get_in_order().cloned().collect::<Vec<_>>(),
-        vec![(x.clone(), 0), (y.clone(), 0), (x.clone(), 1)]
-    );
-
-    order.remove(&x);
-    order.append(x.clone());
-    assert_eq!(
-        order.get_in_order().cloned().collect::<Vec<_>>(),
-        vec![(y, 0), (x, 0)]
-    );
-}

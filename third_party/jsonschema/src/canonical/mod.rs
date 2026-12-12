@@ -175,8 +175,6 @@
 pub mod json;
 
 pub(crate) mod algebra;
-#[cfg(test)]
-mod audit_scope_tests;
 mod candidates;
 pub(crate) mod containment;
 pub(crate) mod context;

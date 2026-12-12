@@ -155,7 +155,7 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
         let retained = content.iter().filter_map(|item| {
             let mirror = item["type"] == "text"
                 && item["text"].as_str().is_some_and(|text| {
-                    serde_json::from_str::<Value>(text).is_ok_and(|value| value == *structured)
+                    codex_protocol::mcp::is_structured_content_mirror(text, structured)
                 });
             if !mirror { return Some(item.clone()); }
             if item.as_object().is_some_and(|item| item.len() == 2) { return None; }

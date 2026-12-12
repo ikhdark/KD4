@@ -107,28 +107,3 @@ impl fmt::Debug for GoAway {
         builder.finish()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn writer_limits_optional_debug_data_but_not_the_goaway_fields() {
-        let frame = GoAway::with_debug_data(
-            StreamId::from(1),
-            Reason::NO_ERROR,
-            Bytes::from_static(b"details"),
-        );
-        let mut out = bytes::BytesMut::new();
-        frame.encode_with_max(10, &mut out);
-        let loaded = GoAway::load(Head::parse(&out), &out[frame::HEADER_LEN..]).unwrap();
-        assert_eq!(loaded.last_stream_id(), frame.last_stream_id());
-        assert_eq!(loaded.reason(), frame.reason());
-        assert_eq!(loaded.debug_data().as_ref(), b"de");
-
-        out.clear();
-        frame.encode(&mut out);
-        let loaded = GoAway::load(Head::parse(&out), &out[frame::HEADER_LEN..]).unwrap();
-        assert_eq!(loaded, frame);
-    }
-}

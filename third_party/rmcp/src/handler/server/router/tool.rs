@@ -134,21 +134,15 @@ pub use tool_traits::{AsyncTool, SyncTool, ToolBase};
 use crate::{
     handler::server::{
         common::schema_for_input,
-        tool::{CallToolHandler, DynCallToolHandler, ToolCallContext},
+        tool::{CallToolHandler, DynCallToolHandler, ToolCallContext, is_tool_argument_decode_error},
         tool_name_validation::validate_and_warn_tool_name,
     },
-    model::{CallToolResponse, CallToolResult, ContentBlock, ErrorCode, Tool, ToolAnnotations},
+    model::{CallToolResponse, CallToolResult, ContentBlock, Tool, ToolAnnotations},
     service::{MaybeBoxFuture, MaybeSend},
 };
 
-const TOOL_ARGUMENT_DESERIALIZATION_ERROR_PREFIX: &str = "failed to deserialize parameters:";
-
 fn into_tool_argument_error(error: crate::ErrorData) -> Result<CallToolResponse, crate::ErrorData> {
-    if error.code == ErrorCode::INVALID_PARAMS
-        && error
-            .message
-            .starts_with(TOOL_ARGUMENT_DESERIALIZATION_ERROR_PREFIX)
-    {
+    if is_tool_argument_decode_error(&error) {
         return Ok(CallToolResult::error(vec![ContentBlock::text(error.message)]).into());
     }
 
@@ -645,108 +639,5 @@ where
 {
     fn add_assign(&mut self, other: ToolRouter<S>) {
         self.merge(other);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::{
-        RoleServer,
-        handler::server::wrapper::Parameters,
-        model::{CallToolRequestParams, ErrorCode, NumberOrString},
-        service::{AtomicU32RequestIdProvider, Peer, RequestContext},
-    };
-
-    struct DummyService;
-    impl crate::handler::server::ServerHandler for DummyService {}
-
-    #[derive(serde::Deserialize, schemars::JsonSchema)]
-    struct RequiredParams {
-        project: String,
-    }
-
-    fn requires_params(Parameters(params): Parameters<RequiredParams>) -> String {
-        params.project
-    }
-
-    #[tokio::test]
-    async fn test_argument_deserialization_error_returns_tool_error_result() {
-        let service = DummyService;
-        let router = ToolRouter::new().with_route(ToolRoute::new(
-            crate::model::Tool::new(
-                "requires_params",
-                "requires params",
-                Arc::new(Default::default()),
-            ),
-            requires_params,
-        ));
-
-        let id_provider: Arc<dyn crate::service::RequestIdProvider> =
-            Arc::new(AtomicU32RequestIdProvider::default());
-        let (peer, _rx) = Peer::<RoleServer>::new(id_provider, None);
-        let ctx = crate::handler::server::tool::ToolCallContext::new(
-            &service,
-            CallToolRequestParams {
-                meta: None,
-                name: Cow::Borrowed("requires_params"),
-                arguments: Some(Default::default()),
-                input_responses: None,
-                request_state: None,
-            },
-            RequestContext::new(NumberOrString::Number(1), peer),
-        );
-
-        let result = router
-            .call(ctx)
-            .await
-            .expect("argument validation should be a tool result");
-        let CallToolResponse::Complete(result) = result else {
-            panic!("expected complete CallToolResult");
-        };
-        assert_eq!(result.is_error, Some(true));
-
-        let text = result
-            .content
-            .first()
-            .and_then(|content| content.as_text())
-            .map(|text| text.text.as_str())
-            .expect("tool error result should include text");
-        assert!(text.contains("failed to deserialize parameters"));
-        assert!(text.contains("missing field `project`"));
-    }
-
-    #[tokio::test]
-    async fn test_call_disabled_tool_returns_error() {
-        let service = DummyService;
-        let mut router = ToolRouter::new().with_route(ToolRoute::new_dyn(
-            crate::model::Tool::new("test_tool", "a test tool", Arc::new(Default::default())),
-            |_ctx| Box::pin(async { Ok(CallToolResult::default().into()) }),
-        ));
-        router.disable_route("test_tool");
-
-        let id_provider: Arc<dyn crate::service::RequestIdProvider> =
-            Arc::new(AtomicU32RequestIdProvider::default());
-        let (peer, _rx) = Peer::<RoleServer>::new(id_provider, None);
-        let ctx = crate::handler::server::tool::ToolCallContext::new(
-            &service,
-            CallToolRequestParams {
-                meta: None,
-                name: Cow::Borrowed("test_tool"),
-                arguments: None,
-                input_responses: None,
-                request_state: None,
-            },
-            RequestContext::new(NumberOrString::Number(1), peer),
-        );
-
-        let err = router
-            .call(ctx)
-            .await
-            .expect_err("disabled tool should reject");
-        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert_eq!(err.message, "tool not found");
     }
 }

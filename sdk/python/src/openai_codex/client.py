@@ -1448,6 +1448,11 @@ class CodexClient:
         initial_delay_s: float = 0.25,
         max_delay_s: float = 2.0,
     ) -> ModelT:
+        """Retry explicit replayable overloads for a raw request.
+
+        Use turn_start() for lifecycle starts that need notification ownership
+        and late acknowledgment handling; this helper does not provide either.
+        """
         with self._operation(rpc_control=_is_control_request(method, params)) as operation:
             return retry_on_overload(
                 lambda: self.request(method, params, response_model=response_model),
@@ -1502,11 +1507,17 @@ class CodexClient:
         *,
         cancel_on_close: bool = False,
     ) -> Iterator[AgentMessageDeltaNotification]:
-        """Yield text deltas; failed turns raise, interrupted turns end normally."""
+        """Start one turn and yield its text deltas, not its final result.
+
+        Failed turns raise and interrupted turns end normally. Do not use
+        normal iterator exhaustion as proof of success. Use a turn handle
+        for raw progress and completion events, or use its run() to collect
+        a final result instead of starting another turn.
+        """
         started, origin = self._turn_start_owned(thread_id, text, params=params)
         turn_id = started.turn.id
         with origin.router.consume_turn(turn_id, register=False) as notifications:
-            completed = False
+            completed = failed = False
             try:
                 while True:
                     notification = notifications.get()
@@ -1526,13 +1537,21 @@ class CodexClient:
                         if notification.payload.thread_id != thread_id:
                             raise CodexError("turn completion returned a different thread")
                         completed = True
-                        _raise_for_failed_turn(notification.payload.turn)
+                        _raise_for_failed_turn(notification.payload.turn, thread_id=thread_id)
                         break
+            except GeneratorExit:
+                raise
+            except BaseException:
+                failed = True
+                raise
             finally:
                 try:
                     if cancel_on_close and not completed:
                         with self._operation(rpc_control=True, expected_epoch=origin.epoch):
                             self.turn_interrupt(thread_id, turn_id)
+                except BaseException:
+                    if not failed:
+                        raise
                 finally:
                     origin.router.unregister_turn(turn_id)
 

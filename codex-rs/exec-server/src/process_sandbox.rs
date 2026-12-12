@@ -110,10 +110,14 @@ impl PreparedExecRequest {
                 "process spawn failed: stage=spawn program={program:?} cwd={} tty={tty}: {err}",
                 self.cwd.as_path().display()
             );
-            // The Windows pipe scope is the OS creation call, not setup or
-            // cleanup after process creation. Other spawn errors lack that proof.
+            // Only the typed Windows creation errors prove that no process
+            // started. Setup and post-creation errors must remain distinct.
             #[cfg(windows)]
             if let Some(error) = err.downcast_ref::<codex_utils_pty::pipe::PipeSpawnError>() {
+                return process_launch_io_error(error.0.kind(), "process_launch", message);
+            }
+            #[cfg(windows)]
+            if let Some(error) = err.downcast_ref::<codex_utils_pty::pty::ConPtySpawnError>() {
                 return process_launch_io_error(error.0.kind(), "process_launch", message);
             }
             internal_error(message)

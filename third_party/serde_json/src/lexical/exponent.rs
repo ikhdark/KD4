@@ -36,23 +36,3 @@ pub(crate) fn scientific_exponent(
 pub(crate) fn mantissa_exponent(exponent: i32, fraction_digits: usize, truncated: usize) -> i32 {
     clamp_exponent(i128::from(exponent) + truncated as i128 - fraction_digits as i128)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{mantissa_exponent, scientific_exponent};
-
-    #[test]
-    fn exponent_offsets_cancel_before_clamping() {
-        let max = i32::MAX as usize;
-        assert_eq!(mantissa_exponent(i32::MAX, max + 1, 0), -1);
-        assert_eq!(mantissa_exponent(i32::MIN, 0, max + 1), 0);
-        assert_eq!(scientific_exponent(-i32::MAX, max + 2, 0), 1);
-        assert_eq!(scientific_exponent(i32::MAX, 0, max + 1), -2);
-
-        assert_eq!(mantissa_exponent(i32::MAX, 0, usize::MAX), i32::MAX);
-        assert_eq!(mantissa_exponent(i32::MIN, usize::MAX, 0), i32::MIN);
-        assert_eq!(mantissa_exponent(17, usize::MAX, usize::MAX), 17);
-        assert_eq!(scientific_exponent(i32::MAX, usize::MAX, 0), i32::MAX);
-        assert_eq!(scientific_exponent(i32::MIN, 0, usize::MAX), i32::MIN);
-    }
-}

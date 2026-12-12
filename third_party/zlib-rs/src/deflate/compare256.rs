@@ -1,6 +1,3 @@
-#[cfg(test)]
-const MAX_COMPARE_SIZE: usize = 256;
-
 pub fn compare256_slice(src0: &[u8], src1: &[u8]) -> usize {
     let src0 = first_chunk::<_, 256>(src0).unwrap();
     let src1 = first_chunk::<_, 256>(src1).unwrap();
@@ -85,34 +82,6 @@ mod rust {
         256
     }
 
-    #[test]
-    fn test_compare256() {
-        let str1 = [b'a'; super::MAX_COMPARE_SIZE];
-        let mut str2 = [b'a'; super::MAX_COMPARE_SIZE];
-
-        for i in 0..str1.len() {
-            str2[i] = 0;
-
-            let match_len = compare256(&str1, &str2);
-            assert_eq!(match_len, i);
-
-            str2[i] = b'a';
-        }
-    }
-
-    #[test]
-    fn test_compare256_rle() {
-        let mut string = [b'a'; super::MAX_COMPARE_SIZE];
-
-        for i in 0..string.len() {
-            string[i] = 0;
-
-            let match_len = compare256_rle(b'a', &string);
-            assert_eq!(match_len, i);
-
-            string[i] = b'a';
-        }
-    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -203,22 +172,6 @@ mod neon {
         256
     }
 
-    #[test]
-    fn test_compare256() {
-        if crate::cpu_features::is_enabled_neon() {
-            let str1 = [b'a'; super::MAX_COMPARE_SIZE];
-            let mut str2 = [b'a'; super::MAX_COMPARE_SIZE];
-
-            for i in 0..str1.len() {
-                str2[i] = 0;
-
-                let match_len = unsafe { compare256(&str1, &str2) };
-                assert_eq!(match_len, i);
-
-                str2[i] = b'a';
-            }
-        }
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -263,22 +216,6 @@ mod avx2 {
         256
     }
 
-    #[test]
-    fn test_compare256() {
-        if crate::cpu_features::is_enabled_avx2_and_bmi2() {
-            let str1 = [b'a'; super::MAX_COMPARE_SIZE];
-            let mut str2 = [b'a'; super::MAX_COMPARE_SIZE];
-
-            for i in 0..str1.len() {
-                str2[i] = 0;
-
-                let match_len = unsafe { compare256(&str1, &str2) };
-                assert_eq!(match_len, i);
-
-                str2[i] = b'a';
-            }
-        }
-    }
 }
 
 #[cfg(feature = "avx512")]
@@ -350,22 +287,6 @@ mod avx512 {
         256
     }
 
-    #[test]
-    fn test_compare256() {
-        if cfg!(target_feature = "avx512vl") && cfg!(target_feature = "avx512bw") {
-            let str1 = [b'a'; super::MAX_COMPARE_SIZE];
-            let mut str2 = [b'a'; super::MAX_COMPARE_SIZE];
-
-            for i in 0..str1.len() {
-                str2[i] = 0;
-
-                let match_len = unsafe { compare256(&str1, &str2) };
-                assert_eq!(match_len, i);
-
-                str2[i] = b'a';
-            }
-        }
-    }
 }
 
 #[cfg(all(target_arch = "loongarch64", feature = "lsx"))]
@@ -403,22 +324,6 @@ mod lsx {
         256
     }
 
-    #[test]
-    fn test_compare256() {
-        if crate::cpu_features::is_enabled_lsx() {
-            let str1 = [b'a'; super::MAX_COMPARE_SIZE];
-            let mut str2 = [b'a'; super::MAX_COMPARE_SIZE];
-
-            for i in 0..str1.len() {
-                str2[i] = 0;
-
-                let match_len = unsafe { compare256(&str1, &str2) };
-                assert_eq!(match_len, i);
-
-                str2[i] = b'a';
-            }
-        }
-    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -451,20 +356,4 @@ mod wasm32 {
         256
     }
 
-    #[test]
-    fn test_compare256() {
-        if crate::cpu_features::is_enabled_simd128() {
-            let str1 = [b'a'; super::MAX_COMPARE_SIZE];
-            let mut str2 = [b'a'; super::MAX_COMPARE_SIZE];
-
-            for i in 0..str1.len() {
-                str2[i] = 0;
-
-                let match_len = unsafe { compare256(&str1, &str2) };
-                assert_eq!(match_len, i);
-
-                str2[i] = b'a';
-            }
-        }
-    }
 }

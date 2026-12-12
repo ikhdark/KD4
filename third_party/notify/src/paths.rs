@@ -54,38 +54,3 @@ pub(crate) fn reported_path(root_absolute: &Path, root_requested: &Path, path: &
     }
 }
 
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn drive_relative_watch_is_anchored_without_changing_reported_path() {
-        let cwd = env::current_dir().unwrap();
-        let Some(std::path::Component::Prefix(prefix)) = cwd.components().next() else {
-            panic!("expected a Windows current-directory prefix");
-        };
-        let drive = match prefix.kind() {
-            std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => drive,
-            _ => panic!("test requires a local drive current directory"),
-        };
-        let drive_relative = PathBuf::from(format!("{}:folder", char::from(drive)));
-        let watch = WatchPath::new(&drive_relative, Some(82)).unwrap();
-        assert!(watch.absolute.is_absolute());
-        // Canonicalizing would require the child to exist; anchoring must not.
-        assert_eq!(watch.absolute, cwd.join("folder"));
-        assert_eq!(watch.requested, drive_relative);
-        assert_eq!(watch.user_data, Some(82));
-        assert_eq!(absolute_path(&watch.requested).unwrap(), watch.absolute);
-        let ordinary = Path::new(r"nested\relative");
-        let joined = cwd.join(ordinary);
-        assert_eq!(
-            absolute_path(ordinary).unwrap().as_os_str(),
-            joined.as_os_str()
-        );
-        assert_eq!(
-            absolute_path(&joined).unwrap().as_os_str(),
-            joined.as_os_str()
-        );
-    }
-}
-

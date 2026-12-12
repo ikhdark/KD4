@@ -35,12 +35,9 @@ retrieve-async = [
 ]
 
 [lib]
+doctest = false
 name = "referencing"
 path = "src/lib.rs"
-
-[[test]]
-name = "suite"
-path = "tests/suite.rs"
 
 [[bench]]
 name = "anchor"

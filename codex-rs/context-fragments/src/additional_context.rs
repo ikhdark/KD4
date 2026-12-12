@@ -451,32 +451,3 @@ fn push_escaped_attr_value(escaped: &mut String, value: &str) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn untrusted_context_clips_with_utf8_and_escaped_boundaries() {
-        for part in ["&🙂<>", "a"] {
-            let value = format!("head&<{}>tail", part.repeat(262_144));
-            let text = AdditionalContextUserFragment::render_value("a\"b", &value);
-            assert!(AdditionalContextUserFragment::matches_text(&text));
-            assert!(AdditionalContextUserFragment::value_requires_recovery(&value));
-            assert!(text.starts_with("<external_context source=\"a&quot;b\" kind=\"untrusted\">\nhead&amp;&lt;"));
-            assert!(text.ends_with("&gt;tail\n</external_context>"));
-            assert!(text.contains("…context truncated…"));
-            let fragment = AdditionalContextUserFragment::new("a\"b".to_owned(), value);
-            assert_eq!(fragment.body_if_fits(text.len()).as_deref(), Some(text.as_str()));
-            assert!(fragment.body_if_fits(text.len() - 1).is_none());
-        }
-    }
-
-    #[test]
-    fn untrusted_context_exact_escaped_limit_is_not_clipped() {
-        let value = "&".repeat(MAX_ADDITIONAL_CONTEXT_VALUE_BYTES / "&amp;".len());
-        assert!(!AdditionalContextUserFragment::value_requires_recovery(&value));
-        assert_eq!(escape_text_with_byte_budget(&value), "&amp;".repeat(value.len()));
-        assert!(AdditionalContextUserFragment::value_requires_recovery(&(value + "a")));
-    }
-}

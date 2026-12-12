@@ -28,6 +28,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/zakarumych/allocator-api2"
 
 [lib]
+doctest = false
 name = "allocator_api2"
 path = "src/lib.rs"
 

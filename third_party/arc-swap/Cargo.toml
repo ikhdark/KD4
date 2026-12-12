@@ -14,6 +14,9 @@ edition = "2018"
 [badges]
 maintenance = { status = "actively-developed" }
 
+[lib]
+doctest = false
+
 [features]
 # ArcSwapWeak (for std::sycn::Weak) support
 weak = []

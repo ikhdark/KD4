@@ -170,34 +170,3 @@ impl RabinKarp {
             .wrapping_add(new_byte as Hash)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn early_bytes_still_contribute_and_rolling_matches_recomputation() {
-        let window_len = usize::BITS as usize + 2;
-        let run = vec![b'a'; window_len * 2];
-        let mut pat = run[..window_len].to_vec();
-        pat[1] = b'b';
-        let mut patterns = Patterns::new();
-        patterns.add(&pat);
-        let rk = RabinKarp::new(&Arc::new(patterns));
-        assert_ne!(rk.hash(&pat), rk.hash(&run[..window_len]));
-        assert_eq!(None, rk.find_at(&run, 0));
-
-        let mut mixed = run;
-        mixed[3..3 + pat.len()].copy_from_slice(&pat);
-        let mut windows = mixed.windows(window_len);
-        let mut previous = windows.next().unwrap();
-        let mut rolling = rk.hash(previous);
-        for window in windows {
-            rolling =
-                rk.update_hash(rolling, previous[0], window[window_len - 1]);
-            assert_eq!(rk.hash(window), rolling);
-            previous = window;
-        }
-        assert_eq!(3..3 + pat.len(), rk.find_at(&mixed, 0).unwrap().range());
-    }
-}

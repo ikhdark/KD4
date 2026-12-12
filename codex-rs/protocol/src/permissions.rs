@@ -1918,7 +1918,7 @@ fn build_glob_matcher(pattern: &str) -> Result<GlobMatcher, String> {
         .literal_separator(true)
         .allow_unclosed_class(true)
         .build()
-        .map(|glob| glob.compile_matcher())
+        .and_then(|glob| glob.try_compile_matcher())
         .map_err(|err| err.to_string())
 }
 

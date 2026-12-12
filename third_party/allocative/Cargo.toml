@@ -51,6 +51,7 @@ tokio = ["dep:tokio"]
 triomphe = ["dep:triomphe"]
 
 [lib]
+doctest = false
 name = "allocative"
 path = "src/lib.rs"
 

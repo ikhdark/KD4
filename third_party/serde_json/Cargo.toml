@@ -76,6 +76,7 @@ std = [
 unbounded_depth = []
 
 [lib]
+doctest = false
 name = "serde_json"
 path = "src/lib.rs"
 

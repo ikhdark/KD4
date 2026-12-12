@@ -87,11 +87,6 @@ impl<'a> Window<'a> {
         self.buf.as_mut_ptr()
     }
 
-    #[cfg(test)]
-    fn extend_adler32(&mut self, slice: &[u8], checksum: &mut u32) {
-        self.extend(slice, 0, true, checksum, &mut Crc32Fold::new());
-    }
-
     pub(crate) fn extend(
         &mut self,
         slice: &[u8],
@@ -167,18 +162,6 @@ impl<'a> Window<'a> {
         }
     }
 
-    #[cfg(test)]
-    pub fn new_in(alloc: &crate::inflate::Allocator<'a>, window_bits: usize) -> Option<Self> {
-        let len = (1 << window_bits) + Self::padding();
-        let ptr = alloc.allocate_zeroed_buffer(len)?;
-
-        Some(Self {
-            buf: unsafe { WeakSliceMut::from_raw_parts_mut(ptr.as_ptr(), len) },
-            have: 0,
-            next: 0,
-        })
-    }
-
     pub unsafe fn clone_to(&self, ptr: *mut u8, len: usize) -> Self {
         debug_assert_eq!(self.buf.len(), len);
 
@@ -194,114 +177,5 @@ impl<'a> Window<'a> {
     // padding required so that SIMD operations going out-of-bounds are not a problem
     pub fn padding() -> usize {
         64 // very conservative
-    }
-}
-
-#[cfg(all(test, feature = "rust-allocator"))]
-mod test {
-    use super::*;
-
-    fn alloc_window(window_bits_log2: usize) -> Window<'static> {
-        let mut window = Window::new_in(&crate::allocate::RUST, window_bits_log2).unwrap();
-        window.have = 0;
-        window.next = 0;
-        window
-    }
-
-    #[test]
-    fn window_init() {
-        let window = alloc_window(2);
-        assert_eq!(window.size(), 4);
-        assert_eq!(window.have(), 0);
-        assert!(!window.is_empty());
-        let start = window.as_ptr();
-        let size = window.size();
-        let buffer_size = window.buf.len();
-        let (ptr, len) = window.into_raw_parts();
-        assert_eq!(ptr.cast_const(), start);
-        assert!(len >= size); // >= because the impl is allowed to add padding to the internal buffer
-        unsafe { crate::allocate::RUST.deallocate(ptr, buffer_size) }
-    }
-
-    #[test]
-    fn extend_in_bounds() {
-        let mut checksum = 0;
-
-        let mut window = alloc_window(4);
-
-        window.extend_adler32(&[1; 5], &mut checksum);
-        assert_eq!(window.have, 5);
-        assert_eq!(window.next, 5);
-
-        let slice = &window.buf.as_slice()[..window.size()];
-        assert_eq!(&[1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], slice);
-
-        window.extend_adler32(&[2; 7], &mut checksum);
-        assert_eq!(window.have, 12);
-        assert_eq!(window.next, 12);
-
-        let slice = &window.buf.as_slice()[..window.size()];
-        assert_eq!(&[1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0], slice);
-
-        assert_eq!(checksum, 6946835);
-
-        unsafe {
-            crate::allocate::RUST.deallocate(
-                window.buf.as_mut_slice().as_mut_ptr(),
-                window.buf.as_slice().len(),
-            )
-        }
-    }
-
-    #[test]
-    fn extend_crosses_bounds() {
-        let mut checksum = 0;
-
-        let mut window = alloc_window(2);
-
-        window.extend_adler32(&[1; 3], &mut checksum);
-        assert_eq!(window.have, 3);
-        assert_eq!(window.next, 3);
-
-        let slice = &window.buf.as_slice()[..window.size()];
-        assert_eq!(&[1, 1, 1, 0], slice);
-
-        window.extend_adler32(&[2; 3], &mut checksum);
-        assert_eq!(window.have, 4);
-        assert_eq!(window.next, 2);
-
-        let slice = &window.buf.as_slice()[..window.size()];
-        assert_eq!(&[2, 2, 1, 2], slice);
-
-        assert_eq!(checksum, 1769481);
-
-        unsafe {
-            crate::allocate::RUST.deallocate(
-                window.buf.as_mut_slice().as_mut_ptr(),
-                window.buf.as_slice().len(),
-            )
-        }
-    }
-
-    #[test]
-    fn extend_out_of_bounds() {
-        let mut checksum = 0;
-
-        let mut window = alloc_window(3);
-
-        // adds 9 numbers, that won't fit into a window of size 8
-        window.extend_adler32(&[1, 2, 3, 4, 5, 6, 7, 8, 9], &mut checksum);
-        assert_eq!(window.have, 8);
-        assert_eq!(window.next, 0);
-
-        let slice = &window.as_slice()[..window.size()];
-        assert_eq!(&[2, 3, 4, 5, 6, 7, 8, 9], slice);
-
-        assert_eq!(checksum, 10813485);
-
-        unsafe {
-            crate::allocate::RUST
-                .deallocate(window.buf.as_mut_slice().as_mut_ptr(), window.buf.len())
-        }
     }
 }

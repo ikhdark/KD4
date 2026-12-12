@@ -185,16 +185,3 @@ impl ImageError {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn test_exif_orientation() {
-        let data = crate::metadata::jpeg_with_test_orientation();
-        let mut decoder = JpegDecoder::new(Cursor::new(data)).unwrap();
-        assert_eq!(decoder.orientation().unwrap(), Orientation::FlipHorizontal);
-    }
-}

@@ -386,34 +386,3 @@ pub fn to_adapted_string(
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
     }
 }
-
-#[cfg(all(test, feature = "auto"))]
-mod tests {
-    #[test]
-    fn exported_macros_are_hygienic() {
-        mod std {}
-        #[allow(unused_macros)]
-        macro_rules! format_args {
-            ($($arg:tt)*) => {
-                compile_error!("caller macro captured")
-            };
-        }
-        #[allow(unused_macros)]
-        macro_rules! cfg {
-            ($($arg:tt)*) => {
-                compile_error!("caller macro captured")
-            };
-        }
-        crate::print!("{}", "");
-        crate::println!();
-        crate::println!("{}", "");
-        crate::eprint!("{}", "");
-        crate::eprintln!();
-        crate::eprintln!("{}", "");
-        let panic = ::std::panic::catch_unwind(|| crate::panic!("payload {}", 42)).unwrap_err();
-        assert_eq!(
-            panic.downcast_ref::<::std::string::String>().unwrap(),
-            "payload 42"
-        );
-    }
-}

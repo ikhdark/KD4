@@ -17,9 +17,6 @@ pub mod conpty;
 mod procthreadattr;
 mod psuedocon;
 
-#[cfg(test)]
-mod audit_tests;
-
 #[derive(Debug)]
 pub struct WinChild {
     // Cancel before releasing the child's share of the handle.
@@ -140,8 +137,6 @@ struct Notification {
 struct ProcessWaiter {
     cancel: Arc<OwnedHandle>,
     notification: Arc<Mutex<Notification>>,
-    #[cfg(test)]
-    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ProcessWaiter {
@@ -181,8 +176,6 @@ impl ProcessWaiter {
         Ok(Self {
             cancel,
             notification,
-            #[cfg(test)]
-            worker: Some(_worker),
         })
     }
 

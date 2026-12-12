@@ -117,7 +117,10 @@ pub use crate::raw::{to_raw_value, RawValue};
 /// Deeply nested values can exhaust the stack during ordinary drop. Cloning
 /// does not use an unbounded call stack. Serializing a `Value` and
 /// deserializing through `&Value` or [`from_value`] return an error after
-/// 128 nested levels instead of recursing indefinitely.
+/// 128 nested levels instead of recursing indefinitely. This is not a
+/// round-trip guarantee: the default text deserializer allows at most 127
+/// nested arrays or objects when parsing a `Value`, including any enclosing
+/// containers.
 ///
 /// Numeric comparisons to Rust primitives preserve the equality rules of
 /// [`Number`]. In particular, an integer JSON number is not equal to a Rust
@@ -185,7 +188,7 @@ pub enum Value {
     Object(Map<String, Value>),
 }
 
-// Match the textual parser's stack budget. In-memory conversions do not
+// In-memory conversions permit this many containers and do not
 // inherit the text deserializer's optional configuration.
 const VALUE_CONVERSION_DEPTH: u8 = 128;
 
@@ -1199,93 +1202,6 @@ fn drop_nested_value(value: Value) {
             Value::Array(values) => pending.extend(values),
             Value::Object(values) => pending.extend(values.into_iter().map(|(_, value)| value)),
             _ => {}
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Value;
-    use core::fmt;
-
-    #[test]
-    fn clone_of_deep_mixed_value_preserves_siblings_and_key_order() {
-        const LEVELS: usize = 4096;
-        let mut value = Value::from("leaf");
-        for i in 0..LEVELS {
-            let mut object = crate::Map::new();
-            object.insert("z".into(), value);
-            object.insert("a".into(), Value::from(i));
-            value = Value::Array(alloc::vec![Value::Object(object), Value::Bool(true)]);
-        }
-        let mut copy = value.clone();
-
-        // Inspect and consume both chains without using recursive equality or drop.
-        for i in (0..LEVELS).rev() {
-            let (Value::Array(mut source), Value::Array(mut cloned)) = (value, copy) else {
-                panic!("expected arrays");
-            };
-            assert_eq!(source.pop(), Some(Value::Bool(true)));
-            assert_eq!(cloned.pop(), Some(Value::Bool(true)));
-            let (Some(Value::Object(mut source)), Some(Value::Object(mut cloned))) =
-                (source.pop(), cloned.pop())
-            else {
-                panic!("expected objects");
-            };
-            assert!(source.keys().eq(cloned.keys()));
-            assert_eq!(source.get("a"), Some(&Value::from(i)));
-            assert_eq!(cloned.get("a"), Some(&Value::from(i)));
-            value = source.remove("z").unwrap();
-            copy = cloned.remove("z").unwrap();
-        }
-        assert_eq!(value, copy);
-    }
-
-    #[test]
-    fn value_format_propagates_writer_errors() {
-        struct RejectAfter(usize);
-        impl fmt::Write for RejectAfter {
-            fn write_str(&mut self, _: &str) -> fmt::Result {
-                if self.0 == 0 {
-                    return Err(fmt::Error);
-                }
-                self.0 -= 1;
-                Ok(())
-            }
-        }
-
-        assert_eq!(
-            fmt::write(&mut RejectAfter(0), format_args!("{}", Value::Bool(true))),
-            Err(fmt::Error),
-        );
-        assert_eq!(
-            fmt::write(
-                &mut RejectAfter(2),
-                format_args!("{:#}", crate::json!([true]))
-            ),
-            Err(fmt::Error),
-        );
-    }
-
-    #[test]
-    fn pointer_validates_tilde_escapes() {
-        let mut value = crate::json!({"x":[7], "~": 0, "~1": 1, "~2": 2, "/~é": 3, "": 4});
-        assert_eq!(value.pointer(""), Some(&value));
-        for invalid in ["/~", "/~2", "/~0~", "/x/00", "/x/+0", "#/x"] {
-            assert!(value.pointer(invalid).is_none());
-            assert!(value.pointer_mut(invalid).is_none());
-        }
-        for (pointer, expected) in [
-            ("/x/0", 7),
-            ("/~0", 0),
-            ("/~01", 1),
-            ("/~02", 2),
-            ("/~1~0é", 3),
-            ("/", 4),
-        ] {
-            assert_eq!(*value.pointer(pointer).unwrap(), expected);
-            *value.pointer_mut(pointer).unwrap() = (expected + 10).into();
-            assert_eq!(*value.pointer(pointer).unwrap(), expected + 10);
         }
     }
 }

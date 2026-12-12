@@ -31,6 +31,21 @@ STAGE_MARKER = ".codex-python-stage"
 CODEX_PACKAGE_METADATA = "codex-package.json"
 GENERATED_PACKAGE_INIT = '"""Auto-generated Python types derived from the app-server schemas."""\n'
 _generation_root: ContextVar[Path | None] = ContextVar("generation_root", default=None)
+_generation_inputs: ContextVar[dict[Path, bytes] | None] = ContextVar(
+    "generation_inputs", default=None
+)
+_COMPATIBILITY = Path(__file__).with_name("compatibility")
+_LEGACY_GOALS = _COMPATIBILITY / "thread_goals.cli-0.149.0.json"
+_EXPERIMENTAL_NOTIFICATIONS = _COMPATIBILITY / "experimental_notifications.json"
+_EXPERIMENTAL_OUTPUT_FIELDS = _COMPATIBILITY / "experimental_output_fields.json"
+_EXPERIMENTAL_REQUEST_VARIANTS = _COMPATIBILITY / "experimental_request_variants.json"
+
+
+def _read_generation_json(path: Path) -> Any:
+    inputs = _generation_inputs.get()
+    # Normalization mutates these objects. Parse a fresh value from the same
+    # bytes for each consumer, including the raw error enum postprocessor.
+    return json.loads(path.read_bytes() if inputs is None else inputs[path])
 
 
 def repo_root() -> Path:
@@ -750,14 +765,16 @@ def _normalize_open_ended_error_enum(definition: dict[str, Any]) -> None:
 
 def _legacy_goal_contract() -> tuple[dict[str, Any], dict[str, str]]:
     """Load the SDK-only contract for the explicitly supported older runtime."""
-    path = Path(__file__).with_name("compatibility") / "thread_goals.cli-0.149.0.json"
-    contract = json.loads(path.read_text(encoding="utf-8"))
+    path = _LEGACY_GOALS
+    contract = _read_generation_json(path)
     if contract.get("schema_version") != 1 or contract.get("runtime_version") != "0.149.0":
         raise RuntimeError(f"Unsupported legacy Goal contract: {path}")
     definitions = contract.get("definitions")
     notifications = contract.get("notifications")
     if not isinstance(definitions, dict) or not definitions or not isinstance(notifications, dict):
         raise RuntimeError(f"Invalid legacy Goal contract: {path}")
+    if notifications.keys() != {"thread/goal/cleared", "thread/goal/updated"}:
+        raise RuntimeError(f"Legacy Goal contract must retain both notification methods: {path}")
     if any(
         not name.startswith("ThreadGoal") or not isinstance(value, dict)
         for name, value in definitions.items()
@@ -810,9 +827,12 @@ def _notification_variants_by_method(
     for variant in variants:
         if not isinstance(variant, dict) or (method := _notification_method(variant)) is None:
             continue
-        previous = by_method.setdefault(method, variant)
-        if previous != variant:
-            raise RuntimeError(f"Conflicting server notification variants for method {method!r}")
+        if method in by_method:
+            if by_method[method] != variant:
+                raise RuntimeError(f"Conflicting server notification variants for method {method!r}")
+            # Identical branches also make oneOf reject this method's payload.
+            raise RuntimeError(f"Duplicate server notification variant for method {method!r}")
+        by_method[method] = variant
     return by_method
 
 
@@ -820,8 +840,8 @@ def _retain_experimental_notifications(
     notifications: dict[str, Any], definitions: dict[str, Any]
 ) -> set[str]:
     """Keep SDK-supported negotiated notifications out of the stable Rust export."""
-    path = Path(__file__).with_name("compatibility") / "experimental_notifications.json"
-    contract = json.loads(path.read_text(encoding="utf-8"))
+    path = _EXPERIMENTAL_NOTIFICATIONS
+    contract = _read_generation_json(path)
     variants = notifications["oneOf"]
     by_method = _notification_variants_by_method(variants)
     retained_methods: set[str] = set()
@@ -1007,8 +1027,7 @@ def _preserve_patterned_url_strings(definitions: dict[str, Any]) -> None:
 
 def _retain_experimental_output_fields(definitions: dict[str, Any]) -> None:
     """Decode experimental output from peers while still accepting stable/older frames."""
-    path = Path(__file__).with_name("compatibility") / "experimental_output_fields.json"
-    output_fields = json.loads(path.read_text(encoding="utf-8"))
+    output_fields = _read_generation_json(_EXPERIMENTAL_OUTPUT_FIELDS)
     for name, fields in output_fields.items():
         properties = definitions[name]["properties"]
         for key, shape in fields.items():
@@ -1019,8 +1038,7 @@ def _retain_experimental_output_fields(definitions: dict[str, Any]) -> None:
 
 def _retain_compatible_request_variants(definitions: dict[str, Any]) -> None:
     """Keep negotiated requests available without widening the stable server export."""
-    path = Path(__file__).with_name("compatibility") / "experimental_request_variants.json"
-    for name, variants in json.loads(path.read_text(encoding="utf-8")).items():
+    for name, variants in _read_generation_json(_EXPERIMENTAL_REQUEST_VARIANTS).items():
         current = definitions[name]["oneOf"]
         existing = {_string_literal(variant["properties"]["type"]) for variant in current}
         current.extend(v for v in variants if _string_literal(v["properties"]["type"]) not in existing)
@@ -1042,7 +1060,7 @@ def _retain_legacy_directory_response(definitions: dict[str, Any]) -> None:
 
 def _normalized_schema_bundle_text(schema_dir: Path) -> str:
     """Normalize the schema bundle before feeding it to the Python type generator."""
-    schema = json.loads(schema_bundle_path(schema_dir).read_text())
+    schema = _read_generation_json(schema_bundle_path(schema_dir))
     _merge_legacy_goal_definitions(schema)
     definitions = schema["definitions"]
     _retain_experimental_output_fields(definitions)
@@ -1388,7 +1406,7 @@ def _preserve_open_error_enum(out_path: Path, schema_dir: Path) -> None:
         member._name_ = value
         member._value_ = value
         return member"""
-    definition = json.loads(schema_bundle_path(schema_dir).read_text())["definitions"][
+    definition = _read_generation_json(schema_bundle_path(schema_dir))["definitions"][
         "CodexErrorInfo"
     ]
     variants = definition.get("anyOf", definition.get("oneOf", []))
@@ -1679,7 +1697,7 @@ def _type_tuple_source(class_names: list[str]) -> str:
 def generate_notification_registry(schema_dir: Path) -> None:
     """Regenerate notification dispatch metadata from the runtime notification schema."""
     out = sdk_root() / "src" / "openai_codex" / "generated" / "notification_registry.py"
-    server_notifications = json.loads((schema_dir / "ServerNotification.json").read_text())
+    server_notifications = _read_generation_json(schema_dir / "ServerNotification.json")
     retained_methods = _retain_experimental_notifications(
         server_notifications, server_notifications["definitions"]
     )
@@ -2310,19 +2328,35 @@ def generate_types_from_schema_dir(schema_dir: Path) -> None:
             return generated.exists(), files, api.read_bytes() if api.is_file() else None
 
         original = snapshot()
+        input_paths = (
+            schema_bundle_path(schema_dir),
+            schema_dir / "ServerNotification.json",
+            _LEGACY_GOALS,
+            _EXPERIMENTAL_NOTIFICATIONS,
+            _EXPERIMENTAL_OUTPUT_FIELDS,
+            _EXPERIMENTAL_REQUEST_VARIANTS,
+        )
+        inputs = {path: path.read_bytes() for path in input_paths}
         staged_sdk = Path(td)
         staged_package = staged_sdk / "src" / "openai_codex"
         staged_package.mkdir(parents=True)
         api_relative = Path("src/openai_codex/api.py")
-        has_api = (destination / api_relative).is_file()
-        if has_api:
-            (staged_sdk / api_relative).write_bytes(original[2])
-        if (destination / "pyproject.toml").is_file():
-            shutil.copy2(destination / "pyproject.toml", staged_sdk / "pyproject.toml")
-        # The temporary generation tree does not otherwise contain SDK helpers.
-        wire_defaults = destination / "src" / "openai_codex" / "_wire_defaults.py"
-        if wire_defaults.is_file():
-            shutil.copy2(wire_defaults, staged_package / wire_defaults.name)
+        original_api = original[2]
+        if original_api is not None:
+            (staged_sdk / api_relative).write_bytes(original_api)
+        # Formatter configuration and the model base class also influence the
+        # staged output. Track absence as well as changes to their contents.
+        optional_inputs: dict[Path, bytes | None] = {}
+        for relative in (Path("pyproject.toml"), Path("src/openai_codex/_wire_defaults.py")):
+            source = destination / relative
+            try:
+                contents = source.read_bytes()
+            except FileNotFoundError:
+                optional_inputs[source] = None
+            else:
+                optional_inputs[source] = contents
+                (staged_sdk / relative).write_bytes(contents)
+        input_token = _generation_inputs.set(inputs)
         token = _generation_root.set(staged_sdk)
         try:
             prepare_generated_package()
@@ -2331,16 +2365,24 @@ def generate_types_from_schema_dir(schema_dir: Path) -> None:
             generate_public_api_flat_methods()
         finally:
             _generation_root.reset(token)
+            _generation_inputs.reset(input_token)
         pairs = [(staged_package / "generated", destination / "src/openai_codex/generated")]
-        if has_api:
+        if original_api is not None:
             pairs.append((staged_sdk / api_relative, destination / api_relative))
+        _require_retained_generated_imports(
+            destination / "src/openai_codex", staged_package / "generated"
+        )
+        for path, captured in (inputs | optional_inputs).items():
+            try:
+                current = path.read_bytes()
+            except FileNotFoundError:
+                current = None
+            if current != captured:
+                raise RuntimeError(f"Python generator input changed during generation: {path}")
         if snapshot() != original:
             raise RuntimeError(
                 "Python generated inputs were edited during generation; refusing to overwrite concurrent work"
             )
-        _require_retained_generated_imports(
-            destination / "src/openai_codex", staged_package / "generated"
-        )
         _publish_staged_paths(pairs)
 
 

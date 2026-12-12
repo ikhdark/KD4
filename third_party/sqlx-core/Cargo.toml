@@ -102,6 +102,7 @@ sqlx-toml = [
 ]
 
 [lib]
+doctest = false
 name = "sqlx_core"
 path = "src/lib.rs"
 

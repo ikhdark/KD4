@@ -156,7 +156,43 @@ impl PendingClientOpen {
     }
 }
 
+// Only forwarded client messages count. Socket pings, outbound broadcasts
+// and relay acknowledgements do not establish device activity.
+#[derive(Default)]
+pub(super) struct ClientActivity {
+    seen: std::sync::Mutex<HashMap<String, i64>>,
+}
+
+impl ClientActivity {
+    fn record(&self, client: &ClientId) {
+        // Bound both dimensions independently of the relay's frame size.
+        if client.0.is_empty() || client.0.len() > 256 {
+            return;
+        }
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let mut seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(last) = seen.get_mut(&client.0) {
+            *last = (*last).max(now);
+            return;
+        }
+        if seen.len() >= MAX_REMOTE_CONTROL_CLIENTS
+            && let Some(oldest) = seen.iter().min_by_key(|(_, at)| **at).map(|(id, _)| id.clone())
+        {
+            seen.remove(&oldest);
+        }
+        seen.insert(client.0.clone(), now);
+    }
+
+    pub(super) fn merge(&self, clients: &mut [codex_app_server_protocol_types::RemoteControlClient]) {
+        let seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for client in clients {
+            client.last_seen_at = client.last_seen_at.max(seen.get(&client.client_id).copied());
+        }
+    }
+}
+
 pub(crate) struct ClientTracker {
+    pub(super) activity: Arc<ClientActivity>,
     clients: HashMap<(ClientId, StreamId), ClientState>,
     legacy_stream_ids: HashMap<ClientId, StreamId>,
     // The (client, stream) pair is still the replay key. A legacy unknown
@@ -188,6 +224,7 @@ impl ClientTracker {
         shutdown_token: &CancellationToken,
     ) -> Self {
         Self {
+            activity: Arc::default(),
             clients: HashMap::new(),
             legacy_stream_ids: HashMap::new(),
             unknown_legacy_stream_id: StreamId::new_random(),
@@ -605,9 +642,7 @@ impl ClientTracker {
         {
             client.admitted_initializes.push(admitted_initialize);
         }
-        if !is_legacy {
-            self.record_inbound_message_delivery(&key, seq_id);
-        }
+        self.record_inbound_message_delivery(&key, if is_legacy { None } else { seq_id });
         Ok(())
     }
 
@@ -780,6 +815,7 @@ impl ClientTracker {
         client_key: &(ClientId, StreamId),
         seq_id: Option<u64>,
     ) {
+        self.activity.record(&client_key.0);
         // Timed forwarding can fail, so only dedupe retries after app-server receives it.
         if let Some(seq_id) = seq_id
             && let Some(client) = self.clients.get_mut(client_key)

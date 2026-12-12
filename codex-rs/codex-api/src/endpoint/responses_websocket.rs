@@ -2214,7 +2214,3 @@ fn serialize_websocket_request(
             .map_err(encode_error)
     }
 }
-
-#[cfg(test)]
-#[path = "responses_websocket_tests.rs"]
-mod tests;

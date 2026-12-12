@@ -46,6 +46,7 @@ async-openai = ["dep:async-openai"]
 dhat-heap = ["dep:dhat"]
 
 [lib]
+doctest = false
 name = "tiktoken_rs"
 path = "src/lib.rs"
 

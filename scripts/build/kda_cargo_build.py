@@ -131,16 +131,34 @@ def _required_artifact(command, index, options, checkout):
     """Require an artifact when the invocation unambiguously builds KDA's bin."""
     if any(flag == "-C" for _, flag, _ in _cargo_options(command[1:index])):
         return False
+    manifest = checkout / "Cargo.toml"
+    packages = []
     for _, flag, value in options:
-        if flag in {"--package", "-p", "--exclude", "--compile-time-deps"}:
-            # Selection can name another package or compile-time dependencies.
+        if flag in {"-C", "--exclude", "--compile-time-deps"}:
             return False
+        if flag in {"--package", "-p"}:
+            packages.append(value)
         if flag == "--manifest-path":
             try:
-                if (checkout / value).resolve() != checkout / "Cargo.toml":
+                if (checkout / value).resolve() != manifest:
                     return False
             except (OSError, RuntimeError, ValueError):
                 return False  # Cargo owns validation of alternate paths.
+    if packages:
+        # An explicit selector for this package still requires its artifact.
+        # Leave qualified paths and patterns to Cargo; they do not prove a
+        # selection here, but a matching artifact is still observed if emitted.
+        try:
+            package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
+            name = package["name"]
+            version = package.get("version")
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        selectors = {name} if isinstance(name, str) else set()
+        if selectors and isinstance(version, str):
+            selectors.update((f"{name}@{version}", f"{name}:{version}"))
+        if selectors.isdisjoint(packages):
+            return False
     return (
         not any(flag in _TARGET_SELECTORS for _, flag, _ in options)
         or any(flag in {"--bins", "--all-targets"} or (flag, value) == ("--bin", "cargo-kda")
@@ -333,7 +351,13 @@ def main(argv=None):
         "schemaVersion": 1, "status": "running", "exitCode": None, "cargoExitCode": None,
         "command": command, "cwd": str(cwd),
         "cacheClassification": "unknown; conservative cold memory reservation, not a cache invalidation",
-        "runnerSources": {
+        # The resource owner records policySource from the actual parsed bytes.
+        "resources": {},
+    }
+    if args.timing_json is not None:
+        # These identities describe a requested timing receipt. Ordinary builds
+        # should not depend on reading timing-only inputs.
+        record["runnerSources"] = {
             name: hashlib.sha256((owner / name).read_bytes()).hexdigest()
             for owner, name in (
                 (KD4_ROOT, "scripts/build/kda-cargo.ps1"),
@@ -346,13 +370,9 @@ def main(argv=None):
                 (KD4_ROOT, "scripts/build/rust_tool_env.py"),
                 (checkout, "scripts/build-cargo.ps1"),
             )
-        },
-        # The resource owner records policySource from the actual parsed bytes.
-        "resources": {},
-    }
-    if toolchain_source is not None:
-        record["runnerSources"][KD4_TOOLCHAIN] = hashlib.sha256(toolchain_source).hexdigest()
-    if args.timing_json is not None:
+        }
+        if toolchain_source is not None:
+            record["runnerSources"][KD4_TOOLCHAIN] = hashlib.sha256(toolchain_source).hexdigest()
         write_json_atomic(args.timing_json, record, exclusive=True)
     try:
         env = os.environ.copy()

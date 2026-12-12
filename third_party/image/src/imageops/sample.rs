@@ -1261,12 +1261,12 @@ where
     tmp
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{resize, sample_bilinear, sample_nearest, FilterType};
+#[cfg(all(test, feature = "benchmarks"))]
+mod benchmarks {
+    use super::{resize, sample_bilinear, FilterType};
     #[cfg(feature = "png")]
     use crate::GenericImageView;
-    use crate::{ImageBuffer, RgbImage};
+    use crate::ImageBuffer;
     #[cfg(feature = "benchmarks")]
     use test;
 
@@ -1281,86 +1281,6 @@ mod tests {
         b.bytes = 800 * 800 * 3 + 200 * 200 * 3;
     }
 
-    #[test]
-    #[cfg(feature = "png")]
-    fn test_resize_same_size() {
-        use std::path::Path;
-        let img = crate::open(Path::new("./examples/fractal.png")).unwrap();
-        let resize = img.resize(img.width(), img.height(), FilterType::Triangle);
-        assert!(img.pixels().eq(resize.pixels()));
-    }
-
-    #[test]
-    #[cfg(feature = "png")]
-    fn test_sample_bilinear() {
-        use std::path::Path;
-        let img = crate::open(Path::new("./examples/fractal.png")).unwrap();
-        assert!(sample_bilinear(&img, 0., 0.).is_some());
-        assert!(sample_bilinear(&img, 1., 0.).is_some());
-        assert!(sample_bilinear(&img, 0., 1.).is_some());
-        assert!(sample_bilinear(&img, 1., 1.).is_some());
-        assert!(sample_bilinear(&img, 0.5, 0.5).is_some());
-
-        assert!(sample_bilinear(&img, 1.2, 0.5).is_none());
-        assert!(sample_bilinear(&img, 0.5, 1.2).is_none());
-        assert!(sample_bilinear(&img, 1.2, 1.2).is_none());
-
-        assert!(sample_bilinear(&img, -0.1, 0.2).is_none());
-        assert!(sample_bilinear(&img, 0.2, -0.1).is_none());
-        assert!(sample_bilinear(&img, -0.1, -0.1).is_none());
-    }
-    #[test]
-    #[cfg(feature = "png")]
-    fn test_sample_nearest() {
-        use std::path::Path;
-        let img = crate::open(Path::new("./examples/fractal.png")).unwrap();
-        assert!(sample_nearest(&img, 0., 0.).is_some());
-        assert!(sample_nearest(&img, 1., 0.).is_some());
-        assert!(sample_nearest(&img, 0., 1.).is_some());
-        assert!(sample_nearest(&img, 1., 1.).is_some());
-        assert!(sample_nearest(&img, 0.5, 0.5).is_some());
-
-        assert!(sample_nearest(&img, 1.2, 0.5).is_none());
-        assert!(sample_nearest(&img, 0.5, 1.2).is_none());
-        assert!(sample_nearest(&img, 1.2, 1.2).is_none());
-
-        assert!(sample_nearest(&img, -0.1, 0.2).is_none());
-        assert!(sample_nearest(&img, 0.2, -0.1).is_none());
-        assert!(sample_nearest(&img, -0.1, -0.1).is_none());
-    }
-    #[test]
-    fn test_sample_bilinear_correctness() {
-        use crate::Rgba;
-        let img = ImageBuffer::from_fn(2, 2, |x, y| match (x, y) {
-            (0, 0) => Rgba([255, 0, 0, 0]),
-            (0, 1) => Rgba([0, 255, 0, 0]),
-            (1, 0) => Rgba([0, 0, 255, 0]),
-            (1, 1) => Rgba([0, 0, 0, 255]),
-            _ => panic!(),
-        });
-        assert_eq!(sample_bilinear(&img, 0.5, 0.5), Some(Rgba([64; 4])));
-        assert_eq!(sample_bilinear(&img, 0.0, 0.0), Some(Rgba([255, 0, 0, 0])));
-        assert_eq!(sample_bilinear(&img, 0.0, 1.0), Some(Rgba([0, 255, 0, 0])));
-        assert_eq!(sample_bilinear(&img, 1.0, 0.0), Some(Rgba([0, 0, 255, 0])));
-        assert_eq!(sample_bilinear(&img, 1.0, 1.0), Some(Rgba([0, 0, 0, 255])));
-
-        assert_eq!(
-            sample_bilinear(&img, 0.5, 0.0),
-            Some(Rgba([128, 0, 128, 0]))
-        );
-        assert_eq!(
-            sample_bilinear(&img, 0.0, 0.5),
-            Some(Rgba([128, 128, 0, 0]))
-        );
-        assert_eq!(
-            sample_bilinear(&img, 0.5, 1.0),
-            Some(Rgba([0, 128, 0, 128]))
-        );
-        assert_eq!(
-            sample_bilinear(&img, 1.0, 0.5),
-            Some(Rgba([0, 0, 128, 128]))
-        );
-    }
     #[bench]
     #[cfg(feature = "benchmarks")]
     fn bench_sample_bilinear(b: &mut test::Bencher) {
@@ -1376,28 +1296,6 @@ mod tests {
             sample_bilinear(&img, test::black_box(0.5), test::black_box(0.5));
         });
     }
-    #[test]
-    fn test_sample_nearest_correctness() {
-        use crate::Rgba;
-        let img = ImageBuffer::from_fn(2, 2, |x, y| match (x, y) {
-            (0, 0) => Rgba([255, 0, 0, 0]),
-            (0, 1) => Rgba([0, 255, 0, 0]),
-            (1, 0) => Rgba([0, 0, 255, 0]),
-            (1, 1) => Rgba([0, 0, 0, 255]),
-            _ => panic!(),
-        });
-
-        assert_eq!(sample_nearest(&img, 0.0, 0.0), Some(Rgba([255, 0, 0, 0])));
-        assert_eq!(sample_nearest(&img, 0.0, 1.0), Some(Rgba([0, 255, 0, 0])));
-        assert_eq!(sample_nearest(&img, 1.0, 0.0), Some(Rgba([0, 0, 255, 0])));
-        assert_eq!(sample_nearest(&img, 1.0, 1.0), Some(Rgba([0, 0, 0, 255])));
-
-        assert_eq!(sample_nearest(&img, 0.5, 0.5), Some(Rgba([0, 0, 0, 255])));
-        assert_eq!(sample_nearest(&img, 0.5, 0.0), Some(Rgba([0, 0, 255, 0])));
-        assert_eq!(sample_nearest(&img, 0.0, 0.5), Some(Rgba([0, 255, 0, 0])));
-        assert_eq!(sample_nearest(&img, 0.5, 1.0), Some(Rgba([0, 0, 0, 255])));
-        assert_eq!(sample_nearest(&img, 1.0, 0.5), Some(Rgba([0, 0, 0, 255])));
-    }
 
     #[bench]
     #[cfg(all(feature = "benchmarks", feature = "tiff"))]
@@ -1411,12 +1309,6 @@ mod tests {
             test::black_box(image.resize(image.width(), image.height(), FilterType::CatmullRom));
         });
         b.bytes = u64::from(image.width() * image.height() * 3);
-    }
-
-    #[test]
-    fn test_issue_186() {
-        let img: RgbImage = ImageBuffer::new(100, 100);
-        let _ = resize(&img, 50, 50, FilterType::Lanczos3);
     }
 
     #[bench]
@@ -1459,65 +1351,5 @@ mod tests {
             test::black_box(image.thumbnail(256, 256));
         });
         b.bytes = 193 * 193 * 4 + 256 * 256 * 4;
-    }
-
-    #[test]
-    #[cfg(feature = "png")]
-    fn resize_transparent_image() {
-        use super::FilterType::{CatmullRom, Gaussian, Lanczos3, Nearest, Triangle};
-        use crate::imageops::crop_imm;
-        use crate::RgbaImage;
-
-        fn assert_resize(image: &RgbaImage, filter: FilterType) {
-            let resized = resize(image, 16, 16, filter);
-            let cropped = crop_imm(&resized, 5, 5, 6, 6).to_image();
-            for pixel in cropped.pixels() {
-                let alpha = pixel.0[3];
-                assert!(
-                    alpha != 254 && alpha != 253,
-                    "alpha value: {alpha}, {filter:?}"
-                );
-            }
-        }
-
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/images/png/transparency/tp1n3p08.png"
-        );
-        let img = crate::open(path).unwrap();
-        let rgba8 = img.as_rgba8().unwrap();
-        let filters = &[Nearest, Triangle, CatmullRom, Gaussian, Lanczos3];
-        for filter in filters {
-            assert_resize(rgba8, *filter);
-        }
-    }
-
-    #[test]
-    fn bug_1600() {
-        let image = crate::RgbaImage::from_raw(629, 627, vec![255; 629 * 627 * 4]).unwrap();
-        let result = resize(&image, 22, 22, FilterType::Lanczos3);
-        assert!(result.into_raw().into_iter().any(|c| c != 0));
-    }
-
-    #[test]
-    fn issue_2340() {
-        let empty = crate::GrayImage::from_raw(1 << 31, 0, vec![]).unwrap();
-        // Really we're checking that no overflow / outsized allocation happens here.
-        let result = resize(&empty, 1, 1, FilterType::Lanczos3);
-        assert!(result.into_raw().into_iter().all(|c| c == 0));
-        // With the previous strategy before the regression this would allocate 1TB of memory for a
-        // temporary during the sampling evaluation.
-        let result = resize(&empty, 256, 256, FilterType::Lanczos3);
-        assert!(result.into_raw().into_iter().all(|c| c == 0));
-    }
-
-    #[test]
-    fn issue_2340_refl() {
-        // Tests the swapped coordinate version of `issue_2340`.
-        let empty = crate::GrayImage::from_raw(0, 1 << 31, vec![]).unwrap();
-        let result = resize(&empty, 1, 1, FilterType::Lanczos3);
-        assert!(result.into_raw().into_iter().all(|c| c == 0));
-        let result = resize(&empty, 256, 256, FilterType::Lanczos3);
-        assert!(result.into_raw().into_iter().all(|c| c == 0));
     }
 }

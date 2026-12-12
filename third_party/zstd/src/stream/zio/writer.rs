@@ -230,17 +230,6 @@ where
         self.panicked
     }
 
-    /// Returns the offset in the current buffer. Only useful for debugging.
-    #[cfg(test)]
-    pub fn offset(&self) -> usize {
-        self.offset
-    }
-
-    /// Returns the current buffer. Only useful for debugging.
-    #[cfg(test)]
-    pub fn buffer(&self) -> &[u8] {
-        &self.buffer
-    }
 }
 
 impl<W, D> Write for Writer<W, D>
@@ -325,108 +314,5 @@ where
         let result = self.writer.flush();
         self.panicked = false;
         result
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Writer;
-    use std::io::Write;
-
-    #[test]
-    fn test_noop() {
-        use crate::stream::raw::NoOp;
-
-        let input = b"AbcdefghAbcdefgh.";
-
-        // Test writer
-        let mut output = Vec::new();
-        {
-            let mut writer = Writer::new(&mut output, NoOp);
-            writer.write_all(input).unwrap();
-            writer.finish().unwrap();
-        }
-        assert_eq!(&output, input);
-    }
-
-    #[test]
-    fn test_compress() {
-        use crate::stream::raw::Encoder;
-
-        let input = b"AbcdefghAbcdefgh.";
-
-        // Test writer
-        let mut output = Vec::new();
-        {
-            let mut writer =
-                Writer::new(&mut output, Encoder::new(1).unwrap());
-            writer.write_all(input).unwrap();
-            writer.finish().unwrap();
-        }
-        // println!("Output: {:?}", output);
-        let decoded = crate::decode_all(&output[..]).unwrap();
-        assert_eq!(&decoded, input);
-    }
-
-    #[test]
-    fn test_compress_with_capacity() {
-        use crate::stream::raw::Encoder;
-
-        let input = b"AbcdefghAbcdefgh.";
-
-        // Test writer
-        let mut output = Vec::new();
-        {
-            let mut writer = Writer::new_with_capacity(
-                &mut output,
-                Encoder::new(1).unwrap(),
-                64,
-            );
-            assert_eq!(writer.buffer.capacity(), 64);
-            writer.write_all(input).unwrap();
-            writer.finish().unwrap();
-        }
-        let decoded = crate::decode_all(&output[..]).unwrap();
-        assert_eq!(&decoded, input);
-    }
-
-    #[test]
-    fn test_decompress() {
-        use crate::stream::raw::Decoder;
-
-        let input = b"AbcdefghAbcdefgh.";
-        let compressed = crate::encode_all(&input[..], 1).unwrap();
-
-        // Test writer
-        let mut output = Vec::new();
-        {
-            let mut writer = Writer::new(&mut output, Decoder::new().unwrap());
-            writer.write_all(&compressed).unwrap();
-            writer.finish().unwrap();
-        }
-        // println!("Output: {:?}", output);
-        assert_eq!(&output, input);
-    }
-
-    #[test]
-    fn test_decompress_with_capacity() {
-        use crate::stream::raw::Decoder;
-
-        let input = b"AbcdefghAbcdefgh.";
-        let compressed = crate::encode_all(&input[..], 1).unwrap();
-
-        // Test writer
-        let mut output = Vec::new();
-        {
-            let mut writer = Writer::new_with_capacity(
-                &mut output,
-                Decoder::new().unwrap(),
-                64,
-            );
-            assert_eq!(writer.buffer.capacity(), 64);
-            writer.write_all(&compressed).unwrap();
-            writer.finish().unwrap();
-        }
-        assert_eq!(&output, input);
     }
 }

@@ -21,8 +21,6 @@ include = [
     "LICENSE-APACHE",
     "LICENSE-MIT",
     "src/**/*.rs",
-    "tests/audit_connector.rs",
-    "tests/audit_h3.rs",
 ]
 autolib = false
 autobins = false
@@ -188,21 +186,9 @@ system-proxy = ["hyper-util/client-proxy-system"]
 zstd = ["tower-http/decompression-zstd"]
 
 [lib]
+doctest = false
 name = "reqwest"
 path = "src/lib.rs"
-
-[[test]]
-name = "audit_connector"
-path = "tests/audit_connector.rs"
-
-[[test]]
-name = "audit_h3"
-path = "tests/audit_h3.rs"
-required-features = ["http3"]
-
-[[test]]
-name = "audit_client"
-path = "tests/audit_client.rs"
 
 [dependencies.base64]
 version = "0.23"

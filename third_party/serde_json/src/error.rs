@@ -93,6 +93,16 @@ impl Error {
         self.classify() == Category::Syntax
     }
 
+    /// Whether the parser rejected a container at its nesting limit.
+    pub fn is_recursion_limit_exceeded(&self) -> bool {
+        matches!(self.err.code, ErrorCode::RecursionLimitExceeded)
+    }
+
+    /// Whether the number cannot be represented in the requested range.
+    pub fn is_number_out_of_range(&self) -> bool {
+        matches!(self.err.code, ErrorCode::NumberOutOfRange)
+    }
+
     /// Returns true if this error was caused by input data that was
     /// semantically incorrect.
     ///

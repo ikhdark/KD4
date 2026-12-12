@@ -364,6 +364,9 @@ pub struct GetAccountParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct GetAccountResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub requires_openai_auth: Option<bool>,
     pub account: Option<Account>,
     /// Authoritative routing for the signed-in ChatGPT workspace, when available.
     #[serde(default)]

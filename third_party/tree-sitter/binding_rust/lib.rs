@@ -385,6 +385,10 @@ impl From<ffi::TSQuantifier> for CaptureQuantifier {
 }
 
 /// A stateful object for executing a [`Query`] on a syntax [`Tree`].
+///
+/// Intersecting and containing ranges (both byte and point), the maximum
+/// start depth, and the match limit persist across executions. Set them
+/// explicitly before reusing a cursor for a search with different bounds.
 #[doc(alias = "TSQueryCursor")]
 pub struct QueryCursor {
     ptr: NonNull<ffi::TSQueryCursor>,
@@ -481,6 +485,8 @@ pub struct IncludedRangesError(pub usize);
 /// An error that occurred when trying to create a [`Query`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct QueryError {
+    /// Zero-based row. Predicate errors report the start of the containing
+    /// pattern because predicate steps do not retain source coordinates.
     pub row: usize,
     pub column: usize,
     pub offset: usize,
@@ -2769,12 +2775,10 @@ impl Query {
                 }
             };
 
-            let byte_offset = unsafe { ffi::ts_query_start_byte_for_pattern(ptr.0, i as u32) };
-            let row = source
-                .char_indices()
-                .take_while(|(i, _)| *i < byte_offset as usize)
-                .filter(|(_, c)| *c == '\n')
-                .count();
+            let error_at_pattern = |message| {
+                let offset = unsafe { ffi::ts_query_start_byte_for_pattern(ptr.0, i as u32) };
+                predicate_error(source, offset as usize, message)
+            };
 
             use ffi::TSQueryPredicateStepType as T;
             const TYPE_DONE: T = ffi::TSQueryPredicateStepTypeDone;
@@ -2791,8 +2795,7 @@ impl Query {
                 }
 
                 if p[0].type_ != TYPE_STRING {
-                    return Err(predicate_error(
-                        row,
+                    return Err(error_at_pattern(
                         format!(
                             "Expected predicate to start with a function name. Got @{}.",
                             query_error_name(capture_names[p[0].value_id as usize]),
@@ -2805,8 +2808,7 @@ impl Query {
                 match operator_name {
                     "eq?" | "not-eq?" | "any-eq?" | "any-not-eq?" => {
                         if p.len() != 3 {
-                            return Err(predicate_error(
-                                row,
+                            return Err(error_at_pattern(
                                 format!(
                                     "Wrong number of arguments to #{operator_name} predicate. Expected 2, got {}.",
                                     p.len() - 1
@@ -2814,8 +2816,7 @@ impl Query {
                             ));
                         }
                         if p[1].type_ != TYPE_CAPTURE {
-                            return Err(predicate_error(
-                                row,
+                            return Err(error_at_pattern(
                                 format!(
                                     "First argument to #{operator_name} predicate must be a capture name. Got literal \"{}\".",
                                     query_error_name(string_values[p[1].value_id as usize]),
@@ -2848,8 +2849,7 @@ impl Query {
 
                     "match?" | "not-match?" | "any-match?" | "any-not-match?" => {
                         if p.len() != 3 {
-                            return Err(predicate_error(
-                                row,
+                            return Err(error_at_pattern(
                                 format!(
                                     "Wrong number of arguments to #{operator_name} predicate. Expected 2, got {}.",
                                     p.len() - 1
@@ -2857,8 +2857,7 @@ impl Query {
                             ));
                         }
                         if p[1].type_ != TYPE_CAPTURE {
-                            return Err(predicate_error(
-                                row,
+                            return Err(error_at_pattern(
                                 format!(
                                     "First argument to #{operator_name} predicate must be a capture name. Got literal \"{}\".",
                                     query_error_name(string_values[p[1].value_id as usize]),
@@ -2866,8 +2865,7 @@ impl Query {
                             ));
                         }
                         if p[2].type_ == TYPE_CAPTURE {
-                            return Err(predicate_error(
-                                row,
+                            return Err(error_at_pattern(
                                 format!(
                                     "Second argument to #{operator_name} predicate must be a literal. Got capture @{}.",
                                     query_error_name(capture_names[p[2].value_id as usize]),
@@ -2886,10 +2884,10 @@ impl Query {
                         text_predicates.push(TextPredicateCapture::MatchString(
                             p[1].value_id,
                             regex::bytes::Regex::new(regex).map_err(|_| {
-                                predicate_error(
-                                    row,
-                                    format!("Invalid regex '{}'", query_error_name(regex)),
-                                )
+                                error_at_pattern(format!(
+                                    "Invalid regex '{}' for #{operator_name} predicate.",
+                                    query_error_name(regex),
+                                ))
                             })?,
                             is_positive,
                             match_all,
@@ -2897,7 +2895,7 @@ impl Query {
                     }
 
                     "set!" => property_settings.push(Self::parse_property(
-                        row,
+                        &error_at_pattern,
                         operator_name,
                         &capture_names,
                         &string_values,
@@ -2906,7 +2904,7 @@ impl Query {
 
                     "is?" | "is-not?" => property_predicates.push((
                         Self::parse_property(
-                            row,
+                            &error_at_pattern,
                             operator_name,
                             &capture_names,
                             &string_values,
@@ -2917,8 +2915,7 @@ impl Query {
 
                     "any-of?" | "not-any-of?" => {
                         if p.len() < 2 {
-                            return Err(predicate_error(
-                                row,
+                            return Err(error_at_pattern(
                                 format!(
                                     "Wrong number of arguments to #{operator_name} predicate. Expected at least 1, got {}.",
                                     p.len() - 1
@@ -2926,8 +2923,7 @@ impl Query {
                             ));
                         }
                         if p[1].type_ != TYPE_CAPTURE {
-                            return Err(predicate_error(
-                                row,
+                            return Err(error_at_pattern(
                                 format!(
                                     "First argument to #{operator_name} predicate must be a capture name. Got literal \"{}\".",
                                     query_error_name(string_values[p[1].value_id as usize]),
@@ -2939,8 +2935,7 @@ impl Query {
                         let mut values = Vec::new();
                         for arg in &p[2..] {
                             if arg.type_ == TYPE_CAPTURE {
-                                return Err(predicate_error(
-                                    row,
+                                return Err(error_at_pattern(
                                     format!(
                                         "Arguments to #{operator_name} predicate must be literals. Got capture @{}.",
                                         query_error_name(capture_names[arg.value_id as usize]),
@@ -3162,8 +3157,8 @@ impl Query {
     pub fn deep_clone(&self) -> Self {
         let ptr = unsafe { ffi::ts_query_copy(self.ptr.as_ptr()) };
         // SAFETY: from_raw_parts re-derives all Rust-side fields from the C
-        // object. The source string is only used for predicate error row
-        // numbers. Since this is a copy of an already-valid query, it cannot
+        // object. The source string is only used for predicate error locations.
+        // Since this is a copy of an already-valid query, it cannot
         // return an error.
         unsafe { Self::from_raw_parts(ptr, "").unwrap_unchecked() }
     }
@@ -3209,17 +3204,16 @@ impl Query {
     }
 
     fn parse_property(
-        row: usize,
+        error_at_pattern: &impl Fn(String) -> QueryError,
         function_name: &str,
         capture_names: &[&str],
         string_values: &[&str],
         args: &[ffi::TSQueryPredicateStep],
     ) -> Result<QueryProperty, QueryError> {
         if args.is_empty() || args.len() > 3 {
-            return Err(predicate_error(
-                row,
+            return Err(error_at_pattern(
                 format!(
-                    "Wrong number of arguments to {function_name} predicate. Expected 1 to 3, got {}.",
+                    "Wrong number of arguments to #{function_name} predicate. Expected 1 to 3, got {}.",
                     args.len(),
                 ),
             ));
@@ -3232,10 +3226,9 @@ impl Query {
         for arg in args {
             if arg.type_ == ffi::TSQueryPredicateStepTypeCapture {
                 if capture_id.is_some() {
-                    return Err(predicate_error(
-                        row,
+                    return Err(error_at_pattern(
                         format!(
-                            "Invalid arguments to {function_name} predicate. Unexpected second capture name @{}",
+                            "Invalid arguments to #{function_name} predicate. Unexpected second capture name @{}",
                             query_error_name(capture_names[arg.value_id as usize])
                         ),
                     ));
@@ -3246,10 +3239,9 @@ impl Query {
             } else if value.is_none() {
                 value = Some(string_values[arg.value_id as usize]);
             } else {
-                return Err(predicate_error(
-                    row,
+                return Err(error_at_pattern(
                     format!(
-                        "Invalid arguments to {function_name} predicate. Unexpected third argument @{}",
+                        "Invalid arguments to #{function_name} predicate. Unexpected third literal argument \"{}\".",
                         query_error_name(string_values[arg.value_id as usize])
                     ),
                 ));
@@ -3259,9 +3251,8 @@ impl Query {
         if let Some(key) = key {
             Ok(QueryProperty::new(key, value, capture_id))
         } else {
-            Err(predicate_error(
-                row,
-                format!("Invalid arguments to {function_name} predicate. Missing key argument"),
+            Err(error_at_pattern(
+                format!("Invalid arguments to #{function_name} predicate. Missing key argument"),
             ))
         }
     }
@@ -3293,8 +3284,9 @@ impl QueryCursor {
         unsafe { ffi::ts_query_cursor_match_limit(self.ptr.as_ptr()) }
     }
 
-    /// Set the maximum number of in-progress matches for this cursor.  The
-    /// limit must be > 0 and <= 65536.
+    /// Set the maximum number of concurrent capture lists for this cursor.
+    /// The default is `u32::MAX`. At the limit, the cursor can discard
+    /// matches that need a capture list; see [`Self::did_exceed_match_limit`].
     #[doc(alias = "ts_query_cursor_set_match_limit")]
     pub fn set_match_limit(&mut self, limit: u32) {
         unsafe {
@@ -4262,12 +4254,21 @@ fn query_error_excerpt(line: &str, column: usize) -> String {
 }
 
 #[must_use]
-const fn predicate_error(row: usize, message: String) -> QueryError {
+fn predicate_error(source: &str, offset: usize, message: String) -> QueryError {
+    let offset = offset.min(source.len());
+    let mut row = 0;
+    let mut line_start = 0;
+    for (i, &byte) in source.as_bytes()[..offset].iter().enumerate() {
+        if byte == b'\n' {
+            row += 1;
+            line_start = i + 1;
+        }
+    }
     QueryError {
         kind: QueryErrorKind::Predicate,
         row,
-        column: 0,
-        offset: 0,
+        column: offset - line_start,
+        offset,
         message,
     }
 }

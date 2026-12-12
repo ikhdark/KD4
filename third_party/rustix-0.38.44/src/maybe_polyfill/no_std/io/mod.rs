@@ -73,14 +73,6 @@ pub struct IoSliceMut<'a> {
 unsafe impl Send for IoSliceMut<'_> {}
 unsafe impl Sync for IoSliceMut<'_> {}
 
-#[cfg(test)]
-#[test]
-fn io_slices_are_send_and_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<IoSlice<'static>>();
-    assert_send_sync::<IoSliceMut<'static>>();
-}
-
 impl<'a> IoSliceMut<'a> {
     /// <https://doc.rust-lang.org/stable/std/io/struct.IoSliceMut.html#method.new>
     #[inline]

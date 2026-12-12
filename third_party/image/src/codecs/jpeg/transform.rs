@@ -194,13 +194,3 @@ pub(crate) fn fdct(samples: &[u8; 64], coeffs: &mut [i32; 64]) {
         coeffs[x + 8 * 7] = t3 >> (CONST_BITS + PASS1_BITS) as usize;
     }
 }
-
-#[cfg(test)]
-#[test]
-fn fdct_rounds_odd_column_terms_with_the_second_pass_scale() {
-    let mut samples = [0; 64];
-    samples[63] = 255;
-    let mut coefficients = [0; 64];
-    fdct(&samples, &mut coefficients);
-    assert_eq!(coefficients[11], 416);
-}

@@ -3201,6 +3201,11 @@
           ],
           "description": "Working directory captured for the thread."
         },
+        "ephemeral": {
+          "default": false,
+          "description": "Required by native clients even though all KD4 threads are durable.",
+          "type": "boolean"
+        },
         "forkedFromId": {
           "description": "Source thread id when this thread was created by forking another thread.",
           "type": [
@@ -3218,6 +3223,14 @@
             }
           ],
           "description": "Optional Git metadata captured when the thread was created."
+        },
+        "historyMode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ThreadHistoryMode"
+            }
+          ],
+          "default": "legacy"
         },
         "id": {
           "description": "Identifier for this thread. Codex-generated thread IDs are UUIDv7.",
@@ -3395,6 +3408,14 @@
         "threadId"
       ],
       "type": "object"
+    },
+    "ThreadHistoryMode": {
+      "description": "History contract reported to clients that predate the single durable store.",
+      "enum": [
+        "legacy",
+        "paginated"
+      ],
+      "type": "string"
     },
     "ThreadId": {
       "type": "string"

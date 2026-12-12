@@ -193,10 +193,6 @@ impl<T: Match + Ord> DirectiveSet<T> {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::filter) fn into_vec(self) -> FilterVec<T> {
-        self.directives
-    }
 }
 
 impl<T: Match + Ord> FromIterator<T> for DirectiveSet<T> {
@@ -348,7 +344,7 @@ impl Match for StaticDirective {
             }
         }
 
-        if meta.is_event() && !self.field_names.is_empty() {
+        if !self.field_names.is_empty() {
             let fields = meta.fields();
             for name in &self.field_names {
                 if fields.field(name).is_none() {

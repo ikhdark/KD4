@@ -536,7 +536,11 @@ class AsyncCodexClient:
         initial_delay_s: float = 0.25,
         max_delay_s: float = 2.0,
     ) -> ModelT:
-        """Send a typed request with the sync client's overload retry policy."""
+        """Retry explicit replayable overloads for a raw request.
+
+        Use turn_start() for lifecycle starts that need notification ownership
+        and late acknowledgment handling; this helper does not provide either.
+        """
         return await self._run_sync(
             lambda: self._sync.request_with_retry_on_overload(
                 method, params, response_model=response_model, max_attempts=max_attempts,
@@ -605,11 +609,17 @@ class AsyncCodexClient:
         *,
         cancel_on_close: bool = False,
     ) -> AsyncIterator[AgentMessageDeltaNotification]:
-        """Yield text deltas; failed turns raise, interrupted turns end normally."""
+        """Start one turn and yield its text deltas, not its final result.
+
+        Failed turns raise and interrupted turns end normally. Do not use
+        normal iterator exhaustion as proof of success. Use a turn handle
+        for raw progress and completion events, or use its run() to collect
+        a final result instead of starting another turn.
+        """
         started, origin = await self._turn_start_owned(thread_id, text, params)
         turn_id = started.turn.id
         with origin.router.consume_turn(turn_id, register=False) as notifications:
-            completed = False
+            completed = failed = False
             try:
                 while True:
                     notification = await notifications.get_async()
@@ -629,8 +639,13 @@ class AsyncCodexClient:
                         if notification.payload.thread_id != thread_id:
                             raise CodexError("turn completion returned a different thread")
                         completed = True
-                        _raise_for_failed_turn(notification.payload.turn)
+                        _raise_for_failed_turn(notification.payload.turn, thread_id=thread_id)
                         break
+            except GeneratorExit:
+                raise
+            except BaseException:
+                failed = True
+                raise
             finally:
                 try:
                     if cancel_on_close and not completed:
@@ -639,5 +654,8 @@ class AsyncCodexClient:
                             expected_epoch=origin.epoch,
                             control=True,
                         )
+                except BaseException:
+                    if not failed:
+                        raise
                 finally:
                     origin.router.unregister_turn(turn_id)

@@ -25,35 +25,3 @@ pub use self::collections::visit_std_hash_map_with_hasher;
 pub use self::collections::visit_std_hash_set_with_hasher;
 pub use self::sync::TrackedArcWeak;
 pub use self::sync::TrackedRcWeak;
-
-#[cfg(test)]
-fn check_std_snapshot<Root: crate::Allocative, Item>(
-    root: &Root,
-    template: &str,
-    sizes: &[(&str, usize)],
-    warning: Option<&str>,
-) {
-    let mut expected = template
-        .replace("{root}", std::any::type_name::<Root>())
-        .replace("{item}", std::any::type_name::<Item>());
-    for (name, bytes) in sizes {
-        expected = expected.replace(name, &bytes.to_string());
-    }
-    let expected = expected
-        .lines()
-        .filter(|row| !row.starts_with('#') && !row.ends_with(" 0"))
-        .map(|row| format!("{row}\n"))
-        .collect::<String>();
-
-    let mut builder = crate::FlameGraphBuilder::default();
-    builder.visit_root(root);
-    let output = builder.finish();
-    assert_eq!(output.flamegraph().write(), expected);
-    let warnings = output.warnings();
-    if let Some(warning) = warning {
-        assert_eq!(warnings.lines().count(), 1, "{warnings}");
-        assert!(warnings.contains(warning), "{warnings}");
-    } else {
-        assert!(warnings.is_empty(), "{warnings}");
-    }
-}

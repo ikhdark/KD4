@@ -13,11 +13,23 @@
       },
       {
         "old": "\n/// Finds the workspace root for a manifest, with minimal verification.\n///\n/// This is similar to `find_workspace_root`, but additionally verifies that the\n/// package and workspace agree on each other:\n/// - If the package has an explicit `package.workspace` pointer, it is trusted\n/// - Otherwise, the workspace must include the package in its `members` list\npub fn find_workspace_root_with_membership_check(\n    manifest_path: &Path,\n    gctx: &GlobalContext,\n",
-        "new": "\n/// Finds the workspace root for a manifest, with minimal verification.\n///\n/// An explicit `package.workspace` pointer is accepted only if the referenced\n/// workspace explicitly includes the package and does not exclude it.\n/// Without a pointer, the ancestor search can reuse an eligible cached root;\n/// otherwise it checks explicit membership and exclusion in candidate manifests.\n/// A `None` result does not rule out implicit path dependency membership.\npub fn find_workspace_root_with_membership_check(\n    manifest_path: &Path,\n    gctx: &GlobalContext,\n"
+        "new": "\n/// Finds the workspace root for a manifest, with minimal verification.\n///\n/// An explicit `package.workspace` pointer is accepted only if the referenced\n/// workspace explicitly includes the package and does not exclude it.\n/// Without a pointer, check the nearest eligible ancestor. A cached root\n/// alone does not establish explicit membership.\n/// A `None` result does not rule out implicit path dependency membership.\npub fn find_workspace_root_with_membership_check(\n    manifest_path: &Path,\n    gctx: &GlobalContext,\n"
       },
       {
         "old": "                    return Ok(Some(ws_manifest_path));\n                }\n            }\n            // Workspace doesn't agree with the pointer - not a valid workspace root\n            Ok(None)\n        }\n        WorkspaceConfig::Member { root: None } => {\n",
         "new": "                    return Ok(Some(ws_manifest_path));\n                }\n            }\n            // The pointer could not be confirmed by explicit membership.\n            Ok(None)\n        }\n        WorkspaceConfig::Member { root: None } => {\n"
+      },
+      {
+        "old": "            // No explicit pointer, walk up with membership validation\n            find_workspace_root_with_loader(manifest_path, gctx, |candidate_manifest_path| {\n                let source_id = SourceId::for_manifest_path(candidate_manifest_path)?;\n                let manifest = read_manifest(candidate_manifest_path, source_id, gctx)?;\n                if let WorkspaceConfig::Root(ref root_config) = *manifest.workspace_config() {\n                    if root_config.is_explicitly_listed_member(manifest_path)\n                        && !root_config.is_excluded(manifest_path)\n                    {\n                        return Ok(Some(candidate_manifest_path.to_path_buf()));\n                    }\n                }\n                Ok(None)\n            })\n",
+        "new": "            // Stop at the first root normal discovery would select. An unconfirmed\n            // candidate needs full workspace loading, not a search for an outer root.\n            let candidate = search_workspace_ancestors(manifest_path, gctx, |path| {\n                let source_id = SourceId::for_manifest_path(path)?;\n                let manifest = read_manifest(path, source_id, gctx)?;\n                let config = manifest.workspace_config();\n                let Some(root) = config.get_ws_root(path, manifest_path) else {\n                    return Ok(None);\n                };\n                let confirmed = matches!(config, WorkspaceConfig::Root(ws)\n                    if ws.is_explicitly_listed_member(manifest_path));\n                Ok(Some(confirmed.then_some(root)))\n            })?;\n            Ok(candidate.flatten())\n"
+      },
+      {
+        "old": "    mut loader: impl FnMut(&Path) -> CargoResult<Option<PathBuf>>,",
+        "new": "    loader: impl FnMut(&Path) -> CargoResult<Option<PathBuf>>,"
+      },
+      {
+        "old": "    for ances_manifest_path in find_root_iter(manifest_path, gctx) {",
+        "new": "    search_workspace_ancestors(manifest_path, gctx, loader)\n}\n\nfn search_workspace_ancestors<T>(\n    manifest_path: &Path,\n    gctx: &GlobalContext,\n    mut loader: impl FnMut(&Path) -> CargoResult<Option<T>>,\n) -> CargoResult<Option<T>> {\n    for ances_manifest_path in find_root_iter(manifest_path, gctx) {"
       }
     ]
   },
@@ -27,7 +39,7 @@
     "edits": [
       {
         "old": "        let explicit_dep_activation = self.is_explicit_dep_activation(dep_key);\n        let status = self.dep_status(dep_key);\n\n        if let Some(toml_edit::Item::Table(feature_table)) =\n            self.data.as_table_mut().get_mut(\"features\")\n        {\n            for (_feature, mut feature_values) in feature_table.iter_mut() {\n                if let toml_edit::Item::Value(toml_edit::Value::Array(feature_values)) =\n",
-        "new": "        let explicit_dep_activation = self.is_explicit_dep_activation(dep_key);\n        let status = self.dep_status(dep_key);\n\n        if let Some(feature_table) = self\n            .data\n            .as_table_mut()\n            .get_mut(\"features\")\n            .and_then(toml_edit::Item::as_table_like_mut)\n        {\n            for (_feature, mut feature_values) in feature_table.iter_mut() {\n                if let toml_edit::Item::Value(toml_edit::Value::Array(feature_values)) =\n"
+        "new": "        let explicit_dep_activation = self.is_explicit_dep_activation(dep_key);\n        let status = self.dep_status(dep_key);\n\n        if let Some(feature_table) = self\n            .data\n            .as_table_mut()\n            .get_mut(\"features\")\n            .and_then(toml_edit::Item::as_table_like_mut)\n        {\n            // A named feature takes precedence over an implicit optional dependency.\n            let preserve_bare_feature = explicit_dep_activation\n                || feature_table.get(dep_key).is_some_and(|item| !item.is_none());\n            for (_feature, mut feature_values) in feature_table.iter_mut() {\n                if let toml_edit::Item::Value(toml_edit::Value::Array(feature_values)) =\n"
       },
       {
         "old": "    }\n\n    pub fn is_explicit_dep_activation(&self, dep_key: &str) -> bool {\n        if let Some(toml_edit::Item::Table(feature_table)) = self.data.as_table().get(\"features\") {\n            for values in feature_table\n                .iter()\n                .map(|(_, a)| a)\n",
@@ -35,7 +47,35 @@
       },
       {
         "old": "    fn dep_status(&self, dep_key: &str) -> DependencyStatus {\n        let mut status = DependencyStatus::None;\n        for (_, tbl) in self.get_sections() {\n            if let toml_edit::Item::Table(tbl) = tbl {\n                if let Some(dep_item) = tbl.get(dep_key) {\n                    let optional = dep_item\n                        .get(\"optional\")\n                        .and_then(|i| i.as_value())\n                        .and_then(|i| i.as_bool())\n                        .unwrap_or(false);\n                    if optional {\n                        return DependencyStatus::Optional;\n                    } else {\n                        status = DependencyStatus::Required;\n                    }\n                }\n            }\n        }\n",
-        "new": "    fn dep_status(&self, dep_key: &str) -> DependencyStatus {\n        let mut status = DependencyStatus::None;\n        for (_, tbl) in self.get_sections() {\n            if let Some(dep_item) = tbl.as_table_like().and_then(|tbl| tbl.get(dep_key)) {\n                let optional = dep_item\n                    .get(\"optional\")\n                    .and_then(|i| i.as_value())\n                    .and_then(|i| i.as_bool())\n                    .unwrap_or(false);\n                if optional {\n                    return DependencyStatus::Optional;\n                } else {\n                    status = DependencyStatus::Required;\n                }\n            }\n        }\n"
+        "new": "    fn dep_status(&self, dep_key: &str) -> DependencyStatus {\n        let mut status = DependencyStatus::None;\n        let targets = self\n            .data\n            .get(\"target\")\n            .and_then(toml_edit::Item::as_table_like)\n            .into_iter()\n            .flat_map(toml_edit::TableLike::iter)\n            .filter_map(|(_, target)| target.as_table_like());\n        for owner in std::iter::once(self.data.as_table() as &dyn toml_edit::TableLike).chain(targets) {\n            // Match the parser's per-table precedence for legacy spellings.\n            // Inline tables can still contain Item::None after remove_from_table.\n            for (key, legacy) in [\n                (\"dependencies\", None),\n                (\"dev-dependencies\", Some(\"dev_dependencies\")),\n                (\"build-dependencies\", Some(\"build_dependencies\")),\n            ] {\n                let dep = owner\n                    .get(key)\n                    .filter(|item| !item.is_none())\n                    .or_else(|| legacy.and_then(|alias| owner.get(alias)))\n                    .and_then(toml_edit::Item::as_table_like)\n                    .and_then(|table| table.get(dep_key))\n                    .filter(|item| !item.is_none());\n                if let Some(dep) = dep {\n                    if dep.get(\"optional\").and_then(|item| item.as_bool()) == Some(true) {\n                        return DependencyStatus::Optional;\n                    }\n                    status = DependencyStatus::Required;\n                }\n            }\n        }\n"
+      },
+      {
+        "old": "                        explicit_dep_activation,",
+        "new": "                        preserve_bare_feature,"
+      },
+      {
+        "old": "fn fix_feature_activations(\n    feature_values: &mut toml_edit::Array,\n    dep_key: &str,\n    status: DependencyStatus,\n    explicit_dep_activation: bool,\n) {\n    let remove_list: Vec<usize> = feature_values\n        .iter()\n        .enumerate()\n        .filter_map(|(idx, value)| value.as_str().map(|s| (idx, s)))\n        .filter_map(|(idx, value)| {\n            let parsed_value = FeatureValue::new(value.into());\n            match status {\n                DependencyStatus::None => match (parsed_value, explicit_dep_activation) {\n                    (FeatureValue::Feature(dep_name), false)\n                    | (FeatureValue::Dep { dep_name }, _)\n                    | (FeatureValue::DepFeature { dep_name, .. }, _) => dep_name == dep_key,\n                    _ => false,\n                },\n                DependencyStatus::Optional => false,\n                DependencyStatus::Required => match (parsed_value, explicit_dep_activation) {\n                    (FeatureValue::Feature(dep_name), false)\n                    | (FeatureValue::Dep { dep_name }, _) => dep_name == dep_key,\n                    (FeatureValue::Feature(_), true) | (FeatureValue::DepFeature { .. }, _) => {\n                        false\n                    }\n                },\n            }\n            .then(|| idx)\n        })\n        .collect();\n\n",
+        "new": "fn fix_feature_activations(\n    feature_values: &mut toml_edit::Array,\n    dep_key: &str,\n    status: DependencyStatus,\n    preserve_bare_feature: bool,\n) {\n    let remove_list: Vec<usize> = feature_values\n        .iter()\n        .enumerate()\n        .filter_map(|(idx, value)| value.as_str().map(|s| (idx, s)))\n        .filter_map(|(idx, value)| {\n            let parsed_value = FeatureValue::new(value.into());\n            match status {\n                DependencyStatus::None => match (parsed_value, preserve_bare_feature) {\n                    (FeatureValue::Feature(dep_name), false)\n                    | (FeatureValue::Dep { dep_name }, _)\n                    | (FeatureValue::DepFeature { dep_name, .. }, _) => dep_name == dep_key,\n                    _ => false,\n                },\n                DependencyStatus::Optional => false,\n                DependencyStatus::Required => match (parsed_value, preserve_bare_feature) {\n                    (FeatureValue::Feature(dep_name), false)\n                    | (FeatureValue::Dep { dep_name }, _) => dep_name == dep_key,\n                    (FeatureValue::Feature(_), true) | (FeatureValue::DepFeature { .. }, _) => {\n                        false\n                    }\n                },\n            }\n            .then(|| idx)\n        })\n        .collect();\n\n"
+      },
+      {
+        "old": "        cargo_util::paths::write_atomic(&path, raw.as_bytes())",
+        "new": "        // toml_edit renders LF, even when the input used CRLF. Restore the\n        // original convention before comparing or replacing any bytes.\n        let mut raw = raw;\n        if self.raw.contains(\"\\r\\n\")\n            && self.raw.split_inclusive('\\n').all(|line| {\n                !line.ends_with('\\n') || line.ends_with(\"\\r\\n\")\n            })\n        {\n            raw = raw.replace(\"\\r\\n\", \"\\n\").replace('\\n', \"\\r\\n\");\n        }\n        if self.embedded.is_none() {\n            if self.raw.starts_with('\\u{feff}') && !raw.starts_with('\\u{feff}') {\n                raw.insert(0, '\\u{feff}');\n            }\n            if !self.raw.ends_with('\\n') && raw.ends_with('\\n') {\n                raw.pop();\n                if raw.ends_with('\\r') {\n                    raw.pop();\n                }\n            }\n        }\n        if raw.as_bytes() == self.raw.as_bytes() {\n            return Ok(());\n        }\n        cargo_util::paths::write_atomic(&path, raw.as_bytes())"
+      },
+      {
+        "old": "            if let Some(table) = dep_item.as_inline_table_mut() {\n                // So long as we don't have `Cargo.toml` auto-formatting and inline-tables can only\n                // be on one line, there isn't really much in the way of interesting formatting to\n                // include (no comments), so let's just wipe it clean\n                table.fmt();\n            }\n",
+        "new": ""
+      },
+      {
+        "old": "    fn dep_status(&self, dep_key: &str) -> DependencyStatus {\n        let mut status = DependencyStatus::None;\n        let targets = self\n            .data\n            .get(\"target\")\n            .and_then(toml_edit::Item::as_table_like)\n            .into_iter()\n            .flat_map(toml_edit::TableLike::iter)\n            .filter_map(|(_, target)| target.as_table_like());\n        for owner in std::iter::once(self.data.as_table() as &dyn toml_edit::TableLike).chain(targets) {\n            // Match the parser's per-table precedence for legacy spellings.\n            // Inline tables can still contain Item::None after remove_from_table.\n            for (key, legacy) in [\n                (\"dependencies\", None),\n                (\"dev-dependencies\", Some(\"dev_dependencies\")),\n                (\"build-dependencies\", Some(\"build_dependencies\")),\n            ] {\n                let dep = owner\n                    .get(key)\n                    .filter(|item| !item.is_none())\n                    .or_else(|| legacy.and_then(|alias| owner.get(alias)))\n                    .and_then(toml_edit::Item::as_table_like)\n                    .and_then(|table| table.get(dep_key))\n                    .filter(|item| !item.is_none());\n                if let Some(dep) = dep {\n                    if dep.get(\"optional\").and_then(|item| item.as_bool()) == Some(true) {\n                        return DependencyStatus::Optional;\n                    }\n                    status = DependencyStatus::Required;\n                }\n            }\n        }\n",
+        "new": "    /// The active normal, build and dev dependency tables, including target-specific\n    /// declarations and the parser's precedence for legacy spellings.\n    pub fn effective_dependency_tables(&self) -> impl Iterator<Item = &dyn toml_edit::TableLike> {\n        let targets = self\n            .data\n            .get(\"target\")\n            .and_then(toml_edit::Item::as_table_like)\n            .into_iter()\n            .flat_map(toml_edit::TableLike::iter)\n            .filter_map(|(_, target)| target.as_table_like());\n        std::iter::once(self.data.as_table() as &dyn toml_edit::TableLike)\n            .chain(targets)\n            .flat_map(|owner| {\n                [\n                    (\"dependencies\", None),\n                    (\"dev-dependencies\", Some(\"dev_dependencies\")),\n                    (\"build-dependencies\", Some(\"build_dependencies\")),\n                ]\n                .into_iter()\n                .filter_map(move |(key, legacy)| {\n                    owner\n                        .get(key)\n                        .filter(|item| !item.is_none())\n                        .or_else(|| legacy.and_then(|alias| owner.get(alias)))\n                        .and_then(toml_edit::Item::as_table_like)\n                })\n            })\n    }\n\n    fn dep_status(&self, dep_key: &str) -> DependencyStatus {\n        let mut status = DependencyStatus::None;\n        for table in self.effective_dependency_tables() {\n            if let Some(dep) = table.get(dep_key).filter(|item| !item.is_none()) {\n                if dep.get(\"optional\").and_then(|item| item.as_bool()) == Some(true) {\n                    return DependencyStatus::Optional;\n                }\n                status = DependencyStatus::Required;\n            }\n        }\n"
+      },
+      {
+        "old": "pub fn str_or_1_len_table(item: &toml_edit::Item) -> bool {",
+        "new": "/// Insert a feature without reformatting existing values. For multiline arrays,\n/// use the neighboring value's indentation without duplicating its comments.\npub(crate) fn insert_array_string(array: &mut toml_edit::Array, index: usize, value: &str) {\n    let multiline_prefix = |s: &str| {\n        let newline = s.rfind('\\n')?;\n        let start = if s[..newline].ends_with('\\r') {\n            newline - 1\n        } else {\n            newline\n        };\n        s[newline + 1..]\n            .bytes()\n            .all(|b| matches!(b, b' ' | b'\\t'))\n            .then(|| s[start..].to_owned())\n    };\n    let indent = array\n        .get(index)\n        .or_else(|| index.checked_sub(1).and_then(|i| array.get(i)))\n        .and_then(|v| v.decor().prefix())\n        .and_then(|s| s.as_str())\n        .and_then(multiline_prefix);\n    let mut value = toml_edit::Value::from(value);\n    if let Some(indent) = indent {\n        value.decor_mut().set_prefix(indent);\n    }\n\n    // A comment immediately after a comma belongs to the previous\n    // element, although toml_edit stores it in the following decor.\n    if index > 0 {\n        let transfer = |prefix: &str| {\n            let newline = prefix.find('\\n')?;\n            let line = prefix[..newline].trim_start_matches([' ', '\\t']);\n            if !line.starts_with('#') {\n                return None;\n            }\n            let start = newline - usize::from(prefix[..newline].ends_with('\\r'));\n            Some((prefix[..start].to_owned(), prefix[start..].to_owned()))\n        };\n        let split = if let Some(next) = array.get_mut(index) {\n            let decor = next.decor_mut();\n            let split = decor.prefix().and_then(|p| p.as_str()).and_then(transfer);\n            if let Some((_, tail)) = &split {\n                decor.set_prefix(tail.clone());\n            }\n            split\n        } else if array.trailing_comma() {\n            let split = array.trailing().as_str().and_then(transfer);\n            if let Some((_, tail)) = &split {\n                array.set_trailing(tail.clone());\n            }\n            split\n        } else {\n            None\n        };\n        if let Some((comment, newline)) = split {\n            let prefix = value\n                .decor()\n                .prefix()\n                .and_then(|p| p.as_str())\n                .unwrap_or(if newline.starts_with('\\r') { \"\\r\\n    \" } else { \"\\n    \" });\n            let prefix = format!(\"{comment}{prefix}\");\n            value.decor_mut().set_prefix(prefix);\n        }\n    }\n    array.insert_formatted(index, value);\n}\n\npub fn str_or_1_len_table(item: &toml_edit::Item) -> bool {"
+      },
+      {
+        "old": "    let next_index = index; // Since `index` was removed, that effectively auto-advances us\n    if let Some(next) = array.get_mut(next_index) {\n        let next_decor = next.decor_mut();\n        let next_prefix = next_decor\n            .prefix()\n            .map(|s| s.as_str().expect(\"spans removed\"))\n            .unwrap_or_default();\n        merged_lines.push_str(next_prefix);\n        next_decor.set_prefix(merged_lines);\n    } else {\n        let trailing = array.trailing().as_str().expect(\"spans removed\");\n        merged_lines.push_str(trailing);\n        array.set_trailing(merged_lines);",
+        "new": "    // Avoid inserting an extra blank line where the removed value was.\n    let merge = |next: &str| {\n        if next.starts_with(['\\n', '\\r']) && merged_lines.ends_with('\\n') {\n            merged_lines.pop();\n            if merged_lines.ends_with('\\r') {\n                merged_lines.pop();\n            }\n        }\n        merged_lines.push_str(next);\n        merged_lines\n    };\n    if let Some(next) = array.get_mut(index) {\n        let decor = next.decor_mut();\n        let prefix = decor.prefix().and_then(|s| s.as_str()).unwrap_or_default();\n        let merged = merge(prefix);\n        decor.set_prefix(merged);\n    } else {\n        let merged = merge(array.trailing().as_str().expect(\"spans removed\"));\n        array.set_trailing(merged);"
       }
     ]
   },
@@ -128,6 +168,18 @@
       {
         "old": "/// List all runnable commands\nfn list_commands(gctx: &GlobalContext) -> BTreeMap<String, CommandInfo> {\n    let mut commands = third_party_subcommands(gctx);\n\n    for cmd in commands::builtin() {\n        commands.insert(\n            cmd.get_name().to_string(),\n            CommandInfo::BuiltIn {\n                about: cmd.get_about().map(|s| s.to_string()),\n            },\n        );\n    }\n\n    // Add the builtin_aliases and them descriptions to the\n    // `commands` `BTreeMap`.\n    for command in &BUILTIN_ALIASES {\n        commands.insert(\n            command.0.to_string(),\n            CommandInfo::BuiltIn {\n                about: Some(command.2.to_string()),\n            },\n        );\n    }\n\n    // Add the user-defined aliases\n    let alias_commands = user_defined_aliases(gctx);\n    commands.extend(alias_commands);\n\n    // `help` is special, so it needs to be inserted separately.\n    commands.insert(\n        \"help\".to_string(),\n        CommandInfo::BuiltIn {\n            about: Some(\"Displays help for a cargo command\".to_string()),\n        },\n    );\n\n    commands\n}",
         "new": "/// List all runnable commands.\nfn list_commands(gctx: &GlobalContext) -> BTreeMap<String, CommandInfo> {\n    let mut commands = alias_and_external_commands(gctx);\n\n    for cmd in commands::builtin() {\n        commands.insert(\n            cmd.get_name().to_string(),\n            CommandInfo::BuiltIn {\n                about: cmd.get_about().map(|s| s.to_string()),\n            },\n        );\n    }\n\n    // `help` is special, so it needs to be inserted separately.\n    commands.insert(\n        \"help\".to_string(),\n        CommandInfo::BuiltIn {\n            about: Some(\"Displays help for a cargo command\".to_string()),\n        },\n    );\n\n    commands\n}\n\n/// Resolve non-builtin command names in dispatch order, for listing and completion.\nfn alias_and_external_commands(gctx: &GlobalContext) -> BTreeMap<String, CommandInfo> {\n    let mut commands = third_party_subcommands(gctx);\n\n    // Built-in aliases take precedence over external commands.\n    for command in &BUILTIN_ALIASES {\n        commands.insert(\n            command.0.to_string(),\n            CommandInfo::BuiltIn {\n                about: Some(command.2.to_string()),\n            },\n        );\n    }\n\n    commands.extend(user_defined_aliases(gctx));\n    commands\n}"
+      },
+      {
+        "old": "    for dir in search_directories(gctx) {",
+        "new": "    let directories = search_directories(gctx);\n    for dir in &directories {"
+      },
+      {
+        "old": "            let Some(name) = filename\n                .strip_prefix(prefix)\n                .and_then(|s| s.strip_suffix(suffix))\n            else {\n                continue;\n            };\n            if is_executable(entry.path()) {\n                commands\n                    .entry(name.to_string())\n                    .or_insert(CommandInfo::External { path });\n            }\n",
+        "new": "            // Windows dispatch probes canonical affixes, but a directory\n            // entry can have different casing. Keep the subcommand spelling.\n            let Some((head, rest)) = filename.split_at_checked(prefix.len()) else {\n                continue;\n            };\n            let Some((name, tail)) = rest.split_at_checked(rest.len().saturating_sub(suffix.len())) else {\n                continue;\n            };\n            let matches = if cfg!(windows) {\n                head.eq_ignore_ascii_case(prefix) && tail.eq_ignore_ascii_case(suffix)\n            } else {\n                head == prefix && tail == suffix\n            };\n            if matches && !commands.contains_key(name) {\n                // Resolve in dispatch order, including case-sensitive directories.\n                if let Some(path) = find_in_directories(&directories, name) {\n                    commands.insert(name.to_owned(), CommandInfo::External { path });\n                }\n            }\n"
+      },
+      {
+        "old": "    let command_exe = format!(\"cargo-{}{}\", cmd, env::consts::EXE_SUFFIX);\n    search_directories(gctx)",
+        "new": "    find_in_directories(&search_directories(gctx), cmd)\n}\n\nfn find_in_directories(directories: &[PathBuf], cmd: &str) -> Option<PathBuf> {\n    let command_exe = format!(\"cargo-{}{}\", cmd, env::consts::EXE_SUFFIX);\n    directories"
       }
     ]
   },
@@ -166,8 +218,8 @@
         "new": "                if wrote_changes {\n                    return Err(err.context(\"cargo fix failed; source edits were reverted\"));"
       },
       {
-        "old": "    if files.is_empty() {\n        // No fixes were available. Display whatever errors happened.",
-        "new": "    if !wrote_changes {\n        // No source changes were applied. Display whatever errors happened."
+        "old": "    // If there were any fixes, let the user know that there was a failure\n    // attempting to apply them, and to ask for a bug report.\n    //\n    // FIXME: The error message here is not correct with --broken-code.\n    //        https://github.com/rust-lang/cargo/issues/10955\n    if files.is_empty() {\n        // No fixes were available. Display whatever errors happened.\n",
+        "new": "    if !wrote_changes || allow_broken_code {\n        // Report the compiler result for the sources that actually remain on disk.\n        if wrote_changes {\n            Message::BrokenCodeRetained.post(gctx).context(\n                \"could not report failed compilation; --broken-code retained source edits\",\n            )?;\n        }\n"
       }
     ]
   },
@@ -300,6 +352,10 @@
       {
         "old": "    let old_fingerprint_json = paths::read(&old_hash_path.with_extension(\"json\"))?;\n    let old_fingerprint: Fingerprint = serde_json::from_str(&old_fingerprint_json)\n        .with_context(|| internal(\"failed to deserialize json\"))?;",
         "new": "    let old_json_path = old_hash_path.with_extension(\"json\");\n    let old_fingerprint_json = std::fs::read_to_string(&old_json_path).map_err(|error| {\n        let reason = DirtyReason::FingerprintLoadFailed {\n            stage: \"reading detailed fingerprint\".into(),\n            error_kind: format!(\"{:?}\", error.kind()),\n        };\n        let error = anyhow::Error::new(error).context(format!(\n            \"failed reading fingerprint at `{}`\",\n            old_json_path.display()\n        ));\n        (reason, error)\n    })?;\n    let old_fingerprint: Fingerprint = serde_json::from_str(&old_fingerprint_json).map_err(|error| {\n        let reason = DirtyReason::FingerprintLoadFailed {\n            stage: \"decoding detailed fingerprint\".into(),\n            error_kind: format!(\"{:?}\", error.classify()),\n        };\n        let error = anyhow::Error::new(error).context(format!(\n            \"failed decoding fingerprint at `{}`\",\n            old_json_path.display()\n        ));\n        (reason, error)\n    })?;"
+      },
+      {
+        "old": "    if !old_fingerprint_short.is_empty() {\n        debug_assert_eq!(\n            util::to_hex(old_fingerprint.hash_u64()),\n            old_fingerprint_short\n        );\n    }\n\n",
+        "new": "    if !old_fingerprint_short.is_empty()\n        && util::to_hex(old_fingerprint.hash_u64()) != old_fingerprint_short\n    {\n        let reason = DirtyReason::FingerprintLoadFailed {\n            stage: \"validating detailed fingerprint\".into(),\n            error_kind: \"HashMismatch\".into(),\n        };\n        let error = anyhow::anyhow!(\n            \"fingerprint at `{}` does not match `{}`\",\n            old_json_path.display(),\n            old_hash_path.display(),\n        );\n        return Err((reason, error));\n    }\n\n"
       }
     ]
   },
@@ -343,7 +399,7 @@
       },
       {
         "old": "    units: HashMap<UnitIndex, UnitInfo>,\n    total_cached: usize,",
-        "new": "    units: HashMap<UnitIndex, UnitInfo>,\n    build_finished: bool,\n    total_cached: usize,"
+        "new": "    units: HashMap<UnitIndex, UnitInfo>,\n    build_success: Option<bool>,\n    total_cached: usize,"
       },
       {
         "old": "fn prepare_context(log: &Path) -> CargoResult<Context> {\n    let reader = BufReader::new(File::open(log)?);\n\n    let mut units: HashMap<UnitIndex, UnitInfo> = HashMap::default();\n    let mut dependencies: HashMap<UnitIndex, Vec<UnitIndex>> = HashMap::default();",
@@ -351,7 +407,7 @@
       },
       {
         "old": "    for (log_index, result) in serde_json::Deserializer::from_reader(reader)\n        .into_iter::<LogMessage>()\n        .enumerate()\n    {\n        let msg = match result {\n            Ok(msg) => msg,\n            Err(e) => {\n                tracing::warn!(\"failed to parse log message at index {log_index}: {e}\");\n                continue;\n            }\n        };\n\n        match msg {",
-        "new": "    let mut have_record = false;\n    let mut build_finished = false;\n    for (offset, result) in read_log(log, run_id)?.enumerate() {\n        let msg = result?;\n        let line = offset + 1;\n        have_record = true;\n        ensure!(\n            !build_finished,\n            \"unexpected log event after build-finished on log line {line}\"\n        );\n\n        match msg {\n            LogMessage::BuildFinished { .. } => build_finished = true,"
+        "new": "    let mut have_record = false;\n    let mut build_started = false;\n    let mut build_success = None;\n    for (offset, result) in read_log(log, run_id)?.enumerate() {\n        let msg = result?;\n        let line = offset + 1;\n        have_record = true;\n        ensure!(\n            build_success.is_none(),\n            \"unexpected log event after build-finished on log line {line}\"\n        );\n\n        match msg {\n            LogMessage::BuildStarted { .. } => {\n                ensure!(!build_started, \"duplicate build-started event on log line {line}\");\n                build_started = true;\n            }\n            LogMessage::BuildFinished { success, .. } => {\n                ensure!(!success || build_started, \"successful build has no build-started event on log line {line}\");\n                build_success = Some(success);\n            }"
       },
       {
         "old": "                units.insert(\n                    index,",
@@ -375,15 +431,15 @@
       },
       {
         "old": "    Ok(Context {\n        root_rebuilds,\n        units,\n        total_cached,",
-        "new": "    Ok(Context {\n        root_rebuilds,\n        units,\n        build_finished,\n        total_cached,"
+        "new": "    Ok(Context {\n        root_rebuilds,\n        units,\n        build_success,\n        total_cached,"
       },
       {
         "old": "    let Context {\n        root_rebuilds,\n        units,\n        total_cached,",
-        "new": "    let Context {\n        root_rebuilds,\n        units,\n        build_finished,\n        total_cached,"
+        "new": "    let Context {\n        root_rebuilds,\n        units,\n        build_success,\n        total_cached,"
       },
       {
         "old": "    writeln!(stderr, \"{header}Session:{header:#} {run_id}\")?;",
-        "new": "    writeln!(stderr, \"{header}Session:{header:#} {run_id}\")?;\n    if !build_finished {\n        writeln!(stderr, \"Build completion not recorded; counts may be partial.\")?;\n    }"
+        "new": "    writeln!(stderr, \"{header}Session:{header:#} {run_id}\")?;\n    match build_success {\n        None => writeln!(stderr, \"Build completion not recorded; counts may be partial.\")?,\n        Some(false) => writeln!(stderr, \"Build failed; counts may be partial.\")?,\n        Some(true) => {}\n    }"
       },
       {
         "old": "    let cascading_count: usize = root_rebuilds.iter().map(|r| r.affected_units.len()).sum();",
@@ -412,6 +468,38 @@
       {
         "old": "    step = 10;\n    let count = 0;\n    while (true) {\n      if (count > 100) {\n        throw Error(\"tick loop too long\");\n      }\n      count += 1;\n      if (max_value <= max_ticks * step) {\n        break;\n      }\n      step += 10;\n    }",
         "new": "    step = 10 * Math.ceil(max_value / (10 * max_ticks));"
+      },
+      {
+        "old": "let LAST_HOVER = null;",
+        "new": "let LAST_HOVER = null;\n// Rounded or incomplete sessions can have a zero-length time axis.\nconst TIME_SPAN = DURATION > 0 ? DURATION : 1;"
+      },
+      {
+        "old": "trimmedWidth / (DURATION *",
+        "new": "trimmedWidth / (TIME_SPAN *"
+      },
+      {
+        "old": "${legend}`;\n      svg_container.innerHTML = svg.outerHTML;",
+        "new": "${legend}`;\n      svg_container.innerHTML = svg.outerHTML;\n      LAST_HOVER = null; // The new SVG has no highlighted lines."
+      },
+      {
+        "old": "const px_per_v = GRAPH_HEIGHT / max_v;",
+        "new": "const unit_span = Math.max(1, max_v);\n    const px_per_v = GRAPH_HEIGHT / unit_span;"
+      },
+      {
+        "old": "t / DURATION)",
+        "new": "t / TIME_SPAN)"
+      },
+      {
+        "old": "v / max_v)",
+        "new": "v / unit_span)"
+      },
+      {
+        "old": "(usage / 100.0) * max_v",
+        "new": "(usage / 100.0) * unit_span"
+      },
+      {
+        "old": "graph_width / DURATION;",
+        "new": "graph_width / TIME_SPAN;"
       }
     ]
   },
@@ -456,6 +544,14 @@
       {
         "old": "            _ => {} // skip non-timing logs\n        }\n    }\n\n    // A build can legitimately have no units at all",
         "new": "            _ => {} // skip non-timing logs\n        }\n        Ok(())\n    };\n    for (offset, msg) in log.enumerate() {\n        apply_record(msg?).with_context(|| {\n            format!(\"invalid log event on record {} of session `{run_id}`\", offset + 1)\n        })?;\n    }\n\n    // A build can legitimately have no units at all"
+      },
+      {
+        "old": "use crate::compiler::UnitIndex;",
+        "new": "use crate::compiler::{CompileMode, UnitIndex};"
+      },
+      {
+        "old": "                let mode_str = if mode.is_run_custom_build() {\n                    \"run-custom-build\"\n                } else {\n                    \"todo\"\n                };\n\n",
+        "new": "                let mode_str = match mode {\n                    CompileMode::Test => \"test\",\n                    CompileMode::Build => \"build\",\n                    CompileMode::Check { .. } => \"check\",\n                    CompileMode::Doc { .. } => \"doc\",\n                    CompileMode::Doctest => \"doctest\",\n                    CompileMode::Docscrape => \"docscrape\",\n                    CompileMode::RunCustomBuild => \"run-custom-build\",\n                };\n\n"
       }
     ]
   },
@@ -486,6 +582,90 @@
       {
         "old": "        let pct_idle = current.idle_since(prev);\n        *prev = current;\n        self.last_cpu_recording = now;\n        let dur = now.duration_since(self.start).as_secs_f64();",
         "new": "        let pct_idle = current.idle_since(prev);\n        *prev = current;\n        self.last_cpu_recording = now;\n        if !pct_idle.is_finite() {\n            // JSON null would be plotted as zero CPU usage, not a missing sample.\n            tracing::debug!(\"skipping an invalid CPU sample\");\n            return;\n        }\n        let dur = now.duration_since(self.start).as_secs_f64();"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_add/mod.rs",
+    "sha256": "cd01843bf866b475bc6760fb5d60ae93389346e871e4725318e2e422d5fc07c4",
+    "edits": [
+      {
+        "old": "Ok(find_workspace_dep(toml_key, ws, ws.root_manifest(), ws.unstable_features()).ok())",
+        "new": "lookup_workspace_dep(toml_key, ws, ws.root_manifest(), ws.unstable_features())"
+      },
+      {
+        "old": "fn find_workspace_dep(\n    toml_key: &str,\n    ws: &Workspace<'_>,\n    root_manifest: &Path,\n    unstable_features: &Features,\n) -> CargoResult<Dependency> {\n    let manifest = LocalManifest::try_new(root_manifest)?;\n    let manifest = manifest\n        .data\n        .as_item()\n        .as_table_like()\n        .context(\"could not make `manifest.data` into a table\")?;\n    let workspace = manifest\n        .get(\"workspace\")\n        .context(\"could not find `workspace`\")?\n        .as_table_like()\n        .context(\"could not make `manifest.data.workspace` into a table\")?;\n    let dependencies = workspace\n        .get(\"dependencies\")\n        .context(\"could not find `dependencies` table in `workspace`\")?\n        .as_table_like()\n        .context(\"could not make `dependencies` into a table\")?;\n    let dep_item = dependencies\n        .get(toml_key)\n        .with_context(|| format!(\"could not find {toml_key} in `workspace.dependencies`\"))?;\n    Dependency::from_toml(\n        ws.gctx(),\n        ws.root(),\n        root_manifest.parent().unwrap(),\n        unstable_features,\n        toml_key,\n        dep_item,\n    )\n}\n\n",
+        "new": "fn find_workspace_dep(\n    toml_key: &str,\n    ws: &Workspace<'_>,\n    root_manifest: &Path,\n    unstable_features: &Features,\n) -> CargoResult<Dependency> {\n    lookup_workspace_dep(toml_key, ws, root_manifest, unstable_features)?\n        .with_context(|| format!(\"could not find {toml_key} in `workspace.dependencies`\"))\n}\n\n// Only absence allows cargo add to fall back to member or registry lookup.\nfn lookup_workspace_dep(\n    toml_key: &str,\n    ws: &Workspace<'_>,\n    root_manifest: &Path,\n    unstable_features: &Features,\n) -> CargoResult<Option<Dependency>> {\n    let manifest = LocalManifest::try_new(root_manifest)?;\n    let Some(workspace) = manifest.data.get(\"workspace\") else {\n        return Ok(None);\n    };\n    let workspace = workspace\n        .as_table_like()\n        .context(\"could not make `manifest.data.workspace` into a table\")?;\n    let Some(dependencies) = workspace.get(\"dependencies\") else {\n        return Ok(None);\n    };\n    let dependencies = dependencies\n        .as_table_like()\n        .context(\"could not make `dependencies` into a table\")?;\n    let Some(dep_item) = dependencies.get(toml_key) else {\n        return Ok(None);\n    };\n    Dependency::from_toml(\n        ws.gctx(),\n        ws.root(),\n        root_manifest.parent().unwrap(),\n        unstable_features,\n        toml_key,\n        dep_item,\n    )\n    .map(Some)\n}\n\n"
+      },
+      {
+        "old": "                    let table = manifest\n                        .get_table_mut(&[String::from(\"features\")])\n                        .expect(\"manifest validated\");\n                    let dep_name = dep.rename.as_deref().unwrap_or(&dep.name);\n                    let new_feature: toml_edit::Value =\n                        [format!(\"dep:{dep_name}\")].iter().collect();\n                    table[dep_key] = toml_edit::value(new_feature);\n",
+        "new": "                    let table = manifest\n                        .get_table_mut(&[String::from(\"features\")])\n                        .and_then(TomlItem::as_table_like_mut)\n                        .expect(\"manifest validated\");\n                    let feature = table\n                        .entry(dep_key)\n                        .or_insert_with(|| toml_edit::value(toml_edit::Array::new()));\n                    let values = feature.as_array_mut().expect(\"manifest feature validated\");\n                    let index = values.len();\n                    crate::workspace::editor::manifest::insert_array_string(\n                        values,\n                        index,\n                        &format!(\"dep:{dep_key}\"),\n                    );\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/registry/cargo_publish.rs",
+    "sha256": "24c4633607d33f971f3b4cc42a156ac03914bcca005a13ade68f435b0ac4b469",
+    "edits": [
+      {
+        "old": "            opts.gctx.shell().status(\"Uploading\", pkg.package_id())?;",
+        "new": "            let action = if opts.dry_run { \"Would upload\" } else { \"Uploading\" };\n            opts.gctx.shell().status(action, pkg.package_id())?;"
+      },
+      {
+        "old": "        plan.mark_confirmed(confirmed);",
+        "new": "        plan.mark_confirmed(confirmed);\n        if plan.is_empty() && !to_confirm.is_empty() {\n            opts.gctx.shell().note(format!(\n                \"uploaded but not yet confirmed available: {}\",\n                package_list(to_confirm.iter().copied(), \"and\")\n            ))?;\n        }"
+      }
+    ]
+  },
+  {
+    "path": "src/util/diagnostic_server.rs",
+    "sha256": "8a7c4a1a1a3ec6becafda001eb818f04606e298fc31be94f18e46a96c87c68cb",
+    "edits": [
+      {
+        "old": "    FixFailed {\n        files:",
+        "new": "    BrokenCodeRetained,\n    FixFailed {\n        files:"
+      },
+      {
+        "old": "            Message::ReplaceFailed { file, message } => {",
+        "new": "            Message::BrokenCodeRetained => self.gctx.shell().warn(\n                \"compilation failed after applying fixes; --broken-code retained the edits\",\n            ),\n            Message::ReplaceFailed { file, message } => {"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/editor/dependency.rs",
+    "sha256": "2f3e10ea436b53fc2a0ede5797c7dce558748dc163abfbca38f94d0525780491",
+    "edits": [
+      {
+        "old": "use super::manifest::str_or_1_len_table;",
+        "new": "use super::manifest::insert_array_string;"
+      },
+      {
+        "old": "        key: &mut KeyMut<'k>,\n        item: &mut toml_edit::Item,\n    ) -> CargoResult<()> {\n        if str_or_1_len_table(item) {\n            // Little to preserve\n            let mut new_item = self.to_toml(gctx, workspace_root, crate_root, unstable_features)?;\n            match (&item, &mut new_item) {\n                (toml_edit::Item::Value(old), toml_edit::Item::Value(new)) => {\n                    *new.decor_mut() = old.decor().clone();\n                }\n                (toml_edit::Item::Table(old), toml_edit::Item::Table(new)) => {\n                    *new.decor_mut() = old.decor().clone();\n                }\n                (_, _) => {}\n            }\n            *item = new_item;\n",
+        "new": "        _key: &mut KeyMut<'k>,\n        item: &mut toml_edit::Item,\n    ) -> CargoResult<()> {\n        if let Some(old) = item.as_value().filter(|v| v.is_str()) {\n            let mut new_item = self.to_toml(gctx, workspace_root, crate_root, unstable_features)?;\n            if new_item.as_str() == old.as_str() {\n                return Ok(());\n            }\n            if let Some(new) = new_item.as_value_mut() {\n                *new.decor_mut() = old.decor().clone();\n            }\n            *item = new_item;\n"
+      },
+      {
+        "old": "                    table.set_dotted(true);\n                    key.fmt();\n",
+        "new": ""
+      },
+      {
+        "old": "                let mut features = table\n                    .get(\"features\")\n                    .and_then(|i| i.as_value())\n                    .and_then(|v| v.as_array())\n                    .and_then(|a| {\n                        a.iter()\n                            .map(|v| v.as_str())\n                            .collect::<Option<IndexSet<_>>>()\n                    })\n                    .unwrap_or_default();\n                let is_already_sorted = features.iter().is_sorted();\n                features.extend(new_features.iter().map(|s| s.as_str()));\n                let features = if is_already_sorted {\n                    features.into_iter().sorted().collect::<toml_edit::Value>()\n                } else {\n                    features.into_iter().collect::<toml_edit::Value>()\n                };\n                table.set_dotted(false);\n                overwrite_value(table, \"features\", features);\n",
+        "new": "                let item = table\n                    .entry(\"features\")\n                    .or_insert_with(|| toml_edit::value(toml_edit::Array::new()));\n                let features = item.as_array_mut().expect(\"validated dependency features\");\n                let is_already_sorted = features.iter().filter_map(|v| v.as_str()).is_sorted();\n                for feature in new_features {\n                    let mut index = features.len();\n                    let mut present = false;\n                    for (i, old) in features.iter().filter_map(|v| v.as_str()).enumerate() {\n                        if old == feature.as_str() {\n                            present = true;\n                            break;\n                        }\n                        if is_already_sorted && old > feature.as_str() {\n                            index = i;\n                            break;\n                        }\n                    }\n                    if !present {\n                        insert_array_string(features, index, feature);\n                    }\n                }\n"
+      },
+      {
+        "old": "                    table.set_dotted(false);\n                    overwrite_value(table, \"optional\", v);",
+        "new": "                    overwrite_value(table, \"optional\", v);"
+      },
+      {
+        "old": "                    table.set_dotted(false);\n                    overwrite_value(table, \"public\", v);",
+        "new": "                    overwrite_value(table, \"public\", v);"
+      },
+      {
+        "old": "    if let Some(existing_value) = existing.as_value() {\n        *value.decor_mut() = existing_value.decor().clone();\n    }",
+        "new": "    if let Some(existing_value) = existing.as_value() {\n        if value.as_str().is_some_and(|v| existing_value.as_str() == Some(v))\n            || value.as_bool().is_some_and(|v| existing_value.as_bool() == Some(v))\n        {\n            return;\n        }\n        *value.decor_mut() = existing_value.decor().clone();\n    }"
+      },
+      {
+        "old": "use itertools::Itertools;\n",
+        "new": ""
       }
     ]
   }

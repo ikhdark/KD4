@@ -66,6 +66,29 @@ impl Config {
     }
 
     #[inline]
+    pub(crate) fn prefix_bonus(&self, start: usize) -> WideScore {
+        if self.prefer_prefix {
+            let penalty = WideScore::from(PENALTY_GAP_START) * start as WideScore;
+            WideScore::from(MAX_PREFIX_BONUS)
+                .saturating_sub(penalty / WideScore::from(PREFIX_BONUS_SCALE))
+        } else {
+            0
+        }
+    }
+
+    /// Score bound for a nonempty, contiguous match, independent of its spelling.
+    #[inline]
+    pub(crate) fn max_substring_score(&self, len: usize) -> WideScore {
+        let first_bonus = WideScore::from(self.max_first_char_bonus());
+        let rest_bonus = first_bonus.max(WideScore::from(BONUS_CONSECUTIVE));
+        let len = len as WideScore;
+        len * WideScore::from(SCORE_MATCH)
+            + first_bonus * WideScore::from(BONUS_FIRST_CHAR_MULTIPLIER)
+            + (len - 1) * rest_bonus
+            + self.prefix_bonus(0)
+    }
+
+    #[inline]
     pub(crate) fn bonus_for(&self, prev_class: CharClass, class: CharClass) -> u16 {
         if class > CharClass::Delimiter {
             // transition from non word to word
@@ -159,11 +182,6 @@ impl Matcher {
             }
             prev_class = class;
         }
-        if self.config.prefer_prefix {
-            let penalty = WideScore::from(PENALTY_GAP_START) * start as WideScore;
-            score += WideScore::from(MAX_PREFIX_BONUS)
-                .saturating_sub(penalty / WideScore::from(PREFIX_BONUS_SCALE));
-        }
-        score
+        score + self.config.prefix_bonus(start)
     }
 }

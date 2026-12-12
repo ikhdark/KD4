@@ -119,6 +119,7 @@ tokio = [
 tracing = ["dep:tracing"]
 
 [lib]
+doctest = false
 name = "hyper_util"
 path = "src/lib.rs"
 

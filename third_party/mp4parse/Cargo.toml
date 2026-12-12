@@ -33,6 +33,7 @@ license = "MPL-2.0"
 repository = "https://github.com/mozilla/mp4parse-rust"
 
 [lib]
+doctest = false
 bench = false
 
 [[bench]]

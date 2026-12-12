@@ -258,5 +258,15 @@
         "new": "impl MinPublishAge {\n    fn same_limit(&self, other: &Self) -> bool {\n        match (self, other) {\n            (Self::Age(left, _), Self::Age(right, _)) => left == right,\n            (Self::None, Self::None) | (Self::Unset, Self::Unset) => true,\n            _ => false,\n        }\n    }\n\n    /// Whether a value was configured for this scope.\n"
       }
     ]
+  },
+  {
+    "path": "src/context/de.rs",
+    "sha256": "2b33e3f40d842dcd77fd9a6a6f0fb53626ec416625fd9c323f23299d3420911a",
+    "edits": [
+      {
+        "old": "        if de.gctx.cli_unstable().advanced_env {\n            // `CARGO_PROFILE_DEV_PACKAGE_`\n            let env_prefix = format!(\"{}_\", de.key.as_env_key());\n            for env_key in de.gctx.env_keys() {\n                // `CARGO_PROFILE_DEV_PACKAGE_bar_OPT_LEVEL = 3`\n                if let Some(rest) = env_key.strip_prefix(&env_prefix) {\n                    // `rest = bar_OPT_LEVEL`\n                    let part = rest.splitn(2, '_').next().unwrap();\n                    // `part = \"bar\"`\n                    fields.push(KeyKind::CaseSensitive(part.to_string()));\n                }\n            }\n        }",
+        "new": "        if de.gctx.cli_unstable().advanced_env {\n            // Multiple environment variables can describe the same table entry.\n            // Keep the first position; next_value_seed resolves all sources.\n            let mut seen = HashSet::default();\n            seen.extend(fields.iter().map(|field| match field {\n                KeyKind::CaseSensitive(name) | KeyKind::Normal(name) => name.as_str(),\n            }));\n            let mut extra = Vec::new();\n            let env_prefix = format!(\"{}_\", de.key.as_env_key());\n            for env_key in de.gctx.env_keys() {\n                // `CARGO_PROFILE_DEV_PACKAGE_bar_OPT_LEVEL = 3`\n                if let Some(rest) = env_key.strip_prefix(&env_prefix) {\n                    // `rest = bar_OPT_LEVEL`\n                    let part = rest.splitn(2, '_').next().unwrap();\n                    // `part = \"bar\"`\n                    if seen.insert(part) {\n                        extra.push(KeyKind::CaseSensitive(part.to_owned()));\n                    }\n                }\n            }\n            fields.extend(extra);\n        }"
+      }
+    ]
   }
 ]

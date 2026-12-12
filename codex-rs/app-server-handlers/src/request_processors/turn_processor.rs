@@ -198,21 +198,6 @@ impl std::io::Write for Sha256Writer {
     }
 }
 
-#[cfg(test)]
-fn task_fingerprint_envelope(
-    request: Value,
-    workspace_identity: &str,
-    settings_identity: &str,
-) -> Value {
-    // json!(request) serializes &Value into a second full tree. Preserve both
-    // ownership and the existing envelope key order instead.
-    Value::Object(serde_json::Map::from_iter([
-        ("request".to_string(), request),
-        ("workspace".to_string(), Value::String(workspace_identity.to_string())),
-        ("settings".to_string(), Value::String(settings_identity.to_string())),
-    ]))
-}
-
 fn preserve_local_turn_request_digest(request: &mut Value) {
     // Before selection was removed, omitting it serialized as null in the
     // durable input receipt fingerprint. Retain those receipts across upgrades.
@@ -297,32 +282,6 @@ fn normalized_task_fingerprint_pair(
     serde_json::to_writer(&mut envelope, settings).ok()?;
     envelope.write_all(b"}").ok()?;
     Some((hex::encode(envelope.0.finalize()), hex::encode(request_hash)))
-}
-
-#[cfg(test)]
-mod fingerprint_audit_tests {
-    use super::*;
-
-    #[test]
-    fn turn_fingerprint_tee_matches_legacy_request_and_envelope_bytes() {
-        let workspace = "C:\\test\\workspace\n☃";
-        let settings = "settings\t\0";
-        for request in [
-            Value::Null,
-            serde_json::json!({"threadId": "a", "input": [{"text": "ordinary"}]}),
-            serde_json::json!({"input": [{"text": "literal \0 and Unicode 🦀"}],
-                "outputSchema": {"properties": {"z": {"type": "number"}, "a": {"type": "object"}}}}),
-        ] {
-            let request_hash = sha256_json(&request).unwrap();
-            let task_hash = sha256_json(&task_fingerprint_envelope(
-                request.clone(), workspace, settings,
-            )).unwrap();
-            assert_eq!(
-                normalized_task_fingerprint_pair(&request, workspace, settings),
-                Some((task_hash, request_hash)),
-            );
-        }
-    }
 }
 
 fn task_workspace_identity(

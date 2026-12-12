@@ -1,7 +1,7 @@
 #!/usr/bin/env -S NODE_NO_WARNINGS=1 pnpm ts-node-esm --files
 
 import { Codex } from "@openai/codex-sdk";
-import { codexPathOverride, structuredResult } from "./helpers.ts";
+import { codexPathOverride, repositoryStatusPrompt, structuredResult } from "./helpers.ts";
 import z from "zod";
 import zodToJsonSchema from "zod-to-json-schema";
 
@@ -15,7 +15,7 @@ const schema = z
   })
   .strict();
 
-const turn = await thread.run("Summarize repository status", {
+const turn = await thread.run(repositoryStatusPrompt, {
   outputSchema: zodToJsonSchema(schema, { target: "openAi" }),
 });
 console.log(JSON.stringify(schema.parse(structuredResult(turn))));

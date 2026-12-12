@@ -59,6 +59,26 @@ impl FsRequestProcessor {
         }
     }
 
+    // Some mobile clients join a Windows package root to an icon that
+    // already contains it: /C:\pkg/C:\pkg\assets\icon.png. Recover only
+    // that exact duplicate, never a relative path or an unrelated target.
+    pub(crate) fn remote_asset_path(path: &str) -> Option<&str> {
+        let (root, asset) = path.strip_prefix('/')?.split_once('/')?;
+        let drive = root.as_bytes();
+        if !drive.first()?.is_ascii_alphabetic() || drive.get(1..3)? != b":\\" {
+            return None;
+        }
+        let name = asset.strip_prefix(root)?.strip_prefix("\\assets\\")?;
+        if name.contains(['\\', '/'])
+            || !asset[2..].split('\\').skip(1).all(|part| {
+                !part.is_empty() && !part.ends_with(['.', ' ']) && !part.contains([':', '/', '\0'])
+            })
+        {
+            return None;
+        }
+        Some(asset)
+    }
+
     fn file_system(&self) -> Arc<dyn ExecutorFileSystem> {
         self.environment_manager.environment().get_filesystem()
     }

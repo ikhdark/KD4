@@ -61,6 +61,7 @@ enum ClientManagementRequest<'a> {
 }
 
 struct ClientManagementResponse {
+    account_id: String,
     status: axum::http::StatusCode,
     headers: HeaderMap,
     body: Vec<u8>,
@@ -89,6 +90,7 @@ pub(super) async fn list_remote_control_clients_with_client(
     )
     .await?;
     let ClientManagementResponse {
+        account_id,
         status,
         headers,
         body,
@@ -106,12 +108,23 @@ pub(super) async fn list_remote_control_clients_with_client(
             ))
         },
     )?;
+    let mut data = response
+        .items
+        .into_iter()
+        .map(RemoteControlClient::try_from)
+        .collect::<io::Result<Vec<_>>>()?;
+    // The service can lag a live connection. Only supplement matching rows
+    // for this authenticated account and environment, keeping server order.
+    let selected = request_state.enrollment.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(enrollment) = selected.as_ref()
+        && enrollment.account_id == account_id
+        && enrollment.environment_id == params.environment_id
+    {
+        request_state.client_activity().merge(&mut data);
+    }
     Ok(RemoteControlClientsListResponse {
-        data: response
-            .items
-            .into_iter()
-            .map(RemoteControlClient::try_from)
-            .collect::<io::Result<_>>()?,
+        data,
         next_cursor: response.cursor,
     })
 }
@@ -185,6 +198,7 @@ pub(super) async fn revoke_remote_control_client_with_client(
         headers,
         body,
         retry_at,
+        ..
     } = response;
     ensure_success_response(status, &headers, &url, body.len(), retry_at, "client revoke")?;
     Ok(RemoteControlClientsRevokeResponse {})
@@ -308,6 +322,7 @@ async fn send_client_management_request_once(
             .map_err(|_| io::Error::other(format!("failed to read {action} response")))?
     };
     Ok(ClientManagementResponse {
+        account_id: auth.account_id.clone(),
         status,
         headers,
         body,

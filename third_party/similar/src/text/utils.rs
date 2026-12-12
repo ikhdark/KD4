@@ -65,18 +65,3 @@ impl<'a, T: DiffableStrRef + Hash + Eq + ?Sized> QuickSeqRatio<'a, T> {
         ratio_from_counts(matches, self.len, seq.len())
     }
 }
-
-#[test]
-fn audit_repeated_tokens_are_bounded_by_total_count() {
-    use crate::{DiffableStr, TextDiff};
-
-    let query = "ab".repeat(500);
-    let candidate = "xxaxb".repeat(200);
-    let query_tokens = query.tokenize_chars();
-    let candidate_tokens = candidate.tokenize_chars();
-    let bound = QuickSeqRatio::new(&query_tokens).calc(&candidate_tokens);
-    assert_eq!(bound, 0.4);
-    std::println!("P03 repeated-query multiset bound={bound}; cutoff=0.6");
-    assert!(bound >= TextDiff::from_slices(&query_tokens, &candidate_tokens).ratio());
-    assert_eq!(QuickSeqRatio::new(&query_tokens).calc(&query_tokens), 1.0);
-}

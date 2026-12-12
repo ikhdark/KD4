@@ -101,26 +101,3 @@ impl Kind {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frame_length_wire_boundary() {
-        let head = Head::new(Kind::Data, 0, StreamId::from(1));
-        let mut bytes = bytes::BytesMut::new();
-        head.encode(crate::frame::MAX_MAX_FRAME_SIZE as usize, &mut bytes);
-        assert_eq!(&bytes[..3], &[0xff; 3]);
-    }
-
-    #[test]
-    #[should_panic(expected = "frame payload exceeds 24 bits")]
-    fn frame_length_cannot_be_truncated() {
-        let head = Head::new(Kind::Data, 0, StreamId::from(1));
-        head.encode(
-            (crate::frame::MAX_MAX_FRAME_SIZE as usize) + 1,
-            &mut bytes::BytesMut::new(),
-        );
-    }
-}

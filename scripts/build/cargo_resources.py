@@ -1640,6 +1640,7 @@ class BuildLease:
                                                             cwd=self.cwd, config_cache=self.budget_configs)
                     self.row = {"schemaVersion": 1, "jobName": self.job_name, "pid": os.getpid(),
                                 "cold": self.cold, "jobs": jobs, "policy": self.policy,
+                                "policySource": self.record["policySource"],
                                 "reservedBytes": base + jobs * self.policy["memoryPerJobBytes"],
                                 "admittedAt": wall, "cleanupPending": True}
                     self.handle = self.api.exclusive(self.path.with_suffix(".lock"))
@@ -1898,8 +1899,14 @@ class BuildLease:
                 self.system_cpu.close()
             self.job = None
 
+    def _close_lease_handle(self):
+        handle, self.handle = self.handle, None
+        if not self.api.api.CloseHandle(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
     def release(self, quarantined=False):
         if self.handle is None:
+            self.record["leaseReleaseStatus"] = "not_acquired"
             return False
         try:
             with self.api.coordination(self.root, cancellable=False):
@@ -1907,8 +1914,7 @@ class BuildLease:
                     write_json_atomic(self.path, {**self.row, "quarantined": True})
                 else:
                     self.path.unlink(missing_ok=True)
-                closed = self.api.api.CloseHandle(self.handle)
-                self.handle = None
+                self._close_lease_handle()
                 if not quarantined:
                     self.path.with_suffix(".lock").unlink(missing_ok=True)
                     try:
@@ -1917,8 +1923,10 @@ class BuildLease:
                         self.record["poolObservationError"] = str(error)
                     else:
                         _rebalance(self.api, rows)
-                return bool(closed) and not quarantined
+                self.record["leaseReleaseStatus"] = "quarantined" if quarantined else "released"
+                return not quarantined
         except ResourceCoordinationTimeout:
+            release_status = "unconfirmed"
             if self.path.exists():
                 # The row starts protected. Keep the lease lock while publishing
                 # either the explicit quarantine or proof of ordinary settlement.
@@ -1927,13 +1935,22 @@ class BuildLease:
                 write_json_atomic(self.path, {**self.row, **update})
                 if quarantined:
                     self.record["quarantineWrittenWithoutCoordination"] = True
+                    release_status = "quarantined"
                 else:
                     self.record["releaseDeferred"] = True
+                    release_status = "deferred"
+            self._close_lease_handle()
+            self.record["leaseReleaseStatus"] = release_status
             return False
         finally:
             if self.handle is not None:
-                self.api.api.CloseHandle(self.handle)
-                self.handle = None
+                # Here another release step has already raised. Keep it primary.
+                try:
+                    self._close_lease_handle()
+                except OSError as error:
+                    self.record.setdefault("finalizationErrors", []).append(
+                        f"resource lease handle close also failed: {error}",
+                    )
 
     def finish(self, quarantined=False, *, completed_child=None):
         if self.finished:
@@ -1946,7 +1963,11 @@ class BuildLease:
 
         def release():
             nonlocal lease_released
-            lease_released = self.release(quarantined=quarantined)
+            try:
+                lease_released = self.release(quarantined=quarantined)
+            except Exception:
+                record["leaseReleaseStatus"] = "failed"
+                raise
 
         for label, settle in (("arrival-ticket withdrawal", self._withdraw),
                               ("resource lease release", release)):
@@ -2030,11 +2051,12 @@ def _inherited_lease(env):
 
 
 def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lease=None, wait=True,
-              direct_cargo=False, observe_output=None, after_output=None, **kwargs):
+              direct_cargo=False, observe_output=None, after_output=None, before_resume=None, **kwargs):
     """Own one compilation; nested wrappers share the owning lease.
 
     The direct adapter supplies Cargo's strict argv and CLI-config contract.
     Output observers run in the owner; terminal observation precedes lease release.
+    A before_resume callback runs after Job setup and before the child can mutate outputs.
     """
     if os.name != "nt":
         raise ValueError("adaptive build resources require Windows")
@@ -2088,6 +2110,10 @@ def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lea
             adjusted, jobs = budget_command(command, inherited["jobs"], env, cwd=cwd)
         record.update(status="inherited", jobs=jobs, executedJobs=jobs,
                       parentJob=inherited["jobName"], executedCommand=adjusted)
+        if "policySource" in inherited:
+            record["policySource"] = inherited["policySource"]
+        if before_resume is not None:
+            kwargs["on_job_ready"] = lambda job: before_resume()
         apply_priority(adjusted)
         if observe_output is not None:
             kwargs["on_poll"] = observe_output
@@ -2130,8 +2156,13 @@ def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lea
             lease.poll()
             observe_output()
 
+        def prepare_cargo_child(job):
+            lease.ready(job)
+            if before_resume is not None:
+                before_resume()
+
         result = run_owned(lease.command, env=env, job_name=lease.job_name,
-                           on_job_ready=lease.ready, on_job_stopped=lease.stopped,
+                           on_job_ready=prepare_cargo_child, on_job_stopped=lease.stopped,
                            on_poll=lease.poll if observe_output is None else poll, **kwargs)
         # A returned result proves actual exit and Job cleanup. Do not infer it
         # from exception return codes (including process setup/cleanup failures).

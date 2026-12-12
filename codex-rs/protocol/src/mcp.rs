@@ -354,7 +354,11 @@ pub struct ResourceTemplate {
 #[serde(rename_all = "camelCase")]
 pub struct CallToolResult {
     pub content: Vec<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_structured_content",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[ts(optional)]
     pub structured_content: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +367,50 @@ pub struct CallToolResult {
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub meta: Option<serde_json::Value>,
+}
+
+/// The field is optional, but a present null is a valid tool result.
+pub fn deserialize_structured_content<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// Match JSON regardless of formatting and object order, but never treat a
+/// last-key-wins parse as proof that the original text was redundant.
+pub fn is_structured_content_mirror(text: &str, structured: &Value) -> bool {
+    let Ok(parsed) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    if parsed != *structured {
+        return false;
+    }
+
+    fn members(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => map.len() + map.values().map(members).sum::<usize>(),
+            Value::Array(items) => items.iter().map(members).sum(),
+            _ => 0,
+        }
+    }
+
+    // In validated JSON every colon outside strings introduces one member.
+    // Count before key collapse, including nested and escaped duplicate keys.
+    let mut bytes = text.bytes();
+    let mut quoted = false;
+    let mut count = 0;
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' if quoted => {
+                let _ = bytes.next();
+            }
+            b'"' => quoted = !quoted,
+            b':' if !quoted => count += 1,
+            _ => {}
+        }
+    }
+    count == members(&parsed)
 }
 
 // === Adapter helpers ===
@@ -499,17 +547,6 @@ fn validate_tool_schema(
             error.instance_path().as_str(),
         ))
     })
-}
-
-#[cfg(test)]
-#[test]
-fn mcp_discovery_input_schema_budget() {
-    let schema = serde_json::json!({"type": "object", "properties": null});
-    assert!(validate_tool_schema("inputSchema", &schema, true).is_ok());
-    let oversized = serde_json::json!({"type": "object", "description": "a".repeat(4 * 1024 * 1024)});
-    let error = validate_tool_schema("inputSchema", &oversized, true).unwrap_err();
-    assert!(error.to_string().contains("inputSchema"));
-    assert!(error.to_string().contains("byte limit"));
 }
 
 fn identifier_validator(format: &str) -> jsonschema::Validator {

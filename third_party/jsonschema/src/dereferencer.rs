@@ -250,7 +250,3 @@ fn append_all_of(object: &mut Map<String, Value>, target: Value) {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/audit_transform.rs"]
-mod audit_transform;

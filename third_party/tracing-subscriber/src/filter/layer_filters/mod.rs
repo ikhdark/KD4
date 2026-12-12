@@ -229,8 +229,10 @@ pub trait FilterExt<S>: layer::Filter<S> {
         combinator::And::new(self, other)
     }
 
-    /// Combines two [`Filter`]s so that spans and events are enabled if *either* filter
-    /// returns `true`.
+    /// Combines two [`Filter`]s with OR at each filtering stage.
+    /// For events, different branches may pass metadata and field checks.
+    /// If one complete rule must pass both, evaluate those conditions together
+    /// in a single filter rather than combining independent stages.
     ///
     /// # Examples
     ///

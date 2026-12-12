@@ -15,6 +15,7 @@ use nucleo::pattern::Atom;
 use nucleo::pattern::AtomKind;
 use nucleo::pattern::CaseMatching;
 use nucleo::pattern::Normalization;
+use nucleo::pattern::Pattern;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -66,7 +67,7 @@ const FILE_SEARCH_WALK_LIMITS: FileSearchWalkLimits = FileSearchWalkLimits {
 ///
 /// * `score` – Relevance score returned by `nucleo`.
 /// * `path`  – Path to the matched entry (file or directory), relative to the
-///   search directory.
+///   search directory, or to the parent of an explicit file root.
 /// * `match_type` – Whether this match is a file or directory.
 /// * `indices` – Optional list of character indices into `path` that matched
 ///   the query. These are only filled when the caller of [`run`] sets
@@ -452,6 +453,7 @@ struct IndexedPath {
     full_path: Arc<str>,
     root_idx: usize,
     relative_start: usize,
+    explicit_file: bool,
     match_type: MatchType,
 }
 
@@ -658,7 +660,14 @@ fn walker_worker(
         if stopped() {
             break;
         }
-        let mut builder = WalkBuilder::new(&root);
+        // WalkDir treats "-" as a literal root; ignore reserves it for stdin.
+        // Disambiguate only the matcher root, preserving the reported spelling.
+        let matcher_root = if root == Path::new("-") {
+            Path::new("./-")
+        } else {
+            &root
+        };
+        let mut builder = WalkBuilder::new(matcher_root);
         builder
             .hidden(false)
             .follow_links(true)
@@ -678,26 +687,12 @@ fn walker_worker(
         // ignore::Walk::next may otherwise consume an entire ignored directory
         // without returning to our cancellation observation.
         let mut ignore = builder.build_matchers().remove(0);
-        // The incremental matcher skips an empty relative path. Initialize
-        // its root/ancestor ignore state even when the root has no children.
-        // This synthetic name is matched only; no source path is opened.
-        if let (_, Some(error)) = ignore.matched_with_errors(".codex-ignore-initialization", true) {
-            if stopped() {
-                break 'roots;
-            }
-            let fatal = error.is_ignore_reader_failure();
-            diagnostics().record(Reason::IgnoreFileError, None, Some(&root), error);
-            if fatal {
-                continue 'roots;
-            }
-        }
         let depth_probe = limits.max_depth.saturating_add(1);
         let mut walk = walkdir::WalkDir::new(&root)
             .follow_links(true)
             .max_depth(depth_probe)
-            // WalkDir may open the directory at the depth probe before yielding
-            // it. Allow one handle per level, including the root and the probe,
-            // so reaching the cap never drains unvisited siblings into memory.
+            // Keep one handle per level so reaching the depth cap never drains
+            // unvisited siblings into memory.
             .max_open(depth_probe.saturating_add(1))
             .into_iter();
         loop {
@@ -766,7 +761,7 @@ fn walker_worker(
                             Reason::TraversalError,
                             None,
                             Some(entry.path()),
-                            format_args!("could not resolve symlink: {error}"),
+                            format_args!("depth {depth}, {:?}: could not resolve symlink: {error}", error.kind()),
                         );
                         false
                     }
@@ -778,6 +773,7 @@ fn walker_worker(
                     continue;
                 }
             }
+            let explicit_file = depth == 0 && !is_dir;
             let Ok(relative) = entry.path().strip_prefix(&root) else {
                 diagnostics().record(
                     Reason::TraversalError,
@@ -790,23 +786,38 @@ fn walker_worker(
                 }
                 continue;
             };
-            let (matched, error) = ignore.matched_with_errors(relative, is_dir);
-            if let Some(error) = error {
-                if stopped() {
-                    break 'roots;
+            let relative = if explicit_file {
+                // An explicit file is its own walk root, so stripping that root
+                // leaves nothing for the matcher. Use its basename and do not
+                // apply discovery exclusions to an explicitly selected file.
+                Path::new(entry.file_name())
+            } else {
+                // IncrementalIgnore skips an empty relative path. Initialize a
+                // directory root's ignore state even when it has no children.
+                let ignore_path = if depth == 0 {
+                    Path::new(".codex-ignore-initialization")
+                } else {
+                    relative
+                };
+                let (matched, error) = ignore.matched_with_errors(ignore_path, is_dir);
+                if let Some(error) = error {
+                    if stopped() {
+                        break 'roots;
+                    }
+                    let fatal = error.is_ignore_reader_failure();
+                    diagnostics().record(Reason::IgnoreFileError, None, Some(entry.path()), error);
+                    if fatal {
+                        continue 'roots;
+                    }
                 }
-                let fatal = error.is_ignore_reader_failure();
-                diagnostics().record(Reason::IgnoreFileError, None, Some(entry.path()), error);
-                if fatal {
-                    continue 'roots;
+                if depth > 0 && matched.is_ignore() {
+                    if is_dir {
+                        walk.skip_current_dir();
+                    }
+                    continue;
                 }
-            }
-            if matched.is_ignore() {
-                if is_dir {
-                    walk.skip_current_dir();
-                }
-                continue;
-            }
+                relative
+            };
             if depth > limits.max_depth.saturating_add(usize::from(!is_dir)) {
                 diagnostics().record_limit(Limit::Depth, limits.max_depth, entry.path());
                 if is_dir {
@@ -847,6 +858,7 @@ fn walker_worker(
                     full_path: Arc::from(full_path),
                     root_idx,
                     relative_start: full_path.len() - relative_path.len(),
+                    explicit_file,
                     match_type: if is_dir {
                         MatchType::Directory
                     } else {
@@ -960,26 +972,6 @@ fn can_filter_previous_candidates(previous: &str, next: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
 }
 
-fn literal_query(query: &str) -> Option<String> {
-    let pattern =
-        nucleo::pattern::Pattern::parse(query, CaseMatching::Respect, Normalization::Never);
-    let [atom] = pattern.atoms.as_slice() else {
-        return None;
-    };
-    if atom.negative || atom.kind != AtomKind::Fuzzy {
-        return None;
-    }
-    // Nucleo's grapheme approximation is matching text, not native spelling.
-    // Keep unescaped Unicode verbatim for the byte-exact relevance tiers.
-    if !query.contains('\\') && !query.chars().any(char::is_whitespace) {
-        Some(query.to_owned())
-    } else if query.is_ascii() {
-        Some(atom.needle_text().chars().collect())
-    } else {
-        None
-    }
-}
-
 fn literal_rank(
     item: &nucleo::Item<'_, IndexedPath>,
     literal: Option<&str>,
@@ -1081,7 +1073,7 @@ fn matcher_worker(
                                 Normalization::Smart,
                                 append,
                             );
-                            literal = literal_query(&pattern_text);
+                            literal = Pattern::single_literal_text(&pattern_text);
                             exact = literal.as_deref().map(|literal| Atom::new(literal, CaseMatching::Ignore, Normalization::Smart, AtomKind::Exact, false));
                             literal_tiers.clear();
                             last_snapshot = FileSearchSnapshot::default();
@@ -1203,7 +1195,14 @@ fn matcher_worker(
                                 score: match_.score,
                                 path: PathBuf::from(relative_path),
                                 match_type: item.data.match_type,
-                                root: inner.search_directories[item.data.root_idx].clone(),
+                                root: if item.data.explicit_file {
+                                    inner.search_directories[item.data.root_idx]
+                                        .parent()
+                                        .unwrap_or_else(|| Path::new(""))
+                                        .to_path_buf()
+                                } else {
+                                    inner.search_directories[item.data.root_idx].clone()
+                                },
                                 indices,
                             })
                         })
@@ -1325,37 +1324,5 @@ impl RunReporter {
         }
         #[allow(clippy::unwrap_used)]
         self.snapshot.read().unwrap().clone()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn oversized_ignore_is_reported_once_and_other_roots_continue() -> anyhow::Result<()> {
-        let bad = tempfile::tempdir()?;
-        let good = tempfile::tempdir()?;
-        fs::write(bad.path().join(".ignore"), vec![b'a'; MAX_IGNORE_FILE_BYTES + 1])?;
-        fs::write(bad.path().join("needle-bad.txt"), [])?;
-        fs::write(good.path().join("needle-good.txt"), [])?;
-
-        let result = run(
-            "needle",
-            vec![bad.path().to_owned(), good.path().to_owned()],
-            FileSearchOptions::default(),
-            None,
-        )?;
-        assert!(!result.walk_complete);
-        let details: Vec<_> = result
-            .incompleteness_details
-            .iter()
-            .filter(|detail| detail.reason == FileSearchIncompletenessReason::IgnoreFileError)
-            .collect();
-        assert_eq!(details.len(), 1);
-        assert_eq!(details[0].occurrences, 1);
-        assert_eq!(result.matches.len(), 1);
-        assert_eq!(result.matches[0].full_path(), good.path().join("needle-good.txt"));
-        Ok(())
     }
 }

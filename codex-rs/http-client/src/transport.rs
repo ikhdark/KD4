@@ -369,8 +369,16 @@ pub fn with_transport_timing<F: std::future::Future>(
 pub async fn collect_error_body(
     stream: impl futures::Stream<Item = Result<Bytes, reqwest::Error>>,
 ) -> Option<String> {
+    collect_error_body_before(stream, None).await
+}
+
+async fn collect_error_body_before(
+    stream: impl futures::Stream<Item = Result<Bytes, reqwest::Error>>,
+    request_deadline: Option<TokioInstant>,
+) -> Option<String> {
     tokio::pin!(stream);
-    let deadline = tokio::time::Instant::now() + ERROR_BODY_TIMEOUT;
+    let cap = TokioInstant::now() + ERROR_BODY_TIMEOUT;
+    let deadline = request_deadline.map_or(cap, |deadline| cap.min(deadline));
     let mut body = Vec::new();
     let reason = loop {
         if tokio::time::Instant::now() >= deadline {
@@ -380,12 +388,12 @@ pub async fn collect_error_body(
             Ok(Some(Ok(chunk))) => {
                 let remaining = MAX_ERROR_BODY_BYTES - body.len();
                 body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-                if body.len() == MAX_ERROR_BODY_BYTES {
+                // Exactly at the limit can still be a complete diagnostic.
+                if chunk.len() > remaining {
                     break "diagnostic byte limit reached";
                 }
             }
             Ok(None) => return Some(String::from_utf8_lossy(&body).into_owned()),
-            Ok(Some(Err(_))) if body.is_empty() => return None,
             Ok(Some(Err(error))) => {
                 break if error.is_timeout() {
                     "response body deadline reached"
@@ -445,6 +453,22 @@ pub trait HttpTransport: Send + Sync {
         }
     }
 
+    /// Pass the operation cutoff into the transport as well as the caller's
+    /// cancellation timer. Transports that can already see response headers
+    /// can preserve the HTTP error when its diagnostic body misses the cutoff.
+    fn execute_with_deadline(
+        &self,
+        req: Request,
+        _deadline: TokioInstant,
+        observed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> impl std::future::Future<Output = Result<Response, TransportError>> + Send {
+        async move {
+            match observed {
+                Some(flag) => self.execute_with_dispatch_observation(req, flag).await,
+                None => self.execute(req).await,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -461,9 +485,14 @@ impl ReqwestTransport {
     async fn send(
         &self,
         req: Request,
-    ) -> Result<crate::HttpResponse, TransportError> {
+        operation_deadline: Option<TokioInstant>,
+    ) -> Result<(crate::HttpResponse, Option<TokioInstant>), TransportError> {
         let timeout = req.timeout.or_else(|| self.client.configured_timeout());
-        let deadline = timeout.and_then(|timeout| TokioInstant::now().checked_add(timeout));
+        let deadline = timeout
+            .and_then(|timeout| TokioInstant::now().checked_add(timeout))
+            .into_iter()
+            .chain(operation_deadline)
+            .min();
         let expired = || deadline.is_some_and(|cutoff| TokioInstant::now() >= cutoff);
         let prepare = async {
             // Tokio's timer polls this future first, including on expiry.
@@ -518,7 +547,7 @@ impl ReqwestTransport {
             })?;
         // Both observations refer to the final response, not an intermediate hop.
         record_response_header_time(start);
-        Ok(response)
+        Ok((response, deadline))
     }
 
     fn map_error(err: reqwest::Error) -> TransportError {
@@ -583,25 +612,21 @@ pub fn is_permanent_connection_error(mut error: &(dyn std::error::Error + 'stati
     }
 }
 
-impl HttpTransport for ReqwestTransport {
-    async fn execute_with_dispatch_observation(
+impl ReqwestTransport {
+    async fn execute_before(
         &self,
         req: Request,
-        observed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        operation_deadline: Option<TokioInstant>,
     ) -> Result<Response, TransportError> {
-        crate::dispatch::DISPATCH_ATTEMPT.scope(observed, self.execute(req)).await
-    }
-
-    async fn execute(&self, req: Request) -> Result<Response, TransportError> {
         let accepts_not_modified = req.headers.contains_key(IF_NONE_MATCH);
         let max_response_bytes = req.max_response_bytes;
         let url = req.url.clone();
-        let resp = self.send(req).await?;
+        let (resp, deadline) = self.send(req, operation_deadline).await?;
         let status = resp.status();
         let headers = resp.headers().clone();
         if !(status.is_success() || status == StatusCode::NOT_MODIFIED && accepts_not_modified) {
             let retry_after = RetryAfter::from_headers(&headers);
-            let body = collect_error_body(resp.bytes_stream()).await;
+            let body = collect_error_body_before(resp.bytes_stream(), deadline).await;
             return Err(TransportError::Http {
                 status,
                 url: Some(url),
@@ -627,6 +652,34 @@ impl HttpTransport for ReqwestTransport {
             body: bytes,
         })
     }
+}
 
+impl HttpTransport for ReqwestTransport {
+    async fn execute_with_dispatch_observation(
+        &self,
+        req: Request,
+        observed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Response, TransportError> {
+        crate::dispatch::DISPATCH_ATTEMPT
+            .scope(observed, self.execute(req))
+            .await
+    }
+
+    async fn execute_with_deadline(
+        &self,
+        req: Request,
+        deadline: TokioInstant,
+        observed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Response, TransportError> {
+        let execute = self.execute_before(req, Some(deadline));
+        match observed {
+            Some(flag) => crate::dispatch::DISPATCH_ATTEMPT.scope(flag, execute).await,
+            None => execute.await,
+        }
+    }
+
+    async fn execute(&self, req: Request) -> Result<Response, TransportError> {
+        self.execute_before(req, None).await
+    }
 }
 

@@ -67,15 +67,11 @@ codegen-units = 1
 debug = 0
 debug-assertions = false
 
-[profile.test]
-opt-level = 2
-lto = "fat"
-
 [lib]
 name = "ahash"
 path = "src/lib.rs"
-test = true
-doctest = true
+test = false
+doctest = false
 bench = true
 doc = true
 

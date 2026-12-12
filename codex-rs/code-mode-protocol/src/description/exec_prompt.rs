@@ -25,7 +25,7 @@ fn build_exec_helper_index() -> String {
                     "search_files", "retrieve_source"],
                 "native": {"read_file": ["raw_byte_ranges", "structured", "json_pointer"],
                     "inspect_files": ["search", "read_history"]},
-                "context_read": "read_context(path, {selectors?, preview_lines?, detail?, previous?}) reads the selected ranges, the requested preview, or otherwise the complete file. Use detail:defer instead to retain only a snapshot locator; restore_context selects from that authenticated snapshot without reopening the file.",
+                "context_read": "read_context(path, {selectors?, preview_lines?, detail?, previous?}) reads the selected ranges, the requested preview, or otherwise the complete file. Keep the last acquisition for content; an unchanged result can be passed as previous for the same query even after store/load, but supplies no new coverage. Use detail:defer instead to retain only a snapshot locator; restore_context selects from that authenticated snapshot without reopening the file.",
                 "context_search": "search_context hydrates results for source inspection but skips hydration for count_only; owner and consumer priorities apply only to hydrated results.",
                 "boundary": "Coverage, current revision, and exact-byte identity are separate. For a repeated guard use the full hash of the matching representation; authenticate retained snapshots, not live raw prefixes."
             },

@@ -63,7 +63,10 @@ function makeSourceRetrieval(search) {
     // match. Repeat only the exact patterns instead of certifying a false miss.
     // If traversal finished and only a read error remains, narrowing the
     // literals cannot recover the failed path. Keep the original partial hits.
-    const skipFallback = failedScope && (relax || combined.coverage.scope_exhausted === true);
+    // Changing patterns cannot make files eligible for an empty traversal.
+    const skipFallback = (combined.coverage?.observed?.files_searched === 0 &&
+      combined.coverage.scope_exhausted === true) ||
+      (failedScope && (relax || combined.coverage.scope_exhausted === true));
     const needExact = relatedPatterns.length > 0 && !combined.search_complete && !skipFallback;
     const capped = needExact ? cappedFiles(combined) : null;
     let narrowed = null;

@@ -12,6 +12,7 @@ use tokio::io::BufReader;
 /// Maximum JSON payload size accepted for one IPC frame.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
+const MAX_JSON_DEPTH: usize = 127;
 const LENGTH_PREFIX_BYTES: usize = size_of::<u32>();
 const BLOCKING_DECODE_THRESHOLD: usize = 64 * 1024;
 static DECODE_BYTES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_FRAME_BYTES * 2);
@@ -42,10 +43,13 @@ impl JsonDepth {
                     b'"' => self.in_string = true,
                     b'[' | b'{' => {
                         self.depth += 1;
-                        if self.depth >= 128 {
+                        if self.depth > MAX_JSON_DEPTH {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
-                                "code-mode IPC frame exceeds the JSON nesting limit",
+                                format!(
+                                    "code-mode IPC frame exceeds the JSON nesting limit (depth {}, maximum {MAX_JSON_DEPTH})",
+                                    self.depth
+                                ),
                             ));
                         }
                     }

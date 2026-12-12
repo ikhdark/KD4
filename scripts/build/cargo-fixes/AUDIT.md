@@ -55,16 +55,16 @@ The historical Cargo import and KDR are unchanged.
 
 | Audit | Disposition |
 |---|---|
-| Cargo Compiler and Agent Efficiency | [Compiler overlay](compiler.json) keeps explicit future-incompatibility details and omits commands for unsaved IDs. Both proc-macro spellings work. Prior SBOM and full dep-info comparison fixes remain. String copies, lazy feature resolution, interning, artifact JSON and build-script history sharing were not adopted. |
-| Cargo Agent Efficiency (2) | [Utilities](utility-crates.json) drain piped status output, distinguish post-spawn I/O from failed launch, and reject a file as a successful directory-creation race. Earlier EOF, stdin support, symlink-chain and cfg ordering fixes remain. Whole-manifest rewriting was not established; parsing/allocation proposals were not adopted. |
-| Cargo Rust Agent Efficiency | [Utilities](utility-crates.json) preserve malformed-URL diagnostics and propagate non-broken-pipe JSON output errors. [Cargo fix](fix-and-cache.json) avoids replacing or claiming byte-identical files, retains multipart rollback, traces partial overlaps, and checks protected directories after path resolution. [Registry overlay](cli-registry.json) retains existing structured rejection and wire-length checks and labels archive I/O accurately. |
-| Cargo CLI Efficiency | [CLI overlay](cli-registry.json) keeps feature-edge defaults for repeated selectors, retains errors for explicit report manifests, and limits version hints to parseable corrections. Existing transitive-override cleanup is preserved; the root write optimization was not adopted. |
-| Rust Agent Efficiency (2) | Corrected the async-trait expansion example, Axum zero-capture hint, and autocfg compiler-I/O diagnostics at the live crate owners. Optional path behavior, atoi's consumed-width contract and atomic ordering are unchanged. The Axum pair-index case still needs a compatibility decision for the public error. |
+| Cargo Compiler and Agent Efficiency | [Compiler overlay](compiler.json) keeps explicit future-incompatibility details and omits commands for unsaved IDs. Both proc-macro spellings work. Partial registry advice remains refreshable; readable duplicates needing no update retain their ID. SBOM uses the actual proc-macro type as well as the flag. Prior shared-parent and full dep-info fixes remain. String copies, lazy feature resolution, interning, artifact JSON and build-script history sharing were not adopted. |
+| Cargo Agent Efficiency (2) | [Utilities](utility-crates.json) drain piped status output, distinguish post-spawn I/O from failed launch, and reject a file as a successful directory-creation race. Earlier EOF, stdin support, symlink-chain and cfg ordering fixes remain. Status drains stop at direct-child exit, pending Windows completions are collected on cancellation, and read errors retain captured prefixes. Invalid atomic-write destinations fail without panicking. Whole-manifest schema serialization was not established; parsing/allocation proposals were not adopted. |
+| Cargo Rust Agent Efficiency | [Utilities](utility-crates.json) reject conflicting Git references in package selectors, preserve malformed-URL diagnostics and propagate non-broken-pipe JSON output errors. [Cargo fix](fix-and-cache.json) avoids replacing or claiming byte-identical files, retains multipart rollback, reconsiders incomplete overlaps only after an actual change, groups resolved aliases, and stages guarded edits. It compares the root snapshot and checks diagnostic lines, columns and original UTF-8 byte ranges; timestamps for newly discovered modules are not full revision proofs. [Registry overlay](cli-registry.json) retains existing structured rejection and wire-length checks and labels archive I/O accurately. |
+| Cargo CLI Efficiency | [CLI overlay](cli-registry.json) keeps feature-edge defaults for repeated selectors, retains errors for explicit report manifests, and limits version hints to parseable corrections. [Remove](operations.json) preserves unrelated empty tables and checks effective patch identities and surviving packages. [Manifest edits](source-correctness.json) retain named features, array comments, and uniform CRLF, and skip unchanged writes after validating the source. |
+| Rust Agent Efficiency (2) | Corrected the async-trait expansion example, Axum zero-capture hint, and autocfg compiler-I/O diagnostics at the live crate owners. Optional path behavior, atoi's consumed-width contract and atomic ordering are unchanged. Numeric pair failures in sequences now use the documented `ParseErrorAtIndex` instead of `ParseError` (observable detail, unchanged HTTP 400). |
 | Cargo CLI Efficiency (1) | [CLI overlay](cli-registry.json) rejects mixed Git selectors and resolves bare feature qualifiers for a unique version-qualified add specification. Help registry reuse and listing setup avoidance were not adopted. |
 | Rust Retrieval and Agent Efficiency (2) | [Utilities](utility-crates.json) correct both build-rs cfg examples. The BM25 measurements did not cover KD4's tool-search ranking path; no retrieval, build-script or handler optimization was adopted. |
-| Rust Agent Efficiency (3) | No live defect was established for the ArrayVec, async-channel, executor or broadcast behaviors described by the audit. The async-broadcast and async-executor copies are not selected in the KD4 lockfile. No retrieval heuristic or cost estimate was adopted. |
-| KD4 Cargo Lint Efficiency | [Diagnostics overlay](diagnostics.json) attributes unknown lints to their declaring tables, renders valid TOML escapes, fixes the snake-case package example and suppresses unsafe feature rename patches without suppressing the findings. The lint traversal and formatting proposals were not adopted. |
-| KD4 Cargo Config and Diagnostics Efficiency | [Config overlay](config.json) transfers the winning list's definition along with its elements; sibling key restoration and build settings invalidation already existed. [Diagnostics overlay](diagnostics.json) locates gated lint declarations, avoids moving entire profiles and gives the first emitted binary lint its provenance. Deserialization, cloning and scan proposals were not adopted. |
+| Rust Agent Efficiency (3) | No live defect was established for the ArrayVec, async-channel, executor or broadcast behaviors described by the audit. The broadcast documentation now includes inactive handles in automatic closure. The async-broadcast and async-executor copies are not selected in the KD4 lockfile. No retrieval heuristic or cost estimate was adopted. |
+| KD4 Cargo Lint Efficiency | [Diagnostics overlay](diagnostics.json) attributes unknown lints to their declaring tables, renders valid TOML escapes, fixes the snake-case package example and suppresses unsafe feature rename patches without suppressing the findings. Feature provenance is emitted once per rule. Binary rename advice respects default-run and implicit target discovery; missing results for one dependency kind no longer hide other kinds. |
+| KD4 Cargo Config and Diagnostics Efficiency | [Config overlay](config.json) transfers the winning list's definition along with its elements; sibling key restoration and build settings invalidation already existed. [Diagnostics overlay](diagnostics.json) locates gated lint declarations, avoids moving entire profiles and gives the first emitted binary lint its provenance. Advanced environment maps visit exact child names once without changing source precedence. List reuse, cloning and scan proposals were not adopted. |
 
 The Windows MSVC entrypoint completed both the initial build and the rebuild
 after the utility overlay changed. A local runner reproduced the wrong
@@ -88,6 +88,31 @@ alone. Same-stem external depfiles still need a compatible routing contract;
 an unrelated session-report limit overflow was noted but not changed.
 Nothing was installed or published; no tests or matched efficiency
 benchmarks were run.
+
+### Follow-up verification (2026-12-12)
+
+The pinned MSVC release build applied 12 overlays to 112 files and produced
+Cargo 1.100.1 (SHA-256
+`7ccb231bce3e2bf343ed6c08d8c7b0b6c504e41ae7ea39ba97a86d7d9493f3f2`).
+The editor follow-up addresses the preservation defect behind R38, not a
+measured performance claim. A local optional dependency was added twice
+and removed. The repeat kept the file timestamp. The final workspace
+retained its annotated empty dependency table, and the member retained its
+named feature, references, inline comment and CRLF line endings.
+
+Before the final manifest-only revision, the same process, fix and
+diagnostic changes were exercised on Windows. A descendant holding pipe
+writers initially stalled cancellation. After draining completion packets,
+status returned at direct-child exit; the existing transcript workload
+also completed with piped output, 1 MiB transfer, partial lines and a
+broken stdin with exit 7. Cargo fixed a root and module containing CRLF,
+Unicode and a BOM, rejected conflicting Git references, retained a readable
+duplicate report's ID, and printed one provenance note across three feature
+warnings. The patched Axum library compiled in the locked KD4 workspace.
+
+Live registry partial failures, concurrent third-party edits, advanced-env
+map visitation and SBOM output were assessed by source, not simulated as
+runtime passes. The earlier audit history below is not a new benchmark.
 
 ## Cargo Utilities efficiency audits
 

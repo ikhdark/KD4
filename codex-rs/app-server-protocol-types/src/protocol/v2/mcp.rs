@@ -163,7 +163,11 @@ pub struct McpServerToolCallResponse {
     #[schemars(with = "Vec<McpToolContentBlock>")]
     #[ts(as = "Vec<McpToolContentBlock>")]
     pub content: Vec<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "codex_protocol::mcp::deserialize_structured_content",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[ts(optional)]
     pub structured_content: Option<JsonValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

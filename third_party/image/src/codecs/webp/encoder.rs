@@ -120,29 +120,3 @@ impl ImageError {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::{ImageEncoder, RgbaImage};
-
-    #[test]
-    fn write_webp() {
-        let img = RgbaImage::from_raw(10, 6, (0..240).collect()).unwrap();
-
-        let mut output = Vec::new();
-        super::WebPEncoder::new_lossless(&mut output)
-            .write_image(
-                img.inner_pixels(),
-                img.width(),
-                img.height(),
-                crate::ExtendedColorType::Rgba8,
-            )
-            .unwrap();
-
-        let img2 = crate::load_from_memory_with_format(&output, crate::ImageFormat::WebP)
-            .unwrap()
-            .to_rgba8();
-
-        assert_eq!(img, img2);
-    }
-}

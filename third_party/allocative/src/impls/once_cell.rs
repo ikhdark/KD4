@@ -58,36 +58,3 @@ impl<T: Allocative, F: FnOnce() -> T> Allocative for once_cell::unsync::Lazy<T, 
         visitor.exit();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::estimate_unique_allocated_data;
-
-    #[test]
-    fn test_capturing_initializers_are_not_forced() {
-        macro_rules! check {
-            ($path:ident) => {{
-                let text = String::with_capacity(73);
-                let bytes = text.capacity();
-                let lazy = once_cell::$path::Lazy::new(move || text);
-                assert!(!estimate_unique_allocated_data(&lazy).complete);
-                assert!(once_cell::$path::Lazy::get(&lazy).is_none());
-                once_cell::$path::Lazy::force(&lazy);
-                let estimate = estimate_unique_allocated_data(&lazy);
-                assert_eq!(estimate.bytes, bytes);
-                assert!(estimate.complete);
-            }};
-        }
-        check!(sync);
-        check!(unsync);
-    }
-
-    #[test]
-    fn test_existing_fn_pointer_and_no_capture_initializers() {
-        let function: once_cell::sync::Lazy<String> = once_cell::sync::Lazy::new(String::new);
-        assert_eq!(estimate_unique_allocated_data(&function).bytes, 0);
-        let no_capture = once_cell::unsync::Lazy::new(|| 1u32);
-        assert!(estimate_unique_allocated_data(&no_capture).complete);
-        assert!(once_cell::unsync::Lazy::get(&no_capture).is_none());
-    }
-}

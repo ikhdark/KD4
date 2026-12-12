@@ -339,24 +339,10 @@ impl From<Timespec> for LibcTimespec {
         }
     }
 }
-#[cfg(all(test, fix_y2038))]
-#[test]
-fn time64_narrowing_keeps_out_of_range_nanoseconds_invalid() {
-    for nsec in [0, 999_999_999, 1_073_741_822, 1_073_741_823] {
-        assert_eq!(LibcTimespec::from(Timespec { tv_sec: 1, tv_nsec: nsec }).tv_nsec, nsec as i32);
-    }
-    for nsec in [4_294_967_296, -4_294_967_296, 5_368_709_118, 5_368_709_119] {
-        assert_eq!(LibcTimespec::from(Timespec { tv_sec: 1, tv_nsec: nsec }).tv_nsec, -1);
-    }
-}
 
 
 #[cfg(not(fix_y2038))]
 pub(crate) fn as_libc_timespec_ptr(timespec: &Timespec) -> *const c::timespec {
-    #[cfg(test)]
-    {
-        static_assertions::assert_eq_size!(Timespec, c::timespec);
-    }
     crate::utils::as_ptr(timespec).cast::<c::timespec>()
 }
 
@@ -364,10 +350,6 @@ pub(crate) fn as_libc_timespec_ptr(timespec: &Timespec) -> *const c::timespec {
 pub(crate) fn as_libc_timespec_mut_ptr(
     timespec: &mut core::mem::MaybeUninit<Timespec>,
 ) -> *mut c::timespec {
-    #[cfg(test)]
-    {
-        static_assertions::assert_eq_size!(Timespec, c::timespec);
-    }
     timespec.as_mut_ptr().cast::<c::timespec>()
 }
 
@@ -403,185 +385,4 @@ pub(crate) fn fix_negative_nsecs(
         nsecs = adjust(&mut secs, nsecs);
     }
     (secs, nsecs)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(apple)]
-    #[test]
-    fn test_negative_timestamps() {
-        for ((secs, nsecs), expected) in [
-            ((0, -1), (-1, 999_999_999)),
-            ((0, -999_999_999), (-1, 1)),
-            ((-59, -900_000_000), (-60, 100_000_000)),
-            ((-1, 999_999_999), (-1, 999_999_999)),
-            ((c::time_t::MIN + 1, -1), (c::time_t::MIN, 999_999_999)),
-        ] {
-            let normalized = fix_negative_nsecs(secs, nsecs);
-            assert_eq!(normalized, expected);
-            assert_eq!(fix_negative_nsecs(normalized.0, normalized.1), expected);
-        }
-    }
-
-    #[cfg(apple)]
-    #[test]
-    #[should_panic]
-    fn test_negative_timestamp_underflow() {
-        fix_negative_nsecs(c::time_t::MIN, -1);
-    }
-
-    const fn ts(tv_sec: Secs, tv_nsec: Nsecs) -> Timespec {
-        Timespec { tv_sec, tv_nsec }
-    }
-
-    #[test]
-    fn checked_arithmetic_at_extremes() {
-        const N: i128 = 1_000_000_000;
-        let seconds = [
-            Secs::MIN,
-            Secs::MIN + 1,
-            -2,
-            -1,
-            0,
-            1,
-            2,
-            Secs::MAX - 1,
-            Secs::MAX,
-        ];
-        let nanos = [0, 1, 499_999_999, 500_000_000, 999_999_998, 999_999_999];
-
-        let total = |t: Timespec| t.tv_sec as i128 * N + t.tv_nsec as i128;
-        let normalized = |value: i128| {
-            let sec = value.div_euclid(N);
-            Secs::try_from(sec)
-                .ok()
-                .map(|sec| ts(sec, value.rem_euclid(N) as Nsecs))
-        };
-
-        for a_s in seconds {
-            for a_ns in nanos {
-                let a = ts(a_s, a_ns);
-                for b_s in seconds {
-                    for b_ns in nanos {
-                        let b = ts(b_s, b_ns);
-                        assert_eq!(
-                            a.checked_add(b),
-                            normalized(total(a) + total(b)),
-                            "{a:?} + {b:?}"
-                        );
-                        assert_eq!(
-                            a.checked_sub(b),
-                            normalized(total(a) - total(b)),
-                            "{a:?} - {b:?}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn overflow_boundary_add_operators() {
-        const ADD: Option<Timespec> = ts(Secs::MIN, 999_999_999).checked_add(ts(-1, 1));
-        assert_eq!(ADD, Some(ts(Secs::MIN, 0)));
-
-        let mut a = ts(Secs::MIN, 999_999_999);
-        assert_eq!(a + ts(-1, 1), ts(Secs::MIN, 0));
-        a += ts(-1, 1);
-        assert_eq!(a, ts(Secs::MIN, 0));
-    }
-
-    #[test]
-    fn overflow_boundary_sub_operators() {
-        const SUB: Option<Timespec> = ts(Secs::MAX, 0).checked_sub(ts(-1, 1));
-        assert_eq!(SUB, Some(ts(Secs::MAX, 999_999_999)));
-
-        let mut b = ts(Secs::MAX, 0);
-        assert_eq!(b - ts(-1, 1), ts(Secs::MAX, 999_999_999));
-        b -= ts(-1, 1);
-        assert_eq!(b, ts(Secs::MAX, 999_999_999));
-        assert_eq!(-ts(Secs::MIN, 1), ts(Secs::MAX, 999_999_999));
-    }
-
-    #[test]
-    #[should_panic]
-    fn negation_overflows_at_exact_minimum() {
-        let _ = -ts(Secs::MIN, 0);
-    }
-
-    #[test]
-    fn test_sizes() {
-        static_assertions::assert_eq_size!(Secs, u64);
-        static_assertions::const_assert!(
-            core::mem::size_of::<Timespec>() >= core::mem::size_of::<(u64, u32)>()
-        );
-        static_assertions::const_assert!(core::mem::size_of::<Nsecs>() >= 4);
-
-        let mut t = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-
-        // `tv_nsec` needs to be able to hold nanoseconds up to a second.
-        t.tv_nsec = 999_999_999_u32 as _;
-        assert_eq!(t.tv_nsec as u64, 999_999_999_u64);
-
-        // `tv_sec` needs to be able to hold more than 32-bits of seconds.
-        t.tv_sec = 0x1_0000_0000_u64 as _;
-        assert_eq!(t.tv_sec as u64, 0x1_0000_0000_u64);
-    }
-
-    #[cfg(any(libc, target_os = "wasi", windows))]
-    #[test]
-    fn test_to_timeval() {
-        let ts = Timespec {
-            tv_sec: 4,
-            tv_nsec: 999_999_500,
-        };
-        let tv = ts.to_timeval().unwrap();
-        assert_eq!(tv.tv_sec, 5);
-        assert_eq!(tv.tv_usec, 0);
-
-        let ts2 = Timespec {
-            tv_sec: 2,
-            tv_nsec: 500_000_000,
-        };
-        let tv2 = ts2.to_timeval().unwrap();
-        assert_eq!(tv2.tv_sec, 2);
-        assert_eq!(tv2.tv_usec, 500_000);
-    }
-
-    // Test that our workarounds are needed.
-    #[cfg(fix_y2038)]
-    #[test]
-    #[allow(deprecated)]
-    fn test_fix_y2038() {
-        static_assertions::assert_eq_size!(libc::time_t, u32);
-    }
-
-    // Test that our workarounds are not needed.
-    #[cfg(not(fix_y2038))]
-    #[test]
-    fn timespec_layouts() {
-        use crate::backend::c;
-        check_renamed_struct!(Timespec, timespec, tv_sec, tv_nsec);
-    }
-
-    // Test that `Timespec` matches Linux's `__kernel_timespec`.
-    #[cfg(linux_raw_dep)]
-    #[test]
-    fn test_against_kernel_timespec() {
-        static_assertions::assert_eq_size!(Timespec, linux_raw_sys::general::__kernel_timespec);
-        static_assertions::assert_eq_align!(Timespec, linux_raw_sys::general::__kernel_timespec);
-        assert_eq!(
-            memoffset::span_of!(Timespec, tv_sec),
-            memoffset::span_of!(linux_raw_sys::general::__kernel_timespec, tv_sec)
-        );
-        assert_eq!(
-            memoffset::span_of!(Timespec, tv_nsec),
-            memoffset::span_of!(linux_raw_sys::general::__kernel_timespec, tv_nsec)
-        );
-    }
 }

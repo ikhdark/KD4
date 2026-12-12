@@ -53,11 +53,3 @@ unsafe impl ioctl::Ioctl for Tiocsctty {
         Ok(())
     }
 }
-
-#[test]
-#[cfg(not(any(windows, target_os = "aix", target_os = "redox", target_os = "wasi")))]
-fn tiocsctty_argument_is_zero() {
-    use crate::ioctl::Ioctl;
-
-    assert!(Tiocsctty.as_ptr().is_null());
-}

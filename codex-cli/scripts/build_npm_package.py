@@ -155,7 +155,8 @@ def main() -> int:
 
     vendor_src = args.vendor_src.resolve() if args.vendor_src else None
     native_components = PACKAGE_NATIVE_COMPONENTS.get(package, [])
-    target_filter = PACKAGE_TARGET_FILTERS.get(package)
+    target = PACKAGE_TARGET_FILTERS.get(package)
+    target_filter = {target} if target else None
 
     if native_components:
         if vendor_src is None:
@@ -167,10 +168,16 @@ def main() -> int:
             )
 
         validate_vendor_source(vendor_src)
+        for target_dir in select_native_target_dirs(vendor_src, target_filter):
+            for output in (args.staging_dir, args.pack_output):
+                if output is not None and output.resolve().is_relative_to(target_dir.resolve()):
+                    raise RuntimeError(f"Output {output} would modify native input {target_dir}")
 
     if args.pack_output is not None:
         validate_pack_paths(
             args.pack_output,
+            staging_dir=args.staging_dir,
+            package=package,
             cli_tarball=args.cli_tarball,
             native_tarball=args.native_tarball,
         )
@@ -178,16 +185,15 @@ def main() -> int:
     validate_notice_inputs()
     staging_dir = prepare_staging_dir(args.staging_dir)
 
-    stage_sources(staging_dir, version, package)
-
     if native_components and vendor_src is not None:
         copy_native_binaries(
             vendor_src,
             staging_dir,
             native_components,
-            target_filter={target_filter} if target_filter else None,
+            target_filter=target_filter,
             expected_version=version,
         )
+    stage_sources(staging_dir, version, package)
 
     if release_version:
         staging_dir_str = str(staging_dir)
@@ -414,6 +420,30 @@ def validate_vendor_source(vendor_src: Path) -> None:
         raise RuntimeError(f"Vendor source directory not found: {vendor_src}")
 
 
+def select_native_target_dirs(
+    vendor_src: Path, target_filter: set[str] | None
+) -> list[Path]:
+    target_dirs = []
+    for target_dir in vendor_src.iterdir():
+        if not target_dir.is_dir():
+            continue
+        if "windows" not in target_dir.name:
+            raise RuntimeError(
+                f"Unsupported non-Windows native target in vendor source: {target_dir.name}"
+            )
+        if target_filter is None or target_dir.name in target_filter:
+            target_dirs.append(target_dir)
+
+    if target_filter is not None:
+        missing_targets = sorted(target_filter - {path.name for path in target_dirs})
+        if missing_targets:
+            missing_list = ", ".join(missing_targets)
+            raise RuntimeError(
+                f"Missing target directories in vendor source: {missing_list}"
+            )
+    return target_dirs
+
+
 def copy_native_binaries(
     vendor_src: Path,
     staging_dir: Path,
@@ -428,29 +458,9 @@ def copy_native_binaries(
     if not components_set:
         return
 
-    vendor_dest = staging_dir / "vendor"
-    if vendor_dest.exists():
-        shutil.rmtree(vendor_dest)
-    vendor_dest.mkdir(parents=True, exist_ok=True)
-
-    copied_targets: set[str] = set()
-
-    for target_dir in vendor_src.iterdir():
-        if not target_dir.is_dir():
-            continue
-
-        if "windows" not in target_dir.name:
-            raise RuntimeError(
-                f"Unsupported non-Windows native target in vendor source: {target_dir.name}"
-            )
-
-        if target_filter is not None and target_dir.name not in target_filter:
-            continue
-
-        copied_targets.add(target_dir.name)
-
-        dest_target_dir = vendor_dest / target_dir.name
-
+    target_dirs = select_native_target_dirs(vendor_src, target_filter)
+    # Validate every selected input before populating a reusable staging directory.
+    for target_dir in target_dirs:
         if CODEX_PACKAGE_COMPONENT in components_set:
             spec = TARGET_SPECS.get(target_dir.name)
             if spec is None:
@@ -466,6 +476,17 @@ def copy_native_binaries(
                 spec,
                 expected_version=expected_version,
             )
+
+    vendor_dest = staging_dir / "vendor"
+    if vendor_dest.exists():
+        shutil.rmtree(vendor_dest)
+    vendor_dest.mkdir(parents=True, exist_ok=True)
+
+    for target_dir in target_dirs:
+        dest_target_dir = vendor_dest / target_dir.name
+
+        if CODEX_PACKAGE_COMPONENT in components_set:
+            spec = TARGET_SPECS[target_dir.name]
             for source in sorted(target_dir.rglob("*")):
                 destination = dest_target_dir / source.relative_to(target_dir)
                 if source.is_dir():
@@ -499,27 +520,47 @@ def copy_native_binaries(
                 expected_version=expected_version,
             )
 
-    if target_filter is not None:
-        missing_targets = sorted(target_filter - copied_targets)
-        if missing_targets:
-            missing_list = ", ".join(missing_targets)
-            raise RuntimeError(
-                f"Missing target directories in vendor source: {missing_list}"
-            )
-
 
 def validate_pack_paths(
     output_path: Path,
     *,
     cli_tarball: Path | None,
     native_tarball: Path | None,
+    staging_dir: Path | None = None,
+    package: str | None = None,
 ) -> Path:
     output_path = output_path.resolve()
     if output_path.exists() and not output_path.is_file():
         raise RuntimeError(f"npm pack output must be a file: {output_path}")
+    if staging_dir is not None:
+        staging_dir = staging_dir.resolve()
+        reserved = {"package.json", "license", "notice"}
+        if package == "codex":
+            reserved.add("bin")
+        elif package == "codex-sdk":
+            reserved.update(("dist", "readme.md"))
+        elif package in CODEX_PLATFORM_PACKAGES:
+            reserved.add("vendor")
+        if staging_dir.is_relative_to(output_path) or (
+            output_path.is_relative_to(staging_dir)
+            and (
+                output_path.exists()
+                or output_path.relative_to(staging_dir).parts[0].casefold() in reserved
+            )
+        ):
+            raise RuntimeError(
+                f"npm pack output {output_path} conflicts with staging directory {staging_dir}"
+            )
+    for parent in output_path.parents:
+        if parent.exists() and not parent.is_dir():
+            raise RuntimeError(f"npm pack output {output_path} needs a directory at {parent}")
     for option, tarball in (("--cli-tarball", cli_tarball), ("--native-tarball", native_tarball)):
-        if tarball is not None and not tarball.is_file():
+        if tarball is None:
+            continue
+        if not tarball.is_file():
             raise RuntimeError(f"{option} must be an existing file: {tarball}")
+        if tarball.resolve() == output_path:
+            raise RuntimeError(f"npm pack output {output_path} would overwrite {option}")
     return output_path
 
 
@@ -531,7 +572,8 @@ def run_npm_pack(
     native_tarball: Path | None = None,
 ) -> Path:
     output_path = validate_pack_paths(
-        output_path, cli_tarball=cli_tarball, native_tarball=native_tarball
+        output_path, cli_tarball=cli_tarball, native_tarball=native_tarball,
+        staging_dir=staging_dir,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
 

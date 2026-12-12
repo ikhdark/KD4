@@ -1527,7 +1527,7 @@ impl FileWatcher {
     fn queue_native_reattach(
         guard: &mut FileWatcherInner,
         lost_roots: &HashSet<&Path>,
-        rescan_origins: &HashSet<u64>,
+        rescan_roots: &HashSet<&Path>,
         rearm_all: bool,
     ) {
         guard.native_reattach.extend(
@@ -1540,9 +1540,7 @@ impl FileWatcher {
                         // The registration supplying an overflow re-armed unless a
                         // separate error says otherwise. Its lost reports could
                         // still have hidden replacement of descendant native roots.
-                        || path.ancestors().skip(1).any(|ancestor| {
-                            guard.native_ids.get(ancestor).is_some_and(|id| rescan_origins.contains(id))
-                        })
+                        || path.ancestors().skip(1).any(|ancestor| rescan_roots.contains(ancestor))
                 })
                 .cloned(),
         );
@@ -1932,7 +1930,7 @@ impl FileWatcher {
                             ingress_event_paths = causes[RawOverflowCause::IngressEventPaths as usize],
                             ingress_queued_bytes = causes[RawOverflowCause::IngressQueuedBytes as usize],
                             ingress_channel_full = causes[RawOverflowCause::IngressChannelFull as usize],
-                            "file watcher lost exact changes; every subscriber must rescan"
+                            "file watcher lost exact changes; affected subscribers must rescan"
                         );
                     }
                 }
@@ -2008,15 +2006,49 @@ impl FileWatcher {
         changes: &ObservedChanges,
     ) -> Vec<(WatchSender, Vec<PathBuf>)> {
         let event_paths = EventPathIndex::new(&changes.paths);
-        let lost_roots = changes
-            .lost_watch_roots
-            .iter()
-            .map(PathBuf::as_path)
-            .collect::<HashSet<_>>();
         let mut state = state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner_guard: Option<std::sync::MutexGuard<'_, FileWatcherInner>> = None;
+        #[cfg(windows)]
+        let native_loss_paths = if let Some(inner) = inner
+            && !changes.native_loss.is_empty()
+        {
+            let guard = inner_guard.insert(
+                inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            // Resolve IDs before this pass can move or replace watches.
+            guard
+                .native_ids
+                .iter()
+                .filter_map(|(path, id)| {
+                    changes.native_loss.get(id).map(|failed| (path.clone(), *failed))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        #[cfg(windows)]
+        let unknown_native_loss = native_loss_paths.len() != changes.native_loss.len();
+        #[cfg(windows)]
+        let rescan_roots = native_loss_paths
+            .iter()
+            .map(|(path, _)| path.as_path())
+            .collect::<HashSet<_>>();
+        let lost_roots = changes.lost_watch_roots.iter().map(PathBuf::as_path);
+        #[cfg(windows)]
+        let lost_roots = lost_roots.chain(
+            native_loss_paths
+                .iter()
+                .filter_map(|(path, failed)| failed.then_some(path.as_path())),
+        );
+        let lost_roots = lost_roots.collect::<HashSet<_>>();
         let rescan = changes.rescan_required;
+        // An ID retired before this pass cannot establish a narrower scope.
+        #[cfg(windows)]
+        let rescan = rescan || unknown_native_loss;
         let mut actual_watch_moves = Vec::new();
         let mut subscribers_to_rescan = Vec::new();
         let mut subscribers_to_notify = Vec::new();
@@ -2036,8 +2068,18 @@ impl FileWatcher {
         } = &mut *state;
         for (subscriber_id, subscriber) in subscribers {
             let mut changed_paths = BTreeSet::new();
-            let mut rescan_required = false;
-            let guard_mapped_paths = if rescan {
+            // A lost namespace guard may hide a retargeted alias whose content
+            // watch is on a different native root. Resolve the subscriber's
+            // watches together, before moving any of its registrations.
+            let watch_rescan = rescan;
+            #[cfg(windows)]
+            let watch_rescan = watch_rescan
+                || (!rescan_roots.is_empty()
+                    && subscriber.watched_paths.values().any(|watch| {
+                        watch.actual.path.ancestors().any(|path| rescan_roots.contains(path))
+                    }));
+            let mut rescan_required = watch_rescan;
+            let guard_mapped_paths = if watch_rescan {
                 HashMap::new()
             } else {
                 guard_mapped_event_paths(&subscriber.watched_paths, &event_paths)
@@ -2046,7 +2088,7 @@ impl FileWatcher {
             for (subscriber_watch, subscriber_watch_state) in &mut subscriber.watched_paths {
                 relevant_paths.clear();
                 requested_namespace_paths.clear();
-                if !rescan {
+                if !watch_rescan {
                     // Strict descendants cannot change a stable guard's
                     // resolution or be delivered to its owner. Do not walk a
                     // shared root guard's whole subtree for every subscriber.
@@ -2121,9 +2163,9 @@ impl FileWatcher {
                         continue;
                     }
                 }
-                // Lost events can hide a removed or replaced root, so a rescan
-                // re-resolves every watch rather than only fallback watches.
-                let stable_descendant_event = !rescan
+                // Lost events can hide a removed or replaced root, so
+                // re-resolve even stable watches within the loss scope.
+                let stable_descendant_event = !watch_rescan
                     && requested_namespace_paths.is_empty()
                     && subscriber_watch_is_stable(subscriber_watch_state)
                     && relevant_paths.iter().all(|event_path| {
@@ -2224,7 +2266,7 @@ impl FileWatcher {
                     // existing fallback/guards now own future promotion.
                     filter_changed |=
                         pending_requests.remove(&(*subscriber_id, subscriber_watch.clone()));
-                    if rescan || subscriber_watch_state.matched != new_matched {
+                    if watch_rescan || subscriber_watch_state.matched != new_matched {
                         subscriber_watch_state.last_exists = new_matched.path.exists();
                     }
                     subscriber_watch_state.matched = new_matched;
@@ -2247,7 +2289,6 @@ impl FileWatcher {
             }
         }
 
-        let mut inner_guard: Option<std::sync::MutexGuard<'_, FileWatcherInner>> = None;
         let mut promoted_watches = Vec::new();
         for (subscriber_id, subscriber_watch, old_actual, new_actual, new_matched, count) in
             actual_watch_moves
@@ -2282,8 +2323,10 @@ impl FileWatcher {
         }
 
         #[cfg(windows)]
+        let rearm_all = changes.rearm_all || unknown_native_loss;
+        #[cfg(windows)]
         if let Some(inner) = inner
-            && (changes.rearm_all || !lost_roots.is_empty() || !changes.rescan_origins.is_empty())
+            && (rearm_all || !lost_roots.is_empty() || !rescan_roots.is_empty())
         {
             let guard = inner_guard.get_or_insert_with(|| {
                 inner
@@ -2296,8 +2339,8 @@ impl FileWatcher {
             Self::queue_native_reattach(
                 guard,
                 &lost_roots,
-                &changes.rescan_origins,
-                changes.rearm_all,
+                &rescan_roots,
+                rearm_all,
             );
             Self::reconcile_native_reattach(&state, guard, /* retry */ false);
             if !guard.native_reattach.is_empty()
@@ -2750,8 +2793,10 @@ struct ObservedChanges {
     /// Whether loss could have hidden a native registration failure.
     #[cfg(windows)]
     rearm_all: bool,
+    /// Registration IDs that lost events, with true when the native watch
+    /// also stopped delivering. A successful rearm still needs a refresh.
     #[cfg(windows)]
-    rescan_origins: HashSet<u64>,
+    native_loss: HashMap<u64, bool>,
 }
 
 impl ObservedChanges {
@@ -2760,10 +2805,10 @@ impl ObservedChanges {
             Ok(event) => {
                 #[cfg(windows)]
                 if event.need_rescan() {
-                    self.rescan_required = true;
                     if let Some(id) = event.attrs.user_data() {
-                        self.rescan_origins.insert(id);
+                        self.native_loss.entry(id).or_insert(false);
                     } else {
+                        self.rescan_required = true;
                         self.rearm_all = true;
                     }
                     return;
@@ -2786,15 +2831,21 @@ impl ObservedChanges {
             }
             Err(err) => {
                 warn!("file watcher error requiring rescan: {err}");
-                // A Windows decoder error with no path happened after the
-                // rearm attempt. If rearm failed as well, notify sends a second
-                // error naming the registration; keep it in this same batch.
                 #[cfg(windows)]
-                if err.paths.is_empty()
-                    && !matches!(&err.kind, notify::ErrorKind::Io(error)
-                        if error.kind() == std::io::ErrorKind::InvalidData)
                 {
-                    self.rearm_all = true;
+                    // A pathless decoder error reports incomplete details,
+                    // not a stopped watch. A separate error with the same
+                    // ID reports failed rearm, even in a later batch.
+                    let failed = !err.paths.is_empty()
+                        || !matches!(&err.kind, notify::ErrorKind::Io(error)
+                            if error.kind() == std::io::ErrorKind::InvalidData);
+                    if let Some(id) = err.user_data() {
+                        *self.native_loss.entry(id).or_default() |= failed;
+                        return;
+                    }
+                    if err.paths.is_empty() && failed {
+                        self.rearm_all = true;
+                    }
                 }
                 self.lost_watch_roots.extend(err.paths);
                 self.rescan_required = true;
@@ -2803,6 +2854,10 @@ impl ObservedChanges {
     }
 
     fn is_empty(&self) -> bool {
+        #[cfg(windows)]
+        if !self.native_loss.is_empty() {
+            return false;
+        }
         self.paths.is_empty() && self.lost_watch_roots.is_empty() && !self.rescan_required
     }
 

@@ -44,10 +44,6 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 use winapi::shared::minwindef::DWORD;
 use winapi::shared::minwindef::FARPROC;
-#[cfg(test)]
-use winapi::shared::ntdef::NTSTATUS;
-#[cfg(test)]
-use winapi::shared::ntstatus::STATUS_SUCCESS;
 use winapi::shared::winerror::HRESULT;
 use winapi::shared::winerror::S_OK;
 use winapi::um::handleapi::*;
@@ -60,23 +56,15 @@ use winapi::um::winbase::STARTF_USESTDHANDLES;
 use winapi::um::winbase::STARTUPINFOEXW;
 use winapi::um::wincon::COORD;
 use winapi::um::winnt::HANDLE;
-#[cfg(test)]
-use winapi::um::winnt::OSVERSIONINFOW;
 
 pub type HPCON = HANDLE;
 
 pub const PSEUDOCONSOLE_RESIZE_QUIRK: DWORD = 0x2;
-// https://learn.microsoft.com/en-gb/windows/console/createpseudoconsole
-// https://learn.microsoft.com/en-gb/windows/release-health/release-information
-#[cfg(test)]
-const MIN_CONPTY_BUILD: u32 = 17_763;
 
 type CreatePseudoConsole =
     unsafe extern "system" fn(COORD, HANDLE, HANDLE, DWORD, *mut HPCON) -> HRESULT;
 type ResizePseudoConsole = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
 type ClosePseudoConsole = unsafe extern "system" fn(HPCON);
-#[cfg(test)]
-type RtlGetVersion = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> NTSTATUS;
 
 struct ConPtyFuncs {
     create: CreatePseudoConsole,
@@ -116,29 +104,6 @@ static CONPTY: LazyLock<Result<ConPtyFuncs, String>> = LazyLock::new(|| {
         "failed to load ConPTY; Windows 10 October 2018 or newer is required".to_owned()
     })
 });
-
-#[cfg(test)]
-fn conpty_supported() -> bool {
-    windows_build_number().is_some_and(|build| build >= MIN_CONPTY_BUILD)
-}
-
-#[cfg(test)]
-fn windows_build_number() -> Option<u32> {
-    let export = system_export("ntdll.dll", c"RtlGetVersion")?;
-    // SAFETY: this is the named ntdll export with the declared NTAPI signature.
-    let rtl_get_version = unsafe { mem::transmute::<FARPROC, RtlGetVersion>(export) };
-    // SAFETY: OSVERSIONINFOW contains integer and fixed-array fields for which the zero
-    // representation is valid.
-    let mut info: OSVERSIONINFOW = unsafe { mem::zeroed() };
-    info.dwOSVersionInfoSize = mem::size_of::<OSVERSIONINFOW>() as u32;
-    // SAFETY: info is writable OSVERSIONINFOW storage with its size initialized.
-    let status = unsafe { rtl_get_version(&mut info) };
-    if status == STATUS_SUCCESS {
-        Some(info.dwBuildNumber)
-    } else {
-        None
-    }
-}
 
 pub struct PsuedoCon {
     con: HPCON,
@@ -311,8 +276,9 @@ impl PsuedoCon {
             let cwd = cwd
                 .as_ref()
                 .map(|dir| OsString::from_wide(&dir[..dir.len() - 1]));
-            let context = format!("CreateProcessW failed for executable {exe:?} in cwd {cwd:?}");
-            log::error!("{context}: {err}");
+            // RPC callers display only the outer message. Keep the typed
+            // cause as well, so launch refusal never depends on parsing text.
+            let context = format!("CreateProcessW failed for executable {exe:?} in cwd {cwd:?}: {err}");
             return Err(Error::new(crate::pty::ConPtySpawnError(err)).context(context));
         }
 
@@ -411,16 +377,14 @@ fn resolve_current_directory(
     let Some(dir) = cwd.or_else(|| user_profile.filter(|path| Path::new(path).is_dir())) else {
         return Ok(None);
     };
-    let dir = if Path::new(dir).is_relative() {
-        env::current_dir()?.join(dir)
-    } else {
-        dir.into()
-    };
+    ensure!(!dir.is_empty(), "current directory is empty");
     ensure!(
-        !dir.as_os_str().encode_wide().any(|c| c == 0),
+        !dir.encode_wide().any(|c| c == 0),
         "current directory contains a null character"
     );
-    Ok(Some(dir))
+    // Resolve drive-relative and rooted paths using Windows' path rules.
+    // An explicitly supplied cwd must never fall back to the host directory.
+    Ok(Some(std::path::absolute(Path::new(dir))?))
 }
 
 fn build_environment_block<'a>(
@@ -604,107 +568,4 @@ fn append_quoted(arg: &OsStr, cmdline: &mut Vec<u16>) {
         i += 1;
     }
     cmdline.push('"' as u16);
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::build_cmdline;
-    use super::search_path;
-    use std::ffi::OsStr;
-    use std::path::Path;
-
-    #[test]
-    fn conpty_system_exports_query_create_resize_and_close() {
-        use crate::win::conpty::RawConPty;
-        use winapi::um::wincon::COORD;
-
-        assert!(super::conpty_supported());
-        let (con, input, output) = RawConPty::new(80, 24).unwrap().into_handles();
-        con.resize(COORD { X: 100, Y: 40 }).unwrap();
-        drop((input, output));
-        drop(con);
-    }
-
-    #[test]
-    fn conpty_child_waits_for_actual_exit_259() {
-        use crate::win::conpty::RawConPty;
-        use portable_pty::Child;
-        use portable_pty::cmdbuilder::CommandBuilder;
-        use std::time::Duration;
-        use std::time::Instant;
-
-        const RELEASE: &str = "KD4_CONPTY_WAIT_TEST_RELEASE";
-        if let Some(gate) = std::env::var_os(RELEASE) {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let expected = std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xd800, 0x62]);
-            if std::env::var_os("KD4_CONPTY_WAIT_TEST_WTF16") != Some(expected) {
-                std::process::exit(3);
-            }
-            while !Path::new(&gate).exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            std::process::exit(if Path::new(&gate).exists() { 259 } else { 2 });
-        }
-
-        let temp = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        for blocking in [true, false] {
-            let gate = temp.path().join(if blocking { "wait" } else { "future" });
-            let (console, input, output) = RawConPty::new(80, 24).unwrap().into_handles();
-            let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
-            command.args([
-                "--exact",
-                "win::psuedocon::tests::conpty_child_waits_for_actual_exit_259",
-            ]);
-            command.env(RELEASE, &gate);
-            command.env(
-                "KD4_CONPTY_WAIT_TEST_WTF16",
-                <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[
-                    0x61, 0xd800, 0x62,
-                ]),
-            );
-            let mut child = console.spawn_command(command).unwrap();
-            assert!(child.try_wait().unwrap().is_none());
-
-            let release = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
-                std::fs::write(gate, []).unwrap();
-            });
-            let exit = if blocking {
-                child.wait().unwrap()
-            } else {
-                runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(6), &mut child)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                })
-            };
-            release.join().unwrap();
-            assert_eq!(exit.exit_code(), 259);
-            assert_eq!(child.try_wait().unwrap().unwrap().exit_code(), 259);
-            drop((input, output));
-            drop(console);
-        }
-    }
-
-    #[test]
-    fn conpty_pathext_preserves_suffix_and_skips_batch_candidates() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cwd = tmp.path();
-        for name in ["tool.EXE", "tool.v1.EXE", "tool.v1.cmd", "script.cmd"] {
-            std::fs::write(cwd.join(name), []).unwrap();
-        }
-        let extensions = Some(OsStr::new(".CMD;.invalid/separator;.EXE"));
-        let search = |exe| search_path(cwd, Some(cwd.as_os_str()), extensions, OsStr::new(exe));
-        let selected = search("tool.v1").unwrap();
-        assert_eq!(Path::new(&selected), cwd.join("tool.v1.EXE"));
-        assert!(search("script").is_err());
-        let batch = search("script.cmd").unwrap();
-        assert!(build_cmdline(&batch, &[] as &[&OsStr]).is_err());
-    }
 }

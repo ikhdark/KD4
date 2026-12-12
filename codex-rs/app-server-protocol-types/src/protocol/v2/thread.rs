@@ -121,6 +121,70 @@ pub struct ThreadStartParams {
     pub experimental_raw_events: bool,
 }
 
+/// Output-only compatibility view. The permission profile remains authoritative.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum LegacySandboxPolicy {
+    DangerFullAccess,
+    #[serde(rename_all = "camelCase")]
+    #[ts(rename_all = "camelCase")]
+    ReadOnly { network_access: bool },
+    #[serde(rename_all = "camelCase")]
+    #[ts(rename_all = "camelCase")]
+    ExternalSandbox { network_access: codex_protocol::protocol::NetworkAccess },
+    #[serde(rename_all = "camelCase")]
+    #[ts(rename_all = "camelCase")]
+    WorkspaceWrite {
+        writable_roots: Vec<AbsolutePathBuf>,
+        network_access: bool,
+        exclude_tmpdir_env_var: bool,
+        exclude_slash_tmp: bool,
+    },
+}
+
+impl LegacySandboxPolicy {
+    pub fn for_remote(profile: &PermissionProfile, cwd: &AbsolutePathBuf) -> Self {
+        use codex_protocol::protocol::SandboxPolicy;
+
+        match profile.to_legacy_sandbox_policy(cwd.as_path()) {
+            Ok(SandboxPolicy::DangerFullAccess) => Self::DangerFullAccess,
+            Ok(SandboxPolicy::ReadOnly { network_access }) => Self::ReadOnly { network_access },
+            Ok(SandboxPolicy::ExternalSandbox { network_access }) => {
+                Self::ExternalSandbox { network_access }
+            }
+            Ok(SandboxPolicy::WorkspaceWrite {
+                writable_roots,
+                network_access,
+                exclude_tmpdir_env_var,
+                exclude_slash_tmp,
+            }) => Self::WorkspaceWrite {
+                writable_roots,
+                network_access,
+                exclude_tmpdir_env_var,
+                exclude_slash_tmp,
+            },
+            // A custom profile may have no exact legacy representation.
+            Err(_) => Self::ReadOnly { network_access: false },
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[ts(export_to = "v2/")]
+pub struct LegacyCollaborationMode {
+    pub mode: super::ModeKind,
+    pub settings: LegacyCollaborationSettings,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[ts(export_to = "v2/")]
+pub struct LegacyCollaborationSettings {
+    pub model: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub developer_instructions: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -143,6 +207,9 @@ pub struct ThreadStartResponse {
     /// Reviewer currently used for approval requests on this thread.
     #[serde(default)]
     pub approvals_reviewer: ApprovalsReviewer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sandbox: Option<LegacySandboxPolicy>,
     /// Exact permission profile enforced for this thread.
     pub permission_profile: PermissionProfile,
     /// Named or implicit built-in profile that produced the active
@@ -220,6 +287,12 @@ pub struct ThreadSettings {
     /// Reviewer currently used for approval requests on this thread.
     #[serde(default)]
     pub approvals_reviewer: ApprovalsReviewer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sandbox_policy: Option<LegacySandboxPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub collaboration_mode: Option<LegacyCollaborationMode>,
     /// Exact permission profile enforced for this thread.
     pub permission_profile: PermissionProfile,
     pub active_permission_profile: Option<ActivePermissionProfile>,
@@ -365,6 +438,9 @@ pub struct ThreadResumeResponse {
     /// Reviewer currently used for approval requests on this thread.
     #[serde(default)]
     pub approvals_reviewer: ApprovalsReviewer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sandbox: Option<LegacySandboxPolicy>,
     /// Exact permission profile enforced for this thread.
     pub permission_profile: PermissionProfile,
     /// Named or implicit built-in profile that produced the active
@@ -510,6 +586,9 @@ pub struct ThreadForkResponse {
     /// Reviewer currently used for approval requests on this thread.
     #[serde(default)]
     pub approvals_reviewer: ApprovalsReviewer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sandbox: Option<LegacySandboxPolicy>,
     /// Exact permission profile enforced for this thread.
     pub permission_profile: PermissionProfile,
     /// Named or implicit built-in profile that produced the active

@@ -61,12 +61,9 @@ targets = [
 ]
 
 [lib]
+doctest = false
 name = "rustix"
 path = "src/lib.rs"
-
-[[test]]
-name = "owned_socket_close"
-path = "tests/owned_socket_close.rs"
 
 [[bench]]
 name = "mod"

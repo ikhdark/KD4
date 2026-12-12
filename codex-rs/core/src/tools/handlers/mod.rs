@@ -164,12 +164,16 @@ impl ParsedFunctionArguments {
             raw: Arc::from(arguments),
             value: serde_json::from_str(arguments)
                 .map(Arc::new)
-                .map_err(|err| Arc::new(codex_protocol::tool_failure::ToolFailure::invalid_json(err.line(), err.column()))),
+                .map_err(|err| Arc::new(codex_protocol::tool_failure::ToolFailure::json_argument_error(&err))),
         }
     }
 
     pub(crate) fn value(&self) -> Result<&Value, &str> {
-        self.value.as_deref().map_err(|failure| failure.message.as_str())
+        self.checked_value().map_err(|failure| failure.message.as_str())
+    }
+
+    pub(crate) fn checked_value(&self) -> Result<&Value, &codex_protocol::tool_failure::ToolFailure> {
+        self.value.as_deref().map_err(Arc::as_ref)
     }
 
     fn deserialize<T>(&self, arguments: &str) -> Option<Result<T, FunctionCallError>>

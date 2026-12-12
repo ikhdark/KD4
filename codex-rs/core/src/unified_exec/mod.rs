@@ -39,6 +39,7 @@ use sha2::Digest;
 use sha2::Sha256;
 use tokio::sync::Mutex;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use crate::sandboxing::SandboxPermissions;
 use crate::session::session::Session;
@@ -247,6 +248,15 @@ pub(crate) struct WriteStdinRequest<'a> {
     /// poll can return a yielded process handle before the wrapper drops the
     /// call. `None` for a direct model call, which the wrapper does not bound.
     pub nested_deadline: Option<std::time::Instant>,
+    /// Only nested observers belong to a cell that may outlive this turn.
+    pub turn_handoff: Option<&'a CancellationToken>,
+}
+
+async fn wait_for_turn_handoff(handoff: Option<&CancellationToken>) {
+    match handoff {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

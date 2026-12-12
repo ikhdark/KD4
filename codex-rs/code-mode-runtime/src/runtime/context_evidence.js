@@ -26,11 +26,31 @@
     : value);
   // A successful recheck can seed the next recheck without retaining or
   // serializing the original body. This is not a new acquisition receipt.
-  const freshness = new WeakMap();
+  // Bind the acquisition scope to its owner across store/load, where object
+  // identity is lost. A bare unchanged receipt cannot establish this basis.
+  const refreshKey = (queryKey, owner) => JSON.stringify([
+    queryKey, owner.canonical_uri, owner.environment_id, owner.source_sha256,
+  ]);
   const rememberUnchanged = (result, queryKey, prior) => {
-    const { canonical_uri, environment_id, source_sha256 } = prior;
-    freshness.set(result, { queryKey, prior: { canonical_uri, environment_id, source_sha256 } });
+    result.refresh_basis = refreshKey(queryKey, prior);
     return result;
+  };
+  const previousOwner = (previous, queryKey, detail) => {
+    const initial = previous?.initial;
+    if (detail === "defer" || !previous?.query || key(previous.query) !== queryKey ||
+        !hash(initial?.source_sha256) || !hasOwner(initial)) return;
+    if (initial.unchanged === true) {
+      if (previous.unchanged !== true || previous.selection_complete !== false ||
+          initial.complete !== false || initial.retained_bytes !== 0 || initial.artifact_id ||
+          !Array.isArray(initial.results) || initial.results.length !== 0 ||
+          previous.refresh_basis !== refreshKey(queryKey, initial)) return;
+    } else if (previous.selection_complete !== true ||
+               (detail === "full" ? previous.file_complete !== true : !complete(initial))) {
+      return;
+    }
+    // Snapshot identity before awaiting the live read, not the caller's mutable receipt.
+    const { canonical_uri, environment_id, source_sha256 } = initial;
+    return { canonical_uri, environment_id, source_sha256 };
   };
 
   Object.defineProperty(globalThis, "read_context", {
@@ -63,15 +83,7 @@
 
       const query = { path, detail, selectors };
       const queryKey = key(query);
-      const refreshed = freshness.get(previous);
-      const acquired = previous?.initial;
-      const prior = detail === "defer" ? undefined :
-        refreshed?.queryKey === queryKey ? refreshed.prior :
-        previous?.query && key(previous.query) === queryKey &&
-        previous.selection_complete === true && acquired?.unchanged !== true &&
-        hash(acquired?.source_sha256) && hasOwner(acquired) &&
-        (detail === "full" ? previous.file_complete === true : complete(acquired))
-          ? acquired : undefined;
+      const prior = previousOwner(previous, queryKey, detail);
       if (detail === "full") {
         const [row] = await read_files([path], {
           full: true,

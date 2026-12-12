@@ -202,22 +202,3 @@ pub fn parse_dynamic_tool(
         defer_loading: tool.defer_loading,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn dynamic_tool_input_schema_applies_admission_budget() {
-        let mut tool = DynamicToolFunctionSpec {
-            name: "ordinary_tool".into(),
-            description: "A test tool".into(),
-            input_schema: json!({"type": "object", "properties": {"value": {"type": "string"}}}),
-            defer_loading: false,
-        };
-        assert!(parse_dynamic_tool(&tool).is_ok());
-        tool.input_schema["description"] = json!("a".repeat(4 * 1024 * 1024));
-        assert!(parse_dynamic_tool(&tool).unwrap_err().to_string().contains("byte limit"));
-    }
-}

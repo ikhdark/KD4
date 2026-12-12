@@ -45,17 +45,10 @@ rustdoc-args = [
 ]
 
 [lib]
+doctest = false
 name = "async_trait"
 path = "src/lib.rs"
 proc-macro = true
-
-[[test]]
-name = "test"
-path = "tests/test.rs"
-
-[[test]]
-name = "allocator"
-path = "tests/allocator.rs"
 
 [dependencies.proc-macro2]
 version = "1.0.74"

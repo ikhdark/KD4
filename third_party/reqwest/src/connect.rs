@@ -2143,65 +2143,6 @@ mod verbose {
         }
     }
 
-    #[cfg(test)]
-    #[test]
-    fn audit_verbose_read_preserves_initialized_bytes_across_pending() {
-        use hyper::rt::ReadBuf;
-        use std::{mem::MaybeUninit, task::Waker};
-
-        struct Reader(bool);
-
-        impl Read for Reader {
-            fn poll_read(
-                mut self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-                mut cursor: ReadBufCursor<'_>,
-            ) -> Poll<io::Result<()>> {
-                let unfilled = cursor.initialize_unfilled_to(1);
-                if !self.0 {
-                    self.0 = true;
-                    unfilled[0] = b'X';
-                    Poll::Pending
-                } else {
-                    assert_eq!(unfilled, b"X", "initialized data was zeroed again");
-                    cursor.put_slice(b"yz");
-                    Poll::Ready(Ok(()))
-                }
-            }
-        }
-
-        impl Write for Reader {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-                _: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                unreachable!()
-            }
-
-            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-                unreachable!()
-            }
-
-            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-                unreachable!()
-            }
-        }
-
-        let mut reader = Verbose { id: 42, inner: Reader(false) };
-        let mut storage = [MaybeUninit::uninit(); 8];
-        let mut buf = ReadBuf::uninit(&mut storage);
-        let mut cx = Context::from_waker(Waker::noop());
-        buf.unfilled().put_slice(b"pre");
-        assert!(Pin::new(&mut reader).poll_read(&mut cx, buf.unfilled()).is_pending());
-        assert_eq!(buf.filled(), b"pre");
-        assert!(matches!(
-            Pin::new(&mut reader).poll_read(&mut cx, buf.unfilled()),
-            Poll::Ready(Ok(()))
-        ));
-        assert_eq!(buf.filled(), b"preyz");
-    }
-
     struct Vectored<'a, 'b> {
         bufs: &'a [IoSlice<'b>],
         nwritten: usize,

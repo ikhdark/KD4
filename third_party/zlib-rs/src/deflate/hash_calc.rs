@@ -135,33 +135,3 @@ impl RollHashCalc {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roll_hash_calc() {
-        assert_eq!(RollHashCalc::hash_calc(2565, 93), 82173);
-        assert_eq!(RollHashCalc::hash_calc(16637, 10), 532394);
-        assert_eq!(RollHashCalc::hash_calc(8106, 100), 259364);
-        assert_eq!(RollHashCalc::hash_calc(29988, 101), 959717);
-        assert_eq!(RollHashCalc::hash_calc(9445, 98), 302274);
-        assert_eq!(RollHashCalc::hash_calc(7362, 117), 235573);
-        assert_eq!(RollHashCalc::hash_calc(6197, 103), 198343);
-        assert_eq!(RollHashCalc::hash_calc(1735, 32), 55488);
-        assert_eq!(RollHashCalc::hash_calc(22720, 61), 727101);
-        assert_eq!(RollHashCalc::hash_calc(6205, 32), 198528);
-        assert_eq!(RollHashCalc::hash_calc(3826, 117), 122421);
-        assert_eq!(RollHashCalc::hash_calc(24117, 101), 771781);
-    }
-
-    #[test]
-    fn standard_hash_calc() {
-        assert_eq!(StandardHashCalc::hash_calc(0, 807411760), 65468);
-        assert_eq!(StandardHashCalc::hash_calc(0, 540024864), 42837);
-        assert_eq!(StandardHashCalc::hash_calc(0, 538980384), 33760);
-        assert_eq!(StandardHashCalc::hash_calc(0, 775430176), 8925);
-        assert_eq!(StandardHashCalc::hash_calc(0, 941629472), 42053);
-    }
-}

@@ -9,12 +9,14 @@ import type { ReasoningSummary } from "../ReasoningSummary";
 import type { ActivePermissionProfile } from "./ActivePermissionProfile";
 import type { ApprovalsReviewer } from "./ApprovalsReviewer";
 import type { AskForApproval } from "./AskForApproval";
+import type { LegacyCollaborationMode } from "./LegacyCollaborationMode";
+import type { LegacySandboxPolicy } from "./LegacySandboxPolicy";
 
 export type ThreadSettings = { cwd: AbsolutePathBuf, approvalPolicy: AskForApproval,
 /**
  * Reviewer currently used for approval requests on this thread.
  */
-approvalsReviewer: ApprovalsReviewer,
+approvalsReviewer: ApprovalsReviewer, sandboxPolicy?: LegacySandboxPolicy, collaborationMode?: LegacyCollaborationMode,
 /**
  * Exact permission profile enforced for this thread.
  */

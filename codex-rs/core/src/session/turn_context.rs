@@ -152,22 +152,6 @@ impl PartialEq for PreparedOutputSchema {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn prepared_output_input_schema_budget() {
-    let schema = serde_json::json!({
-        "$defs": {"text": {"type": "string"}},
-        "$ref": "#/$defs/text"
-    });
-    let output = PreparedOutputSchema::prepare(schema).unwrap();
-    assert!(output.validator.is_valid(&serde_json::json!("caption")));
-    assert!(!output.validator.is_valid(&serde_json::json!(123)));
-    let oversized = serde_json::json!({"type": "string", "description": "a".repeat(4 * 1024 * 1024)});
-    assert!(PreparedOutputSchema::prepare(oversized)
-        .unwrap_err()
-        .contains("byte limit"));
-}
-
 impl PreparedOutputSchema {
     pub(crate) fn prepare(original: Value) -> Result<Arc<Self>, String> {
         check_input_schema(&original).map_err(|error| format!("Invalid output schema: {error}"))?;

@@ -45,6 +45,7 @@ serde1 = ["serde"]
 simd-accel = []
 
 [lib]
+doctest = false
 name = "globset"
 path = "src/lib.rs"
 bench = false

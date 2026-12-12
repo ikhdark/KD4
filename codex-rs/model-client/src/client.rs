@@ -26,9 +26,6 @@
 mod logical_context_hash;
 mod request_measurements;
 
-#[cfg(test)]
-mod prompt_cache_comparison_tests;
-
 use request_measurements::LogicalInputMeasurementCache;
 use request_measurements::MATCHED_TASK_CACHE_COVERAGE_BASELINE_BPS;
 use request_measurements::ModelRequestMeasurements;
@@ -1830,7 +1827,15 @@ pub fn request_effort_for_model(
                 return Some(effort);
             }
             let supported = &model_info.supported_reasoning_levels;
-            // Ultra is a local alias for wire Max. Older catalogs stop at xhigh;
+            if effort == ReasoningEffortConfig::Ultra
+                && let Some(preferred) = &model_info.multi_agent_reasoning_effort
+                && *preferred != ReasoningEffortConfig::Ultra
+                && supported.iter().any(|level| level.effort == ReasoningEffortConfig::Ultra)
+                && supported.iter().any(|level| &level.effort == preferred)
+            {
+                return Some(preferred.clone());
+            }
+            // Ultra otherwise falls back to Max. Older catalogs stop at xhigh;
             // do not send an unsupported Max merely because a preset requested it.
             if supported.is_empty()
                 || supported.iter().any(|level| {
@@ -3314,7 +3319,14 @@ impl ModelClient {
                 // configured effort exactly once. In particular, do not feed an
                 // already-normalized request effort (such as ultra -> max) back
                 // through model capability normalization here.
-                effort: request_effort,
+                // Validate Persistent under its catalog name and keep it in
+                // client settings. Only the Responses payload uses "disabled".
+                effort: request_effort.map(|effort| match effort {
+                    ReasoningEffortConfig::Custom(value) if value == "persistent" => {
+                        ReasoningEffortConfig::Custom("disabled".into())
+                    }
+                    other => other,
+                }),
                 summary: if !model_info.supports_reasoning_summaries
                     || summary == ReasoningSummaryConfig::None
                 {

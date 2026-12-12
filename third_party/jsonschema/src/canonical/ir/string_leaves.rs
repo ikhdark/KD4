@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use crate::canonical::ir::{drop_subsumed as prune, Bounds, LengthBounds, StringFormat, StringLeaf};
 
-/// String leaves merged per pattern set, with bounded pruning of subsumed windows. Inserts are batched; the form
-/// is restored before any read, so the order in which leaves arrive cannot change the result.
+/// String leaves merged per pattern set, with bounded pruning of subsumed windows.
+/// Complete all inserts before taking a slice or retaining leaves: those operations settle the
+/// batch in place, and pruning can discard windows that would merge with a later insert.
+/// Within a batch the result is independent of insertion order. `is_empty` does not settle it.
 #[derive(Debug, Clone)]
 pub(crate) struct StringLeaves {
     leaves: Vec<StringLeaf>,

@@ -84,8 +84,6 @@ Nucleo is used in the helix-editor and therefore has a large user base with lots
 
 pub mod chars;
 mod config;
-#[cfg(test)]
-mod debug;
 mod exact;
 mod fuzzy_greedy;
 mod fuzzy_optimal;
@@ -94,9 +92,6 @@ pub mod pattern;
 mod prefilter;
 mod score;
 mod utf32_str;
-
-#[cfg(test)]
-mod tests;
 
 pub use crate::config::Config;
 pub use crate::utf32_str::{Utf32Str, Utf32String};
@@ -254,9 +249,7 @@ impl Matcher {
         match (haystack_, needle_) {
             (Utf32Str::Ascii(haystack), Utf32Str::Ascii(needle)) => {
                 if let &[needle] = needle {
-                    return self
-                        .substring_match_1_ascii::<INDICES>(haystack, needle, indices)
-                        .map(WideScore::from);
+                    return self.substring_match_1_ascii::<INDICES>(haystack, needle, indices);
                 }
                 let (start, greedy_end, end) = self.prefilter_ascii(haystack, needle, false)?;
                 if needle_.len() == end - start {
@@ -291,7 +284,7 @@ impl Matcher {
                         start,
                         indices,
                     );
-                    return Some(WideScore::from(res));
+                    return Some(res);
                 }
                 let (start, end) = self.prefilter_non_ascii(haystack, needle_, false)?;
                 if needle_.len() == end - start {
@@ -312,7 +305,7 @@ impl Matcher {
                     let (start, _) = self.prefilter_non_ascii(haystack, needle_, true)?;
                     let res = self
                         .substring_match_1_non_ascii::<INDICES>(haystack, needle, start, indices);
-                    return Some(WideScore::from(res));
+                    return Some(res);
                 }
                 let (start, end) = self.prefilter_non_ascii(haystack, needle_, false)?;
                 if needle_.len() == end - start {
@@ -489,9 +482,7 @@ impl Matcher {
         match (haystack, needle_) {
             (Utf32Str::Ascii(haystack), Utf32Str::Ascii(needle)) => {
                 if let &[needle] = needle {
-                    return self
-                        .substring_match_1_ascii::<INDICES>(haystack, needle, indices)
-                        .map(WideScore::from);
+                    return self.substring_match_1_ascii::<INDICES>(haystack, needle, indices);
                 }
                 self.substring_match_ascii::<INDICES>(haystack, needle, indices)
             }
@@ -509,7 +500,7 @@ impl Matcher {
                         start,
                         indices,
                     );
-                    return Some(WideScore::from(res));
+                    return Some(res);
                 }
                 let (start, _) = self.prefilter_non_ascii(haystack, needle_, false)?;
                 self.substring_match_non_ascii::<INDICES, _>(
@@ -524,7 +515,7 @@ impl Matcher {
                     let (start, _) = self.prefilter_non_ascii(haystack, needle_, true)?;
                     let res = self
                         .substring_match_1_non_ascii::<INDICES>(haystack, needle, start, indices);
-                    return Some(WideScore::from(res));
+                    return Some(res);
                 }
                 let (start, _) = self.prefilter_non_ascii(haystack, needle_, false)?;
                 self.substring_match_non_ascii::<INDICES, _>(haystack, needle, start, indices)

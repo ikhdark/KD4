@@ -2335,13 +2335,13 @@ fn mcp_items_to_function_call_output_payload(
     structured_content: Option<&serde_json::Value>,
     success: bool,
 ) -> FunctionCallOutputPayload {
-    if let Some(structured) = structured_content.filter(|value| !value.is_null()) {
+    if let Some(structured) = structured_content {
         // A text mirror may be part of an ordered sequence (e.g. with
         // captions or images). Keep every original item in place and append
         // structured content only when it isn't already represented.
         let has_mirror = items.iter().any(|item| {
             matches!(item, FunctionCallOutputContentItem::InputText { text }
-                if serde_json::from_str::<serde_json::Value>(text).ok().as_ref() == Some(structured))
+                if crate::mcp::is_structured_content_mirror(text, structured))
         });
         if !has_mirror {
             items.push(FunctionCallOutputContentItem::InputText {

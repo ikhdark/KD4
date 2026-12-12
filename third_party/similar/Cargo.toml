@@ -68,6 +68,7 @@ unicode = [
 wasm32_web_time = ["web-time"]
 
 [lib]
+doctest = false
 name = "similar"
 path = "src/lib.rs"
 

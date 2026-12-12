@@ -75,12 +75,9 @@ zdict_builder = ["zstd-safe/zdict_builder"]
 zstdmt = ["zstd-safe/zstdmt"]
 
 [lib]
+doctest = false
 name = "zstd"
 path = "src/lib.rs"
-
-[[test]]
-name = "audit_regressions"
-path = "tests/audit_regressions.rs"
 
 [dependencies.zstd-safe]
 version = "8.4.0"

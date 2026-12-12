@@ -27,6 +27,7 @@ pub(crate) fn generate() -> String {
         .collect::<Vec<String>>()
         .join("\n");
     include_str!("rg.zsh")
+        .replace("!SEPARATE_VALUE!", &super::separate_value_pattern())
         .replace("!ENCODINGS!", super::ENCODINGS.trim_end())
         .replace("!HYPERLINK_ALIASES!", &hyperlink_alias_descriptions)
 }

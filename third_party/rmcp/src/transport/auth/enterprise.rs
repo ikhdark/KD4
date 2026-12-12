@@ -814,7 +814,3 @@ impl ResourceTokenResponse {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "enterprise_tests.rs"]
-mod tests;

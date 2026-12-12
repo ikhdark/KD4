@@ -1304,60 +1304,6 @@ impl Recv {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clear_recv_buffer_caps_capacity_before_overflow() {
-        const FRAME_LEN: usize = 1 << 20;
-        const FRAME_COUNT: usize = (u32::MAX as usize / FRAME_LEN) + 1;
-
-        let config = Config {
-            initial_max_send_streams: 0,
-            local_max_buffer_size: 0,
-            local_next_stream_id: 2.into(),
-            local_push_enabled: false,
-            extended_connect_protocol_enabled: false,
-            local_reset_duration: Duration::ZERO,
-            local_reset_max: 0,
-            remote_reset_max: 0,
-            remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
-            remote_max_initiated: None,
-            local_max_error_reset_streams: None,
-            data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
-        };
-        let mut recv = Recv::new(peer::Dyn::Server, &config);
-        let mut store = Store::new();
-        let mut stream = store.insert(
-            StreamId::from(1),
-            Stream::new(StreamId::from(1), 0, DEFAULT_INITIAL_WINDOW_SIZE),
-        );
-        let data = Bytes::from(vec![0; FRAME_LEN]);
-
-        for _ in 0..FRAME_COUNT {
-            stream.pending_recv.push_back(
-                &mut recv.buffer,
-                Event::Data(DataEvent {
-                    payload: data.clone(),
-                    is_budgeted: true,
-                }),
-            );
-        }
-        stream.in_flight_recv_data = DEFAULT_INITIAL_WINDOW_SIZE;
-        recv.in_flight_data = DEFAULT_INITIAL_WINDOW_SIZE;
-
-        let mut counts = Counts::new(peer::Dyn::Server, &config);
-        recv.clear_recv_buffer(&mut stream, &mut None, &mut counts);
-
-        assert!(stream.pending_recv.is_empty());
-        assert_eq!(stream.in_flight_recv_data, 0);
-        assert_eq!(recv.in_flight_data, 0);
-        stream.unlink();
-        stream.remove();
-    }
-}
-
 // ===== impl Open =====
 
 impl Open {

@@ -106,6 +106,7 @@ server = [
 tracing = ["dep:tracing"]
 
 [lib]
+doctest = false
 name = "hyper"
 path = "src/lib.rs"
 

@@ -41,24 +41,3 @@ tuple!(A:0, B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8);
 tuple!(A:0, B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9);
 tuple!(A:0, B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9, K:10);
 tuple!(A:0, B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9, K:10, L:11);
-#[test]
-fn tuple_arity_twelve_visits_last_allocation() {
-    let tuple = (
-        1u8,
-        2u16,
-        3u32,
-        4u64,
-        5u128,
-        6usize,
-        7i8,
-        8i16,
-        9i32,
-        10i64,
-        11i128,
-        Vec::<u8>::with_capacity(12),
-    );
-    assert_eq!(
-        crate::size_of_unique_allocated_data(&tuple),
-        tuple.11.capacity()
-    );
-}

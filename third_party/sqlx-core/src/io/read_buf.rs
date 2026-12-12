@@ -25,11 +25,3 @@ impl ReadBuf for BytesMut {
         self
     }
 }
-
-#[test]
-fn test_read_buf_bytes_mut() {
-    let mut buf = BytesMut::with_capacity(8);
-    buf.put_u32(0x12345678);
-
-    assert_eq!(buf.init_mut(), [0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0]);
-}

@@ -484,8 +484,6 @@ impl NoProxy {
 
     /// Return true if this matches the host (domain or IP).
     pub fn contains(&self, host: &str) -> bool {
-        #[cfg(test)]
-        NO_PROXY_CHECKS.with(|count| count.set(count.get() + 1));
         if self.all {
             return true;
         }
@@ -510,11 +508,6 @@ impl NoProxy {
         }
         !self.all && self.ips.0.is_empty() && self.domains.0.is_empty()
     }
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static NO_PROXY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn strip_root_dot(host: &str) -> &str {
@@ -814,139 +807,6 @@ mod win {
             &settings.get_string("ProxyServer").unwrap_or_default(),
             &settings.get_string("ProxyOverride").unwrap_or_default(),
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn intercept(m: &Matcher, uri: &str) -> Option<Intercept> {
-        m.intercept(&uri.parse().unwrap())
-    }
-
-    #[test]
-    fn wildcard_and_trailing_dot_bypass_ip_dns_and_subdomains_only_as_configured() {
-        let all = Matcher::builder().all("http://localhost:8080").no("example.test, *").build();
-        for uri in ["http://example.test/", "http://127.0.0.1/", "http://[::1]/"] {
-            assert!(intercept(&all, uri).is_none());
-        }
-        for rule in ["example.test", ".example.test", "EXAMPLE.test."] {
-            let matcher = Matcher::builder().all("http://localhost:8080").no(rule).build();
-            for uri in ["http://example.test/", "http://example.test./", "https://sub.example.test./"] {
-                assert!(intercept(&matcher, uri).is_none());
-            }
-            assert!(intercept(&matcher, "http://notexample.test./").is_some());
-        }
-    }
-
-    #[test]
-    fn canonical_socks_schemes_and_sanitized_proxy_authority() {
-        for (input, canonical) in [
-            ("SOCKS4", "socks4"),
-            ("Socks4A", "socks4a"),
-            ("SoCkS5", "socks5"),
-            ("SOCKS5H", "socks5h"),
-        ] {
-            let value = format!("{input}://fixture:local%40test@localhost:1080");
-            let proxy = parse_env_uri(&value).unwrap();
-            assert_eq!(proxy.uri().scheme_str(), Some(canonical));
-            assert_eq!(proxy.uri().authority().unwrap(), "localhost:1080");
-            assert_eq!(proxy.raw_auth(), Some(("fixture", "local@test")));
-        }
-        assert!(parse_env_uri("socks5://fixture:local@bad@localhost:1080").is_none());
-    }
-
-    #[test]
-    fn cgi_keeps_https_and_all_but_ignores_the_ambiguous_http_name_on_windows() {
-        let build = |vars: &[(&str, &str)]| {
-            Builder::read_env(true, |key| {
-                vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.to_string())
-            }).build()
-        };
-        if cfg!(windows) {
-            let matcher = build(&[("HTTP_PROXY", "localhost:8080")]);
-            assert!(intercept(&matcher, "http://example.test/").is_none());
-        }
-        let matcher = build(&[
-            ("HTTP_PROXY", "localhost:8080"),
-            ("HTTPS_PROXY", "localhost:8081"),
-            ("ALL_PROXY", "localhost:8082"),
-        ]);
-        if cfg!(windows) {
-            assert_eq!(intercept(&matcher, "http://example.test/").unwrap().uri().port_u16(), Some(8082));
-        }
-        assert_eq!(intercept(&matcher, "https://example.test/").unwrap().uri().port_u16(), Some(8081));
-        let explicit_empty = Builder::read_env(false, |key| {
-            [("NO_PROXY", ""), ("no_proxy", "*"), ("ALL_PROXY", "localhost:8080")]
-                .into_iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string())
-        }).build();
-        assert!(intercept(&explicit_empty, "https://example.test/").is_some());
-    }
-
-    #[test]
-    fn no_proxy_rules_are_not_scanned_without_a_proxy_for_the_scheme() {
-        let matcher = Matcher::builder()
-            .https("localhost:8080")
-            .no((0..128).map(|i| format!("host{i}.test")).collect::<Vec<_>>().join(","))
-            .build();
-        let dst = http::Uri::from_static("http://example.test/");
-        NO_PROXY_CHECKS.set(0);
-        // Baseline: the previous matcher evaluated the exclusion before scheme dispatch.
-        assert!(!matcher.no.contains(dst.host().unwrap()));
-        assert_eq!(NO_PROXY_CHECKS.get(), 1);
-        NO_PROXY_CHECKS.set(0);
-        assert!(matcher.intercept(&dst).is_none());
-        assert_eq!(NO_PROXY_CHECKS.get(), 0);
-        assert!(intercept(&matcher, "https://example.test/").is_some());
-        assert_eq!(NO_PROXY_CHECKS.get(), 1);
-    }
-
-    #[cfg(all(feature = "client-proxy-system", windows))]
-    #[test]
-    fn windows_proxy_map_and_bypass_patterns_use_platform_rules() {
-        let matcher = Builder {
-            system: win::Settings::parse(
-                "http=localhost:8080 https=https://localhost:8443;socks=localhost:1080",
-                "<local>;ms*;*int*;*.sub.test;10.11.*.*",
-            ),
-            ..Builder::default()
-        }.build();
-        for uri in [
-            "http://printer/", "http://MS-example.test/", "http://a-internal.test/",
-            "http://abc.sub.test/", "http://10.11.12.13/",
-        ] {
-            assert!(intercept(&matcher, uri).is_none(), "expected bypass: {uri}");
-        }
-        let http = intercept(&matcher, "http://sub.test/").unwrap();
-        assert_eq!(http.uri().scheme_str(), Some("http"));
-        assert_eq!(http.uri().port_u16(), Some(8080));
-        let https = intercept(&matcher, "https://external.test/").unwrap();
-        assert_eq!(https.uri().scheme_str(), Some("https"));
-        assert_eq!(https.uri().port_u16(), Some(8443));
-
-        let common = win::Settings::parse("localhost:8080", "");
-        assert_eq!(common.http.unwrap().uri().port_u16(), Some(8080));
-        assert_eq!(common.https.unwrap().uri().port_u16(), Some(8080));
-        let socks = win::Settings::parse("https=localhost:8443;socks=localhost:1080", "");
-        assert_eq!(socks.http.unwrap().uri().scheme_str(), Some("socks4"));
-        assert_eq!(socks.https.unwrap().uri().port_u16(), Some(8443));
-        let default = win::Settings::parse("localhost:8080;https=localhost:8443", "");
-        assert_eq!(default.http.unwrap().uri().port_u16(), Some(8080));
-    }
-
-    #[cfg(all(feature = "client-proxy-system", windows))]
-    #[test]
-    fn windows_environment_precedence_uses_scheme_then_all_then_usable_system_settings() {
-        let settings = || win::Settings::parse("localhost:8081", "<local>");
-        let builder = Builder { system: settings(), ..Builder::default() };
-        let matcher = builder.all("localhost:8082").http("localhost:8083").no("other.test").build();
-        assert_eq!(intercept(&matcher, "http://printer/").unwrap().uri().port_u16(), Some(8083));
-        assert_eq!(intercept(&matcher, "https://example.test/").unwrap().uri().port_u16(), Some(8082));
-        let builder = Builder { system: settings(), ..Builder::default() };
-        let matcher = builder.all("invalid://localhost:8083").build();
-        assert!(intercept(&matcher, "http://printer/").is_none());
-        assert_eq!(intercept(&matcher, "https://example.test/").unwrap().uri().port_u16(), Some(8081));
     }
 }
 

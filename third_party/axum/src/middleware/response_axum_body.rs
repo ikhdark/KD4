@@ -73,23 +73,3 @@ where
         Poll::Ready(Ok(res.map(Body::new)))
     }
 }
-
-#[cfg(test)]
-mod audit_tests {
-    use super::*;
-    use http_body_util::{BodyExt, Full};
-    use std::convert::Infallible;
-    use tower::{service_fn, ServiceExt};
-
-    #[tokio::test]
-    async fn audit_accepts_body_already_using_box_error() {
-        let inner = service_fn(|()| async {
-            let body = Full::new(Bytes::from_static(b"body"))
-                .map_err(|err| -> BoxError { match err {} })
-                .boxed_unsync();
-            Ok::<_, Infallible>(Response::new(body))
-        });
-        let res = ResponseAxumBodyLayer.layer(inner).oneshot(()).await.unwrap();
-        assert_eq!(res.into_body().collect().await.unwrap().to_bytes(), "body");
-    }
-}

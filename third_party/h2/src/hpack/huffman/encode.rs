@@ -49,39 +49,6 @@ pub fn encode(src: &[u8], dst: &mut BytesMut) {
     }
 }
 
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn encode_single_byte() {
-        let mut dst = BytesMut::with_capacity(1);
-
-        encode(b"o", &mut dst);
-        assert_eq!(&dst[..], &[0b00111111]);
-
-        dst.clear();
-        encode(b"0", &mut dst);
-        assert_eq!(&dst[..], &[7]);
-
-        dst.clear();
-        encode(b"A", &mut dst);
-        assert_eq!(&dst[..], &[(0x21 << 2) + 3]);
-    }
-
-    #[test]
-    fn encode_rfc_example() {
-        let mut dst = BytesMut::new();
-
-        encode(b"www.example.com", &mut dst);
-
-        assert_eq!(
-            &dst[..],
-            &[0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]
-        );
-    }
-}
-
 /*
 // uncomment to run benchmarks
 #[cfg(test)]

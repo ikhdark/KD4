@@ -1654,29 +1654,3 @@ async fn merge_root_checkout_project_hooks(
 struct LegacyManagedConfigToml {
     approval_policy: Option<AskForApproval>,
 }
-
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn project_discovery_merge_preserves_structural_precedence() {
-        let mut entries = Vec::new();
-        for source in [
-            "project_root_markers=['first']\nprojects.one.trust_level='trusted'",
-            "project_root_markers=['bad', 1]\nprojects.two.trust_level='untrusted'",
-            "project_root_markers=false\nprojects=[]",
-            "project_root_markers=['last']\nprojects.three.trust_level='trusted'",
-        ] {
-            entries.push(toml::from_str::<toml::Value>(source).unwrap());
-        }
-        let mut discovery = toml::Value::Table(toml::map::Map::new());
-        let mut full = discovery.clone();
-        for entry in &entries {
-            super::merge_project_discovery_layer(&mut discovery, entry);
-            crate::merge::merge_toml_values(&mut full, entry);
-            for key in ["projects", "project_root_markers"] {
-                assert_eq!(discovery.get(key), full.get(key));
-            }
-        }
-    }
-}

@@ -132,9 +132,7 @@ fn set_log_levels(low: &LowArgs) {
 
 /// Return the metadata for the flag of the given name.
 pub(super) fn lookup(name: &str) -> Option<&'static dyn Flag> {
-    // N.B. Creating a new parser might look expensive, but it only builds
-    // the lookup trie exactly once. That is, we get a `&'static Parser` from
-    // `Parser::new()`.
+    // Parser::new() shares the same immutable flag map across lookups.
     match Parser::new().find_long(name) {
         FlagLookup::Match(&FlagInfo { flag, .. }) => Some(flag),
         _ => None,
@@ -317,13 +315,9 @@ enum FlagLookup<'a> {
 struct FlagInfo {
     /// The flag object and its associated metadata.
     flag: &'static dyn Flag,
-    /// The actual name that is stored in the Aho-Corasick automaton. When this
-    /// is a byte, it corresponds to a short single character ASCII flag. The
-    /// actual pattern that's in the Aho-Corasick automaton is just the single
-    /// byte.
+    /// The map key: a long name or a single ASCII byte for a short flag.
     name: Result<&'static str, u8>,
-    /// The type of flag that is stored for the corresponding Aho-Corasick
-    /// pattern.
+    /// Whether the name is standard, negated or an alias.
     kind: FlagInfoKind,
 }
 
@@ -375,10 +369,7 @@ impl FlagMap {
         FlagMap { map }
     }
 
-    /// Look for a match of `name` in the given Aho-Corasick automaton.
-    ///
-    /// This only returns a match if the one found has a length equivalent to
-    /// the length of the name given.
+    /// Look up the exact flag name, without its leading dashes.
     fn find(&self, name: &[u8]) -> Option<usize> {
         self.map.get(name).copied()
     }

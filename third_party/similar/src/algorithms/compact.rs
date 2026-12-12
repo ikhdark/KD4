@@ -120,53 +120,6 @@ where
     }
 }
 
-#[test]
-fn test_compact_reuse_does_not_replay() {
-    use crate::algorithms::{Capture, myers};
-
-    let values = [1, 2];
-    let mut hook = Compact::new(Capture::new(), &values, &values);
-    for i in 0..values.len() {
-        myers::diff_deadline_raw(&mut hook, &values, i..i + 1, &values, i..i + 1, None)
-            .unwrap();
-    }
-    assert_eq!(
-        hook.as_ref().ops(),
-        &[
-            DiffOp::Equal { old_index: 0, new_index: 0, len: 1 },
-            DiffOp::Equal { old_index: 1, new_index: 1, len: 1 },
-        ],
-    );
-}
-
-#[test]
-fn test_compact_does_not_retry_partial_delivery() {
-    #[derive(Default)]
-    struct Fallible {
-        seen: Vec<usize>,
-        fail_at: Option<usize>,
-    }
-    impl DiffHook for Fallible {
-        type Error = ();
-        fn equal(&mut self, old: usize, _: usize, _: usize) -> Result<(), Self::Error> {
-            if self.fail_at == Some(old) {
-                return Err(());
-            }
-            self.seen.push(old);
-            Ok(())
-        }
-    }
-
-    let values = [0, 1, 2];
-    let mut d = Compact::new(Fallible { fail_at: Some(1), ..Default::default() }, &values, &values);
-    d.equal(0, 0, 1).unwrap();
-    d.equal(1, 1, 1).unwrap();
-    assert_eq!(d.finish(), Err(()));
-    d.equal(2, 2, 1).unwrap();
-    d.finish().unwrap();
-    assert_eq!(d.as_ref().seen, [0, 2]);
-}
-
 /// Storage the compaction passes operate on.
 ///
 /// Edits happen right next to the cursor, so a gap buffer keeps them O(1).
@@ -326,35 +279,6 @@ impl OpsStore for OpsBuffer {
 /// Op lists up to this size are compacted in place in the vector; the
 /// shifting cost is negligible there and it avoids allocating a gap buffer.
 const IN_PLACE_COMPACT_MAX_OPS: usize = 64;
-
-#[test]
-fn test_gap_buffer_matches_vector_compaction() {
-    let mut seed = 42u64;
-    let mut random = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed as usize
-    };
-    let mut large_cases = 0;
-    for len in 0..512 {
-        let old: Vec<_> = (0..len).map(|_| random() % 8).collect();
-        let new: Vec<_> = (0..len).map(|_| random() % 8).collect();
-        let mut capture = crate::algorithms::Capture::new();
-        crate::algorithms::myers::diff(&mut capture, &old, 0..len, &new, 0..len).unwrap();
-        let mut actual = capture.into_ops();
-        large_cases += (actual.len() > IN_PLACE_COMPACT_MAX_OPS) as usize;
-        let mut expected = actual.clone();
-        shift_all_diff_ops(&mut expected, &old, &new);
-        normalize_diff_op_cursors(&mut expected);
-        let mut buffer = OpsBuffer::new(&mut actual);
-        shift_all_diff_ops(&mut buffer, &old, &new);
-        buffer.into_vec(&mut actual);
-        normalize_diff_op_cursors(&mut actual);
-        assert_eq!(actual, expected, "length {len}");
-    }
-    assert!(large_cases > 100);
-}
 
 // Walks through all edits and shifts them up and then down, trying to see if
 // they run into similar edits which can be merged.

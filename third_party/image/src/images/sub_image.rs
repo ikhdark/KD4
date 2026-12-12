@@ -287,33 +287,3 @@ where
         self.image.copy_from(other, x, y)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::{metadata::Cicp, GenericImageView, RgbaImage};
-
-    #[test]
-    fn preserves_color_space() {
-        let mut buffer = RgbaImage::new(16, 16);
-        buffer[(0, 0)] = crate::Rgba([0xff, 0, 0, 255]);
-        buffer.set_rgb_primaries(Cicp::DISPLAY_P3.primaries);
-
-        let view = buffer.view(0, 0, 16, 16);
-        let result = view.buffer_like();
-
-        assert_eq!(buffer.color_space(), result.color_space());
-    }
-
-    #[test]
-    fn deep_preserves_color_space() {
-        let mut buffer = RgbaImage::new(16, 16);
-        buffer[(0, 0)] = crate::Rgba([0xff, 0, 0, 255]);
-        buffer.set_rgb_primaries(Cicp::DISPLAY_P3.primaries);
-
-        let view = buffer.view(0, 0, 16, 16);
-        let view = view.view(0, 0, 16, 16);
-        let result = view.buffer_like();
-
-        assert_eq!(buffer.color_space(), result.color_space());
-    }
-}

@@ -52,6 +52,7 @@ stream = []
 unstable = []
 
 [lib]
+doctest = false
 name = "h2"
 path = "src/lib.rs"
 

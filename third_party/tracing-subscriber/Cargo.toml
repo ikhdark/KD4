@@ -105,6 +105,7 @@ valuable = [
 ]
 
 [lib]
+doctest = false
 name = "tracing_subscriber"
 path = "src/lib.rs"
 

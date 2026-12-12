@@ -80,6 +80,16 @@ pub struct GitInfo {
     pub origin_url: Option<String>,
 }
 
+/// History contract reported to clients that predate the single durable store.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename_all = "lowercase", export_to = "v2/")]
+pub enum ThreadHistoryMode {
+    #[default]
+    Legacy,
+    Paginated,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -105,6 +115,11 @@ pub struct Thread {
     pub parent_thread_id: Option<String>,
     /// Usually the first user message in the thread, if available.
     pub preview: String,
+    /// Required by native clients even though all KD4 threads are durable.
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default)]
+    pub history_mode: ThreadHistoryMode,
     /// Model configured for a spawned subagent, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

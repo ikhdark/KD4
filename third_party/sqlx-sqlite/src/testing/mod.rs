@@ -74,10 +74,3 @@ fn convert_path(test_path: &str) -> String {
         .into_string()
         .expect("path should be UTF-8")
 }
-
-#[test]
-fn test_convert_path() {
-    let path = convert_path("foo::bar::baz::quux");
-
-    assert_eq!(path, "target/sqlx/test-dbs/foo/bar/baz/quux.sqlite");
-}

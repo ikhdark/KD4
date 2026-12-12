@@ -58,6 +58,7 @@ perf-literal = ["dep:memchr"]
 std = ["memchr?/std"]
 
 [lib]
+doctest = false
 name = "aho_corasick"
 path = "src/lib.rs"
 

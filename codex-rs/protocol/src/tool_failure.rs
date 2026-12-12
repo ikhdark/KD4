@@ -166,6 +166,40 @@ impl ToolFailure {
         self
     }
 
+    /// A complete argument frame, not a streaming decoder. Never copy input
+    /// or a potentially data-bearing deserializer message into the receipt.
+    pub fn json_argument_error(error: &serde_json::Error) -> Self {
+        let (reason, description, correction) = if error.is_recursion_limit_exceeded() {
+            (
+                "nesting_limit",
+                "JSON nesting limit exceeded",
+                "Reduce nesting to at most 127 arrays and objects along each path, including the argument object.",
+            )
+        } else if error.is_eof() {
+            ("unexpected_eof", "incomplete JSON", "Supply the complete JSON argument object.")
+        } else if error.is_number_out_of_range() {
+            ("number_out_of_range", "JSON number out of range", "Supply a number in the supported range.")
+        } else if error.is_data() {
+            ("invalid_data", "invalid JSON data", "Check the value against the argument contract.")
+        } else {
+            return Self::invalid_json(error.line(), error.column());
+        };
+        let line = error.line();
+        let column = error.column();
+        let mut failure = Self::no_effects(
+            ToolFailureCode::InvalidSyntax,
+            format!("Arguments rejected before execution: {description} at line {line}, column {column}."),
+        );
+        failure.safe_next_actions = vec![format!("{correction} Do not replay earlier operations.")];
+        failure.field_errors.push(ToolFieldError {
+            path: String::new(),
+            expected: "a valid JSON object".into(),
+            correction: correction.into(),
+        });
+        failure.details = Some(serde_json::json!({"line": line, "column": column, "reason": reason}));
+        failure
+    }
+
     pub fn invalid_json(line: usize, column: usize) -> Self {
         let mut failure = Self::no_effects(ToolFailureCode::InvalidSyntax,
             format!("Arguments rejected before execution: invalid JSON at line {line}, column {column}."));

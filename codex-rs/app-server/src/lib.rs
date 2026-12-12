@@ -1092,14 +1092,18 @@ async fn run_main_owned(
         .map(|layer| layer.with_filter(log_db::default_filter()));
     let otel_logger_layer = otel.as_ref().and_then(|o| o.logger_layer());
     let otel_tracing_layer = otel.as_ref().and_then(|o| o.tracing_layer());
-    let _ = tracing_subscriber::registry()
+    if let Err(error) = tracing_subscriber::registry()
         .with(stderr_fmt)
         .with(feedback_layer)
         .with(feedback_metadata_layer)
         .with(log_db_layer)
         .with(otel_logger_layer)
         .with(otel_tracing_layer)
-        .try_init();
+        .try_init()
+        && error.subscriber_installed()
+    {
+        warn!(%error, "tracing is active without the log bridge");
+    }
     for warning in &config_warnings {
         emit_startup_warning(warning);
     }

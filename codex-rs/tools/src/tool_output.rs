@@ -1662,7 +1662,7 @@ impl ToolOutputProjectionMetadata {
 
 impl ToolOutput for codex_protocol::mcp::CallToolResult {
     fn log_preview(&self) -> String {
-        if self.structured_content.as_ref().is_none_or(JsonValue::is_null)
+        if self.structured_content.is_none()
             && self.content.iter().all(|item| item["type"] == "text"
                 && item["text"].is_string()
                 && item.get("_meta").and_then(|meta| meta.get("codex/encryptedContent"))

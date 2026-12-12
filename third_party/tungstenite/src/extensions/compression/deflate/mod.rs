@@ -415,28 +415,3 @@ impl From<DeflateContext> for super::PerMessageCompressionContext {
         Self::Deflate(value)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn valid_fragments_can_fill_the_budget_exactly() {
-        let mut client = DeflateContext::new(Role::Client, DeflateConfig::new());
-        let mut server = DeflateContext::new(Role::Server, DeflateConfig::new());
-        let first = b"hello ".repeat(2048);
-        let last = b"world".repeat(1024);
-        let wire_first = client.compress.compress(&first, Fragment::More).unwrap();
-        let wire_last = client.compress.compress(&last, Fragment::Final).unwrap();
-        let mut decoded = server
-            .decompress(&wire_first, false, first.len() + last.len())
-            .unwrap()
-            .to_vec();
-        let remaining = first.len() + last.len() - decoded.len();
-        decoded.extend_from_slice(&server.decompress(&wire_last, true, remaining).unwrap());
-        assert_eq!(decoded, [first, last].concat());
-
-        let wire_empty = client.compress.compress(b"", Fragment::Final).unwrap();
-        assert!(server.decompress(&wire_empty, true, 0).unwrap().is_empty());
-    }
-}

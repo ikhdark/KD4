@@ -14,6 +14,7 @@ from .generated.v2_all import (
     Turn,
     TurnCompletedNotification,
     TurnError,
+    TurnItemsView,
     TurnStatus,
     TurnTiming,
 )
@@ -170,6 +171,8 @@ def _turn_result(
     completed: TurnCompletedNotification, items: list[ThreadItem], usage: ThreadTokenUsage | None
 ) -> TurnResult:
     turn = completed.turn
+    # Only a full terminal view can supply missing item evidence.
+    terminal_items = turn.items if turn.items_view == TurnItemsView.full else []
     surfaced_result = completed.surfaced_result or turn.surfaced_result
     timing = completed.timing if completed.timing is not None else turn.timing
     if surfaced_result is not None:
@@ -180,6 +183,10 @@ def _turn_result(
         final_response = message.text if message is not None else None
     else:
         final_response = _final_assistant_response_from_items(items)
+        if final_response is None and terminal_items:
+            # Some runtimes include items on the terminal snapshot instead
+            # of emitting every item/completed notification.
+            final_response = _final_assistant_response_from_items(terminal_items)
     return TurnResult(
         id=turn.id,
         status=turn.status,
@@ -188,7 +195,7 @@ def _turn_result(
         completed_at=turn.completed_at,
         duration_ms=turn.duration_ms,
         final_response=final_response,
-        items=items,
+        items=items or terminal_items,
         usage=usage,
         surfaced_result=surfaced_result,
         timing=timing,

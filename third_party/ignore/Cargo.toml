@@ -41,6 +41,7 @@ repository = "https://github.com/BurntSushi/ripgrep/tree/master/crates/ignore"
 simd-accel = []
 
 [lib]
+doctest = false
 name = "ignore"
 path = "src/lib.rs"
 bench = false

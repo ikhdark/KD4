@@ -2,7 +2,7 @@
 
 import { Codex } from "@openai/codex-sdk";
 
-import { codexPathOverride, structuredResult } from "./helpers.ts";
+import { codexPathOverride, repositoryStatusPrompt, structuredResult } from "./helpers.ts";
 
 const codex = new Codex({ codexPathOverride: codexPathOverride() });
 
@@ -18,7 +18,7 @@ const schema = {
   additionalProperties: false,
 } as const;
 
-const turn = await thread.run("Summarize repository status", { outputSchema: schema });
+const turn = await thread.run(repositoryStatusPrompt, { outputSchema: schema });
 const result = structuredResult(turn);
 if (
   typeof result !== "object" ||

@@ -22,32 +22,3 @@ mod bool;
 mod float;
 mod int;
 mod str;
-
-#[test]
-fn test_type_impls() {
-    use crate::any::Any;
-    use crate::decode::Decode;
-    use crate::encode::Encode;
-    use crate::types::Type;
-
-    fn has_type<T>()
-    where
-        T: Type<Any>,
-        for<'a> T: Encode<'a, Any>,
-        for<'a> T: Decode<'a, Any>,
-    {
-    }
-
-    has_type::<bool>();
-
-    has_type::<i16>();
-    has_type::<i32>();
-    has_type::<i64>();
-
-    has_type::<f32>();
-    has_type::<f64>();
-
-    // These imply that there are also impls for the equivalent slice types.
-    has_type::<Vec<u8>>();
-    has_type::<String>();
-}

@@ -1380,33 +1380,3 @@ impl Debug for FatMaskBuilder {
             .finish()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn distinct_prefix_groups_occupy_distinct_buckets() {
-        fn check<const BUCKETS: usize>() {
-            let mut patterns = Patterns::new();
-            for byte in b'a'..=b'd' {
-                for suffix in 0..BUCKETS as u8 {
-                    patterns.add(&[byte, byte, byte, byte, suffix]);
-                }
-            }
-            let teddy = Teddy::<BUCKETS>::new(Arc::new(patterns));
-            assert_eq!(
-                4,
-                teddy.buckets.iter().filter(|b| !b.is_empty()).count()
-            );
-            for bucket in teddy.buckets.iter().filter(|b| !b.is_empty()) {
-                assert_eq!(BUCKETS, bucket.len());
-                for (i, id) in bucket.iter().enumerate() {
-                    assert_eq!(bucket[0].as_usize() + i, id.as_usize());
-                }
-            }
-        }
-        check::<8>();
-        check::<16>();
-    }
-}

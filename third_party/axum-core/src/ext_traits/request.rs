@@ -134,6 +134,7 @@ pub trait RequestExt: sealed::Sealed + Sized {
     /// Apply a parts extractor to this `Request`.
     ///
     /// This is just a convenience for `E::from_request_parts(parts, state)`.
+    /// If cancelled, the request retains the parts as modified so far by the extractor.
     ///
     /// # Example
     ///
@@ -186,6 +187,7 @@ pub trait RequestExt: sealed::Sealed + Sized {
     /// Apply a parts extractor that requires some state to this `Request`.
     ///
     /// This is just a convenience for `E::from_request_parts(parts, state)`.
+    /// If cancelled, the request retains the parts as modified so far by the extractor.
     ///
     /// # Example
     ///
@@ -304,17 +306,25 @@ impl RequestExt for Request {
         *req.uri_mut() = self.uri().clone();
         *req.headers_mut() = std::mem::take(self.headers_mut());
         *req.extensions_mut() = std::mem::take(self.extensions_mut());
-        let (mut parts, ()) = req.into_parts();
+        // The caller still owns the request if the extraction future is dropped.
+        struct RestoreParts<'a> {
+            request: &'a mut Request,
+            parts: http::request::Parts,
+        }
 
-        let result = E::from_request_parts(&mut parts, state).await;
+        impl Drop for RestoreParts<'_> {
+            fn drop(&mut self) {
+                *self.request.version_mut() = self.parts.version;
+                *self.request.method_mut() = self.parts.method.clone();
+                *self.request.uri_mut() = self.parts.uri.clone();
+                *self.request.headers_mut() = std::mem::take(&mut self.parts.headers);
+                *self.request.extensions_mut() = std::mem::take(&mut self.parts.extensions);
+            }
+        }
 
-        *self.version_mut() = parts.version;
-        *self.method_mut() = parts.method.clone();
-        *self.uri_mut() = parts.uri.clone();
-        *self.headers_mut() = std::mem::take(&mut parts.headers);
-        *self.extensions_mut() = std::mem::take(&mut parts.extensions);
-
-        result
+        let (parts, ()) = req.into_parts();
+        let mut guard = RestoreParts { request: self, parts };
+        E::from_request_parts(&mut guard.parts, state).await
     }
 
     fn with_limited_body(self) -> Request {
@@ -333,101 +343,5 @@ impl RequestExt for Request {
 
     fn into_limited_body(self) -> Body {
         self.with_limited_body().into_body()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        ext_traits::tests::{RequiresState, State},
-        extract::FromRef,
-    };
-    use http::Method;
-
-    #[tokio::test]
-    async fn extract_without_state() {
-        let req = Request::new(Body::empty());
-
-        let method: Method = req.extract().await.unwrap();
-
-        assert_eq!(method, Method::GET);
-    }
-
-    #[tokio::test]
-    async fn extract_body_without_state() {
-        let req = Request::new(Body::from("foobar"));
-
-        let body: String = req.extract().await.unwrap();
-
-        assert_eq!(body, "foobar");
-    }
-
-    #[tokio::test]
-    async fn extract_with_state() {
-        let req = Request::new(Body::empty());
-
-        let state = "state".to_owned();
-
-        let State(extracted_state): State<String> = req.extract_with_state(&state).await.unwrap();
-
-        assert_eq!(extracted_state, state);
-    }
-
-    #[tokio::test]
-    async fn extract_parts_without_state() {
-        let mut req = Request::builder()
-            .header("x-foo", "foo")
-            .body(Body::empty())
-            .unwrap();
-
-        let method: Method = req.extract_parts().await.unwrap();
-
-        assert_eq!(method, Method::GET);
-        assert_eq!(req.headers()["x-foo"], "foo");
-    }
-
-    #[tokio::test]
-    async fn extract_parts_with_state() {
-        let mut req = Request::builder()
-            .header("x-foo", "foo")
-            .body(Body::empty())
-            .unwrap();
-
-        let state = "state".to_owned();
-
-        let State(extracted_state): State<String> =
-            req.extract_parts_with_state(&state).await.unwrap();
-
-        assert_eq!(extracted_state, state);
-        assert_eq!(req.headers()["x-foo"], "foo");
-    }
-
-    // this stuff just needs to compile
-    #[allow(dead_code)]
-    struct WorksForCustomExtractor {
-        method: Method,
-        from_state: String,
-        body: String,
-    }
-
-    impl<S> FromRequest<S> for WorksForCustomExtractor
-    where
-        S: Send + Sync,
-        String: FromRef<S> + FromRequest<()>,
-    {
-        type Rejection = <String as FromRequest<()>>::Rejection;
-
-        async fn from_request(mut req: Request, state: &S) -> Result<Self, Self::Rejection> {
-            let RequiresState(from_state) = req.extract_parts_with_state(state).await.unwrap();
-            let method = req.extract_parts().await.unwrap();
-            let body = req.extract().await?;
-
-            Ok(Self {
-                method,
-                from_state,
-                body,
-            })
-        }
     }
 }

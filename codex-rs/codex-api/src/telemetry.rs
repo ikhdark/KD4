@@ -7,7 +7,7 @@ use codex_client::RetryPolicy;
 use codex_client::TransportError;
 use codex_client::TransportPhase;
 use codex_client::TransportPhaseObservation;
-use codex_client::run_with_retry_observed;
+use codex_client::run_with_retry_observed_until;
 use codex_client::run_with_retry_non_idempotent_observed;
 use http::StatusCode;
 use std::future::Future;
@@ -121,6 +121,7 @@ pub(crate) async fn run_with_request_telemetry<T, F, Fut>(
     telemetry: Option<Arc<dyn RequestTelemetry>>,
     make_request: impl FnMut() -> Request,
     send: F,
+    deadline: Option<Instant>,
 ) -> Result<T, TransportError>
 where
     T: WithStatus,
@@ -128,9 +129,13 @@ where
     Fut: Future<Output = Result<T, TransportError>>,
 {
     let retry_telemetry = telemetry.clone();
-    run_with_retry_observed(policy, make_request, move |req, attempt| {
-        observe_request_attempt(telemetry.clone(), send.clone(), req, attempt)
-    }, retry_telemetry.as_deref())
+    run_with_retry_observed_until(
+        policy,
+        make_request,
+        move |req, attempt| observe_request_attempt(telemetry.clone(), send.clone(), req, attempt),
+        retry_telemetry.as_deref(),
+        deadline,
+    )
     .await
 }
 

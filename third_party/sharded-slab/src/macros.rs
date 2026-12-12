@@ -12,18 +12,6 @@ macro_rules! test_println {
     }
 }
 
-#[cfg(all(test, loom))]
-macro_rules! test_dbg {
-    ($e:expr) => {
-        match $e {
-            e => {
-                test_println!("{} = {:?}", stringify!($e), &e);
-                e
-            }
-        }
-    };
-}
-
 macro_rules! panic_in_drop {
     ($($arg:tt)*) => {
         if !std::thread::panicking() {

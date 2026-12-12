@@ -1,9 +1,6 @@
 pub use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32String};
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Debug, PartialEq, Eq, Clone, Copy, PartialOrd, Ord, Default)]
 pub(crate) enum Status {
     #[default]

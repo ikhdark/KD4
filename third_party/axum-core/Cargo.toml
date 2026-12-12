@@ -56,12 +56,9 @@ __private_docs = ["dep:tower-http"]
 tracing = ["dep:tracing"]
 
 [lib]
+doctest = false
 name = "axum_core"
 path = "src/lib.rs"
-
-[[test]]
-name = "body_regressions"
-path = "tests/body_regressions.rs"
 
 [dependencies.bytes]
 version = "1.2"

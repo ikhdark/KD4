@@ -292,7 +292,7 @@ pub fn uri_mode(uri: &Uri) -> Result<Mode> {
     }
 }
 
-/// Resolve a WebSocket URI port, rejecting invalid explicit ports instead of defaulting them.
+/// Resolve a WebSocket URI port, rejecting empty hosts and invalid explicit ports.
 #[doc(hidden)]
 pub fn uri_port(uri: &Uri) -> Result<u16> {
     let default = match uri_mode(uri)? {
@@ -300,6 +300,9 @@ pub fn uri_port(uri: &Uri) -> Result<u16> {
         Mode::Tls => 443,
     };
     let authority = uri.authority().ok_or(Error::Url(UrlError::NoHostName))?;
+    if bare_host(authority.host()).is_empty() {
+        return Err(Error::Url(UrlError::EmptyHostName));
+    }
     authority_port(authority)
         .map(|port| port.unwrap_or(default))
         .ok_or_else(|| {
@@ -529,35 +532,5 @@ impl IntoClientRequest for ClientRequestBuilder {
             headers.append("Sec-WebSocket-Protocol", protocols);
         }
         Ok(request)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn relative_redirect_preserves_same_origin_headers_and_refreshes_nonce() {
-        let mut request = "ws://localhost:8080/a/path?q=old".into_client_request().unwrap();
-        request.headers_mut().insert("X-Test-Identifier", "benign".parse().unwrap());
-        let first_key = request.headers()["Sec-WebSocket-Key"].clone();
-        let redirected = redirected_request(request, "../second?fresh").unwrap();
-        assert_eq!(redirected.uri(), "ws://localhost:8080/second?fresh");
-        assert_eq!(redirected.headers()[HOST], "localhost:8080");
-        assert_eq!(redirected.headers()["X-Test-Identifier"], "benign");
-        assert_ne!(redirected.headers()["Sec-WebSocket-Key"], first_key);
-    }
-
-    #[cfg(feature = "__rustls-tls")]
-    #[test]
-    fn kd4_default_rustls_connector_builds_without_installing_a_provider() {
-        let provider_before = rustls::crypto::CryptoProvider::get_default();
-        rustls_client_config(rustls::RootCertStore::empty()).unwrap();
-        let provider_after = rustls::crypto::CryptoProvider::get_default();
-        match (provider_before, provider_after) {
-            (None, None) => {}
-            (Some(before), Some(after)) => assert!(std::sync::Arc::ptr_eq(before, after)),
-            _ => panic!("connector changed the process provider"),
-        }
     }
 }

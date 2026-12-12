@@ -139,6 +139,7 @@ ws = [
 ]
 
 [lib]
+doctest = false
 name = "axum"
 path = "src/lib.rs"
 

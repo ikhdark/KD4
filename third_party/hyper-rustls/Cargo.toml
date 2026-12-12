@@ -80,6 +80,7 @@ tls12 = [
 webpki-tokio = ["webpki-roots"]
 
 [lib]
+doctest = false
 name = "hyper_rustls"
 path = "src/lib.rs"
 

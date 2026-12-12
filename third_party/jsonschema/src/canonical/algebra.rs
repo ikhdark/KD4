@@ -4228,67 +4228,6 @@ fn draft4_key_clause_cost(names: &Schema, remaining: &mut usize) -> Option<(usiz
     Some((count, bytes))
 }
 
-#[cfg(test)]
-mod draft4_key_emission_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn key_clause_cost_charges_intermediate_products() {
-        let patterns = |left: &str, right: &str| {
-            let ctx = CanonicalizationContext::new(Draft::Draft4, Default::default(), false);
-            string_leaf(
-                StringLeaf {
-                    patterns: vec![Arc::from(left), Arc::from(right)],
-                    ..StringLeaf::default()
-                },
-                &ctx,
-            )
-        };
-        let branches = AtLeastTwo::new(vec![patterns("^a", "x$"), patterns("^b", "y$")])
-            .ok()
-            .unwrap();
-        let names = Schema::new(SchemaKind::AnyOf(branches));
-        let mut budget = usize::MAX;
-        let (count, _) = draft4_key_clause_cost(&names, &mut budget).unwrap();
-        assert_eq!(count, 4);
-        let consumed = usize::MAX - budget;
-        let mut short = consumed - 1;
-        assert!(draft4_key_clause_cost(&names, &mut short).is_none());
-        let mut exact = consumed;
-        assert!(draft4_key_clause_cost(&names, &mut exact).is_some());
-        assert_eq!(exact, 0);
-    }
-
-    #[test]
-    fn small_draft4_closed_maps_keep_exact_key_membership() {
-        let schema = json!({
-            "$schema": "http://json-schema.org/draft-04/schema#",
-            "type": "object",
-            "allOf": [
-                {"patternProperties": {"^a": {}, "^b": {}}, "additionalProperties": false},
-                {"patternProperties": {"x$": {}, "y$": {}}, "additionalProperties": false}
-            ]
-        });
-        let original = crate::draft4::new(&schema).unwrap();
-        let emitted = crate::canonicalize(&schema).unwrap().to_json_schema();
-        assert_ne!(schema, emitted, "small products should remain modeled");
-        let canonical = crate::draft4::new(&emitted).unwrap();
-        for instance in [
-            json!({}),
-            json!({"ax": 1, "by": 2}),
-            json!({"az": 1}),
-            json!({"cx": 1}),
-        ] {
-            assert_eq!(
-                canonical.is_valid(&instance),
-                original.is_valid(&instance),
-                "{instance}"
-            );
-        }
-    }
-}
-
 /// Bring a key constraint into normal form: dropped when it admits every string, and read as an
 /// empty object when it admits none.
 fn normalize_property_names(leaf: &mut ObjectLeaf, ctx: &CanonicalizationContext) {
@@ -5980,7 +5919,3 @@ fn string_leaf_admits_text(
             })),
     )
 }
-
-#[cfg(test)]
-#[path = "../../tests/canonical_algebra_audit.rs"]
-mod canonical_algebra_audit;

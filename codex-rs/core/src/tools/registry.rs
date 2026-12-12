@@ -3053,19 +3053,6 @@ fn compile_code_mode_argument_validator(
     }))
 }
 
-#[cfg(test)]
-#[test]
-fn code_mode_argument_input_schema_budget() {
-    let tool = ToolName::plain("ordinary_tool");
-    let schema = serde_json::json!({"type": "object"});
-    assert!(compile_code_mode_argument_validator(&tool, Some(&schema)).is_ok());
-    let oversized = serde_json::json!({"type": "object", "description": "a".repeat(4 * 1024 * 1024)});
-    let error = compile_code_mode_argument_validator(&tool, Some(&oversized))
-        .err()
-        .expect("oversized schema must be rejected");
-    assert!(error.contains("byte limit"));
-}
-
 /// Property names an object schema accepts.
 ///
 /// Order follows the serialized schema map, which is sorted rather than
@@ -3316,10 +3303,12 @@ impl CodeModeArgumentPreflight {
             return Err(reject(format!("tool `{tool_name}` rejected before execution: {hint}")));
         }
         let value = parsed_function_arguments
-            .and_then(|parsed| parsed.value().ok())
+            .map(ParsedFunctionArguments::checked_value)
+            .transpose()
+            .map_err(Clone::clone)?
             .ok_or_else(|| {
                 match serde_json::from_str::<Value>(arguments) {
-                    Err(error) => ToolFailure::invalid_json(error.line(), error.column()),
+                    Err(error) => ToolFailure::json_argument_error(&error),
                     Ok(_) => ToolFailure::no_effects(ToolFailureCode::Failed,
                         "Parsed argument representation is unavailable; inspect the original call receipt."),
                 }

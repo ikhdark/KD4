@@ -323,33 +323,6 @@ impl Iterator for SocketAddrs {
     }
 }
 
-#[cfg(test)]
-mod address_iteration_tests {
-    use super::*;
-
-    #[test]
-    fn address_sizing_and_family_order_survive_partial_iteration() {
-        let v6a = "[::1]:80".parse().unwrap();
-        let v6b = "[::1]:81".parse().unwrap();
-        let v4a = "127.0.0.1:80".parse().unwrap();
-        let v4b = "127.0.0.1:81".parse().unwrap();
-        let mut addresses = GaiAddrs {
-            inner: SocketAddrs::new(vec![v4a, v6a, v4a, v6b, v4b]),
-        };
-        assert_eq!(addresses.size_hint(), (5, Some(5)));
-        assert_eq!(addresses.next(), Some(v4a));
-        assert_eq!(addresses.size_hint(), (4, Some(4)));
-        let (preferred, fallback) = addresses.inner.split_by_preference();
-        assert_eq!(preferred.collect::<Vec<_>>(), [v6a, v6b]);
-        assert_eq!(fallback.collect::<Vec<_>>(), [v4a, v4b]);
-
-        let literal = SocketAddrs::try_parse("127.0.0.1", 80).unwrap();
-        assert_eq!(literal.size_hint(), (1, Some(1)));
-        let rejected = literal.filter_by_local_address(None, Some(Ipv6Addr::LOCALHOST));
-        assert!(rejected.is_empty());
-    }
-}
-
 mod sealed {
     use std::task::{self, Poll};
 

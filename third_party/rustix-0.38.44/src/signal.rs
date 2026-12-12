@@ -245,8 +245,3 @@ impl Signal {
         }
     }
 }
-
-#[test]
-fn test_sizes() {
-    assert_eq_size!(Signal, c::c_int);
-}

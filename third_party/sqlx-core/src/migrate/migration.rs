@@ -96,25 +96,3 @@ pub fn checksum_fragments<'a>(fragments: impl Iterator<Item = &'a str>) -> Vec<u
 
     digest.finalize().to_vec()
 }
-
-#[test]
-fn fragments_checksum_equals_full_checksum() {
-    // Copied from `examples/postgres/axum-social-with-tests/migrations/3_comment.sql`
-    let sql = "\
-        \u{FEFF}create table comment (\r\n\
-            \tcomment_id uuid primary key default gen_random_uuid(),\r\n\
-            \tpost_id uuid not null references post(post_id),\r\n\
-            \tuser_id uuid not null references \"user\"(user_id),\r\n\
-            \tcontent text not null,\r\n\
-            \tcreated_at timestamptz not null default now()\r\n\
-        );\r\n\
-        \r\n\
-        create index on comment(post_id, created_at);\r\n\
-    ";
-
-    // Should yield a string for each character
-    let fragments_checksum = checksum_fragments(sql.split(""));
-    let full_checksum = checksum(sql);
-
-    assert_eq!(fragments_checksum, full_checksum);
-}

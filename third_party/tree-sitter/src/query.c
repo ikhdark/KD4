@@ -4824,10 +4824,9 @@ static inline bool ts_query_cursor__advance(
 
             // States in a group acquire their first capture in tree-traversal order, so the
             // group is ordered by first-capture position. Once `other_state`'s captures begin
-            // at or after where `state`'s captures end, `other_state` (and every state after
-            // it in the group) is disjoint from `state`: neither can be a capture-subset of
-            // the other, so there is nothing to drop and no longest-match alternative to
-            // record. Stop scanning `state` against the rest of the group.
+            // strictly after the last capture's end, this and all later states are disjoint.
+            // Equality does not prove disjointness: a zero-width node (such as a missing
+            // token) can be captured by both states at that byte.
             const CaptureList *state_captures =
               capture_list_pool_get(&self->capture_list_pool, state->capture_list_id);
             const CaptureList *other_captures =
@@ -4835,7 +4834,7 @@ static inline bool ts_query_cursor__advance(
             if (
               state_captures->size > 0 &&
               other_captures->size > 0 &&
-              ts_node_start_byte(array_get(other_captures, 0)->node) >=
+              ts_node_start_byte(array_get(other_captures, 0)->node) >
                 ts_node_end_byte(array_get(state_captures, state_captures->size - 1)->node)
             ) {
               break;

@@ -31,8 +31,5 @@ winapi = { workspace = true, features = [
     "winnt",
 ] }
 
-[target.'cfg(windows)'.dev-dependencies]
-tempfile = { workspace = true }
-
 [lib]
 doctest = false

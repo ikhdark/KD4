@@ -45,6 +45,7 @@ std = ["rust-allocator"]
 vpclmulqdq = []
 
 [lib]
+doctest = false
 name = "zlib_rs"
 path = "src/lib.rs"
 

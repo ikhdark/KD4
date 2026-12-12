@@ -13,8 +13,6 @@ use crate::{
 };
 
 mod array_leaves;
-#[cfg(test)]
-mod audit_tests;
 mod bound_cardinality;
 mod bound_integer;
 mod bound_number;

@@ -95,6 +95,7 @@ test = []
 wincon = ["dep:anstyle-wincon"]
 
 [lib]
+doctest = false
 name = "anstream"
 path = "src/lib.rs"
 

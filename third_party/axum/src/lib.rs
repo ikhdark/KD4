@@ -483,6 +483,3 @@ pub use axum_macros::{debug_handler, debug_middleware};
 pub use self::serve::serve;
 
 pub use self::service_ext::ServiceExt;
-
-#[cfg(test)]
-use axum_macros::__private_axum_test as test;

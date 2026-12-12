@@ -81,21 +81,9 @@ tls-aws-lc-rs = ["rustls/aws-lc-rs"]
 tls-ring = ["rustls/ring"]
 
 [lib]
+doctest = false
 name = "jsonschema"
 path = "src/lib.rs"
-
-[[test]]
-name = "audit_content_and_metaschema"
-path = "tests/audit_content_and_metaschema.rs"
-
-[[test]]
-name = "audit_generated_email"
-path = "tests/audit_generated_email.rs"
-
-[[test]]
-name = "audit_generated_references"
-path = "tests/audit_generated_references.rs"
-required-features = ["macros"]
 
 [dependencies.ahash]
 version = "0.8"

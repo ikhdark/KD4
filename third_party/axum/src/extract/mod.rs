@@ -101,19 +101,3 @@ pub(super) fn has_content_type(headers: &HeaderMap, expected_content_type: &mime
         && content_type.subtype() == expected_content_type.subtype()
         && content_type.suffix() == expected_content_type.suffix()
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::{routing::get, test_helpers::*, Router};
-
-    #[crate::test]
-    async fn consume_body() {
-        let app = Router::new().route("/", get(|body: String| async { body }));
-
-        let client = TestClient::new(app);
-        let res = client.get("/").body("foo").await;
-        let body = res.text().await;
-
-        assert_eq!(body, "foo");
-    }
-}

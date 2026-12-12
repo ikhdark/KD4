@@ -3,6 +3,13 @@ import { fileURLToPath } from "node:url";
 
 import type { RunResult } from "@openai/codex-sdk";
 
+export const repositoryStatusPrompt = [
+  "Summarize this repository's staged, unstaged, and untracked changes.",
+  "Run only `git --no-optional-locks status --short --branch --untracked-files=normal` once.",
+  "Do not inspect other files or make edits.",
+  "Return one JSON object matching the output schema.",
+].join(" ");
+
 export function codexPathOverride(): string | undefined {
   const override = process.env.CODEX_EXECUTABLE;
   if (override !== undefined) return override || undefined;

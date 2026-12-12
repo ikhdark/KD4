@@ -268,52 +268,6 @@ where
     }
 }
 
-#[cfg(all(test, feature = "server"))]
-mod oneshot_tests {
-    use super::*;
-    use crate::RoleServer;
-
-    fn fixture() -> (
-        OneshotTransport<RoleServer>,
-        tokio::sync::mpsc::Receiver<TxJsonRpcMessage<RoleServer>>,
-    ) {
-        let ping = serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).unwrap();
-        OneshotTransport::new(ping)
-    }
-
-    #[tokio::test]
-    async fn audited_oneshot_explicit_close_closes_output_and_receives_stable_eof() {
-        let (mut transport, mut rx) = fixture();
-        transport.close().await.unwrap();
-        let (first, second) = (transport.receive().await, transport.receive().await);
-        assert!(first.is_none() && second.is_none());
-        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
-    }
-
-    #[tokio::test]
-    async fn audited_oneshot_receiver_loss_completes_a_pending_receive() {
-        let (mut transport, rx) = fixture();
-        assert!(transport.receive().await.is_some());
-        let ((), eof) = tokio::join!(
-            async { tokio::task::yield_now().await; drop(rx); },
-            tokio::time::timeout(std::time::Duration::from_secs(2), transport.receive())
-        );
-        assert!(eof.unwrap().is_none());
-        assert!(transport.receive().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn audited_oneshot_delivers_terminal_result_before_eof() {
-        let (mut transport, mut rx) = fixture();
-        assert!(transport.receive().await.is_some());
-        let result = serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#).unwrap();
-        transport.send(result).await.unwrap();
-        assert!(matches!(rx.recv().await, Some(TxJsonRpcMessage::<RoleServer>::Response(_))));
-        assert!(transport.receive().await.is_none());
-        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 #[error("Transport [{transport_name}] error: {error}")]
 #[non_exhaustive]

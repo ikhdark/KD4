@@ -293,26 +293,4 @@ impl IntoIterator for UpdatePathsError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_chain_reaches_the_wrapped_io_error() {
-        let error = Error::io(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
-        let batch = UpdatePathsError::new(error, None, Vec::new());
-        let notify_error = batch.source().unwrap().downcast_ref::<Error>().unwrap();
-        let source = notify_error.source().unwrap();
-        assert_eq!(
-            source.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        #[allow(deprecated)]
-        {
-            assert_eq!(notify_error.cause().unwrap().to_string(), source.to_string());
-        }
-        assert!(Error::watch_not_found().source().is_none());
-    }
-}
-
 

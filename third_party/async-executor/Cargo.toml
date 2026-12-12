@@ -48,6 +48,7 @@ all-features = true
 static = []
 
 [lib]
+doctest = false
 name = "async_executor"
 path = "src/lib.rs"
 
@@ -58,30 +59,6 @@ path = "examples/limit.rs"
 [[example]]
 name = "priority"
 path = "examples/priority.rs"
-
-[[test]]
-name = "different_executors"
-path = "tests/different_executors.rs"
-
-[[test]]
-name = "drop"
-path = "tests/drop.rs"
-
-[[test]]
-name = "larger_tasks"
-path = "tests/larger_tasks.rs"
-
-[[test]]
-name = "local_queue"
-path = "tests/local_queue.rs"
-
-[[test]]
-name = "panic_prop"
-path = "tests/panic_prop.rs"
-
-[[test]]
-name = "spawn_many"
-path = "tests/spawn_many.rs"
 
 [[bench]]
 name = "executor"

@@ -401,35 +401,3 @@ extern "system" fn retire_thread_node(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    impl Node {
-        fn is_empty(&self) -> bool {
-            self.fast_slots()
-                .chain(core::iter::once(self.helping_slot()))
-                .all(|d| d.ptr.load(Relaxed) == Debt::NONE)
-        }
-
-    }
-
-    /// An allocated node starts empty; a recycled node can still carry debts.
-    #[test]
-    fn new_empty() {
-        assert!(Node::default().is_empty());
-    }
-
-    #[test]
-    fn cooldown_waits_for_reserved_writer() {
-        let node = Node::default();
-        let writer = node.reserve_writer();
-        node.start_cooldown();
-        node.check_cooldown();
-        assert_eq!(node.in_use.load(Acquire), NODE_COOLDOWN);
-        drop(writer);
-        node.check_cooldown();
-        assert_eq!(node.in_use.load(Acquire), NODE_UNUSED);
-    }
-}

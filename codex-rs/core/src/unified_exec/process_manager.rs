@@ -1843,6 +1843,8 @@ impl UnifiedExecProcessManager {
             quiet_period,
             cold_start_allowance,
             &mut stall_handoff,
+            matches!(context.source, ToolCallSource::CodeMode { .. })
+                .then(|| context.turn.tool_call_acceptance.process_handoff()),
         )
         .await;
         let deadline = collected.finalization_deadline;
@@ -2213,7 +2215,11 @@ impl UnifiedExecProcessManager {
         } else if input_operation {
             poll_stdin_before(Some(admission_deadline), cancellation, guard).await
         } else {
-            tokio::time::timeout_at(admission_deadline, guard).await.ok()
+            tokio::select! {
+                biased;
+                result = tokio::time::timeout_at(admission_deadline, guard) => result.ok(),
+                _ = super::wait_for_turn_handoff(request.turn_handoff) => None,
+            }
         };
         let not_admitted = || {
             Self::unadmitted_interaction_result(
@@ -2451,6 +2457,7 @@ impl UnifiedExecProcessManager {
             .then_some(INITIAL_OUTPUT_QUIET_PERIOD),
             Duration::ZERO,
             &mut handoff,
+            request.turn_handoff,
         )
         .await;
         wait.0.wake_reason = collected.wake_reason;
@@ -2804,6 +2811,10 @@ impl UnifiedExecProcessManager {
             format!(
                 "Interaction admission ended after {:.3}s (deadline or cancellation). {state} Poll the retained session; do not restart the command.",
                 wait_time.as_secs_f64()
+            )
+        } else if request.turn_handoff.is_some_and(CancellationToken::is_cancelled) {
+            format!(
+                "Turn ended while queued. {state} No output was collected. Poll the retained session; do not restart the command."
             )
         } else {
             format!(
@@ -3159,7 +3170,7 @@ impl UnifiedExecProcessManager {
             #[cfg(windows)]
             if let Some(refusal) = error.downcast_ref::<codex_utils_pty::pty::ConPtySpawnError>() {
                 return UnifiedExecError::CreateProcess {
-                    message: format!("{error}: {refusal}"),
+                    message: error.to_string(),
                     refusal: Some(refusal.0.kind()),
                 };
             }
@@ -3384,6 +3395,7 @@ impl UnifiedExecProcessManager {
         quiet_period: Option<Duration>,
         mut cold_start_allowance: Duration,
         handoff: &mut Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+        turn_handoff: Option<&CancellationToken>,
     ) -> CollectedOutput {
         // Draining frees producer capacity, so the entire collection window needs
         // its own bound. Raw output is still captured by the process artifact writer.
@@ -3396,10 +3408,20 @@ impl UnifiedExecProcessManager {
         let mut early_yield_deadline = None;
         // Newest output, which shows a cold shell is past startup.
         let mut last_output_at: Option<Instant> = None;
+        // A yielded cell can still be observing a process when the turn
+        // closes. Use the ordinary handoff drain and acknowledgment below:
+        // the dispatch commit must finish, but need not wait for process exit.
+        let yield_observation = async {
+            tokio::select! {
+                _ = Self::wait_for_interaction(handoff) => {},
+                _ = super::wait_for_turn_handoff(turn_handoff) => {},
+            }
+        };
+        tokio::pin!(yield_observation);
         let wake_reason = loop {
             tokio::select! {
                 biased;
-                _ = Self::wait_for_interaction(handoff) => break ToolLifecycleWakeReason::Retry,
+                _ = &mut yield_observation => break ToolLifecycleWakeReason::Retry,
                 _ = async {
                     match hard_deadline {
                         Some(bound) => tokio::time::sleep_until(bound).await,
@@ -3508,7 +3530,7 @@ impl UnifiedExecProcessManager {
                             )
                         });
                     let wake_reason = tokio::select! {
-                        _ = Self::wait_for_interaction(handoff) => break ToolLifecycleWakeReason::Retry,
+                        _ = &mut yield_observation => break ToolLifecycleWakeReason::Retry,
                         _ = &mut output_notified => ToolLifecycleWakeReason::Completed,
                         _ = &mut closed => ToolLifecycleWakeReason::Completed,
                         _ = tokio::time::sleep_until(close_wait_deadline) => ToolLifecycleWakeReason::Timeout,
@@ -3549,7 +3571,7 @@ impl UnifiedExecProcessManager {
                         )
                     });
                 let wake_reason = tokio::select! {
-                        _ = Self::wait_for_interaction(handoff) => break ToolLifecycleWakeReason::Retry,
+                    _ = &mut yield_observation => break ToolLifecycleWakeReason::Retry,
                     _ = &mut output_notified => ToolLifecycleWakeReason::Completed,
                     _ = &mut exit_notified => {
                         exit_signal_received = true;
@@ -4067,6 +4089,7 @@ impl UnifiedExecProcessManager {
                 max_output_tokens: Some(max_output_tokens),
                 truncation_policy,
                 nested_deadline: None,
+                turn_handoff: None,
             };
             // Any chunk this poll consumed must reach the model, including a
             // partial drain that still names its session for the remainder.

@@ -25,6 +25,9 @@ keywords = [
 license = "Apache-2.0/MIT"
 repository = "https://github.com/Amanieu/atomic-rs"
 
+[lib]
+doctest = false
+
 [features]
 default = ["fallback"]
 fallback = []

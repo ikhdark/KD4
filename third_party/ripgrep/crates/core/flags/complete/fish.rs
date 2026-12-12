@@ -12,7 +12,10 @@ const TEMPLATE_NEGATED: &'static str = "complete -c rg -l !NEGATED! -n '__rg_con
 /// Reference: <https://fishshell.com/docs/current/completions.html>
 pub(crate) fn generate() -> String {
     let mut out = String::new();
-    out.push_str(include_str!("prelude.fish"));
+    out.push_str(&include_str!("prelude.fish").replace(
+        "!SEPARATE_VALUE!",
+        &super::separate_value_pattern(),
+    ));
     out.push('\n');
     for flag in FLAGS.iter() {
         let short = match flag.name_short() {
@@ -35,7 +38,7 @@ pub(crate) fn generate() -> String {
             }
             CompletionType::Filetype => {
                 completion.push_str(
-                    " -r -f -a '(rg --type-list | string replace : \\t)'",
+                    " -r -f -a '(rg (__rg_type_args | string split0) --type-list | string replace : \\t)'",
                 );
             }
             CompletionType::Encoding => {

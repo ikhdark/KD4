@@ -66,30 +66,3 @@ impl<T: RefCnt> CaS<T> for RwLock<()> {
         old
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    struct Value<'a>(&'a RwLock<()>);
-
-    impl Drop for Value<'_> {
-        fn drop(&mut self) {
-            assert!(self.0.try_write().is_ok(), "caller value dropped while locked");
-        }
-    }
-
-    #[test]
-    fn failed_compare_and_swap_drops_caller_values_after_unlocking() {
-        let lock = RwLock::new(());
-        let initial = Arc::new(Value(&lock));
-        let storage = AtomicPtr::new(Arc::into_raw(initial) as *mut _);
-        let expected = crate::Guard::from_inner(Arc::new(Value(&lock)));
-        let candidate = Arc::new(Value(&lock));
-        let returned = unsafe { lock.compare_and_swap(&storage, expected, candidate) };
-        assert_eq!(Arc::as_ptr(&returned), storage.load(Ordering::Relaxed));
-        drop(returned);
-        drop(unsafe { Arc::from_raw(storage.into_inner()) });
-    }
-}

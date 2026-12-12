@@ -184,9 +184,25 @@ where
 
 pub async fn run_with_retry_observed<T, F, Fut>(
     policy: RetryPolicy,
+    make_req: impl FnMut() -> Request,
+    op: F,
+    telemetry: Option<&dyn RequestTelemetry>,
+) -> Result<T, TransportError>
+where
+    F: Fn(Request, u64) -> Fut,
+    Fut: Future<Output = Result<T, TransportError>>,
+{
+    run_with_retry_observed_until(policy, make_req, op, telemetry, None).await
+}
+
+/// Do not discard an authoritative failure to wait for a retry that cannot
+/// start before the caller's cutoff. The caller still bounds in-flight work.
+pub async fn run_with_retry_observed_until<T, F, Fut>(
+    policy: RetryPolicy,
     mut make_req: impl FnMut() -> Request,
     op: F,
     telemetry: Option<&dyn RequestTelemetry>,
+    cutoff: Option<Instant>,
 ) -> Result<T, TransportError>
 where
     F: Fn(Request, u64) -> Fut,
@@ -219,9 +235,20 @@ where
                     retry_after.map(|advice| advice.deadline()),
                     None,
                 );
+                if cutoff.is_some_and(|end| deadline >= end) {
+                    return Err(err);
+                }
                 notify_retry_scheduled(telemetry, attempt, &err, deadline);
-                drop(err);
-                observe_retry_wait(telemetry, attempt, deadline).await;
+                if let Some(end) = cutoff {
+                    observe_retry_wait(telemetry, attempt, deadline).await;
+                    // A delayed wakeup may have spent the remaining budget.
+                    if Instant::now() >= end {
+                        return Err(err);
+                    }
+                } else {
+                    drop(err);
+                    observe_retry_wait(telemetry, attempt, deadline).await;
+                }
                 attempt = retry_number;
             }
             Err(err) => return Err(err),

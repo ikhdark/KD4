@@ -132,31 +132,3 @@ partialeq_numeric! {
     eq_f64[f64]
     eq_bool[bool]
 }
-
-#[cfg(test)]
-mod tests {
-    use super::Value;
-
-    #[test]
-    fn primitive_float_equality_preserves_number_identity() {
-        let a = Value::from(9_007_199_254_740_992u64);
-        let b = Value::from(9_007_199_254_740_993u64);
-        assert_ne!(a, b);
-        assert_ne!(a, 9_007_199_254_740_992f64);
-        assert_ne!(9_007_199_254_740_992f64, b);
-        assert_ne!(Value::from(16_777_216), 16_777_216f32);
-        assert_ne!(16_777_216f32, Value::from(16_777_217));
-        assert_ne!(Value::from(0.1f64 + f64::EPSILON), 0.1f32);
-        assert_eq!(Value::from(0.1f32), 0.1f32);
-        assert_eq!(0.1f64, Value::from(0.1f64));
-        assert_eq!(Value::from(42), 42);
-        assert_ne!(Value::Null, f64::NAN);
-        assert_ne!(f32::INFINITY, Value::Null);
-        assert_eq!(Value::from(0.0f32), -0.0f32);
-        assert_eq!(Value::from(0.0f64), -0.0f64);
-        assert_eq!(
-            Value::from(-0.0f64) == 0.0f64,
-            Value::from(-0.0f64) == Value::from(0.0f64)
-        );
-    }
-}

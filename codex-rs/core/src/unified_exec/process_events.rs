@@ -8,6 +8,7 @@ use serde_json::Value;
 use serde_json::json;
 use tokio::time::Duration;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::super::UnifiedExecProcessManager;
 use super::super::head_tail_buffer::RetainedStream;
@@ -316,6 +317,7 @@ impl UnifiedExecProcess {
         &self,
         filter: &ProcessEventFilter,
         deadline: Instant,
+        turn_handoff: Option<&CancellationToken>,
     ) -> Result<Matcher, String> {
         if let Some(after) = filter.after {
             for (buffer, position) in [
@@ -368,6 +370,7 @@ impl UnifiedExecProcess {
             if !matcher.events.is_empty()
                 || current.failure_message.is_some()
                 || exit_ends_wait
+                || turn_handoff.is_some_and(CancellationToken::is_cancelled)
                 || Instant::now() >= deadline
             {
                 matcher.end(
@@ -382,6 +385,7 @@ impl UnifiedExecProcess {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => {},
+                _ = super::super::wait_for_turn_handoff(turn_handoff) => {},
                 changed = state.changed() => {
                     if changed.is_err() {
                         matcher.end(
@@ -409,6 +413,7 @@ impl UnifiedExecProcessManager {
         incarnation: uuid::Uuid,
         filter: &ProcessEventFilter,
         bound: Option<Instant>,
+        turn_handoff: Option<&CancellationToken>,
     ) -> Result<Value, String> {
         filter.validate(self.max_write_stdin_yield_time_ms)?;
         if let Some(after) = filter.after {
@@ -475,7 +480,7 @@ impl UnifiedExecProcessManager {
             }
         };
         Ok(process
-            .filtered_events(filter, deadline)
+            .filtered_events(filter, deadline, turn_handoff)
             .await?
             .finish(process_id, incarnation))
     }

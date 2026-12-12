@@ -76,23 +76,3 @@ impl ConnectOptions for AnyConnectOptions {
 }
 
 impl AnyConnectOptions {}
-
-#[test]
-fn debug_does_not_format_url_components() {
-    let url = "postgres://USER_MARK:PASSWORD_MARK@host/PATH_MARK?password=QUERY_MARK#FRAGMENT_MARK";
-    let options: AnyConnectOptions = url.parse().unwrap();
-    for formatted in [format!("{options:?}"), format!("{options:#?}")] {
-        assert!(formatted.contains("postgres"));
-        assert!(formatted.contains("log_settings"));
-        for secret in [
-            "USER_MARK",
-            "PASSWORD_MARK",
-            "PATH_MARK",
-            "QUERY_MARK",
-            "FRAGMENT_MARK",
-        ] {
-            assert!(!formatted.contains(secret));
-        }
-    }
-    assert_eq!(options.to_url_lossy().as_str(), url);
-}

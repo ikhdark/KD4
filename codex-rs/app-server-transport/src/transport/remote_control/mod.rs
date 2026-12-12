@@ -298,6 +298,7 @@ enum RemoteControlEnrollmentSelection {
 struct RemoteControlEnrollmentState {
     enrollment: StdMutex<Option<RemoteControlEnrollment>>,
     selection_changed: watch::Sender<()>,
+    client_activity: StdMutex<Arc<client_tracker::ClientActivity>>,
     lock: Arc<Semaphore>,
     persistence_tasks: StdMutex<TaskTracker>,
     persistence_shutdown: CancellationToken,
@@ -390,6 +391,7 @@ impl RemoteControlEnrollmentState {
         Self {
             enrollment: StdMutex::new(enrollment),
             selection_changed: watch::Sender::new(()),
+            client_activity: StdMutex::default(),
             lock: Arc::new(Semaphore::new(1)),
             persistence_tasks: StdMutex::new(TaskTracker::new()),
             persistence_shutdown,
@@ -561,6 +563,12 @@ impl RemoteControlEnrollmentState {
         tasks.wait().await;
     }
 
+    // Called while the selected enrollment is locked. A replaced socket
+    // can still drain into its old table, never into another enrollment's.
+    fn client_activity(&self) -> Arc<client_tracker::ClientActivity> {
+        self.client_activity.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
     fn snapshot(&self) -> Option<RemoteControlEnrollment> {
         self.enrollment
             .lock()
@@ -632,6 +640,10 @@ impl Drop for RemoteControlEnrollmentLease<'_> {
             (None, None) => false,
             _ => true,
         };
+        if changed {
+            *self.state.client_activity.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Arc::default();
+        }
         *current = next;
         drop(current);
         if changed {

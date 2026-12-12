@@ -1614,6 +1614,7 @@ pub(super) async fn handle_pending_thread_resume_request(
         instruction_sources,
         approval_policy: approval_policy.into(),
         approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
+        sandbox: None,
         permission_profile,
         active_permission_profile,
         reasoning_effort,

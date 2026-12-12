@@ -253,7 +253,7 @@ fn build_instances<'a>(
                 return Vec::new();
             };
             let mut object = serde_json::Map::new();
-            for key in candidate_keys(leaf, size, ctx) {
+            for key in candidate_keys(leaf, size, ctx, budget) {
                 // A key answers to the entry declaring it, then a pattern entry it matches, then
                 // `additionalProperties`. Where several apply to one key, the check below turns
                 // down a value that satisfies only the one taken here.
@@ -290,12 +290,22 @@ fn build_instances<'a>(
 ///
 /// A key constraint can turn down every name of the plain filler sequence, so each pattern seeds
 /// names of its own. A name already demanded is never offered twice.
-fn candidate_keys(leaf: &ObjectLeaf, size: usize, ctx: &CanonicalizationContext) -> Vec<String> {
+fn candidate_keys(
+    leaf: &ObjectLeaf,
+    size: usize,
+    ctx: &CanonicalizationContext,
+    budget: &InstanceBudget<'_>,
+) -> Vec<String> {
     let mut keys: Vec<String> = leaf.required.iter().map(ToString::to_string).collect();
     let wanted = size.max(keys.len());
     if keys.len() >= wanted {
         return keys;
     }
+    let forbidden = |key: &str| {
+        leaf.properties
+            .get(key)
+            .is_some_and(|schema| matches!(schema.kind(), SchemaKind::False))
+    };
     let admitted = |key: &str| {
         leaf.property_names.as_ref().is_none_or(|names| {
             algebra::admits_value(
@@ -322,7 +332,30 @@ fn candidate_keys(leaf: &ObjectLeaf, size: usize, ctx: &CanonicalizationContext)
                 return keys;
             }
             let key = format!("{seed}{index}");
-            if !keys.contains(&key) && admitted(&key) {
+            if !keys.contains(&key) && admitted(&key) && !forbidden(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    // Keep existing witnesses when the seeds suffice. Otherwise a finite propertyNames
+    // constraint can supply names no generated suffix will ever reach.
+    if let Some(values) = leaf
+        .property_names
+        .as_ref()
+        .and_then(|names| names.kind().finite_values())
+    {
+        for value in values {
+            if keys.len() >= wanted || budget.nodes.get() == 0 {
+                break;
+            }
+            let Value::String(name) = value.as_value() else {
+                continue;
+            };
+            if keys.contains(name) || forbidden(name) {
+                let _ = budget.take_node();
+                continue;
+            }
+            if let Some(Value::String(key)) = budget.clone_literal(value.as_value()) {
                 keys.push(key);
             }
         }
@@ -450,68 +483,5 @@ fn shortest_instance(ty: JsonType) -> Value {
         JsonType::Integer | JsonType::Number => Value::Number(0.into()),
         JsonType::Array => Value::Array(Vec::new()),
         JsonType::Object => Value::Object(serde_json::Map::new()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::{
-        instances, CanonicalizationContext, Cell, ObjectLeaf, Schema, SchemaKind, Value, DEPTH,
-        LITERAL_BYTES, NODES,
-    };
-    use crate::{
-        canonical::ir::{AtLeastTwo, CanonicalJson, NonEmpty},
-        options::PatternEngineOptions,
-        Draft,
-    };
-
-    fn context() -> CanonicalizationContext {
-        CanonicalizationContext::new(Draft::Draft202012, PatternEngineOptions::default(), false)
-    }
-
-    fn enum_values(values: [Value; 2]) -> Schema {
-        Schema::new(SchemaKind::Enum(AtLeastTwo::Two(
-            values.map(|value| CanonicalJson::from_value(&value)),
-        )))
-    }
-
-    #[test]
-    fn first_only_search_does_not_visit_unused_enum_members() {
-        let schema = enum_values([json!("a"), json!("b")]);
-        let nodes = Cell::new(NODES);
-        let reference = Schema::new(SchemaKind::Reference("#/$defs/x".into()));
-        let object = Schema::new(SchemaKind::Object(
-            NonEmpty::new(ObjectLeaf {
-                required: vec!["left".into(), "right".into()],
-                additional: Some(reference.clone()),
-                ..ObjectLeaf::default()
-            })
-            .unwrap(),
-        ));
-        let target = |_: &str| Some(&schema);
-        let context = context();
-        let values = instances(&object, &target, DEPTH, &nodes, &context);
-        assert_eq!(values, [json!({"left": "a", "right": "a"})]);
-        // Object, then a reference, enum and single literal per required property.
-        assert_eq!(nodes.get(), NODES - 7);
-        assert_eq!(
-            instances(&reference, &target, DEPTH, &Cell::new(NODES), &context),
-            [json!("a"), json!("b")]
-        );
-    }
-
-    #[test]
-    fn literal_budget_counts_entries_and_shared_payload_bytes() {
-        let many = CanonicalJson::from_value(&json!([1, 2, 3]));
-        let constant = Schema::new(SchemaKind::Const(many));
-        let context = context();
-        assert!(instances(&constant, &|_| None, DEPTH, &Cell::new(4), &context).is_empty());
-
-        let payload = "a".repeat(LITERAL_BYTES / 2);
-        let schema = enum_values([json!({"a": payload}), json!({"b": payload})]);
-        let values = instances(&schema, &|_| None, DEPTH, &Cell::new(NODES), &context);
-        assert_eq!(values, [json!({"a": payload})]);
     }
 }

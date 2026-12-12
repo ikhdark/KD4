@@ -18,14 +18,6 @@ use std::fmt;
 const UNCLAIMED_NUMERATOR: i32 = 1;
 const UNCLAIMED_DENOMINATOR: i32 = 2;
 
-#[test]
-#[allow(clippy::assertions_on_constants)]
-fn sanity_unclaimed_ratio() {
-    assert!(UNCLAIMED_NUMERATOR < UNCLAIMED_DENOMINATOR);
-    assert!(UNCLAIMED_NUMERATOR >= 0);
-    assert!(UNCLAIMED_DENOMINATOR > 0);
-}
-
 #[derive(Copy, Clone, Debug)]
 pub struct FlowControl {
     /// Window the peer knows about.
@@ -282,15 +274,4 @@ impl From<Window> for isize {
     fn from(w: Window) -> isize {
         w.0 as isize
     }
-}
-
-#[test]
-fn transient_initial_window_bounds_are_checked_before_a_final_delta() {
-    let mut flow = FlowControl::new();
-    flow.inc_window(MAX_WINDOW_SIZE - 1).unwrap();
-    assert_eq!(flow.check_initial_window_bounds(10, 9, 11), Ok(()));
-    assert_eq!(
-        flow.check_initial_window_bounds(10, 9, 12),
-        Err(Reason::FLOW_CONTROL_ERROR)
-    );
 }

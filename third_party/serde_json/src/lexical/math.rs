@@ -696,7 +696,7 @@ mod large {
     /// Assumes `y.len() >= x.len()`.
     fn karatsuba_mul(x: &[Limb], y: &[Limb]) -> Vec<Limb> {
         if y.len() <= KARATSUBA_CUTOFF {
-            // Bottom-out to long division for small cases.
+            // Bottom out to long multiplication when both operands fit the cutoff.
             long_mul(x, y)
         } else if x.len() < y.len() / 2 {
             karatsuba_uneven_mul(x, y)
@@ -768,8 +768,7 @@ mod large {
         if y.len() == 1 {
             small::imul(x, y[0]);
         } else {
-            // Order the operands before dispatching. The shared routine
-            // uses long multiplication when the shorter operand is small.
+            // Order the operands before dispatching to the shared multiplier.
             *x = karatsuba_mul_fwd(x, y);
         }
     }

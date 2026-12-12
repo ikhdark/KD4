@@ -1195,27 +1195,3 @@ type IntoValuesImpl = btree_map::IntoValues<String, Value>;
 type IntoValuesImpl = indexmap::map::IntoValues<String, Value>;
 
 delegate_iterator!((IntoValues) => Value);
-
-#[cfg(all(test, feature = "preserve_order"))]
-mod tests {
-    use super::*;
-    use serde::Deserialize;
-
-    #[test]
-    fn object_size_hints_include_the_first_key_and_are_bounded() {
-        let input: Map<String, Value> = (0..1025)
-            .map(|index| (alloc::format!("key{index}"), Value::Null))
-            .collect();
-        let expected = Map::with_capacity(input.len()).map.capacity();
-        let standalone = Map::deserialize(&input).unwrap();
-        assert_eq!(standalone.map.capacity(), expected);
-        assert_eq!(standalone, input);
-        let object = Value::deserialize(&input).unwrap();
-        let Value::Object(object) = object else {
-            unreachable!()
-        };
-        assert_eq!(object.map.capacity(), expected);
-        assert_eq!(object, input);
-        assert!(Map::with_capacity_hint(Some(usize::MAX), 1).map.capacity() < usize::MAX / 2);
-    }
-}

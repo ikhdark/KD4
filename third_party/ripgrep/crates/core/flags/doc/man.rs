@@ -92,7 +92,7 @@ fn generate_flag(flag: &'static dyn Flag, out: &mut String) {
             );
         };
         out.push_str(r"\fB");
-        write!(out, r"\-\-{name}");
+        write!(out, r"\-\-{}", name.replace("-", r"\-"));
         out.push_str(r"\fP");
     });
     writeln!(out, "{doc}");
@@ -105,7 +105,8 @@ fn generate_flag(flag: &'static dyn Flag, out: &mut String) {
             writeln!(out, ".sp");
             writeln!(
                 out,
-                r"This flag can be disabled with \fB\-\-{negated}\fP."
+                r"This flag can be disabled with \fB\-\-{}\fP.",
+                negated.replace("-", r"\-")
             );
         }
     }

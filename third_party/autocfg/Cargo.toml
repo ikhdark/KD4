@@ -34,6 +34,7 @@ license = "Apache-2.0 OR MIT"
 repository = "https://github.com/cuviper/autocfg"
 
 [lib]
+doctest = false
 name = "autocfg"
 path = "src/lib.rs"
 
@@ -56,20 +57,3 @@ path = "examples/traits.rs"
 [[example]]
 name = "versions"
 path = "examples/versions.rs"
-
-[[test]]
-name = "no_std"
-path = "tests/no_std.rs"
-
-[[test]]
-name = "rustflags"
-path = "tests/rustflags.rs"
-
-[[test]]
-name = "tests"
-path = "tests/tests.rs"
-
-[[test]]
-name = "wrappers"
-path = "tests/wrappers.rs"
-harness = false

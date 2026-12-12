@@ -339,7 +339,43 @@ struct DeliveryRoute {
     remote_control: bool,
 }
 
+// Only the remote wire value receives the optional compatibility fields.
+fn project_remote_response(
+    response: &ClientResponsePayload,
+    value: &mut Result,
+) -> serde_json::Result<()> {
+    use codex_app_server_protocol_types::LegacySandboxPolicy;
+
+    let (profile, cwd) = match response {
+        ClientResponsePayload::ThreadStart(r) => (&r.permission_profile, &r.cwd),
+        ClientResponsePayload::ThreadResume(r) => (&r.permission_profile, &r.cwd),
+        ClientResponsePayload::ThreadFork(r) => (&r.permission_profile, &r.cwd),
+        ClientResponsePayload::GetAccount(_) | ClientResponsePayload::GetAuthStatus(_) => {
+            value["requiresOpenaiAuth"] = true.into();
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    value["sandbox"] = serde_json::to_value(LegacySandboxPolicy::for_remote(profile, cwd))?;
+    Ok(())
+}
+
 impl DeliveryRoute {
+    // Both committed resumes and ordinary replies must project the same wire
+    // shape before size checks, without changing the typed analytics payload.
+    fn project_response(
+        &self,
+        response: ClientResponsePayload,
+        id: RequestId,
+    ) -> serde_json::Result<(RequestId, Result, Option<ClientResponsePayload>)> {
+        let (id, mut value, payload) =
+            response.into_projected_jsonrpc_parts(id, self.experimental_api_enabled)?;
+        if self.remote_control && let Some(response) = &payload {
+            project_remote_response(response, &mut value)?;
+        }
+        Ok((id, value, payload))
+    }
+
     fn is_current(&self, connection: Option<&ActiveConnection>) -> bool {
         !self.failed.is_cancelled()
             && connection.is_some_and(|connection| {
@@ -2387,10 +2423,7 @@ impl OutgoingMessageSender {
         let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
         let response = ClientResponsePayload::from(response);
         let serialization_start = Self::resume_serialization_start(true);
-        let serialized = response.into_projected_jsonrpc_parts(
-            request_id.request_id.clone(),
-            route.experimental_api_enabled,
-        );
+        let serialized = route.project_response(response, request_id.request_id.clone());
         let serialization_timing = serialization_start.map(|start| (start, codex_protocol::timing::process_monotonic_ns(), serialized.is_ok()));
         let (id, result, analytics_response) = match serialized {
             Ok(parts) => parts,
@@ -2639,10 +2672,7 @@ impl OutgoingMessageSender {
         let retryable_history_page = matches!(&response, ClientResponsePayload::ThreadTurnsList(_));
         let resume_response = matches!(&response, ClientResponsePayload::ThreadResume(_));
         let serialization_start = Self::resume_serialization_start(resume_response);
-        let serialized = response.into_projected_jsonrpc_parts(
-            request_id.request_id.clone(),
-            route.experimental_api_enabled,
-        );
+        let serialized = route.project_response(response, request_id.request_id.clone());
         let serialization_timing = serialization_start.map(|start| (start, codex_protocol::timing::process_monotonic_ns(), serialized.is_ok()));
         let serialized_response = serialized.map(|(id, result, response)| {
             if let Some(response) = response {

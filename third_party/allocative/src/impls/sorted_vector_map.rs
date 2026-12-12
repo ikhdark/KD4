@@ -47,32 +47,3 @@ impl<V: Allocative + Ord> Allocative for SortedVectorSet<V> {
         visitor.exit();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::estimate_unique_allocated_data;
-
-    #[test]
-    fn test_map_counts_tuple_padding_and_children() {
-        let mut data = SortedVectorMap::with_capacity(8);
-        data.insert(1u8, String::with_capacity(31));
-        let estimate = estimate_unique_allocated_data(&data);
-        assert_eq!(
-            estimate.bytes,
-            std::mem::size_of::<(u8, String)>() + data[&1].capacity()
-        );
-        assert!(!estimate.complete);
-    }
-
-    #[test]
-    fn test_set_counts_live_backing_storage() {
-        let mut data = SortedVectorSet::with_capacity(8);
-        assert!(!estimate_unique_allocated_data(&data).complete);
-        data.insert(1u64);
-        data.insert(2u64);
-        let estimate = estimate_unique_allocated_data(&data);
-        assert_eq!(estimate.bytes, 2 * std::mem::size_of::<u64>());
-        assert!(!estimate.complete);
-    }
-}

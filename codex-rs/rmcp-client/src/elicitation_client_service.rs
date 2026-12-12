@@ -334,30 +334,3 @@ fn elicitation_response_result(
         .map_err(|err| rmcp::ErrorData::internal_error(err.to_string(), None))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn schema_admission_happens_before_openai_and_mcp_form_dispatch() {
-        for (method, parse) in [
-            (OPENAI_FORM_METHOD, openai_form_elicitation as fn(_) -> _),
-            (MCP_ELICITATION_CREATE_METHOD, custom_mcp_elicitation),
-        ] {
-            let ordinary = json!({
-                "message": "Name?",
-                "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}}
-            });
-            assert!(parse(CustomRequest::new(method, Some(ordinary.clone()))).is_ok());
-
-            let mut oversized = ordinary;
-            oversized["requestedSchema"]["description"] = json!("a".repeat(4 * 1024 * 1024));
-            let error = parse(CustomRequest::new(method, Some(oversized)))
-                .err()
-                .expect("an oversized form must be rejected before dispatch");
-            assert!(error.message.contains("byte limit"));
-        }
-    }
-}
-

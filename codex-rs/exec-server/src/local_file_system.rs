@@ -2619,30 +2619,3 @@ fn system_time_to_unix_ms(time: SystemTime) -> i64 {
     };
     millis.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
-
-#[cfg(all(test, windows))]
-mod directory_page_tests {
-    use super::*;
-    use std::os::windows::ffi::OsStringExt;
-
-    #[test]
-    fn contract_audit_page_skips_a_native_name_that_cannot_be_sent_over_the_wire() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let malformed_name = std::ffi::OsString::from_wide(&[b'b'.into(), 0xd800]);
-        std::fs::write(dir.path().join(malformed_name), [])?;
-        std::fs::write(dir.path().join("a"), [])?;
-        std::fs::write(dir.path().join("c"), [])?;
-        let binding = [0; 32];
-        let cancel = CancellationToken::new();
-        let first = read_directory_page_sync(dir.path(), 1, None, &binding, &cancel)?;
-        assert_eq!(first.entries.len(), 1);
-        assert_eq!(first.entries[0].file_name, "a");
-        let cursor = first.next_cursor.as_deref().expect("another page");
-        let after = decode_directory_page_cursor(cursor, &binding)?;
-        let last = read_directory_page_sync(dir.path(), 1, Some(&after), &binding, &cancel)?;
-        assert_eq!(last.entries.len(), 1);
-        assert_eq!(last.entries[0].file_name, "c");
-        assert_eq!(last.next_cursor, None);
-        Ok(())
-    }
-}

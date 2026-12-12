@@ -316,11 +316,21 @@ def build_source_binaries(
                     f"package cargo build decision: {strategy} ({reason})",
                     file=sys.stderr,
                 )
-                # Invalidate only after preflight and custody acquisition, but
-                # before either native operation can mutate the leased target.
-                source_build_stamp_path(target_dir).unlink(missing_ok=True)
+                stamp_path = source_build_stamp_path(target_dir)
+
+                def invalidate_stamp():
+                    stamp_path.unlink(missing_ok=True)
+
+                # Admission and spawn may fail without changing the target.
+                # Invalidate once the first native job is ready to resume.
                 if clean_command is not None:
-                    run_owned(clean_command, cwd=CODEX_RS_ROOT, check=True, env=build_env)
+                    run_owned(
+                        clean_command,
+                        cwd=CODEX_RS_ROOT,
+                        check=True,
+                        env=build_env,
+                        on_job_ready=lambda _job: invalidate_stamp(),
+                    )
                 run_cargo_build(
                     cargo,
                     spec,
@@ -329,6 +339,7 @@ def build_source_binaries(
                     build_env=build_env,
                     target_dir=target_dir,
                     release_version=release_version,
+                    before_resume=invalidate_stamp if clean_command is None else None,
                 )
             native_target_proven = True
 
@@ -522,6 +533,7 @@ def run_cargo_build(
     build_env: dict[str, str] | None = None,
     build_dir: Path | None = None,
     extra_args: tuple[str, ...] = (),
+    before_resume=None,
 ) -> None:
     cargo_env = (
         build_env
@@ -562,6 +574,7 @@ def run_cargo_build(
             env=cargo_env,
             creationflags=batch_creation_flags(),
             capture_output=bool(extra_args),
+            before_resume=before_resume,
         )
     except subprocess.CalledProcessError as exc:
         for detail in (exc.stdout, exc.stderr):

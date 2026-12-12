@@ -254,6 +254,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                                 handle.incarnation,
                                 filter,
                                 Some(deadline),
+                                None,
                             )
                             .await,
                     );

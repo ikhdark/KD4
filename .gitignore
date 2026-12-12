@@ -8,16 +8,6 @@ node_modules
 /third_party/*
 !/third_party/reqwest/
 /third_party/reqwest/*
-!/third_party/reqwest/tests/
-/third_party/reqwest/tests/*
-!/third_party/reqwest/tests/audit_client.rs
-!/third_party/reqwest/tests/audit_connector.rs
-!/third_party/reqwest/tests/audit_h3.rs
-!/third_party/reqwest/src/
-/third_party/reqwest/src/*
-!/third_party/reqwest/src/dns/
-/third_party/reqwest/src/dns/*
-!/third_party/reqwest/src/dns/hickory_tests.rs
 !/third_party/h3-quinn/
 /third_party/h3-quinn/*
 !/third_party/h3-quinn/Cargo.toml
@@ -25,13 +15,11 @@ node_modules
 !/third_party/h3-quinn/README.md
 !/third_party/h3-quinn/src/
 !/third_party/transport-forks.txt
-# Retain the SOCKS regression module referenced by the vendored library.
 !/third_party/hyper-util/
 /third_party/hyper-util/*
 !/third_party/hyper-util/src/
 /third_party/hyper-util/src/**
 !/third_party/hyper-util/src/**/
-!/third_party/hyper-util/src/client/legacy/connect/proxy/socks/tests.rs
 !/third_party/hyper-util/src/client/legacy/connect/staggered.rs
 # The bulk Cargo mirror is local to the checkout (see codex-rs/.cargo/CARGO-SOURCE-MIRROR.md).
 /codex-rs/.cargo/cargo-vendor.local.toml
@@ -199,6 +187,9 @@ yarn-error.log*
 # package
 *.tgz
 *.whl
+# Local checkout archives
+/*.7z
+/codex-rs/*.7z
 
 # Downloaded local inference weights (presets remain trackable).
 *.gguf
@@ -211,6 +202,8 @@ yarn-error.log*
 /.tmp/
 *.tmp
 *.bak
+.codex-patch-recovery-*
+.codex-patch-preimage-*
 
 # patches
 apply_patch/
@@ -227,7 +220,7 @@ coverage/
 
 # personal files
 /current-diff.txt
-# Local diff dumps; use .scratch/ for new scratch output.
+# Local diff dumps; use .local/scratch/ for new scratch output.
 /.d[0-9a-f].txt
 /.e[0-9a-f].txt
 /.scratch/

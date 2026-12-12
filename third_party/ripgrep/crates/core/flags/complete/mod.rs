@@ -54,6 +54,32 @@ fn encoding_names() -> Vec<String> {
     names
 }
 
+/// Recognize options that consume the *next* word, including aliases and
+/// short switch clusters. Attached values and negations never consume it.
+/// Flag names contain only letters, digits and hyphens; short flags appear
+/// inside character classes. Keep this expression portable across shells.
+fn separate_value_pattern() -> String {
+    use crate::flags::defs::FLAGS;
+
+    let mut switches = String::new();
+    let mut values = String::new();
+    let mut long = vec![];
+    for flag in FLAGS.iter() {
+        if let Some(short) = flag.name_short() {
+            if flag.is_switch() {
+                switches.push(char::from(short));
+            } else {
+                values.push(char::from(short));
+            }
+        }
+        if !flag.is_switch() {
+            long.push(flag.name_long());
+            long.extend_from_slice(flag.aliases());
+        }
+    }
+    format!("^(--({})|-[{switches}]*[{values}])$", long.join("|"))
+}
+
 pub(super) mod bash;
 pub(super) mod fish;
 pub(super) mod nushell;

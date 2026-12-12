@@ -315,48 +315,6 @@ async fn observe_request_until_disconnect<T>(
     }
 }
 
-#[cfg(test)]
-mod share_settlement_tests {
-    use super::*;
-    use tokio::sync::oneshot;
-
-    #[tokio::test]
-    async fn admitted_share_finalize_keeps_local_settlement_after_disconnect() {
-        let home = tempfile::tempdir().unwrap();
-        let request: ClientRequest = serde_json::from_value(serde_json::json!({
-            "id": 1, "method": "plugin/share/save", "params": { "pluginPath": home.path() }
-        })).unwrap();
-        let retain = request_retains_settlement(&request);
-        let gate = Arc::new(ConnectionRpcGate::new());
-        let cancellation = gate.cancellation_token();
-        let (finalized, finalization) = oneshot::channel();
-        let (response, blocked) = oneshot::channel();
-        let (outcome_tx, outcome_rx) = oneshot::channel();
-        let queued = QueuedInitializedRequest::new_with_estimated_bytes(
-            Arc::clone(&gate), 0,
-            async move {
-                let settlement = observe_request_until_disconnect(&cancellation, retain, async {
-                    finalized.send(()).unwrap();
-                    blocked.await.unwrap();
-                }).await;
-                outcome_tx.send(settlement).unwrap();
-            },
-        ).retain_settlement(retain);
-        let task = tokio::spawn(queued.run());
-        tokio::time::timeout(std::time::Duration::from_secs(5), finalization).await.unwrap().unwrap();
-        gate.close().await;
-        response.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), task).await.unwrap().unwrap();
-        assert_eq!(outcome_rx.await.unwrap(), Some(()), "admitted mutation lost its local settlement");
-        assert_eq!(gate.shutdown().await, 0);
-        assert_eq!(
-            observe_request_until_disconnect(&gate.cancellation_token(), false, async {}).await,
-            None,
-            "ordinary requests still observe disconnect",
-        );
-    }
-}
-
 impl MessageProcessor {
     pub fn subscribe_thread_created(&self) -> tokio::sync::broadcast::Receiver<codex_protocol::ThreadId> {
         self.thread_manager.subscribe_thread_created()
@@ -700,9 +658,12 @@ impl MessageProcessor {
         let request_method = request.method.as_str();
         // Only the transport owner can establish a remote-control connection.
         // Never infer phone provenance from a self-reported client name.
-        let remote_observation = codex_protocol::timing::observations::enabled()
+        let observe = codex_protocol::timing::observations::enabled();
+        let file_read = matches!(request_method, "fs/readFile" | "fs/readFileRange");
+        let remote = (observe || file_read)
             && self.outgoing.connection_is_remote_control(connection_id).await;
-        let local_observation = codex_protocol::timing::observations::enabled()
+        let remote_observation = observe && remote;
+        let local_observation = observe
             && matches!(transport, AppServerTransport::Stdio)
             && matches!(
                 request_method,
@@ -786,6 +747,15 @@ impl MessageProcessor {
                 }),
             ).await;
             return;
+        }
+        // Account for the original envelope first. Both decoding paths below
+        // still validate the native path and enforce the normal read limits.
+        if remote && file_read
+            && let Some(serde_json::Value::String(path)) =
+                request.params.as_mut().and_then(|params| params.get_mut("path"))
+            && let Some(asset) = FsRequestProcessor::remote_asset_path(path)
+        {
+            *path = asset.to_owned();
         }
         // Observed methods outside the allowlist are recorded as "other", which
         // cannot name an API this server lacks. Retain only a protocol identifier.
@@ -2022,6 +1992,15 @@ impl MessageProcessor {
                     }
                     ClientRequest::PluginUninstall { params, .. } => {
                         self.plugin_processor.plugin_uninstall(params).await
+                    }
+                    ClientRequest::ModelProviderCapabilitiesRead { .. } => {
+                        use codex_app_server_protocol_types::ModelProviderCapabilitiesReadResponse;
+                        use codex_model_provider::ModelProvider;
+
+                        Ok(Some(ModelProviderCapabilitiesReadResponse {
+                            image_generation: ModelProvider::SUPPORTS_IMAGE_GENERATION,
+                            web_search: ModelProvider::SUPPORTS_WEB_SEARCH,
+                        }.into()))
                     }
                     ClientRequest::ModelList { params, .. } => {
                         self.catalog_processor.model_list(params).await

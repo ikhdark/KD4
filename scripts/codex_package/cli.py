@@ -1141,18 +1141,27 @@ def _release_manifest_paths(release_dir: Path, target: str) -> tuple[Path, Path]
 
 
 def write_release_manifests(release_dir, package_dir, archive_paths):
-    metadata = json.loads(
-        (package_dir / "codex-package.json").read_text(encoding="utf-8")
-    )
+    metadata_path = package_dir / "codex-package.json"
+    snapshot = metadata_path.read_bytes()
+    metadata = json.loads(snapshot.decode("utf-8"))
     paths = _release_manifest_paths(release_dir, metadata["target"])
     with publication_transaction(paths):
-        _write_release_manifests(release_dir, package_dir, archive_paths)
+        _write_release_manifests(
+            paths, archive_paths, metadata,
+            metadata_path=metadata_path, metadata_snapshot=snapshot,
+        )
 
 
 def _write_release_manifests(
-    release_dir: Path, package_dir: Path, archive_paths: list[Path]
+    paths: tuple[Path, Path],
+    archive_paths: list[Path],
+    metadata: dict,
+    *,
+    metadata_path: Path,
+    metadata_snapshot: bytes,
 ) -> None:
-    release_dir.mkdir(parents=True, exist_ok=True)
+    checksum_path, provenance_path = paths
+    checksum_path.parent.mkdir(parents=True, exist_ok=True)
     artifacts = [
         {
             "name": path.name,
@@ -1163,9 +1172,6 @@ def _write_release_manifests(
     ]
     if not artifacts:
         raise RuntimeError("release output did not produce an installer archive")
-    metadata = json.loads(
-        (package_dir / "codex-package.json").read_text(encoding="utf-8")
-    )
     provenance = {
         "schemaVersion": 1,
         "sourceRepository": "https://github.com/ikhdark/KD4",
@@ -1175,14 +1181,19 @@ def _write_release_manifests(
         "buildIdentity": metadata["buildIdentity"],
         "artifacts": artifacts,
     }
-    checksum_path, provenance_path = _release_manifest_paths(
-        release_dir, metadata["target"]
-    )
     # Validate the entire old manifest while holding the publication lock,
     # before staging either manifest. A stale digest for an archive being
     # replaced is expected; malformed or ambiguous existing records are not.
-    checksum_entries = _read_release_checksums(checksum_path)
-    checksum_entries.update({item["name"]: item["sha256"] for item in artifacts})
+    new_entries = {item["name"]: item["sha256"] for item in artifacts}
+    replaced_names = {os.path.normcase(name) for name in new_entries}
+    checksum_entries = {
+        name: digest
+        for name, digest in _read_release_checksums(checksum_path).items()
+        if os.path.normcase(name) not in replaced_names
+    }
+    checksum_entries.update(new_entries)
+    if metadata_path.read_bytes() != metadata_snapshot:
+        raise RuntimeError(f"Package metadata changed during release publication: {metadata_path}")
     write_text_atomically(
         provenance_path,
         json.dumps(provenance, sort_keys=True, indent=2) + "\n",
@@ -1212,13 +1223,14 @@ def _read_release_checksums(path: Path) -> dict[str, str]:
             if record is None:
                 raise RuntimeError(f"Invalid release checksum record at {path}:{lineno}")
             digest, name = record.groups()
-            if name in entries:
+            key = os.path.normcase(name)
+            if key in line_numbers:
                 raise RuntimeError(
                     f"Duplicate release checksum name {name!r} at {path}:{lineno} "
-                    f"(first recorded at line {line_numbers[name]})"
+                    f"(first recorded at line {line_numbers[key]})"
                 )
             entries[name] = digest.lower()
-            line_numbers[name] = lineno
+            line_numbers[key] = lineno
     return entries
 
 

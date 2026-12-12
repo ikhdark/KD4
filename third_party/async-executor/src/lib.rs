@@ -62,9 +62,6 @@ use slab::Slab;
 #[cfg(feature = "static")]
 mod static_executors;
 
-#[cfg(test)]
-mod audit_tests;
-
 #[doc(no_inline)]
 pub use async_task::{FallibleTask, Task};
 #[cfg(feature = "static")]

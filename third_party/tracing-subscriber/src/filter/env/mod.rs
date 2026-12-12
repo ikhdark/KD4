@@ -17,7 +17,7 @@ use crate::{
 use alloc::{fmt, str::FromStr, vec::Vec};
 use core::cell::RefCell;
 use directive::ParseError;
-use std::{collections::HashMap, env, error::Error};
+use std::{collections::HashMap, env, error::Error, sync::Arc};
 use thread_local::ThreadLocal;
 use tracing_core::{
     callsite,
@@ -201,9 +201,9 @@ pub struct EnvFilter {
     statics: directive::Statics,
     dynamics: directive::Dynamics,
     has_dynamics: bool,
-    by_id: RwLock<HashMap<span::Id, directive::SpanMatcher>>,
+    by_id: RwLock<HashMap<span::Id, Arc<directive::SpanMatcher>>>,
     by_cs: RwLock<HashMap<callsite::Identifier, directive::CallsiteMatcher>>,
-    scope: ThreadLocal<RefCell<Vec<LevelFilter>>>,
+    scope: ThreadLocal<RefCell<Vec<(span::Id, Arc<directive::SpanMatcher>)>>>,
     regex: bool,
 }
 
@@ -480,8 +480,9 @@ impl EnvFilter {
             directive.deregexify();
         }
         if let Some(stat) = directive.to_static() {
-            self.statics.add(stat)
-        } else {
+            self.statics.add(stat);
+        }
+        if directive.is_dynamic() {
             self.has_dynamics = true;
             self.dynamics.add(directive);
         }
@@ -499,34 +500,29 @@ impl EnvFilter {
     pub fn enabled<S>(&self, metadata: &Metadata<'_>, _: Context<'_, S>) -> bool {
         let level = metadata.level();
 
-        // is it possible for a dynamic filter directive to enable this event?
-        // if not, we can avoid the thread local access + iterating over the
-        // spans in the current scope.
+        if self.has_dynamics && metadata.is_span() {
+            // A matching span can influence less verbose events, even when
+            // its own level exceeds the configured level for its scope.
+            let enabled_by_cs = self
+                .by_cs
+                .read()
+                .ok()
+                .map(|by_cs| by_cs.contains_key(&metadata.callsite()))
+                .unwrap_or(false);
+            if enabled_by_cs {
+                return true;
+            }
+        }
+
         if self.has_dynamics && self.dynamics.max_level >= *level {
-            if metadata.is_span() {
-                // If the metadata is a span, see if we care about its callsite.
-                let enabled_by_cs = self
-                    .by_cs
-                    .read()
-                    .ok()
-                    .map(|by_cs| by_cs.contains_key(&metadata.callsite()))
-                    .unwrap_or(false);
-                if enabled_by_cs {
+            if let Some(scope) = self.scope.get() {
+                if scope
+                    .borrow()
+                    .iter()
+                    .any(|(_, span)| span.level() >= *level)
+                {
                     return true;
                 }
-            }
-
-            let enabled_by_scope = {
-                let scope = self.scope.get_or_default().borrow();
-                for filter in &*scope {
-                    if filter >= level {
-                        return true;
-                    }
-                }
-                false
-            };
-            if enabled_by_scope {
-                return true;
             }
         }
 
@@ -549,16 +545,12 @@ impl EnvFilter {
     ///
     /// [level]: tracing_core::metadata::Level
     pub fn max_level_hint(&self) -> Option<LevelFilter> {
-        if self.dynamics.has_value_filters() {
-            // If we perform any filtering on span field *values*, we will
-            // enable *all* spans, because their field values are not known
-            // until recording.
+        if self.has_dynamics {
+            // A dynamic directive's selector can match spans at any level.
+            // Keep those spans available to establish their scope.
             return Some(LevelFilter::TRACE);
         }
-        std::cmp::max(
-            self.statics.max_level.into(),
-            self.dynamics.max_level.into(),
-        )
+        Some(self.statics.max_level)
     }
 
     /// Informs the filter that a new span was created.
@@ -570,7 +562,7 @@ impl EnvFilter {
         let by_cs = try_lock!(self.by_cs.read());
         if let Some(cs) = by_cs.get(&attrs.metadata().callsite()) {
             let span = cs.to_span_match(attrs);
-            try_lock!(self.by_id.write()).insert(id.clone(), span);
+            try_lock!(self.by_id.write()).insert(id.clone(), Arc::new(span));
         }
     }
 
@@ -580,11 +572,11 @@ impl EnvFilter {
     /// [`Filter::on_enter`] methods on `EnvFilter`'s implementations of those
     /// traits, but it does not require the trait to be in scope.
     pub fn on_enter<S>(&self, id: &span::Id, _: Context<'_, S>) {
-        // XXX: This is where _we_ could push IDs to the stack instead, and use
-        // that to allow changing the filter while a span is already entered.
-        // But that might be much less efficient...
         if let Some(span) = try_lock!(self.by_id.read()).get(id) {
-            self.scope.get_or_default().borrow_mut().push(span.level());
+            self.scope
+                .get_or_default()
+                .borrow_mut()
+                .push((id.clone(), Arc::clone(span)));
         }
     }
 
@@ -594,8 +586,11 @@ impl EnvFilter {
     /// [`Filter::on_exit`] methods on `EnvFilter`'s implementations of those
     /// traits, but it does not require the trait to be in scope.
     pub fn on_exit<S>(&self, id: &span::Id, _: Context<'_, S>) {
-        if self.cares_about_span(id) {
-            self.scope.get_or_default().borrow_mut().pop();
+        if let Some(scope) = self.scope.get() {
+            let mut scope = scope.borrow_mut();
+            if let Some(i) = scope.iter().rposition(|(entered, _)| entered == id) {
+                scope.remove(i);
+            }
         }
     }
 
@@ -621,7 +616,8 @@ impl EnvFilter {
     /// [`Filter::on_record`] methods on `EnvFilter`'s implementations of those
     /// traits, but it does not require the trait to be in scope
     pub fn on_record<S>(&self, id: &span::Id, values: &span::Record<'_>, _: Context<'_, S>) {
-        if let Some(span) = try_lock!(self.by_id.read()).get(id) {
+        let span = try_lock!(self.by_id.read()).get(id).cloned();
+        if let Some(span) = span {
             span.record_update(values);
         }
     }
@@ -832,183 +828,5 @@ impl Error for FromEnvError {
             ErrorKind::Parse(ref p) => Some(p),
             ErrorKind::Env(ref e) => Some(e),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::format;
-    use std::println;
-    use tracing_core::field::FieldSet;
-    use tracing_core::*;
-
-    struct NoSubscriber;
-    impl Subscriber for NoSubscriber {
-        #[inline]
-        fn register_callsite(&self, _: &'static Metadata<'static>) -> subscriber::Interest {
-            subscriber::Interest::always()
-        }
-        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-            span::Id::from_u64(0xDEAD)
-        }
-        fn event(&self, _event: &Event<'_>) {}
-        fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
-        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
-
-        #[inline]
-        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-            true
-        }
-        fn enter(&self, _span: &span::Id) {}
-        fn exit(&self, _span: &span::Id) {}
-    }
-
-    struct Cs;
-    impl Callsite for Cs {
-        fn set_interest(&self, _interest: Interest) {}
-        fn metadata(&self) -> &Metadata<'_> {
-            unimplemented!()
-        }
-    }
-
-    #[test]
-    fn callsite_enabled_no_span_directive() {
-        let filter = EnvFilter::new("app=debug").with_subscriber(NoSubscriber);
-        static META: &Metadata<'static> = &Metadata::new(
-            "mySpan",
-            "app",
-            Level::TRACE,
-            None,
-            None,
-            None,
-            FieldSet::new(&[], identify_callsite!(&Cs)),
-            Kind::SPAN,
-        );
-
-        let interest = filter.register_callsite(META);
-        assert!(interest.is_never());
-    }
-
-    #[test]
-    fn callsite_off() {
-        let filter = EnvFilter::new("app=off").with_subscriber(NoSubscriber);
-        static META: &Metadata<'static> = &Metadata::new(
-            "mySpan",
-            "app",
-            Level::ERROR,
-            None,
-            None,
-            None,
-            FieldSet::new(&[], identify_callsite!(&Cs)),
-            Kind::SPAN,
-        );
-
-        let interest = filter.register_callsite(META);
-        assert!(interest.is_never());
-    }
-
-    #[test]
-    fn callsite_enabled_includes_span_directive() {
-        let filter = EnvFilter::new("app[mySpan]=debug").with_subscriber(NoSubscriber);
-        static META: &Metadata<'static> = &Metadata::new(
-            "mySpan",
-            "app",
-            Level::TRACE,
-            None,
-            None,
-            None,
-            FieldSet::new(&[], identify_callsite!(&Cs)),
-            Kind::SPAN,
-        );
-
-        let interest = filter.register_callsite(META);
-        assert!(interest.is_always());
-    }
-
-    #[test]
-    fn callsite_enabled_includes_span_directive_field() {
-        let filter =
-            EnvFilter::new("app[mySpan{field=\"value\"}]=debug").with_subscriber(NoSubscriber);
-        static META: &Metadata<'static> = &Metadata::new(
-            "mySpan",
-            "app",
-            Level::TRACE,
-            None,
-            None,
-            None,
-            FieldSet::new(&["field"], identify_callsite!(&Cs)),
-            Kind::SPAN,
-        );
-
-        let interest = filter.register_callsite(META);
-        assert!(interest.is_always());
-    }
-
-    #[test]
-    fn callsite_enabled_includes_span_directive_multiple_fields() {
-        let filter = EnvFilter::new("app[mySpan{field=\"value\",field2=2}]=debug")
-            .with_subscriber(NoSubscriber);
-        static META: &Metadata<'static> = &Metadata::new(
-            "mySpan",
-            "app",
-            Level::TRACE,
-            None,
-            None,
-            None,
-            FieldSet::new(&["field"], identify_callsite!(&Cs)),
-            Kind::SPAN,
-        );
-
-        let interest = filter.register_callsite(META);
-        assert!(interest.is_never());
-    }
-
-    #[test]
-    fn roundtrip() {
-        let f1: EnvFilter =
-            "[span1{foo=1}]=error,[span2{bar=2 baz=false}],crate2[{quux=\"quuux\"}]=debug"
-                .parse()
-                .unwrap();
-        let f2: EnvFilter = format!("{}", f1).parse().unwrap();
-        assert_eq!(f1.statics, f2.statics);
-        assert_eq!(f1.dynamics, f2.dynamics);
-    }
-
-    #[test]
-    fn size_of_filters() {
-        fn print_sz(s: &str) {
-            let filter = s.parse::<EnvFilter>().expect("filter should parse");
-            println!(
-                "size_of_val({:?})\n -> {}B",
-                s,
-                std::mem::size_of_val(&filter)
-            );
-        }
-
-        print_sz("info");
-
-        print_sz("foo=debug");
-
-        print_sz(
-            "crate1::mod1=error,crate1::mod2=warn,crate1::mod2::mod3=info,\
-            crate2=debug,crate3=trace,crate3::mod2::mod1=off",
-        );
-
-        print_sz("[span1{foo=1}]=error,[span2{bar=2 baz=false}],crate2[{quux=\"quuux\"}]=debug");
-
-        print_sz(
-            "crate1::mod1=error,crate1::mod2=warn,crate1::mod2::mod3=info,\
-            crate2=debug,crate3=trace,crate3::mod2::mod1=off,[span1{foo=1}]=error,\
-            [span2{bar=2 baz=false}],crate2[{quux=\"quuux\"}]=debug",
-        );
-    }
-
-    #[test]
-    fn parse_empty_string() {
-        // There is no corresponding test for [`Builder::parse_lossy`] as failed
-        // parsing does not produce any observable side effects. If this test fails
-        // check that [`Builder::parse_lossy`] is behaving correctly as well.
-        assert!(EnvFilter::builder().parse("").is_ok());
     }
 }

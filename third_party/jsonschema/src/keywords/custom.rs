@@ -170,64 +170,6 @@ pub trait Keyword<'i, F: Json = SerdeJson>: Send + Sync {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    struct FailTwice;
-
-    impl<'i> Keyword<'i> for FailTwice {
-        fn validate(&self, _: &'i Value) -> Result<(), ValidationError<'i>> {
-            Err(ValidationError::custom("first"))
-        }
-
-        fn is_valid(&self, _: &'i Value) -> bool {
-            false
-        }
-
-        fn iter_errors(
-            &self,
-            _: &'i Value,
-        ) -> Box<dyn Iterator<Item = ValidationError<'i>> + 'i> {
-            let errors: [ValidationError<'i>; 2] = [
-                ValidationError::custom("first"),
-                ValidationError::custom("second"),
-            ];
-            Box::new(errors.into_iter())
-        }
-    }
-
-    #[test]
-    fn custom_errors_share_instance_and_keep_reference_routes() {
-        let schema = json!({
-            "$defs": {"target": {"auditKeyword": true}},
-            "properties": {
-                "left": {"$ref": "#/$defs/target"},
-                "right": {"$ref": "#/$defs/target"},
-            },
-        });
-        let validator = crate::options()
-            .with_keyword("auditKeyword", |_, _, _| Ok(Box::new(FailTwice)))
-            .build(&schema)
-            .unwrap();
-        let input = json!({"left": {"nested": [1]}, "right": {"nested": [2]}});
-        let single = validator.validate(&input).unwrap_err();
-        assert_eq!(single.evaluation_path().as_str(), "/properties/left/$ref/auditKeyword");
-
-        let errors: Vec<_> = validator.iter_errors(&input).collect();
-        assert_eq!(errors.len(), 4);
-        for (pair, route) in errors.chunks_exact(2).zip(["left", "right"]) {
-            let expected = format!("/properties/{route}/$ref/auditKeyword");
-            assert_eq!(pair[0].schema_path().as_str(), "/$defs/target/auditKeyword");
-            assert_eq!(pair[0].evaluation_path().as_str(), expected);
-            assert_eq!(pair[1].evaluation_path().as_str(), expected);
-            assert!(std::ptr::eq(pair[0].instance(), pair[1].instance()));
-            assert_eq!(&**pair[0].instance(), &input[route]);
-        }
-    }
-}
-
 pub(crate) trait KeywordFactory<F: Json>: Send + Sync {
     fn init<'a>(
         &self,

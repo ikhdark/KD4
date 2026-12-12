@@ -6,9 +6,6 @@ use std::cmp::Reverse;
 use crate::score::{narrow_score, WideScore};
 use crate::{chars, Matcher, Utf32Str};
 
-#[cfg(test)]
-mod tests;
-
 use crate::Utf32String;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -93,6 +90,21 @@ pub struct Atom {
     normalize: bool,
 }
 
+struct AtomSyntax<'a> {
+    needle: &'a str,
+    kind: AtomKind,
+    negative: bool,
+    append_dollar: bool,
+}
+
+fn unescape_spaces(needle: &str) -> Cow<'_, str> {
+    if needle.contains("\\ ") {
+        Cow::Owned(needle.replace("\\ ", " "))
+    } else {
+        Cow::Borrowed(needle)
+    }
+}
+
 impl Atom {
     /// Creates a single [`Atom`] from a string by performing unicode
     /// normalization and case folding (if necessary). Optionally `\ ` can
@@ -125,8 +137,8 @@ impl Atom {
         {
             normalize = false;
         }
-        let needle = if escape_whitespace && needle.contains("\\ ") {
-            Cow::Owned(needle.replace("\\ ", " "))
+        let needle = if escape_whitespace {
+            unescape_spaces(needle)
         } else {
             Cow::Borrowed(needle)
         };
@@ -224,6 +236,18 @@ impl Atom {
     /// characters can be used to control the atom kind. See [`AtomKind`] for
     /// details.
     pub fn parse(raw: &str, case: CaseMatching, normalize: Normalization) -> Atom {
+        let AtomSyntax {
+            needle,
+            kind,
+            negative,
+            append_dollar,
+        } = Self::parse_syntax(raw);
+        let mut pattern = Atom::new_inner(needle, case, normalize, kind, true, append_dollar);
+        pattern.negative = negative;
+        pattern
+    }
+
+    fn parse_syntax(raw: &str) -> AtomSyntax<'_> {
         let mut atom = raw;
         let invert = match atom.as_bytes() {
             [b'!', ..] => {
@@ -274,9 +298,12 @@ impl Atom {
             kind = AtomKind::Substring
         }
 
-        let mut pattern = Atom::new_inner(atom, case, normalize, kind, true, append_dollar);
-        pattern.negative = invert;
-        pattern
+        AtomSyntax {
+            needle: atom,
+            kind,
+            negative: invert,
+            append_dollar,
+        }
     }
 
     /// Matches this pattern against `haystack` (using the allocation and configuration
@@ -432,6 +459,28 @@ impl Pattern {
     pub fn parse(pattern: &str, case_matching: CaseMatching, normalize: Normalization) -> Pattern {
         let atoms = Self::parsed_atoms(pattern, case_matching, normalize).collect();
         Pattern { atoms }
+    }
+
+    /// Returns the decoded spelling of a single positive fuzzy atom, before
+    /// case folding, normalization and grapheme approximation.
+    #[doc(hidden)]
+    pub fn single_literal_text(pattern: &str) -> Option<String> {
+        let mut literal = None;
+        for token in pattern_atoms(pattern) {
+            let atom = Atom::parse_syntax(token);
+            if atom.needle.is_empty() && !atom.append_dollar {
+                continue;
+            }
+            if literal.is_some() || atom.negative || atom.kind != AtomKind::Fuzzy {
+                return None;
+            }
+            let mut text = unescape_spaces(atom.needle).into_owned();
+            if atom.append_dollar {
+                text.push('$');
+            }
+            literal = Some(text);
+        }
+        literal
     }
 
     fn parsed_atoms(

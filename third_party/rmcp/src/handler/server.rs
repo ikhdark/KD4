@@ -168,16 +168,24 @@ pub(crate) fn validate_request_meta<S: Service<RoleServer>>(
     Ok(requires_request_metadata)
 }
 
-/// SEP-2663: a client that did not declare the tasks capability cannot parse
-/// a task handle, so a handler that returns one anyway is refused.
-pub(crate) fn reject_undeclared_task(
+/// SEP-2663: a task handle is usable only when the client can parse it
+/// and the server implements the `tasks/*` methods.
+pub(crate) fn validate_tool_task_response(
     response: &CallToolResponse,
     client_declared_tasks: bool,
+    server_supports_tasks: impl FnOnce() -> bool,
 ) -> Result<(), McpError> {
-    if matches!(response, CallToolResponse::Task(_)) && !client_declared_tasks {
-        return Err(McpError::missing_required_client_capability(
-            ClientCapabilities::builder().enable_tasks().build(),
-        ));
+    if matches!(response, CallToolResponse::Task(_)) {
+        if !client_declared_tasks {
+            return Err(McpError::missing_required_client_capability(
+                ClientCapabilities::builder().enable_tasks().build(),
+            ));
+        }
+        if !server_supports_tasks() {
+            return Err(invalid_handler_result(
+                "a task handle requires the server to advertise the tasks capability",
+            ));
+        }
     }
     Ok(())
 }
@@ -303,7 +311,9 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                     .client_capabilities()
                     .is_some_and(|caps| caps.supports_tasks());
                 let response = self.call_tool(request.params, context).await?;
-                reject_undeclared_task(&response, client_declared_tasks)?;
+                validate_tool_task_response(&response, client_declared_tasks, || {
+                    ServerHandler::get_info(self).capabilities.supports_tasks()
+                })?;
                 Ok(ServerResult::from(response))
             }
             ClientRequest::ListToolsRequest(request) => self
@@ -613,6 +623,13 @@ macro_rules! server_handler_methods {
             ))
         }
         /// Handle a `tools/call` request from a client.
+        ///
+        /// Decide whether to spawn a task before starting work. A task needs
+        /// both the server's Tasks capability and the requesting client's
+        /// Tasks capability (see [`RequestContext::client_capabilities`]).
+        /// Reject unsupported asynchronous execution or use a complete
+        /// response instead. The returned response is checked again after the
+        /// handler runs, too late to prevent side effects.
         ///
         /// # Choosing a return value
         ///

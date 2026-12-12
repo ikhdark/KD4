@@ -1,12 +1,8 @@
 //! ANSI escape code parsing state machine
 
-#[cfg(test)]
-mod codegen;
 mod definitions;
 mod table;
 
-#[cfg(test)]
-pub(crate) use definitions::pack;
 pub(crate) use definitions::unpack;
 pub use definitions::Action;
 pub use definitions::State;

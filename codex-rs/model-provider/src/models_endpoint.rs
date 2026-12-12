@@ -29,7 +29,8 @@ use codex_response_debug_context::extract_response_debug_context;
 use codex_response_debug_context::telemetry_transport_error_message;
 use http::HeaderMap;
 use http::header::IF_NONE_MATCH;
-use tokio::time::timeout;
+use tokio::time::Instant;
+use tokio::time::timeout_at;
 
 use crate::auth::resolve_unscoped_provider_auth;
 
@@ -130,13 +131,14 @@ impl OpenAiModelsEndpoint {
             auth_header_name: auth_telemetry.name,
             auth_env: self.auth_env(),
         });
-        timeout(MODELS_NETWORK_TIMEOUT, async {
+        let deadline = Instant::now() + MODELS_NETWORK_TIMEOUT;
+        timeout_at(deadline, async {
             let transport = self
                 .transport_for(http_client_factory);
             let client = ModelsClient::new(transport, api_provider, api_auth)
                 .with_telemetry(Some(request_telemetry));
             client
-                .list_models_conditional(request_url, headers)
+                .list_models_conditional_until(request_url, headers, Some(deadline))
                 .await
                 .map_err(map_api_error)
                 .and_then(|result| match result {

@@ -14,7 +14,8 @@ edition = "2024"
 rust-version = "1.88"
 name = "rmcp"
 version = "3.12.1"
-build = "build.rs"
+# The upstream build script only changes the enclosing repository's Git hooks.
+build = false
 exclude = ["tests/test_package_license.rs"]
 autolib = false
 autobins = false
@@ -197,6 +198,7 @@ which-command = [
 ]
 
 [lib]
+doctest = false
 name = "rmcp"
 path = "src/lib.rs"
 

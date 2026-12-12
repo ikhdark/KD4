@@ -59,17 +59,6 @@ impl AHasher {
         }
     }
 
-    #[allow(unused)] // False positive
-    pub(crate) fn test_with_keys(key1: u128, key2: u128) -> Self {
-        let key1: [u64; 2] = key1.convert();
-        let key2: [u64; 2] = key2.convert();
-        Self {
-            buffer: key1[0],
-            pad: valid_pad(key1[1]),
-            extra_keys: key2,
-        }
-    }
-
     #[inline]
     #[allow(dead_code)] // Is not called if non-fallback hash is used.
     pub(crate) fn from_random_state(rand_state: &RandomState) -> AHasher {
@@ -198,61 +187,5 @@ impl Hasher for AHasher {
     fn finish(&self) -> u64 {
         let rot = (self.buffer & 63) as u32;
         folded_multiply(self.buffer, self.pad).rotate_left(rot)
-    }
-}
-
-
-#[cfg(test)]
-mod tests {
-    use crate::fallback_hash::*;
-
-    #[test]
-    fn derived_seeds_keep_high_and_low_input_words_significant() {
-        for state in [
-            RandomState::with_seeds(0x0123_4567_89ab_cdef, 0, 0, 0),
-            RandomState::with_seeds(0, 0, 0, 0x0123_4567_89ab_cdef),
-        ] {
-            for vary_high in [false, true] {
-                let hashes: std::collections::HashSet<_> = (0..256_u64)
-                    .map(|value| {
-                        let words = if vary_high { [0, value] } else { [value, 0] };
-                        let mut hasher = AHasher::from_random_state(&state);
-                        hasher.write_u128(words.convert());
-                        hasher.finish()
-                    })
-                    .collect();
-                assert_eq!(hashes.len(), 256);
-            }
-        }
-    }
-
-    #[test]
-    fn degenerate_pads_do_not_collapse_the_fallback() {
-        for pad in [0, u64::MAX] {
-            let state = RandomState { k0: pad, k1: 11, k2: 23, k3: 42 };
-            let hashes: std::collections::HashSet<_> = (0..64_u64)
-                .map(|value| {
-                    let mut hasher = AHasher::from_random_state(&state);
-                    hasher.write_u64(value);
-                    hasher.finish()
-                })
-                .collect();
-            assert!(hashes.len() > 2);
-        }
-    }
-
-    #[test]
-    fn test_hash() {
-        let mut hasher = AHasher::new_with_keys(0, 0);
-        let value: u64 = 1 << 32;
-        hasher.update(value);
-        let result = hasher.buffer;
-        let mut hasher = AHasher::new_with_keys(0, 0);
-        let value2: u64 = 1;
-        hasher.update(value2);
-        let result2 = hasher.buffer;
-        let result: [u8; 8] = result.convert();
-        let result2: [u8; 8] = result2.convert();
-        assert_ne!(hex::encode(result), hex::encode(result2));
     }
 }

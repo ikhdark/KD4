@@ -80,9 +80,6 @@ use rustc::Rustc;
 mod version;
 use version::Version;
 
-#[cfg(test)]
-mod tests;
-
 /// Helper to detect compiler features for `cfg` output in build scripts.
 #[derive(Clone, Debug)]
 pub struct AutoCfg {

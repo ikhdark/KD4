@@ -179,6 +179,10 @@ pub struct ModelUpgrade {
     pub model_link: Option<String>,
     pub upgrade_copy: Option<String>,
     pub migration_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_retirement")]
+    #[schemars(with = "Option<String>")]
+    #[ts(type = "string", optional)]
+    pub retirement_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
@@ -193,6 +197,25 @@ pub struct ModelServiceTier {
     pub description: String,
 }
 
+/// Provider preferences are advisory; they do not enable tools or grant access.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelAgentVersion {
+    Disabled,
+    V1,
+    V2,
+    V3,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
+pub struct ModelAccessPrograms {
+    pub cyber: Vec<String>,
+    #[serde(default)]
+    pub daybreak_availability: Option<String>,
+}
+
 /// Metadata describing a Codex-supported model.
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
 pub struct ModelPreset {
@@ -202,6 +225,12 @@ pub struct ModelPreset {
     pub model: String,
     /// Display name shown in UIs.
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_specialty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_agent_version: Option<ModelAgentVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_access_programs: Option<ModelAccessPrograms>,
     /// Short human description shown in UIs.
     pub description: String,
     /// Reasoning effort applied when none is explicitly chosen.
@@ -316,10 +345,19 @@ fn invalid_catalog_identifier(id: &str) -> bool {
 pub struct ModelInfo {
     pub slug: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_specialty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_agent_version: Option<ModelAgentVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_access_programs: Option<ModelAccessPrograms>,
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_reasoning_level: Option<ReasoningEffort>,
     pub supported_reasoning_levels: Vec<ReasoningEffortPreset>,
+    /// Provider-selected inference effort for Ultra, if supported by this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_agent_reasoning_effort: Option<ReasoningEffort>,
     pub visibility: ModelVisibility,
     pub priority: i32,
     #[serde(default)]
@@ -628,6 +666,18 @@ impl ModelInstructionsVariables {
 pub struct ModelInfoUpgrade {
     pub model: String,
     pub migration_markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_retirement")]
+    #[schemars(with = "Option<String>")]
+    #[ts(type = "string", optional)]
+    pub retirement_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+// Retirement is advisory. A malformed date must not invalidate the entire catalog.
+fn optional_retirement<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().and_then(|date| date.parse().ok()))
 }
 
 impl From<&ModelUpgrade> for ModelInfoUpgrade {
@@ -635,6 +685,7 @@ impl From<&ModelUpgrade> for ModelInfoUpgrade {
         ModelInfoUpgrade {
             model: upgrade.id.clone(),
             migration_markdown: upgrade.migration_markdown.clone().unwrap_or_default(),
+            retirement_at: upgrade.retirement_at,
         }
     }
 }
@@ -656,11 +707,15 @@ impl From<ModelInfo> for ModelPreset {
             model_link: None,
             upgrade_copy: None,
             migration_markdown: Some(upgrade.migration_markdown),
+            retirement_at: upgrade.retirement_at,
         });
         ModelPreset {
             id: info.slug.clone(),
             model: info.slug,
             display_name: info.display_name,
+            model_specialty: info.model_specialty,
+            multi_agent_version: info.multi_agent_version,
+            available_access_programs: info.available_access_programs,
             description: info.description.unwrap_or_default(),
             default_reasoning_effort: info
                 .default_reasoning_level
@@ -686,6 +741,9 @@ impl From<&ModelInfo> for ModelPreset {
             id: info.slug.clone(),
             model: info.slug.clone(),
             display_name: info.display_name.clone(),
+            model_specialty: info.model_specialty.clone(),
+            multi_agent_version: info.multi_agent_version,
+            available_access_programs: info.available_access_programs.clone(),
             description: info.description.clone().unwrap_or_default(),
             default_reasoning_effort: info
                 .default_reasoning_level
@@ -703,6 +761,7 @@ impl From<&ModelInfo> for ModelPreset {
                 model_link: None,
                 upgrade_copy: None,
                 migration_markdown: Some(upgrade.migration_markdown.clone()),
+                retirement_at: upgrade.retirement_at,
             }),
             show_in_picker: info.visibility == ModelVisibility::List,
             availability_nux: info.availability_nux.clone(),

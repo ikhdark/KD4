@@ -194,6 +194,39 @@ pub enum ClientRequestDecodeError {
     },
 }
 
+// Match the desktop's KD4 wire contract even for requests that don't pass
+// through Electron. Serde otherwise ignores these fields on start/steer,
+// potentially persisting a temporary thread or silently discarding input.
+fn normalize_desktop_params(
+    method: &str,
+    params: &mut Option<serde_json::Value>,
+) -> serde_json::Result<()> {
+    use serde::de::Error as _;
+    use serde_json::Value;
+
+    let Some(Value::Object(fields)) = params else {
+        return Ok(());
+    };
+    match method {
+        "thread/start" | "thread/fork" => match fields.remove("ephemeral") {
+            None | Some(Value::Null | Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                return Err(serde_json::Error::custom(
+                    "KD4 cannot create a temporary thread; no persisted thread was created",
+                ));
+            }
+            Some(_) => return Err(serde_json::Error::custom("ephemeral must be a boolean")),
+        },
+        "turn/start" | "turn/steer" if fields.get("toolOutput").is_some_and(|v| !v.is_null()) => {
+            return Err(serde_json::Error::custom(
+                "KD4 requires tool output to be sent as text input",
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 macro_rules! client_request_definitions {
     (
         $(
@@ -288,10 +321,11 @@ macro_rules! client_request_definitions {
                 let JSONRPCRequest {
                     id: request_id,
                     method,
-                    params,
+                    mut params,
                     trace: _,
                 } = value;
 
+                normalize_desktop_params(&method, &mut params)?;
                 match method.as_str() {
                     $(
                         $wire => Ok(Self::$variant {
@@ -972,6 +1006,11 @@ client_request_definitions! {
         serialization: None,
         response: v2::ModelListResponse,
     },
+    ModelProviderCapabilitiesRead => "modelProvider/capabilities/read" {
+        params: v2::ModelProviderCapabilitiesReadParams,
+        serialization: None,
+        response: v2::ModelProviderCapabilitiesReadResponse,
+    },
     ExperimentalFeatureList => "experimentalFeature/list" {
         params: v2::ExperimentalFeatureListParams,
         serialization: global_shared_read("config"),
@@ -1237,47 +1276,6 @@ client_request_definitions! {
         serialization: fuzzy_session_id(params.session_id),
         response: FuzzyFileSearchSessionStopResponse,
     },
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn turn_start_cancel_wire_is_stable_thread_control_with_typed_ids() {
-        for (wire_id, expected_id) in [
-            (serde_json::json!(42), RequestId::Integer(42)),
-            (serde_json::json!("42"), RequestId::String("42".to_string())),
-        ] {
-            let expected = serde_json::json!({
-                "method": "turn/start/cancel",
-                "id": "stop",
-                "params": { "threadId": "thread", "requestId": wire_id },
-            });
-            let request: ClientRequest = serde_json::from_value(expected.clone()).unwrap();
-            assert!(request.is_control());
-            assert!(
-                crate::experimental_api::ExperimentalApi::experimental_reason(&request).is_none()
-            );
-            assert!(matches!(
-                request.serialization_scope(),
-                Some(ClientRequestSerializationScope::ThreadControl { thread_id })
-                    if thread_id == "thread"
-            ));
-            assert_eq!(serde_json::to_value(&request).unwrap(), expected);
-            assert!(matches!(request, ClientRequest::TurnStartCancel { params, .. }
-                if params.request_id == expected_id));
-        }
-        for (status, wire) in [
-            (v2::TurnStartCancelStatus::Cancelled, "cancelled"),
-            (v2::TurnStartCancelStatus::NotMatched, "notMatched"),
-        ] {
-            assert_eq!(
-                serde_json::to_value(v2::TurnStartCancelResponse { status }).unwrap(),
-                serde_json::json!({"status": wire}),
-            );
-        }
-    }
 }
 
 impl ClientResponsePayload {

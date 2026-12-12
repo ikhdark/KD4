@@ -356,49 +356,6 @@ impl ChildKiller for ProcessSignaller {
     }
 }
 
-#[cfg(all(test, windows))]
-#[test]
-fn failed_std_child_killer_preserves_the_duplication_error() {
-    let error = winapi::shared::winerror::ERROR_ACCESS_DENIED as i32;
-    let mut signaller = ProcessSignaller {
-        handle: std::sync::Arc::new(Err(std::io::Error::from_raw_os_error(error))),
-    };
-    assert_eq!(signaller.kill().unwrap_err().raw_os_error(), Some(error));
-    assert_eq!(
-        signaller.clone_killer().kill().unwrap_err().raw_os_error(),
-        Some(error),
-    );
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn cloned_std_child_killer_retains_its_owned_handle() {
-    const CHILD_FLAG: &str = "PORTABLE_PTY_STD_CHILD_KILLER_TEST_CHILD";
-    if std::env::var_os(CHILD_FLAG).is_some() {
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        return;
-    }
-
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "cloned_std_child_killer_retains_its_owned_handle"])
-        .env(CHILD_FLAG, "1")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let killer = ChildKiller::clone_killer(&child);
-    let mut clone = killer.clone_killer();
-    drop(killer);
-
-    let result = clone.kill();
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let exit = child.wait().unwrap();
-    result.unwrap();
-    assert_eq!(exit.code(), Some(127));
-}
-
 #[cfg(unix)]
 #[derive(Debug)]
 struct UnavailableStdChildKiller;

@@ -69,8 +69,6 @@ pub(crate) struct ReverseWindows {
     // order by popping from this descending vector.
     winners: Vec<Match>,
     through: Option<usize>,
-    #[cfg(test)]
-    pub(crate) scanned: usize,
 }
 
 impl ReverseWindows {
@@ -112,10 +110,6 @@ impl ReverseWindows {
             let mut sid = matcher.start;
             if read_end == through {
                 matcher.record(&mut self.winners, sid, read_end);
-            }
-            #[cfg(test)]
-            {
-                self.scanned += read_end - from;
             }
             for at in (from..read_end).rev() {
                 sid = matcher.aut.next_state(

@@ -477,11 +477,15 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         .with_ansi(stderr_with_ansi)
         .with_writer(trace_writer)
         .with_filter(exec_stderr_env_filter());
-    let _ = tracing_subscriber::registry()
+    if let Err(error) = tracing_subscriber::registry()
         .with(fmt_layer)
         .with(otel_tracing_layer)
         .with(otel_logger_layer)
-        .try_init();
+        .try_init()
+        && error.subscriber_installed()
+    {
+        warn!(%error, "tracing is active without the log bridge");
+    }
 
     let exec_span = exec_root_span();
     if let Some(context) = traceparent_context_from_env() {

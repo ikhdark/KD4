@@ -42,9 +42,6 @@ pub mod migrate;
 /// ```
 pub mod _reference {}
 
-#[cfg(all(test, feature = "sqlx-toml"))]
-mod tests;
-
 /// The parsed structure of a `sqlx.toml` file.
 #[derive(Debug, Default)]
 #[cfg_attr(

@@ -952,11 +952,13 @@ impl AccountRequestProcessor {
                 } else {
                     project(&auth)
                 };                GetAuthStatusResponse {
+                    requires_openai_auth: None,
                     auth_method: reported_auth_method,
                     auth_token: token_opt,
                 }
             }
             None => GetAuthStatusResponse {
+                requires_openai_auth: None,
                 auth_method: None,
                 auth_token: None,
             },
@@ -990,6 +992,7 @@ impl AccountRequestProcessor {
         };
 
         self.finish_account_read(auth_epoch, GetAccountResponse {
+            requires_openai_auth: None,
             account,
             workspace_routing,
         })

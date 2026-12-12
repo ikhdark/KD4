@@ -8,6 +8,9 @@ license = "MPL-2.0"
 repository = "https://github.com/helix-editor/nucleo"
 readme = "README.md"
 
+[lib]
+doctest = false
+
 [dependencies]
 memchr = "2.5.0"
 unicode-segmentation = { version  = "1.10", optional = true }

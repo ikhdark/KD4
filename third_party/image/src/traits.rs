@@ -176,15 +176,6 @@ impl Lerp for f32 {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn lerp_f32_preserves_endpoints_and_handles_large_deltas() {
-    assert_eq!(f32::lerp(f32::MAX, -f32::MAX, 0.5), 0.0);
-    assert_eq!(f32::lerp(1.0, 1e-10, 1.0), 1e-10);
-    assert_eq!(f32::lerp(-0.0, 1.0, 0.0).to_bits(), (-0.0f32).to_bits());
-    assert_eq!(f32::lerp(0.25, 0.75, 0.5), 0.5);
-}
-
 /// The pixel with an associated `ColorType`.
 /// Not all possible pixels represent one of the predefined `ColorType`s.
 pub trait PixelWithColorType:

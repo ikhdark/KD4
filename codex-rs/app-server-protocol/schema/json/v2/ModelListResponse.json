@@ -1,6 +1,23 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "CyberAccessProgram": {
+      "enum": [
+        "standard",
+        "daybreakBlue",
+        "daybreakRed"
+      ],
+      "type": "string"
+    },
+    "DaybreakAvailability": {
+      "enum": [
+        "available",
+        "enrollmentRequired",
+        "unavailableForModel",
+        "default"
+      ],
+      "type": "string"
+    },
     "InputModality": {
       "description": "Canonical user-input modality tags advertised by a model.",
       "oneOf": [
@@ -40,6 +57,17 @@
             }
           ]
         },
+        "availableAccessPrograms": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModelAccessPrograms"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "defaultReasoningEffort": {
           "$ref": "#/definitions/ReasoningEffort"
         },
@@ -78,6 +106,24 @@
         },
         "model": {
           "type": "string"
+        },
+        "modelSpecialty": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "multiAgentVersion": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MultiAgentVersion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "serviceTiers": {
           "default": [],
@@ -122,6 +168,28 @@
         "isDefault",
         "model",
         "supportedReasoningEfforts"
+      ],
+      "type": "object"
+    },
+    "ModelAccessPrograms": {
+      "properties": {
+        "cyber": {
+          "items": {
+            "$ref": "#/definitions/CyberAccessProgram"
+          },
+          "type": "array"
+        },
+        "daybreakAvailability": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/DaybreakAvailability"
+            }
+          ],
+          "default": "default"
+        }
+      },
+      "required": [
+        "cyber"
       ],
       "type": "object"
     },
@@ -172,6 +240,17 @@
             "null"
           ]
         },
+        "retirementAt": {
+          "default": null,
+          "description": "Scheduled retirement time in Unix seconds.",
+          "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "upgradeCopy": {
           "type": [
             "string",
@@ -183,6 +262,14 @@
         "model"
       ],
       "type": "object"
+    },
+    "MultiAgentVersion": {
+      "enum": [
+        "disabled",
+        "v1",
+        "v2"
+      ],
+      "type": "string"
     },
     "ReasoningEffort": {
       "description": "A non-empty reasoning effort value advertised by the model.",

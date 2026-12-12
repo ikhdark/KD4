@@ -8,6 +8,7 @@ pub use crate::retry::paced_retry_deadline;
 pub use crate::retry::run_with_retry;
 pub use crate::retry::run_with_retry_non_idempotent;
 pub use crate::retry::run_with_retry_observed;
+pub use crate::retry::run_with_retry_observed_until;
 pub use crate::retry::run_with_retry_non_idempotent_observed;
 pub use crate::telemetry::RequestTelemetry;
 pub use crate::telemetry::RetryBudget;

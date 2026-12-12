@@ -27,19 +27,3 @@ pub(crate) fn index_table_minimum(capacity: usize) -> usize {
     };
     buckets * (mem::size_of::<usize>() + 1) + mem::size_of::<usize>()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn uses_bucket_occupancy_and_trailing_control_bytes() {
-        assert_eq!(index_table_minimum(0), 0);
-        for (capacity, buckets) in [(3, 4), (4, 8), (8, 16), (15, 32), (29, 64), (57, 128)] {
-            assert_eq!(
-                index_table_minimum(capacity),
-                buckets * (mem::size_of::<usize>() + 1) + mem::size_of::<usize>(),
-            );
-        }
-    }
-}

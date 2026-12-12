@@ -12,6 +12,7 @@ if __package__ in (None, ""):
 
 import argparse
 import codecs
+import ctypes
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextlib import ExitStack
@@ -604,14 +605,37 @@ def _process_path_key(path: str | Path) -> str:
     return str(Path(value).resolve()).replace("\\", "/").rstrip("/")
 
 
+def _process_command_tokens(command_line: str) -> list[str]:
+    if os.name != "nt":
+        try:
+            return [token.strip('"') for token in shlex.split(command_line, posix=False)]
+        except ValueError:
+            return []
+    if not command_line.strip():
+        return []
+    # CIM reports a native Windows command line. In particular, shlex splits
+    # --out-dir="C:\\path with spaces" in the middle of the value.
+    split = ctypes.WinDLL("shell32", winmode=0x800).CommandLineToArgvW
+    split.argtypes = (ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int))
+    split.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    count = ctypes.c_int()
+    argv = split(command_line, ctypes.byref(count))
+    if not argv:
+        return []
+    free = ctypes.WinDLL("kernel32", winmode=0x800).LocalFree
+    free.argtypes = (ctypes.c_void_p,)
+    free.restype = ctypes.c_void_p
+    try:
+        return argv[:count.value]
+    finally:
+        free(argv)
+
+
 def _classify_rust_process(process: RustProcess) -> RustProcessClassification:
     executable = process.name.lower().removesuffix(".exe")
     if executable not in RUST_PROCESS_CANDIDATE_NAMES:
         return RustProcessClassification(False, None)
-    try:
-        tokens = [token.strip('"') for token in shlex.split(process.command_line, posix=False)]
-    except ValueError:
-        tokens = []
+    tokens = _process_command_tokens(process.command_line)
     scripts = {"rust_build_status.py"}
     script = None
     if executable in {"python", "python3", "pythonw", "powershell", "pwsh"}:
@@ -1252,8 +1276,6 @@ def _cargo_profile_options(command: Sequence[str]) -> list[str]:
             value = next(tokens, (0, ""))[1] if token in {"--exec", "-x"} else token.split("=", 1)[1] if token.startswith("--exec=") else token[2:].removeprefix("=")
             embedded = shlex.split(value)
             profile = _cargo_profile_options(["cargo", *embedded]) or profile
-        elif token in {"--release", "-r"} or (subcommand != "watch" and cargo_short_release(token)):
-            profile = ["--profile", "release"]
         elif subcommand not in (None, "watch"):
             option = cargo_build_option(command, index, additional_options={"-P", "--cargo-profile"})
             if option is not None:
@@ -1261,6 +1283,10 @@ def _cargo_profile_options(command: Sequence[str]) -> list[str]:
                 consumed = index + width
                 if name == ("--cargo-profile" if nextest else "--profile"):
                     profile = ["--profile", value]
+            if token == "--release" or cargo_short_release(token):
+                profile = ["--profile", "release"]
+        elif token in {"--release", "-r"}:
+            profile = ["--profile", "release"]
         elif token in {"--profile", "-P", "--config", "--target", "--features", "-F", "-p", "--package", "--target-dir", "--manifest-path", "-C", "-Z", "--watch", "-w", "--shell", "-s", "--workdir", "--ignore", "-i", "--env", "-E", "--env-file", "--delay", "-d"}:
             value = next(tokens, (0, ""))[1]
             if token == "--profile":
@@ -4501,8 +4527,13 @@ def _newest_indexed_bundle(
 
 
 def _bundle_miss_status(decisions: Sequence[Mapping[str, object]], start: int = 0) -> str:
-    if any(row.get("gate") in ("bundle_index", "bundle_retention_lease")
-           and row.get("status") == "unavailable" for row in decisions[start:]):
+    recent = decisions[start:]
+    if any(row.get("gate") in ("compiled_source_closure", "command_selection")
+           for row in recent):
+        return "ineligible"
+    if any(row.get("gate") in ("compiler_identity", "build_context", "source_generation") or (
+        row.get("gate") in ("bundle_index", "bundle_retention_lease") and row.get("status") == "unavailable"
+    ) for row in recent):
         return "unavailable"
     return "miss"
 
@@ -4773,8 +4804,8 @@ class _CompiledInputsChanged(RuntimeError):
         super().__init__(f"compiled inputs changed during the build: {_path_preview(paths)}")
 
 
-def _path_preview(paths: Sequence[str], limit: int = 6) -> str:
-    more = len(paths) - limit
+def _path_preview(paths: Sequence[str], limit: int = 6, *, total: int | None = None) -> str:
+    more = (len(paths) if total is None else total) - limit
     return ", ".join(paths[:limit]) + (f" (+{more} more)" if more > 0 else "")
 
 
@@ -4888,12 +4919,6 @@ def _rebuild_for_changed_inputs(run: Callable[..., int]) -> Callable[..., int]:
                 return run(**options, source_rebuilds=tuple(rebuilds), task_started=task_started)
             except _CompiledInputsChanged as drift:
                 rebuilds.append(drift.attempt)
-                print(
-                    f"Build advisory: {len(drift.paths)} compiled input(s) changed during the build "
-                    f"({_path_preview(drift.paths)}); no bundle was frozen from it. Building again from "
-                    f"the current source (rebuild {len(rebuilds)} of {FROZEN_SOURCE_REBUILDS}).",
-                    file=sys.stderr,
-                )
     return wrapper
 
 
@@ -4909,6 +4934,8 @@ def find_reusable_bundle(
     """
     index = _cargo_launch_subcommand(command)
     if index is None or command[index] not in {"build", "b"}:
+        _reuse_decision(decisions, "command_selection", "ineligible",
+                        observed="frozen-binary reuse requires Cargo build")
         return None, 0
     if not search_roots:
         index_path = bundle_index_path()
@@ -4985,6 +5012,13 @@ def find_reusable_bundle(
         repo_root, selected_manifest=context.get("selectedManifest"),
     ).summary() != source.summary():
         _reuse_decision(decisions, "source_generation", "mismatch", candidate=repo_root)
+        return None, scanned
+    if newest is not None and (
+        cargo_build_context(repo_root, command, env) != context
+        or _rustc_identity(env, working_dir, command) != rustc
+    ):
+        _reuse_decision(decisions, "build_context", "mismatch", candidate=repo_root,
+                        observed="Cargo configuration or compiler changed during reuse lookup")
         return None, scanned
     return (newest[0] if newest is not None else None), scanned
 
@@ -5064,8 +5098,18 @@ def run_in_cargo_lane(
         # A rebuild continues the record this call already reserved.
         write_json_atomic(timing_path, record, exclusive=not source_rebuilds)
     try:
-        if source_rebuilds and freeze_bundle_dir is not None and freeze_bundle_dir.exists():
-            raise ValueError(f"--freeze-bundle must name a new directory: {freeze_bundle_dir}")
+        if source_rebuilds:
+            if freeze_bundle_dir is not None and freeze_bundle_dir.exists():
+                raise ValueError(f"--freeze-bundle must name a new directory: {freeze_bundle_dir}")
+            previous = source_rebuilds[-1]
+            count = previous["changedInputCount"]
+            preview = _path_preview(previous["changedInputs"], total=count)
+            print(
+                f"Build advisory: {count} compiled input(s) changed during the build "
+                f"({preview}); no bundle was frozen from it. Building again from "
+                f"the current source (rebuild {len(source_rebuilds)} of {FROZEN_SOURCE_REBUILDS}).",
+                file=sys.stderr,
+            )
         if not repo_root.is_dir():
             # The lane is named for this root; a mistyped root would silently
             # share one mislabeled lane between different sources.
@@ -5188,18 +5232,29 @@ def run_in_cargo_lane(
             # Comparison and mixed-build workflows consume this source/tool
             # attestation as part of --timing-json.
             selected_manifest = build_context.get("selectedManifest")
-            observed_source = source if source is not None else _source_manifest(
-                repo_root, selected_manifest=selected_manifest, for_relocation=True,
-            )
-            def selection_covered(capture: _SourceManifest, root: Path, selected: object) -> bool:
-                return (_captures_selected_manifest(root, selected, capture)
+            observed_source = source
+            source_observation_error = None
+            if observed_source is None:
+                try:
+                    observed_source = _source_manifest(
+                        repo_root, selected_manifest=selected_manifest, for_relocation=True,
+                    )
+                except (OSError, ValueError) as error:
+                    # Ordinary timing is observational; an uncapturable source
+                    # must not turn a build that Cargo can run into a refusal.
+                    source_observation_error = str(error)
+
+            def selection_covered(capture: _SourceManifest | None, root: Path, selected: object) -> bool:
+                return (capture is not None and _captures_selected_manifest(root, selected, capture)
                         and not any(marker in gap for gap in capture.gaps for marker in RELOCATION_GAP_MARKERS))
 
             timing_evidence = {
                 "schemaVersion": 1,
-                "sourceManifest": observed_source.summary(),
+                "sourceManifest": observed_source.summary() if observed_source is not None else None,
                 "selectedManifest": selected_manifest,
                 "selectedManifestCovered": selection_covered(observed_source, repo_root, selected_manifest),
+                "sourceComparisonScope": "selected_inventory",
+                **({"sourceObservationError": source_observation_error} if source_observation_error is not None else {}),
                 "buildContext": dict(build_context),
                 "rustc": rustc,
                 "runnerSources": {
@@ -5244,6 +5299,7 @@ def run_in_cargo_lane(
             ).summary() != source.summary():
                 _reuse_decision(reuse_decisions, "source_generation", "mismatch", candidate=repo_root)
                 raise RuntimeError("source changed while verifying the frozen bundle; no bundle was handed off")
+            require_current_reuse_context()
             bundle_dir, binaries = _reuse_bundle(reuse[0], reuse[1], freeze_bundle_dir)
             cache_reuse["frozenBinary"]["status"] = "hit"
             record.update(
@@ -5256,6 +5312,17 @@ def run_in_cargo_lane(
                 file=sys.stderr,
             )
             _report_bundle_receipt(bundle_dir)
+
+        def require_current_reuse_context() -> None:
+            current_context = cargo_build_context(repo_root, command, child_env)
+            if materialize_internal_file_links:
+                current_context["sourceMaterialization"] = "verified_relative_internal_file_links"
+            if (current_context != build_context
+                    or _rustc_identity(child_env, working_dir, command) != rustc):
+                reason = "Cargo configuration or compiler changed during reuse lookup"
+                _reuse_decision(reuse_decisions, "build_context", "mismatch", candidate=repo_root,
+                                observed=reason)
+                raise RuntimeError(f"{reason}; no bundle was handed off. Re-run to capture current inputs.")
 
         if freeze and source is not None and not rebuild and may_skip_execution and source_qualified and rustc is not None:
             cache_reuse["frozenBinary"]["status"] = "miss"
@@ -5338,20 +5405,17 @@ def run_in_cargo_lane(
                 reuse = _newest_indexed_bundle(queued_reuse_key, reuse_decisions)
                 cache_reuse["frozenBinary"]["status"] = _bundle_miss_status(reuse_decisions, lookup_start)
                 if reuse is not None:
-                    current_context = cargo_build_context(repo_root, command, child_env)
-                    if materialize_internal_file_links:
-                        current_context["sourceMaterialization"] = "verified_relative_internal_file_links"
-                    if (current_context == build_context
-                            and _rustc_identity(child_env, working_dir, command) == rustc):
-                        if resource_lease is not None:
-                            record["resources"].update(status="complete", outcome="released_without_launch")
-                            resource_lease.finish()
-                        cache_reuse["frozenBinary"]["queuedHandoff"] = "attempted"
+                    cache_reuse["frozenBinary"]["queuedHandoff"] = "not_attempted"
+                    if resource_lease is not None:
+                        record["resources"].update(status="complete", outcome="no_child_launched")
+                        resource_lease.finish()
+                    try:
                         handoff_reused_bundle(reuse)
-                        cache_reuse["frozenBinary"].update(hitAfterLaneAdmission=True, queuedHandoff="complete")
-                        return 0
-                    _reuse_decision(reuse_decisions, "build_context", "mismatch", candidate=repo_root,
-                                    observed="Cargo configuration or compiler changed during admission")
+                    except BaseException:
+                        cache_reuse["frozenBinary"]["queuedHandoff"] = "failed"
+                        raise
+                    cache_reuse["frozenBinary"].update(hitAfterLaneAdmission=True, queuedHandoff="complete")
+                    return 0
             if os.name == "nt":
                 if cargo_needs_native_output_preflight(command):
                     record["nativeOutputPathPreflight"] = {
@@ -5535,6 +5599,12 @@ def run_in_cargo_lane(
                             if isinstance(resource_exit, int):
                                 record["cargoExitCode"] = resource_exit
                         record["cargoMs"] = (time.perf_counter() - cargo_started) * 1000
+                        if (timing_evidence is not None and resource_lease is None
+                                and "policySource" in record.get("resources", {})):
+                            policy_source = record["resources"]["policySource"]
+                            timing_evidence["resourcePolicySource"] = policy_source
+                            if policy_source is not None:
+                                timing_evidence["runnerSources"][policy_source["path"]] = policy_source["sha256"]
                 link_artifacts: list[dict[str, object]] = []
                 artifact_evidence = {} if freeze or observe_units else None
                 failure = None
@@ -5773,8 +5843,12 @@ def run_in_cargo_lane(
                 retry = sys.exception()
                 if isinstance(retry, _CompiledInputsChanged):
                     retry.attempt.update(
+                        reason="compiled_inputs_changed",
                         totalMs=(time.perf_counter() - started) * 1000,
                         laneAdmissionMs=record.get("laneAdmissionMs"),
+                        laneWaitMs=record.get("laneWaitMs"),
+                        cargoExitCode=record["cargoExitCode"],
+                        resourceReceipt=record.get("resources", {}).get("receiptPath"),
                         retainedCargoMessages=record.get("retainedCargoMessages"),
                     )
                     if record.get("secondaryFailures"):
@@ -5800,10 +5874,12 @@ def run_in_cargo_lane(
                                 selected_manifest=selected, for_relocation=source is None,
                             )
                             timing_evidence["postBuildSelectedManifestCovered"] = selection_covered(after, root, selected)
-                            if selected != timing_evidence["selectedManifest"]:
-                                timing_evidence["sourceUnchanged"] = False
-                            elif timing_evidence["postBuildSelectedManifestCovered"]:
-                                timing_evidence["sourceUnchanged"] = after.summary() == timing_evidence["sourceManifest"]
+                            timing_evidence["postBuildSelectedManifest"] = selected
+                            if timing_evidence["postBuildSelectedManifestCovered"]:
+                                timing_evidence["sourceUnchanged"] = (
+                                    selected == timing_evidence["selectedManifest"]
+                                    and after.summary() == timing_evidence["sourceManifest"]
+                                )
                         except (OSError, ValueError) as error:
                             timing_evidence["sourceObservationError"] = str(error)
                         timing_evidence["captureMs"] += (time.perf_counter() - capture_started) * 1000
@@ -6758,7 +6834,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(bundle)
                     return 3
             if bundle is None:
-                if _bundle_miss_status(reuse_decisions) == "unavailable":
+                lookup_status = _bundle_miss_status(reuse_decisions)
+                if lookup_status == "ineligible":
+                    print("build command is ineligible for authenticated frozen-bundle reuse", file=sys.stderr)
+                elif lookup_status == "unavailable":
                     print(f"frozen-bundle lookup incomplete ({scanned} receipts scanned)", file=sys.stderr)
                 else:
                     print(f"no matching bundle ({scanned} receipts scanned)", file=sys.stderr)

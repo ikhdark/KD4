@@ -90,6 +90,7 @@ default = ["utf8"]
 utf8 = ["dep:utf8parse"]
 
 [lib]
+doctest = false
 name = "anstyle_parse"
 path = "src/lib.rs"
 

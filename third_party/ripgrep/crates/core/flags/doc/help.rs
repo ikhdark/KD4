@@ -24,13 +24,12 @@ macro_rules! write {
 pub(crate) fn generate_short() -> String {
     let mut cats: BTreeMap<Category, (Vec<String>, Vec<String>)> =
         BTreeMap::new();
-    let (mut maxcol1, mut maxcol2) = (0, 0);
+    let mut maxcol1 = 0;
     for flag in FLAGS.iter().copied() {
         let columns =
             cats.entry(flag.doc_category()).or_insert((vec![], vec![]));
         let (col1, col2) = generate_short_flag(flag);
         maxcol1 = maxcol1.max(col1.len());
-        maxcol2 = maxcol2.max(col2.len());
         columns.0.push(col1);
         columns.1.push(col2);
     }
@@ -38,7 +37,7 @@ pub(crate) fn generate_short() -> String {
         TEMPLATE_SHORT.replace("!!VERSION!!", &version::generate_digits());
     for (cat, (col1, col2)) in cats.iter() {
         let var = format!("!!{name}!!", name = cat.as_str());
-        let val = format_short_columns(col1, col2, maxcol1, maxcol2);
+        let val = format_short_columns(col1, col2, maxcol1);
         out = out.replace(&var, &val);
     }
     out
@@ -81,15 +80,8 @@ fn generate_short_flag(flag: &dyn Flag) -> (String, String) {
 
 /// Write two columns of documentation.
 ///
-/// `maxcol1` should be the maximum length (in bytes) of the first column,
-/// while `maxcol2` should be the maximum length (in bytes) of the second
-/// column.
-fn format_short_columns(
-    col1: &[String],
-    col2: &[String],
-    maxcol1: usize,
-    _maxcol2: usize,
-) -> String {
+/// `maxcol1` is the maximum length (in bytes) of the first column.
+fn format_short_columns(col1: &[String], col2: &[String], maxcol1: usize) -> String {
     assert_eq!(col1.len(), col2.len(), "columns must have equal length");
     const PAD: usize = 2;
     let mut out = String::new();

@@ -28,6 +28,7 @@ repository = "https://github.com/wezterm/wezterm"
 resolver = "2"
 
 [lib]
+doctest = false
 name = "portable_pty"
 path = "src/lib.rs"
 

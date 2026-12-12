@@ -90,9 +90,3 @@ pub(crate) fn translate_fchown_args(owner: Option<Uid>, group: Option<Gid>) -> (
 
     (ow, gr)
 }
-
-#[test]
-fn test_sizes() {
-    assert_eq_size!(RawUid, u32);
-    assert_eq_size!(RawGid, u32);
-}

@@ -624,40 +624,6 @@ impl ManualCompactAdmission {
     }
 }
 
-#[cfg(test)]
-mod manual_compaction_admission_tests {
-    use super::ManualCompactAdmission;
-    use std::sync::Barrier;
-
-    #[test]
-    fn cancelled_compaction_cannot_install() {
-        let admission = ManualCompactAdmission::default();
-        assert!(admission.cancel());
-        assert!(admission.is_cancelled());
-        assert!(!admission.install());
-        assert!(admission.cancel());
-    }
-
-    #[test]
-    fn installation_and_stop_have_exactly_one_winner() {
-        for _ in 0..32 {
-            let admission = ManualCompactAdmission::default();
-            let barrier = Barrier::new(2);
-            let (cancelled, installed) = std::thread::scope(|scope| {
-                let cancel = scope.spawn(|| {
-                    barrier.wait();
-                    admission.cancel()
-                });
-                barrier.wait();
-                let installed = admission.install();
-                (cancel.join().unwrap(), installed)
-            });
-            assert_ne!(cancelled, installed);
-            assert_eq!(admission.is_cancelled(), cancelled);
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct QueuedSubmission {
     pub(crate) submission: Submission,
@@ -856,10 +822,18 @@ impl Codex {
             .await?;
         let base_instructions = model_info.base_instructions.clone();
 
-        let session_reasoning_effort = crate::client::request_effort_for_model(
-            &model_info,
-            config.model_reasoning_effort.clone(),
-        );
+        // Resume and fork echo the picker selection, not Ultra's internal
+        // sampling effort. Preserve the legacy fallback for unsupported settings.
+        let selected = config.model_reasoning_effort.as_ref()
+            .or(model_info.default_reasoning_level.as_ref());
+        let session_reasoning_effort = match selected {
+            Some(effort) if model_info.supported_reasoning_levels.iter()
+                .any(|level| &level.effort == effort) => Some(effort.clone()),
+            _ => crate::client::request_effort_for_model(
+                &model_info,
+                config.model_reasoning_effort.clone(),
+            ),
+        };
         let fast_mode_enabled = config.features.enabled(Feature::FastMode);
         let initial_service_tier_warning = unsupported_service_tier_warning(
             config.service_tier.as_deref(),

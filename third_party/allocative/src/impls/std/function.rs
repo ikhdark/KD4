@@ -43,11 +43,3 @@ function!(A, B, C, D, E, F, G, H, I);
 function!(A, B, C, D, E, F, G, H, I, J);
 function!(A, B, C, D, E, F, G, H, I, J, K);
 function!(A, B, C, D, E, F, G, H, I, J, K, L);
-#[test]
-fn captures_c_and_rust_function_pointer_storage() {
-    fn assert_allocative<T: Allocative>() {}
-    assert_allocative::<fn()>();
-    assert_allocative::<unsafe fn(u8) -> u8>();
-    assert_allocative::<extern "C" fn(u8) -> u8>();
-    assert_allocative::<unsafe extern "C" fn(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)>();
-}

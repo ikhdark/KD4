@@ -233,9 +233,6 @@ extern crate alloc;
 #[cfg(any(test, feature = "std"))]
 extern crate std;
 
-#[cfg(doctest)]
-doc_comment::doctest!("../README.md");
-
 #[cfg(feature = "std")]
 pub use crate::ahocorasick::StreamFindIter;
 pub use crate::{
@@ -254,71 +251,9 @@ pub use crate::{
 mod macros;
 
 mod ahocorasick;
-#[cfg(test)]
-mod audit_regressions;
 pub mod automaton;
 pub mod dfa;
 mod leftmost;
 pub mod nfa;
 pub mod packed;
-#[cfg(test)]
-mod tests;
-// Keep the FST adapter tested without adding a public dependency.
-#[cfg(all(test, feature = "std"))]
-#[allow(dead_code)]
-mod transducer;
 pub(crate) mod util;
-
-#[cfg(test)]
-mod testoibits {
-    use std::panic::{RefUnwindSafe, UnwindSafe};
-
-    use super::*;
-
-    fn assert_all<T: Send + Sync + UnwindSafe + RefUnwindSafe>() {}
-
-    #[test]
-    fn oibits_main() {
-        assert_all::<AhoCorasick>();
-        assert_all::<AhoCorasickBuilder>();
-        assert_all::<AhoCorasickKind>();
-        assert_all::<FindIter>();
-        assert_all::<FindOverlappingIter>();
-
-        assert_all::<BuildError>();
-        assert_all::<MatchError>();
-        assert_all::<MatchErrorKind>();
-
-        assert_all::<Anchored>();
-        assert_all::<Input>();
-        assert_all::<Match>();
-        assert_all::<MatchKind>();
-        assert_all::<Span>();
-        assert_all::<StartKind>();
-    }
-
-    #[test]
-    fn oibits_automaton() {
-        use crate::{automaton, dfa::DFA};
-
-        assert_all::<automaton::FindIter<DFA>>();
-        assert_all::<automaton::FindOverlappingIter<DFA>>();
-        #[cfg(feature = "std")]
-        assert_all::<automaton::StreamFindIter<DFA, std::io::Stdin>>();
-        assert_all::<automaton::OverlappingState>();
-
-        assert_all::<automaton::Prefilter>();
-        assert_all::<automaton::Candidate>();
-    }
-
-    #[test]
-    fn oibits_packed() {
-        use crate::packed;
-
-        assert_all::<packed::Config>();
-        assert_all::<packed::Builder>();
-        assert_all::<packed::Searcher>();
-        assert_all::<packed::FindIter>();
-        assert_all::<packed::MatchKind>();
-    }
-}

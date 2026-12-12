@@ -324,6 +324,8 @@ impl WriteStdinHandler {
                 )))?;
             return Ok(boxed_tool_output(codex_tools::JsonToolOutput::with_success(result, Some(true))));
         }
+        let turn_handoff = matches!(source, ToolCallSource::CodeMode { .. })
+            .then(|| turn.tool_call_acceptance.process_handoff());
         if let Some(filter) = &args.event_filter {
             if !args.chars.is_empty() || args.terminate || args.close_stdin || args.wait_for_output.is_some()
                 || args.yield_time_ms.is_some() || args.max_output_tokens.is_some()
@@ -357,6 +359,7 @@ impl WriteStdinHandler {
                     // Return a timeout result with its cursor before a nested
                     // wrapper deadline drops the call.
                     crate::unified_exec::nested_poll_bound(source.nested_deadline()),
+                    turn_handoff,
                 )
                 .or_cancel(&cancellation_token).await
                 ;
@@ -464,6 +467,7 @@ impl WriteStdinHandler {
                 // A nested poll must finish inside the runtime's wrapper
                 // deadline; the wrapper cancels rather than waits.
                 nested_deadline: source.nested_deadline(),
+                turn_handoff,
             };
             let manager = &session.services.unified_exec_manager;
             let mut response = if wait_for_output {
@@ -494,6 +498,7 @@ impl WriteStdinHandler {
                 output.wall_time = observed_wall_time;
             }
             if !wait_for_output
+                || turn_handoff.is_some_and(|token| token.is_cancelled())
                 || response.as_ref().map_or(true, |output| {
                     output.process_exited
                         || !output.raw_output.is_empty()

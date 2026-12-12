@@ -210,7 +210,6 @@ impl PsuedoCon {
                 OsString::from_wide(exe.strip_suffix(&[0]).unwrap_or(&exe)),
                 OsString::from_wide(cwd.strip_suffix(&[0]).unwrap_or(&cwd)),
             );
-            log::error!("{context}: {err}");
             return Err(Error::new(err).context(context));
         }
 

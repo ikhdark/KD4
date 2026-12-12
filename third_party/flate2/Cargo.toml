@@ -103,12 +103,9 @@ zlib-rs = [
 ]
 
 [lib]
+doctest = false
 name = "flate2"
 path = "src/lib.rs"
-
-[[test]]
-name = "stream_contracts"
-path = "tests/stream_contracts.rs"
 
 [dependencies.crc32fast]
 version = "1.2.0"

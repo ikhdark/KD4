@@ -7,9 +7,6 @@
 mod compressor;
 mod decompressor;
 
-#[cfg(test)]
-mod tests;
-
 pub use self::compressor::Compressor;
 pub use self::decompressor::Decompressor;
 

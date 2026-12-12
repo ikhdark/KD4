@@ -267,7 +267,9 @@ impl LexicalParser<'_> {
     }
 
     fn node(&mut self, depth: usize) -> Result<Node, String> {
-        if depth > MAX_DEPTH {
+        // Depth counts enclosing containers. A scalar fits at the limit,
+        // but another container (even an empty one) would exceed it.
+        if depth > MAX_DEPTH || (depth == MAX_DEPTH && matches!(self.byte(), Some(b'{' | b'['))) {
             return Err(format!("JSON nesting exceeds {MAX_DEPTH} levels"));
         }
         let before = self.remaining_nodes;

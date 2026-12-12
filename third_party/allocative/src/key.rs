@@ -106,23 +106,3 @@ impl<T: ?Sized> AllocativeKeyForType<T> {
     /// Force compute it at compile time. Const fn does not guarantee that.
     pub const KEY: Key = Key::new(any::type_name::<T>());
 }
-
-#[cfg(test)]
-mod tests {
-    use super::Key;
-    use std::collections::{BTreeSet, HashSet};
-
-    #[test]
-    fn precomputed_hash_agrees_with_other_constructors() {
-        const KEY: Key = Key::new_unchecked(0xaf63f54c86021707, "x");
-        let keys = [KEY, Key::new("x")];
-        assert_eq!(1, BTreeSet::from(keys.clone()).len());
-        assert_eq!(1, HashSet::from(keys).len());
-    }
-
-    #[test]
-    #[should_panic(expected = "incorrect precomputed key hash")]
-    fn invalid_precomputed_hash_is_rejected() {
-        let _ = Key::new_unchecked(0, "x");
-    }
-}

@@ -125,7 +125,10 @@ impl Char for char {
         #[cfg(feature = "unicode-normalization")]
         if config.normalize {
             self = normalize::normalize(self);
-            case_fold = true
+            #[cfg(feature = "unicode-casefold")]
+            {
+                case_fold = true;
+            }
         }
         #[cfg(feature = "unicode-casefold")]
         if case_fold && config.ignore_case {
@@ -138,6 +141,11 @@ impl Char for char {
 
     #[inline(always)]
     fn normalize(mut self, config: &Config) -> Self {
+        // Use the same ASCII rules as char_class_and_normalize even when
+        // Unicode case folding is not enabled.
+        if self.is_ascii() {
+            return AsciiChar(self as u8).normalize(config).0 as char;
+        }
         #[cfg(feature = "unicode-normalization")]
         if config.normalize {
             self = normalize::normalize(self);

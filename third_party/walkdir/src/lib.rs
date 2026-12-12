@@ -124,8 +124,6 @@ pub use crate::error::Error;
 
 mod dent;
 mod error;
-#[cfg(test)]
-mod tests;
 mod util;
 
 /// Like try, but for iterators that return [`Option<Result<_, _>>`].

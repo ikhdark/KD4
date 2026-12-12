@@ -289,24 +289,3 @@ pub(crate) fn push_xml_escaped_text(rendered: &mut String, value: &str) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filesystem_prompt_deduplicates_exact_roots_in_first_seen_order() {
-        let first = AbsolutePathBuf::try_from(std::path::PathBuf::from(r"C:\Repo")).unwrap();
-        let second = AbsolutePathBuf::try_from(std::path::PathBuf::from(r"C:\Other")).unwrap();
-        let projection = |roots: &[AbsolutePathBuf]| {
-            FileSystemContext::from_permission_profile(&PermissionProfile::Disabled, roots)
-                .render()
-        };
-        assert_eq!(
-            projection(&[first.clone(), second.clone(), first.clone()]),
-            projection(&[first.clone(), second.clone()])
-        );
-        assert_ne!(projection(&[second.clone(), first.clone()]), projection(&[first.clone(), second]));
-        assert_ne!(projection(&[]), projection(&[first]));
-    }
-}

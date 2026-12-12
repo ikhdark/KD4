@@ -135,6 +135,7 @@ enum InterruptFenceState {
 #[derive(Debug, Default)]
 pub(crate) struct ToolCallAcceptanceGate {
     sealed: std::sync::Mutex<bool>,
+    process_handoff: CancellationToken,
 }
 
 impl ToolCallAcceptanceGate {
@@ -146,6 +147,12 @@ impl ToolCallAcceptanceGate {
         !*sealed && accept()
     }
 
+    /// End nested process observation, not the process or its output custody.
+    /// A poll admitted before sealing can reach the collector after the seal.
+    pub(crate) fn process_handoff(&self) -> &CancellationToken {
+        &self.process_handoff
+    }
+
     fn seal(&self, record_seal: impl FnOnce()) {
         let mut sealed = self
             .sealed
@@ -153,6 +160,7 @@ impl ToolCallAcceptanceGate {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !*sealed {
             *sealed = true;
+            self.process_handoff.cancel();
             record_seal();
         }
     }

@@ -23,8 +23,8 @@ Register-ArgumentCompleter -Native -CommandName 'rg' -ScriptBlock {
     $element = $commandAst.CommandElements[$i]
     if ($element.Extent.EndOffset -ge $cursorPosition) { break }
     $token = $element.Extent.Text
-    if ($element -is [StringConstantExpressionAst]) {
-      $token = $element.Value
+    if ($element -is [ConstantExpressionAst]) {
+      $token = [string]$element.Value
     } elseif ($element -isnot [CommandParameterAst] -or $null -ne $element.Argument) {
       # Do not invoke arbitrary expressions or guess how many arguments they yield.
       $literalContext = $false

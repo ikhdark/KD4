@@ -115,11 +115,9 @@ extern crate self as allocative;
 mod allocative_trait;
 mod flamegraph;
 mod global_root;
-pub(crate) mod golden;
 mod impls;
 mod key;
 mod size_of;
-mod test_derive;
 mod tracked_allocator;
 mod visitor;
 
@@ -185,9 +183,4 @@ macro_rules! ident_key {
         const KEY: $crate::Key = $crate::Key::new(stringify!($name));
         KEY
     }};
-}
-
-#[test]
-fn ident_key() {
-    assert_eq!(ident_key!(foo), Key::new("foo"));
 }

@@ -292,13 +292,27 @@ export class Thread {
           agentMessageSeen = false;
         }
         order += 1;
+        let snapshotOrder = order;
         if (
           event.type === "item.started" ||
           event.type === "item.updated" ||
           event.type === "item.completed"
         ) {
+          const previous = completedItems.get(event.item.id);
+          // Neither a late start nor a provisional update can reopen a settled item.
+          if (
+            previous &&
+            (event.type === "item.started" || (event.type === "item.updated" && isOpenSnapshot(event.item)))
+          ) {
+            continue;
+          }
+          // An unchanged replay must not displace a newer answer on success or failure.
+          if (previous && isSameResponseSnapshot(previous.item, event.item)) {
+            snapshotOrder = previous.order;
+          } else if (event.item.type === "agent_message") {
+            partialResponseItemId = event.item.id;
+          }
           partialItems.set(event.item.id, { item: event.item, order });
-          if (event.item.type === "agent_message") partialResponseItemId = event.item.id;
         }
         if (event.type === "item.progress") {
           const { type, kind, item_id, call_id } = event;
@@ -352,17 +366,8 @@ export class Thread {
         }
         if (
           event.type === "item.completed" ||
-          (event.type === "item.updated" &&
-            completedItems.has(event.item.id) &&
-            !isOpenSnapshot(event.item))
+          (event.type === "item.updated" && completedItems.has(event.item.id))
         ) {
-          // A replay under a stable ID must not displace a newer answer.
-          // Changed snapshots still participate in legacy answer ranking.
-          const previous = completedItems.get(event.item.id);
-          const snapshotOrder =
-            previous && isSameResponseSnapshot(previous.item, event.item)
-              ? previous.order
-              : order;
           completedItems.set(event.item.id, { item: event.item, order: snapshotOrder });
           if (event.item.type === "command_execution") commandProgress.complete(event.item.id);
           else if (event.item.type === "agent_message" || event.item.type === "mcp_tool_call") {

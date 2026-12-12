@@ -1570,7 +1570,7 @@
       // never included in legacy counts, previews or hydration selections.
       args.push(...(jsonSearch
         ? ["--json", ...(lines && !paged ? ["--max-count", String(max_per_file + 1)] : [])]
-        : ["--count"]));
+        : ["--count", "--stats"]));
       for (const item of patterns) args.push("--regexp", item.pattern);
       args.push("--", ...new Set(paths));
       const scopeOptions = { path: paths, glob: globs, hidden, no_ignore, lines, max_per_file,
@@ -1582,7 +1582,8 @@
           operation: "search", arguments: {
             paths: [...new Set(paths)], patterns: patterns.map(item => item.pattern), globs,
             fixed, ignore_case, ascii_case: literal && ignore_case, hidden, no_ignore,
-            json: jsonSearch, ...(lines && !paged && jsonSearch ? { max_count: max_per_file + 1 } : {}),
+            json: jsonSearch, ...(!jsonSearch ? { count_stats: true } : {}),
+            ...(lines && !paged && jsonSearch ? { max_count: max_per_file + 1 } : {}),
           },
         });
       } catch (cause) {
@@ -1646,11 +1647,17 @@
       const keyFor = __codex_search_path_key(scope);
       let unparsed = false;
       let binary = false;
-      let summarySeen = false;
+      let summary;
+      let rawMatchingLines = 0, rawMatchingFiles = 0;
       let filesSearched = null;
       if (!jsonSearch) {
+        // Keep the compact NUL-delimited count stream. Only a terminal
+        // --stats block, not exit 1 alone, establishes traversal on a miss.
+        const stats = /\r?\n\d+ matches\r?\n(\d+) matched lines\r?\n(\d+) files contained matches\r?\n(\d+) files searched\r?\n\d+ bytes printed\r?\n\d+ bytes searched\r?\n\d+\.\d+ seconds spent searching\r?\n\d+\.\d+ seconds total\r?\n$/.exec(result.stdout);
+        if (stats) summary = { matched_lines: Number(stats[1]),
+          searches_with_match: Number(stats[2]), searches: Number(stats[3]) };
         let offset = 0;
-        while (offset < result.stdout.length) {
+        while (offset < (stats?.index ?? result.stdout.length)) {
           const nul = result.stdout.indexOf("\0", offset);
           const end = result.stdout.indexOf("\n", nul + 1);
           if (nul <= offset || end < 0) {
@@ -1664,10 +1671,12 @@
             break;
           }
           const observed = Number(count);
-          if (!Number.isSafeInteger(observed)) {
+          if (!Number.isSafeInteger(observed) || observed <= 0) {
             unparsed = true;
             break;
           }
+          ++rawMatchingFiles;
+          rawMatchingLines += observed;
           const key = keyFor(file);
           const previous = files.get(key);
           if (previous && previous.count !== observed) unparsed = true;
@@ -1679,6 +1688,8 @@
         }
       } else {
         const commandOutput = result.stdout;
+        let openPath;
+        if (!commandOutput.endsWith("\n")) unparsed = true;
         const recordAt = (offset) => {
           const end = commandOutput.indexOf("\n", offset);
           return end < 0 ? commandOutput.slice(offset) : commandOutput.slice(offset, end);
@@ -1707,11 +1718,27 @@
             continue;
           }
           const data = event.data;
+          if (summary !== undefined) unparsed = true; // duplicate or non-final summary
           if (event.type === "summary") {
-            summarySeen = true;
-            if (Number.isSafeInteger(data?.stats?.searches) && data.stats.searches >= 0)
-              filesSearched = data.stats.searches;
+            if (openPath !== undefined) unparsed = true;
+            summary = data?.stats ?? null;
+            continue;
           }
+          // The fixed JSON mode emits a begin/end group per matching
+          // input. Validate framing before merging overlapping paths.
+          const eventPath = data?.path?.text ?? data?.path?.bytes;
+          if (typeof eventPath !== "string") unparsed = true;
+          if (event.type === "begin") {
+            if (openPath !== undefined) unparsed = true;
+            openPath = eventPath;
+            continue;
+          }
+          if (openPath !== eventPath) unparsed = true;
+          if (event.type === "end") {
+            ++rawMatchingFiles;
+            openPath = undefined;
+          }
+          if (event.type === "match") ++rawMatchingLines;
           if (
             event.type !== "match" &&
             !(event.type === "end" && data?.binary_offset != null)
@@ -1742,7 +1769,7 @@
           if (event.type === "end") {
             binary = entry.binary = true;
           } else if (
-            Number.isInteger(data.line_number) &&
+            Number.isSafeInteger(data?.line_number) && data.line_number > 0 &&
             typeof data.lines?.text === "string"
           ) {
             const text = data.lines.text.replace(/\r?\n$/, "");
@@ -1825,7 +1852,14 @@
           files.set(key, entry);
         }
       }
-      if (code === 0 && files.size === 0) unparsed = true;
+      // Compare producer totals before deduplication, per-file limits or
+      // literal classification. A hit may be usable even on a partial scan.
+      if (Number.isSafeInteger(summary?.searches) && summary.searches >= 0)
+        filesSearched = summary.searches;
+      const validSummary = filesSearched !== null && summary.matched_lines === rawMatchingLines &&
+        summary.searches_with_match === rawMatchingFiles && filesSearched >= rawMatchingFiles &&
+        rawMatchingFiles >= files.size && (rawMatchingLines > 0) === (rawMatchingFiles > 0);
+      if ((code === 0 && !rawMatchingLines) || (code === 1 && rawMatchingLines)) unparsed = true;
       if (unparsed)
         errors.push(
           "Some positive or unsupported rg output could not be represented; this is not a complete match set.",
@@ -1837,9 +1871,8 @@
       });
       const capped = sorted.some(entry => entry.capped === true);
       // Exhaustion describes traversal, not successful reads or full delivery.
-      const scopeExhausted = (jsonSearch ? summarySeen || result.search_no_match === true : code !== 2) &&
-        !capped && !unparsed && !binary;
-      const searchComplete = scopeExhausted && !readErrors.present;
+      const scopeExhausted = validSummary && !capped && !unparsed && !binary;
+      const searchComplete = scopeExhausted && filesSearched > 0 && !readErrors.present;
       const counts = jsonSearch ? {
         occurrences: sorted.reduce((sum, entry) => sum + entry.pattern_counts.reduce((n, p) => n + p.occurrences, 0), 0),
         matching_lines: sorted.reduce((sum, entry) => sum + entry.count, 0),
@@ -1964,6 +1997,8 @@
             complete: searchComplete },
           scope_exhausted: scopeExhausted, result_limit_hit: capped, read_errors: readErrors,
           reasons: [ ...(readErrors.present ? ["search_error"] : []), ...(capped ? ["line_limit"] : []),
+            ...(!validSummary ? [summary === undefined ? "missing_summary" : "invalid_summary"] : []),
+            ...(filesSearched === 0 ? ["no_files_searched"] : []),
             ...(unparsed ? ["unrepresentable_output"] : []), ...(binary ? ["binary"] : []) ] },
         semantics: { ...semantics, ...(counts ? {
             overlapping, cross_pattern_overlaps: "independent",

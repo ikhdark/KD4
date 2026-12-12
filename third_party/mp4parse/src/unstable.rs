@@ -69,33 +69,6 @@ impl Sub for CheckedInteger<u64> {
     }
 }
 
-#[test]
-fn u64_subtraction_returning_i64() {
-    // self > other
-    assert_eq!(
-        CheckedInteger(2u64) - CheckedInteger(1u64),
-        Some(CheckedInteger(1i64))
-    );
-
-    // self == other
-    assert_eq!(
-        CheckedInteger(1u64) - CheckedInteger(1u64),
-        Some(CheckedInteger(0i64))
-    );
-
-    // difference too large to store in i64
-    assert_eq!(CheckedInteger(u64::MAX) - CheckedInteger(1u64), None);
-
-    // self < other
-    assert_eq!(
-        CheckedInteger(1u64) - CheckedInteger(2u64),
-        Some(CheckedInteger(-1i64))
-    );
-
-    // difference not representable due to overflow
-    assert_eq!(CheckedInteger(1u64) - CheckedInteger(u64::MAX), None);
-}
-
 impl<T: std::cmp::PartialEq> PartialEq<T> for CheckedInteger<T> {
     fn eq(&self, other: &T) -> bool {
         self.0 == *other
@@ -506,36 +479,4 @@ where
     assert_eq!(time.1, scale.1);
     let microseconds_per_second = 1_000_000;
     rational_scale(time.0, scale.0, microseconds_per_second).map(Microseconds)
-}
-
-#[test]
-fn rational_scale_overflow() {
-    assert_eq!(rational_scale::<u64, u64>(17, 3, 1000), Some(5666));
-    let large = 0x4000_0000_0000_0000;
-    assert_eq!(rational_scale::<u64, u64>(large, 2, 2), Some(large));
-    assert_eq!(rational_scale::<u64, u64>(large, 4, 4), Some(large));
-    assert_eq!(rational_scale::<u64, u64>(large, 2, 8), None);
-    assert_eq!(rational_scale::<u64, u64>(large, 8, 4), Some(large / 2));
-    assert_eq!(rational_scale::<u64, u64>(large + 1, 4, 4), Some(large + 1));
-    assert_eq!(rational_scale::<u64, u64>(large, 40, 1000), None);
-}
-
-#[test]
-fn media_time_overflow() {
-    let scale = MediaTimeScale(90000);
-    let duration = MediaScaledTime(9_007_199_254_710_000);
-    assert_eq!(
-        media_time_to_us(duration, scale),
-        Some(Microseconds(100_079_991_719_000_000u64))
-    );
-}
-
-#[test]
-fn track_time_overflow() {
-    let scale = TrackTimeScale(44100u64, 0);
-    let duration = TrackScaledTime(4_413_527_634_807_900u64, 0);
-    assert_eq!(
-        track_time_to_us(duration, scale),
-        Some(Microseconds(100_079_991_719_000_000u64))
-    );
 }

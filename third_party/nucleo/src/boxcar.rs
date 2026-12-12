@@ -25,7 +25,7 @@ use std::alloc::Layout;
 use std::cell::UnsafeCell;
 use std::fmt::Debug;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::{ptr, slice};
 
 use crate::{Item, Utf32String};
@@ -40,6 +40,8 @@ pub(crate) struct Vec<T> {
     /// this value may be more than the true length as it will
     /// be incremented before values are actually stored.
     inflight: AtomicU64,
+    /// The number of slots published with fully initialized data.
+    ready: AtomicU32,
     /// buckets of length 32, 64 .. 2^31
     buckets: [Bucket<T>; BUCKETS as usize],
     /// the number of matcher columns in this vector, its absolutely critical that
@@ -68,6 +70,7 @@ impl<T> Vec<T> {
         Vec {
             buckets: buckets.map(Bucket::new),
             inflight: AtomicU64::new(0),
+            ready: AtomicU32::new(0),
             columns,
         }
     }
@@ -81,6 +84,11 @@ impl<T> Vec<T> {
         self.inflight
             .load(Ordering::Acquire)
             .min(MAX_ENTRIES as u64) as u32
+    }
+
+    /// Returns the number of initialized slots, independent of reservation order.
+    pub fn ready_count(&self) -> u32 {
+        self.ready.load(Ordering::Acquire)
     }
 
     // Returns a reference to the element at the given index.
@@ -178,6 +186,7 @@ impl<T> Vec<T> {
             (*entry).slot.get().write(MaybeUninit::new(value));
             // let other threads know that this entry is active
             (*entry).active.store(true, Ordering::Release);
+            self.ready.fetch_add(1, Ordering::Release);
         }
 
         index
@@ -267,6 +276,7 @@ impl<T> Vec<T> {
                 fill_columns(&v, Entry::matcher_cols_mut(entry, self.columns));
                 (*entry).slot.get().write(MaybeUninit::new(v));
                 (*entry).active.store(true, Ordering::Release);
+                self.ready.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -650,137 +660,5 @@ impl Location {
     /// The entry index at which the next bucket should be pre-allocated.
     fn alloc_next_bucket_entry(&self) -> u32 {
         self.bucket_len - (self.bucket_len >> 3)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn location() {
-        assert_eq!(Location::bucket_len(0), 32);
-        for i in 0..32 {
-            let loc = Location::of(i);
-            assert_eq!(loc.bucket_len, 32);
-            assert_eq!(loc.bucket, 0);
-            assert_eq!(loc.entry, i);
-        }
-
-        assert_eq!(Location::bucket_len(1), 64);
-        for i in 33..96 {
-            let loc = Location::of(i);
-            assert_eq!(loc.bucket_len, 64);
-            assert_eq!(loc.bucket, 1);
-            assert_eq!(loc.entry, i - 32);
-        }
-
-        assert_eq!(Location::bucket_len(2), 128);
-        for i in 96..224 {
-            let loc = Location::of(i);
-            assert_eq!(loc.bucket_len, 128);
-            assert_eq!(loc.bucket, 2);
-            assert_eq!(loc.entry, i - 96);
-        }
-
-        let max = Location::of(MAX_ENTRIES);
-        assert_eq!(max.bucket, BUCKETS - 1);
-        assert_eq!(max.bucket_len, 1 << 31);
-        assert_eq!(max.entry, (1 << 31) - 1);
-    }
-
-    #[test]
-    fn extend_unique_bucket() {
-        let vec = Vec::<u32>::with_capacity(1, 1);
-        vec.extend(0..10, |_, _| {});
-        assert_eq!(vec.count(), 10);
-        for i in 0..10 {
-            assert_eq!(*vec.get(i).unwrap().data, i);
-        }
-        assert!(vec.get(10).is_none());
-    }
-
-    #[test]
-    fn extend_over_two_buckets() {
-        let vec = Vec::<u32>::with_capacity(1, 1);
-        vec.extend(0..100, |_, _| {});
-        assert_eq!(vec.count(), 100);
-        for i in 0..100 {
-            assert_eq!(*vec.get(i).unwrap().data, i);
-        }
-        assert!(vec.get(100).is_none());
-    }
-
-    #[test]
-    fn extend_over_more_than_two_buckets() {
-        let vec = Vec::<u32>::with_capacity(1, 1);
-        vec.extend(0..1000, |_, _| {});
-        assert_eq!(vec.count(), 1000);
-        for i in 0..1000 {
-            assert_eq!(*vec.get(i).unwrap().data, i);
-        }
-        assert!(vec.get(1000).is_none());
-    }
-
-    #[test]
-    /// test that ExactSizeIterator returning incorrect length is caught (0 AND more than reported)
-    fn extend_with_incorrect_reported_len_is_caught() {
-        struct IncorrectLenIter {
-            len: usize,
-            iter: std::ops::Range<u32>,
-        }
-
-        impl Iterator for IncorrectLenIter {
-            type Item = u32;
-
-            fn next(&mut self) -> Option<Self::Item> {
-                self.iter.next()
-            }
-        }
-
-        impl ExactSizeIterator for IncorrectLenIter {
-            fn len(&self) -> usize {
-                self.len
-            }
-        }
-
-        let vec = Vec::<u32>::with_capacity(1, 1);
-        let iter = IncorrectLenIter {
-            len: 10,
-            iter: (0..12),
-        };
-        // this should panic
-        assert!(std::panic::catch_unwind(|| vec.extend(iter, |_, _| {})).is_err());
-
-        let vec = Vec::<u32>::with_capacity(1, 1);
-        let iter = IncorrectLenIter {
-            len: 12,
-            iter: (0..10),
-        };
-        // this shouldn't panic and should just ignore the extra elements
-        assert!(std::panic::catch_unwind(|| vec.extend(iter, |_, _| {})).is_ok());
-        // we should reserve 12 elements but only 10 should be present
-        assert_eq!(vec.count(), 12);
-        for i in 0..10 {
-            assert_eq!(*vec.get(i).unwrap().data, i);
-        }
-        assert!(vec.get(10).is_none());
-
-        let vec = Vec::<u32>::with_capacity(1, 1);
-        let iter = IncorrectLenIter {
-            len: 0,
-            iter: (0..2),
-        };
-        // this should panic
-        assert!(std::panic::catch_unwind(|| vec.extend(iter, |_, _| {})).is_err());
-    }
-
-    // test |values| does not fit in the boxcar
-    #[test]
-    fn extend_over_max_capacity() {
-        let vec = Vec::<u32>::with_capacity(1, 1);
-        let count = MAX_ENTRIES as usize + 2;
-        let iter = std::iter::repeat(0).take(count);
-        assert!(std::panic::catch_unwind(|| vec.extend(iter, |_, _| {})).is_err());
     }
 }

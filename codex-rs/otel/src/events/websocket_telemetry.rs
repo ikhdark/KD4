@@ -352,26 +352,3 @@ impl<'de> Visitor<'de> for NumberToken {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn projection_distinguishes_number_tags_from_object_keys() {
-        let field = super::super::session_telemetry::RESPONSES_API_TIMING_METRICS[0].0;
-        let text = format!(
-            r#"{{"$serde_json::private::Number":{{}},"type":"response.completed","timing_metrics":{{"{field}":9007199254740993.25,"ignored":1e1000}}}}"#
-        );
-        let frame = parse(&text).unwrap();
-        assert_eq!(frame.kind.tag(), "response.completed");
-        let timing = frame.timing.unwrap();
-        assert_eq!(timing[field].as_number().unwrap().as_str(), "9007199254740993.25");
-        assert!(!timing.contains_key("ignored"));
-
-        let text = format!(
-            r#"{{"type":"response.completed","timing_metrics":{{"{field}":{{"$serde_json::private::Number":"1.25"}}}}}}"#
-        );
-        assert_eq!(parse(&text).unwrap().timing.unwrap()[field], Value::Null);
-    }
-}

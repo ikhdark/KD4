@@ -59,6 +59,7 @@ export type { LegacyAppPathString } from "./LegacyAppPathString";
 export type { ManagedFileSystemPermissions } from "./ManagedFileSystemPermissions";
 export type { McpServerInfo } from "./McpServerInfo";
 export type { MessagePhase } from "./MessagePhase";
+export type { NetworkAccess } from "./NetworkAccess";
 export type { NetworkSandboxPolicy } from "./NetworkSandboxPolicy";
 export type { NextSampleBlockReason } from "./NextSampleBlockReason";
 export type { OverloadErrorData } from "./OverloadErrorData";

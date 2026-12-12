@@ -784,6 +784,7 @@ class Thread:
         input: RunInput,
         *,
         approval_mode: ApprovalMode | None = None,
+        additional_context: dict[str, AdditionalContextEntry] | None = None,
         allow_no_prose: bool | None = None,
         cwd: str | None = None,
         effort: ReasoningEffort | None = None,
@@ -791,6 +792,8 @@ class Thread:
         output_schema: JsonObject | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
+        responsesapi_client_metadata: dict[str, str] | None = None,
+        runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
         service_tier: str | None | Unset = UNSET,
         summary: ReasoningSummary | None = None,
         cancel_on_close: bool = True,
@@ -799,6 +802,7 @@ class Thread:
         turn = self.turn(
             input,
             approval_mode=approval_mode,
+            additional_context=additional_context,
             allow_no_prose=allow_no_prose,
             cwd=cwd,
             effort=effort,
@@ -806,6 +810,8 @@ class Thread:
             output_schema=output_schema,
             permissions=permissions,
             personality=personality,
+            responsesapi_client_metadata=responsesapi_client_metadata,
+            runtime_workspace_roots=runtime_workspace_roots,
             service_tier=service_tier,
             summary=summary,
         )
@@ -913,6 +919,7 @@ class AsyncThread:
         input: RunInput,
         *,
         approval_mode: ApprovalMode | None = None,
+        additional_context: dict[str, AdditionalContextEntry] | None = None,
         allow_no_prose: bool | None = None,
         cwd: str | None = None,
         effort: ReasoningEffort | None = None,
@@ -920,6 +927,8 @@ class AsyncThread:
         output_schema: JsonObject | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
+        responsesapi_client_metadata: dict[str, str] | None = None,
+        runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
         service_tier: str | None | Unset = UNSET,
         summary: ReasoningSummary | None = None,
         cancel_on_close: bool = True,
@@ -928,6 +937,7 @@ class AsyncThread:
         turn = await self.turn(
             input,
             approval_mode=approval_mode,
+            additional_context=additional_context,
             allow_no_prose=allow_no_prose,
             cwd=cwd,
             effort=effort,
@@ -935,6 +945,8 @@ class AsyncThread:
             output_schema=output_schema,
             permissions=permissions,
             personality=personality,
+            responsesapi_client_metadata=responsesapi_client_metadata,
+            runtime_workspace_roots=runtime_workspace_roots,
             service_tier=service_tier,
             summary=summary,
         )
@@ -1073,12 +1085,16 @@ class TurnHandle:
         except Exception:
             pass
 
-    def steer(self, input: RunInput) -> TurnSteerResponse:
-        """Send additional input to this active turn."""
+    def steer(
+        self, input: RunInput, *, client_user_message_id: str | None = None
+    ) -> TurnSteerResponse:
+        """Send input to this active turn, optionally attaching a correlation ID."""
         self._ensure_current()
         items = _to_wire_input(_normalize_run_input(input))
         with self._client._operation(rpc_control=True, expected_epoch=self._epoch):
-            return self._client.turn_steer(self.thread_id, self.id, items)
+            return self._client.turn_steer(
+                self.thread_id, self.id, items, client_user_message_id=client_user_message_id
+            )
 
     def interrupt(self) -> TurnInterruptResponse:
         """Request interruption of this active turn."""
@@ -1185,12 +1201,16 @@ class AsyncTurnHandle:
         except Exception:
             pass
 
-    async def steer(self, input: RunInput) -> TurnSteerResponse:
-        """Send additional input to this active turn."""
+    async def steer(
+        self, input: RunInput, *, client_user_message_id: str | None = None
+    ) -> TurnSteerResponse:
+        """Send input to this active turn, optionally attaching a correlation ID."""
         self._ensure_current()
         items = _to_wire_input(_normalize_run_input(input))
         return await self._codex._client._run_sync(
-            lambda: self._codex._client._sync.turn_steer(self.thread_id, self.id, items),
+            lambda: self._codex._client._sync.turn_steer(
+                self.thread_id, self.id, items, client_user_message_id=client_user_message_id
+            ),
             expected_epoch=self._epoch,
             control=True,
         )

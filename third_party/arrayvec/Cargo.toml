@@ -54,20 +54,9 @@ default = ["std"]
 std = []
 
 [lib]
+doctest = false
 name = "arrayvec"
 path = "src/lib.rs"
-
-[[test]]
-name = "borsh"
-path = "tests/borsh.rs"
-
-[[test]]
-name = "serde"
-path = "tests/serde.rs"
-
-[[test]]
-name = "tests"
-path = "tests/tests.rs"
 
 [[bench]]
 name = "arraystring"

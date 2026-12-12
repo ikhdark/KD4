@@ -146,13 +146,6 @@ impl<T> Builder<T> {
     }
 }
 
-#[cfg(test)]
-impl<T> Graph<T> {
-    pub(super) fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
 impl<T> Index<MarkerId> for Graph<T> {
     type Output = T;
 

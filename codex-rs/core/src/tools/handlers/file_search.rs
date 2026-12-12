@@ -37,6 +37,8 @@ struct Arguments {
     inventory: bool,
     #[serde(default)]
     json: bool,
+    #[serde(default)]
+    count_stats: bool,
     max_count: Option<usize>,
 }
 
@@ -56,6 +58,7 @@ impl Arguments {
             || (!self.inventory && self.patterns.is_empty())
             || (self.inventory
                 && (!self.patterns.is_empty() || self.json || self.max_count.is_some()))
+            || (self.count_stats && (self.inventory || self.json))
             || (self.ascii_case && !self.fixed)
             || self
                 .max_count
@@ -93,6 +96,9 @@ impl Arguments {
                 args.push("--fixed-strings".into());
             }
             args.push(if self.json { "--json" } else { "--count" }.into());
+            if self.count_stats {
+                args.push("--stats".into());
+            }
             if let Some(count) = self.max_count {
                 args.extend(["--max-count".into(), count.to_string()]);
             }
@@ -129,6 +135,9 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             ("paths".into(), JsonSchema { min_items: Some(1), ..strings() }),
             ("patterns".into(), JsonSchema { max_items: Some(64), ..strings() }),
             ("globs".into(), strings()),
+            ("count_stats".into(), JsonSchema::boolean(Some(
+                "Count mode only: append ripgrep's final traversal statistics.".into(),
+            ))),
             ("max_count".into(), JsonSchema {
                 minimum: Some(1.into()),
                 maximum: Some(1001.into()),

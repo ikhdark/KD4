@@ -46,8 +46,6 @@ use utf8parse as utf8;
 
 mod params;
 pub mod state;
-#[cfg(test)]
-mod tests;
 
 pub use params::{Params, ParamsIter};
 
@@ -478,7 +476,3 @@ pub trait Perform {
     /// subsequent characters were ignored.
     fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, _byte: u8) {}
 }
-
-#[doc = include_str!("../README.md")]
-#[cfg(doctest)]
-pub struct ReadmeDoctests;

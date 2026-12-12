@@ -2072,6 +2072,30 @@
             },
             "method": {
               "enum": [
+                "modelProvider/capabilities/read"
+              ],
+              "title": "ModelProvider/capabilities/readRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/ModelProviderCapabilitiesReadParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "ModelProvider/capabilities/readRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
                 "experimentalFeature/list"
               ],
               "title": "ExperimentalFeature/listRequestMethod",
@@ -9959,6 +9983,23 @@
         ],
         "type": "object"
       },
+      "CyberAccessProgram": {
+        "enum": [
+          "standard",
+          "daybreakBlue",
+          "daybreakRed"
+        ],
+        "type": "string"
+      },
+      "DaybreakAvailability": {
+        "enum": [
+          "available",
+          "enrollmentRequired",
+          "unavailableForModel",
+          "default"
+        ],
+        "type": "string"
+      },
       "DeprecationNoticeNotification": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -11641,6 +11682,12 @@
               }
             ]
           },
+          "requiresOpenaiAuth": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "workspaceRouting": {
             "anyOf": [
               {
@@ -12755,6 +12802,144 @@
       },
       "LegacyAppPathString": {
         "type": "string"
+      },
+      "LegacyCollaborationMode": {
+        "properties": {
+          "mode": {
+            "$ref": "#/definitions/v2/ModeKind"
+          },
+          "settings": {
+            "$ref": "#/definitions/v2/LegacyCollaborationSettings"
+          }
+        },
+        "required": [
+          "mode",
+          "settings"
+        ],
+        "type": "object"
+      },
+      "LegacyCollaborationSettings": {
+        "properties": {
+          "developer_instructions": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "reasoning_effort": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ReasoningEffort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "type": "object"
+      },
+      "LegacySandboxPolicy": {
+        "description": "Output-only compatibility view. The permission profile remains authoritative.",
+        "oneOf": [
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "dangerFullAccess"
+                ],
+                "title": "DangerFullAccessLegacySandboxPolicyType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "DangerFullAccessLegacySandboxPolicy",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "networkAccess": {
+                "type": "boolean"
+              },
+              "type": {
+                "enum": [
+                  "readOnly"
+                ],
+                "title": "ReadOnlyLegacySandboxPolicyType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "networkAccess",
+              "type"
+            ],
+            "title": "ReadOnlyLegacySandboxPolicy",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "networkAccess": {
+                "$ref": "#/definitions/v2/NetworkAccess"
+              },
+              "type": {
+                "enum": [
+                  "externalSandbox"
+                ],
+                "title": "ExternalSandboxLegacySandboxPolicyType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "networkAccess",
+              "type"
+            ],
+            "title": "ExternalSandboxLegacySandboxPolicy",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "excludeSlashTmp": {
+                "type": "boolean"
+              },
+              "excludeTmpdirEnvVar": {
+                "type": "boolean"
+              },
+              "networkAccess": {
+                "type": "boolean"
+              },
+              "type": {
+                "enum": [
+                  "workspaceWrite"
+                ],
+                "title": "WorkspaceWriteLegacySandboxPolicyType",
+                "type": "string"
+              },
+              "writableRoots": {
+                "items": {
+                  "$ref": "#/definitions/v2/AbsolutePathBuf"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "excludeSlashTmp",
+              "excludeTmpdirEnvVar",
+              "networkAccess",
+              "type",
+              "writableRoots"
+            ],
+            "title": "WorkspaceWriteLegacySandboxPolicy",
+            "type": "object"
+          }
+        ]
       },
       "ListMcpServerStatusParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -14148,6 +14333,17 @@
               }
             ]
           },
+          "availableAccessPrograms": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ModelAccessPrograms"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "defaultReasoningEffort": {
             "$ref": "#/definitions/v2/ReasoningEffort"
           },
@@ -14186,6 +14382,24 @@
           },
           "model": {
             "type": "string"
+          },
+          "modelSpecialty": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "multiAgentVersion": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/MultiAgentVersion"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "serviceTiers": {
             "default": [],
@@ -14230,6 +14444,28 @@
           "isDefault",
           "model",
           "supportedReasoningEfforts"
+        ],
+        "type": "object"
+      },
+      "ModelAccessPrograms": {
+        "properties": {
+          "cyber": {
+            "items": {
+              "$ref": "#/definitions/v2/CyberAccessProgram"
+            },
+            "type": "array"
+          },
+          "daybreakAvailability": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/v2/DaybreakAvailability"
+              }
+            ],
+            "default": "default"
+          }
+        },
+        "required": [
+          "cyber"
         ],
         "type": "object"
       },
@@ -14296,6 +14532,28 @@
           "data"
         ],
         "title": "ModelListResponse",
+        "type": "object"
+      },
+      "ModelProviderCapabilitiesReadParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ModelProviderCapabilitiesReadParams",
+        "type": "object"
+      },
+      "ModelProviderCapabilitiesReadResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "imageGeneration": {
+            "type": "boolean"
+          },
+          "webSearch": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "imageGeneration",
+          "webSearch"
+        ],
+        "title": "ModelProviderCapabilitiesReadResponse",
         "type": "object"
       },
       "ModelRerouteReason": {
@@ -14414,6 +14672,17 @@
               "null"
             ]
           },
+          "retirementAt": {
+            "default": null,
+            "description": "Scheduled retirement time in Unix seconds.",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "upgradeCopy": {
             "type": [
               "string",
@@ -14470,6 +14739,22 @@
           }
         },
         "type": "object"
+      },
+      "MultiAgentVersion": {
+        "enum": [
+          "disabled",
+          "v1",
+          "v2"
+        ],
+        "type": "string"
+      },
+      "NetworkAccess": {
+        "description": "Represents whether outbound network access is available to the agent.",
+        "enum": [
+          "restricted",
+          "enabled"
+        ],
+        "type": "string"
       },
       "NetworkDomainPermission": {
         "enum": [
@@ -19074,6 +19359,11 @@
             ],
             "description": "Working directory captured for the thread."
           },
+          "ephemeral": {
+            "default": false,
+            "description": "Required by native clients even though all KD4 threads are durable.",
+            "type": "boolean"
+          },
           "forkedFromId": {
             "description": "Source thread id when this thread was created by forking another thread.",
             "type": [
@@ -19091,6 +19381,14 @@
               }
             ],
             "description": "Optional Git metadata captured when the thread was created."
+          },
+          "historyMode": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadHistoryMode"
+              }
+            ],
+            "default": "legacy"
           },
           "id": {
             "description": "Identifier for this thread. Codex-generated thread IDs are UUIDv7.",
@@ -19870,6 +20168,16 @@
               }
             ]
           },
+          "sandbox": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/LegacySandboxPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "serviceTier": {
             "type": [
               "string",
@@ -19890,6 +20198,14 @@
         ],
         "title": "ThreadForkResponse",
         "type": "object"
+      },
+      "ThreadHistoryMode": {
+        "description": "History contract reported to clients that predate the single durable store.",
+        "enum": [
+          "legacy",
+          "paginated"
+        ],
+        "type": "string"
       },
       "ThreadId": {
         "type": "string"
@@ -22186,6 +22502,16 @@
               }
             ]
           },
+          "sandbox": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/LegacySandboxPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "serviceTier": {
             "type": [
               "string",
@@ -22454,6 +22780,16 @@
             "default": "user",
             "description": "Reviewer currently used for approval requests on this thread."
           },
+          "collaborationMode": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/LegacyCollaborationMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "cwd": {
             "$ref": "#/definitions/v2/AbsolutePathBuf"
           },
@@ -22485,6 +22821,16 @@
             "anyOf": [
               {
                 "$ref": "#/definitions/v2/Personality"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sandboxPolicy": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/LegacySandboxPolicy"
               },
               {
                 "type": "null"
@@ -22753,6 +23099,16 @@
             "anyOf": [
               {
                 "$ref": "#/definitions/v2/ReasoningEffort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sandbox": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/LegacySandboxPolicy"
               },
               {
                 "type": "null"

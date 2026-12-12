@@ -5,6 +5,7 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
 import type { ReasoningEffort } from "../ReasoningEffort";
 import type { GitInfo } from "./GitInfo";
 import type { SessionSource } from "./SessionSource";
+import type { ThreadHistoryMode } from "./ThreadHistoryMode";
 import type { ThreadSource } from "./ThreadSource";
 import type { ThreadStatus } from "./ThreadStatus";
 import type { Turn } from "./Turn";
@@ -34,6 +35,10 @@ parentThreadId: string | null,
  * Usually the first user message in the thread, if available.
  */
 preview: string,
+/**
+ * Required by native clients even though all KD4 threads are durable.
+ */
+ephemeral: boolean, historyMode: ThreadHistoryMode,
 /**
  * Model configured for a spawned subagent, when known.
  */

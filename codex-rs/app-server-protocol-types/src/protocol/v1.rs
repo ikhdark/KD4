@@ -226,6 +226,9 @@ pub struct GetAuthStatusParams {
 #[derive(Serialize, Deserialize, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct GetAuthStatusResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub requires_openai_auth: Option<bool>,
     pub auth_method: Option<AuthMode>,
     pub auth_token: Option<String>,
 }

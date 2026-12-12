@@ -221,9 +221,13 @@ impl<T: HttpTransport> EndpointSession<T> {
                             return Err(TransportError::Timeout);
                         }
                         let result = codex_client::with_dispatch_guard(auth.dispatch_guard(), async {
-                            if deadline.is_some() {
+                            if let Some(deadline) = deadline {
                                 transport
-                                    .execute_with_dispatch_observation(req, Arc::clone(&may_have_dispatched))
+                                    .execute_with_deadline(
+                                        req,
+                                        deadline,
+                                        Some(Arc::clone(&may_have_dispatched)),
+                                    )
                                     .await
                             } else {
                                 transport.execute(req).await
@@ -261,11 +265,9 @@ impl<T: HttpTransport> EndpointSession<T> {
             Err(error @ (TransportError::Timeout | TransportError::Network(_))) => {
                 Err(unknown_dispatch_outcome(error, deadline.is_some()))
             }
-            Err(error @ TransportError::Connection(_))
-                if deadline.is_some() && may_have_dispatched.load(Ordering::Relaxed) =>
-            {
-                Err(unknown_dispatch_outcome(error, true))
-            }
+            Err(TransportError::Connection(error)) if !error.initial_request_not_sent() => Err(
+                unknown_dispatch_outcome(TransportError::Connection(error), deadline.is_some()),
+            ),
             result => Ok(result?),
         }
     }
@@ -282,6 +284,7 @@ impl<T: HttpTransport> EndpointSession<T> {
         path: &str,
         extra_headers: HeaderMap,
         body: Option<Value>,
+        deadline: Option<Instant>,
         configure: C,
     ) -> Result<Response, ApiError>
     where
@@ -292,6 +295,7 @@ impl<T: HttpTransport> EndpointSession<T> {
             path,
             extra_headers,
             body.map(RequestBody::Json),
+            deadline,
             configure,
         )
         .await
@@ -303,6 +307,7 @@ impl<T: HttpTransport> EndpointSession<T> {
         path: &str,
         extra_headers: HeaderMap,
         body: Option<RequestBody>,
+        deadline: Option<Instant>,
         configure: C,
     ) -> Result<Response, ApiError>
     where
@@ -322,10 +327,17 @@ impl<T: HttpTransport> EndpointSession<T> {
                 let transport = &self.transport;
                 async move {
                     let req = auth.apply_auth(req).await.map_err(TransportError::from)?;
-                    codex_client::with_dispatch_guard(auth.dispatch_guard(), transport.execute(req))
-                        .await
+                    codex_client::with_dispatch_guard(auth.dispatch_guard(), async {
+                        match deadline {
+                            Some(end) if Instant::now() >= end => Err(TransportError::Timeout),
+                            Some(end) => transport.execute_with_deadline(req, end, None).await,
+                            None => transport.execute(req).await,
+                        }
+                    })
+                    .await
                 }
             },
+            deadline,
         )
         .await?;
 

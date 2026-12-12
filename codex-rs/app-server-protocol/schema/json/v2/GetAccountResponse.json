@@ -92,6 +92,12 @@
         }
       ]
     },
+    "requiresOpenaiAuth": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "workspaceRouting": {
       "anyOf": [
         {

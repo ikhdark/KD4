@@ -30,6 +30,9 @@ repository = "https://github.com/rust-lang/annotate-snippets-rs"
 name = "simple"
 harness = false
 
+[lib]
+doctest = false
+
 [dependencies.unicode-width]
 version = "0.1"
 

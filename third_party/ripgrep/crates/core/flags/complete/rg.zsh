@@ -15,6 +15,9 @@
 _rg() {
   local no='!'
   local -a args
+  # Save the original command before _arguments or _sequence changes words.
+  local -a rg_prior=( "${(@)words[2,CURRENT-1]}" )
+  local rg_program=${(Q)words[1]}
 
   # ripgrep has many options which negate the effect of a more common one — for
   # example, `--no-column` to negate `--column`, and `--messages` to negate
@@ -449,9 +452,28 @@ _rg_encodings() {
 # Complete file types
 (( $+functions[_rg_types] )) ||
 _rg_types() {
+  local word pending='' takes_value='!SEPARATE_VALUE!'
+  local -a type_args
+  for word in "${rg_prior[@]}"; do
+    word=${(Q)word}
+    if [[ -n $pending ]]; then
+      if [[ $pending == --type-add || $pending == --type-clear ]]; then
+        type_args+=( "$pending=$word" )
+      fi
+      pending=''
+    elif [[ $word == -- ]]; then
+      break
+    elif [[ $word =~ $takes_value ]]; then
+      pending=$word
+    elif [[ $word == --no-config || $word == --type-add=?* || $word == --type-clear=?* ]]; then
+      type_args+=( "$word" )
+    fi
+  done
+
+  # _call_program evaluates its arguments as shell text. Quote each word.
   local -aU types=(
     # this assumes none of the patterns contain colons
-    ${(@)${(f)"$( _call_program types $words[1] --type-list )"}//:[[:space:]]##/:}
+    ${(@)${(f)"$( _call_program types "${(q)rg_program}" "${(@q)type_args}" --type-list )"}//:[[:space:]]##/:}
   )
 
   zstyle -t ":completion:${curcontext}:types" extra-verbose ||

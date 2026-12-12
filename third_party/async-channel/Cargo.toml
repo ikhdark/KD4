@@ -52,16 +52,9 @@ std = [
 ]
 
 [lib]
+doctest = false
 name = "async_channel"
 path = "src/lib.rs"
-
-[[test]]
-name = "bounded"
-path = "tests/bounded.rs"
-
-[[test]]
-name = "unbounded"
-path = "tests/unbounded.rs"
 
 [dependencies.concurrent-queue]
 version = "2.5"

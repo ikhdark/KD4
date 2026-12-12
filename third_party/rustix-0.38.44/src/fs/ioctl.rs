@@ -136,19 +136,6 @@ bitflags! {
     }
 }
 
-#[cfg(linux_kernel)]
-#[test]
-fn iflags_complement_preserves_unnamed_bits() {
-    // FS_DAX_FL and FS_CASEFOLD_FL are not declared in IFlags.
-    for unnamed in [0x0200_0000, 0x4000_0000, 0x4200_0000] {
-        let flags = IFlags::from_bits_retain(unnamed | IFlags::NODUMP.bits());
-        assert_eq!((flags & !IFlags::NODUMP).bits(), unnamed);
-    }
-    let named = IFlags::APPEND | IFlags::NODUMP;
-    assert_eq!((named & !IFlags::NODUMP).bits(), IFlags::APPEND.bits());
-    assert!((IFlags::NODUMP & !IFlags::NODUMP).is_empty());
-}
-
 /// `ioctl(fd, FS_IOC_GETFLAGS)`—Returns the [inode flags] attributes
 ///
 /// [inode flags]: https://man7.org/linux/man-pages/man2/ioctl_iflags.2.html

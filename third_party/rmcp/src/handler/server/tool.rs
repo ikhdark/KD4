@@ -23,12 +23,20 @@ use crate::{
     service::{MaybeBoxFuture, MaybeSend, MaybeSendFuture, RequestContext},
 };
 
+const TOOL_ARGUMENT_ERROR_MARKER: &str = "io.modelcontextprotocol/rmcp/toolArgumentDecode";
+
+pub(super) fn is_tool_argument_decode_error(error: &crate::ErrorData) -> bool {
+    error.code == crate::model::ErrorCode::INVALID_PARAMS
+        && error.data.as_ref().and_then(serde_json::Value::as_str)
+            == Some(TOOL_ARGUMENT_ERROR_MARKER)
+}
+
 /// Deserialize a JSON object into a type
 pub fn parse_json_object<T: DeserializeOwned>(input: JsonObject) -> Result<T, crate::ErrorData> {
     serde_json::from_value(serde_json::Value::Object(input)).map_err(|e| {
         crate::ErrorData::invalid_params(
             format!("failed to deserialize parameters: {error}", error = e),
-            None,
+            Some(TOOL_ARGUMENT_ERROR_MARKER.into()),
         )
     })
 }
@@ -238,14 +246,7 @@ where
 {
     fn from_context_part(context: &mut ToolCallContext<S>) -> Result<Self, crate::ErrorData> {
         let arguments = context.arguments.take().unwrap_or_default();
-        let value: P =
-            serde_json::from_value(serde_json::Value::Object(arguments)).map_err(|e| {
-                crate::ErrorData::invalid_params(
-                    format!("failed to deserialize parameters: {error}", error = e),
-                    None,
-                )
-            })?;
-        Ok(Parameters(value))
+        parse_json_object(arguments).map(Parameters)
     }
 }
 

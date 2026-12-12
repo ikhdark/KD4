@@ -45,6 +45,8 @@ pub(crate) fn thread_settings_from_config_snapshot(
     config_snapshot: &ThreadConfigSnapshot,
 ) -> ThreadSettings {
     ThreadSettings {
+        sandbox_policy: None,
+        collaboration_mode: None,
         cwd: config_snapshot.cwd().clone(),
         approval_policy: config_snapshot.approval_policy.into(),
         approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
@@ -77,6 +79,8 @@ pub(crate) fn thread_settings_from_core_snapshot(
         ..
     } = snapshot;
     ThreadSettings {
+        sandbox_policy: None,
+        collaboration_mode: None,
         permission_profile,
         cwd,
         approval_policy: approval_policy.into(),

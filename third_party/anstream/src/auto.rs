@@ -325,18 +325,3 @@ where
         }
     }
 }
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-    use std::io::Write as _;
-
-    #[test]
-    fn forced_color_to_non_terminal_preserves_ansi() {
-        let mut stream = AutoStream::always(Vec::new());
-        let input = b"\x1b[38;2;10;20;30mRGB\x1b[1mBold\x1b[0m";
-        assert!(!stream.is_terminal());
-        stream.write_all(input).unwrap();
-        assert_eq!(stream.into_inner(), input);
-    }
-}

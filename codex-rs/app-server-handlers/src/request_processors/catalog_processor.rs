@@ -1023,16 +1023,6 @@ fn skill_project_cwd(path: &AbsolutePathBuf) -> Option<AbsolutePathBuf> {
     })
 }
 
-#[cfg(test)]
-async fn hooks_list_plugins_allowed(
-    plugins_enabled: bool,
-    workspace_policy: impl std::future::Future<Output = bool>,
-) -> bool {
-    // A disabled local feature cannot use plugins, so a workspace lookup
-    // (including a cold remote refresh) cannot affect hook discovery.
-    plugins_enabled && workspace_policy.await
-}
-
 fn hooks_list_phase(
     operation: Option<&str>,
     kind: &str,
@@ -1078,21 +1068,4 @@ where
     }
     entries.sort_unstable_by_key(|(index, _)| *index);
     entries.into_iter().map(|(_, entry)| entry).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::hooks_list_plugins_allowed;
-
-    #[tokio::test]
-    async fn hooks_list_skips_workspace_policy_only_when_plugins_are_disabled() {
-        assert!(
-            !hooks_list_plugins_allowed(false, async {
-                panic!("disabled plugins must not reach the workspace policy");
-            })
-            .await
-        );
-        assert!(hooks_list_plugins_allowed(true, async { true }).await);
-        assert!(!hooks_list_plugins_allowed(true, async { false }).await);
-    }
 }

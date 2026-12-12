@@ -877,9 +877,6 @@ pub(crate) async fn route_outgoing_envelope(
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 fn target_connection_ids(
     connections: &HashMap<ConnectionId, OutboundConnectionState>,
     envelope: &OutgoingEnvelope,

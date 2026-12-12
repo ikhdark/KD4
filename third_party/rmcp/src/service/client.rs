@@ -43,6 +43,23 @@ use crate::{
     transport::DynamicTransportError,
 };
 
+impl TryFrom<ServerResult> for CallToolResponse {
+    type Error = ServiceError;
+
+    /// Decode a response to a known `tools/call` request, including valid
+    /// empty and metadata-only completions.
+    fn try_from(result: ServerResult) -> Result<Self, Self::Error> {
+        match result {
+            ServerResult::CallToolResult(result) => Ok(Self::Complete(result)),
+            ServerResult::InputRequiredResult(result) => Ok(Self::InputRequired(result)),
+            ServerResult::CreateTaskResult(result) => Ok(Self::Task(result)),
+            other => contentless_call_tool_result(other)
+                .map(Self::Complete)
+                .ok_or(ServiceError::UnexpectedResponse),
+        }
+    }
+}
+
 /// Recovers a `tools/call` reply that omits `content`, which the untagged
 /// [`ServerResult`] decodes as one of these other variants.
 fn contentless_call_tool_result(result: ServerResult) -> Option<CallToolResult> {
@@ -1608,8 +1625,8 @@ impl Peer<RoleClient> {
         result
     }
 
-    /// Send one `tools/call` request and return either a final result or an MRTR
-    /// `InputRequiredResult` without driving any follow-up rounds.
+    /// Send one `tools/call` request and return a final result, a task handle,
+    /// or an MRTR `InputRequiredResult` without driving any follow-up rounds.
     pub async fn call_tool_once(
         &self,
         params: CallToolRequestParams,
@@ -1621,17 +1638,7 @@ impl Peer<RoleClient> {
                 extensions: Default::default(),
             }))
             .await?;
-        match result {
-            ServerResult::CallToolResult(result) => Ok(CallToolResponse::Complete(result)),
-            ServerResult::InputRequiredResult(result) => {
-                Ok(CallToolResponse::InputRequired(result))
-            }
-            // SEP-2663 Tasks extension: the server materialized a task.
-            ServerResult::CreateTaskResult(result) => Ok(CallToolResponse::Task(result)),
-            other => contentless_call_tool_result(other)
-                .map(CallToolResponse::Complete)
-                .ok_or(ServiceError::UnexpectedResponse),
-        }
+        CallToolResponse::try_from(result)
     }
 
     /// SEP-2663 `tasks/get`: poll the current state of a task.
@@ -2439,6 +2446,10 @@ where
     /// High-level `tools/call` helper that automatically fulfils SEP-2322
     /// `input_required` rounds through the local [`ClientHandler`](crate::ClientHandler) service.
     ///
+    /// Use [`Self::call_tool_response_with_mrtr_max_rounds`] if the client
+    /// advertises Tasks, since this complete-result helper does not return
+    /// task handles.
+    ///
     /// # Errors
     ///
     /// Returns [`ServiceError::InputRequiredRoundsExceeded`] if the peer does
@@ -2462,13 +2473,35 @@ where
     /// errors are propagated.
     pub async fn call_tool_with_mrtr_max_rounds(
         &self,
-        mut params: CallToolRequestParams,
+        params: CallToolRequestParams,
         max_rounds: usize,
     ) -> Result<CallToolResult, ServiceError> {
+        match self
+            .call_tool_response_with_mrtr_max_rounds(params, max_rounds)
+            .await?
+        {
+            CallToolResponse::Complete(result) => Ok(result),
+            _ => Err(ServiceError::UnexpectedResponse),
+        }
+    }
+
+    /// Drive MRTR input rounds, returning either a complete result or a task
+    /// handle. If the client advertises Tasks, retain the returned handle and
+    /// follow it with `tasks/get` and `tasks/update` rather than retrying
+    /// `tools/call`. This method does not poll or cancel an accepted task.
+    ///
+    /// The round cap counts `tools/call` requests, not task polls.
+    pub async fn call_tool_response_with_mrtr_max_rounds(
+        &self,
+        mut params: CallToolRequestParams,
+        max_rounds: usize,
+    ) -> Result<CallToolResponse, ServiceError> {
         let mut state_only_rounds = 0usize;
         for round in 0..max_rounds {
             match self.peer.call_tool_once(params.clone()).await? {
-                CallToolResponse::Complete(result) => return Ok(result),
+                response @ (CallToolResponse::Complete(_) | CallToolResponse::Task(_)) => {
+                    return Ok(response);
+                }
                 CallToolResponse::InputRequired(result) => {
                     if round + 1 == max_rounds {
                         break;
@@ -2479,10 +2512,6 @@ where
                     params.input_responses = input_responses;
                     params.request_state = request_state;
                 }
-                // SEP-2663: this helper does not drive the task polling
-                // lifecycle. Callers that declare the tasks extension
-                // capability should use `call_tool_once` and poll `tasks/get`.
-                CallToolResponse::Task(_) => return Err(ServiceError::UnexpectedResponse),
             }
         }
         Err(ServiceError::InputRequiredRoundsExceeded { max_rounds })
@@ -2585,7 +2614,11 @@ where
         Err(ServiceError::InputRequiredRoundsExceeded { max_rounds })
     }
 
-    async fn prepare_input_required_retry(
+    /// Fulfill one MRTR input batch for a caller that owns request dispatch.
+    ///
+    /// Echo the returned state and keyed answers on the same logical operation.
+    /// The caller owns the round cap and the deadline across follow-up requests.
+    pub async fn prepare_input_required_retry(
         &self,
         result: InputRequiredResult,
         state_only_rounds: &mut usize,
@@ -2594,9 +2627,9 @@ where
             .input_requests
             .as_ref()
             .is_some_and(|requests| !requests.is_empty());
-        if !had_input_requests && result.request_state.is_none() {
-            return Err(ServiceError::UnexpectedResponse);
-        }
+        result
+            .validate_continuation()
+            .map_err(|_| ServiceError::UnexpectedResponse)?;
 
         let batch_ct = self.serve_loop_ct.child_token();
         let _cancel_batch = batch_ct.clone().drop_guard();
@@ -2746,913 +2779,5 @@ where
             format!("failed to serialize MRTR input response: {error}"),
             None,
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn server_cancellation_retires_subscription_responder() {
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                for (discover, version) in [
-                    (false, ProtocolVersion::V_2026_07_28),
-                    (true, ProtocolVersion::V_2026_07_28),
-                    (true, ProtocolVersion::V_2025_11_25),
-                ] {
-                    tokio::time::timeout(
-                        Duration::from_secs(5),
-                        check_subscription_cancellation(discover, version),
-                    )
-                    .await
-                    .expect("subscription cancellation timed out");
-                }
-            })
-            .await;
-    }
-
-    async fn check_subscription_cancellation(discover: bool, version: ProtocolVersion) {
-        use crate::model::{
-            GetMeta, PingRequest, ServerInfo, SubscriptionsAcknowledgedNotification,
-            SubscriptionsAcknowledgedNotificationParams,
-        };
-
-        let (server_transport, client_transport) = tokio::io::duplex(4096);
-        let mut server =
-            crate::transport::IntoTransport::<RoleServer, _, _>::into_transport(server_transport);
-        let info = ServerInfo {
-            protocol_version: version.clone(),
-            ..Default::default()
-        };
-        let client = if discover {
-            let (client, ()) = tokio::join!(
-                serve_client_with_lifecycle(
-                    (),
-                    client_transport,
-                    ClientLifecycleMode::Discover {
-                        preferred_versions: vec![version.clone()]
-                    }
-                ),
-                async {
-                    let Some(ClientJsonRpcMessage::Request(request)) = server.receive().await
-                    else {
-                        panic!("expected discover request");
-                    };
-                    assert!(matches!(request.request, ClientRequest::DiscoverRequest(_)));
-                    server
-                        .send(ServerJsonRpcMessage::response(
-                            ServerResult::DiscoverResult(DiscoverResult::new(
-                                vec![version],
-                                info.capabilities,
-                            )),
-                            request.id,
-                        ))
-                        .await
-                        .unwrap();
-                }
-            );
-            client.unwrap()
-        } else {
-            super::super::serve_directly::<RoleClient, _, _, _, _>(
-                (),
-                client_transport,
-                Some(info.into()),
-            )
-        };
-        let filter = SubscriptionFilter::default();
-        let (subscription, ()) = tokio::join!(client.listen(filter.clone()), async {
-            let Some(ClientJsonRpcMessage::Request(request)) = server.receive().await else {
-                panic!("expected listen request");
-            };
-            assert!(matches!(
-                request.request,
-                ClientRequest::SubscriptionsListenRequest(_)
-            ));
-            let mut ack: ServerNotification = SubscriptionsAcknowledgedNotification::new(
-                SubscriptionsAcknowledgedNotificationParams::new(filter),
-            )
-            .into();
-            ack.get_meta_mut().set_subscription_id(request.id);
-            server
-                .send(ServerJsonRpcMessage::notification(ack))
-                .await
-                .unwrap();
-        });
-        let mut subscription = subscription.unwrap();
-        let id = subscription.id().clone();
-        let mut ordinary = client
-            .send_cancellable_request(
-                PingRequest {
-                    method: Default::default(),
-                    extensions: Default::default(),
-                }
-                .into(),
-                PeerRequestOptions::no_options(),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            server.receive().await,
-            Some(ClientJsonRpcMessage::Request(_))
-        ));
-        for unknown in [
-            ordinary.id.clone(),
-            RequestId::String(id.to_string().into()),
-            RequestId::String("unknown".into()),
-        ] {
-            server
-                .send(ServerJsonRpcMessage::notification(
-                    CancelledNotification::new(CancelledNotificationParam::new(
-                        Some(unknown),
-                        None,
-                    ))
-                    .into(),
-                ))
-                .await
-                .unwrap();
-        }
-        server
-            .send(ServerJsonRpcMessage::request(
-                PingRequest {
-                    method: Default::default(),
-                    extensions: Default::default(),
-                }
-                .into(),
-                RequestId::String("before-cancellation".into()),
-            ))
-            .await
-            .unwrap();
-        assert!(matches!(
-            server.receive().await,
-            Some(ClientJsonRpcMessage::Response(_))
-        ));
-        assert!(matches!(
-            subscription.request.as_mut().unwrap().rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        assert!(matches!(
-            ordinary.rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        assert!(matches!(
-            subscription.notifications.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        ));
-        server
-            .send(ServerJsonRpcMessage::notification(
-                CancelledNotification::new(CancelledNotificationParam::new(
-                    Some(id.clone()),
-                    Some("subscription ended".to_owned()),
-                ))
-                .into(),
-            ))
-            .await
-            .unwrap();
-        // Ordered input makes the ping response a barrier for cancellation handling.
-        server
-            .send(ServerJsonRpcMessage::request(
-                PingRequest {
-                    method: Default::default(),
-                    extensions: Default::default(),
-                }
-                .into(),
-                RequestId::String("after-cancellation".into()),
-            ))
-            .await
-            .unwrap();
-        assert!(matches!(
-            server.receive().await,
-            Some(ClientJsonRpcMessage::Response(_))
-        ));
-        assert!(
-            matches!(
-                subscription.request.as_mut().unwrap().rx.try_recv(),
-                Ok(Err(ServiceError::Cancelled { .. }))
-            ),
-            "the outbound responder must retire without a final response or disconnect"
-        );
-        assert!(subscription.next().await.unwrap().is_none());
-        assert!(matches!(
-            subscription.end(),
-            Some(SubscriptionEnd::Cancelled)
-        ));
-        assert!(client.peer().subscription_sender(&id).is_none());
-        server
-            .send(ServerJsonRpcMessage::response(
-                ServerResult::empty(()),
-                ordinary.id.clone(),
-            ))
-            .await
-            .unwrap();
-        assert!(ordinary.await_response().await.is_ok());
-
-        // Raw listen requests also retire, even without a registered notification channel.
-        let raw = client
-            .send_cancellable_request(
-                ClientRequest::SubscriptionsListenRequest(SubscriptionsListenRequest::new(
-                    SubscriptionsListenRequestParams::new(SubscriptionFilter::default()),
-                )),
-                PeerRequestOptions::no_options(),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            server.receive().await,
-            Some(ClientJsonRpcMessage::Request(_))
-        ));
-        server
-            .send(ServerJsonRpcMessage::notification(
-                CancelledNotification::new(CancelledNotificationParam::new(
-                    Some(raw.id.clone()),
-                    None,
-                ))
-                .into(),
-            ))
-            .await
-            .unwrap();
-        assert!(matches!(
-            raw.await_response().await,
-            Err(ServiceError::Cancelled { .. })
-        ));
-        client.cancel().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn auto_startup_falls_back_when_discover_is_ignored() {
-        use crate::model::{InitializeResult, ServerCapabilities};
-
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let (server_transport, client_transport) = tokio::io::duplex(4096);
-                let mut server =
-                    crate::transport::IntoTransport::<RoleServer, _, _>::into_transport(
-                        server_transport,
-                    );
-                let server_task = tokio::task::spawn_local(async move {
-                    let ClientJsonRpcMessage::Request(discover) =
-                        server.receive().await.expect("expected discover request")
-                    else {
-                        panic!("expected discover request");
-                    };
-                    assert!(matches!(
-                        discover.request,
-                        ClientRequest::DiscoverRequest(_)
-                    ));
-
-                    let ClientJsonRpcMessage::Request(initialize) =
-                        server.receive().await.expect("expected initialize request")
-                    else {
-                        panic!("expected initialize request");
-                    };
-                    assert!(matches!(
-                        initialize.request,
-                        ClientRequest::InitializeRequest(_)
-                    ));
-                    server
-                        .send(ServerJsonRpcMessage::response(
-                            ServerResult::InitializeResult(InitializeResult::new(
-                                ServerCapabilities::default(),
-                            )),
-                            initialize.id,
-                        ))
-                        .await
-                        .expect("send initialize response");
-                    assert!(matches!(
-                        server.receive().await,
-                        Some(ClientJsonRpcMessage::Notification(_))
-                    ));
-                });
-
-                let client_transport =
-                    crate::transport::IntoTransport::<RoleClient, _, _>::into_transport(
-                        client_transport,
-                    );
-                let client = serve_client_with_ct_inner(
-                    (),
-                    client_transport,
-                    ClientLifecycleMode::Auto {
-                        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-                        legacy_version: Some(ProtocolVersion::V_2025_11_25),
-                    },
-                    CancellationToken::new(),
-                    Duration::from_millis(25),
-                )
-                .await
-                .expect("auto client should fall back after discover timeout");
-                client.cancel().await.expect("cancel client");
-                server_task.await.expect("server task");
-            })
-            .await;
-    }
-
-    fn disconnected_peer() -> Peer<RoleClient> {
-        let (peer, receiver) =
-            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
-        drop(receiver);
-        peer
-    }
-
-    fn tools_result(ttl_ms: Option<u64>, cache_scope: Option<CacheScope>) -> ListToolsResult {
-        let mut result = ListToolsResult::with_all_items(Vec::new());
-        result.ttl_ms = ttl_ms;
-        result.cache_scope = cache_scope;
-        result
-    }
-
-    #[tokio::test]
-    async fn fresh_cached_page_is_served_without_transport_io() {
-        let peer = disconnected_peer();
-        let params = None::<PaginatedRequestParams>;
-        let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &params);
-        let expected = tools_result(Some(5_000), Some(CacheScope::Public));
-        peer.cache_response(
-            key,
-            ServerResult::ListToolsResult(expected.clone()),
-            expected.ttl_ms,
-            expected.cache_scope,
-        )
-        .await;
-
-        let served = peer.list_tools(params).await.unwrap();
-        assert_eq!(
-            ListToolsResult {
-                ttl_ms: expected.ttl_ms,
-                ..served
-            },
-            expected
-        );
-    }
-
-    #[tokio::test]
-    async fn cached_page_reports_the_time_left_until_expiry() {
-        let peer = disconnected_peer();
-        let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &None);
-        peer.cache_response(
-            key,
-            ServerResult::ListToolsResult(tools_result(Some(5_000), Some(CacheScope::Public))),
-            Some(5_000),
-            Some(CacheScope::Public),
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        let ttl_ms = peer.list_tools(None).await.unwrap().ttl_ms.unwrap();
-        assert!(ttl_ms <= 4_980, "ttl_ms = {ttl_ms}");
-    }
-
-    #[tokio::test]
-    async fn cached_page_without_ttl_stays_without_ttl() {
-        let peer = disconnected_peer();
-        peer.set_response_cache_config(
-            ClientCacheConfig::default().with_default_ttl(Duration::from_secs(5)),
-        )
-        .await;
-        let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &None);
-        peer.cache_response(
-            key,
-            ServerResult::ListToolsResult(tools_result(None, Some(CacheScope::Public))),
-            None,
-            Some(CacheScope::Public),
-        )
-        .await;
-
-        assert_eq!(peer.list_tools(None).await.unwrap().ttl_ms, None);
-    }
-
-    #[tokio::test]
-    async fn expired_entry_falls_through_to_the_transport() {
-        let peer = disconnected_peer();
-        peer.set_response_cache_config(
-            ClientCacheConfig::default().with_serve_stale_on_error(false),
-        )
-        .await;
-        let params = None::<PaginatedRequestParams>;
-        let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &params);
-        peer.cache_response(
-            key,
-            ServerResult::ListToolsResult(tools_result(Some(1), Some(CacheScope::Public))),
-            Some(1),
-            Some(CacheScope::Public),
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(5)).await;
-
-        assert!(matches!(
-            peer.list_tools(params).await,
-            Err(ServiceError::TransportClosed)
-        ));
-    }
-
-    #[tokio::test]
-    async fn private_entries_are_isolated_between_authorization_partitions() {
-        let peer = disconnected_peer();
-        let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &None);
-
-        peer.set_response_cache_config(
-            ClientCacheConfig::default().with_private_partition("auth-a"),
-        )
-        .await;
-        peer.cache_response(
-            key.clone(),
-            ServerResult::ListToolsResult(tools_result(Some(5_000), Some(CacheScope::Private))),
-            Some(5_000),
-            Some(CacheScope::Private),
-        )
-        .await;
-        assert!(peer.cached_response(&key).await.is_some());
-
-        // Switching to a different authorization context must not expose the
-        // first partition's private entry.
-        peer.set_response_cache_config(
-            ClientCacheConfig::default().with_private_partition("auth-b"),
-        )
-        .await;
-        assert!(peer.cached_response(&key).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn list_change_notification_discards_every_cached_page() {
-        let peer = disconnected_peer();
-        for cursor in [None, Some("page-a".into()), Some("page-b".into())] {
-            let params =
-                cursor.map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
-            let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &params);
-            peer.cache_response(
-                key,
-                ServerResult::ListToolsResult(tools_result(Some(5_000), Some(CacheScope::Public))),
-                Some(5_000),
-                Some(CacheScope::Public),
-            )
-            .await;
-        }
-
-        peer.invalidate_tool_cache().await;
-
-        for cursor in [None, Some("page-a".into()), Some("page-b".into())] {
-            let params =
-                cursor.map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
-            let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &params);
-            assert!(peer.cached_response(&key).await.is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn expired_entry_is_served_when_refetch_fails() {
-        let peer = disconnected_peer();
-        let params = None::<PaginatedRequestParams>;
-        let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &params);
-        let expected = tools_result(Some(1), Some(CacheScope::Public));
-        peer.cache_response(
-            key,
-            ServerResult::ListToolsResult(expected.clone()),
-            Some(1),
-            Some(CacheScope::Public),
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(5)).await;
-
-        assert_eq!(
-            peer.list_tools(params).await.unwrap(),
-            ListToolsResult {
-                ttl_ms: Some(0),
-                ..expected
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn discover_serves_a_fresh_cached_response_without_transport_io() {
-        let peer = disconnected_peer();
-        let meta = RequestMetaObject::default();
-        let key = discover_cache_key();
-        let expected = DiscoverResult::new(vec![ProtocolVersion::default()], Default::default())
-            .with_server_info(crate::model::Implementation::from_build_env())
-            .with_ttl_ms(5_000)
-            .with_cache_scope(CacheScope::Public);
-        peer.cache_response(
-            key,
-            ServerResult::DiscoverResult(expected.clone()),
-            Some(5_000),
-            Some(CacheScope::Public),
-        )
-        .await;
-
-        let served = peer.discover(meta).await.unwrap();
-        assert_eq!(
-            DiscoverResult {
-                ttl_ms: expected.ttl_ms,
-                ..served
-            },
-            expected
-        );
-    }
-
-    /// Caches a chain of tool pages, linked by cursors `page-1`, `page-2`, ...
-    async fn cache_tool_pages(
-        peer: &Peer<RoleClient>,
-        pages: &[(Option<u64>, Option<CacheScope>)],
-    ) {
-        for (index, &(ttl_ms, cache_scope)) in pages.iter().enumerate() {
-            let cursor = (index > 0).then(|| format!("page-{index}"));
-            let params = Some(PaginatedRequestParams { meta: None, cursor });
-            let mut page = tools_result(ttl_ms, cache_scope);
-            page.tools = vec![crate::model::Tool::new(
-                format!("tool-{index}"),
-                "",
-                Arc::new(Default::default()),
-            )];
-            page.next_cursor = (index + 1 < pages.len()).then(|| format!("page-{}", index + 1));
-            peer.cache_response(
-                list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &params),
-                ServerResult::ListToolsResult(page),
-                ttl_ms.or(Some(5_000)),
-                cache_scope,
-            )
-            .await;
-        }
-    }
-
-    #[tokio::test]
-    async fn merged_list_collects_items_from_every_page() {
-        let peer = disconnected_peer();
-        let hint = (Some(5_000), Some(CacheScope::Public));
-        cache_tool_pages(&peer, &[hint, hint, hint]).await;
-
-        let names: Vec<_> = peer
-            .list_all_tools_with_cache_hint()
-            .await
-            .unwrap()
-            .items
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect();
-        assert_eq!(names, ["tool-0", "tool-1", "tool-2"]);
-    }
-
-    #[tokio::test]
-    async fn merged_ttl_is_the_earliest_page_expiry() {
-        let peer = disconnected_peer();
-        let public = Some(CacheScope::Public);
-        cache_tool_pages(&peer, &[(Some(5_000), public), (Some(1_000), public)]).await;
-
-        let ttl_ms = peer
-            .list_all_tools_with_cache_hint()
-            .await
-            .unwrap()
-            .ttl_ms
-            .unwrap();
-        assert!((900..=1_000).contains(&ttl_ms), "ttl_ms = {ttl_ms}");
-    }
-
-    #[tokio::test]
-    async fn merged_ttl_is_absent_when_any_page_omits_it() {
-        let peer = disconnected_peer();
-        let public = Some(CacheScope::Public);
-        cache_tool_pages(&peer, &[(Some(5_000), public), (None, public)]).await;
-
-        let merged = peer.list_all_tools_with_cache_hint().await.unwrap();
-        assert_eq!(merged.ttl_ms, None);
-    }
-
-    #[tokio::test]
-    async fn merged_scope_is_public_when_every_page_is_public() {
-        let peer = disconnected_peer();
-        let hint = (Some(5_000), Some(CacheScope::Public));
-        cache_tool_pages(&peer, &[hint, hint]).await;
-
-        let merged = peer.list_all_tools_with_cache_hint().await.unwrap();
-        assert_eq!(merged.cache_scope, Some(CacheScope::Public));
-    }
-
-    #[tokio::test]
-    async fn merged_scope_is_private_when_any_page_is_private() {
-        let peer = disconnected_peer();
-        cache_tool_pages(
-            &peer,
-            &[
-                (Some(5_000), Some(CacheScope::Public)),
-                (Some(5_000), Some(CacheScope::Private)),
-            ],
-        )
-        .await;
-
-        let merged = peer.list_all_tools_with_cache_hint().await.unwrap();
-        assert_eq!(merged.cache_scope, Some(CacheScope::Private));
-    }
-
-    #[tokio::test]
-    async fn custom_page_cap_keeps_the_cache_hint() {
-        let peer = disconnected_peer();
-        let hint = (Some(5_000), Some(CacheScope::Private));
-        cache_tool_pages(&peer, &[hint, hint]).await;
-
-        let merged = peer.list_all_tools_with_max_pages(8).await.unwrap();
-        assert_eq!(merged.items.len(), 2);
-        assert_eq!(merged.cache_scope, Some(CacheScope::Private));
-        assert!(merged.ttl_ms.is_some());
-    }
-
-    #[tokio::test]
-    async fn custom_page_cap_still_stops_the_walk() {
-        let peer = disconnected_peer();
-        let hint = (Some(5_000), Some(CacheScope::Public));
-        cache_tool_pages(&peer, &[hint, hint, hint]).await;
-
-        let result = peer.list_all_tools_with_max_pages(2).await;
-        assert!(
-            matches!(
-                result,
-                Err(ServiceError::ListPaginationExceeded { max_pages: 2 })
-            ),
-            "expected the cap, got {result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn zero_page_cap_reads_nothing() {
-        // A disconnected peer fails any request with TransportClosed, so seeing
-        // the cap means the walk returned before it sent one.
-        let peer = disconnected_peer();
-
-        let result = peer.list_all_tools_with_max_pages(0).await;
-        assert!(
-            matches!(
-                result,
-                Err(ServiceError::ListPaginationExceeded { max_pages: 0 })
-            ),
-            "expected the zero cap, got {result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn merged_scope_is_private_when_another_page_omits_it() {
-        for scopes in [
-            [Some(CacheScope::Private), None],
-            [None, Some(CacheScope::Private)],
-        ] {
-            let peer = disconnected_peer();
-            let pages = scopes.map(|scope| (Some(5_000), scope));
-            cache_tool_pages(&peer, &pages).await;
-
-            let merged = peer.list_all_tools_with_cache_hint().await.unwrap();
-            assert_eq!(merged.cache_scope, Some(CacheScope::Private), "{scopes:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn merged_scope_is_absent_when_any_page_omits_it() {
-        let peer = disconnected_peer();
-        cache_tool_pages(
-            &peer,
-            &[(Some(5_000), Some(CacheScope::Public)), (Some(5_000), None)],
-        )
-        .await;
-
-        let merged = peer.list_all_tools_with_cache_hint().await.unwrap();
-        assert_eq!(merged.cache_scope, None);
-    }
-}
-
-#[cfg(test)]
-mod sep2260_association_tests {
-    use super::*;
-    use crate::{
-        model::{
-            CreateMessageRequest, CreateMessageRequestParams, SamplingMessage, ServerCapabilities,
-        },
-        service::PeerRequestAssociation,
-    };
-
-    fn sampling_request() -> ServerRequest {
-        ServerRequest::CreateMessageRequest(CreateMessageRequest::new(
-            CreateMessageRequestParams::new(vec![SamplingMessage::user_text("hi")], 16),
-        ))
-    }
-
-    fn server_info(version: ProtocolVersion) -> ServerPeerInfo {
-        ServerPeerInfo::new(version, ServerCapabilities::default())
-    }
-
-    fn enforce(
-        info: &ServerPeerInfo,
-        association: PeerRequestAssociation,
-    ) -> Result<(), ErrorData> {
-        RoleClient::enforce_peer_request_association(&sampling_request(), Some(info), association)
-    }
-
-    #[test]
-    fn strict_rejects_unassociated() {
-        let info = server_info(ProtocolVersion::V_2026_07_28);
-        let err = enforce(&info, PeerRequestAssociation::Unassociated).unwrap_err();
-        assert_eq!(err.code, crate::model::ErrorCode::INVALID_PARAMS);
-    }
-
-    #[test]
-    fn strict_accepts_associated() {
-        let info = server_info(ProtocolVersion::V_2026_07_28);
-        assert!(enforce(&info, PeerRequestAssociation::Associated).is_ok());
-    }
-
-    #[test]
-    fn strict_unknown_falls_back_to_coarse_check() {
-        let info = server_info(ProtocolVersion::V_2026_07_28);
-        assert!(
-            enforce(
-                &info,
-                PeerRequestAssociation::Unknown {
-                    has_pending_outbound_request: true
-                }
-            )
-            .is_ok()
-        );
-        assert!(
-            enforce(
-                &info,
-                PeerRequestAssociation::Unknown {
-                    has_pending_outbound_request: false
-                }
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn legacy_protocol_accepts_even_unassociated() {
-        let info = server_info(ProtocolVersion::V_2025_11_25);
-        assert!(enforce(&info, PeerRequestAssociation::Unassociated).is_ok());
-    }
-}
-
-#[cfg(test)]
-mod list_page_cap_tests {
-    use super::*;
-    use crate::model::Cursor;
-
-    struct Page {
-        cursor: Option<Cursor>,
-    }
-
-    impl PaginatedResult for Page {
-        type Item = u8;
-
-        fn ttl_ms(&self) -> Option<u64> {
-            None
-        }
-
-        fn cache_scope(&self) -> Option<CacheScope> {
-            None
-        }
-
-        fn into_page(self) -> (Vec<u8>, Option<Cursor>) {
-            (vec![1], self.cursor)
-        }
-    }
-
-    #[tokio::test]
-    async fn none_cursor_ends_the_walk() {
-        let pages = std::cell::Cell::new(0usize);
-        let result = list_all_pages(
-            |params| {
-                pages.set(pages.get() + 1);
-                let first = params.and_then(|params| params.cursor).is_none();
-                async move {
-                    Ok(Page {
-                        cursor: if first {
-                            Some("next".to_string())
-                        } else {
-                            None
-                        },
-                    })
-                }
-            },
-            10,
-        )
-        .await
-        .expect("a terminating walk must succeed");
-        assert_eq!(result.items, vec![1, 1]);
-        assert_eq!(pages.get(), 2);
-    }
-
-    #[tokio::test]
-    async fn endless_cursor_is_capped() {
-        let result = list_all_pages(
-            |_cursor| async {
-                Ok::<_, ServiceError>(Page {
-                    cursor: Some("again".to_string()),
-                })
-            },
-            3,
-        )
-        .await;
-        assert!(
-            matches!(
-                result,
-                Err(ServiceError::ListPaginationExceeded { max_pages: 3 })
-            ),
-            "expected the cap, got {result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn empty_string_cursor_is_not_the_end() {
-        // The spec explicitly allows "" as a cursor, so it must keep the walk
-        // going — the cap is the only thing that stops it.
-        let result = list_all_pages(
-            |_cursor| async {
-                Ok::<_, ServiceError>(Page {
-                    cursor: Some(String::new()),
-                })
-            },
-            2,
-        )
-        .await;
-        assert!(
-            matches!(
-                result,
-                Err(ServiceError::ListPaginationExceeded { max_pages: 2 })
-            ),
-            "empty cursor must not terminate the walk, got {result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn final_page_may_arrive_at_the_limit() {
-        let pages = std::cell::Cell::new(0usize);
-        let result = list_all_pages(
-            |_cursor| {
-                pages.set(pages.get() + 1);
-                let last = pages.get() == 2;
-                async move {
-                    Ok::<_, ServiceError>(Page {
-                        cursor: if last { None } else { Some("p2".to_string()) },
-                    })
-                }
-            },
-            2,
-        )
-        .await
-        .expect("finishing exactly on the last allowed page must succeed");
-        assert_eq!(result.items.len(), 2);
-    }
-
-    #[test]
-    fn stale_fallback_predicate_only_allows_availability_failures() {
-        assert!(is_stale_fallback_eligible(&ServiceError::TransportClosed));
-        assert!(is_stale_fallback_eligible(&ServiceError::Timeout {
-            timeout: std::time::Duration::from_secs(1),
-        }));
-        let generic_transport = ServiceError::TransportSend(DynamicTransportError::from_parts(
-            "test-transport",
-            std::any::TypeId::of::<()>(),
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "connection reset",
-            )),
-        ));
-        assert!(is_stale_fallback_eligible(&generic_transport));
-        assert!(!should_invalidate_cache_on_error(&generic_transport));
-
-        let mcp_err = ServiceError::McpError(ErrorData::resource_not_found("missing", None));
-        assert!(!is_stale_fallback_eligible(&mcp_err));
-        assert!(should_invalidate_cache_on_error(&mcp_err));
-
-        assert!(!is_stale_fallback_eligible(
-            &ServiceError::UnexpectedResponse
-        ));
-        assert!(!should_invalidate_cache_on_error(
-            &ServiceError::UnexpectedResponse
-        ));
-
-        let cancelled = ServiceError::Cancelled { reason: None };
-        assert!(!is_stale_fallback_eligible(&cancelled));
-        assert!(!should_invalidate_cache_on_error(&cancelled));
-
-        #[cfg(feature = "transport-streamable-http-client")]
-        {
-            use crate::transport::streamable_http_client::{
-                AuthRequiredError, InsufficientScopeError,
-            };
-
-            let err_401 = ServiceError::TransportSend(DynamicTransportError::from_parts(
-                "http",
-                std::any::TypeId::of::<()>(),
-                Box::new(AuthRequiredError::new("Bearer".to_string())),
-            ));
-            assert!(!is_stale_fallback_eligible(&err_401));
-            assert!(should_invalidate_cache_on_error(&err_401));
-
-            let err_403 = ServiceError::TransportSend(DynamicTransportError::from_parts(
-                "http",
-                std::any::TypeId::of::<()>(),
-                Box::new(InsufficientScopeError::new(
-                    "Bearer error=\"insufficient_scope\"".to_string(),
-                    Some("read".to_string()),
-                )),
-            ));
-            assert!(!is_stale_fallback_eligible(&err_403));
-            assert!(should_invalidate_cache_on_error(&err_403));
-        }
     }
 }

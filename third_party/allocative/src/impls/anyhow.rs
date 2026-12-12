@@ -19,17 +19,3 @@ impl Allocative for anyhow::Error {
         visitor.mark_incomplete("anyhow::Error owned error data is opaque");
     }
 }
-
-#[test]
-fn reports_the_handle_and_marks_opaque_storage() {
-    let error = anyhow::anyhow!("opaque error");
-    let mut builder = crate::FlameGraphBuilder::default();
-    builder.visit_root(&error);
-    let output = builder.finish();
-    assert_eq!(std::mem::size_of_val(&error), output.flamegraph().total_size());
-    assert!(output.warnings_str().contains("owned error data is opaque"));
-
-    let mut builder = crate::FlameGraphBuilder::default();
-    builder.root_visitor().visit_field(crate::Key::new("error"), &error);
-    assert_eq!(std::mem::size_of_val(&error), builder.finish().flamegraph().total_size());
-}

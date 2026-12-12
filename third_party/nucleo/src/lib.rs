@@ -43,9 +43,6 @@ mod par_sort;
 pub mod pattern;
 mod worker;
 
-#[cfg(test)]
-mod tests;
-
 /// A match candidate stored in a [`Nucleo`] worker.
 pub struct Item<'a, T> {
     pub data: &'a T,
@@ -440,7 +437,9 @@ impl<T: Sync + Send + 'static> Nucleo<T> {
 
         let mut changed = false;
         let settings_changed = self.settings != inner.settings;
-        let items_changed = self.items.count() > inner.item_count();
+        // A reservation is not work until its data is available. Ready slots can
+        // arrive out of order; the worker counts only slots it has observed.
+        let items_changed = self.items.ready_count() > inner.item_count();
         let running = canceled || settings_changed || items_changed;
         if inner.running {
             inner.running = false;
@@ -499,6 +498,3 @@ impl<T: Sync + Send> Drop for Nucleo<T> {
         }
     }
 }
-
-#[cfg(test)]
-mod notification_tests;

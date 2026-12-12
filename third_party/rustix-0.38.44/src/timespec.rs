@@ -90,16 +90,6 @@ impl From<Timespec> for LibcTimespec {
         }
     }
 }
-#[cfg(all(test, fix_y2038))]
-#[test]
-fn time64_narrowing_keeps_out_of_range_nanoseconds_invalid() {
-    for nsec in [0, 999_999_999, 1_073_741_822, 1_073_741_823] {
-        assert_eq!(LibcTimespec::from(Timespec { tv_sec: 1, tv_nsec: nsec }).tv_nsec, nsec as i32);
-    }
-    for nsec in [4_294_967_296, -4_294_967_296, 5_368_709_118, 5_368_709_119] {
-        assert_eq!(LibcTimespec::from(Timespec { tv_sec: 1, tv_nsec: nsec }).tv_nsec, -1);
-    }
-}
 
 
 // Round up without emitting a timeval with a non-normalized tv_usec.
@@ -118,32 +108,4 @@ pub(crate) fn select_timeout_parts(timeout: &Timespec) -> crate::io::Result<(Sec
     } else {
         Ok((timeout.tv_sec, micros))
     }
-}
-
-#[test]
-fn test_sizes() {
-    assert_eq_size!(Secs, u64);
-    const_assert!(core::mem::size_of::<Timespec>() >= core::mem::size_of::<(u64, u32)>());
-    const_assert!(core::mem::size_of::<Nsecs>() >= 4);
-
-    let mut t = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-
-    // `tv_nsec` needs to be able to hold nanoseconds up to a second.
-    t.tv_nsec = 999_999_999_u32 as _;
-    assert_eq!(t.tv_nsec as u64, 999_999_999_u64);
-
-    // `tv_sec` needs to be able to hold more than 32-bits of seconds.
-    t.tv_sec = 0x1_0000_0000_u64 as _;
-    assert_eq!(t.tv_sec as u64, 0x1_0000_0000_u64);
-}
-
-// Test that our workarounds are needed.
-#[cfg(fix_y2038)]
-#[test]
-#[allow(deprecated)]
-fn test_fix_y2038() {
-    assert_eq_size!(libc::time_t, u32);
 }

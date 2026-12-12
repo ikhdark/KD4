@@ -31,8 +31,9 @@ const MAX_CACHED_SCOPES: usize = 8;
 // Each scoped remote listing is bounded to 32 MiB by ModelsClient.
 const MAX_CACHE_BYTES: usize = MAX_CACHED_SCOPES * 32 * 1024 * 1024;
 // Keep the envelope's schema key to fence publications by cache format across
-// processes. Only this version contains raw endpoint rows without local policy.
-const CACHE_SCHEMA_VERSION: u32 = 4;
+// processes. Older rows lost Ultra preferences, access metadata and retirement
+// dates; their validators must not renew a partial catalog on a 304.
+const CACHE_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheWriteOutcome {

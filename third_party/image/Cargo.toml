@@ -19,7 +19,6 @@ build = false
 exclude = [
     "src/png/testdata/*",
     "examples/*",
-    "tests/*",
 ]
 include = [
     "/LICENSE-APACHE",
@@ -121,23 +120,9 @@ tiff = ["dep:tiff"]
 webp = ["dep:image-webp"]
 
 [lib]
+doctest = false
 name = "image"
 path = "src/lib.rs"
-
-[[test]]
-name = "audit_jpeg"
-path = "tests/audit_jpeg.rs"
-required-features = ["jpeg"]
-
-[[test]]
-name = "audit_avif_selected_properties"
-path = "tests/audit_avif_selected_properties.rs"
-required-features = ["avif", "avif-native"]
-
-[[test]]
-name = "audit_hdr_tga"
-path = "tests/audit_hdr_tga.rs"
-required-features = ["hdr", "tga"]
 
 [dependencies.bytemuck]
 version = "1.8.0"

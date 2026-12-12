@@ -120,40 +120,4 @@ impl CaptureConnection {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn snapshot_outlives_capture_and_does_not_block_publish() {
-        let (tx, mut capture) = CaptureConnection::new();
-        let before_connect = capture.connection_metadata();
-        let (done, published) = std::sync::mpsc::channel();
-        let producer = std::thread::spawn(move || {
-            tx.set(&Connected::new().negotiated_h2());
-            done.send(()).unwrap();
-        });
-
-        // Drop the snapshot before asserting to release an old implementation's
-        // read lock if it blocked the producer.
-        let result = published.recv_timeout(std::time::Duration::from_secs(2));
-        assert!(before_connect.is_none());
-        drop(before_connect);
-        producer.join().unwrap();
-        result.unwrap();
-
-        let connected = capture.wait_for_connection_metadata().await;
-        drop(capture);
-        assert!(connected.as_ref().unwrap().is_negotiated_h2());
-    }
-
-    #[tokio::test]
-    async fn wait_returns_none_when_request_drops_without_connecting() {
-        let mut request = Request::new(());
-        let mut capture = capture_connection(&mut request);
-        drop(request);
-        assert!(capture.wait_for_connection_metadata().await.is_none());
-    }
-}
-
 

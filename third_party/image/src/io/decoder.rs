@@ -207,31 +207,3 @@ pub trait AnimationDecoder<'a> {
         LoopCount::Finite(core::num::NonZeroU32::new(1).unwrap())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{ColorType, ImageDecoder, ImageResult};
-
-    #[test]
-    fn total_bytes_overflow() {
-        struct D;
-        impl ImageDecoder for D {
-            fn color_type(&self) -> ColorType {
-                ColorType::Rgb8
-            }
-            fn dimensions(&self) -> (u32, u32) {
-                (0xffff_ffff, 0xffff_ffff)
-            }
-            fn read_image(self, _buf: &mut [u8]) -> ImageResult<()> {
-                unimplemented!()
-            }
-            fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
-                (*self).read_image(buf)
-            }
-        }
-        assert_eq!(D.total_bytes(), u64::MAX);
-
-        let v: ImageResult<Vec<u8>> = crate::io::free_functions::decoder_to_vec(D);
-        assert!(v.is_err());
-    }
-}

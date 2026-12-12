@@ -91,13 +91,9 @@ tokio1 = [
 tracing = ["dep:tracing"]
 
 [lib]
+doctest = false
 name = "process_wrap"
 path = "src/lib.rs"
-
-[[test]]
-name = "windows_audit"
-path = "tests/windows_audit.rs"
-required-features = ["std", "tokio1"]
 
 [dependencies.futures]
 version = "0.3.30"

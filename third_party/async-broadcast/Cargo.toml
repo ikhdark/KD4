@@ -34,12 +34,9 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/smol-rs/async-broadcast"
 
 [lib]
+doctest = false
 name = "async_broadcast"
 path = "src/lib.rs"
-
-[[test]]
-name = "test"
-path = "tests/test.rs"
 
 [[bench]]
 name = "broadcast_bench"

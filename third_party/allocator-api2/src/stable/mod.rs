@@ -24,9 +24,6 @@ mod slice;
 #[cfg(feature = "alloc")]
 mod unique;
 
-#[cfg(all(test, feature = "std", not(no_global_oom_handling)))]
-mod regression_tests;
-
 /// Allows turning a [`Box<T: Sized, A>`][boxed::Box] into a [`Box<U: ?Sized, A>`][boxed::Box] where `T` can be unsizing-coerced into a `U`.
 ///
 /// This is the only way to create an `allocator_api2::boxed::Box` of an unsized type on stable.

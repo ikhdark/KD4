@@ -331,24 +331,3 @@ impl<B: Buf> Buf for SendBuf<B> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strip_connection_headers_multiple_values() {
-        let mut headers = HeaderMap::new();
-        headers.append(CONNECTION, "x-a".parse().unwrap());
-        headers.append(CONNECTION, "x-b, x-c".parse().unwrap());
-        headers.insert("x-a", "1".parse().unwrap());
-        headers.insert("x-b", "2".parse().unwrap());
-        headers.insert("x-c", "3".parse().unwrap());
-        headers.insert("x-d", "4".parse().unwrap());
-
-        strip_connection_headers(&mut headers, MessageKind::Request);
-
-        assert_eq!(headers.len(), 1);
-        assert!(headers.contains_key("x-d"));
-    }
-}

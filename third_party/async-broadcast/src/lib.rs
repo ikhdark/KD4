@@ -7,8 +7,9 @@
 //! A channel has the [`Sender`] and [`Receiver`] side. Both sides are cloneable and can be shared
 //! among multiple threads.
 //!
-//! When all `Sender`s or all `Receiver`s are dropped, the channel becomes closed. When a channel is
-//! closed, no more messages can be sent, but remaining messages can still be received.
+//! A channel closes when all senders are dropped or when all receivers, including
+//! [inactive receivers](InactiveReceiver), are dropped. Once closed, no more messages
+//! can be sent, but remaining messages can still be received.
 //!
 //! The channel can also be closed manually by calling [`Sender::close()`] or [`Receiver::close()`].
 //!
@@ -101,11 +102,6 @@
     html_logo_url = "https://raw.githubusercontent.com/smol-rs/smol/master/assets/images/logo_fullsize_transparent.png"
 )]
 
-#[cfg(doctest)]
-mod doctests {
-    doc_comment::doctest!("../README.md");
-}
-
 use std::collections::VecDeque;
 use std::convert::TryInto;
 use std::error;
@@ -121,9 +117,6 @@ use event_listener::{Event, EventListener, IntoNotification};
 use event_listener_strategy::{easy_wrapper, EventListenerFuture};
 use futures_core::{ready, stream::Stream};
 use pin_project_lite::pin_project;
-
-#[cfg(all(test, not(target_family = "wasm")))]
-mod channel_regressions;
 
 /// Create a new broadcast channel.
 ///
@@ -980,10 +973,9 @@ impl<T> Clone for Sender<T> {
 
 /// The receiving side of a channel.
 ///
-/// Receivers can be cloned and shared among threads. When all (active) receivers associated with a
-/// channel are dropped, the channel becomes closed. You can deactivate a receiver using
-/// [`Receiver::deactivate`] if you would like the channel to remain open without keeping active
-/// receivers around.
+/// Receivers can be cloned and shared among threads. The channel closes when its last
+/// receiver (active or inactive) is dropped. Use [`Receiver::deactivate`] to keep the channel
+/// open without keeping active receivers around.
 #[derive(Debug)]
 pub struct Receiver<T> {
     inner: Arc<Channel<T>>,

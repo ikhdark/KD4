@@ -270,11 +270,3 @@ impl Default for Compression {
         Compression(6)
     }
 }
-
-#[cfg(test)]
-fn random_bytes() -> impl Iterator<Item = u8> {
-    use core::iter;
-    use rand::Rng;
-
-    iter::repeat(()).map(|_| rand::rng().random())
-}

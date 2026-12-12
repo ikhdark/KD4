@@ -1126,6 +1126,102 @@
     "LegacyAppPathString": {
       "type": "string"
     },
+    "LegacySandboxPolicy": {
+      "description": "Output-only compatibility view. The permission profile remains authoritative.",
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "dangerFullAccess"
+              ],
+              "title": "DangerFullAccessLegacySandboxPolicyType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "DangerFullAccessLegacySandboxPolicy",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "networkAccess": {
+              "type": "boolean"
+            },
+            "type": {
+              "enum": [
+                "readOnly"
+              ],
+              "title": "ReadOnlyLegacySandboxPolicyType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "networkAccess",
+            "type"
+          ],
+          "title": "ReadOnlyLegacySandboxPolicy",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "networkAccess": {
+              "$ref": "#/definitions/NetworkAccess"
+            },
+            "type": {
+              "enum": [
+                "externalSandbox"
+              ],
+              "title": "ExternalSandboxLegacySandboxPolicyType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "networkAccess",
+            "type"
+          ],
+          "title": "ExternalSandboxLegacySandboxPolicy",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "excludeSlashTmp": {
+              "type": "boolean"
+            },
+            "excludeTmpdirEnvVar": {
+              "type": "boolean"
+            },
+            "networkAccess": {
+              "type": "boolean"
+            },
+            "type": {
+              "enum": [
+                "workspaceWrite"
+              ],
+              "title": "WorkspaceWriteLegacySandboxPolicyType",
+              "type": "string"
+            },
+            "writableRoots": {
+              "items": {
+                "$ref": "#/definitions/AbsolutePathBuf"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "excludeSlashTmp",
+            "excludeTmpdirEnvVar",
+            "networkAccess",
+            "type",
+            "writableRoots"
+          ],
+          "title": "WorkspaceWriteLegacySandboxPolicy",
+          "type": "object"
+        }
+      ]
+    },
     "ManagedFileSystemPermissions_for_AbsolutePathBuf": {
       "description": "Filesystem permissions for profiles where Codex owns sandbox construction.",
       "oneOf": [
@@ -1287,6 +1383,14 @@
           "type": "string"
         }
       ]
+    },
+    "NetworkAccess": {
+      "description": "Represents whether outbound network access is available to the agent.",
+      "enum": [
+        "restricted",
+        "enabled"
+      ],
+      "type": "string"
     },
     "NetworkSandboxPolicy": {
       "enum": [
@@ -1731,6 +1835,11 @@
           ],
           "description": "Working directory captured for the thread."
         },
+        "ephemeral": {
+          "default": false,
+          "description": "Required by native clients even though all KD4 threads are durable.",
+          "type": "boolean"
+        },
         "forkedFromId": {
           "description": "Source thread id when this thread was created by forking another thread.",
           "type": [
@@ -1748,6 +1857,14 @@
             }
           ],
           "description": "Optional Git metadata captured when the thread was created."
+        },
+        "historyMode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ThreadHistoryMode"
+            }
+          ],
+          "default": "legacy"
         },
         "id": {
           "description": "Identifier for this thread. Codex-generated thread IDs are UUIDv7.",
@@ -1890,6 +2007,14 @@
       "enum": [
         "waitingOnApproval",
         "waitingOnUserInput"
+      ],
+      "type": "string"
+    },
+    "ThreadHistoryMode": {
+      "description": "History contract reported to clients that predate the single durable store.",
+      "enum": [
+        "legacy",
+        "paginated"
       ],
       "type": "string"
     },
@@ -8191,6 +8316,16 @@
       "anyOf": [
         {
           "$ref": "#/definitions/ReasoningEffort"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "sandbox": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/LegacySandboxPolicy"
         },
         {
           "type": "null"

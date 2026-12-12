@@ -290,6 +290,26 @@ pub fn preview_remote_notification(message: &mut OutgoingMessage) {
     let OutgoingMessage::AppServerNotification(notification) = message else {
         return;
     };
+    if let ServerNotification::ThreadSettingsUpdated(notice) = notification {
+        use codex_app_server_protocol_types::LegacyCollaborationMode;
+        use codex_app_server_protocol_types::LegacyCollaborationSettings;
+        use codex_app_server_protocol_types::LegacySandboxPolicy;
+        use codex_app_server_protocol_types::ModeKind;
+
+        let settings = &mut notice.thread_settings;
+        settings.sandbox_policy = Some(LegacySandboxPolicy::for_remote(
+            &settings.permission_profile,
+            &settings.cwd,
+        ));
+        settings.collaboration_mode = Some(LegacyCollaborationMode {
+            mode: ModeKind::Default,
+            settings: LegacyCollaborationSettings {
+                model: settings.model.clone(),
+                reasoning_effort: settings.effort.clone(),
+                developer_instructions: None,
+            },
+        });
+    }
     preview(NOTICE_TEXT_BYTES, |visit| match notification {
         ServerNotification::ItemStarted(notice) => typed_item(&mut notice.item, visit),
         ServerNotification::ItemCompleted(notice) => typed_item(&mut notice.item, visit),

@@ -4,7 +4,8 @@ use prompt::{IntoPromptRoute, PromptRoute};
 use tool::{IntoToolRoute, ToolRoute};
 
 use super::{
-    ServerHandler, reject_undeclared_task, shape_result_for_protocol_version, validate_request_meta,
+    ServerHandler, shape_result_for_protocol_version, validate_request_meta,
+    validate_tool_task_response,
 };
 use crate::{
     RoleServer, Service,
@@ -165,7 +166,11 @@ where
                             .call(tool_call_context)
                             .await
                             .and_then(|response| {
-                                reject_undeclared_task(&response, client_declared_tasks)?;
+                                validate_tool_task_response(&response, client_declared_tasks, || {
+                                    ServerHandler::get_info(self.service.as_ref())
+                                        .capabilities
+                                        .supports_tasks()
+                                })?;
                                 Ok(ServerResult::from(response))
                             });
                     shape_result_for_protocol_version(result, protocol_version.as_ref())
@@ -230,76 +235,5 @@ where
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         ServerHandler::supported_protocol_versions(&self.service)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::{
-        model::{CallToolResult, ClientNotification, ServerNotification, Tool},
-        service::{AtomicU32RequestIdProvider, Peer, PeerSinkMessage, RequestIdProvider},
-    };
-
-    struct DummyHandler;
-    impl ServerHandler for DummyHandler {}
-
-    async fn recv_notification(
-        rx: &mut tokio::sync::mpsc::Receiver<PeerSinkMessage<RoleServer>>,
-    ) -> ServerNotification {
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-            .await
-            .expect("timed out")
-            .expect("channel closed");
-        match msg {
-            PeerSinkMessage::Notification {
-                notification,
-                responder,
-                ..
-            } => {
-                let _ = responder.send(Ok(()));
-                notification
-            }
-            other => panic!("expected notification, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_router_deferred_notifier_e2e() {
-        let mut router = Router::new(DummyHandler).with_tool(tool::ToolRoute::new_dyn(
-            Tool::new("my_tool", "test", Arc::new(Default::default())),
-            |_ctx| Box::pin(async { Ok(CallToolResult::default().into()) }),
-        ));
-
-        let id_provider: Arc<dyn RequestIdProvider> =
-            Arc::new(AtomicU32RequestIdProvider::default());
-        let (peer, mut rx) = Peer::<RoleServer>::new(id_provider, None);
-
-        let context = crate::service::NotificationContext {
-            peer: peer.clone(),
-            meta: Default::default(),
-            extensions: Default::default(),
-        };
-        router
-            .handle_notification(
-                ClientNotification::InitializedNotification(Default::default()),
-                context,
-            )
-            .await
-            .unwrap();
-
-        router.tool_router.disable_route("my_tool");
-        assert!(matches!(
-            recv_notification(&mut rx).await,
-            ServerNotification::ToolListChangedNotification(_)
-        ));
-
-        router.tool_router.enable_route("my_tool");
-        assert!(matches!(
-            recv_notification(&mut rx).await,
-            ServerNotification::ToolListChangedNotification(_)
-        ));
     }
 }

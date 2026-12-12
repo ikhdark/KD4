@@ -8,6 +8,7 @@ import type { ReasoningEffort } from "../ReasoningEffort";
 import type { ActivePermissionProfile } from "./ActivePermissionProfile";
 import type { ApprovalsReviewer } from "./ApprovalsReviewer";
 import type { AskForApproval } from "./AskForApproval";
+import type { LegacySandboxPolicy } from "./LegacySandboxPolicy";
 import type { Thread } from "./Thread";
 import type { TurnsPage } from "./TurnsPage";
 
@@ -19,7 +20,7 @@ instructionSources: Array<LegacyAppPathString>, approvalPolicy: AskForApproval,
 /**
  * Reviewer currently used for approval requests on this thread.
  */
-approvalsReviewer: ApprovalsReviewer,
+approvalsReviewer: ApprovalsReviewer, sandbox?: LegacySandboxPolicy,
 /**
  * Exact permission profile enforced for this thread.
  */

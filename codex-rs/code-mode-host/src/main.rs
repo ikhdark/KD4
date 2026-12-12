@@ -18,12 +18,19 @@ fn run() -> anyhow::Result<()> {
     // Never invoke the default synchronous stderr panic hook. The lossy sink
     // also bounds panic reporting before supervised tasks can unwind.
     std::panic::set_hook(Box::new(|panic| tracing::error!(%panic, "code-mode host panicked")));
-    tracing_subscriber::fmt()
+    use tracing_subscriber::util::SubscriberInitExt;
+    if let Err(error) = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_ansi(false)
         .with_writer(telemetry_writer)
+        .finish()
         .try_init()
-        .map_err(|error| anyhow::anyhow!("initialize code-mode host telemetry: {error}"))?;
+    {
+        if !error.subscriber_installed() {
+            return Err(anyhow::anyhow!("initialize code-mode host telemetry: {error}"));
+        }
+        tracing::warn!(%error, "tracing is active without the log bridge");
+    }
     if let Err(error) = codex_process_hardening::disable_execution_speed_throttling() {
         tracing::warn!(%error, "could not disable automatic background CPU throttling");
     }

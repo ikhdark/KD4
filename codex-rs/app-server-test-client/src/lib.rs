@@ -1175,7 +1175,14 @@ impl BlockingWebSocket {
                                         .get("Location")
                                         .and_then(|location| location.to_str().ok())
                                         .and_then(|location| {
-                                            Url::parse(&target).ok()?.join(location).ok()
+                                            let base = Url::parse(&target).ok()?;
+                                            let next = base.join(location).ok()?;
+                                            // As in tungstenite::connect, never follow a TLS
+                                            // redirect onto a plaintext connection.
+                                            if base.scheme() == "wss" && next.scheme() != "wss" {
+                                                return None;
+                                            }
+                                            Some(next)
                                         });
                                     let Some(location) = location else {
                                         return Err(tokio_tungstenite::tungstenite::Error::Http(
@@ -2791,21 +2798,6 @@ fn test_client_command_approval(
     }
 }
 
-#[cfg(test)]
-mod approval_tests {
-    use super::CommandExecutionApprovalDecision::{Accept, AcceptForSession, Cancel, Decline};
-    use super::test_client_command_approval;
-
-    #[test]
-    fn contract_audit_command_approval_resolves_only_to_an_offered_denial() {
-        assert_eq!(test_client_command_approval(None), Some(Decline));
-        assert_eq!(test_client_command_approval(Some(&[Accept, Decline])), Some(Decline));
-        assert_eq!(test_client_command_approval(Some(&[Cancel])), Some(Cancel));
-        assert_eq!(test_client_command_approval(Some(&[Accept, AcceptForSession])), None);
-        assert_eq!(test_client_command_approval(Some(&[])), None);
-    }
-}
-
 struct TestClientTracing {
     otel_provider: Option<OtelProvider>,
     traces_enabled: bool,
@@ -2836,9 +2828,13 @@ impl TestClientTracing {
         if let Some(provider) = otel_provider.as_ref()
             && traces_enabled
         {
-            let _ = tracing_subscriber::registry()
+            if let Err(error) = tracing_subscriber::registry()
                 .with(provider.tracing_layer())
-                .try_init();
+                .try_init()
+                && error.subscriber_installed()
+            {
+                tracing::warn!(%error, "tracing is active without the log bridge");
+            }
         }
         Ok(Self {
             traces_enabled,

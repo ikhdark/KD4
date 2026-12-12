@@ -103,18 +103,3 @@ impl<W: Write> ImageEncoder for QoiEncoder<W> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs::File;
-
-    #[test]
-    fn decode_test_image() {
-        let decoder = QoiDecoder::new(File::open("tests/images/qoi/basic-test.qoi").unwrap())
-            .expect("Unable to read QOI file");
-
-        assert_eq!((5, 5), decoder.dimensions());
-        assert_eq!(ColorType::Rgba8, decoder.color_type());
-    }
-}

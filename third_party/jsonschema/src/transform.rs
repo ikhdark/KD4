@@ -23,14 +23,6 @@ impl Default for Budget {
     }
 }
 impl Budget {
-    #[cfg(test)]
-    pub(crate) fn with_nodes(nodes: usize) -> Self {
-        Self {
-            nodes,
-            ..Self::default()
-        }
-    }
-
     pub(crate) fn visit(&mut self, depth: usize, uri: &str) -> Result<(), Error> {
         if depth > MAX_DEPTH {
             return Err(failure(uri, "schema transformation nesting limit exceeded"));

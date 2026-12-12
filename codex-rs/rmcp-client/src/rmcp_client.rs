@@ -18,6 +18,7 @@ use codex_utils_path_uri::LegacyAppPathString;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use rmcp::model::CallToolRequestParams;
+use rmcp::model::CallToolResponse;
 use rmcp::model::CallToolResult;
 use rmcp::model::CancelledNotification;
 use rmcp::model::CancelledNotificationParam;
@@ -25,12 +26,15 @@ use rmcp::model::ClientNotification;
 use rmcp::model::ClientRequest;
 use rmcp::model::CustomNotification;
 use rmcp::model::CustomRequest;
+use rmcp::model::DEFAULT_MRTR_MAX_ROUNDS;
 use rmcp::model::ElicitRequestParams;
 use rmcp::model::ElicitResult;
 use rmcp::model::ElicitationAction;
 use rmcp::model::Extensions;
 use rmcp::model::InitializeRequestParams;
 use rmcp::model::InitializeResult;
+use rmcp::model::InputRequiredResult;
+use rmcp::model::InputResponses;
 use rmcp::model::ListResourceTemplatesRequest;
 use rmcp::model::ListResourceTemplatesResult;
 use rmcp::model::ListResourcesRequest;
@@ -40,6 +44,7 @@ use rmcp::model::ListToolsResult;
 use rmcp::model::PaginatedRequestParams;
 use rmcp::model::PingRequest;
 use rmcp::model::ProgressNotificationParam;
+use rmcp::model::ProtocolVersion;
 use rmcp::model::ReadResourceRequest;
 use rmcp::model::ReadResourceRequestParams;
 use rmcp::model::ReadResourceResult;
@@ -491,6 +496,7 @@ struct TrackedRequest {
 #[derive(Clone)]
 struct OperationRequestTracker {
     current: Arc<StdMutex<Option<TrackedRequest>>>,
+    dispatch_started: Arc<AtomicBool>,
     pause_state: ElicitationPauseState,
     pause_registry: Option<ElicitationPauseRegistry>,
 }
@@ -499,6 +505,7 @@ impl OperationRequestTracker {
     fn new(pause_registry: Option<ElicitationPauseRegistry>) -> Self {
         Self {
             current: Arc::default(),
+            dispatch_started: Arc::default(),
             pause_state: ElicitationPauseState::new(),
             pause_registry,
         }
@@ -658,8 +665,9 @@ async fn send_tracked_request_observed(
         .pause_registry
         .as_ref()
         .map(|registry| registry.register(tracker.pause_state.clone()));
+    // A transport error or future drop from here does not prove no send.
+    tracker.dispatch_started.store(true, Ordering::Release);
     if let Some(attempted) = attempted {
-        // From here a transport error or future drop does not prove no send.
         attempted.store(true, Ordering::Release);
     }
     if let Some(on_dispatch) = on_dispatch {
@@ -682,6 +690,30 @@ async fn send_tracked_request_observed(
     }
     tracker.clear(&id);
     response
+}
+
+fn supports_input_rounds(service: &RunningClientService) -> bool {
+    service
+        .peer()
+        .peer_info()
+        .is_some_and(|info| info.protocol_version >= ProtocolVersion::V_2026_07_28)
+}
+
+async fn prepare_tracked_input_round(
+    service: &RunningClientService,
+    tracker: &OperationRequestTracker,
+    result: InputRequiredResult,
+    state_only_rounds: &mut usize,
+) -> std::result::Result<(Option<InputResponses>, Option<String>), service::ServiceError> {
+    // A local MRTR elicitation may wait for the user even when there is
+    // no pending wire request. Use the same active-time accounting.
+    let _pause_registration = tracker
+        .pause_registry
+        .as_ref()
+        .map(|registry| registry.register(tracker.pause_state.clone()));
+    service
+        .prepare_input_required_retry(result, state_only_rounds)
+        .await
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1037,19 +1069,40 @@ impl RmcpClient {
         timeout: Option<Duration>,
     ) -> Result<ReadResourceResult> {
         self.run_service_operation("resources/read", timeout, move |service, tracker| {
-            let request = ReadResourceRequest::new(params.clone());
+            let mut params = params.clone();
             async move {
-                match send_tracked_request(
-                    service,
-                    tracker,
-                    ClientRequest::ReadResourceRequest(request),
-                    rmcp::service::PeerRequestOptions::no_options(),
-                )
-                .await?
-                {
-                    ServerResult::ReadResourceResult(result) => Ok(result),
-                    _ => Err(rmcp::service::ServiceError::UnexpectedResponse),
+                let mut state_only_rounds = 0;
+                for round in 0..DEFAULT_MRTR_MAX_ROUNDS {
+                    let result = send_tracked_request(
+                        service.clone(),
+                        tracker.clone(),
+                        ClientRequest::ReadResourceRequest(ReadResourceRequest::new(params.clone())),
+                        service::PeerRequestOptions::no_options(),
+                    )
+                    .await?;
+                    match result {
+                        ServerResult::ReadResourceResult(result) => return Ok(result),
+                        ServerResult::InputRequiredResult(result)
+                            if supports_input_rounds(&service) =>
+                        {
+                            if round + 1 == DEFAULT_MRTR_MAX_ROUNDS {
+                                break;
+                            }
+                            (params.input_responses, params.request_state) =
+                                prepare_tracked_input_round(
+                                    &service,
+                                    &tracker,
+                                    result,
+                                    &mut state_only_rounds,
+                                )
+                                .await?;
+                        }
+                        _ => return Err(service::ServiceError::UnexpectedResponse),
+                    }
                 }
+                Err(service::ServiceError::InputRequiredRoundsExceeded {
+                    max_rounds: DEFAULT_MRTR_MAX_ROUNDS,
+                })
             }
             .boxed()
         })
@@ -1115,36 +1168,62 @@ impl RmcpClient {
         rmcp_params.arguments = arguments;
         let attempted = AtomicBool::new(false);
         let attempted = observation.dispatch_started.unwrap_or(&attempted);
+        let preparing_continuation = AtomicBool::new(false);
+        let in_continuation = &preparing_continuation;
         let result = self
             .run_service_operation_with_timing(
                 "tools/call",
                 active_timeout,
                 move |service, tracker| {
-                    let rmcp_params = rmcp_params.clone();
+                    let mut rmcp_params = rmcp_params.clone();
                     let meta = meta.clone();
                     async move {
-                        let mut options = rmcp::service::PeerRequestOptions::no_options();
-                        options.meta = meta;
                         let _wall_guard =
                             observation.wall_timed_out.map(|expired| WallTimeoutGuard {
                                 expired,
                                 tracker: tracker.clone(),
                             });
-                        let result = send_tracked_request_observed(
-                            service,
-                            tracker,
-                            ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
-                                rmcp_params,
-                            )),
-                            options,
-                            Some(attempted),
-                            observation.on_dispatch,
-                        )
-                        .await;
-                        match result? {
-                            ServerResult::CallToolResult(result) => Ok(result),
-                            _ => Err(rmcp::service::ServiceError::UnexpectedResponse),
+                        let mut state_only_rounds = 0;
+                        for round in 0..DEFAULT_MRTR_MAX_ROUNDS {
+                            let mut options = service::PeerRequestOptions::no_options();
+                            options.meta = meta.clone();
+                            let result = send_tracked_request_observed(
+                                service.clone(),
+                                tracker.clone(),
+                                ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
+                                    rmcp_params.clone(),
+                                )),
+                                options,
+                                Some(attempted),
+                                if round == 0 { observation.on_dispatch } else { None },
+                            )
+                            .await?;
+                            match CallToolResponse::try_from(result)? {
+                                CallToolResponse::Complete(result) => return Ok(result),
+                                CallToolResponse::InputRequired(result)
+                                    if supports_input_rounds(&service) =>
+                                {
+                                    in_continuation.store(true, Ordering::Release);
+                                    if round + 1 == DEFAULT_MRTR_MAX_ROUNDS {
+                                        break;
+                                    }
+                                    (rmcp_params.input_responses, rmcp_params.request_state) =
+                                        prepare_tracked_input_round(
+                                            &service,
+                                            &tracker,
+                                            result,
+                                            &mut state_only_rounds,
+                                        )
+                                        .await?;
+                                    in_continuation.store(false, Ordering::Release);
+                                }
+                                // This client does not advertise the Tasks extension.
+                                _ => return Err(service::ServiceError::UnexpectedResponse),
+                            }
                         }
+                        Err(service::ServiceError::InputRequiredRoundsExceeded {
+                            max_rounds: DEFAULT_MRTR_MAX_ROUNDS,
+                        })
                     }
                     .boxed()
                 },
@@ -1154,13 +1233,11 @@ impl RmcpClient {
             // A reply of the wrong type (including an undeclared task or
             // continuation) is not a completion receipt. Keep this call owned
             // and do not treat the unexpected response as safe to resubmit.
-            let received_terminal_error = matches!(
-                operation_service_error(&source),
-                Some(
-                    rmcp::service::ServiceError::McpError(_)
-                        | rmcp::service::ServiceError::InputRequiredRoundsExceeded { .. }
-                )
-            );
+            let received_terminal_error = !preparing_continuation.load(Ordering::Acquire)
+                && matches!(
+                    operation_service_error(&source),
+                    Some(rmcp::service::ServiceError::McpError(_))
+                );
             if attempted.load(Ordering::Acquire) && !received_terminal_error && !is_timeout_error(&source) {
                 ClientOperationError::CompletionUnknown { source }.into()
             } else {
@@ -1437,7 +1514,8 @@ impl RmcpClient {
             {
                 Ok(result) => result,
                 Err(()) => {
-                    let request_was_pending = tracker.mark_pending_timeout();
+                    tracker.mark_pending_timeout();
+                    let dispatch_started = tracker.dispatch_started.load(Ordering::Acquire);
                     let tracker = tracker.clone();
                     tokio::spawn(async move {
                         tracker.cancel_current("request timeout").await;
@@ -1445,7 +1523,7 @@ impl RmcpClient {
                     Err(ClientOperationError::Timeout {
                         label: label.to_string(),
                         duration,
-                        completion_unknown: label == "tools/call" && request_was_pending,
+                        completion_unknown: label == "tools/call" && dispatch_started,
                     }
                     .into())
                 }

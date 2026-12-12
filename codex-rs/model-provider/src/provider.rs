@@ -93,6 +93,10 @@ pub(crate) fn request_api_provider(auth_manager: Option<&AuthManager>) -> Result
 }
 
 impl ModelProvider {
+    // Provider support, not authorization or per-turn tool availability.
+    pub const SUPPORTS_IMAGE_GENERATION: bool = true;
+    pub const SUPPORTS_WEB_SEARCH: bool = true;
+
     pub fn auth_manager(&self) -> Option<Arc<AuthManager>> {
         self.auth_manager.clone()
     }

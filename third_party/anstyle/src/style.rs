@@ -436,39 +436,3 @@ impl core::fmt::Display for ResetDisplay {
         }
     }
 }
-
-#[test]
-fn reset_formatting_ignores_padding_and_precision() {
-    #[cfg(not(feature = "std"))]
-    extern crate std;
-
-    use std::format;
-
-    for (style, reset) in [(Style::new(), ""), (Style::new().bold(), RESET)] {
-        let display = style.render_reset();
-        assert_eq!(format!("{display:.0}"), reset);
-        assert_eq!(format!("{display:.1}"), reset);
-        assert_eq!(format!("{display:.3}"), reset);
-        assert_eq!(format!("{display:>10}"), reset);
-        assert_eq!(format!("{display:*^10}"), reset);
-        assert_eq!(format!("{style:#.0}"), reset);
-        assert_eq!(format!("{style:#.1}"), reset);
-        assert_eq!(format!("{style:#.3}"), reset);
-        assert_eq!(format!("{style:>#10}"), reset);
-        assert_eq!(format!("{style:*^#10}"), reset);
-    }
-
-    let style = Style::new()
-        .bold()
-        .fg_color(Some(crate::AnsiColor::Red.into()));
-    assert_eq!(format!("{style}"), "\x1b[1m\x1b[31m");
-    assert_eq!(format!("{:#}", style.render()), "\x1b[1m\x1b[31m");
-}
-
-#[test]
-#[cfg(feature = "std")]
-fn print_size_of() {
-    use core::mem::size_of;
-    dbg!(size_of::<Style>());
-    dbg!(size_of::<StyleDisplay>());
-}

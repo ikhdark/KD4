@@ -227,10 +227,10 @@ impl<'a> Record<'a> {
         self.values.record(visitor)
     }
 
-    /// Returns the number of fields that would be visited from this `Record`
-    /// when [`Record::record()`] is called
+    /// Returns the number of field slots in this `Record`, including slots
+    /// without values.
     ///
-    /// [`Record::record()`]: Record::record()
+    /// To observe which values were recorded, use [`Record::record()`].
     pub fn len(&self) -> usize {
         self.values.len()
     }
