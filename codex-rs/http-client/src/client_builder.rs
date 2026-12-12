@@ -29,6 +29,7 @@ pub(crate) static CONNECT_BUDGET: LazyLock<Arc<tokio::sync::Semaphore>> =
 pub struct HttpClientBuilder {
     default_headers: Option<HeaderMap>,
     follow_redirects: bool,
+    disable_protocol_retries: bool,
     connect_timeout: Option<Duration>,
     request_timeout: Option<Option<Duration>>,
     tls_certs_only: Option<Vec<reqwest::Certificate>>,
@@ -51,6 +52,12 @@ impl HttpClientBuilder {
 
     pub fn without_redirects(mut self) -> Self {
         self.follow_redirects = false;
+        self
+    }
+
+    /// Use a single dispatch even for cloneable request bodies.
+    pub fn without_protocol_retries(mut self) -> Self {
+        self.disable_protocol_retries = true;
         self
     }
 
@@ -158,6 +165,9 @@ impl HttpClientBuilder {
             .pool_max_idle_origins(MAX_IDLE_ORIGINS_PER_CLIENT)
             .connect_budget(Arc::clone(&CONNECT_BUDGET))
             .dns_resolver(Arc::clone(&crate::system_dns::SYSTEM_RESOLVER));
+        if self.disable_protocol_retries {
+            builder = builder.retry(reqwest::retry::never());
+        }
         if let Some(default_headers) = self.default_headers {
             builder = builder.default_headers(default_headers);
         }
@@ -189,6 +199,7 @@ impl Default for HttpClientBuilder {
         Self {
             default_headers: None,
             follow_redirects: true,
+            disable_protocol_retries: false,
             connect_timeout: None,
             request_timeout: None,
             tls_certs_only: None,

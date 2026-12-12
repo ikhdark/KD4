@@ -34,8 +34,8 @@ pub struct ThreadUsage {
 }
 
 #[derive(Serialize)]
-struct ThreadUsageQueryRequest<'a> {
-    thread_ids: &'a [&'a str],
+pub(super) struct ThreadUsageQueryRequest<'a> {
+    pub(super) thread_ids: &'a [&'a str],
 }
 
 #[derive(Deserialize)]
@@ -79,19 +79,26 @@ impl Client {
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .json(&ThreadUsageQueryRequest { thread_ids });
         let (body, _) = self.exec_request_detailed(request, "POST", url).await?;
-        let response: ThreadUsageQueryResponse = serde_json::from_str(&body)
-            .map_err(|_| RequestError::Other(anyhow!("Invalid thread usage response.")))?;
-        let mut seen = std::collections::HashSet::new();
-        if response
-            .threads
-            .iter()
-            .any(|row| !requested.contains(row.thread_id.as_str()) || !seen.insert(&row.thread_id))
-        {
-            return Err(RequestError::from(anyhow!(
-                "thread usage returned unexpected threads"
-            )));
-        }
-        Ok(response.threads)
+        decode_thread_usage(&body, &requested)
     }
+}
+
+pub(super) fn decode_thread_usage(
+    body: &str,
+    requested: &std::collections::HashSet<&str>,
+) -> Result<Vec<ThreadUsage>, RequestError> {
+    let response: ThreadUsageQueryResponse = serde_json::from_str(body)
+        .map_err(|_| RequestError::Other(anyhow!("Invalid thread usage response.")))?;
+    let mut seen = std::collections::HashSet::new();
+    if response
+        .threads
+        .iter()
+        .any(|row| !requested.contains(row.thread_id.as_str()) || !seen.insert(&row.thread_id))
+    {
+        return Err(RequestError::from(anyhow!(
+            "thread usage returned unexpected threads"
+        )));
+    }
+    Ok(response.threads)
 }
 

@@ -193,6 +193,11 @@ struct ProviderObservations {
     response_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_service_tier: Option<String>,
+    /// The accepted completion's own evidence, not an earlier phase or the request.
+    /// Null means that completion did not report a tier. Check the conflict flags
+    /// before using a reported value; omission means no usable completion evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completed_response_service_tier: Option<Option<String>>,
     response_service_tier_invalid: bool,
     // Fixed-size per-attempt phase history; overflow isn't complete coverage.
     service_tier_observations: Vec<ProviderTierObservation>,
@@ -225,6 +230,58 @@ struct ProviderObservations {
     reasoning_item_open_us: Option<u64>,
 }
 
+impl ProviderObservations {
+    fn record_service_tier(&mut self, observation: &mut codex_api::ProviderObservation, now_us: u64) {
+        let phase = match observation.phase {
+            "scoped_output_tokens" => "in_progress",
+            phase => phase,
+        };
+        let id = observation.response_id.as_deref();
+        let invalid = observation.response_service_tier_invalid
+            || observation.invalid_source_fields
+            || now_us == u64::MAX
+            || id.is_none()
+            || self.response_id.as_deref().is_some_and(|previous| Some(previous) != id);
+        let tier = observation.response_service_tier.take();
+        if phase == "completed" && !invalid {
+            self.completed_response_service_tier = Some(tier.clone());
+        }
+        if tier.is_none() && !observation.response_service_tier_invalid {
+            return;
+        }
+
+        self.response_service_tier_invalid |= invalid
+            || self.service_tier_observations.iter().any(|previous| {
+                previous.service_tier.as_deref().zip(tier.as_deref())
+                    .is_some_and(|(earlier, current)| {
+                        earlier != current
+                            && (previous.phase == phase
+                                || (earlier != "auto" && current != "auto"))
+                    })
+            });
+        if !self.response_service_tier_invalid
+            && let Some(tier) = tier.as_ref()
+            && (phase == "completed" || self.response_service_tier.is_none())
+        {
+            self.response_service_tier = Some(tier.clone());
+        }
+        if self.service_tier_observations.len() < 16 {
+            self.service_tier_observations.push(ProviderTierObservation {
+                phase,
+                at_us: now_us,
+                response_id: observation.response_id.clone(),
+                service_tier: tier,
+                invalid,
+            });
+        } else {
+            // Dropped detail precludes a qualified completed tier; it
+            // does not turn a consistent raw label into a conflict.
+            self.service_tier_observations_dropped =
+                self.service_tier_observations_dropped.saturating_add(1);
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 struct ProviderTierObservation {
     phase: &'static str,
@@ -240,6 +297,14 @@ fn is_service_tier_label(tier: &str) -> bool {
         && tier.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RequestServiceTierStatus {
+    Present,
+    Omitted,
+    Redacted,
+}
+
 #[derive(Debug, Default)]
 struct ModelAttemptOffsets {
     provider_observations: Option<ProviderObservations>,
@@ -248,6 +313,7 @@ struct ModelAttemptOffsets {
     request_dialect: Option<&'static str>,
     selected_service_tier: Option<Option<String>>,
     requested_service_tier: Option<String>,
+    request_service_tier_status: Option<RequestServiceTierStatus>,
     /// Routing hint sent by the
     /// handshake header of the WebSocket connection that carried this attempt.
     routing_hint_carrier: Option<&'static str>,
@@ -285,7 +351,7 @@ struct ModelAttemptClock {
 impl ModelAttemptClock {
     fn record_request_projection(
         &self,
-        request: &ResponsesApiRequest,
+        request: &ResponseCreateWsRequest,
         selected_service_tier: Option<&str>,
     ) {
         let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -295,9 +361,14 @@ impl ModelAttemptClock {
             Some(tier) if is_service_tier_label(tier) => Some(Some(tier.to_owned())),
             Some(_) => None,
         };
-        offsets.requested_service_tier = request.service_tier.as_deref()
-            .filter(|tier| is_service_tier_label(tier))
-            .map(str::to_owned);
+        match request.service_tier.as_deref() {
+            None => offsets.request_service_tier_status = Some(RequestServiceTierStatus::Omitted),
+            Some(tier) if is_service_tier_label(tier) => {
+                offsets.request_service_tier_status = Some(RequestServiceTierStatus::Present);
+                offsets.requested_service_tier = Some(tier.to_owned());
+            }
+            Some(_) => offsets.request_service_tier_status = Some(RequestServiceTierStatus::Redacted),
+        }
         offsets.request_dialect = Some("responses_lite");
         offsets.prompt_cache_comparison_response_id = Some(
             request
@@ -323,7 +394,7 @@ impl ModelAttemptClock {
             .map(str::to_owned);
     }
 
-    fn record_provider_observation(&self, observation: codex_api::ProviderObservation) {
+    fn record_provider_observation(&self, mut observation: codex_api::ProviderObservation) {
         if let Some(count) = observation.output_token_receipts {
             let now_us = self.elapsed_us();
             let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -360,6 +431,12 @@ impl ModelAttemptClock {
             receipts.record_scoped(packet, expected.as_deref(), &observation, now_us);
         }
         if observation.phase == "scoped_output_tokens" {
+            // An in-progress frame can carry independent tier and token receipts.
+            if observation.response_service_tier.is_some() || observation.response_service_tier_invalid {
+                offsets.provider_observations.get_or_insert_with(|| ProviderObservations {
+                    version: 1, ..Default::default()
+                }).record_service_tier(&mut observation, now_us);
+            }
             return;
         }
         if observation.phase == "completed"
@@ -380,6 +457,7 @@ impl ModelAttemptClock {
             version: 1, ..Default::default()
         });
         evidence.invalid |= observation.invalid_source_fields || now_us == u64::MAX;
+        evidence.record_service_tier(&mut observation, now_us);
         // A locally rejected completion can still carry owned diagnostic data,
         // but only an accepted completion can qualify the attempt's output receipts.
         if matches!(observation.phase, "completed" | "completed_rejected") {
@@ -399,43 +477,6 @@ impl ModelAttemptClock {
                 evidence.server_timing_invalid |= evidence.server_timing
                     .as_ref().is_some_and(|previous| previous != &timing);
                 evidence.server_timing.get_or_insert(timing);
-            }
-        }
-        if observation.response_service_tier.is_some() || observation.response_service_tier_invalid {
-            let id = observation.response_id.as_deref();
-            let invalid = observation.response_service_tier_invalid
-                || observation.invalid_source_fields
-                || now_us == u64::MAX
-                || id.is_none()
-                || evidence.response_id.as_deref().is_some_and(|previous| Some(previous) != id);
-            evidence.response_service_tier_invalid |= invalid
-                || evidence.service_tier_observations.iter().any(|previous| {
-                    previous.service_tier.as_deref().zip(observation.response_service_tier.as_deref())
-                        .is_some_and(|(earlier, current)| {
-                            earlier != current
-                                && (previous.phase == observation.phase
-                                    || (earlier != "auto" && current != "auto"))
-                        })
-                });
-            if !evidence.response_service_tier_invalid
-                && let Some(tier) = observation.response_service_tier.as_ref()
-                && (observation.phase == "completed" || evidence.response_service_tier.is_none())
-            {
-                evidence.response_service_tier = Some(tier.clone());
-            }
-            if evidence.service_tier_observations.len() < 16 {
-                evidence.service_tier_observations.push(ProviderTierObservation {
-                    phase: observation.phase,
-                    at_us: now_us,
-                    response_id: observation.response_id.clone(),
-                    service_tier: observation.response_service_tier,
-                    invalid,
-                });
-            } else {
-                // Dropped detail precludes a qualified completed tier; it
-                // does not turn a consistent raw label into a conflict.
-                evidence.service_tier_observations_dropped =
-                    evidence.service_tier_observations_dropped.saturating_add(1);
             }
         }
         if let Some(id) = observation.response_id {
@@ -783,9 +824,12 @@ struct ModelStreamDelivery {
     /// Null means no selection; omission means the selection was not recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     selected_service_tier: Option<Option<String>>,
-    /// Legacy field name: value from the projected request, not the input selection.
+    /// Bounded label from the final payload at send entry, not the selection.
     #[serde(skip_serializing_if = "Option::is_none")]
     requested_service_tier: Option<String>,
+    /// Absent means send entry was not observed (or the producer predates this receipt).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_service_tier_status: Option<RequestServiceTierStatus>,
     /// Routing came from the WebSocket handshake; absence means no hint was sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     routing_hint_carrier: Option<&'static str>,
@@ -887,6 +931,7 @@ struct ModelStreamDeliveryObserver {
     clock: Option<ModelAttemptClock>,
     turn_timing: Option<Arc<TurnTimingState>>,
     summary: ModelStreamDelivery,
+    awaiting_stream: bool,
     published: bool,
 }
 
@@ -909,6 +954,7 @@ impl ModelStreamDeliveryObserver {
                 gap_histogram_upper_bounds_us: MODEL_STREAM_GAP_BOUNDS_US,
                 ..Default::default()
             },
+            awaiting_stream: false,
             published: false,
         }
     }
@@ -972,15 +1018,19 @@ impl ModelStreamDeliveryObserver {
         if self.published {
             return;
         }
-        self.published = true;
         let (Some(identity), Some(clock)) = (&self.identity, &self.clock) else {
             return;
         };
-        self.summary.complete = complete;
         let offsets = clock
             .offsets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.awaiting_stream && offsets.dispatch_ready_us.is_none() {
+            // Without a stream, do not manufacture a receipt for an unsent request.
+            return;
+        }
+        self.published = true;
+        self.summary.complete = complete;
         self.summary.dispatch_ready_us = offsets.dispatch_ready_us;
         self.summary.completed_us = offsets.completed_us.unwrap_or_else(|| clock.elapsed_us());
         self.summary.connection_setup_us = offsets.connection_setup_us;
@@ -994,7 +1044,10 @@ impl ModelStreamDeliveryObserver {
         self.summary.request_model = offsets.request_model.clone();
         self.summary.request_dialect = offsets.request_dialect;
         self.summary.selected_service_tier = offsets.selected_service_tier.clone();
-        self.summary.requested_service_tier = offsets.requested_service_tier.clone();
+        if offsets.dispatch_ready_us.is_some() {
+            self.summary.requested_service_tier = offsets.requested_service_tier.clone();
+            self.summary.request_service_tier_status = offsets.request_service_tier_status;
+        }
         self.summary.prompt_cache_comparison_response_id = offsets.prompt_cache_comparison_response_id.clone();
         self.summary.routing_hint_carrier = offsets.routing_hint_carrier;
         self.summary.routing_hint = offsets.routing_hint.clone();
@@ -5118,12 +5171,6 @@ impl ModelClientSession {
             } else {
                 self.client.attach_cache_comparison(&client_setup, model_info, &mut request)
             };
-            if let Some(clock) = attempt_clock.as_ref() {
-                clock.record_request_projection(
-                    &request,
-                    service_tier.as_deref(),
-                );
-            }
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -5412,6 +5459,9 @@ impl ModelClientSession {
             let ResponsesWsRequest::ResponseCreate(ws_payload) = &mut ws_request;
             self.client
                 .prepare_response_items_for_request(&mut ws_payload.input);
+            if let Some(clock) = attempt_clock.as_ref() {
+                clock.record_request_projection(ws_payload, service_tier.as_deref());
+            }
             let logical_request_for_measurement = if warmup {
                 None
             } else {
@@ -5569,6 +5619,14 @@ impl ModelClientSession {
                     stable_context_fingerprint,
                 }
             });
+            // Own delivery evidence across the send itself: a dispatched request
+            // can fail or be cancelled before a response stream is handed back.
+            let mut delivery = ModelStreamDeliveryObserver::new(
+                attempt_identity.clone(),
+                attempt_clock.clone(),
+                turn_timing.clone(),
+            );
+            delivery.awaiting_stream = true;
             self.request_entered_transport = true;
             let stream_result = websocket_connection
                 .stream_request_with_payload_observer(
@@ -5791,6 +5849,7 @@ impl ModelClientSession {
                 Ok(stream) => stream,
                 Err(err) => {
                     let err = map_api_error(err);
+                    delivery.publish(false);
                     let captured = join_request_capture(pending_capture.take()).await;
                     finish_failed_model_attempt(&mut attempt, SelectedOutputTools::default());
                     captured?;
@@ -5834,6 +5893,7 @@ impl ModelClientSession {
                 stream_result,
                 request_session_telemetry,
                 attempt,
+                delivery,
                 cache_comparison,
                 /*retain_ancestry*/ may_have_sent,
             );
@@ -6155,6 +6215,7 @@ fn map_response_stream(
     api_stream: codex_api::ResponseStream,
     session_telemetry: SessionTelemetry,
     attempt: Option<ModelAttemptState>,
+    delivery: ModelStreamDeliveryObserver,
     cache_comparison: Option<CacheComparisonCompletion>,
     retain_ancestry: bool,
 ) -> (ResponseStream, Option<oneshot::Receiver<LastResponse>>) {
@@ -6184,6 +6245,7 @@ fn map_response_stream(
         api_stream,
         session_telemetry,
         attempt,
+        delivery,
         retain_ancestry,
     )
 }
@@ -6193,6 +6255,7 @@ fn map_response_events<S>(
     api_stream: S,
     session_telemetry: SessionTelemetry,
     mut attempt: Option<ModelAttemptState>,
+    mut delivery: ModelStreamDeliveryObserver,
     retain_ancestry: bool,
 ) -> (ResponseStream, Option<oneshot::Receiver<LastResponse>>)
 where
@@ -6228,15 +6291,11 @@ where
         .filter(|timing| timing.begin_text_delivery_stream())
         .cloned();
     let producer_text_delivery = text_delivery.clone();
+    delivery.awaiting_stream = false;
 
     tokio::spawn(
         async move {
             let mut tx_last_response = tx_last_response;
-            let mut delivery = ModelStreamDeliveryObserver::new(
-                terminal_delivery_identity.clone(),
-                attempt_clock.clone(),
-                delivery_turn_timing,
-            );
             let mut items_added: Vec<ResponseItem> = Vec::new();
             let mut selected_tools = SelectedOutputTools::default();
             // Assign missing call item IDs before history and the turn receive
@@ -6395,12 +6454,14 @@ where
                                 items_added: items_added.into(),
                             });
                         }
+                        // Core can terminalize as soon as it receives completion.
+                        // Record the attempt receipt before handing completion over.
+                        delivery.publish(true);
                         if tx_event
                             .send_charged(event.map_err(map_api_error))
                             .await
                             .is_err()
                         {
-                            delivery.publish(true);
                             if let Some(identity) = terminal_delivery_identity.as_ref() {
                                 tracing::info!(target: "codex_core::client",
                                     { event.name = "codex.model_terminal_delivery",
@@ -6422,7 +6483,6 @@ where
                         }
                         drop(tx_event);
                         drop(api_stream);
-                        delivery.publish(true);
                         if let Some(attempt) = attempt.as_mut() {
                             attempt.finish_essential(
                                 ModelAttemptOutcome::Success,
@@ -6500,6 +6560,7 @@ where
             if let Some(attempt) = attempt.as_ref() {
                 attempt.clock().mark_completed();
             }
+            delivery.publish(false);
             let mapped = map_api_error(ApiError::Stream(
                 "stream closed before response.completed".to_string(),
             ));

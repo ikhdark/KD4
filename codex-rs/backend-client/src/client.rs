@@ -398,6 +398,24 @@ impl Client {
         Self::with_http(base_url.into(), http)
     }
 
+    /// Keeps explicit usage diagnostics on the configured route, with no redirects,
+    /// transport replays, or header logging, even with a cloneable JSON body.
+    pub fn new_for_usage_diagnostics(
+        base_url: impl Into<String>,
+        http_client_factory: HttpClientFactory,
+    ) -> Self {
+        let http = RouteAwareClientPool::with_builder(
+            http_client_factory,
+            ClientRouteClass::Api,
+            codex_http_client::HttpClientBuilder::new()
+                .with_chatgpt_cloudflare_cookie_store()
+                .without_redirects()
+                .without_protocol_retries()
+                .without_request_logging(),
+        );
+        Self::with_http(base_url.into(), http)
+    }
+
     fn with_http(base_url: String, http: RouteAwareClientPool) -> Self {
         // Constructors remain infallible; no base-derived route can dispatch with an error.
         let base_url = backend_request_base(&base_url);

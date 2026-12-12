@@ -5,6 +5,9 @@ use super::RequestError;
 use crate::analytics_models as models;
 use http::Method;
 
+pub(super) const DAILY_USAGE_ROUTE: &str = "usage/daily-token-usage-breakdown";
+pub(super) const CREDIT_EVENTS_ROUTE: &str = "usage/credit-usage-events";
+
 /// The bounded set of reports used by consumer and workspace Analytics views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AnalyticsReport {
@@ -40,9 +43,46 @@ impl Client {
         start_date: &str,
         end_date: &str,
     ) -> Result<AnalyticsResponse, RequestError> {
+        let url = self.account_analytics_url(report, start_date, end_date)?;
+        let request = self
+            .request(Method::GET, url.as_str())
+            .headers(self.headers()?);
+        let (body, _) = self
+            .exec_request_detailed(request, "GET", url.as_str())
+            .await?;
+        // Do not include an untyped billing response in errors or diagnostics.
+        let response = match report {
+            AnalyticsReport::Usage
+            | AnalyticsReport::EnterpriseTokens
+            | AnalyticsReport::WorkspaceCredits => {
+                serde_json::from_str(&body).map(AnalyticsResponse::Usage)
+            }
+            AnalyticsReport::Credits => serde_json::from_str(&body).map(AnalyticsResponse::Credits),
+            AnalyticsReport::EnterpriseCredits { .. } => {
+                serde_json::from_str(&body).map(AnalyticsResponse::EnterpriseCredits)
+            }
+            AnalyticsReport::Messages => {
+                serde_json::from_str(&body).map(AnalyticsResponse::Messages)
+            }
+            AnalyticsReport::Plugins { .. } => {
+                serde_json::from_str(&body).map(AnalyticsResponse::Plugins)
+            }
+            AnalyticsReport::Skills { .. } => {
+                serde_json::from_str(&body).map(AnalyticsResponse::Skills)
+            }
+        };
+        response.map_err(|_| RequestError::Other(anyhow::anyhow!("Invalid analytics response.")))
+    }
+
+    pub(super) fn account_analytics_url(
+        &self,
+        report: AnalyticsReport,
+        start_date: &str,
+        end_date: &str,
+    ) -> Result<url::Url, RequestError> {
         let route = match report {
-            AnalyticsReport::Usage => "usage/daily-token-usage-breakdown",
-            AnalyticsReport::Credits => "usage/credit-usage-events",
+            AnalyticsReport::Usage => DAILY_USAGE_ROUTE,
+            AnalyticsReport::Credits => CREDIT_EVENTS_ROUTE,
             AnalyticsReport::WorkspaceCredits | AnalyticsReport::EnterpriseTokens => {
                 "usage/daily-workspace-user-token-usage-breakdown"
             }
@@ -91,34 +131,7 @@ impl Client {
             | AnalyticsReport::EnterpriseCredits { .. }
             | AnalyticsReport::Messages => {}
         }
-        let request = self
-            .request(Method::GET, url.as_str())
-            .headers(self.headers()?);
-        let (body, _) = self
-            .exec_request_detailed(request, "GET", url.as_str())
-            .await?;
-        // Do not include an untyped billing response in errors or diagnostics.
-        let response = match report {
-            AnalyticsReport::Usage
-            | AnalyticsReport::EnterpriseTokens
-            | AnalyticsReport::WorkspaceCredits => {
-                serde_json::from_str(&body).map(AnalyticsResponse::Usage)
-            }
-            AnalyticsReport::Credits => serde_json::from_str(&body).map(AnalyticsResponse::Credits),
-            AnalyticsReport::EnterpriseCredits { .. } => {
-                serde_json::from_str(&body).map(AnalyticsResponse::EnterpriseCredits)
-            }
-            AnalyticsReport::Messages => {
-                serde_json::from_str(&body).map(AnalyticsResponse::Messages)
-            }
-            AnalyticsReport::Plugins { .. } => {
-                serde_json::from_str(&body).map(AnalyticsResponse::Plugins)
-            }
-            AnalyticsReport::Skills { .. } => {
-                serde_json::from_str(&body).map(AnalyticsResponse::Skills)
-            }
-        };
-        response.map_err(|_| RequestError::Other(anyhow::anyhow!("Invalid analytics response.")))
+        Ok(url)
     }
 }
 

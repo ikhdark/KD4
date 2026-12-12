@@ -60,8 +60,7 @@ fn approximate_by_default() -> bool {
 impl Client {
     /// Fetches seven days of snapshot history. An undeployed route has no report.
     pub async fn get_plan_limit_history(&self) -> Result<Option<PlanLimitHistory>, RequestError> {
-        let mut url = self.route_url("usage/plan_limit_history")?;
-        url.query_pairs_mut().append_pair("days", "7");
+        let url = self.plan_limit_history_url()?;
         let url = url.as_str();
         let request = self.request(Method::GET, url).headers(self.headers()?);
         let (body, _) = match self.exec_request_detailed(request, "GET", url).await {
@@ -71,9 +70,18 @@ impl Client {
             }
             Err(error) => return Err(error),
         };
-        serde_json::from_str(&body)
-            .map(Some)
-            .map_err(|_| RequestError::Other(anyhow::anyhow!("Invalid plan history response.")))
+        decode_plan_limit_history(&body).map(Some)
     }
+
+    pub(super) fn plan_limit_history_url(&self) -> anyhow::Result<url::Url> {
+        let mut url = self.route_url("usage/plan_limit_history")?;
+        url.query_pairs_mut().append_pair("days", "7");
+        Ok(url)
+    }
+}
+
+pub(super) fn decode_plan_limit_history(body: &str) -> Result<PlanLimitHistory, RequestError> {
+    serde_json::from_str(body)
+        .map_err(|_| RequestError::Other(anyhow::anyhow!("Invalid plan history response.")))
 }
 

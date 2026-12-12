@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+pub(super) const THREAD_ESTIMATE_ROUTE: &str = "usage/thread-estimates/query";
+
 /// Workspace-visible estimated cost and settled responses for a ChatGPT turn.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ChatgptTurnCost {
@@ -70,43 +72,90 @@ impl Client {
         if query_threads.is_empty() {
             return Ok(Vec::new());
         }
-        let url = self.route_url("usage/thread-estimates/query")?;
+        let url = self.route_url(THREAD_ESTIMATE_ROUTE)?;
         let url = url.as_str();
-        let request = self
-            .request(Method::POST, url)
-            .headers(self.headers()?)
-            .json(&TurnCostsRequest {
-                threads: query_threads,
-                include_settled_response_ids: true,
-            });
+        let request = self.chatgpt_turn_cost_request(url, query_threads)?;
         let (body, content_type) = self.exec_request_detailed(request, "POST", url).await?;
         let response: TurnCostsResponse = self
             .decode_json(url, &content_type, &body)
             .map_err(RequestError::Other)?;
-        for thread in &response.threads {
-            let Some(turn_ids) = requested.get_mut(thread.thread_id.as_str()) else {
-                return Err(RequestError::Other(anyhow::anyhow!(
-                    "ChatGPT turn cost response contained an unrequested thread"
-                )));
-            };
-            for turn in &thread.turns {
-                // Consume each requested pair exactly once, even across response groups.
-                if !turn_ids.remove(turn.turn_id.as_str()) {
-                    return Err(RequestError::Other(anyhow::anyhow!(
-                        "ChatGPT turn cost response contained an unexpected or duplicate thread/turn pair"
-                    )));
-                }
-                if turn.settled_response_ids.as_ref().is_some_and(|ids| {
-                    let mut seen = HashSet::new();
-                    ids.iter().any(|id| !seen.insert(id))
-                }) {
-                    return Err(RequestError::Other(anyhow::anyhow!(
-                        "ChatGPT turn cost response contained a duplicate settled response ID for a turn"
-                    )));
-                }
-            }
-        }
+        validate_thread_turn_costs(&response.threads, &mut requested)?;
         Ok(response.threads)
     }
+
+    fn chatgpt_turn_cost_request(
+        &self,
+        url: &str,
+        threads: Vec<ThreadTurnIds<'_>>,
+    ) -> Result<codex_http_client::RouteAwareRequestBuilder, RequestError> {
+        Ok(self
+            .request(Method::POST, url)
+            .headers(self.headers()?)
+            .json(&TurnCostsRequest {
+                threads,
+                include_settled_response_ids: true,
+            }))
+    }
+
+    pub(super) fn capture_thread_estimate_request(
+        &self,
+        url: &str,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<codex_http_client::RouteAwareRequestBuilder, RequestError> {
+        self.chatgpt_turn_cost_request(
+            url,
+            vec![ThreadTurnIds {
+                thread_id,
+                turn_ids: vec![turn_id],
+            }],
+        )
+    }
+}
+
+fn validate_thread_turn_costs(
+    threads: &[ChatgptThreadTurnCosts],
+    requested: &mut HashMap<&str, HashSet<&str>>,
+) -> Result<(), RequestError> {
+    for thread in threads {
+        let Some(turn_ids) = requested.get_mut(thread.thread_id.as_str()) else {
+            return Err(RequestError::Other(anyhow::anyhow!(
+                "ChatGPT turn cost response contained an unrequested thread"
+            )));
+        };
+        for turn in &thread.turns {
+            // Consume each requested pair exactly once, even across response groups.
+            if !turn_ids.remove(turn.turn_id.as_str()) {
+                return Err(RequestError::Other(anyhow::anyhow!(
+                    "ChatGPT turn cost response contained an unexpected or duplicate thread/turn pair"
+                )));
+            }
+            if turn.settled_response_ids.as_ref().is_some_and(|ids| {
+                let mut seen = HashSet::new();
+                ids.iter().any(|id| !seen.insert(id))
+            }) {
+                return Err(RequestError::Other(anyhow::anyhow!(
+                    "ChatGPT turn cost response contained a duplicate settled response ID for a turn"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn decode_thread_estimate(
+    body: &str,
+    thread_id: &str,
+    turn_id: &str,
+) -> Result<Option<ChatgptThreadTurnCosts>, &'static str> {
+    let mut response: TurnCostsResponse =
+        serde_json::from_str(body).map_err(|_| "response_validation")?;
+    if response.threads.len() > 1 {
+        return Err("response_validation");
+    }
+    let mut requested = HashMap::from([(thread_id, HashSet::from([turn_id]))]);
+    validate_thread_turn_costs(&response.threads, &mut requested)
+        .map_err(|_| "response_validation")?;
+    Ok(response.threads.pop())
 }
 

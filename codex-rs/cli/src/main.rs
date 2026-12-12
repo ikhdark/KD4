@@ -69,6 +69,7 @@ mod marketplace_cmd;
 mod mcp_cmd;
 mod plugin_cmd;
 mod sandbox_setup;
+mod task_usage;
 
 use crate::mcp_cmd::McpCli;
 use crate::plugin_cmd::PluginCli;
@@ -183,6 +184,24 @@ enum Subcommand {
     /// Diagnose local Codex installation, config, auth, and runtime health.
     Doctor(DoctorCommand),
 
+    /// Read one task, account usage report, or weekly account window and print a JSON receipt.
+    TaskUsageRead {
+        /// Path to a JSON object containing the tasks to read.
+        #[arg(value_name = "REQUEST_JSON", value_hint = clap::ValueHint::FilePath, required_unless_present_any = ["weekly_window", "plan_limit_history", "account_probe"])]
+        request_json: Option<PathBuf>,
+        /// Read the current weekly account quota without querying any threads.
+        #[arg(long, conflicts_with = "request_json")]
+        weekly_window: bool,
+        /// Read the existing seven-day allowance history without querying threads.
+        #[arg(long, conflicts_with_all = ["request_json", "weekly_window"])]
+        plan_limit_history: bool,
+        /// Diagnose one explicitly selected request; the control never measures weekly allowance.
+        #[arg(long, value_enum, requires = "request_json", conflicts_with = "weekly_window")]
+        diagnostic: Option<task_usage::UsageDiagnostic>,
+        #[command(flatten)]
+        account: task_usage::AccountProbeArgs,
+    },
+
     /// Run commands directly with full access (legacy sandbox command).
     Sandbox(HostSandboxArgs),
 
@@ -247,6 +266,9 @@ impl Subcommand {
             Self::App(_) => SubcommandRoutingPolicy::new("app", false, false),
             Self::Completion(_) => SubcommandRoutingPolicy::new("completion", false, false),
             Self::Doctor(_) => SubcommandRoutingPolicy::new("doctor", false, true),
+            Self::TaskUsageRead { .. } => {
+                SubcommandRoutingPolicy::new("task-usage-read", true, true)
+            }
             Self::Sandbox(_) => SubcommandRoutingPolicy::new("sandbox", true, false),
             Self::Debug(DebugCommand { subcommand }) => {
                 let (name, supports_profile) = match subcommand {
@@ -1005,6 +1027,23 @@ async fn cli_main(
             )
             .await?;
         }
+        Some(Subcommand::TaskUsageRead {
+            request_json,
+            diagnostic,
+            plan_limit_history,
+            account,
+            ..
+        }) => {
+            task_usage::run(
+                request_json,
+                diagnostic,
+                plan_limit_history,
+                account,
+                root_config_overrides,
+                &root,
+            )
+            .await?;
+        }
         Some(Subcommand::Sandbox(sandbox_cli)) => {
             if let Some(SandboxAction::Setup(setup_cli)) = sandbox_cli.action {
                 anyhow::ensure!(
@@ -1111,7 +1150,7 @@ fn profile_v2_for_subcommand<'a>(
         Ok(Some(profile_v2))
     } else {
         anyhow::bail!(
-            "--profile only applies to runtime commands and `codex mcp`: `codex exec`, `codex review`, `codex mcp`, `codex sandbox`, and `codex debug prompt-input`."
+            "--profile only applies to `codex exec`, `codex review`, `codex mcp`, `codex sandbox`, `codex debug prompt-input`, and `codex task-usage-read`."
         )
     }
 }

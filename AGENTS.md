@@ -14,3 +14,38 @@
 
 
 "C:\Users\kuh\Desktop\Codex-Fork" is KD4's frontend.
+
+
+## Mandatory Benchmark Acceptance Criteria
+
+Every proposed optimization MUST demonstrate measurable improvement against the baseline in all of the following areas. No exceptions.
+
+- Prompt-cache stability and cache invalidation prevention.
+- Redundant reasoning elimination without restricting reasoning depth.
+- Unnecessary narration, progress commentary, and repeated explanation suppression.
+- First-attempt correctness and execution efficiency.
+- Unnecessary code generation, file rewrites, and repeated edit reduction.
+- Context preservation and redundant reconstruction prevention.
+- Repository retrieval accuracy and speculative exploration reduction.
+- Related operation consolidation and redundant inference cycle reduction.
+- Weighted subscription consumption per successfully completed task.
+
+## Non-Negotiable Constraints
+
+- Never sacrifice correctness, intelligence, reasoning depth, reliability, or execution quality for subscription savings.
+- Never restrict reasoning budgets to manufacture efficiency improvements.
+- Never optimize raw token count instead of calibrated subscription consumption.
+- Preserve detailed, effective guidance and instructions that improve reasoning and execution.
+- Remove contradictory, redundant, ambiguous, or obsolete instructions.
+- Never trim effective instructions solely to reduce token count.
+- Preserve stable prompt prefixes; avoid dynamic rewrites that invalidate caches.
+
+## Benchmark Enforcement
+
+- Declare expected improvements and measurement criteria before benchmarking.
+- Compare equivalent workloads under controlled model, effort, and service-tier conditions.
+- Use calibrated subscription accounting rather than API pricing.
+- Verify every claimed improvement through measured evidence.
+- Never conceal regressions through aggregate scores or selective reporting.
+- Unchanged, unmeasured, inconclusive, or regressed required metrics constitute failure.
+- Reject any change that fails any mandatory acceptance criterion. No exceptions.

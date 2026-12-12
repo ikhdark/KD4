@@ -5,6 +5,54 @@ use super::*;
 use serde_json::{Value, json};
 
 const LIMIT: usize = 1024;
+const QUOTA_LIMIT: usize = 128;
+
+// Context changes (including a first sighting or rollover) are useful, but
+// aren't comparable percentage transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum QuotaReadingPriority {
+    Repeat,
+    Context,
+    PercentageTransition,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QuotaReading {
+    value: Arc<Value>,
+    priority: QuotaReadingPriority,
+    // Only the latest observation of a named bucket is a valid baseline. If
+    // it's evicted, don't substitute an older retained row across the gap.
+    bucket_tail: bool,
+}
+
+impl QuotaReadingPriority {
+    fn compare(previous: &Value, current: &Value) -> Self {
+        if previous["planType"] != current["planType"] {
+            return Self::Context;
+        }
+        let mut priority = Self::Repeat;
+        for name in ["primary", "secondary"] {
+            let (before, after) = (&previous[name], &current[name]);
+            if before == after {
+                continue;
+            }
+            if before["window_minutes"].as_i64().is_some()
+                && before["window_minutes"] == after["window_minutes"]
+                && before["resets_at"].as_i64().is_some()
+                && before["resets_at"] == after["resets_at"]
+                && let (Some(before), Some(after)) = (
+                    before["used_percent"].as_f64(),
+                    after["used_percent"].as_f64(),
+                )
+                && before != after
+            {
+                return Self::PercentageTransition;
+            }
+            priority = Self::Context;
+        }
+        priority
+    }
+}
 
 // These are caller assertions, including the referenced duplicate-work inputs.
 // Prompt-context provenance and selector bookkeeping are not.
@@ -21,7 +69,8 @@ pub(super) struct Capture {
     pub(super) operations: super::operations::Capture,
     enabled: bool,
     actual_quota_updates: u64,
-    quota_updates: Vec<Arc<Value>>,
+    dropped_quota_transitions: u64,
+    quota_updates: Vec<QuotaReading>,
     actual_attempts: u64,
     actual_logical_requests: u64,
     actual_outputs: u64,
@@ -148,24 +197,53 @@ impl Capture {
         elapsed_ms: u64,
         snapshot: &codex_protocol::protocol::RateLimitSnapshot,
     ) {
-        if snapshot.primary.is_none() && snapshot.secondary.is_none() { return; }
+        if snapshot.primary.is_none() && snapshot.secondary.is_none() {
+            return;
+        }
         self.enabled = true;
         self.actual_quota_updates = self.actual_quota_updates.saturating_add(1);
-        const QUOTA_LIMIT: usize = 128;
-        let update = Arc::new(json!({
+        let limit_id = snapshot.limit_id.as_deref().filter(|id| !id.is_empty() && id.len() <= 128);
+        let value = Arc::new(json!({
             "atMs": elapsed_ms,
-            "limitId": snapshot.limit_id.as_deref().filter(|id| !id.is_empty() && id.len() <= 128),
+            "limitId": limit_id,
             "primary": snapshot.primary,
             "secondary": snapshot.secondary,
+            "planType": snapshot.plan_type,
         }));
-        // A full inventory keeps its earliest samples and the latest one, so a
-        // long turn still ends on its final quota reading. The actual count
-        // above keeps the dropped intermediates visible.
-        if self.quota_updates.len() < QUOTA_LIMIT {
-            self.quota_updates.push(update);
-        } else if let Some(latest) = self.quota_updates.last_mut() {
-            *latest = update;
+        let priority = if let Some(id) = limit_id
+            && let Some(previous) = self
+                .quota_updates
+                .iter_mut()
+                .rev()
+                .find(|row| row.bucket_tail && row.value["limitId"].as_str() == Some(id))
+        {
+            previous.bucket_tail = false;
+            QuotaReadingPriority::compare(&previous.value, &value)
+        } else {
+            QuotaReadingPriority::Context
+        };
+
+        if self.quota_updates.len() == QUOTA_LIMIT {
+            // Keep the first and newest observations. Evict repeats before
+            // context or percentage changes, preserving bucket baselines and
+            // earlier rows when priorities tie.
+            let (index, row) = self.quota_updates
+                .iter()
+                .enumerate()
+                .skip(1)
+                .rev()
+                .min_by_key(|(_, row)| (row.priority, row.bucket_tail))
+                .expect("a full quota inventory has an interior row");
+            if row.priority == QuotaReadingPriority::PercentageTransition {
+                self.dropped_quota_transitions = self.dropped_quota_transitions.saturating_add(1);
+            }
+            self.quota_updates.remove(index);
         }
+        self.quota_updates.push(QuotaReading {
+            value,
+            priority,
+            bucket_tail: limit_id.is_some(),
+        });
     }
 
     pub(super) fn logical_request(&mut self) -> u64 {
@@ -538,7 +616,8 @@ impl Capture {
             "providerQuotaWindows": {"schemaVersion":1,
                 "complete":self.quota_updates.len() as u64 == self.actual_quota_updates,
                 "actualCount":self.actual_quota_updates,
-                "rows":self.quota_updates.iter().map(Arc::as_ref).collect::<Vec<_>>()},
+                "droppedTransitionCount":self.dropped_quota_transitions,
+                "rows":self.quota_updates.iter().map(|row| row.value.as_ref()).collect::<Vec<_>>()},
             "requests":{"complete":annotations.len() as u64 == self.actual_logical_requests,
                         "actualCount":self.actual_logical_requests, "rows":annotations,
                         "nextAnnotationOrderingGaps":self.next_annotation_ordering_gaps,
