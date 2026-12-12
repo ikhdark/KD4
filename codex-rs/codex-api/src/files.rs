@@ -84,6 +84,16 @@ pub enum OpenAiFileError {
     },
     #[error("signed file upload request failed: {category}")]
     SignedUploadRequest { category: &'static str },
+    #[error(
+        "OpenAI file response from {url} was incomplete after HTTP {status} (request ID: {request_id:?}): {source}"
+    )]
+    IncompleteControlResponse {
+        url: String,
+        status: StatusCode,
+        request_id: Option<String>,
+        #[source]
+        source: RouteAwareRequestError,
+    },
     #[error("OpenAI file request to {url} failed with status {status}: {body}")]
     UnexpectedStatus {
         url: String,
@@ -622,13 +632,26 @@ async fn send_file_control_request(
             .await
             .map_err(|source| request_error(&url, source))
     };
-    let response = tokio::time::timeout_at(deadline, send).await;
-    if Instant::now() >= deadline {
-        return Err(timed_out());
-    }
-    let mut response = response.map_err(|_| timed_out())??;
+    let mut response = match tokio::time::timeout_at(deadline, send).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) if Instant::now() < deadline => return Err(error),
+        _ => return Err(timed_out()),
+    };
     let status = response.status();
+    let request_id = file_response_request_id(response.headers());
+    let incomplete_response = |source: RouteAwareRequestError| {
+        OpenAiFileError::IncompleteControlResponse {
+            url: url.clone(),
+            status,
+            request_id: request_id.clone(),
+            source: source.without_url(),
+        }
+    };
+    let incomplete_timeout = || incomplete_response(RouteAwareRequestError::Timeout);
     if delete && (status.is_success() || status == StatusCode::NOT_FOUND) {
+        if Instant::now() >= deadline {
+            return Err(incomplete_timeout());
+        }
         return Ok(String::new());
     }
     let success = status.is_success();
@@ -640,12 +663,17 @@ async fn send_file_control_request(
             deadline.min(Instant::now() + OPENAI_FILE_ERROR_BODY_TIMEOUT),
         )
     };
-    let request_id = file_response_request_id(response.headers());
     let mut body = Vec::new();
     let incomplete = loop {
+        if Instant::now() >= body_deadline {
+            if success {
+                return Err(incomplete_timeout());
+            }
+            break Some("deadline reached");
+        }
         let chunk = match tokio::time::timeout_at(body_deadline, response.chunk()).await {
             Ok(chunk) if Instant::now() < body_deadline => chunk,
-            _ if success => return Err(timed_out()),
+            _ if success => return Err(incomplete_timeout()),
             _ => break Some("deadline reached"),
         };
         match chunk {
@@ -666,7 +694,8 @@ async fn send_file_control_request(
                 body.extend_from_slice(&chunk);
             }
             Ok(None) => break None,
-            Err(source) if success => return Err(request_error(&url, source.into())),
+            Err(source) if success => return Err(incomplete_response(source.into())),
+            Err(source) if source.is_timeout() => break Some("response body timed out"),
             Err(_) => break Some("body read failed"),
         }
     };
@@ -682,9 +711,9 @@ async fn send_file_control_request(
     let body = HttpResponse::from(bounded_response).text().await;
     if success {
         if Instant::now() >= deadline {
-            return Err(timed_out());
+            return Err(incomplete_timeout());
         }
-        return body.map_err(|source| request_error(&url, source.into()));
+        return body.map_err(|source| incomplete_response(source.into()));
     }
     let mut body = body.unwrap_or_default();
     if let Some(reason) = incomplete {

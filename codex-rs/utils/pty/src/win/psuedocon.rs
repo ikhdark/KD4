@@ -313,7 +313,7 @@ impl PsuedoCon {
                 .map(|dir| OsString::from_wide(&dir[..dir.len() - 1]));
             let context = format!("CreateProcessW failed for executable {exe:?} in cwd {cwd:?}");
             log::error!("{context}: {err}");
-            return Err(Error::new(err).context(context));
+            return Err(Error::new(crate::pty::ConPtySpawnError(err)).context(context));
         }
 
         let observation = crate::process_observation::observe_process_start(

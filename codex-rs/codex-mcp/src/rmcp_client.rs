@@ -469,6 +469,8 @@ pub(crate) struct AsyncManagedClient {
     /// deferred client advertises it and starts only for an actual operation.
     deferred_catalog: Option<Arc<crate::connection_manager::BorrowedDeferredCatalog>>,
     deferred_revoked: Arc<AtomicBool>,
+    // A ready RMCP service can terminate but is never reopened in place.
+    catalog_transport_closed: Arc<OnceLock<()>>,
     revision: Arc<AtomicU64>,
     startup_driver: Arc<OnceLock<()>>,
 }
@@ -572,6 +574,7 @@ impl AsyncManagedClient {
             manager_lease: Arc::new(std::sync::Mutex::new(None)),
             deferred_catalog: None,
             deferred_revoked: Arc::new(AtomicBool::new(false)),
+            catalog_transport_closed: Arc::new(OnceLock::new()),
             revision: tool_catalog_revision,
             startup_driver: Arc::new(OnceLock::new()),
         }
@@ -678,6 +681,19 @@ impl AsyncManagedClient {
 
     pub(crate) fn has_deferred_tools(&self) -> bool {
         self.deferred_snapshot().is_some()
+    }
+
+    /// Invalidate snapshots when a previously ready transport closes. Reading
+    /// the settled startup outcome must not drive optional or deferred startup.
+    pub(crate) async fn observe_catalog_transport_health(&self) {
+        if self.catalog_transport_closed.get().is_none()
+            && let Some(Ok(managed)) = self.client.peek()
+            && !managed.client.is_healthy().await
+        {
+            self.catalog_transport_closed.get_or_init(|| {
+                self.revision.fetch_add(1, Ordering::AcqRel);
+            });
+        }
     }
 
     pub(crate) async fn listed_tools(&self) -> Option<Vec<ToolInfo>> {

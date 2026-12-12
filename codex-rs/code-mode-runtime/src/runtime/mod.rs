@@ -83,6 +83,7 @@ pub(crate) enum RuntimeCommand {
 pub(crate) enum RuntimeEvent {
     Started,
     ContentItem {
+        leading_item: Option<FunctionCallOutputContentItem>,
         item: FunctionCallOutputContentItem,
         admitted_bytes: usize,
     },
@@ -221,6 +222,7 @@ impl OutputAdmission {
             {
                 state.admitted_bytes = next;
                 return Some(RuntimeEvent::ContentItem {
+                    leading_item: None,
                     item,
                     admitted_bytes,
                 });
@@ -239,6 +241,36 @@ impl OutputAdmission {
         }
     }
 
+    fn admit_crop(
+        &self,
+        notice: FunctionCallOutputContentItem,
+        image: FunctionCallOutputContentItem,
+    ) -> Option<RuntimeEvent> {
+        let notice_bytes = output_item_bytes(&notice);
+        let image_bytes = output_item_bytes(&image);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(next) = state
+            .admitted_bytes
+            .checked_add(notice_bytes)
+            .and_then(|used| used.checked_add(image_bytes))
+            .filter(|next| *next <= self.max_bytes)
+        else {
+            let overflow = Self::record_loss(&mut state, output_payload_bytes(&notice));
+            let image_overflow = Self::record_loss(&mut state, output_payload_bytes(&image));
+            return overflow.or(image_overflow);
+        };
+        state.admitted_bytes = next;
+        // Keep the pair together across time-based observations and yields.
+        Some(RuntimeEvent::ContentItem {
+            leading_item: Some(notice),
+            item: image,
+            admitted_bytes: notice_bytes + image_bytes,
+        })
+    }
+
     fn record_loss(state: &mut OutputAdmissionState, bytes: usize) -> Option<RuntimeEvent> {
         state.output_loss.discarded_items = state.output_loss.discarded_items.saturating_add(1);
         state.output_loss.discarded_bytes_lower_bound = state
@@ -248,6 +280,7 @@ impl OutputAdmission {
         if !state.overflow_reported {
             state.overflow_reported = true;
             return Some(RuntimeEvent::ContentItem {
+                leading_item: None,
                 item: FunctionCallOutputContentItem::InputText {
                     text: OUTPUT_LIMIT_MESSAGE.to_string(),
                 },
@@ -1185,6 +1218,18 @@ impl RuntimeState {
 
     pub(super) fn emit_output(&self, item: FunctionCallOutputContentItem) {
         self.try_emit_output(item);
+    }
+
+    pub(super) fn emit_crop(
+        &self,
+        notice: FunctionCallOutputContentItem,
+        image: FunctionCallOutputContentItem,
+    ) {
+        if !self.exit_requested
+            && let Some(event) = self.output_admission.admit_crop(notice, image)
+        {
+            let _ = self.event_tx.send(event);
+        }
     }
 
     fn try_emit_output(&self, item: FunctionCallOutputContentItem) -> bool {

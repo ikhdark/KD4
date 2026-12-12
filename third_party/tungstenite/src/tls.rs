@@ -188,8 +188,9 @@ where
 
 /// The same as [`client_tls()`] but one can specify a websocket configuration,
 /// and an optional connector. If no connector is specified, a default one will
-/// be created. The default Rustls connector requires a process-wide Rustls crypto provider;
-/// an explicit Rustls connector can instead carry its own provider.
+/// be created. The default Rustls connector uses the process-wide Rustls crypto provider
+/// if one is installed, otherwise it uses the bundled AWS-LC provider without installing
+/// it globally. An explicit Rustls connector can carry its own provider.
 ///
 /// Please refer to [`client_tls()`] for more details.
 pub fn client_tls_with_config<R, S>(

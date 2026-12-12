@@ -45,7 +45,8 @@ pub fn get_model_limits(model: &str) -> Option<ModelLimits> {
         | "gpt-5.4-pro"
         | "gpt-5.4-pro-2026-03-05" => (1_050_000, None, 128_000),
         // <https://developers.openai.com/api/docs/models/gpt-6.2-astra> (2026-12-08).
-        "gpt-6.2-astra" => (1_050_000, Some(922_000), 128_000),
+        // <https://developers.openai.com/api/docs/models/gpt-6.3-astra> (2026-12-11).
+        "gpt-6.2-astra" | "gpt-6.3-astra" => (1_050_000, Some(922_000), 128_000),
         "gpt-5.6-sol" => (1_050_000, Some(922_000), 128_000),
         "gpt-5"
         | "gpt-5-2025-08-07"

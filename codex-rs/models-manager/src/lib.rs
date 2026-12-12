@@ -13,10 +13,11 @@ pub struct ModelsManagerConfig {
 // The workspace uses 0.0.0 for local source builds, not as a protocol capability
 // version. The /models endpoint filters individual models by client_version:
 // 0.0.0 omits Sol 6/Luna 6, and 0.158.0 omits Sol 6.1. Inference rejects those
-// models for a 0.0.0 client identity the same way. Use the baseline verified
-// against rust-v0.159.1, raised to the catalog's 0.166.0 minimum for Sol/Astra
-// 6.2 without changing executable versions.
-const SOURCE_BUILD_MODELS_CLIENT_VERSION: &str = "0.166.0";
+// models for a 0.0.0 client identity the same way. The filter is stricter than
+// the catalog's minimal_client_version: gpt-6.3-astra declares 0.177.0 but is
+// listed only from 0.177.1. Advertise the released rust-v0.177.3 baseline,
+// verified against the live service, without changing executable versions.
+const SOURCE_BUILD_MODELS_CLIENT_VERSION: &str = "0.177.3";
 
 /// Whole client version used consistently for model discovery and cache eligibility.
 /// Source builds use the supported catalog baseline instead of the 0.0.0 placeholder.

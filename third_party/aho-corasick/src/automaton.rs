@@ -387,6 +387,10 @@ pub unsafe trait Automaton: private::Sealed {
                         .into_option()
                         .unwrap_or(limit)
                         .min(limit);
+                    // The prefilter can consume the entire block.
+                    if pos == bytes.len() {
+                        return (pos, sid);
+                    }
                 }
             }
             sid = self.next_state(Anchored::No, sid, bytes[pos]);

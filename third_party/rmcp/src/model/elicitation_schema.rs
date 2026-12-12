@@ -64,6 +64,57 @@ pub enum PrimitiveSchemaDefinition {
     Boolean(BooleanSchema),
 }
 
+impl PrimitiveSchemaDefinition {
+    // Return a static error for the existing builder API, with bound values
+    // available to the wire boundary for a field-specific diagnostic.
+    fn inverted_bounds(&self) -> Option<(&'static str, String)> {
+        fn check<T: PartialOrd + std::fmt::Display>(
+            min: Option<T>,
+            max: Option<T>,
+            message: &'static str,
+        ) -> Option<(&'static str, String)> {
+            let (min, max) = (min?, max?);
+            (min > max).then(|| (message, format!("{min} > {max}")))
+        }
+
+        match self {
+            Self::String(schema) => check(
+                schema.min_length,
+                schema.max_length,
+                "minLength must be <= maxLength",
+            ),
+            Self::Number(schema) => check(schema.minimum, schema.maximum, "minimum must be <= maximum"),
+            Self::Integer(schema) => check(schema.minimum, schema.maximum, "minimum must be <= maximum"),
+            Self::Enum(EnumSchema::Multi(MultiSelectEnumSchema::Untitled(schema))) => {
+                check(schema.min_items, schema.max_items, "minItems must be <= maxItems")
+            }
+            Self::Enum(EnumSchema::Multi(MultiSelectEnumSchema::Titled(schema))) => {
+                check(schema.min_items, schema.max_items, "minItems must be <= maxItems")
+            }
+            _ => None,
+        }
+    }
+}
+
+fn check_property_bounds(
+    properties: &IndexMap<String, PrimitiveSchemaDefinition>,
+) -> Result<(), String> {
+    for (name, definition) in properties {
+        if let Some((message, values)) = definition.inverted_bounds() {
+            return Err(format!("elicitation property {name:?}: {message} ({values})"));
+        }
+    }
+    Ok(())
+}
+
+fn serialize_properties<S: serde::Serializer>(
+    properties: &IndexMap<String, PrimitiveSchemaDefinition>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    check_property_bounds(properties).map_err(serde::ser::Error::custom)?;
+    properties.serialize(serializer)
+}
+
 // =============================================================================
 // STRING SCHEMA
 // =============================================================================
@@ -1302,6 +1353,7 @@ struct ElicitationSchemaWire {
     type_: ObjectTypeConst,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<Cow<'static, str>>,
+    #[serde(serialize_with = "serialize_properties")]
     properties: IndexMap<String, PrimitiveSchemaDefinition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     required: Option<Vec<String>>,
@@ -1353,7 +1405,9 @@ impl<'de> Deserialize<'de> for ElicitationSchema {
     where
         __D: Deserializer<'de>,
     {
-        ElicitationSchemaWire::deserialize(__deserializer).map(Into::into)
+        let schema = ElicitationSchemaWire::deserialize(__deserializer)?;
+        check_property_bounds(&schema.properties).map_err(serde::de::Error::custom)?;
+        Ok(schema.into())
     }
 }
 
@@ -1853,7 +1907,7 @@ impl ElicitationSchemaBuilder {
     ///
     /// Returns an error if:
     /// - Required fields reference non-existent properties
-    /// - No properties are defined (empty schema)
+    /// - A property's minimum exceeds its maximum
     pub fn build(self) -> Result<ElicitationSchema, &'static str> {
         // Validate that all required fields exist in properties
         if !self.required.is_empty() {
@@ -1862,6 +1916,14 @@ impl ElicitationSchemaBuilder {
                     return Err("Required field does not exist in properties");
                 }
             }
+        }
+
+        if let Some((message, _)) = self
+            .properties
+            .values()
+            .find_map(PrimitiveSchemaDefinition::inverted_bounds)
+        {
+            return Err(message);
         }
 
         let property_order = Some(self.properties.keys().cloned().collect());
@@ -1880,11 +1942,11 @@ impl ElicitationSchemaBuilder {
         })
     }
 
-    /// Build the elicitation schema without validation (panics on invalid schema)
+    /// Build the elicitation schema, panicking if validation fails.
     ///
     /// # Panics
     ///
-    /// Panics if required fields reference non-existent properties
+    /// Panics for any error reported by [`Self::build`].
     pub fn build_unchecked(self) -> ElicitationSchema {
         self.build().expect("Invalid elicitation schema")
     }

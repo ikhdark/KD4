@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     num::ParseIntError,
     sync::Arc,
     time::Duration,
@@ -21,9 +21,10 @@ use tracing::instrument;
 use crate::{
     RoleServer,
     model::{
-        CancelledNotificationParam, ClientJsonRpcMessage, ClientNotification, ClientRequest,
-        JsonRpcNotification, JsonRpcRequest, Notification, ProgressNotificationParam,
-        ProgressToken, RequestId, ServerJsonRpcMessage, ServerNotification,
+        CancelledNotification, CancelledNotificationParam, ClientJsonRpcMessage,
+        ClientNotification, ClientRequest, JsonRpcNotification, JsonRpcRequest, Notification,
+        ProgressNotificationParam, ProgressToken, RequestId, ServerJsonRpcMessage,
+        ServerNotification,
     },
     transport::{
         WorkerTransport,
@@ -60,6 +61,7 @@ impl LocalSessionManager {
             .read()
             .await
             .get(id)
+            .filter(|handle| !handle.lifetime.is_cancelled())
             .cloned()
             .ok_or_else(|| LocalSessionManagerError::SessionNotFound(id.clone()))
     }
@@ -85,7 +87,10 @@ impl SessionManager for LocalSessionManager {
             self.session_config.clone(),
             self.event_store.clone(),
         );
-        self.sessions.write().await.insert(id.clone(), handle);
+        let mut sessions = self.sessions.write().await;
+        // Direct SessionManager users may not have a Tower worker to report exit.
+        sessions.retain(|_, handle| !handle.lifetime.is_cancelled());
+        sessions.insert(id.clone(), handle);
         Ok((id, WorkerTransport::spawn(worker)))
     }
     async fn initialize_session(
@@ -111,9 +116,24 @@ impl SessionManager for LocalSessionManager {
         }
         Ok(())
     }
+    async fn session_worker_finished(&self, id: &SessionId) -> Result<(), Self::Error> {
+        let mut sessions = self.sessions.write().await;
+        // An earlier worker can finish after a durable restore published a
+        // replacement. Decide whether to remove under the same map lock.
+        if sessions
+            .get(id)
+            .is_some_and(|handle| handle.lifetime.is_cancelled())
+        {
+            sessions.remove(id);
+        }
+        Ok(())
+    }
+
     async fn has_session(&self, id: &SessionId) -> Result<bool, Self::Error> {
         let sessions = self.sessions.read().await;
-        Ok(sessions.contains_key(id))
+        Ok(sessions
+            .get(id)
+            .is_some_and(|handle| !handle.lifetime.is_cancelled()))
     }
     async fn create_stream(
         &self,
@@ -206,6 +226,22 @@ impl SessionManager for LocalSessionManager {
         Ok(ReceiverStream::new(receiver.inner).right_stream())
     }
 
+    fn classify_resume_error(&self, error: &Self::Error) -> ResumeErrorKind {
+        match error {
+            LocalSessionManagerError::SessionError(SessionError::EventStore(error))
+                if !error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported
+                    )
+                }) =>
+            {
+                ResumeErrorKind::TemporaryBackendFailure
+            }
+            _ => ResumeErrorKind::Unavailable,
+        }
+    }
+
     async fn accept_message(
         &self,
         id: &SessionId,
@@ -221,7 +257,10 @@ impl SessionManager for LocalSessionManager {
         id: SessionId,
     ) -> Result<RestoreOutcome<Self::Transport>, Self::Error> {
         let mut sessions = self.sessions.write().await;
-        if sessions.contains_key(&id) {
+        if sessions
+            .get(&id)
+            .is_some_and(|handle| !handle.lifetime.is_cancelled())
+        {
             // A concurrent request already restored this session.
             return Ok(RestoreOutcome::AlreadyPresent);
         }
@@ -291,7 +330,8 @@ impl std::str::FromStr for EventId {
 }
 
 use super::{
-    EventStore, EventStoreError, RestoreOutcome, ServerSseMessage, SessionManager, StreamId,
+    EventStore, EventStoreError, RestoreOutcome, ResumeErrorKind, ServerSseMessage, SessionManager,
+    StreamId,
 };
 
 struct CachedTx {
@@ -456,6 +496,7 @@ struct HttpRequestWise {
     resources: HashSet<ResourceKey>,
     tx: CachedTx,
     completed_at: Option<Instant>,
+    active_deadline: Option<Instant>,
     unbound_watch: Option<DropGuard>,
 }
 
@@ -472,6 +513,7 @@ pub struct LocalSessionWorker {
     tx_router: HashMap<HttpRequestId, HttpRequestWise>,
     resource_router: HashMap<ResourceKey, HttpRequestId>,
     completed_deadlines: VecDeque<(Instant, HttpRequestId)>,
+    active_deadlines: BTreeSet<(Instant, HttpRequestId)>,
     unbound_watches: FuturesUnordered<BoxFuture<'static, Option<HttpRequestId>>>,
     common: CachedTx,
     /// Shadow senders for secondary SSE streams (e.g. from POST EventSource
@@ -541,6 +583,9 @@ struct CommonPrelude {
 impl LocalSessionWorker {
     fn remove_request_wise_channel(&mut self, id: HttpRequestId) {
         if let Some(channel) = self.tx_router.remove(&id) {
+            if let Some(deadline) = channel.active_deadline {
+                self.active_deadlines.remove(&(deadline, id));
+            }
             for resource in channel.resources {
                 if self.resource_router.get(&resource) == Some(&id) {
                     self.resource_router.remove(&resource);
@@ -563,6 +608,9 @@ impl LocalSessionWorker {
         tracing::debug!(id, "close http request wise channel");
         let now = Instant::now();
         channel.completed_at = Some(now);
+        if let Some(deadline) = channel.active_deadline.take() {
+            self.active_deadlines.remove(&(deadline, id));
+        }
         channel.unbound_watch = None;
         channel.tx.tx = None;
         for resource in channel.resources.drain() {
@@ -591,7 +639,9 @@ impl LocalSessionWorker {
 
     fn register_resource(&mut self, resource: ResourceKey, http_request_id: HttpRequestId) {
         tracing::trace!(?resource, http_request_id, "register resource");
-        if let Some(channel) = self.tx_router.get_mut(&http_request_id) {
+        if let Some(channel) = self.tx_router.get_mut(&http_request_id)
+            && channel.completed_at.is_none()
+        {
             channel.unbound_watch = None;
             channel.resources.insert(resource.clone());
             self.resource_router.insert(resource, http_request_id);
@@ -613,6 +663,50 @@ impl LocalSessionWorker {
                 http_request_id,
             );
         }
+        self.refresh_active_deadline(http_request_id);
+    }
+
+    fn refresh_active_deadline(&mut self, id: HttpRequestId) {
+        let Some(idle) = self.session_config.keep_alive else {
+            return;
+        };
+        let Some(channel) = self.tx_router.get_mut(&id) else {
+            return;
+        };
+        if channel.completed_at.is_some() || channel.resources.is_empty() {
+            return;
+        }
+        if let Some(previous) = channel.active_deadline.take() {
+            self.active_deadlines.remove(&(previous, id));
+        }
+        let timeout = idle.max(self.session_config.active_request_keep_alive);
+        if let Some(deadline) = Instant::now().checked_add(timeout) {
+            self.active_deadlines.insert((deadline, id));
+            channel.active_deadline = Some(deadline);
+        }
+    }
+
+    fn expire_active_request(&mut self) -> Option<Option<RequestId>> {
+        let &(deadline, id) = self.active_deadlines.first()?;
+        if deadline > Instant::now() {
+            return None;
+        }
+        let request_id = self.tx_router.get(&id).and_then(|channel| {
+            channel.resources.iter().find_map(|resource| {
+                if let ResourceKey::McpRequestId(request_id) = resource
+                    && self.resource_router.get(resource) == Some(&id)
+                {
+                    Some(request_id.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        // Reuse ordinary cancellation's replay lifetime: keep already sent
+        // events available to resume, but do not keep the request stream open.
+        tracing::debug!(id, "retiring inactive request stream");
+        self.complete_request_wise_channel(id);
+        Some(request_id)
     }
     fn catch_cancellation_notification(
         &mut self,
@@ -688,6 +782,7 @@ impl LocalSessionWorker {
                 resources: Default::default(),
                 tx: cached_tx,
                 completed_at: None,
+                active_deadline: None,
                 unbound_watch: None,
             },
         );
@@ -854,6 +949,10 @@ impl LocalSessionWorker {
                     request_wise.tx.send(message).await?;
                     if close {
                         self.complete_request_wise_channel(id);
+                    } else {
+                        // Only activity actually routed to this request can
+                        // renew its deadline, never unrelated GETs or work.
+                        self.refresh_active_deadline(id);
                     }
                 } else {
                     return Err(SessionError::ChannelClosed(Some(id)));
@@ -1331,9 +1430,23 @@ impl Worker for LocalSessionWorker {
     }
     #[instrument(name = "streamable_http_session", skip_all, fields(id = self.id.as_ref()))]
     async fn run(
+        self,
+        context: WorkerContext<Self>,
+    ) -> Result<(), WorkerQuitReason<Self::Error>> {
+        let ct = context.cancellation_token.clone();
+        tokio::select! {
+            biased;
+            _ = ct.cancelled() => Err(WorkerQuitReason::Cancelled),
+            result = self.run_session(context) => result,
+        }
+    }
+}
+
+impl LocalSessionWorker {
+    async fn run_session(
         mut self,
         mut context: WorkerContext<Self>,
-    ) -> Result<(), WorkerQuitReason<Self::Error>> {
+    ) -> Result<(), WorkerQuitReason<LocalSessionWorkerError>> {
         enum InnerEvent {
             FromHttpService(SessionEvent),
             FromHandler(WorkerSendRequest<LocalSessionWorker>),
@@ -1346,9 +1459,6 @@ impl Worker for LocalSessionWorker {
                     "get initialize request",
                 )
             })?,
-            _ = context.cancellation_token.cancelled() => {
-                return Err(WorkerQuitReason::Cancelled);
-            }
             _ = tokio::time::sleep(init_timeout) => {
                 return Err(WorkerQuitReason::fatal(
                     LocalSessionWorkerError::InitTimeout(init_timeout),
@@ -1378,14 +1488,44 @@ impl Worker for LocalSessionWorker {
             .responder
             .send(Ok(()))
             .map_err(|_| WorkerQuitReason::HandlerTerminated)?;
-        let ct = context.cancellation_token.clone();
-        let mut idle_deadline = self
-            .session_config
-            .keep_alive
-            .and_then(|d| Instant::now().checked_add(d));
+        let mut last_activity = Instant::now();
         loop {
             self.evict_expired_channels();
-            let next_eviction = self.completed_deadlines.front().map(|&(at, _)| at);
+            if let Some(request_id) = self.expire_active_request() {
+                if let Some(request_id) = request_id {
+                    context
+                        .send_to_handler(ClientJsonRpcMessage::notification(
+                            ClientNotification::CancelledNotification(CancelledNotification::new(
+                                CancelledNotificationParam::new(
+                                    Some(request_id),
+                                    Some("request stream inactivity timeout".into()),
+                                ),
+                            )),
+                        ))
+                        .await?;
+                }
+                if self.resource_router.is_empty() {
+                    last_activity = Instant::now();
+                }
+                continue;
+            }
+
+            // Only bound, unfinished requests have routes. Neither a bare SSE
+            // allocation nor a completed replay cache entry keeps a session busy.
+            let has_active_work = !self.resource_router.is_empty();
+            let idle_timeout = if has_active_work {
+                None
+            } else {
+                self.session_config.keep_alive
+            };
+            let idle_deadline = idle_timeout.and_then(|d| last_activity.checked_add(d));
+            let next_maintenance = [
+                self.completed_deadlines.front().map(|&(at, _)| at),
+                self.active_deadlines.first().map(|&(at, _)| at),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let event = tokio::select! {
                 event = self.event_rx.recv() => {
                     if let Some(event) = event {
@@ -1396,9 +1536,6 @@ impl Worker for LocalSessionWorker {
                 },
                 from_handler = context.recv_from_handler() => {
                     InnerEvent::FromHandler(from_handler?)
-                }
-                _ = ct.cancelled() => {
-                    return Err(WorkerQuitReason::Cancelled)
                 }
                 _ = async {
                     if let Some(tx) = &self.common.tx {
@@ -1424,11 +1561,11 @@ impl Worker for LocalSessionWorker {
                     }
                 } => {
                     return Err(WorkerQuitReason::IdleTimeout(
-                        self.session_config.keep_alive.unwrap_or(Duration::MAX),
+                        idle_timeout.unwrap_or(Duration::MAX),
                     ))
                 }
                 _ = async {
-                    match next_eviction {
+                    match next_maintenance {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
@@ -1436,10 +1573,7 @@ impl Worker for LocalSessionWorker {
                     continue;
                 }
             };
-            idle_deadline = self
-                .session_config
-                .keep_alive
-                .and_then(|d| Instant::now().checked_add(d));
+            last_activity = Instant::now();
             match event {
                 InnerEvent::FromHandler(WorkerSendRequest {
                     message, responder, ..
@@ -1533,6 +1667,10 @@ impl Worker for LocalSessionWorker {
                     // ignore
                 }
             }
+            if has_active_work && self.resource_router.is_empty() {
+                // Start a fresh idle period once the last bound request is done.
+                last_activity = Instant::now();
+            }
         }
     }
 }
@@ -1554,6 +1692,14 @@ pub struct SessionConfig {
     /// Defaults to 5 minutes. Set to `None` to disable (not recommended
     /// for long-running servers behind proxies).
     pub keep_alive: Option<Duration>,
+    /// Inactivity limit for each bound, unfinished request.
+    ///
+    /// It starts when the request is bound, and activity routed to that
+    /// request renews it. On expiry only that request is cancelled; already
+    /// committed events remain eligible for replay. It never shortens
+    /// [`Self::keep_alive`], and has no effect when idle expiry is disabled.
+    /// Defaults to 30 minutes.
+    pub active_request_keep_alive: Duration,
     /// SSE retry interval for priming events on request-wise streams and
     /// common streams opened directly through the session manager.
     /// When set, the session layer prepends a priming event with the correct
@@ -1573,6 +1719,7 @@ pub struct SessionConfig {
 impl SessionConfig {
     pub const DEFAULT_CHANNEL_CAPACITY: usize = 16;
     pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(300);
+    pub const DEFAULT_ACTIVE_REQUEST_KEEP_ALIVE: Duration = Duration::from_secs(30 * 60);
     pub const DEFAULT_SSE_RETRY: Duration = Duration::from_secs(3);
     pub const DEFAULT_COMPLETED_CACHE_TTL: Duration = Duration::from_secs(60);
     pub const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1583,6 +1730,7 @@ impl Default for SessionConfig {
         Self {
             channel_capacity: Self::DEFAULT_CHANNEL_CAPACITY,
             keep_alive: Some(Self::DEFAULT_KEEP_ALIVE),
+            active_request_keep_alive: Self::DEFAULT_ACTIVE_REQUEST_KEEP_ALIVE,
             sse_retry: Some(Self::DEFAULT_SSE_RETRY),
             completed_cache_ttl: Self::DEFAULT_COMPLETED_CACHE_TTL,
             init_timeout: Some(Self::DEFAULT_INIT_TIMEOUT),
@@ -1623,6 +1771,7 @@ fn create_local_session_with_event_store(
         tx_router: HashMap::new(),
         resource_router: HashMap::new(),
         completed_deadlines: VecDeque::new(),
+        active_deadlines: BTreeSet::new(),
         unbound_watches: FuturesUnordered::new(),
         common,
         shadow_txs: Vec::new(),

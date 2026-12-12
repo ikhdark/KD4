@@ -82,11 +82,16 @@ fn init_login_file_logging(config: &Config) -> Option<WorkerGuard> {
     // Persist the same login targets to a file so support can inspect auth failures
     // without reproducing them through TUI or app-server.
     if let Err(err) = tracing_subscriber::registry().with(file_layer).try_init() {
-        eprintln!(
-            "Warning: failed to initialize login log file {}: {err}",
-            log_path.display()
-        );
-        return None;
+        if !err.subscriber_installed() {
+            eprintln!(
+                "Warning: failed to initialize login log file {}: {err}",
+                log_path.display()
+            );
+            return None;
+        }
+        // The file layer is live; the guard must outlive the login even when
+        // the separate log-to-tracing bridge could not be installed.
+        eprintln!("Warning: login file logging is active, but its log bridge could not be initialized: {err}");
     }
 
     Some(guard)

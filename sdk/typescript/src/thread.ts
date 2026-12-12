@@ -120,7 +120,10 @@ export class Thread {
   ) {
     this._exec = exec;
     this._id = id;
-    this._threadOptions = threadOptions;
+    this._threadOptions = {
+      ...threadOptions,
+      additionalDirectories: threadOptions.additionalDirectories?.slice(),
+    };
   }
 
   /** @internal */
@@ -134,12 +137,12 @@ export class Thread {
 
   /** Provides the input to the agent and streams events as they are produced during the turn. */
   async runStreamed(input: Input, turnOptions: TurnOptions = {}): Promise<StreamedTurn> {
-    return { events: this.runStreamedInternal(input, turnOptions) };
+    return { events: this.runStreamedInternal(normalizeInput(input), { ...turnOptions }) };
   }
 
   private async *runStreamedInternal(
-    input: Input,
-    turnOptions: TurnOptions = {},
+    { prompt, images }: ReturnType<typeof normalizeInput>,
+    turnOptions: TurnOptions,
   ): AsyncGenerator<ThreadEvent> {
     if (this._running) {
       throw new Error(
@@ -153,7 +156,6 @@ export class Thread {
       try {
         throwIfAborted(turnOptions.signal);
         const options = this._threadOptions;
-        const { prompt, images } = normalizeInput(input);
         const generator = this._exec.run({
           input: prompt,
           threadId: this._id,
@@ -238,12 +240,14 @@ export class Thread {
 
   /** Provides the input to the agent and returns the completed turn. */
   async run(input: Input, turnOptions: TurnOptions = {}): Promise<Turn> {
+    const submittedInput = normalizeInput(input);
+    const { signal, ...submittedOptions } = turnOptions;
     const controller = new AbortController();
-    const abort = () => controller.abort(turnOptions.signal?.reason);
-    if (turnOptions.signal?.aborted) abort();
-    else turnOptions.signal?.addEventListener("abort", abort, { once: true });
-    const generator = this.runStreamedInternal(input, {
-      ...turnOptions,
+    const abort = () => controller.abort(signal?.reason);
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+    const generator = this.runStreamedInternal(submittedInput, {
+      ...submittedOptions,
       signal: controller.signal,
     });
     const completedItems = new Map<string, { item: ThreadItem; order: number }>();
@@ -269,9 +273,23 @@ export class Thread {
     };
     try {
       for await (const event of generator) {
-        if (failureTimer && ++trailingEvents > 128) {
+        const isTerminal = event.type === "turn.completed" || event.type === "turn.failed";
+        // At the bound, retain a terminal that has already been decoded;
+        // do not read past a nonterminal trailer to look for one.
+        if (failureTimer && ++trailingEvents > 128 && !isTerminal) {
           controller.abort();
           break;
+        }
+        if (event.type === "turn.started") {
+          // Bootstrap items belong to no active turn. Raw streams still expose them.
+          completedItems.clear();
+          partialItems.clear();
+          commandProgress.clear();
+          otherProgress.clear();
+          order = 0;
+          partialResponseItemId = undefined;
+          partialPlan = "";
+          agentMessageSeen = false;
         }
         order += 1;
         if (
@@ -338,15 +356,11 @@ export class Thread {
             completedItems.has(event.item.id) &&
             !isOpenSnapshot(event.item))
         ) {
-          // Exec emits a changed settled snapshot as item.updated, including
-          // recovered items and revised plans. Keep first-completion order.
+          // A replay under a stable ID must not displace a newer answer.
+          // Changed snapshots still participate in legacy answer ranking.
           const previous = completedItems.get(event.item.id);
-          // Under tracking limits an unchanged plan can replay under its
-          // stable ID. Do not make it newer than a different plan.
           const snapshotOrder =
-            previous?.item.type === "plan" &&
-            event.item.type === "plan" &&
-            previous.item.text === event.item.text
+            previous && isSameResponseSnapshot(previous.item, event.item)
               ? previous.order
               : order;
           completedItems.set(event.item.id, { item: event.item, order: snapshotOrder });
@@ -381,7 +395,7 @@ export class Thread {
       cause = error;
     } finally {
       clearTimeout(failureTimer);
-      turnOptions.signal?.removeEventListener("abort", abort);
+      signal?.removeEventListener("abort", abort);
     }
     const completed = terminal?.type === "turn.completed" ? terminal : undefined;
     const surfacedResult = completed?.surfaced_result;
@@ -456,9 +470,20 @@ function isOpenSnapshot(item: ThreadItem): boolean {
   // A provisional update must not reopen a settled item, even when the
   // producer could not track the item across recovery.
   return (
-    ("status" in item && item.status === "in_progress") ||
+    ("status" in item && (item.status === "in_progress" || item.status === "inProgress")) ||
     (item.type === "code_mode_cell" && item.status === "yielded")
   );
+}
+
+function isSameResponseSnapshot(previous: ThreadItem, current: ThreadItem): boolean {
+  if (previous.type === "agent_message" && current.type === "agent_message") {
+    return (
+      previous.text === current.text &&
+      previous.phase === current.phase &&
+      previous.interruption === current.interruption
+    );
+  }
+  return previous.type === "plan" && current.type === "plan" && previous.text === current.text;
 }
 
 // Mirror native exec's legacy final-message ranking when there is no receipt.
@@ -503,6 +528,11 @@ class ProgressTail<T extends { item_id: string; truncated: boolean }> {
     }
     this.records.push(record);
     this.truncated ||= record.truncated;
+  }
+
+  clear(): void {
+    this.records.length = 0;
+    this.truncated = false;
   }
 
   complete(itemId: string): void {

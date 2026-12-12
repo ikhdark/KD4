@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.build import rust_tool_env as shared_rust_tool_env
-from scripts.build.cargo_resources import run_build
+from scripts.build.cargo_resources import cargo_home_path, run_build
 from scripts.common.atomic_json import write_json_atomic
 from scripts.common.file_digest import sha256_file
 from scripts.common.generated_output_lock import repository_lock
@@ -47,6 +47,13 @@ class SourceBuildOutputs:
     code_mode_host_bin: Path
 
 
+@dataclass(frozen=True)
+class _PackageTargetSelection:
+    path: Path
+    tools: dict
+    external_inputs: dict
+
+
 _build_leases = ContextVar("package_build_leases", default=frozenset())
 _leased_targets = ContextVar("package_lease_targets", default=None)
 
@@ -63,7 +70,9 @@ def package_build_lease(spec, profile, *, inputs=None):
     ):
         yield None
         return
-    target = cargo_package_target_dir(spec, profile).resolve()
+    base = package_target_base(spec, profile)
+    selection = _package_target_selection(spec, profile, base)
+    target = selection.path
     held = _build_leases.get()
     if target in held:
         yield target
@@ -87,11 +96,7 @@ def package_build_lease(spec, profile, *, inputs=None):
         targets_token = _leased_targets.set(
             {
                 **(_leased_targets.get() or {}),
-                (
-                    spec.target,
-                    profile,
-                    str(package_target_base(spec, profile)),
-                ): target,
+                (spec.target, profile, str(base)): selection,
             }
         )
         try:
@@ -197,9 +202,7 @@ def build_source_binaries(
         )
 
     if binaries:
-        # A failed or interrupted rebuild must not leave an older proof reusable.
         previous_stamp = observation.get("stamp") or read_source_build_stamp(target_dir)
-        source_build_stamp_path(target_dir).unlink(missing_ok=True)
         if "source" not in observation:
             observation["source"] = source_tree_fingerprint()
         if "recipe" not in observation:
@@ -210,17 +213,25 @@ def build_source_binaries(
                 release_version=release_version,
                 build_env=build_env,
             )
-        external = observation["recipe"]["external_inputs"]
+        recipe = observation["recipe"]
+        base = package_target_base(spec, profile)
         expected_target = _target_for_tools(
-            package_target_base(spec, profile),
-            observation["recipe"]["tools"],
-            external,
-            spec=spec,
-            profile=profile,
+            base, recipe["tools"], recipe["external_inputs"], spec=spec, profile=profile
         )
         if target_dir != expected_target.resolve():
+            selection = _held_package_target_selection(spec, profile, base)
+            changes = (
+                package_recipe_changes(
+                    {"tools": selection.tools, "external_inputs": selection.external_inputs},
+                    {key: recipe[key] for key in ("tools", "external_inputs")},
+                )
+                if selection is not None
+                else []
+            )
+            detail = ", ".join(changes) or "target identity"
             raise RuntimeError(
-                "package external inputs changed while acquiring the build lease; retry packaging"
+                "package build inputs changed while acquiring the build lease; "
+                f"retry packaging: {detail}"
             )
         inputs_match = (
             previous_stamp is not None
@@ -250,31 +261,66 @@ def build_source_binaries(
             path is not None and path.resolve().is_relative_to(target_dir)
             for path in (entrypoint_bin, code_mode_host_bin)
         )
+        recipe_qualified = recipe_inputs_qualified(recipe)
+        if native_target_proven:
+            reason = "previous native target verified"
+        elif previous_stamp is None:
+            reason = "no previous stamp"
+        else:
+            changes = package_source_changes(
+                previous_stamp.get("source"), observation["source"]
+            )
+            changes += package_recipe_changes(previous_stamp.get("build_recipe"), recipe)
+            reason = (
+                f"changed: {', '.join(changes)}"
+                if changes
+                else "native target proof unavailable or an existing output changed"
+            )
+
         if not native_target_proven and (
-            not recipe_inputs_qualified(observation["recipe"])
+            not recipe_qualified
             or explicit_in_target
             or inputs_match
             or target_dir != expected_target
         ):
             # Do not clean around explicit user inputs, still-valid sibling
             # outputs, or Cargo configuration whose cache paths are unknown.
+            if explicit_in_target:
+                isolation = "explicit binary inside target"
+            elif not recipe_qualified:
+                isolation = "unqualified build recipe"
+            else:
+                isolation = "preserve existing target contents"
+            print(
+                f"package cargo build decision: isolated ({isolation}; {reason})",
+                file=sys.stderr,
+            )
             build_in_fresh_target(
                 cargo, spec, profile, binaries, outputs, variant, target_dir, build_env
             )
         else:
             with package_target_custody(target_dir):
+                clean_command = None
                 if not native_target_proven and target_dir.exists():
-                    run_owned(
-                        [
-                            resolve_command(cargo, env=build_env) or cargo,
-                            "clean",
-                            "--target-dir",
-                            str(target_dir),
-                        ],
-                        cwd=CODEX_RS_ROOT,
-                        check=True,
-                        env=build_env,
-                    )
+                    clean_command = [
+                        resolve_command(cargo, env=build_env) or cargo,
+                        "clean",
+                        "--target-dir",
+                        str(target_dir),
+                    ]
+                if clean_command is not None:
+                    strategy = "clean"
+                else:
+                    strategy = "incremental" if native_target_proven else "fresh native"
+                print(
+                    f"package cargo build decision: {strategy} ({reason})",
+                    file=sys.stderr,
+                )
+                # Invalidate only after preflight and custody acquisition, but
+                # before either native operation can mutate the leased target.
+                source_build_stamp_path(target_dir).unlink(missing_ok=True)
+                if clean_command is not None:
+                    run_owned(clean_command, cwd=CODEX_RS_ROOT, check=True, env=build_env)
                 run_cargo_build(
                     cargo,
                     spec,
@@ -400,11 +446,17 @@ def build_in_fresh_target(cargo, spec, profile, binaries, outputs, variant, targ
             if not source.is_file():
                 raise RuntimeError(f"Cargo did not produce {source}")
             copies.append((source, destination))
+        staged_outputs = []
         for source, destination in copies:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            # Replace the directory entry, not an old Cargo hardlink's bytes.
             staged = work / destination.name
             shutil.copy2(source, staged)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            staged_outputs.append((staged, destination))
+        # No output has been replaced yet. Once publication can modify output
+        # bytes, interruption must not leave the old proof reusable.
+        source_build_stamp_path(target_dir).unlink(missing_ok=True)
+        for staged, destination in staged_outputs:
+            # Replace the directory entry, not an old Cargo hardlink's bytes.
             os.replace(staged, destination)
 
 
@@ -648,17 +700,25 @@ def package_target_base(spec: TargetSpec, profile: str) -> Path:
 
 
 def cargo_package_target_dir(spec: TargetSpec, profile: str) -> Path:
-    base = package_target_base(spec, profile)
-    held = (_leased_targets.get() or {}).get(
-        (spec.target, profile, str(base))
-    )
+    return _package_target_selection(spec, profile, package_target_base(spec, profile)).path
+
+
+def _held_package_target_selection(spec, profile, base):
+    return (_leased_targets.get() or {}).get((spec.target, profile, str(base)))
+
+
+def _package_target_selection(spec, profile, base):
+    held = _held_package_target_selection(spec, profile, base)
     if held is not None:
         return held
     env = cargo_build_env(spec, profile, target_dir=base)
     config_graph = read_cargo_config_graph(env)
     identity = effective_tool_contents(spec, env, config_graph=config_graph)
     external = external_input_fingerprint(spec, env, config_graph=config_graph)
-    return _target_for_tools(base, identity, external, spec=spec, profile=profile).resolve()
+    path = _target_for_tools(base, identity, external, spec=spec, profile=profile).resolve()
+    # Retain the lane's selection evidence for diagnosis only. The build
+    # recipe and its post-build comparison still observe these inputs afresh.
+    return _PackageTargetSelection(path, identity, external)
 
 
 def _target_for_tools(base, identity, external_inputs, *, spec, profile):
@@ -1105,10 +1165,15 @@ def write_source_build_stamp(
         or stamp["build_recipe"] != recipe_before
     ):
         path.unlink(missing_ok=True)
-        detail = package_input_diagnostic(stamp["source"], stamp["build_recipe"])
+        changes = (
+            package_source_changes(source_before, stamp["source"])
+            if source_before.get("status") == "ok"
+            else []
+        )
+        changes += package_recipe_changes(recipe_before, stamp["build_recipe"])
         raise RuntimeError(
-            "package build inputs changed during build; retry packaging"
-            + (f": {detail!a}" if detail else "")
+            "package build inputs changed during build; "
+            f"retry packaging: {', '.join(changes)}"
         )
     if source_before is not None and (
         source_before.get("status") != "ok"
@@ -1191,6 +1256,10 @@ def source_build_stamp_matches(
         detail = package_input_diagnostic({"status": "ok"}, recipe)
         if detail:
             print(f"package Cargo recipe unavailable: {detail!a}", file=sys.stderr)
+        else:
+            changes = package_recipe_changes(stamp.get("build_recipe"), recipe)
+            if changes:
+                print(f"package Cargo recipe changed: {', '.join(changes)}", file=sys.stderr)
         return False
 
     if not source_outputs_match_fingerprints(outputs, stamp.get("outputs")):
@@ -1201,7 +1270,11 @@ def source_build_stamp_matches(
         detail = package_input_diagnostic(source, recipe)
         if detail:
             print(f"package Cargo source unavailable: {detail!a}", file=sys.stderr)
-    return source_build_stamp_source_matches(stamp, source=source)
+    matches = source_build_stamp_source_matches(stamp, source=source)
+    if not matches and source.get("status") == "ok":
+        changes = package_source_changes(stamp.get("source"), source)
+        print(f"package Cargo source changed: {', '.join(changes)}", file=sys.stderr)
+    return matches
 
 
 def source_build_stamp_metadata_matches(
@@ -1229,6 +1302,45 @@ def source_build_stamp_metadata_matches(
         )
     )
     return recipe_inputs_qualified(recipe) and stamp.get("build_recipe") == recipe
+
+
+def package_source_changes(before, after) -> list[str]:
+    if before == after:
+        return []
+    if (
+        not isinstance(before, dict)
+        or before.get("status") != "ok"
+        or after.get("status") != "ok"
+    ):
+        return ["source evidence"]
+    return [
+        label
+        for key, label in (("git_head", "HEAD"), ("working_tree_sha256", "worktree"))
+        if before.get(key) != after.get(key)
+    ] or ["source evidence"]
+
+
+def package_recipe_changes(before, after) -> list[str]:
+    # Report category names only; observations can contain sensitive paths,
+    # tool output and environment names or digests.
+    if before == after:
+        return []
+    if not isinstance(before, dict):
+        return ["build recipe evidence"]
+    labels = {
+        "cargo": "tool payload",
+        "rustc": "tool payload",
+        "tools": "tool payload",
+        "cargo_config": "Cargo config",
+        "profile_config": "Cargo config",
+        "external_inputs": "external inputs",
+        "environment": "build environment",
+    }
+    return sorted({
+        labels.get(key, "build recipe")
+        for key in before.keys() | after.keys()
+        if key not in before or key not in after or before[key] != after[key]
+    })
 
 
 def package_input_diagnostic(source: dict, recipe: dict) -> str | None:
@@ -1269,9 +1381,8 @@ def build_recipe_fingerprint(
 ) -> dict[str, object]:
     """Capture toolchain and environment inputs that can change Cargo output."""
     base = package_target_base(spec, profile)
-    held = (_leased_targets.get() or {}).get(
-        (spec.target, profile, str(base))
-    )
+    selection = _held_package_target_selection(spec, profile, base)
+    held = selection.path if selection is not None else None
     effective_env = (
         build_env
         if build_env is not None
@@ -1367,6 +1478,7 @@ def build_recipe_fingerprint(
         "recipe_source": files_fingerprint(
             (
                 REPO_ROOT / "scripts" / "build" / "package_cargo.py",
+                REPO_ROOT / "scripts" / "build" / "cargo_resources.py",
                 REPO_ROOT / "scripts" / "codex_package" / "targets.py",
                 REPO_ROOT / "scripts" / "build" / "rust_tool_env.py",
                 REPO_ROOT / "scripts" / "build" / "common-rust-env.ps1",
@@ -1387,9 +1499,7 @@ def cargo_config_paths(env: dict[str, str]) -> tuple[Path, ...]:
     # Cargo searches from its invocation directory to the filesystem root,
     # then CARGO_HOME (including the default home when the variable is unset).
     cwd = CODEX_RS_ROOT.resolve()
-    home = Path(env.get("CARGO_HOME") or Path.home() / ".cargo")
-    if not home.is_absolute():
-        home = cwd / home
+    home = cargo_home_path(env, cwd)
     directories = [path / ".cargo" for path in (cwd, *cwd.parents)]
     directories.append(home)
     return tuple(

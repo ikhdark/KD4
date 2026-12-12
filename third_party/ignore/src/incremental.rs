@@ -476,9 +476,7 @@ impl IncrementalIgnore {
             RootIgnore::Loaded(ref ignore) => return Ok(Some(ignore.clone())),
             RootIgnore::NotDirectory | RootIgnore::Stdin => return Ok(None),
         };
-        if let Some(err) = ignore.initialization_error() {
-            return Err(err);
-        }
+        check_load_error(ignore.initialization_error(), errs)?;
         if !self.root.is_dir() {
             self.ignore = RootIgnore::NotDirectory;
             return Ok(None);

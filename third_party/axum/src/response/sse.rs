@@ -187,8 +187,7 @@ pub struct Event {
 ///
 /// # Panics
 ///
-/// Panics if any `data` has already been written prior to the first write
-/// of this [`EventDataWriter`] instance.
+/// Panics on the first nonempty write if the event already contains data.
 #[derive(Debug)]
 #[must_use]
 pub struct EventDataWriter {
@@ -237,7 +236,7 @@ impl Event {
     ///
     /// # Panics
     ///
-    /// Panics if any `data` has already been written before.
+    /// Panics if the input is nonempty and the event already contains data.
     ///
     /// [`MessageEvent`'s data field]: https://developer.mozilla.org/en-US/docs/Web/API/MessageEvent/data
     pub fn data<T>(self, data: T) -> Self
@@ -255,7 +254,7 @@ impl Event {
     ///
     /// # Panics
     ///
-    /// Panics if any `data` has already been written before.
+    /// Panics if serialization makes a nonempty write and the event already contains data.
     ///
     /// [`MessageEvent`'s data field]: https://developer.mozilla.org/en-US/docs/Web/API/MessageEvent/data
     #[cfg(feature = "json")]

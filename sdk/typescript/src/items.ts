@@ -184,6 +184,13 @@ export type AgentMessageItem = {
   interruption?: string;
 };
 
+/** A legacy producer's plan text; not evidence that any plan step ran. */
+export type PlanItem = {
+  id: string;
+  type: "plan";
+  text: string;
+};
+
 /** Agent's reasoning summary. */
 export type ReasoningItem = {
   id: string;
@@ -252,6 +259,7 @@ export type UnknownThreadItem = {
 /** Canonical union of thread items and their type-specific payloads. */
 export type ThreadItem =
   | AgentMessageItem
+  | PlanItem
   | ReasoningItem
   | ContextCompactionItem
   | CommandExecutionItem

@@ -36,7 +36,13 @@ pub struct WorkingTreeObservation {
     #[serde(skip)]
     pub files: Vec<ObservedFile>,
     #[serde(skip)]
-    watch_routes: Vec<PathBuf>,
+    watch_routes: WatchRoutes,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct WatchRoutes {
+    state: Vec<PathBuf>,
+    config_sources: BTreeSet<PathBuf>,
 }
 
 impl WorkingTreeObservation {
@@ -269,16 +275,18 @@ pub async fn observe_working_tree_with_wait_observer(
         .collect::<Result<Vec<_>, _>>()?;
     paths.sort();
     paths.dedup();
-    let (root, routes) = spawn_git_read(move |control| {
+    let (root, routes, primary_configs) = spawn_git_read(move |control| {
         let root = repository_root(&cwd, control)?;
-        let routes = if timeout.is_zero() {
+        let (routes, primary_configs) = if timeout.is_zero() {
             // A baseline has no subscription to compare against. The full
-            // capture still reads current routes for its state identity.
-            Vec::new()
+            // capture still reads the state routes for its identity.
+            (WatchRoutes::default(), None)
         } else {
-            watch_routes(&root, control)?
+            let primary_configs = primary_config_watch_paths(&root, control)?;
+            let routes = watch_routes(&root, Some(&primary_configs), control)?;
+            (routes, Some(primary_configs))
         };
-        Ok((root, routes))
+        Ok((root, routes, primary_configs))
     })
     .await?;
     let mut watches = paths
@@ -296,7 +304,7 @@ pub async fn observe_working_tree_with_wait_observer(
     }
     // Nonrecursive metadata coverage avoids watching the object database. Both
     // worktree-local and common refs/reftables matter for linked worktrees.
-    for directory in routes.iter().take(2) {
+    for directory in routes.state.iter().take(2) {
         watches.push(WatchPath {
             path: directory.clone(),
             recursive: false,
@@ -308,13 +316,13 @@ pub async fn observe_working_tree_with_wait_observer(
             });
         }
     }
-    if let Some(index) = routes.get(2) {
+    if let Some(index) = routes.state.get(2) {
         watches.push(WatchPath {
             path: index.clone(),
             recursive: false,
         });
     }
-    for dependency in routes.iter().skip(3) {
+    for dependency in routes.state.iter().skip(3) {
         watches.push(WatchPath {
             path: dependency.clone(),
             recursive: false,
@@ -342,13 +350,16 @@ pub async fn observe_working_tree_with_wait_observer(
     let mut subscription = if timeout.is_zero() {
         None
     } else {
-        Some(
-            Subscription::new(watches)
-                .await
-                .map_err(|error| error.to_string())?,
-        )
+        Some(subscribe_working_tree(watches, &routes.config_sources).await?)
     };
-    let mut observed = capture(root.clone(), paths.clone(), max_files, || {}).await?;
+    let mut observed = capture(
+        root.clone(),
+        paths.clone(),
+        max_files,
+        primary_configs.as_ref(),
+        || {},
+    )
+    .await?;
     let baseline = baseline.unwrap_or_else(|| observed.state_sha256.clone());
     observed.change_detected = observed.state_sha256 != baseline;
     observed.rescan_required = !timeout.is_zero() && observed.watch_routes != routes;
@@ -412,11 +423,17 @@ pub async fn observe_working_tree_with_wait_observer(
         if final_capture {
             observer(WorkingTreeWaitObservation::DeadlineCapture);
         }
-        observed = capture(root.clone(), paths.clone(), max_files, || {
-            if final_capture {
-                observer(WorkingTreeWaitObservation::DeadlineStatusCaptured);
-            }
-        })
+        observed = capture(
+            root.clone(),
+            paths.clone(),
+            max_files,
+            primary_configs.as_ref(),
+            || {
+                if final_capture {
+                    observer(WorkingTreeWaitObservation::DeadlineStatusCaptured);
+                }
+            },
+        )
         .await?;
         observed.change_detected = observed.state_sha256 != baseline;
         // Degraded or closed coverage, a hint folded into the final capture and
@@ -434,12 +451,36 @@ pub async fn observe_working_tree_with_wait_observer(
     }
 }
 
+async fn subscribe_working_tree(
+    mut watches: Vec<WatchPath>,
+    config_sources: &BTreeSet<PathBuf>,
+) -> Result<Subscription, String> {
+    if !config_sources.is_empty() {
+        let state_watches = watches.len();
+        watches.extend(config_sources.iter().cloned().map(|path| WatchPath {
+            path,
+            recursive: false,
+        }));
+        match Subscription::new(watches.clone()).await {
+            Ok(subscription) => return Ok(subscription),
+            // Native registration is transactional. Inaccessible external
+            // scopes must not prevent ordinary watches or the deadline capture.
+            Err(_) => watches.truncate(state_watches),
+        }
+    }
+    Subscription::new(watches)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 async fn capture(
     root: PathBuf,
     paths: Vec<String>,
     max_files: usize,
+    primary_configs: Option<&BTreeSet<PathBuf>>,
     after_status: impl FnOnce() + Send,
 ) -> Result<WorkingTreeObservation, String> {
+    let primary_configs = primary_configs.cloned();
     let status = inspect_status_with_identity(root.clone(), paths.clone(), max_files).await?;
     after_status();
     let status_sha256 = status.status_sha256.clone();
@@ -456,8 +497,9 @@ async fn capture(
             field(path.as_bytes());
         }
         field(status_sha256.as_bytes());
-        let routes = watch_routes(&root, control)?;
-        for route in &routes {
+        let routes = watch_routes(&root, primary_configs.as_ref(), control)?;
+        // Config origins are only additional wakeups, not state identity.
+        for route in &routes.state {
             field(route.as_os_str().as_encoded_bytes());
         }
         // Unborn HEAD has no object; retain its symbolic branch separately.
@@ -602,7 +644,11 @@ async fn capture(
     })
 }
 
-fn watch_routes(root: &Path, control: &GitCommandControl) -> Result<Vec<PathBuf>, String> {
+fn watch_routes(
+    root: &Path,
+    primary_configs: Option<&BTreeSet<PathBuf>>,
+    control: &GitCommandControl,
+) -> Result<WatchRoutes, String> {
     let mut routes = repository_watch_routes(root, control)?;
     // Relative Git paths are relative to the command's checkout directory.
     // Recompute on capture so a changed route returns rescan_required.
@@ -628,7 +674,173 @@ fn watch_routes(root: &Path, control: &GitCommandControl) -> Result<Vec<PathBuf>
         return Err(format!("cannot resolve core.excludesFile: {}", git_diagnostic(&result.stderr)));
     };
     routes.extend(excludes);
-    Ok(routes)
+    let mut config_sources = if let Some(primary_configs) = primary_configs {
+        config_source_watch_paths(root, primary_configs, control)?
+    } else {
+        BTreeSet::new()
+    };
+    // Nonrecursive metadata coverage already sees these direct children.
+    config_sources.retain(|path| {
+        !routes.contains(path)
+            && !routes
+                .iter()
+                .take(2)
+                .any(|directory| path.parent() == Some(directory.as_path()))
+    });
+    Ok(WatchRoutes {
+        state: routes,
+        config_sources,
+    })
+}
+
+fn primary_config_watch_paths(
+    root: &Path,
+    control: &GitCommandControl,
+) -> Result<BTreeSet<PathBuf>, String> {
+    let mut paths = BTreeSet::new();
+    // Ask the same Git executable for its system/global locations, including
+    // absent config files and its environment overrides. They are stable within
+    // the wait; a fresh wait resolves them again.
+    for variable in ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL"] {
+        let output = advisory_config_output(root, &["var", variable], 32 * 1024, control)?;
+        if let Ok(output) = std::str::from_utf8(&output) {
+            paths.extend(
+                output
+                    .lines()
+                    .filter_map(|line| config_watch_path(root, line.as_bytes())),
+            );
+        }
+    }
+    Ok(paths)
+}
+
+fn config_source_watch_paths(
+    root: &Path,
+    primary_configs: &BTreeSet<PathBuf>,
+    control: &GitCommandControl,
+) -> Result<BTreeSet<PathBuf>, String> {
+    // A file need not define core.excludesFile yet to become its selector.
+    // Ask Git for origins and keys, not unrelated configuration values. Git
+    // evaluates conditional includes in this checkout; don't watch inactive
+    // conditions' target paths.
+    const MAX_CONFIG_BYTES: usize = 256 * 1024;
+    const MAX_CONFIG_SOURCES: usize = 128;
+    let mut paths = primary_configs.clone();
+    let definitions = advisory_config_output(
+        root,
+        &[
+            "config",
+            "--includes",
+            "--null",
+            "--show-origin",
+            "--name-only",
+            "--list",
+        ],
+        MAX_CONFIG_BYTES,
+        control,
+    )?;
+    let mut has_unconditional_include = false;
+    for (origin, key) in config_file_records(&definitions) {
+        has_unconditional_include |= key == b"include.path";
+        if let Some(path) = config_watch_path(root, origin) {
+            paths.insert(path);
+        }
+        if paths.len() >= MAX_CONFIG_SOURCES {
+            return Ok(paths);
+        }
+    }
+    if has_unconditional_include {
+        // An absent or empty unconditional include has no origin record of
+        // its own. Git expands each path; relative target names are resolved
+        // from the file that declares the include.
+        let includes = advisory_config_output(
+            root,
+            &[
+                "config",
+                "--includes",
+                "--null",
+                "--show-origin",
+                "--path",
+                "--get-all",
+                "include.path",
+            ],
+            MAX_CONFIG_BYTES,
+            control,
+        )?;
+        for (origin, target) in config_file_records(&includes) {
+            if let Some(path) = config_watch_path(root, origin)
+                .and_then(|origin| config_watch_path(origin.parent()?, target))
+            {
+                paths.insert(path);
+            }
+            if paths.len() >= MAX_CONFIG_SOURCES {
+                break;
+            }
+        }
+    }
+    // Git reports no origin for an absent/empty conditional include and does
+    // not identify which such conditions matched. They remain deadline-only.
+    Ok(paths)
+}
+
+fn advisory_config_output(
+    root: &Path,
+    args: &[&str],
+    limit: usize,
+    control: &GitCommandControl,
+) -> Result<Vec<u8>, String> {
+    let output = read_git_command(root, args, limit, control);
+    control.check().map_err(|error| error.to_string())?;
+    // Unsupported queries and bounded output can leave some sources to the
+    // deadline capture. Never log config output here.
+    Ok(output
+        .ok()
+        .filter(|output| output.status.success())
+        .map_or_else(Vec::new, |output| output.stdout))
+}
+
+fn config_file_records(output: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut fields = output
+        .strip_suffix(b"\0")
+        .unwrap_or_default()
+        .split(|&byte| byte == 0);
+    // --show-origin --null emits two NUL-terminated fields per record. Ignore
+    // non-file origins, including the read owner's command-line hardening.
+    std::iter::from_fn(move || {
+        loop {
+            let origin = fields.next()?;
+            let data = fields.next()?;
+            if let Some(path) = origin.strip_prefix(b"file:") {
+                return Some((path, data));
+            }
+        }
+    })
+}
+
+fn config_watch_path(base: &Path, path: &[u8]) -> Option<PathBuf> {
+    let path = crate::historical::path_from_git_bytes(path).ok()?;
+    if path.as_os_str().is_empty() || path == Path::new("/dev/null") {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        // Git configuration can be disabled with the DOS null device.
+        let null_device = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("NUL"));
+        let device_namespace = matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::DeviceNS(_))
+        );
+        if null_device || device_namespace {
+            return None;
+        }
+    }
+    let path = base.join(path);
+    (path.is_absolute() && path.file_name().is_some()).then_some(path)
 }
 
 fn repository_watch_routes(root: &Path, control: &GitCommandControl) -> Result<Vec<PathBuf>, String> {

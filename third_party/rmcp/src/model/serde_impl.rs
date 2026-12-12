@@ -525,18 +525,34 @@ where
     }
 }
 
+fn checked_custom_params<E: serde::ser::Error>(
+    params: Option<&serde_json::Value>,
+) -> Result<Option<&JsonObject>, E> {
+    params
+        .map(|value| {
+            let object = value
+                .as_object()
+                .ok_or_else(|| E::custom("custom MCP params must be an object"))?;
+            if object.get("_meta").is_some_and(|meta| !meta.is_object()) {
+                return Err(E::custom("custom MCP params._meta must be an object"));
+            }
+            Ok(object)
+        })
+        .transpose()
+}
+
 impl Serialize for CustomRequest {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
         let _meta = request_meta(&self.extensions);
-        let params = self.params.as_ref();
+        let params = checked_custom_params::<S::Error>(self.params.as_ref())?;
 
         let params = if _meta.is_some() || params.is_some() {
             Some(WithMeta {
                 _meta,
-                _rest: &self.params,
+                _rest: params,
             })
         } else {
             None
@@ -579,12 +595,12 @@ impl Serialize for CustomNotification {
         S: serde::Serializer,
     {
         let _meta = notification_meta(&self.extensions);
-        let params = self.params.as_ref();
+        let params = checked_custom_params::<S::Error>(self.params.as_ref())?;
 
         let params = if _meta.is_some() || params.is_some() {
             Some(WithMeta {
                 _meta,
-                _rest: &self.params,
+                _rest: params,
             })
         } else {
             None

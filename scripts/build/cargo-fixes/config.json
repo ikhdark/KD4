@@ -14,6 +14,10 @@
     "sha256": "6dd349319ac55719fdb08095d1d682b1ca3650e2ed43f64f770865d6a2756589",
     "edits": [
       {
+        "old": "            (&mut CV::List(ref mut old, _), CV::List(ref mut new, _)) => {\n                if is_nonmergeable_list(&parts) {\n                    // Use whichever list is higher priority.\n                    if force || is_higher_priority {\n                        mem::swap(new, old);\n",
+        "new": "            (&mut CV::List(ref mut old, ref mut old_def), CV::List(ref mut new, ref mut new_def)) => {\n                if is_nonmergeable_list(&parts) {\n                    // Keep the selected list and its path provenance together.\n                    if force || is_higher_priority {\n                        mem::swap(new, old);\n                        mem::swap(new_def, old_def);\n"
+      },
+      {
         "old": "                            parts.push(&key);\n                            entry.merge_helper(value, force, parts).with_context(|| {\n",
         "new": "                            parts.push(&key);\n                            let merged = entry.merge_helper(value, force, parts);\n                            parts.pop();\n                            merged.with_context(|| {\n"
       }

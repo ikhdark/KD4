@@ -43,16 +43,20 @@ pub trait RequestExt: sealed::Sealed + Sized {
     ///             .headers()
     ///             .get(CONTENT_TYPE)
     ///             .and_then(|value| value.to_str().ok())
+    ///             .and_then(|value| value.parse::<mime::Mime>().ok())
     ///             .ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
     ///
-    ///         if content_type.starts_with("application/json") {
+    ///         if content_type.type_() == mime::APPLICATION
+    ///             && (content_type.subtype() == mime::JSON
+    ///                 || content_type.suffix() == Some(mime::JSON))
+    ///         {
     ///             let Json(payload) = req
     ///                 .extract::<Json<T>, _>()
     ///                 .await
     ///                 .map_err(|err| err.into_response())?;
     ///
     ///             Ok(Self(payload))
-    ///         } else if content_type.starts_with("application/x-www-form-urlencoded") {
+    ///         } else if content_type.essence_str() == mime::APPLICATION_WWW_FORM_URLENCODED.as_ref() {
     ///             let Form(payload) = req
     ///                 .extract::<Form<T>, _>()
     ///                 .await

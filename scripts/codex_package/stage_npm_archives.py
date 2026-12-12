@@ -132,9 +132,15 @@ def install_single_codex_package_archive(
         if dest_dir.exists():
             dest_dir.replace(backup_dir)
         temp_dir.replace(dest_dir)
-    except Exception:
+    except Exception as error:
         if not dest_dir.exists() and backup_dir.exists():
             backup_dir.replace(dest_dir)
+        if isinstance(error, TypeError):
+            context = f"Codex package archive: {archive_path} (target: {target})"
+            if hasattr(error, "add_note"):
+                error.add_note(context)
+            else:
+                raise TypeError(context) from error
         raise
     finally:
         if temp_dir.exists():
@@ -336,9 +342,11 @@ def archive_tree_digest(
 
 def extract_tar_data(archive_path: Path, dest_dir: Path) -> None:
     with tarfile.open(archive_path, "r:gz") as archive:
-        try:
+        # Check feature availability before extraction: an execution error can
+        # occur after some members have already been written.
+        if hasattr(tarfile, "data_filter"):
             archive.extractall(dest_dir, filter="data")
-        except TypeError:
+        else:
             validate_tar_members_for_legacy_python(archive, dest_dir)
             archive.extractall(dest_dir)
 

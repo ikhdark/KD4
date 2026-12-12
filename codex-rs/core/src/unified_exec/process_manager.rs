@@ -3156,6 +3156,13 @@ impl UnifiedExecProcessManager {
                     refusal: Some(refusal.0.kind()),
                 };
             }
+            #[cfg(windows)]
+            if let Some(refusal) = error.downcast_ref::<codex_utils_pty::pty::ConPtySpawnError>() {
+                return UnifiedExecError::CreateProcess {
+                    message: format!("{error}: {refusal}"),
+                    refusal: Some(refusal.0.kind()),
+                };
+            }
             UnifiedExecError::create_process(error.to_string())
         })?;
         spawn_lifecycle.after_spawn();

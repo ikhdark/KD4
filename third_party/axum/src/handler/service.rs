@@ -127,7 +127,7 @@ impl<H, T, S> HandlerService<H, T, S> {
 
 impl<H, T, S> fmt::Debug for HandlerService<H, T, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IntoService").finish_non_exhaustive()
+        f.debug_struct("HandlerService").finish_non_exhaustive()
     }
 }
 
@@ -158,9 +158,8 @@ where
 
     #[inline]
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        // `IntoService` can only be constructed from async functions which are always ready, or
-        // from `Layered` which buffers in `<Layered as Handler>::call` and is therefore
-        // also always ready.
+        // `HandlerService` invokes the handler directly. For `Layered`, readiness of
+        // the middleware service is handled in `<Layered as Handler>::call`.
         Poll::Ready(Ok(()))
     }
 

@@ -55,7 +55,29 @@ impl Drop for SpawnRollback {
 	feature = "job-object",
 	any(feature = "std", feature = "tokio1")
 ))]
-pub(crate) struct JobRollback(pub(crate) Option<crate::windows::JobObjectHandle>);
+#[derive(Default)]
+pub(crate) struct JobRollback(Vec<crate::windows::JobObjectHandle>);
+
+#[cfg(all(
+	windows,
+	feature = "job-object",
+	any(feature = "std", feature = "tokio1")
+))]
+impl JobRollback {
+	pub(crate) fn track(&mut self, job: &crate::windows::JobObjectHandle) {
+		use ::std::os::windows::io::{AsHandle, AsRawHandle};
+
+		// Clones of a JobObjectHandle share the same owned Windows handle.
+		let handle = job.as_handle().as_raw_handle();
+		if !self.0.iter().any(|job| job.as_handle().as_raw_handle() == handle) {
+			self.0.push(job.clone());
+		}
+	}
+
+	pub(crate) fn disarm(&mut self) {
+		self.0.clear();
+	}
+}
 
 #[cfg(all(
 	windows,
@@ -64,7 +86,7 @@ pub(crate) struct JobRollback(pub(crate) Option<crate::windows::JobObjectHandle>
 ))]
 impl Drop for JobRollback {
 	fn drop(&mut self) {
-		if let Some(job) = &self.0 {
+		for job in &self.0 {
 			let _ = job.terminate(1);
 		}
 	}
@@ -227,14 +249,39 @@ macro_rules! Wrap {
 				Ok(())
 			}
 
+			#[cfg(all(windows, feature = "job-object"))]
+			fn track_child_jobs(
+				mut child: &dyn $childer,
+				rollback: &mut $crate::generic_wrap::JobRollback,
+			) {
+				loop {
+					if let Some(job_child) =
+						(child as &dyn ::std::any::Any).downcast_ref::<super::JobObjectChild>()
+					{
+						rollback.track(job_child.job_handle());
+					}
+
+					let next = child.inner();
+					if same_child(child, next) {
+						break;
+					}
+					child = next;
+				}
+			}
+
 			#[inline]
 			fn run_wrap_child(
 				&mut self,
 				mut child: Box<dyn $childer>,
-			) -> ::std::io::Result<Box<dyn $childer>> {
 				#[cfg(all(windows, feature = "job-object"))]
-				let mut job_rollback = $crate::generic_wrap::JobRollback(None);
+				mut job_rollback: $crate::generic_wrap::JobRollback,
+			) -> ::std::io::Result<Box<dyn $childer>> {
 				for index in 0..self.wrappers.len() {
+					#[cfg(all(windows, feature = "job-object"))]
+					if index != 0 {
+						// Retain jobs introduced by earlier hooks before this hook consumes the child.
+						Self::track_child_jobs(child.as_ref(), &mut job_rollback);
+					}
 					#[cfg(feature = "tracing")]
 					{
 						let id = self
@@ -246,19 +293,10 @@ macro_rules! Wrap {
 					child = self.with_wrapper_at(index, |wrapper, core| {
 						wrapper.wrap_child(child, core)
 					})?;
-					#[cfg(all(windows, feature = "job-object"))]
-					if let Some(job_child) =
-						(child.as_ref() as &dyn ::std::any::Any).downcast_ref::<super::JobObjectChild>()
-					{
-						// A later consuming hook can drop this wrapper even on error.
-						job_rollback.0 = Some(job_child.job_handle().clone());
-					}
 				}
 
 				#[cfg(all(windows, feature = "job-object"))]
-				{
-					job_rollback.0 = None;
-				}
+				job_rollback.disarm();
 				Ok(child)
 			}
 
@@ -352,7 +390,11 @@ macro_rules! Wrap {
 					#[allow(clippy::redundant_closure_call)]
 					$first_child_wrapper(child),
 				) as Box<dyn $childer>;
-				let child = self.run_wrap_child(child)?;
+				let child = self.run_wrap_child(
+					child,
+					#[cfg(all(windows, feature = "job-object"))]
+					$crate::generic_wrap::JobRollback::default(),
+				)?;
 				#[cfg(windows)]
 				if let Some(rollback) = &mut rollback {
 					rollback.disarm();
@@ -368,6 +410,8 @@ macro_rules! Wrap {
 			/// All `pre_spawn` hooks run first, then the provided closure is called, then
 			/// `wrap_child` hooks are applied. `post_spawn` is intentionally skipped because that
 			#[doc = concat!("hook requires a native [`", stringify!($child), "`]. Use [`spawn_with`](Self::spawn_with) when the spawner returns one.")]
+			/// The spawner must arrange any cleanup that would otherwise happen in `post_spawn`,
+			/// such as closing pipe writers retained by the command.
 			pub fn spawn_with_child(
 				&mut self,
 				spawner: impl FnOnce(
@@ -378,6 +422,15 @@ macro_rules! Wrap {
 					core.run_pre_spawn(command)?;
 					spawner(command)
 				})?;
+				#[cfg(all(windows, feature = "job-object"))]
+				let job_rollback = {
+					let mut rollback = $crate::generic_wrap::JobRollback::default();
+					if !self.wrappers.is_empty() {
+						// A boxed spawner can supply a job before any wrapping hook runs.
+						Self::track_child_jobs(child.as_ref(), &mut rollback);
+					}
+					rollback
+				};
 				#[cfg(windows)]
 				let mut rollback = if self.wrappers.is_empty() {
 					None
@@ -387,7 +440,11 @@ macro_rules! Wrap {
 						.map($crate::generic_wrap::SpawnRollback::new)
 						.transpose()?
 				};
-				let child = self.run_wrap_child(child)?;
+				let child = self.run_wrap_child(
+					child,
+					#[cfg(all(windows, feature = "job-object"))]
+					job_rollback,
+				)?;
 				#[cfg(windows)]
 				if let Some(rollback) = &mut rollback {
 					rollback.disarm();

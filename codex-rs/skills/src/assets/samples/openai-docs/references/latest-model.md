@@ -9,7 +9,8 @@ before repeating them.
 
 | Model ID | Use for |
 | --- | --- |
-| `gpt-6.2-astra` | Flagship for demanding reasoning and coding |
+| `gpt-6.3-astra` | Flagship for demanding reasoning and coding |
+| `gpt-6.2-astra` | Earlier Astra; preserve explicitly selected targets |
 | `gpt-6.2-sol` | Complex coding and agent workflows at lower cost than Astra |
 | `gpt-6.1-terra` | Efficient visual reasoning and computer use; supports `reasoning.effort: none` |
 | `gpt-6-luna` | Cost-sensitive, high-volume tasks; supports `reasoning.effort: none` |

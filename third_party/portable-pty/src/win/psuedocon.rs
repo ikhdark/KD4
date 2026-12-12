@@ -1,7 +1,7 @@
 use super::WinChild;
 use crate::cmdbuilder::CommandBuilder;
 use crate::win::procthreadattr::ProcThreadAttributeList;
-use anyhow::{bail, ensure, Error};
+use anyhow::{ensure, Error};
 use filedescriptor::{FileDescriptor, OwnedHandle};
 use lazy_static::lazy_static;
 use std::ffi::OsString;
@@ -203,16 +203,15 @@ impl PsuedoCon {
         };
         if res == 0 {
             let err = IoError::last_os_error();
-            let msg = format!(
-                "CreateProcessW `{:?}` in cwd `{:?}` failed: {}",
+            let context = format!(
+                "CreateProcessW `{:?}` in cwd `{:?}` failed",
                 // CreateProcessW may modify the command line. Use the
                 // immutable executable path as the failure diagnostic.
                 OsString::from_wide(exe.strip_suffix(&[0]).unwrap_or(&exe)),
                 OsString::from_wide(cwd.strip_suffix(&[0]).unwrap_or(&cwd)),
-                err
             );
-            log::error!("{}", msg);
-            bail!("{}", msg);
+            log::error!("{context}: {err}");
+            return Err(Error::new(err).context(context));
         }
 
         // Make sure we close out the thread handle so we don't leak it;

@@ -34,6 +34,88 @@
       {
         "old": "        let body = self.put(&format!(\"/crates/{}/{}/unyank\", krate, version), None)?;\n        assert!(serde_json::from_str::<R>(&body)?.ok);",
         "new": "        let body = self.put(&format!(\"/crates/{}/{}/unyank\", krate, version), None)?;\n        OperationResponse::check(&body, \"unyank a version\")?;"
+      },
+      {
+        "old": "    #[error(\"failed to seek tarball\")]\n    Io(#[from] std::io::Error),",
+        "new": "    #[error(\"failed to prepare tarball for upload\")]\n    Io(#[from] std::io::Error),"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/commands/add.rs",
+    "sha256": "9408921718891a5d6d9036c11277a7341637ba95e975aca131d4c8faebc4018f",
+    "edits": [
+      {
+        "old": "                crates.get_mut(&Some(dep_name.as_str().to_owned())).ok_or_else(|| {\n                    anyhow::format_err!(\"feature `{dep_feature}` activated for crate `{dep_name}` but the crate wasn't specified\")\n                })?\n                    .get_or_insert_with(IndexSet::default)\n                    .insert(dep_feature.as_str().to_owned());",
+        "new": "                // Prefer the exact CLI spec; otherwise resolve a bare name to\n                // one version-qualified spec without guessing between versions.\n                let index = if let Some(index) = crates.get_index_of(&Some(dep_name.to_string())) {\n                    index\n                } else {\n                    let mut matching = crates.keys().enumerate().filter_map(|(index, spec)| {\n                        let (name, _) = spec.as_deref()?.split_once('@')?;\n                        (name == dep_name.as_str()).then_some(index)\n                    });\n                    let index = matching.next().ok_or_else(|| {\n                        anyhow::format_err!(\"feature `{dep_feature}` activated for crate `{dep_name}` but the crate wasn't specified\")\n                    })?;\n                    if matching.next().is_some() {\n                        anyhow::bail!(\n                            \"feature `{feature}` matches multiple specifications for crate `{dep_name}`; specify the crate in a separate invocation\"\n                        );\n                    }\n                    index\n                };\n                crates[index]\n                    .get_or_insert_with(IndexSet::default)\n                    .insert(dep_feature.as_str().to_owned());"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/commands/install.rs",
+    "sha256": "e07c7b2a601c6bc0158280e567ab67aaeda4c50bd163848ba6e520da847d7add",
+    "edits": [
+      {
+        "old": "                .value_name(\"BRANCH\")\n                .requires(\"git\"),",
+        "new": "                .value_name(\"BRANCH\")\n                .requires(\"git\")\n                .group(\"git-ref\"),"
+      },
+      {
+        "old": "                .value_name(\"TAG\")\n                .requires(\"git\"),",
+        "new": "                .value_name(\"TAG\")\n                .requires(\"git\")\n                .group(\"git-ref\"),"
+      },
+      {
+        "old": "                .value_name(\"SHA\")\n                .requires(\"git\"),",
+        "new": "                .value_name(\"SHA\")\n                .requires(\"git\")\n                .group(\"git-ref\"),"
+      },
+      {
+        "old": "fn parse_semver_flag(v: &str) -> CargoResult<VersionReq> {\n    // If the version begins with character <, >, =, ^, ~ parse it as a\n    // version range, otherwise parse it as a specific version\n    let first = v\n        .chars()\n        .next()\n        .ok_or_else(|| format_err!(\"no version provided for the `--version` flag\"))?;\n\n    if let Some(stripped) = v.strip_prefix(\"v\") {\n        bail!(\n            \"the version provided, `{v}` is not a valid SemVer requirement\\n\\n\\\n            help: try changing the version to `{stripped}`\",\n        )\n    }\n    let is_req",
+        "new": "fn parse_semver_flag(v: &str) -> CargoResult<VersionReq> {\n    if let Some(stripped) = v.strip_prefix(\"v\") {\n        let message = format!(\"the version provided, `{v}` is not a valid SemVer requirement\");\n        if parse_install_version(stripped).is_ok() {\n            bail!(\"{message}\\n\\nhelp: try changing the version to `{stripped}`\");\n        }\n        bail!(\"{message}\");\n    }\n    parse_install_version(v)\n}\n\nfn parse_install_version(v: &str) -> CargoResult<VersionReq> {\n    // If the version begins with character <, >, =, ^, ~ parse it as a\n    // version range, otherwise parse it as a specific version\n    let first = v\n        .chars()\n        .next()\n        .ok_or_else(|| format_err!(\"no version provided for the `--version` flag\"))?;\n    let is_req"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/commands/report.rs",
+    "sha256": "4d4cb2248de14f2bac2b26fe2f1c3d3203a017de6a17144796252ff13344a793",
+    "edits": [
+      {
+        "old": "use cargo::ops;\n",
+        "new": "use cargo::ops;\nuse cargo::workspace::Workspace;\n"
+      },
+      {
+        "old": "            let opts = timings_opts(gctx, args)?;\n            let ws = args.workspace(gctx).ok();\n            ops::report_timings(gctx, ws.as_ref(), opts)?;",
+        "new": "            let opts = timings_opts(gctx, args)?;\n            let ws = report_workspace(gctx, args)?;\n            ops::report_timings(gctx, ws.as_ref(), opts)?;"
+      },
+      {
+        "old": "            let ws = args.workspace(gctx).ok();\n            let opts = sessions_opts(args)?;",
+        "new": "            let ws = report_workspace(gctx, args)?;\n            let opts = sessions_opts(args)?;"
+      },
+      {
+        "old": "            let ws = args.workspace(gctx).ok();\n            let opts = rebuilds_opts(args)?;",
+        "new": "            let ws = report_workspace(gctx, args)?;\n            let opts = rebuilds_opts(args)?;"
+      },
+      {
+        "old": "fn report_future_incompatibilities(gctx: &GlobalContext, args: &ArgMatches) -> CliResult {",
+        "new": "fn report_workspace<'a>(\n    gctx: &'a GlobalContext,\n    args: &ArgMatches,\n) -> CargoResult<Option<Workspace<'a>>> {\n    let workspace = args.workspace(gctx);\n    if args.contains_id(\"manifest-path\") {\n        workspace.map(Some)\n    } else {\n        Ok(workspace.ok())\n    }\n}\n\nfn report_future_incompatibilities(gctx: &GlobalContext, args: &ArgMatches) -> CliResult {"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/commands/tree.rs",
+    "sha256": "db85cc927b25b8a762678d9c6741cc34c8d2f4bfbde815ed16677fdca7447762",
+    "edits": [
+      {
+        "old": "    if kinds.len() == 1 && kinds[0] == \"features\" {",
+        "new": "    if result.len() == 1 && result.contains(&EdgeKind::Feature) {"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/commands/yank.rs",
+    "sha256": "bf096a95f89b48b155fdf43e66633c2092b0646a267ac9153ede7e0a4e927f79",
+    "edits": [
+      {
+        "old": "            if let Some(stripped) = version.strip_prefix(\"v\") {",
+        "new": "            if let Some(stripped) = version\n                .strip_prefix(\"v\")\n                .filter(|stripped| semver::Version::parse(stripped).is_ok())\n            {"
       }
     ]
   },
@@ -58,6 +140,16 @@
       {
         "old": "                    \"to change the binary name to `{kebab_case}`, convert the file stem\"",
         "new": "                    \"to change the binary name to `{kebab_case}`, convert the {name_kind}\""
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_add/crate_spec.rs",
+    "sha256": "e368114e90e1511fae30f5f53ebe7d53032acfc6b053b3ad8195b3667c9d735d",
+    "edits": [
+      {
+        "old": "                if let Some(stripped) = version.strip_prefix(\"v\") {",
+        "new": "                if let Some(stripped) = version\n                    .strip_prefix(\"v\")\n                    .filter(|stripped| semver::VersionReq::parse(stripped).is_ok())\n                {"
       }
     ]
   },
@@ -138,6 +230,16 @@
       {
         "old": "    Some(Duration::from_secs(factor * count))",
         "new": "    count.checked_mul(factor).map(Duration::from_secs)"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/source_id.rs",
+    "sha256": "7e09015351dea6644a9c075060aa8e5b0050649d86f509564e6bd87b2cb2be46",
+    "edits": [
+      {
+        "old": "            if let Some(stripped) = precise.strip_prefix(\"v\") {",
+        "new": "            if let Some(stripped) = precise\n                .strip_prefix(\"v\")\n                .filter(|stripped| semver::Version::parse(stripped).is_ok())\n            {"
       }
     ]
   }

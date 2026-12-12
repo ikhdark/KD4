@@ -132,7 +132,9 @@ impl StreamableHttpClient for reqwest::Client {
         if let Some(session_id) = session_id {
             request_builder = request_builder.header(HEADER_SESSION_ID, session_id.as_ref());
         }
-        if let Some(last_event_id) = last_event_id.filter(|id| !id.is_empty()) {
+        let last_event_id = last_event_id.filter(|id| !id.is_empty());
+        let is_resume = last_event_id.is_some();
+        if let Some(last_event_id) = last_event_id {
             request_builder = request_builder.header(HEADER_LAST_EVENT_ID, last_event_id);
         }
         if let Some(auth_header) = auth_token {
@@ -142,6 +144,9 @@ impl StreamableHttpClient for reqwest::Client {
         let response = request_builder.send().await?;
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
+        }
+        if is_resume && response.status() == StatusCode::GONE {
+            return Err(HttpStatusError::new(response.status().as_u16(), None).into());
         }
         if response.status() == reqwest::StatusCode::NOT_FOUND && session_was_attached {
             return Err(StreamableHttpError::SessionExpired);

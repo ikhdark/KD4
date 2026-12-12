@@ -510,13 +510,11 @@ where
                             // if the peer echoes the response back as more invalid data. This
                             // matches the other official MCP SDKs, which ignore unparsable input.
                             // See https://github.com/modelcontextprotocol/rust-sdk/issues/938
-                            tracing::debug!("Ignoring unparsable incoming message: {e}");
                         }
                         serde_json::error::Category::Data | serde_json::error::Category::Io => {
                             // Well-formed JSON that doesn't match the expected message shape is a
                             // real protocol error rather than unparsable input, so surface it with
                             // an Invalid Request response instead of silently dropping it.
-                            tracing::debug!("Protocol error on incoming message: {e}");
                             self.pending_error_response = Some(PendingErrorResponse::Queue(None));
                         }
                     }
@@ -639,15 +637,7 @@ fn should_ignore_notification(json_value: &serde_json::Value, method: &str) -> b
     }
 
     // Ignore non-MCP notifications (like LSP messages) for compatibility.
-    if !is_standard_method(method) {
-        tracing::trace!(
-            "Ignoring non-MCP notification '{}' for compatibility",
-            method
-        );
-        return true;
-    }
-
-    false
+    !is_standard_method(method)
 }
 
 /// Try to parse a message with compatibility handling for non-standard notifications
@@ -655,34 +645,34 @@ fn try_parse_with_compatibility<T: serde::de::DeserializeOwned>(
     line: &[u8],
     context: &str,
 ) -> Result<Option<T>, JsonRpcMessageCodecError> {
+    let frame_bytes = line.len();
     let line = line.strip_prefix(UTF8_BOM.as_slice()).unwrap_or(line);
-    if let Ok(line_str) = std::str::from_utf8(line) {
-        match serde_json::from_slice(line) {
-            Ok(item) => Ok(Some(item)),
-            Err(e) => {
-                // Check if this is a notification that should be ignored for compatibility
-                if let Ok(json_value) = serde_json::from_str::<serde_json::Value>(line_str)
-                    && let Some(method) =
-                        json_value.get("method").and_then(serde_json::Value::as_str)
-                    && should_ignore_notification(&json_value, method)
-                {
-                    return Ok(None);
-                }
+    let error = match serde_json::from_slice(line) {
+        Ok(item) => return Ok(Some(item)),
+        Err(error) => error,
+    };
 
-                tracing::debug!(
-                    "Failed to parse message {}: {} | Error: {}",
-                    context,
-                    line_str,
-                    e
-                );
-                Err(JsonRpcMessageCodecError::Serde(e))
-            }
-        }
-    } else {
-        serde_json::from_slice(line)
-            .map(Some)
-            .map_err(JsonRpcMessageCodecError::Serde)
+    // Only valid UTF-8 JSON can qualify for the compatibility exception.
+    if let Ok(line_str) = std::str::from_utf8(line)
+        && let Ok(json_value) = serde_json::from_str::<serde_json::Value>(line_str)
+        && let Some(method) = json_value.get("method").and_then(serde_json::Value::as_str)
+        && should_ignore_notification(&json_value, method)
+    {
+        tracing::trace!(context, frame_bytes, "ignoring non-MCP notification");
+        return Ok(None);
     }
+
+    // Neither the frame nor the serde error text (which may quote input) is
+    // suitable for diagnostics. Report the rejection once, on either receive path.
+    tracing::debug!(
+        context,
+        frame_bytes,
+        category = ?error.classify(),
+        line = error.line(),
+        column = error.column(),
+        "failed to decode JSON-RPC frame"
+    );
+    Err(JsonRpcMessageCodecError::Serde(error))
 }
 
 #[derive(Debug, Error)]
@@ -804,7 +794,13 @@ impl<T: Serialize> Encoder<T> for JsonRpcMessageCodec<T> {
     type Error = JsonRpcMessageCodecError;
 
     fn encode(&mut self, item: T, buf: &mut BytesMut) -> Result<(), JsonRpcMessageCodecError> {
-        serde_json::to_writer(buf.writer(), &item)?;
+        let start = buf.len();
+        if let Err(error) = serde_json::to_writer((&mut *buf).writer(), &item) {
+            // A serializer can fail after writing a prefix. Keep previously
+            // queued frames, but do not leave the partial frame in the buffer.
+            buf.truncate(start);
+            return Err(error.into());
+        }
         buf.put_u8(b'\n');
         Ok(())
     }

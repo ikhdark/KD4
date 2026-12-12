@@ -15,6 +15,7 @@ import ctypes
 from ctypes import wintypes as w
 from functools import lru_cache
 from itertools import islice
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -70,22 +71,28 @@ def resource_root(env):
     return (owner / ".local/builds/resources").absolute()
 
 
-def shared_defaults():
+def shared_defaults(*, record=None):
     """Pool defaults for KD4 and KDA: KD4's scripts/build/build-resources.toml."""
     owner = _main_checkout(Path(__file__).resolve().parents[2])
     for root in (owner, owner.parent / "kd4"):
+        path = root / "scripts/build/build-resources.toml"
         try:
-            return tomllib.loads(
-                (root / "scripts/build/build-resources.toml").read_text(encoding="utf-8"))
+            raw = path.read_bytes()
+            defaults = tomllib.loads(raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
         except FileNotFoundError:
             continue
         except (OSError, ValueError) as error:
             raise ValueError(f"cannot read shared Cargo resource policy under {root}: {error}") from error
+        if record is not None:
+            record["policySource"] = {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+        return defaults
+    if record is not None:
+        record["policySource"] = None  # No file supplied the literal defaults.
     return {}
 
 
-def policy(env):
-    shared = shared_defaults()
+def policy(env, *, record=None):
+    shared = shared_defaults(record=record)
 
     def setting(name, fallback, **limits):
         # The literal applies only where no KD4 checkout supplies the shared
@@ -1097,6 +1104,26 @@ def _cargo_global_option(command, index, global_options_with_values, *, short_fl
     return None
 
 
+def cargo_short_release(token: str) -> bool:
+    """Detect -r before a value-taking or unknown flag in a Cargo short cluster."""
+    if not token.startswith("-") or token.startswith("--"):
+        return False
+    for short in token[1:]:
+        if short == "r":
+            return True
+        if short not in "qvhVln":
+            break
+    return False
+
+
+def cargo_build_option(command, index, *, additional_options=()):
+    """Return (option, value, width) for a recognized value-taking Cargo option."""
+    return _cargo_global_option(
+        command, index, _CARGO_BUILD_OPTIONS_WITH_VALUES | {"-C", "-m", "-j"} | set(additional_options),
+        short_flags="qvrhVln",
+    )
+
+
 def _direct_cargo_subcommand_index(
     command,
     *,
@@ -1183,14 +1210,40 @@ _CARGO_SHORTHANDS = {**_DIRECT_CARGO_SHORTHANDS, "r": "run", "t": "test", "rm": 
 _DIRECT_CARGO_BUILDS = {"build", "check", "rustc", "clippy", "doc"}
 
 
-def _cargo_config_paths(env, cwd):
-    """Cargo lookup order, from the working directory out to CARGO_HOME."""
+def _windows_user_profile() -> Path:
+    # Cargo uses the current Windows process token when USERPROFILE is missing.
+    # Path.home() instead consults the Python process's environment, including
+    # HOMEDRIVE/HOMEPATH, and would not faithfully model a supplied child env.
+    get_profile = ctypes.WinDLL("userenv", use_last_error=True, winmode=0x800).GetUserProfileDirectoryW
+    get_profile.argtypes = (w.HANDLE, w.LPWSTR, ctypes.POINTER(w.DWORD))
+    get_profile.restype = w.BOOL
+    profile = ctypes.create_unicode_buffer(32768)
+    size = w.DWORD(len(profile))
+    if not get_profile(w.HANDLE(-4), profile, ctypes.byref(size)):  # GetCurrentProcessToken()
+        raise ctypes.WinError(ctypes.get_last_error())
+    return Path(profile.value)
+
+
+def cargo_home_path(env, cwd: Path) -> Path:
+    """Cargo home for the actual launch environment and effective Cargo cwd."""
     if os.name == "nt":
         env = {key.upper(): value for key, value in env.items()}
-    home = Path(env.get("USERPROFILE") or Path.home())
-    cargo_home = Path(env.get("CARGO_HOME") or home / ".cargo")
+    configured = env.get("CARGO_HOME")
+    if configured:
+        return cwd / Path(configured)
+    if os.name == "nt":
+        profile = env.get("USERPROFILE")
+        home = Path(profile) if profile else _windows_user_profile()
+    else:
+        profile = env.get("HOME")
+        home = Path(profile) if profile else Path.home()
+    return cwd / home / ".cargo"
+
+
+def _cargo_config_paths(env, cwd):
+    """Cargo lookup order, from the working directory out to CARGO_HOME."""
     directories = [folder / ".cargo" for folder in (cwd, *cwd.parents)]
-    directories.append(cwd / cargo_home)
+    directories.append(cargo_home_path(env, cwd))
     for folder in dict.fromkeys(Path(os.path.abspath(path)) for path in directories):
         legacy = folder / "config"
         # Cargo prefers the extensionless file when both names exist.
@@ -1380,6 +1433,14 @@ class BuildResourcesBusy(RuntimeError):
     pass
 
 
+class LaneClassCapacityError(ValueError):
+    """The selected cache class cannot fit even one job on this host."""
+
+    def __init__(self, cold, detail):
+        self.cold = cold
+        super().__init__(f"impossible Cargo resource request: {detail}")
+
+
 class ResourceFinalizationError(RuntimeError):
     """Compilation status is known separately from mandatory finalization."""
 
@@ -1401,7 +1462,7 @@ class BuildLease:
         self.cwd = Path.cwd() / (cwd or Path.cwd())
         self.root = resource_root(env)
         _safe_directory(self.root)
-        self.policy = policy(env)
+        self.policy = policy(env, record=record)
         self.token = uuid.uuid4().hex
         self.path = self.root / (self.token + ".json")
         self.job_name = "Global\\CodexCargoResource-" + self.token
@@ -1525,15 +1586,18 @@ class BuildLease:
                     detail = (f"{PREFIX}{base_setting} + {PREFIX}MEMORY_PER_JOB_MIB + "
                               f"{PREFIX}PHYSICAL_RESERVE_MIB requires {physical_required} bytes; "
                               f"host physical capacity is {memory['physicalBytes']} bytes")
-                    alternate_base = self.policy["warmBaseBytes" if self.cold else "coldBaseBytes"]
-                    alternate_required = physical_required - minimum + self.policy["memoryPerJobBytes"] + alternate_base
-                    if wait or direct_request is not None or alternate_required > memory["physicalBytes"]:
-                        if reclaimed:
-                            _rebalance(self.api, rows)
-                        raise ValueError(f"impossible Cargo resource request: {detail}")
-                    # A nonblocking lane probe can retry a different, feasible
-                    # cache class. Do not terminate before that lane is tried.
-                    self.record["laneClassCapacityError"] = detail
+                    if reclaimed:
+                        _rebalance(self.api, rows)
+                    self.record.update(
+                        status="failed", laneClassCapacityError=detail,
+                        resourceWaitMs=(time.perf_counter() - started) * 1000,
+                        waitReasons=sorted(reasons),
+                    )
+                    # This is not transient contention and must not enqueue a
+                    # permanently ineligible waiter. The lane owner may select
+                    # another class or surface this refusal.
+                    self.retry_blockers = ()
+                    raise LaneClassCapacityError(self.cold, detail)
                 idle = self._idle_processors(memory)
                 future = settled = 0
                 wall = time.time()
@@ -1544,8 +1608,6 @@ class BuildLease:
                     future += unclaimed
                     settled += _settled(unclaimed, row, wall)
                 reason, jobs, base, available = _admission(self.policy, self.cold, rows, memory, future, settled, idle)
-                if physical_required > memory["physicalBytes"]:
-                    reason = "lane_class_exceeds_host_physical_capacity"
                 ahead = []
                 own_name = self.waiter_path.name if self.waiter_path is not None else None
                 reserved = 0

@@ -9,6 +9,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_rustls_provider::ensure_rustls_crypto_provider;
 use codex_websocket_client::connect_http_transport;
 use http::HeaderMap;
+use http::StatusCode;
 use http::Uri;
 use http::header::HeaderName;
 use http::header::HeaderValue;
@@ -18,6 +19,7 @@ use opentelemetry_http::HttpClient as OtelHttpClient;
 use opentelemetry_http::HttpError as OtelHttpError;
 use opentelemetry_http::Request;
 use opentelemetry_http::Response;
+use opentelemetry_http::ResponseBodyTooLarge;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_ENDPOINT;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_INSECURE;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TIMEOUT;
@@ -311,6 +313,23 @@ pub(crate) struct OtlpBlockingHttpClient(BlockingHttpClient, Duration);
 
 const MAX_OTLP_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+fn incomplete_http_response_body(
+    status: StatusCode,
+    reason: &'static str,
+    error: impl Error + Send + Sync + 'static,
+) -> OtelHttpError {
+    // The exporter only consumes status and headers from a complete response.
+    // Report the observed status locally without changing the error classification.
+    tracing::debug!(
+        // Keep exporter diagnostics out of the OTLP log and trace layers.
+        target: "codex_otlp_transport",
+        status_code = status.as_u16(),
+        reason,
+        "OTLP HTTP response body incomplete"
+    );
+    Box::new(error)
+}
+
 fn scope_http_export_headers(mut headers: HeaderMap) -> HeaderMap {
     // The OTLP HTTP exporter reconstructs the header values (including env
     // headers), so scope the actual request before the shared redirect step.
@@ -350,11 +369,17 @@ impl OtelHttpClient for OtlpAsyncHttpClient {
             let status = response.status();
             let headers = response.headers().clone();
             let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|error| incomplete_http_response_body(status, "read", error))?
+            {
                 if chunk.len() > MAX_OTLP_RESPONSE_BODY_BYTES - body.len() {
-                    return Err(
-                        Box::new(opentelemetry_http::ResponseBodyTooLarge::new()) as OtelHttpError
-                    );
+                    return Err(incomplete_http_response_body(
+                        status,
+                        "size_limit",
+                        ResponseBodyTooLarge::new(),
+                    ));
                 }
                 body.extend_from_slice(&chunk);
             }
@@ -389,14 +414,17 @@ impl OtelHttpClient for OtlpBlockingHttpClient {
             let mut body = Vec::new();
             let mut buffer = [0; 8192];
             loop {
-                let count = std::io::Read::read(&mut response, &mut buffer)?;
+                let count = std::io::Read::read(&mut response, &mut buffer)
+                    .map_err(|error| incomplete_http_response_body(status, "read", error))?;
                 if count == 0 {
                     break;
                 }
                 if count > MAX_OTLP_RESPONSE_BODY_BYTES - body.len() {
-                    return Err(
-                        Box::new(opentelemetry_http::ResponseBodyTooLarge::new()) as OtelHttpError
-                    );
+                    return Err(incomplete_http_response_body(
+                        status,
+                        "size_limit",
+                        ResponseBodyTooLarge::new(),
+                    ));
                 }
                 body.extend_from_slice(&buffer[..count]);
             }

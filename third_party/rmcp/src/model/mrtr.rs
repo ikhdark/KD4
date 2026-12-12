@@ -208,8 +208,8 @@ impl From<ReadResourceResponse> for ServerResult {
 /// A result indicating that additional input is needed before the request
 /// can be completed.
 ///
-/// At least one of [`input_requests`](Self::input_requests) or
-/// [`request_state`](Self::request_state) MUST be present.
+/// A continuation MUST have at least one [input request](Self::input_requests)
+/// or a present [request state](Self::request_state).
 ///
 /// Servers MAY send this in response to `tools/call`, `prompts/get`, or
 /// `resources/read`. Servers MUST NOT send this for any other request.
@@ -275,22 +275,28 @@ impl<'de> Deserialize<'de> for InputRequiredResult {
             }
         }
 
-        if helper.input_requests.is_none() && helper.request_state.is_none() {
-            return Err(serde::de::Error::custom(
-                "InputRequiredResult requires at least one of inputRequests or requestState",
-            ));
-        }
-
-        Ok(InputRequiredResult {
+        let result = InputRequiredResult {
             result_type: ResultType::INPUT_REQUIRED,
             input_requests: helper.input_requests,
             request_state: helper.request_state,
             meta: helper.meta,
-        })
+        };
+        result.validate_continuation().map_err(serde::de::Error::custom)?;
+        Ok(result)
     }
 }
 
 impl InputRequiredResult {
+    pub(crate) fn validate_continuation(&self) -> Result<(), &'static str> {
+        if self.request_state.is_some()
+            || self.input_requests.as_ref().is_some_and(|requests| !requests.is_empty())
+        {
+            Ok(())
+        } else {
+            Err("InputRequiredResult requires non-empty inputRequests or a present requestState")
+        }
+    }
+
     /// Creates a new `InputRequiredResult` with both input requests and request state.
     pub fn new(input_requests: Option<InputRequests>, request_state: Option<String>) -> Self {
         Self {

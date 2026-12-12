@@ -372,26 +372,32 @@ pub async fn collect_error_body(
     tokio::pin!(stream);
     let deadline = tokio::time::Instant::now() + ERROR_BODY_TIMEOUT;
     let mut body = Vec::new();
-    loop {
+    let reason = loop {
         if tokio::time::Instant::now() >= deadline {
-            break;
+            break "diagnostic deadline reached";
         }
         match tokio::time::timeout_at(deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => {
                 let remaining = MAX_ERROR_BODY_BYTES - body.len();
                 body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
                 if body.len() == MAX_ERROR_BODY_BYTES {
-                    break;
+                    break "diagnostic byte limit reached";
                 }
             }
             Ok(None) => return Some(String::from_utf8_lossy(&body).into_owned()),
-            // Preserve the existing unavailable-body contract on transport errors.
-            Ok(Some(Err(_))) => return None,
-            Err(_) => break,
+            Ok(Some(Err(_))) if body.is_empty() => return None,
+            Ok(Some(Err(error))) => {
+                break if error.is_timeout() {
+                    "response body deadline reached"
+                } else {
+                    "body read failed"
+                };
+            }
+            Err(_) => break "diagnostic deadline reached",
         }
-    }
+    };
     Some(format!(
-        "{}\n[HTTP error body incomplete: diagnostic limit reached]",
+        "{}\n[HTTP error body incomplete: {reason}]",
         String::from_utf8_lossy(&body)
     ))
 }

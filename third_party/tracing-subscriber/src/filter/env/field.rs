@@ -74,6 +74,7 @@ impl PartialEq for ValueMatch {
             (U64(a), U64(b)) => a.eq(b),
             (I64(a), I64(b)) => a.eq(b),
             (NaN, NaN) => true,
+            (Debug(a), Debug(b)) => a.eq(b),
             (Pat(a), Pat(b)) => a.eq(b),
             _ => false,
         }
@@ -111,6 +112,7 @@ impl Ord for ValueMatch {
             (Pat(_), _) => Ordering::Greater,
 
             (Debug(this), Debug(that)) => this.cmp(that),
+            (Debug(_), Pat(_)) => Ordering::Less,
             (Debug(_), _) => Ordering::Greater,
         }
     }
@@ -161,7 +163,7 @@ impl Match {
     }
 
     pub(crate) fn parse(s: &str, regex: bool) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let mut parts = s.split('=');
+        let mut parts = s.splitn(2, '=');
         let name = parts
             .next()
             .ok_or_else(|| BadName {
@@ -404,7 +406,7 @@ impl MatchDebug {
         // Try to "write" the value's `fmt::Debug` output to a `Matcher`. This
         // returns an error if the `fmt::Debug` implementation wrote any
         // characters that did not match the expected pattern.
-        write!(matcher, "{:?}", d).is_ok()
+        write!(matcher, "{:?}", d).is_ok() && matcher.pattern.is_empty()
     }
 }
 

@@ -847,7 +847,22 @@ impl CoreBPE {
             // Retract only the apostrophe-containing piece for legacy patterns.
             if self.is_o200k_pattern { start.saturating_sub(1) } else { start }
         });
-        let cut = whitespace_cut.min(special_cut).min(contraction_cut);
+        // O200k's first word alternative requires a lower-class character
+        // after its upper-class run (the two classes overlap). Appending
+        // one can make that alternative span multiple former pieces, even
+        // when the last piece on its own was already held back.
+        let word_cut = if self.is_o200k_pattern {
+            static UPPER_WORD_CHAR: std::sync::LazyLock<regex::Regex> =
+                std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]")
+                        .expect("valid o200k upper word character class")
+                });
+            text.trim_end_matches(|ch: char| UPPER_WORD_CHAR.is_match(ch.encode_utf8(&mut [0; 4])))
+                .len()
+        } else {
+            text.len()
+        };
+        let cut = whitespace_cut.min(special_cut).min(contraction_cut).min(word_cut);
 
         let mut tokens = Vec::new();
         let mut piece_start = 0;

@@ -115,6 +115,12 @@ impl Request {
         self.inner.timeout_mut()
     }
 
+    /// Caps this request and its response body at an absolute transport deadline.
+    #[doc(hidden)]
+    pub fn set_deadline(&mut self, deadline: tokio::time::Instant) {
+        self.inner.set_deadline(deadline);
+    }
+
     /// Attempts to clone the `Request`.
     ///
     /// None is returned if a body is which can not be cloned. This can be because the body is a

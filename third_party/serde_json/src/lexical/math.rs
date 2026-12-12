@@ -768,10 +768,8 @@ mod large {
         if y.len() == 1 {
             small::imul(x, y[0]);
         } else {
-            // We're not really in a condition where using Karatsuba
-            // multiplication makes sense, so we're just going to use long
-            // division. ~20% speedup compared to:
-            //      *x = karatsuba_mul_fwd(x, y);
+            // Order the operands before dispatching. The shared routine
+            // uses long multiplication when the shorter operand is small.
             *x = karatsuba_mul_fwd(x, y);
         }
     }

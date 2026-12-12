@@ -213,7 +213,10 @@ impl Ignore {
         &self,
         path: P,
     ) -> (Ignore, Option<Error>) {
-        if let Some(err) = self.initialization_error() {
+        if let Some(err) = self
+            .initialization_error()
+            .filter(Error::is_ignore_reader_failure)
+        {
             return (self.clone(), Some(err));
         }
         if !self.inner.opts.parents
@@ -333,7 +336,7 @@ impl Ignore {
         )
     }
 
-    /// The fatal error, if global ignore preprocessing could not complete.
+    /// Any error from preprocessing global ignore rules, including a partial parse.
     pub(crate) fn initialization_error(&self) -> Option<Error> {
         self.inner.initialization_error.as_deref().cloned()
     }
@@ -776,15 +779,7 @@ impl IgnoreBuilder {
                 .unwrap();
             builder.set_reader(self.opts.reader.clone());
             let (gi, err) = builder.build_global();
-            let fatal = err.and_then(|err| {
-                if err.is_ignore_reader_failure() {
-                    Some(Arc::new(err))
-                } else {
-                    log::debug!("{}", err);
-                    None
-                }
-            });
-            (gi, fatal)
+            (gi, err.map(Arc::new))
         } else {
             log::debug!(
                 "ignoring global gitignore file because CWD is not known"

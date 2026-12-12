@@ -20,8 +20,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 use super::session::{
-    EventStore, EventStoreError, RestoreOutcome, SessionId, SessionManager, SessionRestoreMarker,
-    SessionLease, SessionState, SessionStore,
+    EventStore, EventStoreError, RestoreOutcome, ResumeErrorKind, SessionId, SessionManager,
+    SessionRestoreMarker, SessionLease, SessionState, SessionStore,
 };
 use crate::{
     RoleServer,
@@ -1916,10 +1916,10 @@ where
                 serve.await;
             }
             let _ = session_manager
-                .close_session(&session_id)
+                .session_worker_finished(&session_id)
                 .await
                 .inspect_err(|e| {
-                    tracing::error!("Failed to close session {session_id}: {e}");
+                    tracing::error!("Failed to clean up session {session_id}: {e}");
                 });
         })
     }
@@ -2236,8 +2236,14 @@ where
                     ));
                 }
                 Err(e) => {
-                    tracing::warn!("Resume failed: {e}");
-                    return Ok(status_response(http::StatusCode::GONE, "SSE resume is unavailable"));
+                    tracing::warn!(%e, "stateful SSE resume failed");
+                    let status = match self.session_manager.classify_resume_error(&e) {
+                        ResumeErrorKind::Unavailable => http::StatusCode::GONE,
+                        ResumeErrorKind::TemporaryBackendFailure => {
+                            http::StatusCode::SERVICE_UNAVAILABLE
+                        }
+                    };
+                    return Ok(status_response(status, "SSE resume is unavailable"));
                 }
             }
         }

@@ -1,5 +1,6 @@
 //! This module provides a slightly higher level API for matching strings.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 
 use crate::score::{narrow_score, WideScore};
@@ -124,21 +125,13 @@ impl Atom {
         {
             normalize = false;
         }
+        let needle = if escape_whitespace && needle.contains("\\ ") {
+            Cow::Owned(needle.replace("\\ ", " "))
+        } else {
+            Cow::Borrowed(needle)
+        };
         let needle = if needle.is_ascii() {
-            let mut needle = if escape_whitespace {
-                if let Some((start, rem)) = needle.split_once("\\ ") {
-                    let mut needle = start.to_owned();
-                    for rem in rem.split("\\ ") {
-                        needle.push(' ');
-                        needle.push_str(rem);
-                    }
-                    needle
-                } else {
-                    needle.to_owned()
-                }
-            } else {
-                needle.to_owned()
-            };
+            let mut needle = needle.into_owned();
 
             match case {
                 #[cfg(feature = "unicode-casefold")]
@@ -170,59 +163,26 @@ impl Atom {
             {
                 normalize = matches!(normalization, Normalization::Smart);
             }
-            if escape_whitespace {
-                let mut saw_backslash = false;
-                for mut c in chars::graphemes(needle) {
-                    if saw_backslash {
-                        if c == ' ' {
-                            needle_.push(' ');
-                            saw_backslash = false;
-                            continue;
-                        } else {
-                            needle_.push('\\');
-                        }
+            let chars = chars::graphemes(&needle).map(|mut c| {
+                match case {
+                    #[cfg(feature = "unicode-casefold")]
+                    CaseMatching::Ignore => c = chars::to_lower_case(c),
+                    #[cfg(feature = "unicode-casefold")]
+                    CaseMatching::Smart => {
+                        ignore_case = ignore_case && !chars::is_upper_case(c);
                     }
-                    saw_backslash = c == '\\';
-                    match case {
-                        #[cfg(feature = "unicode-casefold")]
-                        CaseMatching::Ignore => c = chars::to_lower_case(c),
-                        #[cfg(feature = "unicode-casefold")]
-                        CaseMatching::Smart => {
-                            ignore_case = ignore_case && !chars::is_upper_case(c)
-                        }
-                        CaseMatching::Respect => (),
-                    }
-                    match normalization {
-                        #[cfg(feature = "unicode-normalization")]
-                        Normalization::Smart => {
-                            normalize = normalize && chars::normalize(c) == c;
-                        }
-                        Normalization::Never => (),
-                    }
-                    needle_.push(c);
+                    CaseMatching::Respect => (),
                 }
-            } else {
-                let chars = chars::graphemes(needle).map(|mut c| {
-                    match case {
-                        #[cfg(feature = "unicode-casefold")]
-                        CaseMatching::Ignore => c = chars::to_lower_case(c),
-                        #[cfg(feature = "unicode-casefold")]
-                        CaseMatching::Smart => {
-                            ignore_case = ignore_case && !chars::is_upper_case(c);
-                        }
-                        CaseMatching::Respect => (),
+                match normalization {
+                    #[cfg(feature = "unicode-normalization")]
+                    Normalization::Smart => {
+                        normalize = normalize && chars::normalize(c) == c;
                     }
-                    match normalization {
-                        #[cfg(feature = "unicode-normalization")]
-                        Normalization::Smart => {
-                            normalize = normalize && chars::normalize(c) == c;
-                        }
-                        Normalization::Never => (),
-                    }
-                    c
-                });
-                needle_.extend(chars);
-            };
+                    Normalization::Never => (),
+                }
+                c
+            });
+            needle_.extend(chars);
             if append_dollar {
                 needle_.push('$');
             }
@@ -234,6 +194,29 @@ impl Atom {
             negative: false,
             ignore_case,
             normalize,
+        }
+    }
+
+    fn is_narrowed_by(&self, next: &Self) -> bool {
+        if self == next {
+            return true;
+        }
+        if self.negative
+            || next.negative
+            || self.kind != next.kind
+            || self.ignore_case != next.ignore_case
+            || self.normalize != next.normalize
+            || !matches!(
+                self.kind,
+                AtomKind::Fuzzy | AtomKind::Substring | AtomKind::Prefix
+            )
+        {
+            return false;
+        }
+        match (self.needle_text(), next.needle_text()) {
+            (Utf32Str::Ascii(old), Utf32Str::Ascii(new)) => new.starts_with(old),
+            (Utf32Str::Unicode(old), Utf32Str::Unicode(new)) => new.starts_with(old),
+            _ => false,
         }
     }
 
@@ -447,13 +430,19 @@ impl Pattern {
     /// cause different matching behaviour (see [`AtomKind`]). These can be
     /// escaped with backslash.
     pub fn parse(pattern: &str, case_matching: CaseMatching, normalize: Normalization) -> Pattern {
-        let atoms = pattern_atoms(pattern)
-            .filter_map(|pat| {
-                let pat = Atom::parse(pat, case_matching, normalize);
-                (!pat.needle.is_empty()).then_some(pat)
-            })
-            .collect();
+        let atoms = Self::parsed_atoms(pattern, case_matching, normalize).collect();
         Pattern { atoms }
+    }
+
+    fn parsed_atoms(
+        pattern: &str,
+        case_matching: CaseMatching,
+        normalize: Normalization,
+    ) -> impl Iterator<Item = Atom> + '_ {
+        pattern_atoms(pattern).filter_map(move |pat| {
+            let pat = Atom::parse(pat, case_matching, normalize);
+            (!pat.needle.is_empty()).then_some(pat)
+        })
     }
 
     /// Convenience function to easily match (and sort) a (relatively small)
@@ -551,14 +540,39 @@ impl Pattern {
         normalize: Normalization,
     ) {
         self.atoms.clear();
-        let atoms = pattern_atoms(pattern).filter_map(|atom| {
-            let atom = Atom::parse(atom, case_matching, normalize);
-            if atom.needle.is_empty() {
-                return None;
+        self.atoms
+            .extend(Self::parsed_atoms(pattern, case_matching, normalize));
+    }
+
+    /// Reparse an appended query and return whether its old candidates can be reused.
+    ///
+    /// All old atoms before the last must be unchanged. The last positive atom
+    /// must either remain unchanged or retain its previous matching constraint.
+    #[doc(hidden)]
+    pub fn reparse_append(
+        &mut self,
+        pattern: &str,
+        case_matching: CaseMatching,
+        normalize: Normalization,
+    ) -> bool {
+        let old_len = self.atoms.len();
+        let mut narrows = self.atoms.last().map_or(true, |last| !last.negative);
+        let mut new_len = 0;
+        for atom in Self::parsed_atoms(pattern, case_matching, normalize) {
+            if let Some(old) = self.atoms.get_mut(new_len) {
+                narrows &= if new_len + 1 == old_len {
+                    old.is_narrowed_by(&atom)
+                } else {
+                    *old == atom
+                };
+                *old = atom;
+            } else {
+                self.atoms.push(atom);
             }
-            Some(atom)
-        });
-        self.atoms.extend(atoms);
+            new_len += 1;
+        }
+        self.atoms.truncate(new_len);
+        narrows && new_len >= old_len
     }
 }
 

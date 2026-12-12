@@ -11,7 +11,7 @@ if (([IO.File]::GetAttributes($Source) -band [IO.FileAttributes]::ReparsePoint) 
 }
 
 # These are required build inputs, not optional overrides. Scope is limited to
-# production Rust files in the verified, newly extracted upstream checkout.
+# production files in the verified, newly extracted upstream checkout.
 $overlays = @(
     'cli-registry.json'
     'compiler.json'
@@ -23,6 +23,8 @@ $overlays = @(
     'timing.json'
     'utility-crates.json'
     'unicode-cfg.json'
+    'diagnostics.json'
+    'source-correctness.json'
 )
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $files = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -34,7 +36,7 @@ foreach ($name in $overlays) {
     }
     foreach ($item in $items) {
         $relative = $item.path
-        if ($relative -isnot [string] -or $relative -cnotmatch '\A(?:Cargo\.lock|crates/cargo-platform/Cargo\.toml|build\.rs|crates/crates-io/lib\.rs|(?:src|(?:crates|credential)/[a-z0-9_-]+/src)/(?:[a-z0-9_-]+/)*[a-z0-9_-]+\.rs)\z' -or
+        if ($relative -isnot [string] -or $relative -cnotmatch '\A(?:Cargo\.lock|crates/cargo-platform/Cargo\.toml|build\.rs|src/compiler/timings/timings\.js|crates/crates-io/lib\.rs|(?:src|(?:crates|credential)/[a-z0-9_-]+/src)/(?:[a-z0-9_-]+/)*[a-z0-9_-]+\.rs)\z' -or
                 $relative -cmatch '(?:\A|/)(?:tests?|testdata|testsupport|fixtures|templates)(?:/|\.rs\z)') {
             throw "Invalid production source path in ${overlay}: $relative"
         }

@@ -247,7 +247,8 @@ impl<'a> SymbolRequest<'a> {
     }
 
     fn direct(&self, item: &CodeItem) -> bool {
-        (item.kind != "impl" || self.impl_request)
+        !item.qualified_name.is_empty()
+            && (item.kind != "impl" || self.impl_request)
             && ((item.kind != "impl" && item.name == self.name)
                 || item.qualified_name == self.name
                 || item.qualified_name.ends_with(&self.rust_suffix)
@@ -446,7 +447,7 @@ pub fn resolve_batch(
                         "resolved_selectors":[resolved_selector], "kind":item.kind,
                         "start_line":item.start_line, "end_line":item.end_line,
                         "parse_complete":parse_complete == Some(true)});
-                    if item.qualified_name.len() <= 1024 {
+                    if !item.qualified_name.is_empty() && item.qualified_name.len() <= 1024 {
                         binding["qualified_name"] = item.qualified_name.as_str().into();
                     }
                     if item.syntax_error {
@@ -616,7 +617,7 @@ fn lookup_candidates(
             request.name.rsplit_once("::").or_else(|| request.name.rsplit_once('.'))
         {
             for item in within_deadline(items, deadline)
-                .filter(|item| item.kind != "impl" && item.name == last)
+                .filter(|item| !item.qualified_name.is_empty() && item.kind != "impl" && item.name == last)
             {
                 found = true;
                 push(item);
@@ -659,7 +660,7 @@ fn lookup_candidates(
         let mut nearest = Vec::with_capacity(8);
         for item in within_deadline(items, deadline).filter(|item| item.kind != "impl") {
             count += 1;
-            if item.qualified_name.len() > 1024 {
+            if item.qualified_name.is_empty() || item.qualified_name.len() > 1024 {
                 continue;
             }
             let distance = item.start_line.saturating_sub(*line).max(line.saturating_sub(item.end_line));

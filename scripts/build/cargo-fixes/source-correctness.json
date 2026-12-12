@@ -1,0 +1,492 @@
+[
+  {
+    "path": "src/workspace/workspace.rs",
+    "sha256": "a36ab59e80623ba51a674e2725538f0cf3e7c0f06c7801bad4fc8b44860f436d",
+    "edits": [
+      {
+        "old": "    /// Returns an iterator over default packages in this workspace\n    pub fn default_members_mut(&mut self) -> impl Iterator<Item = &mut Package> {\n        let packages = &mut self.packages.packages;\n        let members: HashSet<_> = self\n            .default_members\n            .iter()\n            .map(|path| path.parent().unwrap().to_owned())\n            .collect();\n\n        packages.iter_mut().filter_map(move |(path, package)| {\n            if members.contains(path) {\n",
+        "new": "    /// Returns an iterator over default packages in this workspace\n    pub fn default_members_mut(&mut self) -> impl Iterator<Item = &mut Package> {\n        let packages = &mut self.packages.packages;\n        let members: HashSet<_> = self.default_members.iter().collect();\n\n        packages.iter_mut().filter_map(move |(path, package)| {\n            if members.contains(path) {\n"
+      },
+      {
+        "old": "            custom_metadata: custom_metadata.clone(),\n        }\n    }\n    /// Checks the path against the `excluded` list.\n    ///\n    /// This method does **not** consider the `members` list.\n    fn is_excluded(&self, manifest_path: &Path) -> bool {\n        let excluded = self\n            .exclude\n",
+        "new": "            custom_metadata: custom_metadata.clone(),\n        }\n    }\n    /// Checks the path against the `exclude` list.\n    ///\n    /// A path under a literal `members` entry is not excluded.\n    fn is_excluded(&self, manifest_path: &Path) -> bool {\n        let excluded = self\n            .exclude\n"
+      },
+      {
+        "old": "\n/// Finds the workspace root for a manifest, with minimal verification.\n///\n/// This is similar to `find_workspace_root`, but additionally verifies that the\n/// package and workspace agree on each other:\n/// - If the package has an explicit `package.workspace` pointer, it is trusted\n/// - Otherwise, the workspace must include the package in its `members` list\npub fn find_workspace_root_with_membership_check(\n    manifest_path: &Path,\n    gctx: &GlobalContext,\n",
+        "new": "\n/// Finds the workspace root for a manifest, with minimal verification.\n///\n/// An explicit `package.workspace` pointer is accepted only if the referenced\n/// workspace explicitly includes the package and does not exclude it.\n/// Without a pointer, the ancestor search can reuse an eligible cached root;\n/// otherwise it checks explicit membership and exclusion in candidate manifests.\n/// A `None` result does not rule out implicit path dependency membership.\npub fn find_workspace_root_with_membership_check(\n    manifest_path: &Path,\n    gctx: &GlobalContext,\n"
+      },
+      {
+        "old": "                    return Ok(Some(ws_manifest_path));\n                }\n            }\n            // Workspace doesn't agree with the pointer - not a valid workspace root\n            Ok(None)\n        }\n        WorkspaceConfig::Member { root: None } => {\n",
+        "new": "                    return Ok(Some(ws_manifest_path));\n                }\n            }\n            // The pointer could not be confirmed by explicit membership.\n            Ok(None)\n        }\n        WorkspaceConfig::Member { root: None } => {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/editor/manifest.rs",
+    "sha256": "09e1198b0e21879a268ae9c403d22e2ddf3f14af1313c47573b5e93338d355ca",
+    "edits": [
+      {
+        "old": "        let explicit_dep_activation = self.is_explicit_dep_activation(dep_key);\n        let status = self.dep_status(dep_key);\n\n        if let Some(toml_edit::Item::Table(feature_table)) =\n            self.data.as_table_mut().get_mut(\"features\")\n        {\n            for (_feature, mut feature_values) in feature_table.iter_mut() {\n                if let toml_edit::Item::Value(toml_edit::Value::Array(feature_values)) =\n",
+        "new": "        let explicit_dep_activation = self.is_explicit_dep_activation(dep_key);\n        let status = self.dep_status(dep_key);\n\n        if let Some(feature_table) = self\n            .data\n            .as_table_mut()\n            .get_mut(\"features\")\n            .and_then(toml_edit::Item::as_table_like_mut)\n        {\n            for (_feature, mut feature_values) in feature_table.iter_mut() {\n                if let toml_edit::Item::Value(toml_edit::Value::Array(feature_values)) =\n"
+      },
+      {
+        "old": "    }\n\n    pub fn is_explicit_dep_activation(&self, dep_key: &str) -> bool {\n        if let Some(toml_edit::Item::Table(feature_table)) = self.data.as_table().get(\"features\") {\n            for values in feature_table\n                .iter()\n                .map(|(_, a)| a)\n",
+        "new": "    }\n\n    pub fn is_explicit_dep_activation(&self, dep_key: &str) -> bool {\n        if let Some(feature_table) = self\n            .data\n            .as_table()\n            .get(\"features\")\n            .and_then(toml_edit::Item::as_table_like)\n        {\n            for values in feature_table\n                .iter()\n                .map(|(_, a)| a)\n"
+      },
+      {
+        "old": "    fn dep_status(&self, dep_key: &str) -> DependencyStatus {\n        let mut status = DependencyStatus::None;\n        for (_, tbl) in self.get_sections() {\n            if let toml_edit::Item::Table(tbl) = tbl {\n                if let Some(dep_item) = tbl.get(dep_key) {\n                    let optional = dep_item\n                        .get(\"optional\")\n                        .and_then(|i| i.as_value())\n                        .and_then(|i| i.as_bool())\n                        .unwrap_or(false);\n                    if optional {\n                        return DependencyStatus::Optional;\n                    } else {\n                        status = DependencyStatus::Required;\n                    }\n                }\n            }\n        }\n",
+        "new": "    fn dep_status(&self, dep_key: &str) -> DependencyStatus {\n        let mut status = DependencyStatus::None;\n        for (_, tbl) in self.get_sections() {\n            if let Some(dep_item) = tbl.as_table_like().and_then(|tbl| tbl.get(dep_key)) {\n                let optional = dep_item\n                    .get(\"optional\")\n                    .and_then(|i| i.as_value())\n                    .and_then(|i| i.as_bool())\n                    .unwrap_or(false);\n                if optional {\n                    return DependencyStatus::Optional;\n                } else {\n                    status = DependencyStatus::Required;\n                }\n            }\n        }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/git/utils.rs",
+    "sha256": "716989dd9acadd962a612c7aece1d6f6f952e9732a0ed49da4db762476d72d5f",
+    "edits": [
+      {
+        "old": "          should_interrupt,\n          mut progress,\n          url_for_authentication: &mut dyn FnMut(&gix::bstr::BStr)| {\n            // The `fetch` operation here may fail spuriously due to a corrupt\n            // repository. It could also fail, however, for a whole slew of other\n            // reasons (aka network related reasons). We want Cargo to automatically\n            // recover from corrupt repositories, but we don't want Cargo to stomp\n            // over other legitimate errors.\n            //\n            // Consequently we save off the error of the `fetch` operation and if it\n            // looks like a \"corrupt repo\" error then we blow away the repo and try\n            // again. If it looks like any other kind of error, or if we've already\n            // blown away the repository, then we want to return the error as-is.\n            loop {\n                let res = oxide::open_repo(\n                    repo_path,\n",
+        "new": "          should_interrupt,\n          mut progress,\n          url_for_authentication: &mut dyn FnMut(&gix::bstr::BStr)| {\n            // Fetch can fail because the repository is corrupt or a previous shallow\n            // fetch left a lock file. For either error, try reinitializing the\n            // repository once per fetch call. Return unrelated or subsequent\n            // errors to the normal retry and reporting path.\n            loop {\n                let res = oxide::open_repo(\n                    repo_path,\n"
+      },
+      {
+        "old": "                };\n                debug!(\"fetch failed: {}\", err);\n\n                if !repo_reinitialized.load(Ordering::Relaxed)\n                        // We check for errors that could occur if the configuration, refs or odb files are corrupted.\n                        // We don't check for errors related to writing as `gitoxide` is expected to create missing leading\n                        // folder before writing files into it, or else not even open a directory as git repository (which is\n                        // also handled here).\n                        && err.is_corrupted()\n                    || has_shallow_lock_file(&err)\n                {\n                    repo_reinitialized.store(true, Ordering::Relaxed);\n                    debug!(\n",
+        "new": "                };\n                debug!(\"fetch failed: {}\", err);\n\n                // Look for corrupted configuration, refs or object database files,\n                // or a shallow lock left by an interrupted fetch.\n                if !repo_reinitialized.load(Ordering::Relaxed)\n                    && (err.is_corrupted() || has_shallow_lock_file(&err))\n                {\n                    repo_reinitialized.store(true, Ordering::Relaxed);\n                    debug!(\n"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/registry/local.rs",
+    "sha256": "b4952b3beb68b3920ab68e5c0c34081c1ffa0a942021b966cc41ac756b4fc6e6",
+    "edits": [
+      {
+        "old": "    fn set_quiet(&mut self, _quiet: bool) {\n        self.quiet = true;",
+        "new": "    fn set_quiet(&mut self, quiet: bool) {\n        self.quiet = quiet;"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_compile/packages.rs",
+    "sha256": "7c34ea07d73470d262b11cbfe06cb9537cd821541579e96f9dd04cdb67af15e9",
+    "edits": [
+      {
+        "old": "                    .members()\n                    .filter(|pkg| {\n                        let id = ids.iter().find(|id| id.matches(pkg.package_id())).cloned();\n                        if let Some(id) = &id {\n                            ids.remove(id);\n                        }\n                        !id.is_some() && !match_patterns(pkg, &mut patterns)\n                    })\n                    .map(Package::package_id)",
+        "new": "                    .members()\n                    .filter(|pkg| !match_selectors(pkg, &mut patterns, &mut ids))\n                    .map(Package::package_id)"
+      },
+      {
+        "old": "                    .members()\n                    .filter(|pkg| {\n                        let id = ids.iter().find(|id| id.matches(pkg.package_id())).cloned();\n                        if let Some(id) = &id {\n                            ids.remove(id);\n                        }\n                        !id.is_some() && !match_patterns(pkg, &mut patterns)\n                    })\n                    .collect();",
+        "new": "                    .members()\n                    .filter(|pkg| !match_selectors(pkg, &mut patterns, &mut ids))\n                    .collect();"
+      },
+      {
+        "old": "                    .filter(|pkg| {\n                        let id = ids.iter().find(|id| id.matches(pkg.package_id())).cloned();\n                        if let Some(id) = &id {\n                            ids.remove(id);\n                        }\n                        id.is_some() || match_patterns(pkg, &mut patterns)\n                    })",
+        "new": "                    .filter(|pkg| match_selectors(pkg, &mut patterns, &mut ids))"
+      },
+      {
+        "old": "    let (mut patterns, mut ids) = opt_patterns_and_ids(packages)?;\n    let _: Vec<_> = ws\n        .members()\n        .filter(|pkg| {\n            let id = ids.iter().find(|id| id.matches(pkg.package_id())).cloned();\n            if let Some(id) = &id {\n                ids.remove(id);\n            }\n            !id.is_some() && !match_patterns(pkg, &mut patterns)\n        })\n        .map(Package::package_id)\n        .map(|id| id.to_spec())\n        .collect();",
+        "new": "    if packages.is_empty() {\n        return Ok(());\n    }\n    let (mut patterns, mut ids) = opt_patterns_and_ids(packages)?;\n    for pkg in ws.members() {\n        match_selectors(pkg, &mut patterns, &mut ids);\n    }"
+      },
+      {
+        "old": "/// Checks whether a package matches any of a list of glob patterns generated\n/// from `opt_patterns_and_names`.\nfn match_patterns(pkg: &Package, patterns: &mut Vec<(glob::Pattern, bool)>) -> bool {\n    patterns.iter_mut().any(|(m, matched)| {\n        let is_matched = m.matches(pkg.name().as_str());\n        *matched |= is_matched;\n        is_matched\n    })\n}",
+        "new": "/// Records all matching selectors and reports whether this member was selected.\nfn match_selectors(\n    pkg: &Package,\n    patterns: &mut [(glob::Pattern, bool)],\n    ids: &mut BTreeSet<PackageIdSpec>,\n) -> bool {\n    let mut matched_id = false;\n    ids.retain(|id| {\n        let matched = id.matches(pkg.package_id());\n        matched_id |= matched;\n        !matched\n    });\n    let matched_pattern = match_patterns(pkg, patterns);\n    matched_id || matched_pattern\n}\n\n/// Records every matching glob without stopping after the first one.\nfn match_patterns(pkg: &Package, patterns: &mut [(glob::Pattern, bool)]) -> bool {\n    let name = pkg.name();\n    let mut any_matched = false;\n    for (pattern, matched) in patterns {\n        let is_matched = pattern.matches(name.as_str());\n        *matched |= is_matched;\n        any_matched |= is_matched;\n    }\n    any_matched\n}"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_package/verify.rs",
+    "sha256": "778f130a894d2596a49302a40a369502c2033a4825f954e991212c4e4d047241",
+    "edits": [
+      {
+        "old": "use crate::workspace::Feature;\n",
+        "new": ""
+      },
+      {
+        "old": "    let rustc_args = if pkg\n        .manifest()\n        .unstable_features()\n        .require(Feature::public_dependency())\n        .is_ok()\n        || ws.gctx().cli_unstable().public_dependency\n    {\n        // FIXME: Turn this on at some point in the future\n        //Some(vec![\"-D exported_private_dependencies\".to_string()])\n        Some(vec![])\n    } else {\n        None\n    };\n\n    let exec: Arc<dyn Executor> = Arc::new(DefaultExecutor);",
+        "new": "    let exec: Arc<dyn Executor> = Arc::new(DefaultExecutor);"
+      },
+      {
+        "old": "            target_rustc_args: rustc_args,",
+        "new": "            // FIXME: Enable exported_private_dependencies when its lint is ready.\n            target_rustc_args: None,"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_tree/mod.rs",
+    "sha256": "960da42cca83b7183d2d0f44e3a2a4580e84d36c36c6c7f44ed0afb8c6d2f8c6",
+    "edits": [
+      {
+        "old": "    let deps = graph.edges_of_kind(node_index, kind);\n    if deps.is_empty() {\n        return Ok(());\n    }\n\n    let name = match kind {\n        EdgeKind::Dep(DepKind::Normal) => None,\n        EdgeKind::Dep(DepKind::Build) => Some(color_print::cstr!(\n            \"<bright-blue,bold>[build-dependencies]</>\"\n        )),\n        EdgeKind::Dep(DepKind::Development) => Some(color_print::cstr!(\n            \"<bright-cyan,bold>[dev-dependencies]</>\"\n        )),\n        EdgeKind::Feature => None,\n    };\n\n    if let Prefix::Indent = prefix {\n        if let Some(name) = name {\n            for (style, continues) in &**levels_continue {\n                let c = if *continues { symbols.down } else { \" \" };\n                drop_print!(ws.gctx(), \"{style}{c}{style:#}   \");\n            }\n\n            drop_println!(ws.gctx(), \"{name}\");\n        }\n    }\n\n    let (max_display_depth, filter_non_workspace_member) = match display_depth {\n        DisplayDepth::MaxDisplayDepth(max) => (max, false),\n        DisplayDepth::Workspace => (u32::MAX, true),\n    };\n\n    // Current level exceeds maximum display depth. Skip.\n    if levels_continue.len() + 1 > max_display_depth as usize {\n        return Ok(());\n    }",
+        "new": "    let (max_display_depth, filter_non_workspace_member) = match display_depth {\n        DisplayDepth::MaxDisplayDepth(max) => (max, false),\n        DisplayDepth::Workspace => (u32::MAX, true),\n    };\n\n    // Current level exceeds maximum display depth. Skip.\n    if levels_continue.len() + 1 > max_display_depth as usize {\n        return Ok(());\n    }\n\n    let deps = graph.edges_of_kind(node_index, kind);"
+      },
+      {
+        "old": "        .peekable();\n\n    while let Some(dependency) = it.next() {",
+        "new": "        .peekable();\n    if it.peek().is_none() {\n        return Ok(());\n    }\n\n    let name = match kind {\n        EdgeKind::Dep(DepKind::Normal) => None,\n        EdgeKind::Dep(DepKind::Build) => Some(color_print::cstr!(\n            \"<bright-blue,bold>[build-dependencies]</>\"\n        )),\n        EdgeKind::Dep(DepKind::Development) => Some(color_print::cstr!(\n            \"<bright-cyan,bold>[dev-dependencies]</>\"\n        )),\n        EdgeKind::Feature => None,\n    };\n\n    if let Prefix::Indent = prefix {\n        if let Some(name) = name {\n            for (style, continues) in &**levels_continue {\n                let c = if *continues { symbols.down } else { \" \" };\n                drop_print!(ws.gctx(), \"{style}{c}{style:#}   \");\n            }\n\n            drop_println!(ws.gctx(), \"{name}\");\n        }\n    }\n\n    while let Some(dependency) = it.next() {"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/main.rs",
+    "sha256": "4169ab35d2125dfe0dad07dfc606ac2fb6840e4d38462b500a0b1a0e04a0dc81",
+    "edits": [
+      {
+        "old": "/// List all runnable commands\nfn list_commands(gctx: &GlobalContext) -> BTreeMap<String, CommandInfo> {\n    let mut commands = third_party_subcommands(gctx);\n\n    for cmd in commands::builtin() {\n        commands.insert(\n            cmd.get_name().to_string(),\n            CommandInfo::BuiltIn {\n                about: cmd.get_about().map(|s| s.to_string()),\n            },\n        );\n    }\n\n    // Add the builtin_aliases and them descriptions to the\n    // `commands` `BTreeMap`.\n    for command in &BUILTIN_ALIASES {\n        commands.insert(\n            command.0.to_string(),\n            CommandInfo::BuiltIn {\n                about: Some(command.2.to_string()),\n            },\n        );\n    }\n\n    // Add the user-defined aliases\n    let alias_commands = user_defined_aliases(gctx);\n    commands.extend(alias_commands);\n\n    // `help` is special, so it needs to be inserted separately.\n    commands.insert(\n        \"help\".to_string(),\n        CommandInfo::BuiltIn {\n            about: Some(\"Displays help for a cargo command\".to_string()),\n        },\n    );\n\n    commands\n}",
+        "new": "/// List all runnable commands.\nfn list_commands(gctx: &GlobalContext) -> BTreeMap<String, CommandInfo> {\n    let mut commands = alias_and_external_commands(gctx);\n\n    for cmd in commands::builtin() {\n        commands.insert(\n            cmd.get_name().to_string(),\n            CommandInfo::BuiltIn {\n                about: cmd.get_about().map(|s| s.to_string()),\n            },\n        );\n    }\n\n    // `help` is special, so it needs to be inserted separately.\n    commands.insert(\n        \"help\".to_string(),\n        CommandInfo::BuiltIn {\n            about: Some(\"Displays help for a cargo command\".to_string()),\n        },\n    );\n\n    commands\n}\n\n/// Resolve non-builtin command names in dispatch order, for listing and completion.\nfn alias_and_external_commands(gctx: &GlobalContext) -> BTreeMap<String, CommandInfo> {\n    let mut commands = third_party_subcommands(gctx);\n\n    // Built-in aliases take precedence over external commands.\n    for command in &BUILTIN_ALIASES {\n        commands.insert(\n            command.0.to_string(),\n            CommandInfo::BuiltIn {\n                about: Some(command.2.to_string()),\n            },\n        );\n    }\n\n    commands.extend(user_defined_aliases(gctx));\n    commands\n}"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/cli.rs",
+    "sha256": "cd88b7b4f5eb8f3cb41310615aa6250f175150e63006918eec677ebb10e52a98",
+    "edits": [
+      {
+        "old": "use super::commands;\nuse super::list_commands;\nuse super::third_party_subcommands;\nuse super::user_defined_aliases;",
+        "new": "use super::alias_and_external_commands;\nuse super::commands;\nuse super::list_commands;"
+      },
+      {
+        "old": "    let mut commands = user_defined_aliases(gctx);\n    commands.extend(third_party_subcommands(gctx));\n    commands\n        .iter()\n        .map(|(name, cmd_info)| {",
+        "new": "    alias_and_external_commands(gctx)\n        .iter()\n        .filter(|(name, _)| commands::builtin_exec(name).is_none())\n        .map(|(name, cmd_info)| {"
+      },
+      {
+        "old": "                CommandInfo::BuiltIn { .. } => {\n                    unreachable!(\"BuiltIn command shouldn't appear in alias map\")\n                }",
+        "new": "                CommandInfo::BuiltIn { about } => about.clone().unwrap_or_default(),"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_fix/mod.rs",
+    "sha256": "90900ad73f670bcfbb92d2e3aed16b549a74b38bb91fba37716ea40aa4af7fc3",
+    "edits": [
+      {
+        "old": "    let fixes = match result {",
+        "new": "    let wrote_changes = !changes.files.is_empty();\n    let fixes = match result {"
+      },
+      {
+        "old": "                let modified = !changes.files.is_empty();\n                if let Err(rollback_err) = changes.rollback() {",
+        "new": "                if let Err(rollback_err) = changes.rollback() {"
+      },
+      {
+        "old": "                if modified {\n                    return Err(err.context(\"cargo fix failed; source edits were reverted\"));",
+        "new": "                if wrote_changes {\n                    return Err(err.context(\"cargo fix failed; source edits were reverted\"));"
+      },
+      {
+        "old": "    if files.is_empty() {\n        // No fixes were available. Display whatever errors happened.",
+        "new": "    if !wrote_changes {\n        // No source changes were applied. Display whatever errors happened."
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_clean.rs",
+    "sha256": "a76afb1abd0d46216009e07fcfcea9d986f992cbf151c81ec8c67fce7219b98e",
+    "edits": [
+      {
+        "old": "            .chain(layouts.iter().map(|(k, l)| (*k, *l)))",
+        "new": "            .chain(target_layouts.iter().map(|(kind, layout)| (*kind, layout)))"
+      },
+      {
+        "old": "    seen_file_ids: HashSet<FileId>,",
+        "new": "    seen_file_ids: HashSet<FileId>,\n    seen_roots: HashSet<PathBuf>,"
+      },
+      {
+        "old": "            seen_file_ids: HashSet::default(),",
+        "new": "            seen_file_ids: HashSet::default(),\n            seen_roots: HashSet::default(),"
+      },
+      {
+        "old": "        // dry-run displays paths while walking, so don't print here.",
+        "new": "        // Real cleanup already observes the path as missing on a second visit.\n        if self.dry_run && !self.seen_roots.insert(path.to_path_buf()) {\n            return Ok(());\n        }\n\n        // dry-run displays paths while walking, so don't print here."
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_doc.rs",
+    "sha256": "1247686ceb30e580434b746ded17a111fe7f025e66daeeece7f81e588e93987e",
+    "edits": [
+      {
+        "old": "pub fn doc(ws: &Workspace<'_>, options: &DocOptions) -> CargoResult<()> {\n",
+        "new": "pub fn doc(ws: &Workspace<'_>, options: &DocOptions) -> CargoResult<()> {\n    let open_kind = options\n        .open_result\n        .then(|| options.compile_opts.build_config.single_requested_kind())\n        .transpose()?;\n"
+      },
+      {
+        "old": "    if options.open_result {",
+        "new": "    if let Some(kind) = open_kind {"
+      },
+      {
+        "old": "        let kind = options.compile_opts.build_config.single_requested_kind()?;\n",
+        "new": ""
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_update.rs",
+    "sha256": "13538d305d52062cd35eab6a27f6afc5feec9099b99e034205ec8926a5bb05ae",
+    "edits": [
+      {
+        "old": "}\n\npub fn generate_lockfile(ws: &Workspace<'_>) -> CargoResult<()> {\n    let mut registry = ws.package_registry()?;\n    let previous_resolve = None;\n    let mut resolve = ops::resolve_with_previous(\n",
+        "new": "}\n\npub fn generate_lockfile(ws: &Workspace<'_>) -> CargoResult<()> {\n    generate_lockfile_inner(ws, false)\n}\n\nfn generate_lockfile_inner(ws: &Workspace<'_>, dry_run: bool) -> CargoResult<()> {\n    let mut registry = ws.package_registry()?;\n    let previous_resolve = None;\n    let mut resolve = ops::resolve_with_previous(\n"
+      },
+      {
+        "old": "        &[],\n        true,\n    )?;\n    ops::write_pkg_lockfile(ws, &mut resolve)?;\n    print_lockfile_changes(ws, previous_resolve, &resolve, &mut registry)?;\n    Ok(())\n}\n\n",
+        "new": "        &[],\n        true,\n    )?;\n    if !dry_run {\n        ops::write_pkg_lockfile(ws, &mut resolve)?;\n    }\n    print_lockfile_changes(ws, previous_resolve, &resolve, &mut registry)?;\n    if dry_run {\n        ws.gctx().shell().warn(\"not updating lockfile due to dry run\")?;\n    }\n    Ok(())\n}\n\n"
+      },
+      {
+        "old": "        Some(resolve) => resolve,\n        None => {\n            match opts.precise {\n                None => return generate_lockfile(ws),\n\n                // Precise option specified, so calculate a previous_resolve required\n                // by precise package update later.\n",
+        "new": "        Some(resolve) => resolve,\n        None => {\n            match opts.precise {\n                None => return generate_lockfile_inner(ws, opts.dry_run),\n\n                // Precise option specified, so calculate a previous_resolve required\n                // by precise package update later.\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_install.rs",
+    "sha256": "cfe084c1bdc984b3134617c91fb5d1715945e4dd1aa95d0762a97db7181d8a67",
+    "edits": [
+      {
+        "old": "            self.gctx.shell().warn(\"aborting install due to dry run\")?;\n            return Ok(true);",
+        "new": "            self.gctx.shell().warn(\"aborting install due to dry run\")?;\n            return Ok(false);"
+      },
+      {
+        "old": "        let mut installed_anything = true;",
+        "new": "        let mut installed_anything = !dry_run;"
+      },
+      {
+        "old": "                        // Already installed\n                        succeeded.push(krate.as_str());",
+        "new": "                        // Already installed\n                        if !dry_run {\n                            succeeded.push(krate.as_str());\n                        }"
+      },
+      {
+        "old": "        let (tracker, duplicates) = if self.no_track {",
+        "new": "        let (tracker, mut duplicates) = if self.no_track {"
+      },
+      {
+        "old": "\n        if dry_run {\n            for (status, replaces)",
+        "new": "\n        // Only compiled binaries can actually replace an existing executable.\n        duplicates.retain(|bin, _| {\n            binaries\n                .binary_search_by(|&(name, _)| name.cmp(bin.as_str()))\n                .is_ok()\n        });\n\n        if dry_run {\n            for (status, replaces)"
+      },
+      {
+        "old": "            if let Err(save_err) = tracker.save() {",
+        "new": "            if let Err(save_err) = tracker.save_with_v1_written(|| installed.success()) {"
+      },
+      {
+        "old": "            // Successfully recorded new files must remain installed even if a replacement failed.\n            installed.success();\n",
+        "new": ""
+      },
+      {
+        "old": "                if let Ok(Some(pkg)) = installed_exact_package(\n                    dep.clone(),\n                    &mut *source,\n                    gctx,\n                    original_opts,\n                    &root,\n                    &dst,\n                    force,\n                    dry_run,\n                ) {",
+        "new": "                if !no_track\n                    && let Ok(Some(pkg)) = installed_exact_package(\n                        dep.clone(),\n                        &mut *source,\n                        gctx,\n                        original_opts,\n                        &root,\n                        &dst,\n                        force,\n                        dry_run,\n                    )\n                {"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/common_for_install_and_uninstall.rs",
+    "sha256": "f1a4140dea035d5d8de6fa36c6bb9cf1f2aaf35ee89d6bc50df905dc3375d5b9",
+    "edits": [
+      {
+        "old": "    pub fn save(&self) -> CargoResult<()> {\n        let (v1_lock, v2_lock)",
+        "new": "    pub fn save(&self) -> CargoResult<()> {\n        self.save_with_v1_written(|| {})\n    }\n\n    /// Called after the legacy listing has committed the installed binary paths.\n    pub(crate) fn save_with_v1_written(&self, v1_written: impl FnOnce()) -> CargoResult<()> {\n        let (v1_lock, v2_lock)"
+      },
+      {
+        "old": "        write_listing(v1_lock, &v1).with_context(|| write_context(v1_lock))?;\n        write_listing(v2_lock, &v2)",
+        "new": "        write_listing(v1_lock, &v1).with_context(|| write_context(v1_lock))?;\n        v1_written();\n        write_listing(v2_lock, &v2)"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/fingerprint/mod.rs",
+    "sha256": "b39e599363799615bccd9581e7c5c8f7257f104b5346873b3186f101347fb298",
+    "edits": [
+      {
+        "old": "            if a.fingerprint.hash_u64() != b.fingerprint.hash_u64() {",
+        "new": "            if a.pkg_id != b.pkg_id\n                || a.public != b.public\n                || a.fingerprint.hash_u64() != b.fingerprint.hash_u64()\n            {"
+      },
+      {
+        "old": "        Err(_) => FingerprintComparison::Dirty {\n            reason: DirtyReason::FreshBuild,\n        },",
+        "new": "        Err((reason, _)) => FingerprintComparison::Dirty { reason },"
+      },
+      {
+        "old": ") -> CargoResult<FingerprintComparison> {\n    let old_fingerprint_short = paths::read(old_hash_path)?;",
+        "new": ") -> Result<FingerprintComparison, (DirtyReason, anyhow::Error)> {\n    let old_fingerprint_short = std::fs::read_to_string(old_hash_path).map_err(|error| {\n        let reason = if error.kind() == std::io::ErrorKind::NotFound {\n            DirtyReason::FreshBuild\n        } else {\n            DirtyReason::FingerprintLoadFailed {\n                stage: \"reading short fingerprint\".into(),\n                error_kind: format!(\"{:?}\", error.kind()),\n            }\n        };\n        let error = anyhow::Error::new(error).context(format!(\n            \"failed reading fingerprint at `{}`\",\n            old_hash_path.display()\n        ));\n        (reason, error)\n    })?;"
+      },
+      {
+        "old": "    let old_fingerprint_json = paths::read(&old_hash_path.with_extension(\"json\"))?;\n    let old_fingerprint: Fingerprint = serde_json::from_str(&old_fingerprint_json)\n        .with_context(|| internal(\"failed to deserialize json\"))?;",
+        "new": "    let old_json_path = old_hash_path.with_extension(\"json\");\n    let old_fingerprint_json = std::fs::read_to_string(&old_json_path).map_err(|error| {\n        let reason = DirtyReason::FingerprintLoadFailed {\n            stage: \"reading detailed fingerprint\".into(),\n            error_kind: format!(\"{:?}\", error.kind()),\n        };\n        let error = anyhow::Error::new(error).context(format!(\n            \"failed reading fingerprint at `{}`\",\n            old_json_path.display()\n        ));\n        (reason, error)\n    })?;\n    let old_fingerprint: Fingerprint = serde_json::from_str(&old_fingerprint_json).map_err(|error| {\n        let reason = DirtyReason::FingerprintLoadFailed {\n            stage: \"decoding detailed fingerprint\".into(),\n            error_kind: format!(\"{:?}\", error.classify()),\n        };\n        let error = anyhow::Error::new(error).context(format!(\n            \"failed decoding fingerprint at `{}`\",\n            old_json_path.display()\n        ));\n        (reason, error)\n    })?;"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/fingerprint/dirty_reason.rs",
+    "sha256": "ee560c2f80d911ecdf97f15bc06a7fbefad8a1d6778a58c91935350a2732c8cc",
+    "edits": [
+      {
+        "old": "    NothingObvious,\n    Forced,",
+        "new": "    NothingObvious,\n    FingerprintLoadFailed {\n        stage: String,\n        error_kind: String,\n    },\n    Forced,"
+      },
+      {
+        "old": "            DirtyReason::Forced => s.dirty_because(unit, \"forced\"),",
+        "new": "            DirtyReason::FingerprintLoadFailed { stage, error_kind } => {\n                s.dirty_because(unit, format_args!(\"failed {stage} ({error_kind})\"))\n            }\n            DirtyReason::Forced => s.dirty_because(unit, \"forced\"),"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_report/rebuilds.rs",
+    "sha256": "ae9c65d8afbe35e988812db9860c635061f66b192fdd67a6264026df30b2aaf0",
+    "edits": [
+      {
+        "old": "        DirtyReason::Forced => \"forced rebuild\".to_string(),",
+        "new": "        DirtyReason::FingerprintLoadFailed { stage, error_kind } => {\n            format!(\"failed {stage} ({error_kind})\")\n        }\n        DirtyReason::Forced => \"forced rebuild\".to_string(),"
+      },
+      {
+        "old": "use std::fs::File;\nuse std::io::BufReader;\n",
+        "new": ""
+      },
+      {
+        "old": "use anyhow::Context as _;",
+        "new": "use anyhow::{Context as _, ensure};"
+      },
+      {
+        "old": "use crate::ops::cargo_report::util::find_log_file;\nuse crate::ops::cargo_report::util::unit_target_description;",
+        "new": "use crate::ops::cargo_report::util::find_log_file;\nuse crate::ops::cargo_report::util::read_log;\nuse crate::ops::cargo_report::util::unit_target_description;"
+      },
+      {
+        "old": "    let ctx = prepare_context(&log)\n        .with_context(|| format!(\"failed to analyze log at `{}`\", log.display()))?;",
+        "new": "    let ctx = prepare_context(&log, &run_id)\n        .with_context(|| format!(\"failed to analyze session `{run_id}` at `{}`\", log.display()))?;"
+      },
+      {
+        "old": "    units: HashMap<UnitIndex, UnitInfo>,\n    total_cached: usize,",
+        "new": "    units: HashMap<UnitIndex, UnitInfo>,\n    build_finished: bool,\n    total_cached: usize,"
+      },
+      {
+        "old": "fn prepare_context(log: &Path) -> CargoResult<Context> {\n    let reader = BufReader::new(File::open(log)?);\n\n    let mut units: HashMap<UnitIndex, UnitInfo> = HashMap::default();\n    let mut dependencies: HashMap<UnitIndex, Vec<UnitIndex>> = HashMap::default();",
+        "new": "fn prepare_context(log: &Path, run_id: &RunId) -> CargoResult<Context> {\n    let mut units: HashMap<UnitIndex, UnitInfo> = HashMap::default();\n    let mut dependencies: HashMap<UnitIndex, (usize, Vec<UnitIndex>)> = HashMap::default();"
+      },
+      {
+        "old": "    for (log_index, result) in serde_json::Deserializer::from_reader(reader)\n        .into_iter::<LogMessage>()\n        .enumerate()\n    {\n        let msg = match result {\n            Ok(msg) => msg,\n            Err(e) => {\n                tracing::warn!(\"failed to parse log message at index {log_index}: {e}\");\n                continue;\n            }\n        };\n\n        match msg {",
+        "new": "    let mut have_record = false;\n    let mut build_finished = false;\n    for (offset, result) in read_log(log, run_id)?.enumerate() {\n        let msg = result?;\n        let line = offset + 1;\n        have_record = true;\n        ensure!(\n            !build_finished,\n            \"unexpected log event after build-finished on log line {line}\"\n        );\n\n        match msg {\n            LogMessage::BuildFinished { .. } => build_finished = true,"
+      },
+      {
+        "old": "                units.insert(\n                    index,",
+        "new": "                ensure!(\n                    dependencies.insert(index, (line, deps)).is_none(),\n                    \"duplicate registration of unit {index} on log line {line}\"\n                );\n                units.insert(\n                    index,"
+      },
+      {
+        "old": "                dependencies.insert(index, deps);\n",
+        "new": ""
+      },
+      {
+        "old": "                if let Some(reason) = cause {",
+        "new": "                ensure!(\n                    units.contains_key(&index),\n                    \"unregistered fingerprint unit {index} on log line {line}\"\n                );\n                if let Some(reason) = cause {"
+      },
+      {
+        "old": "    // reverse dependency graph (dependents of each unit)\n    let mut reverse_deps: HashMap<UnitIndex, Vec<UnitIndex>> = HashMap::default();\n    for (unit_id, deps) in &dependencies {\n        for dep_id in deps {\n            reverse_deps.entry(*dep_id).or_default().push(*unit_id);\n        }\n    }",
+        "new": "    ensure!(have_record, \"no rebuild data found in log\");\n\n    // Dependency registrations can follow their references.\n    let mut reverse_deps: HashMap<UnitIndex, Vec<UnitIndex>> = HashMap::default();\n    for (unit_id, (line, deps)) in &dependencies {\n        for dep_id in deps {\n            ensure!(\n                units.contains_key(dep_id),\n                \"unit {unit_id} references unregistered dependency {dep_id} on log line {line}\"\n            );\n            reverse_deps.entry(*dep_id).or_default().push(*unit_id);\n        }\n    }"
+      },
+      {
+        "old": ".map(|deps| deps.iter().any(|dep| rebuilt_units.contains(dep)))",
+        "new": ".map(|(_, deps)| deps.iter().any(|dep| rebuilt_units.contains(dep)))"
+      },
+      {
+        "old": "    Ok(Context {\n        root_rebuilds,\n        units,\n        total_cached,",
+        "new": "    Ok(Context {\n        root_rebuilds,\n        units,\n        build_finished,\n        total_cached,"
+      },
+      {
+        "old": "    let Context {\n        root_rebuilds,\n        units,\n        total_cached,",
+        "new": "    let Context {\n        root_rebuilds,\n        units,\n        build_finished,\n        total_cached,"
+      },
+      {
+        "old": "    writeln!(stderr, \"{header}Session:{header:#} {run_id}\")?;",
+        "new": "    writeln!(stderr, \"{header}Session:{header:#} {run_id}\")?;\n    if !build_finished {\n        writeln!(stderr, \"Build completion not recorded; counts may be partial.\")?;\n    }"
+      },
+      {
+        "old": "    let cascading_count: usize = root_rebuilds.iter().map(|r| r.affected_units.len()).sum();",
+        "new": "    let cascading_count = root_rebuilds\n        .iter()\n        .flat_map(|root| root.affected_units.iter().copied())\n        .collect::<HashSet<_>>()\n        .len();"
+      },
+      {
+        "old": ".expect(\"must have the unit\");",
+        "new": ".with_context(|| {\n                format!(\n                    \"session `{run_id}` has no registration for unit {}\",\n                    root_rebuild.unit_index\n                )\n            })?;"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/artifact.rs",
+    "sha256": "a3c65a0c403a1ca6d85da2d16ed5ba93513d5aededfadea76731c2a796234c65",
+    "edits": [
+      {
+        "old": "            let exe_path = build_runner\n                .files()\n                .bin_link_for_target(bin_target, unit.kind, build_runner.bcx)?\n                .map(|path| path.as_os_str().to_os_string())\n                .unwrap_or_else(|| OsString::from(format!(\"placeholder:{name}\")));",
+        "new": "            // Checking a binary emits metadata, not an executable, even when\n            // --timings locks and initializes the artifact directory.\n            let link = if unit.mode.is_check() {\n                None\n            } else {\n                build_runner\n                    .files()\n                    .bin_link_for_target(bin_target, unit.kind, build_runner.bcx)?\n            };\n            let exe_path = link\n                .map(|path| path.into_os_string())\n                .unwrap_or_else(|| OsString::from(format!(\"placeholder:{name}\")));"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/timings/timings.js",
+    "sha256": "fbef0fec5a0922e0aa71b3a6f11f4341ebb6e0fc6ea51d05b789d4eddcaf2a15",
+    "edits": [
+      {
+        "old": "    step = 10;\n    let count = 0;\n    while (true) {\n      if (count > 100) {\n        throw Error(\"tick loop too long\");\n      }\n      count += 1;\n      if (max_value <= max_ticks * step) {\n        break;\n      }\n      step += 10;\n    }",
+        "new": "    step = 10 * Math.ceil(max_value / (10 * max_ticks));"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_report/util.rs",
+    "sha256": "546d3057bda9f71c048e9f323ee6b676fc722aa53bf9b8e733e8c5071e2e2ddb",
+    "edits": [
+      {
+        "old": "use std::ffi::OsStr;\nuse std::path::PathBuf;",
+        "new": "use std::ffi::OsStr;\nuse std::fs::File;\nuse std::io::{BufRead, BufReader};\nuse std::path::{Path, PathBuf};\n\nuse anyhow::{Context as _, ensure};"
+      },
+      {
+        "old": "use crate::util::log_message::Target;",
+        "new": "use crate::util::log_message::{LogMessage, Target};"
+      },
+      {
+        "old": "pub fn unit_target_description(target: &Target, mode: CompileMode) -> String {",
+        "new": "/// Read one session without silently skipping damaged records.\npub fn read_log(\n    log: &Path,\n    run_id: &RunId,\n) -> CargoResult<impl Iterator<Item = CargoResult<LogMessage>> + use<>> {\n    let mut reader = BufReader::new(File::open(log)?);\n    let mut bytes = Vec::new();\n    let mut line = 0;\n    let expected_id = run_id.to_string();\n    #[derive(serde::Deserialize)]\n    struct Record {\n        run_id: Option<String>,\n        #[serde(flatten)]\n        message: LogMessage,\n    }\n    Ok(std::iter::from_fn(move || {\n        bytes.clear();\n        line += 1;\n        let read = reader.read_until(b'\\n', &mut bytes);\n        if matches!(&read, Ok(0)) {\n            return None;\n        }\n        Some((|| {\n            read.with_context(|| format!(\"reading log line {line}\"))?;\n            ensure!(bytes.ends_with(b\"\\n\"), \"unterminated log line {line}\");\n            let record: Record = serde_json::from_slice(&bytes)\n                .with_context(|| format!(\"invalid log line {line}\"))?;\n            ensure!(record.run_id.as_ref().is_none_or(|id| id == &expected_id),\n                \"unexpected session ID on log line {line}\");\n            Ok(record.message)\n        })())\n    }))\n}\n\npub fn unit_target_description(target: &Target, mode: CompileMode) -> String {"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_report/timings.rs",
+    "sha256": "cb7a5820439899a18f4062fa196d8edbf778a7cfc7fbb76a9ec9a5ed18ea05d2",
+    "edits": [
+      {
+        "old": "use std::fs::File;\nuse std::io::{BufRead, BufReader};\n",
+        "new": ""
+      },
+      {
+        "old": "use crate::ops::cargo_report::util::find_log_file;\nuse crate::ops::cargo_report::util::unit_target_description;",
+        "new": "use crate::ops::cargo_report::util::find_log_file;\nuse crate::ops::cargo_report::util::read_log;\nuse crate::ops::cargo_report::util::unit_target_description;"
+      },
+      {
+        "old": "    let mut reader = BufReader::new(File::open(&log)?);\n    let mut bytes = Vec::new();\n    let mut line = 0;\n    let expected_id = run_id.to_string();\n    #[derive(serde::Deserialize)]\n    struct Record {\n        run_id: Option<String>,\n        #[serde(flatten)]\n        message: LogMessage,\n    }\n    let iter = std::iter::from_fn(|| {\n        bytes.clear();\n        line += 1;\n        let read = reader.read_until(b'\\n', &mut bytes);\n        if matches!(&read, Ok(0)) {\n            return None;\n        }\n        Some((|| {\n            read.with_context(|| format!(\"reading log line {line}\"))?;\n            ensure!(bytes.ends_with(b\"\\n\"), \"unterminated log line {line}\");\n            let record: Record = serde_json::from_slice(&bytes)\n                .with_context(|| format!(\"invalid log line {line}\"))?;\n            ensure!(record.run_id.as_ref().is_none_or(|id| id == &expected_id),\n                \"unexpected session ID on log line {line}\");\n            Ok(record.message)\n        })())\n    });\n    let ctx = prepare_context(iter, &run_id, true)\n        .with_context(|| format!(\"failed to analyze log at `{}`\", log.display()))?;",
+        "new": "    let ctx = read_log(&log, &run_id)\n        .and_then(|records| prepare_context(records, &run_id, true))\n        .with_context(|| format!(\"failed to analyze session `{run_id}` at `{}`\", log.display()))?;"
+      },
+      {
+        "old": "    for msg in log {\n        ensure!(ctx.success.is_none(), \"unexpected log event after build-finished\");\n        match msg? {",
+        "new": "    let mut apply_record = |msg| -> CargoResult<()> {\n        ensure!(ctx.success.is_none(), \"unexpected log event after build-finished\");\n        match msg {"
+      },
+      {
+        "old": "            _ => {} // skip non-timing logs\n        }\n    }\n\n    // A build can legitimately have no units at all",
+        "new": "            _ => {} // skip non-timing logs\n        }\n        Ok(())\n    };\n    for (offset, msg) in log.enumerate() {\n        apply_record(msg?).with_context(|| {\n            format!(\"invalid log event on record {} of session `{run_id}`\", offset + 1)\n        })?;\n    }\n\n    // A build can legitimately have no units at all"
+      }
+    ]
+  },
+  {
+    "path": "src/util/open.rs",
+    "sha256": "a18e825fa1b0d73575ce27119870c835af23d52eba7051263e3c302a50af0886",
+    "edits": [
+      {
+        "old": "            if let Err(e) = Command::new(&browser).args(initial_args).arg(path).status() {\n                shell.warn(format!(\n                    \"Couldn't open docs with {}: {}\",\n                    browser.to_string_lossy(),\n                    e\n                ))?;\n            }",
+        "new": "            let failure = match Command::new(&browser).args(initial_args).arg(path).status() {\n                Ok(status) if status.success() => None,\n                Ok(status) => Some(status.to_string()),\n                Err(error) => Some(error.to_string()),\n            };\n            if let Some(failure) = failure {\n                shell.warn(format!(\n                    \"Couldn't open docs with {}: {failure}\",\n                    browser.to_string_lossy()\n                ))?;\n            }"
+      }
+    ]
+  },
+  {
+    "path": "src/util/cpu.rs",
+    "sha256": "52dc2559068751c98dbfbd141023527263095fe75282b29f538e5aca76a07320",
+    "edits": [
+      {
+        "old": "        let idle = to_u64(&next.idle) - to_u64(&prev.idle);\n        let kernel = to_u64(&next.kernel) - to_u64(&prev.kernel);\n        let user = to_u64(&next.user) - to_u64(&prev.user);\n        let total = user + kernel;\n        (idle as f64) / (total as f64) * 100.0",
+        "new": "        let (Some(idle), Some(kernel), Some(user)) = (\n            to_u64(&next.idle).checked_sub(to_u64(&prev.idle)),\n            to_u64(&next.kernel).checked_sub(to_u64(&prev.kernel)),\n            to_u64(&next.user).checked_sub(to_u64(&prev.user)),\n        ) else {\n            return f64::NAN;\n        };\n        let Some(total) = kernel.checked_add(user) else {\n            return f64::NAN;\n        };\n        if total == 0 || idle > total {\n            return f64::NAN;\n        }\n        (idle as f64) / (total as f64) * 100.0"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/timings/mod.rs",
+    "sha256": "4a850e5e0e9f7a144161d582b0b6fe8ec255bfeede52b56a1f22d5d445a34317",
+    "edits": [
+      {
+        "old": "        let pct_idle = current.idle_since(prev);\n        *prev = current;\n        self.last_cpu_recording = now;\n        let dur = now.duration_since(self.start).as_secs_f64();",
+        "new": "        let pct_idle = current.idle_since(prev);\n        *prev = current;\n        self.last_cpu_recording = now;\n        if !pct_idle.is_finite() {\n            // JSON null would be plotted as zero CPU usage, not a missing sample.\n            tracing::debug!(\"skipping an invalid CPU sample\");\n            return;\n        }\n        let dur = now.duration_since(self.start).as_secs_f64();"
+      }
+    ]
+  }
+]

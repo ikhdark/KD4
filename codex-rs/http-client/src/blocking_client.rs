@@ -328,6 +328,11 @@ impl BlockingRequestBuilder {
             .build()
             .map_err(reqwest::Error::without_url)?;
         *request.body_mut() = self.body.map(Into::into);
+        if let Some(deadline) = deadline {
+            // Carry the original cutoff across the runtime queue and redirects.
+            // The per-hop relative timeout also bounds the synchronous wait.
+            request.set_deadline(tokio::time::Instant::from_std(deadline));
+        }
 
         for hop in 0..=MAX_REDIRECTS {
             let current = request.url().clone();

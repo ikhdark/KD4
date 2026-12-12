@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import math
 import os
 import sys
 import time
@@ -15,7 +16,11 @@ from typing import TextIO
 
 
 class GenerationLockError(RuntimeError):
-    """Raised when another generation owner already holds the lock."""
+    """The generation lock could not be acquired."""
+
+
+class GenerationLockBusy(GenerationLockError):
+    """Another generation owner holds the lock."""
 
 
 def _acquire_nonblocking(handle: TextIO) -> None:
@@ -49,11 +54,16 @@ def repository_lock(
     poll_seconds: float = 0.05,
     check_cancelled: Callable[[], None] | None = None,
 ) -> Iterator[Path]:
+    """Acquire a Windows lock; zero timeout allows one attempt without waiting."""
     if os.name != "nt":
         raise GenerationLockError("KD4 repository generation locks require Windows")
     owner = owner.strip()
     if not owner:
         raise GenerationLockError(f"{resource} owner cannot be empty")
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("lock timeout must be finite and non-negative")
+    if not math.isfinite(poll_seconds) or poll_seconds <= 0:
+        raise ValueError("lock poll interval must be finite and positive")
 
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(
@@ -85,7 +95,7 @@ def repository_lock(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     detail = "acquisition timed out" if timeout else "is already locked"
-                    raise GenerationLockError(
+                    raise GenerationLockBusy(
                         f"{resource} {detail} at {lock_path}: {holder}"
                     ) from error
                 if not waiting:
@@ -126,10 +136,6 @@ def exclusive_file_lock(
     """Wait cancellably for a package output lock without replacing its inode."""
     from scripts.common.process_owner import check_operation
 
-    if timeout_seconds < 0:
-        raise ValueError("lock timeout must be non-negative")
-    if poll_seconds <= 0:
-        raise ValueError("lock poll interval must be positive")
     with contextlib.ExitStack() as stack:
         try:
             stack.enter_context(
@@ -142,7 +148,7 @@ def exclusive_file_lock(
                     check_cancelled=check_operation,
                 )
             )
-        except GenerationLockError as error:
+        except GenerationLockBusy as error:
             raise TimeoutError(str(error)) from error
         yield
 

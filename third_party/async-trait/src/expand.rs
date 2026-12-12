@@ -422,7 +422,7 @@ fn lint_suppress_without_body() -> Attribute {
 //         'life0: 'async_trait,
 //         'life1: 'async_trait,
 //         T: 'async_trait,
-//         Self: Sync + 'async_trait;
+//         Self: 'async_trait;
 fn transform_sig(
     context: Context,
     sig: &mut Signature,

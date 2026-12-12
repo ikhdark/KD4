@@ -1649,6 +1649,14 @@ fn project_tool_callback(
     let serialized = args.get(0).to_rust_string_lossy(scope);
     let raw = match serde_json::from_str::<Value>(&serialized) {
         Ok(raw) => raw,
+        Err(error) if error.is_syntax() => {
+            // This private callback receives JSON already serialized by the
+            // host or by the projector itself. Its original value is usable
+            // even when the optional serde projection cannot reparse it
+            // (for example, a structured selection plus its result envelope
+            // exceeds serde's nesting limit). Undefined selects raw display.
+            return;
+        }
         Err(error) => {
             super::value::throw_type_error(scope, &format!("invalid projection source: {error}"));
             return;

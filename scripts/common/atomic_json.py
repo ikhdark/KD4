@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -34,10 +36,12 @@ def _replace_with_retry(source: Path, destination: Path) -> None:
 
 
 def write_bytes_atomic(path: Path, payload: bytes, *, exclusive: bool = False) -> None:
+    """Publish bytes atomically; report post-publication cleanup separately."""
     # Replace the directory entry, never truncate a symlink/hardlink's referent.
     path = path.absolute()
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
+    primary: BaseException | None = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="wb",
@@ -56,6 +60,19 @@ def write_bytes_atomic(path: Path, payload: bytes, *, exclusive: bool = False) -
         else:
             _replace_with_retry(temporary_path, path)
             temporary_path = None
+    except BaseException as error:
+        primary = error
+        raise
     finally:
         if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError as error:
+                detail = f"could not remove temporary file {temporary_path}: {error}"
+                if primary is not None:
+                    primary.add_note(detail)
+                else:
+                    # The hard link has committed. Reporting cleanup must not
+                    # make callers treat the publication as safe to retry.
+                    with contextlib.suppress(Exception):
+                        print(f"Published {path}; {detail}", file=sys.stderr)

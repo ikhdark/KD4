@@ -35,7 +35,7 @@ use parking_lot::Mutex;
 use rayon::ThreadPool;
 
 use crate::pattern::MultiPattern;
-use crate::worker::Worker;
+use crate::worker::{Settings, Worker};
 pub use nucleo_matcher::{chars, Config, Matcher, Utf32Str, Utf32String};
 
 mod boxcar;
@@ -131,7 +131,7 @@ pub struct Match {
 /// That status of a [`Nucleo`] worker after a match.
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub struct Status {
-    /// Whether the current snapshot has changed.
+    /// Whether a worker result was published or the snapshot was explicitly cleared.
     pub changed: bool,
     /// Whether the matcher is still processing in the background.
     pub running: bool,
@@ -285,6 +285,8 @@ pub struct Nucleo<T: Sync + Send + 'static> {
     items: Arc<boxcar::Vec<T>>,
     notify: Arc<(dyn Fn() + Sync + Send)>,
     snapshot: Snapshot<T>,
+    snapshot_cleared: bool,
+    settings: Settings,
     /// The pattern matched by this matcher. To update the match pattern
     /// [`MultiPattern::reparse`](`pattern::MultiPattern::reparse`) should be used.
     /// Note that the matcher worker will only become aware of the new pattern
@@ -325,6 +327,8 @@ impl<T: Sync + Send + 'static> Nucleo<T> {
                 item_count: 0,
                 items: worker.items.clone(),
             },
+            snapshot_cleared: false,
+            settings: worker.settings.clone(),
             worker: Arc::new(Mutex::new(worker)),
             state: State::Init,
             notify,
@@ -368,24 +372,25 @@ impl<T: Sync + Send + 'static> Nucleo<T> {
         self.state = State::Cleared;
         if clear_snapshot {
             self.snapshot.clear(self.items.clone());
+            self.snapshot_cleared = true;
         }
     }
 
-    /// Update the internal configuration.
+    /// Update the matcher configuration for the next call to [`Self::tick`].
     pub fn update_config(&mut self, config: Config) {
-        self.worker.lock().update_config(config)
+        self.settings.config = config;
     }
 
     // Set whether the matcher should sort search results by score after
     // matching. Defaults to true.
     pub fn sort_results(&mut self, sort_results: bool) {
-        self.worker.lock().sort_results(sort_results)
+        self.settings.sort_results = sort_results;
     }
 
     // Set whether the matcher should reverse the order of the input.
     // Defaults to false.
     pub fn reverse_items(&mut self, reverse_items: bool) {
-        self.worker.lock().reverse_items(reverse_items)
+        self.settings.reverse_items = reverse_items;
     }
 
     /// The main way to interact with the matcher, this should be called
@@ -397,6 +402,7 @@ impl<T: Sync + Send + 'static> Nucleo<T> {
         let status = self.pattern.status();
         let canceled = status != pattern::Status::Unchanged || self.state.canceled();
         let mut res = self.tick_inner(timeout, canceled, status);
+        res.changed |= std::mem::take(&mut self.snapshot_cleared);
         if !canceled {
             return res;
         }
@@ -432,16 +438,27 @@ impl<T: Sync + Send + 'static> Nucleo<T> {
             }
         };
 
-        let changed = inner.running;
-
-        let running = canceled || self.items.count() > inner.item_count();
+        let mut changed = false;
+        let settings_changed = self.settings != inner.settings;
+        let items_changed = self.items.count() > inner.item_count();
+        let running = canceled || settings_changed || items_changed;
         if inner.running {
             inner.running = false;
-            if !inner.was_canceled && !self.state.canceled() {
-                self.snapshot.update(&inner)
+            if !inner.was_canceled && !self.state.canceled() && !settings_changed {
+                self.snapshot.update(&inner);
+                changed = true;
             }
         }
         if running {
+            let status = if settings_changed && inner.apply_settings(&self.settings) {
+                pattern::Status::Rescore
+            } else {
+                status
+            };
+            let order_only = settings_changed
+                && !items_changed
+                && !canceled
+                && status == pattern::Status::Unchanged;
             inner.pattern.clone_from(&self.pattern);
             self.canceled.store(false, atomic::Ordering::Relaxed);
             if !canceled {
@@ -454,7 +471,7 @@ impl<T: Sync + Send + 'static> Nucleo<T> {
             let should_notify = Arc::clone(&self.should_notify);
             let notify = Arc::clone(&self.notify);
             self.pool.spawn(move || {
-                unsafe { inner.run(status, cleared) };
+                unsafe { inner.run(status, cleared, order_only) };
                 let notify_complete = {
                     let should_notify = should_notify.lock();
                     let completed = !inner.was_canceled;

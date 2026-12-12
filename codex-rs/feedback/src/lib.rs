@@ -1172,7 +1172,8 @@ fn upload_deadline(body_bytes: usize) -> Duration {
 
 /// Sends an encoded envelope and succeeds only when Sentry accepts it.
 ///
-/// The request timeout bounds the whole exchange, so callers are never held past `deadline`.
+/// The timeout caps HTTP dispatch and response delivery; synchronous transport
+/// initialization can outlast it, in which case the envelope is not sent.
 fn send_envelope(
     client: &BlockingHttpClient,
     dsn: &Dsn,

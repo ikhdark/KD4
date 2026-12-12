@@ -85,6 +85,11 @@ where
     V: VisitFmt,
     D: AsRef<str>,
 {
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.delimit();
+        self.inner.record_f64(field, value);
+    }
+
     fn record_i64(&mut self, field: &Field, value: i64) {
         self.delimit();
         self.inner.record_i64(field, value);
@@ -95,6 +100,16 @@ where
         self.inner.record_u64(field, value);
     }
 
+    fn record_i128(&mut self, field: &Field, value: i128) {
+        self.delimit();
+        self.inner.record_i128(field, value);
+    }
+
+    fn record_u128(&mut self, field: &Field, value: u128) {
+        self.delimit();
+        self.inner.record_u128(field, value);
+    }
+
     fn record_bool(&mut self, field: &Field, value: bool) {
         self.delimit();
         self.inner.record_bool(field, value);
@@ -103,6 +118,23 @@ where
     fn record_str(&mut self, field: &Field, value: &str) {
         self.delimit();
         self.inner.record_str(field, value);
+    }
+
+    fn record_bytes(&mut self, field: &Field, value: &[u8]) {
+        self.delimit();
+        self.inner.record_bytes(field, value);
+    }
+
+    #[cfg(feature = "std")]
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.delimit();
+        self.inner.record_error(field, value);
+    }
+
+    #[cfg(all(tracing_unstable, feature = "valuable"))]
+    fn record_value(&mut self, field: &Field, value: valuable_crate::Value<'_>) {
+        self.delimit();
+        self.inner.record_value(field, value);
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {

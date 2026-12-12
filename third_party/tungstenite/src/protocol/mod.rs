@@ -665,7 +665,11 @@ impl WebSocketContext {
         let frame = match message {
             Message::Text(data) => prepare_data_frame(data.into(), OpData::Text, Fragment::Final)?,
             Message::Binary(data) => prepare_data_frame(data, OpData::Binary, Fragment::Final)?,
-            Message::Ping(data) => Frame::ping(data),
+            Message::Ping(data) => {
+                let frame = Frame::ping(data);
+                Self::validate_control_frame(&frame)?;
+                frame
+            }
             Message::Pong(data) => {
                 let frame = Frame::pong(data);
                 Self::validate_control_frame(&frame)?;

@@ -116,7 +116,6 @@ impl SessionTask for RegularTask {
                             // still does.
                             let stale = plan.obligations.unresolved.iter()
                                 .filter(|id| plan.stale_validation_ids.contains(*id))
-                                .cloned()
                                 .collect::<Vec<_>>();
                             if !stale.is_empty() {
                                 drop(publication);
@@ -126,8 +125,10 @@ impl SessionTask for RegularTask {
                                 turn_result.reconciled_final_epoch = None;
                                 ctx.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
                                 let assessment = turn_result.completion_assessment.get_or_insert_with(Default::default);
-                                for id in &stale {
-                                    let gap = format!("Declared plan requirement {id} is unresolved: retained native validation no longer matches the current inputs.");
+                                for id in stale {
+                                    let reason = plan.stale_validation_reasons.get(id).copied()
+                                        .unwrap_or("receipt no longer matches the current inputs");
+                                    let gap = format!("Declared plan requirement {id} is unresolved at final publication: retained native validation receipt rejected: {reason}.");
                                     if !assessment.verification_gaps.contains(&gap) {
                                         assessment.verification_gaps.push(gap);
                                     }
@@ -143,7 +144,7 @@ impl SessionTask for RegularTask {
                                 disposition.plan_revision = Some(plan.revision.clone());
                                 disposition.request_state = "incomplete".into();
                                 disposition.terminal_action = "stopped_with_unresolved_obligations".into();
-                                disposition.unmet_obligations = stale;
+                                disposition.unmet_obligations.clone_from(&plan.obligations.unresolved);
                                 crate::session::turn::emit_status_affecting_turn_error(
                                     &sess, &ctx, "stopped_incomplete",
                                     "Work stopped incomplete: retained native validation no longer matches the current inputs at final publication.",

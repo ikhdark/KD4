@@ -139,7 +139,9 @@ def ensure_runtime_package_installed(
     else:
         if same_interpreter:
             importlib.invalidate_caches()
-        installed = _installed_runtime(python_executable, deadline, same_interpreter)
+        installed = _installed_runtime(
+            python_executable, deadline, same_interpreter, post_install=True
+        )
         install_location = str(python_executable)
     if installed is None or _normalized_package_version(installed[0]) != normalized_requested:
         installed_version = installed[0] if installed else None
@@ -238,45 +240,125 @@ def _interpreter_args(python_executable: str | Path, same_interpreter: bool) -> 
 
 
 def _installed_runtime(
-    python_executable: str | Path, deadline: float, same_interpreter: bool
+    python_executable: str | Path, deadline: float, same_interpreter: bool,
+    *, post_install: bool = False,
 ) -> tuple[str, Path] | None:
-    snippet = _SAFE_COMMAND_PATH + (
-        "import importlib.metadata, importlib.util, json\n"
-        "from pathlib import Path\n"
-        "try:\n"
-        f"    dist = importlib.metadata.distribution({PACKAGE_NAME!r})\n"
-        "    spec = importlib.util.find_spec('codex_cli_bin')\n"
-        "    if spec is None or spec.origin is None:\n"
-        "        sys.exit(1)\n"
-        "    origin = Path(spec.origin).absolute()\n"
-        "    if origin.resolve() != Path(dist.locate_file('codex_cli_bin/__init__.py')).resolve():\n"
-        "        sys.exit(1)\n"
-        "    required = ('bin/codex.exe', 'codex-package.json')\n"
-        "    if not all((origin.parent / name).is_file() for name in required):\n"
-        "        sys.exit(1)\n"
-        "    version = dist.version\n"
-        "    if not version:\n"
-        "        sys.exit(1)\n"
-        "    print(json.dumps({'version': version, 'origin': str(origin)}))\n"
-        "except Exception:\n"
-        "    sys.exit(1)\n"
-    )
+    # Absence or incompleteness must be reported explicitly by a successful
+    # child. Let unexpected exceptions retain their tracebacks.
+    snippet = _SAFE_COMMAND_PATH + """
+import importlib.metadata
+import importlib.util
+import json
+import stat
+from pathlib import Path
+
+
+def is_file(path):
+    # Path.is_file() can suppress filesystem errors, depending on Python's
+    # version. An inaccessible payload is not evidence of a missing file.
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def probe(package):
+    try:
+        dist = importlib.metadata.distribution(package)
+    except importlib.metadata.PackageNotFoundError:
+        dist = None
+    spec = importlib.util.find_spec('codex_cli_bin')
+    if dist is None:
+        if spec is None:
+            return {'status': 'missing'}
+        location = spec.origin or spec.submodule_search_locations
+        return {'status': 'wrong_origin', 'detail': (
+            f'codex_cli_bin resolves to {location}, but {package} metadata was not found'
+        )}
+
+    expected = Path(dist.locate_file('codex_cli_bin/__init__.py')).resolve()
+    if spec is not None and spec.origin is not None:
+        origin = Path(spec.origin).absolute()
+        if origin.resolve() != expected:
+            return {'status': 'wrong_origin', 'detail': (
+                f'codex_cli_bin resolves to {origin}; expected {expected}'
+            )}
+        origin_present = is_file(origin)
+    else:
+        if spec is not None:
+            locations = {Path(p).resolve() for p in spec.submodule_search_locations or ()}
+            if locations != {expected.parent}:
+                return {'status': 'wrong_origin', 'detail': (
+                    f'codex_cli_bin resolves to a namespace at {spec.submodule_search_locations}; '
+                    f'expected {expected}'
+                )}
+        if is_file(expected):
+            raise RuntimeError(f'codex_cli_bin cannot be resolved to its initializer at {expected}')
+        origin = expected
+        origin_present = False
+
+    required = (origin.parent / 'bin/codex.exe', origin.parent / 'codex-package.json')
+    missing = [] if origin_present else [str(origin)]
+    missing.extend(str(path) for path in required if not is_file(path))
+    version = dist.version
+    if missing:
+        return {'status': 'incomplete', 'version': version, 'detail': (
+            'incomplete runtime payload: missing regular files ' + ', '.join(missing)
+        )}
+    return {'status': 'installed', 'version': version, 'origin': str(origin)}
+
+
+print(json.dumps(probe(sys.argv[1])))
+"""
+    phase = "after installation" if post_install else "before installation"
+    action = f"probe {PACKAGE_NAME} in {python_executable} {phase}"
     result = _run_bounded(
-        [*_interpreter_args(python_executable, same_interpreter), "-c", snippet],
-        f"verify {PACKAGE_NAME} in {python_executable}",
+        [*_interpreter_args(python_executable, same_interpreter), "-c", snippet, PACKAGE_NAME],
+        action,
         _PROBE_TIMEOUT,
         deadline,
         check=False,
     )
-    if result.returncode != 0:
-        return None
+    _require_command_success(result, action)
+    invalid = f"Invalid runtime probe output when attempting to {action}."
     try:
-        installed = json.loads(result.stdout)
-        return installed["version"], Path(installed["origin"])
-    except (ValueError, TypeError, KeyError) as exc:
-        raise RuntimeSetupError(
-            f"Invalid runtime verification output from {python_executable}."
-        ) from exc
+        report = json.loads(result.stdout)
+    except (ValueError, RecursionError) as exc:
+        raise RuntimeSetupError(invalid) from exc
+    if report == {"status": "missing"}:
+        if post_install:
+            raise RuntimeSetupError(f"Failed to {action}: package distribution is missing.")
+        return None
+    if not isinstance(report, dict):
+        raise RuntimeSetupError(invalid)
+    status = report.get("status")
+    detail = report.get("detail")
+    if status == "wrong_origin" and isinstance(detail, str) and detail:
+        raise RuntimeSetupError(f"Failed to {action}: {detail}.")
+    if status not in ("installed", "incomplete"):
+        raise RuntimeSetupError(f"{invalid} Unrecognized outcome {status!r}.")
+
+    # A malformed metadata version is not evidence of a version mismatch.
+    from packaging.version import InvalidVersion, Version
+
+    version = report.get("version")
+    if not isinstance(version, str):
+        raise RuntimeSetupError(f"Failed to {action}: runtime metadata has no version.")
+    try:
+        Version(_normalized_package_version(version))
+    except InvalidVersion as exc:
+        raise RuntimeSetupError(f"Failed to {action}: invalid installed version {version!r}.") from exc
+    if status == "incomplete":
+        if report.keys() != {"status", "version", "detail"} or not isinstance(detail, str) or not detail:
+            raise RuntimeSetupError(invalid)
+        if post_install:
+            raise RuntimeSetupError(f"Failed to {action}: {detail}.")
+        return None
+
+    origin = report.get("origin")
+    if not isinstance(origin, str) or not Path(origin).is_absolute():
+        raise RuntimeSetupError(f"{invalid} Expected an absolute installed origin.")
+    return version, Path(origin)
 
 
 def _require_current_runtime_origin(expected: Path) -> None:

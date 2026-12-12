@@ -366,7 +366,7 @@ impl fmt::Display for ErrorKind {
                     "Wrong number of path arguments for `Path`. Expected {expected} but got {got}"
                 )?;
 
-                if *expected == 1 {
+                if *expected == 1 && *got > 1 {
                     write!(f, ". Note that multiple parameters must be extracted with a tuple `Path<(_, _)>` or a struct `Path<YourParams>`")?;
                 }
 

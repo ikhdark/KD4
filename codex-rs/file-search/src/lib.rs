@@ -551,14 +551,6 @@ fn build_override_matcher(
     Ok(Some(matcher))
 }
 
-fn get_file_path<'a>(path: &'a Path, root_indices: &HashMap<&Path, usize>) -> Option<(usize, &'a str)> {
-    let (root, root_idx) = path
-        .ancestors()
-        .find_map(|ancestor| root_indices.get_key_value(ancestor))?;
-    Some((*root_idx, path.strip_prefix(root).ok()?.to_str()?))
-}
-
-
 const MAX_IGNORE_FILE_BYTES: usize = 512 * 1024;
 const MAX_IGNORE_SESSION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IGNORE_SESSION_LINES: usize = 100_000;
@@ -633,10 +625,11 @@ fn walker_worker(
 ) {
     let stopped =
         || inner.cancelled.load(Ordering::Relaxed) || inner.shutdown.load(Ordering::Relaxed);
-    let mut root_indices = HashMap::with_capacity(inner.search_directories.len());
-    for (idx, root) in inner.search_directories.iter().enumerate() {
-        root_indices.entry(root.as_path()).or_insert(idx);
-    }
+    let explicit_roots = inner
+        .search_directories
+        .iter()
+        .map(PathBuf::as_path)
+        .collect::<HashSet<_>>();
     let canonical_roots = inner
         .search_directories
         .iter()
@@ -661,7 +654,7 @@ fn walker_worker(
         usage: Mutex::new((0, 0)),
     });
 
-    'roots: for (root, overrides) in walk_roots {
+    'roots: for (root_idx, (root, overrides)) in walk_roots.into_iter().enumerate() {
         if stopped() {
             break;
         }
@@ -731,11 +724,21 @@ fn walker_worker(
                 Ok(entry) => entry,
                 Err(error) => {
                     let path = error.path().unwrap_or(&root);
-                    let cause: &dyn fmt::Display = match error.io_error() {
-                        Some(source) => source,
-                        None => &error,
-                    };
-                    diagnostics().record(Reason::TraversalError, None, Some(path), cause);
+                    let depth = error.depth();
+                    match error.io_error() {
+                        Some(source) => diagnostics().record(
+                            Reason::TraversalError,
+                            None,
+                            Some(path),
+                            format_args!("depth {depth}, {:?}: {source}", source.kind()),
+                        ),
+                        None => diagnostics().record(
+                            Reason::TraversalError,
+                            None,
+                            Some(path),
+                            format_args!("depth {depth}: {error}"),
+                        ),
+                    }
                     if !reserve_walk_slot(&entries_seen, limits.max_entries) {
                         diagnostics().record_limit(Limit::Entries, limits.max_entries, path);
                         break 'roots;
@@ -746,8 +749,7 @@ fn walker_worker(
             let is_dir = entry.file_type().is_dir();
             let depth = entry.depth();
             if depth > 0
-                && (is_vcs_metadata(entry.file_name())
-                    || (is_dir && entry.path() != root && root_indices.contains_key(entry.path())))
+                && (is_vcs_metadata(entry.file_name()) || explicit_roots.contains(entry.path()))
             {
                 if is_dir {
                     walk.skip_current_dir();
@@ -776,7 +778,18 @@ fn walker_worker(
                     continue;
                 }
             }
-            let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+            let Ok(relative) = entry.path().strip_prefix(&root) else {
+                diagnostics().record(
+                    Reason::TraversalError,
+                    None,
+                    Some(entry.path()),
+                    "walk entry is outside its search root",
+                );
+                if is_dir {
+                    walk.skip_current_dir();
+                }
+                continue;
+            };
             let (matched, error) = ignore.matched_with_errors(relative, is_dir);
             if let Some(error) = error {
                 if stopped() {
@@ -818,21 +831,30 @@ fn walker_worker(
                 );
                 continue;
             };
-            if let Some((root_idx, relative_path)) = get_file_path(entry.path(), &root_indices) {
-                injector.push(
-                    IndexedPath {
-                        full_path: Arc::from(full_path),
-                        root_idx,
-                        relative_start: full_path.len() - relative_path.len(),
-                        match_type: if is_dir {
-                            MatchType::Directory
-                        } else {
-                            MatchType::File
-                        },
-                    },
-                    |_, cols| cols[0] = Utf32String::from(&*match_text(relative_path)),
+            // The relative slice and the ignore policy came from this walk's
+            // root. Do not reassign the result to another explicit root.
+            let Some(relative_path) = relative.to_str() else {
+                diagnostics().record(
+                    Reason::UnsupportedPath,
+                    None,
+                    Some(entry.path()),
+                    "relative path cannot be represented as UTF-8",
                 );
-            }
+                continue;
+            };
+            injector.push(
+                IndexedPath {
+                    full_path: Arc::from(full_path),
+                    root_idx,
+                    relative_start: full_path.len() - relative_path.len(),
+                    match_type: if is_dir {
+                        MatchType::Directory
+                    } else {
+                        MatchType::File
+                    },
+                },
+                |_, cols| cols[0] = Utf32String::from(&*match_text(relative_path)),
+            );
         }
     }
     if stopped() {

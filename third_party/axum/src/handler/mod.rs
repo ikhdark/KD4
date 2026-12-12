@@ -278,7 +278,7 @@ where
     }
 }
 
-/// A [`Service`] created from a [`Handler`] by applying a Tower middleware.
+/// A [`Handler`] that applies a Tower middleware. The middleware service is built on each call.
 ///
 /// Created with [`Handler::layer`]. See that method for more details.
 pub struct Layered<L, H, T, S> {

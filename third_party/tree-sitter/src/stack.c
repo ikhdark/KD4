@@ -792,7 +792,7 @@ bool ts_stack_print_dot_graph(Stack *self, const TSLanguage *language, FILE *f) 
 
   array_clear(&self->iterators);
   for (uint32_t i = 0; i < self->heads.size; i++) {
-    StackHead *head = array_get(&self->heads, i);
+    const StackHead *head = array_get(&self->heads, i);
     if (head->status == StackStatusHalted) continue;
 
     fprintf(f, "node_head_%u [shape=none, label=\"\"]\n", i);
@@ -801,10 +801,16 @@ bool ts_stack_print_dot_graph(Stack *self, const TSLanguage *language, FILE *f) 
     if (head->status == StackStatusPaused) {
       fprintf(f, "color=red ");
     }
+    // Match the recovery count without changing its baseline.
+    unsigned node_count = head->node->node_count;
+    unsigned node_count_at_last_error = head->node_count_at_last_error;
+    unsigned node_count_since_error = node_count < node_count_at_last_error
+      ? 0
+      : node_count - node_count_at_last_error;
     fprintf(f,
       "label=%u, fontcolor=blue, weight=10000, labeltooltip=\"node_count: %u\nerror_cost: %u",
       i,
-      ts_stack_node_count_since_error(self, i),
+      node_count_since_error,
       ts_stack_error_cost(self, i)
     );
 

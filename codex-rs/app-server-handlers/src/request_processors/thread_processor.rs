@@ -2436,10 +2436,11 @@ impl ThreadRequestProcessor {
         let mut threads = Vec::with_capacity(stored_threads.len());
 
         for stored_thread in stored_threads {
-            let (thread, _) = thread_from_stored_thread(
+            let (mut thread, _) = thread_from_stored_thread(
                 stored_thread,
                 &self.config.cwd,
             );
+            bound_thread_page_preview(&mut thread);
             threads.push(thread);
         }
         let status_observation = request_phase_observation(diagnostic_operation, "thread_list_status_hydration");
@@ -2551,10 +2552,11 @@ impl ThreadRequestProcessor {
         let mut threads = Vec::with_capacity(search_results.len());
         let mut snippets = Vec::with_capacity(search_results.len());
         for result in search_results {
-            let (thread, _) = thread_from_stored_thread(
+            let (mut thread, _) = thread_from_stored_thread(
                 result.thread,
                 &self.config.cwd,
             );
+            bound_thread_page_preview(&mut thread);
             threads.push(thread);
             snippets.push(result.snippet);
         }
@@ -6177,6 +6179,58 @@ pub(crate) fn thread_from_stored_thread(
         turns: Vec::new(),
     };
     (thread, history)
+}
+
+/// A thread page repeats every thread's whole first message as its preview, so
+/// a page of long prompts is tens of megabytes sent only to show titles. Keep
+/// the start of the message and the start of the text titles come from: whatever
+/// follows the last request marker, or a delegation's input. Reading or resuming
+/// one thread still returns its whole preview.
+fn bound_thread_page_preview(thread: &mut Thread) {
+    const PREVIEW_CHARS: usize = 4096;
+
+    fn excerpt_end(text: &str) -> Option<usize> {
+        text.char_indices().nth(PREVIEW_CHARS).map(|(end, _)| end)
+    }
+
+    if excerpt_end(&thread.preview).is_none() {
+        return;
+    }
+    // A delegation stays a well-formed envelope around its shortened input.
+    let envelope = thread.preview.trim();
+    let (open, message, close) = if envelope.starts_with("<codex_delegation>")
+        && envelope.ends_with("</codex_delegation>")
+        && let Some(start) = envelope.find("<input>").map(|at| at + "<input>".len())
+        && let Some(end) = envelope[start..].find("</input>").map(|at| start + at)
+    {
+        (&envelope[..start], &envelope[start..end], &envelope[end..])
+    } else {
+        ("", thread.preview.as_str(), "")
+    };
+    let request_start = ["## My request for Codex:", "## My request:"]
+        .into_iter()
+        .filter_map(|marker| message.rfind(marker))
+        .max()
+        .unwrap_or_default();
+    let (context, request) = message.split_at(request_start);
+
+    let mut preview = String::from(open);
+    match excerpt_end(context) {
+        Some(end) => {
+            preview.push_str(&context[..end]);
+            preview.push_str("…\n\n");
+        }
+        None => preview.push_str(context),
+    }
+    match excerpt_end(request) {
+        Some(end) => {
+            preview.push_str(&request[..end]);
+            preview.push('…');
+        }
+        None => preview.push_str(request),
+    }
+    preview.push_str(close);
+    thread.preview = preview;
 }
 
 fn summary_from_stored_thread(

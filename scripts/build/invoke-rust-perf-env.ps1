@@ -163,7 +163,7 @@ try {
         $didPushLocation = $true
     }
 
-    Write-Output ("rustPerfEnv: rustcWrapper={0}; cargoIncremental={1}; sccacheBaseDir={2}; cargoTargetDir={3}; windowsMsvcLinker={4}; windowsArm64MsvcLinker={5}; rustcWorkspaceWrapper={6}; compilerWrapperPolicy={7}" -f `
+    [Console]::Error.WriteLine(("rustPerfEnv: rustcWrapper={0}; cargoIncremental={1}; sccacheBaseDir={2}; cargoTargetDir={3}; windowsMsvcLinker={4}; windowsArm64MsvcLinker={5}; rustcWorkspaceWrapper={6}; compilerWrapperPolicy={7}" -f `
             (Format-EnvProofValue -Name "RUSTC_WRAPPER"),
             (Format-EnvProofValue -Name "CARGO_INCREMENTAL"),
             (Format-EnvProofValue -Name "SCCACHE_BASEDIRS"),
@@ -171,7 +171,7 @@ try {
             (Format-EnvProofValue -Name "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"),
             (Format-EnvProofValue -Name "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER"),
             (Format-EnvProofValue -Name "RUSTC_WORKSPACE_WRAPPER"),
-            $compilerWrapperPolicy)
+            $compilerWrapperPolicy))
 
     $global:LASTEXITCODE = $null
     $program = $ProgramArgs[0]

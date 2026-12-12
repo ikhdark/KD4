@@ -638,7 +638,12 @@ impl<'a> Read<'a> for SliceRead<'a> {
                     tri!(ignore_escape(self));
                 }
                 _ => {
-                    return error(self, ErrorCode::ControlCharacterWhileParsingString);
+                    let position = self.peek_position();
+                    return Err(Error::syntax(
+                        ErrorCode::ControlCharacterWhileParsingString,
+                        position.line,
+                        position.column,
+                    ));
                 }
             }
         }

@@ -1376,7 +1376,7 @@ pub fn read_rollout_for_feedback(path: &Path, max_bytes: usize) -> io::Result<Ve
         let mut line = Vec::new();
         let read = reader
             .by_ref()
-            .take(remaining as u64 + 1)
+            .take((remaining as u64).saturating_add(1))
             .read_until(b'\n', &mut line)?;
         if read == 0 {
             return Ok(output);
@@ -1411,6 +1411,7 @@ mod worker {
     use std::fs::FileTimes;
     use std::fs::Permissions;
     use std::io;
+    use std::io::Read;
     use std::io::Write;
     use std::path::Path;
     use std::path::PathBuf;
@@ -1921,10 +1922,10 @@ mod worker {
             .prefix("rollout-compress-")
             .suffix(TEMP_SUFFIX)
             .tempfile_in(temp_dir)?;
-        encode_zstd_to_writer(path, temp_file.as_file_mut())?;
+        let encoded_source_bytes = encode_zstd_to_writer(path, temp_file.as_file_mut())?;
         temp_file.as_file_mut().flush()?;
-        verify_zstd(temp_file.path())?;
-        if !same_file_state(path, &before)? {
+        verify_zstd(temp_file.path(), encoded_source_bytes)?;
+        if encoded_source_bytes != before.len || !same_file_state(path, &before)? {
             return Ok(CompressionMeasurement::new(
                 CompressionOutcome::SkippedChanged,
                 source_bytes,
@@ -2054,19 +2055,28 @@ mod worker {
         }
     }
 
-    fn encode_zstd_to_writer(source: &Path, output: impl Write) -> io::Result<()> {
+    fn encode_zstd_to_writer(source: &Path, output: impl Write) -> io::Result<u64> {
         let mut input = File::open(source)?;
         let mut encoder = zstd::stream::write::Encoder::new(output, COMPRESSION_LEVEL)?;
-        io::copy(&mut input, &mut encoder)?;
+        let source_bytes = io::copy(&mut input, &mut encoder)?;
         encoder.finish()?;
-        Ok(())
+        Ok(source_bytes)
     }
 
-    fn verify_zstd(path: &Path) -> io::Result<()> {
+    fn verify_zstd(path: &Path, expected_bytes: u64) -> io::Result<()> {
         let input = File::open(path)?;
         let mut decoder = zstd::stream::read::Decoder::new(input)?;
+        // A complete frame can still contain only a prefix of the source.
+        // After the exact byte count, probe for true EOF to check the frame
+        // tail (and any following frames) without draining excess output.
         let mut sink = io::sink();
-        io::copy(&mut decoder, &mut sink)?;
+        let decoded = io::copy(&mut decoder.by_ref().take(expected_bytes), &mut sink)?;
+        if decoded != expected_bytes || io::copy(&mut decoder.take(1), &mut sink)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compressed rollout decoded length does not match its source",
+            ));
+        }
         Ok(())
     }
 

@@ -27,7 +27,7 @@ impl Matcher {
                     max_pos = i as u32;
                     max_score = score;
                     // can't get better than this
-                    if bonus >= self.config.bonus_boundary_white {
+                    if bonus >= self.config.max_first_char_bonus() {
                         break;
                     }
                 }
@@ -45,7 +45,7 @@ impl Matcher {
                     max_pos = i as u32;
                     max_score = score;
                     // can't get better than this
-                    if bonus >= self.config.bonus_boundary_white {
+                    if bonus >= self.config.max_first_char_bonus() {
                         break;
                     }
                 }
@@ -88,7 +88,7 @@ impl Matcher {
                 max_pos = i;
                 max_score = score;
                 // can't get better than this
-                if bonus >= self.config.bonus_boundary_white {
+                if bonus >= self.config.max_first_char_bonus() {
                     break;
                 }
             }
@@ -168,7 +168,7 @@ impl Matcher {
                     max_pos = i;
                     max_score = score;
                     // can't get better than this
-                    if bonus >= self.config.bonus_boundary_white {
+                    if bonus >= self.config.max_first_char_bonus() {
                         break;
                     }
                 }
@@ -202,17 +202,17 @@ impl Matcher {
             .unwrap_or(self.config.initial_char_class);
         for (i, &c) in haystack[start..].iter().enumerate() {
             let (c, char_class) = c.char_class_and_normalize(&self.config);
+            let prev_class = std::mem::replace(&mut prev_class, char_class);
             if c != needle {
                 continue;
             }
             let bonus = self.config.bonus_for(prev_class, char_class);
-            prev_class = char_class;
             let score = bonus * BONUS_FIRST_CHAR_MULTIPLIER + SCORE_MATCH;
             if score > max_score {
                 max_pos = i as u32;
                 max_score = score;
                 // can't get better than this
-                if bonus >= self.config.bonus_boundary_white {
+                if bonus >= self.config.max_first_char_bonus() {
                     break;
                 }
             }
@@ -244,11 +244,11 @@ impl Matcher {
         let end = haystack.len() - needle.len();
         for (i, &c) in haystack[start..=end].iter().enumerate() {
             let (c, char_class) = c.char_class_and_normalize(&self.config);
+            let prev_class = std::mem::replace(&mut prev_class, char_class);
             if c != needle[0] {
                 continue;
             }
             let bonus = self.config.bonus_for(prev_class, char_class);
-            prev_class = char_class;
             let score = bonus * BONUS_FIRST_CHAR_MULTIPLIER + SCORE_MATCH;
             if score > max_score
                 && haystack[start + i + 1..start + i + needle.len()]
@@ -259,7 +259,7 @@ impl Matcher {
                 max_pos = i;
                 max_score = score;
                 // can't get better than this
-                if bonus >= self.config.bonus_boundary_white {
+                if bonus >= self.config.max_first_char_bonus() {
                     break;
                 }
             }

@@ -576,8 +576,16 @@ impl AllowHeader {
             (AllowHeader::None, AllowHeader::Bytes(pick)) => AllowHeader::Bytes(pick),
             (AllowHeader::Bytes(pick), AllowHeader::None) => AllowHeader::Bytes(pick),
             (AllowHeader::Bytes(mut a), AllowHeader::Bytes(b)) => {
-                a.extend_from_slice(b",");
-                a.extend_from_slice(&b);
+                for method in b.as_ref().split(|&byte| byte == b',') {
+                    if !a
+                        .as_ref()
+                        .split(|&byte| byte == b',')
+                        .any(|existing| existing == method)
+                    {
+                        a.extend_from_slice(b",");
+                        a.extend_from_slice(method);
+                    }
+                }
                 AllowHeader::Bytes(a)
             }
         }

@@ -2,7 +2,7 @@
 
 import { Codex } from "@openai/codex-sdk";
 
-import { codexPathOverride } from "./helpers.ts";
+import { codexPathOverride, structuredResult } from "./helpers.ts";
 
 const codex = new Codex({ codexPathOverride: codexPathOverride() });
 
@@ -19,4 +19,17 @@ const schema = {
 } as const;
 
 const turn = await thread.run("Summarize repository status", { outputSchema: schema });
-console.log(turn.finalResponse);
+const result = structuredResult(turn);
+if (
+  typeof result !== "object" ||
+  result === null ||
+  Array.isArray(result) ||
+  !("summary" in result) ||
+  typeof result.summary !== "string" ||
+  !("status" in result) ||
+  !schema.properties.status.enum.some((status) => status === result.status) ||
+  Object.keys(result).some((key) => !Object.hasOwn(schema.properties, key))
+) {
+  throw new Error("Structured result does not match the repository status schema.");
+}
+console.log(JSON.stringify(result));

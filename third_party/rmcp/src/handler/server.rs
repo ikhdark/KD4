@@ -92,6 +92,9 @@ pub(crate) fn shape_result_for_protocol_version(
                 None,
             ))
         } else {
+            if let ServerResult::InputRequiredResult(continuation) = &result {
+                continuation.validate_continuation().map_err(invalid_handler_result)?;
+            }
             // 2026-07-28 requires caching hints on cacheable results; older
             // peers keep the legacy shape without them, without
             // `resultType: "complete"` and without non-object tool output

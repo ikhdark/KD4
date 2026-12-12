@@ -144,9 +144,7 @@ impl Builder {
     ///
     /// [default directive]: Self::with_default_directive
     pub fn parse_lossy<S: AsRef<str>>(&self, dirs: S) -> EnvFilter {
-        let directives = dirs
-            .as_ref()
-            .split(',')
+        let directives = directive::split_directives(dirs.as_ref(), directive::DirectiveSyntax::Env)
             .filter(|s| !s.is_empty())
             .filter_map(|s| match Directive::parse(s, self.regex) {
                 Ok(d) => Some(d),
@@ -170,8 +168,7 @@ impl Builder {
         if dirs.is_empty() {
             return Ok(self.from_directives(std::iter::empty()));
         }
-        let directives = dirs
-            .split(',')
+        let directives = directive::split_directives(dirs, directive::DirectiveSyntax::Env)
             .filter(|s| !s.is_empty())
             .map(|s| Directive::parse(s, self.regex))
             .collect::<Result<Vec<_>, _>>()?;

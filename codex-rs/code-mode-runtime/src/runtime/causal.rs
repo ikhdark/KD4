@@ -499,7 +499,7 @@ pub(super) fn bind_graph(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<'_, 
 
 /// Inspect an own descriptor field without reading the target property. This
 /// must only be used on ordinary objects (callers exclude user proxies).
-fn descriptor_field<'s>(
+pub(super) fn descriptor_field<'s>(
     scope: &mut v8::PinScope<'s, '_>, object: v8::Local<'s, v8::Object>,
     key: v8::Local<'s, v8::Name>, field: &str,
 ) -> Option<v8::Local<'s, v8::Value>> {

@@ -131,7 +131,7 @@ def parse_args() -> argparse.Namespace:
             "packing again. Before the journal exists, staging starts over. After reported\n"
             "success, the next run is new. If recovery refuses, keep the journal, tarballs,\n"
             "and hidden files. Package command logs are retained on failure or with\n"
-            "--keep-staging-dirs; otherwise only package summaries are printed."
+            "--keep-staging-dirs; child command output is captured rather than streamed."
         ),
     )
     parser.add_argument(
@@ -545,8 +545,8 @@ def install_native_components(
     vendor_dir.mkdir(parents=True, exist_ok=True)
 
     workflow_id = workflow_id_from_url(workflow_url)
-    print(f"Downloading native artifacts from workflow {workflow_id}...", flush=True)
-    with _gha_group(f"Download native artifacts from workflow {workflow_id}"):
+    print(f"Preparing native artifacts from workflow {workflow_id}...", flush=True)
+    with _gha_group(f"Prepare native artifacts from workflow {workflow_id}"):
         artifacts_dir.mkdir(parents=True, exist_ok=True)
         artifacts = install_from_workflow_artifacts(
             workflow_id,
@@ -644,7 +644,7 @@ def download_artifacts(
 ) -> None:
     total_bytes = sum(artifact.size_in_bytes for artifact in artifacts)
     print(
-        f"Downloading {len(artifacts)} artifacts ({format_bytes(total_bytes)})",
+        f"Selected {len(artifacts)} artifacts ({format_bytes(total_bytes)} total archive size)",
         flush=True,
     )
     if not artifacts:
@@ -898,6 +898,7 @@ def run_command_capture(cmd: list[str], log_path: Path) -> None:
     with log_path.open("x+b") as output:
         output.write((command + "\n").encode("utf-8"))
         output.flush()
+        header_end = output.tell()
         result = run_owned(
             cmd, cwd=REPO_ROOT, stdout=output, stderr=subprocess.STDOUT,
             creationflags=batch_creation_flags(),
@@ -905,11 +906,12 @@ def run_command_capture(cmd: list[str], log_path: Path) -> None:
         if result.returncode == 0:
             return
         size = output.seek(0, os.SEEK_END)
-        output.seek(max(0, size - MAX_FAILURE_LOG_BYTES))
-        tail = output.read(MAX_FAILURE_LOG_BYTES).decode("utf-8", errors="replace")
+        output.seek(max(header_end, size - MAX_FAILURE_LOG_BYTES))
+        tail = output.read(MAX_FAILURE_LOG_BYTES).decode("utf-8", errors="replace").rstrip()
+    detail = f"\n{tail}" if tail else ""
     raise RuntimeError(
         f"Command failed with exit code {result.returncode}: {command}\n"
-        f"Full log: {log_path}\n{tail.rstrip()}"
+        f"Full log: {log_path}{detail}"
     )
 
 
@@ -998,6 +1000,31 @@ def stage_package(
     )
 
 
+def select_sdk_smoke_native_package(packages: Sequence[str]) -> str | None:
+    if "codex-sdk" not in packages or "codex" not in packages:
+        return None
+    try:
+        platform_key = check_output_owned(
+            ["node", "-p", "process.platform + '-' + process.arch"],
+            cwd=REPO_ROOT, text=True, timeout=30,
+        ).strip()
+    except FileNotFoundError as error:
+        raise RuntimeError(
+            "Staging codex and codex-sdk together requires Node.js on PATH for the SDK smoke install."
+        ) from error
+    native_package = next(
+        (
+            name
+            for name, config in codex_platform_packages().items()
+            if config["platform_key"] == platform_key and name in packages
+        ),
+        None,
+    )
+    if native_package is None:
+        raise RuntimeError(f"No staged native package for SDK smoke host {platform_key}")
+    return native_package
+
+
 def stage_packages(
     packages: Sequence[str],
     release_version: str,
@@ -1007,23 +1034,14 @@ def stage_packages(
     keep_staging_dirs: bool,
     max_stage_workers: int | None,
     log_root: Path,
+    *,
+    sdk_native_package: str | None = None,
 ) -> list[StagePackageResult]:
-    native_package = None
-    if "codex-sdk" in packages and "codex" in packages:
-        platform_key = check_output_owned(
-            ["node", "-p", "process.platform + '-' + process.arch"],
-            cwd=REPO_ROOT, text=True, timeout=30,
-        ).strip()
-        native_package = next(
-            (
-                name
-                for name, config in codex_platform_packages().items()
-                if config["platform_key"] == platform_key and name in packages
-            ),
-            None,
-        )
-        if native_package is None:
-            raise RuntimeError(f"No staged native package for SDK smoke host {platform_key}")
+    native_package = (
+        sdk_native_package
+        if sdk_native_package is not None
+        else select_sdk_smoke_native_package(packages)
+    )
     ready = [package for package in packages if not native_package or package != "codex-sdk"]
     worker_count = worker_count_for(len(ready), max_stage_workers)
     if worker_count == 1:
@@ -1615,6 +1633,7 @@ def _main() -> int:
     runner_temp = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())).resolve()
     if runner_temp.is_relative_to(REPO_ROOT.resolve()):
         raise ValueError("RUNNER_TEMP must be outside the repository")
+    sdk_native_package = select_sdk_smoke_native_package(packages)
     native_component_sets = collect_native_component_sets(packages)
     print("Expanded packages: " + ", ".join(packages), flush=True)
     if native_component_sets:
@@ -1703,7 +1722,7 @@ def _main() -> int:
                     )
                     cleanup_artifacts_root = True
                     print(
-                        f"Caching downloaded artifacts in {artifacts_temp_root}",
+                        f"Using temporary native artifact cache {artifacts_temp_root}",
                         flush=True,
                     )
                 else:
@@ -1772,6 +1791,7 @@ def _main() -> int:
             args.keep_staging_dirs,
             args.max_stage_workers,
             log_root,
+            sdk_native_package=sdk_native_package,
         )
 
         if resolved_head_sha:

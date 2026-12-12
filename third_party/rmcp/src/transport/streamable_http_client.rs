@@ -317,15 +317,15 @@ pub(crate) const MAX_RETRY_AFTER_BYTES: usize = 128;
 
 /// Body-free HTTP failure metadata.
 ///
-/// The built-in reqwest client returns this for HTTP 429 and 5xx responses.
-/// HTTP 429 is classified without reading the body. JSON POST 5xx responses
-/// containing a valid JSON-RPC error retain that error instead.
+/// The built-in reqwest client returns this for HTTP 429 and 5xx responses,
+/// and for HTTP 410 on SSE resume, which, like HTTP 429, needs no body read.
+/// JSON POST 5xx responses containing a valid JSON-RPC error retain that error instead.
 /// No response body, request URL, credentials, or other headers are retained.
 #[derive(Debug, Error)]
 #[error("HTTP {status}")]
 #[non_exhaustive]
 pub struct HttpStatusError {
-    /// HTTP status code (429 or 500..=599 for the built-in reqwest client).
+    /// HTTP status code (429, 500..=599, or 410 on SSE resume for reqwest).
     pub status: u16,
     /// First raw `Retry-After` value, if valid UTF-8 and at most 128 bytes.
     ///
@@ -377,6 +377,9 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     HttpStatus(#[from] HttpStatusError),
     #[error("unexpected end of stream")]
     UnexpectedEndOfStream,
+    /// A stream failed to advance its cursor within the resume attempt limit.
+    #[error("SSE resume attempt limit reached without advancing the cursor")]
+    ResumeRetryLimit,
     #[error("unexpected server response: {0}")]
     UnexpectedServerResponse(Cow<'static, str>),
     /// A non-streaming HTTP response exceeded the client's byte limit.
@@ -1118,6 +1121,61 @@ impl<C: StreamableHttpClient> SseStreamReconnect for StreamableHttpClientReconne
     }
 }
 
+const MAX_SSE_RESUME_ATTEMPTS: usize = 3;
+
+/// Limit GETs without changing cursorless reconnects or the caller's delay policy.
+struct BoundedStreamResume<C> {
+    connector: StreamableHttpClientReconnect<C>,
+    resume_attempt: Option<(String, usize)>,
+}
+
+impl<C> BoundedStreamResume<C> {
+    fn new(connector: StreamableHttpClientReconnect<C>) -> Self {
+        Self {
+            connector,
+            resume_attempt: None,
+        }
+    }
+}
+
+impl<C: StreamableHttpClient> SseStreamReconnect for BoundedStreamResume<C> {
+    type Error = StreamableHttpError<C::Error>;
+    type Future = BoxFuture<'static, Result<BoxedSseStream, Self::Error>>;
+
+    fn retry_connection(&mut self, last_event_id: Option<&str>) -> Self::Future {
+        match (last_event_id, &mut self.resume_attempt) {
+            (Some(id), Some((cursor, attempts))) if id == cursor.as_str() => {
+                if *attempts >= MAX_SSE_RESUME_ATTEMPTS {
+                    return Box::pin(async { Err(StreamableHttpError::ResumeRetryLimit) });
+                }
+                *attempts += 1;
+            }
+            (Some(id), _) => self.resume_attempt = Some((id.to_owned(), 1)),
+            (None, _) => self.resume_attempt = None,
+        }
+        self.connector.retry_connection(last_event_id)
+    }
+
+    fn classify_reconnect_error(&self, error: &Self::Error) -> ReconnectErrorDisposition {
+        if self.resume_attempt.as_ref().is_some_and(|(_, attempts)| {
+            *attempts >= MAX_SSE_RESUME_ATTEMPTS
+                || matches!(error, StreamableHttpError::HttpStatus(status)
+                    if status.status == StatusCode::GONE.as_u16())
+        }) {
+            return ReconnectErrorDisposition::Terminate;
+        }
+        self.connector.classify_reconnect_error(error)
+    }
+
+    fn reconnect_retry_after(&self, error: &Self::Error) -> Option<Duration> {
+        self.connector.reconnect_retry_after(error)
+    }
+
+    fn map_fatal_stream_error(&mut self, error: SseError) -> Option<Self::Error> {
+        self.connector.map_fatal_stream_error(error)
+    }
+}
+
 /// Whether a stream-triggered session recovery may run now.
 ///
 /// This is an event-driven throttle, not a scheduler: it only decides whether
@@ -1535,14 +1593,17 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
     fn fail_recovery_posts(
         recovery_posts: &mut VecDeque<WorkerSendRequest<Self>>,
         pending_stream_response_ids: &mut HashSet<RequestId>,
+        tool_header_cache: &mut ToolHeaderCache,
         error: StreamableHttpError<C::Error>,
     ) {
         // The backend error cannot be cloned. Return it to one caller
         // and return the original session-expired error to the others.
         let mut recovery_error = Some(error);
         for send_request in recovery_posts.drain(..) {
-            let pending = Self::client_request_id(&send_request.message)
-                .is_none_or(|id| pending_stream_response_ids.remove(&id));
+            let pending = Self::client_request_id(&send_request.message).is_none_or(|id| {
+                tool_header_cache.remove_page(&id);
+                pending_stream_response_ids.remove(&id)
+            });
             let result = if pending {
                 Err(recovery_error
                     .take()
@@ -1573,14 +1634,14 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
     {
         SseAutoReconnectStream::new_after_event_id(
             stream,
-            StreamableHttpClientReconnect {
+            BoundedStreamResume::new(StreamableHttpClientReconnect {
                 client,
                 session_id,
                 uri,
                 auth_header,
                 custom_headers,
                 max_sse_event_size,
-            },
+            }),
             retry_config,
         )
     }
@@ -1736,14 +1797,14 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
 
         streams.spawn(async move {
             let sse_stream = SseAutoReconnectStream::connect(
-                StreamableHttpClientReconnect {
+                BoundedStreamResume::new(StreamableHttpClientReconnect {
                     client,
                     session_id: Some(session_id),
                     uri,
                     auth_header,
                     custom_headers: protocol_headers,
                     max_sse_event_size,
-                },
+                }),
                 retry_config,
             );
             let result = Self::execute_sse_stream(
@@ -2254,6 +2315,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                             Self::fail_recovery_posts(
                                 &mut recovery_posts,
                                 &mut pending_stream_response_ids,
+                                &mut tool_header_cache,
                                 StreamableHttpError::SessionReconnectRequired,
                             );
                             return Err(WorkerQuitReason::fatal(
@@ -2310,9 +2372,21 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                             *replacement_cleanup = None;
                         }
                         session_cancellation = CancellationToken::new();
+                        // The old stream could have queued a reply during the handshake.
+                        Self::drain_queued_stream_messages(
+                            &mut sse_worker_rx,
+                            &mut context,
+                            &mut pending_stream_response_ids,
+                            &mut request_stream_cancellations,
+                            &mut callbacks,
+                            &mut tool_header_cache,
+                            &negotiated_version,
+                        )
+                        .await?;
                         Self::fail_recovery_posts(
                             &mut recovery_posts,
                             &mut pending_stream_response_ids,
+                            &mut tool_header_cache,
                             error,
                         );
                         if listener_expired {
@@ -2499,6 +2573,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                     if send_cancelled || retry_completed {
                         if retrying_recovery && let Some(id) = &request_id {
                             pending_stream_response_ids.remove(id);
+                            tool_header_cache.remove_page(id);
                         }
                         let _ = send_request.responder.send(Ok(()));
                         continue;
@@ -2592,6 +2667,10 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                     ) {
                         Ok(headers) => headers,
                         Err(error) => {
+                            if retrying_recovery && let Some(id) = &request_id {
+                                pending_stream_response_ids.remove(id);
+                                tool_header_cache.remove_page(id);
+                            }
                             let _ = send_request
                                 .responder
                                 .send(Err(StreamableHttpError::InvalidRequestHeader(error)));
@@ -2645,6 +2724,25 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                         // An ordering barrier runs without other ordinary POSTs.
                         barrier_in_flight = false;
                     }
+                    if request_id.is_some()
+                        && matches!(
+                            &response,
+                            Some(Err(_) | Ok(StreamableHttpPostResponse::Accepted))
+                        )
+                    {
+                        // Resolve any common-stream reply already queued before failing
+                        // this POST or moving it to the recovery queue.
+                        Self::drain_queued_stream_messages(
+                            &mut sse_worker_rx,
+                            &mut context,
+                            &mut pending_stream_response_ids,
+                            &mut request_stream_cancellations,
+                            &mut callbacks,
+                            &mut tool_header_cache,
+                            &negotiated_version,
+                        )
+                        .await?;
+                    }
                     if request_id
                         .as_ref()
                         .is_some_and(|id| !pending_stream_response_ids.contains(id))
@@ -2656,25 +2754,13 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                     let will_retry =
                         matches!(&response, Some(Err(StreamableHttpError::SessionExpired)))
                             && matches!(&reply, PostReply::Replayable(_));
-                    let awaits_stream_response =
-                        matches!(&response, Some(Ok(StreamableHttpPostResponse::Sse(..))))
-                            || (session_id.is_some()
-                                && matches!(
-                                    &response,
-                                    Some(Ok(StreamableHttpPostResponse::Accepted))
-                                ));
-                    if !will_retry
-                        && !awaits_stream_response
-                        && let Some(id) = &request_id
-                    {
+                    let awaits_stream_response = !is_control
+                        && matches!(&response, Some(Ok(StreamableHttpPostResponse::Sse(..))));
+                    if !will_retry && !awaits_stream_response && let Some(id) = &request_id {
                         pending_stream_response_ids.remove(id);
-                    }
-                    if !will_retry
-                        && !awaits_stream_response
-                        && !matches!(&response, Some(Ok(StreamableHttpPostResponse::Json(..))))
-                        && let Some(id) = &request_id
-                    {
-                        tool_header_cache.remove_page(id);
+                        if !matches!(&response, Some(Ok(StreamableHttpPostResponse::Json(..)))) {
+                            tool_header_cache.remove_page(id);
+                        }
                     }
                     let Some(response) = response else {
                         let _ = reply.into_responder().send(Ok(()));
@@ -2691,10 +2777,10 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                     }
                     let responder = match reply {
                         PostReply::Replayable(request) if will_retry => {
-                            if recovery_posts.is_empty() {
-                                recovery_deadline = Some(
-                                    tokio::time::Instant::now() + config.session_recovery_timeout,
-                                );
+                            if !session_cancellation.is_cancelled() {
+                                recovery_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + config.session_recovery_timeout
+                                });
                             }
                             recovery_posts.push_back(request);
                             continue;
@@ -2876,8 +2962,9 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                             let now = tokio::time::Instant::now();
                             last_stream_recovery = Some(now);
                             recovery_requested = true;
-                            if recovery_deadline.is_none() {
-                                recovery_deadline = Some(now + config.session_recovery_timeout);
+                            if !session_cancellation.is_cancelled() {
+                                recovery_deadline
+                                    .get_or_insert(now + config.session_recovery_timeout);
                             }
                         } else if is_listener
                             && !recovery_requested
@@ -3104,6 +3191,9 @@ impl<C: StreamableHttpClient> StreamableHttpClientTransport<C> {
 #[non_exhaustive]
 pub struct StreamableHttpClientTransportConfig {
     pub uri: Arc<str>,
+    /// SSE reconnect delay and retry policy. Resume GETs are additionally
+    /// capped at three attempts without a cursor change; HTTP 410 ends a resume
+    /// immediately. This cap does not apply to GETs without a cursor.
     pub retry_config: Arc<dyn SseRetryPolicy>,
     pub channel_buffer_capacity: usize,
     /// Maximum number of ordinary http POSTs in progress (default: 16).
@@ -3118,7 +3208,7 @@ pub struct StreamableHttpClientTransportConfig {
     /// Maximum time a cancellation or reply POST can run after it starts (default: five seconds).
     /// Time spent waiting in the control queue does not count toward this timeout.
     pub control_request_timeout: Duration,
-    /// Maximum wait for old POSTs to finish before session recovery (default: five seconds).
+    /// Maximum wait for old POSTs to finish from the first recovery trigger (default: five seconds).
     /// The new initialization handshake has a separate timeout of the same length.
     /// An unfinished old POST returns [`StreamableHttpError::SessionRecoveryTimeout`]
     /// and is not retried because the server may have processed it.

@@ -1,0 +1,206 @@
+[
+  {
+    "path": "src/diagnostics/mod.rs",
+    "sha256": "ed9fe81ee44c7c1197589185fe1be0b0aedc052ef43af90f12ede298febac670",
+    "edits": [
+      {
+        "old": "    pub fn rust_version(&self) -> Option<&RustVersion> {",
+        "new": "    /// Inspect declarations, not effective package settings: normalization\n    /// replaces an inheriting package's lint table with the workspace table.\n    fn declared_cargo_lints(&self) -> Option<&TomlToolLints> {\n        let lints = match self {\n            ManifestFor::Package(pkg) => &pkg.manifest().original_toml()?.lints.as_ref()?.lints,\n            ManifestFor::Workspace { maybe_pkg, .. } => {\n                maybe_pkg.original_toml()?.workspace.as_ref()?.lints.as_ref()?\n            }\n        };\n        lints.get(\"cargo\")\n    }\n\n    fn cargo_lint_span(&self, lint_name: &str) -> Option<TomlSpan> {\n        let path = match self {\n            ManifestFor::Package(_) => &[\"lints\", \"cargo\", lint_name][..],\n            ManifestFor::Workspace { .. } => &[\"workspace\", \"lints\", \"cargo\", lint_name][..],\n        };\n        get_key_value_span(self.document()?, path)\n    }\n\n    pub fn rust_version(&self) -> Option<&RustVersion> {"
+      },
+      {
+        "old": "            error_count: 0,\n            global: self,",
+        "new": "            error_count: 0,\n            feature_case_conflict_reported: false,\n            global: self,"
+      },
+      {
+        "old": "    error_count: usize,\n    global: &'g mut GlobalDiagnosticStats,",
+        "new": "    error_count: usize,\n    feature_case_conflict_reported: bool,\n    global: &'g mut GlobalDiagnosticStats,"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/unknown_lints.rs",
+    "sha256": "ad4f4dde6055aab18c9bf71d58d07896d135510ab56229c448c730c5b95c25ca",
+    "edits": [
+      {
+        "old": "use crate::diagnostics::get_key_value_span;\n",
+        "new": ""
+      },
+      {
+        "old": "use crate::workspace::MaybePackage;\n",
+        "new": ""
+      },
+      {
+        "old": "    let normalized_toml = match &manifest {\n        ManifestFor::Package(pkg) => pkg.manifest().normalized_toml(),\n        ManifestFor::Workspace {\n            maybe_pkg: MaybePackage::Virtual(vm),\n            ..\n        } => vm.normalized_toml(),\n        ManifestFor::Workspace {\n            maybe_pkg: MaybePackage::Package(_),\n            ..\n        } => {\n            // For real manifests, lint as a package, rather than a workspace\n            return Ok(());\n        }\n    };\n\n    let ws_lints = normalized_toml\n        .workspace\n        .as_ref()\n        .and_then(|ws| ws.lints.as_ref())\n        .and_then(|lints| lints.get(\"cargo\"));\n    let pkg_lints = normalized_toml\n        .lints\n        .as_ref()\n        .map(|lints| &lints.lints)\n        .and_then(|lints| lints.get(\"cargo\"));\n\n    if let Some(cargo_lints) = ws_lints {\n        lint_manifest_inner(\n            ws,\n            &manifest,\n            manifest_path,\n            &level,\n            cargo_lints,\n            pkg_stats,\n            gctx,\n        )?;\n    }\n    if let Some(cargo_lints) = pkg_lints {\n        lint_manifest_inner(\n            ws,\n            &manifest,\n            manifest_path,\n            &level,\n            cargo_lints,\n            pkg_stats,\n            gctx,\n        )?;\n    }\n\n    Ok(())\n}\n",
+        "new": "    if let Some(cargo_lints) = manifest.declared_cargo_lints() {\n        lint_manifest_inner(ws, &manifest, manifest_path, &level, cargo_lints, pkg_stats, gctx)?;\n    }\n\n    Ok(())\n}\n"
+      },
+      {
+        "old": "        let key_path = match manifest {\n            ManifestFor::Package(_) => &[\"lints\", \"cargo\", lint_name][..],\n            ManifestFor::Workspace { .. } => &[\"workspace\", \"lints\", \"cargo\", lint_name][..],\n        };\n\n",
+        "new": ""
+      },
+      {
+        "old": "        if let Some(document) = manifest.document()\n            && let Some(contents) = manifest.contents()\n        {\n            let Some(span) = get_key_value_span(document, key_path) else {\n                // This lint is handled by either package or workspace lint.\n                return Ok(());\n            };\n",
+        "new": "        if let Some(contents) = manifest.contents()\n            && let Some(span) = manifest.cargo_lint_span(lint_name)\n        {\n"
+      },
+      {
+        "old": "            emitted_source = Some(LINT.emitted_source(*lint_level, *source));",
+        "new": "            emitted_source = Some(\n                if source.is_user_specified() && matches!(manifest, ManifestFor::Workspace { .. }) {\n                    format!(\"`cargo::{}` is set to `{lint_level}` in `[workspace.lints]`\", LINT.name)\n                } else {\n                    LINT.emitted_source(*lint_level, *source)\n                },\n            );"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/missing_lints_features.rs",
+    "sha256": "0eb793aad42358d03e4dd4fb80303a50dcd5d1eea420e57a57ba7e99f3a04a1a",
+    "edits": [
+      {
+        "old": "use cargo_util_terminal::report::Level;\n",
+        "new": "use cargo_util_terminal::report::Level;\nuse cargo_util_terminal::report::Origin;\n"
+      },
+      {
+        "old": "use crate::diagnostics::get_key_value_span;\n",
+        "new": ""
+      },
+      {
+        "old": "use crate::workspace::MaybePackage;\n",
+        "new": ""
+      },
+      {
+        "old": "    let normalized_toml = match &manifest {\n        ManifestFor::Package(pkg) => pkg.manifest().normalized_toml(),\n        ManifestFor::Workspace {\n            maybe_pkg: MaybePackage::Virtual(vm),\n            ..\n        } => vm.normalized_toml(),\n        ManifestFor::Workspace {\n            maybe_pkg: MaybePackage::Package(_),\n            ..\n        } => {\n            // For real manifests, lint as a package, rather than a workspace\n            return Ok(());\n        }\n    };\n\n    let ws_lints = normalized_toml\n        .workspace\n        .as_ref()\n        .and_then(|ws| ws.lints.as_ref())\n        .and_then(|lints| lints.get(\"cargo\"));\n    let pkg_lints = normalized_toml\n        .lints\n        .as_ref()\n        .map(|lints| &lints.lints)\n        .and_then(|lints| lints.get(\"cargo\"));\n\n    if let Some(cargo_lints) = ws_lints {\n        diagnose_manifest_inner(ws, &manifest, manifest_path, cargo_lints, pkg_stats, gctx)?;\n    }\n    if let Some(cargo_lints) = pkg_lints {\n        diagnose_manifest_inner(ws, &manifest, manifest_path, cargo_lints, pkg_stats, gctx)?;\n    }\n\n    Ok(())\n}\n",
+        "new": "    if let Some(cargo_lints) = manifest.declared_cargo_lints() {\n        diagnose_manifest_inner(ws, &manifest, manifest_path, cargo_lints, pkg_stats, gctx)?;\n    }\n\n    Ok(())\n}\n"
+      },
+      {
+        "old": "    if let Some(document) = manifest.document()\n        && let Some(contents) = manifest.contents()\n    {\n        let key_path = match manifest {\n            ManifestFor::Package(_) => &[\"lints\", \"cargo\", lint_name][..],\n            ManifestFor::Workspace { .. } => &[\"workspace\", \"lints\", \"cargo\", lint_name][..],\n        };\n        let Some(span) = get_key_value_span(document, key_path) else {\n            // This lint is handled by either package or workspace lint.\n            return Ok(());\n        };\n\n",
+        "new": "    if let Some(contents) = manifest.contents()\n        && let Some(span) = manifest.cargo_lint_span(lint_name)\n    {\n"
+      },
+      {
+        "old": "        ))\n    }\n",
+        "new": "        ));\n    } else {\n        error = error.element(Origin::path(manifest_path));\n    }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/blanket_hint_mostly_unused.rs",
+    "sha256": "b33d53ca4ee2ff75a792a36d712220f3c9efba2f5c0c867ab7b46de4b43784ed",
+    "edits": [
+      {
+        "old": "use cargo_util_terminal::report::Patch;\n",
+        "new": ""
+      },
+      {
+        "old": "        if *show_per_pkg_suggestion {\n            let help_group = Group::with_title(Level::HELP.secondary_title(help_txt));\n\n            report.push(\n                if let Some(contents) = maybe_pkg.contents()\n                    && let Some(document) = maybe_pkg.document()\n                    && let Some(table_span) = get_key_value_span(document, &path[..path.len() - 1])\n                {\n                    help_group.element(Snippet::source(contents).path(&manifest_path).patch(\n                        Patch::new(\n                            table_span.key.end..table_span.key.end,\n                            \".package.<pkg_name>\",\n                        ),\n                    ))\n                } else {\n                    help_group.element(Origin::path(&manifest_path))\n                },\n            );\n",
+        "new": "        if *show_per_pkg_suggestion {\n            let profile = path[1];\n            report.push(\n                Group::with_title(Level::HELP.secondary_title(help_txt)).element(\n                    Level::NOTE.message(format!(\n                        \"move only `hint-mostly-unused` to a package override for profile `{profile}`; \\\n                         use the existing override if the package already has one\"\n                    )),\n                ),\n            );\n"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/text_direction_codepoint_in_literal.rs",
+    "sha256": "5804e07baab760f72f5143305b9817e243e11351836b86d87d3cb275d22263b1",
+    "edits": [
+      {
+        "old": "const UNICODE_BIDI_CODEPOINTS: &[(char, &str, &str)] = &[\n    ('\\u{202A}', r\"\\u{202A}\", \"LEFT-TO-RIGHT EMBEDDING\"),\n    ('\\u{202B}', r\"\\u{202B}\", \"RIGHT-TO-LEFT EMBEDDING\"),\n    ('\\u{202C}', r\"\\u{202C}\", \"POP DIRECTIONAL FORMATTING\"),\n    ('\\u{202D}', r\"\\u{202D}\", \"LEFT-TO-RIGHT OVERRIDE\"),\n    ('\\u{202E}', r\"\\u{202E}\", \"RIGHT-TO-LEFT OVERRIDE\"),\n    ('\\u{2066}', r\"\\u{2066}\", \"LEFT-TO-RIGHT ISOLATE\"),\n    ('\\u{2067}', r\"\\u{2067}\", \"RIGHT-TO-LEFT ISOLATE\"),\n    ('\\u{2068}', r\"\\u{2068}\", \"FIRST STRONG ISOLATE\"),\n    ('\\u{2069}', r\"\\u{2069}\", \"POP DIRECTIONAL ISOLATE\"),\n];\n",
+        "new": "const UNICODE_BIDI_CODEPOINTS: &[(char, &str, &str)] = &[\n    ('\\u{202A}', r\"\\u202A\", \"LEFT-TO-RIGHT EMBEDDING\"),\n    ('\\u{202B}', r\"\\u202B\", \"RIGHT-TO-LEFT EMBEDDING\"),\n    ('\\u{202C}', r\"\\u202C\", \"POP DIRECTIONAL FORMATTING\"),\n    ('\\u{202D}', r\"\\u202D\", \"LEFT-TO-RIGHT OVERRIDE\"),\n    ('\\u{202E}', r\"\\u202E\", \"RIGHT-TO-LEFT OVERRIDE\"),\n    ('\\u{2066}', r\"\\u2066\", \"LEFT-TO-RIGHT ISOLATE\"),\n    ('\\u{2067}', r\"\\u2067\", \"RIGHT-TO-LEFT ISOLATE\"),\n    ('\\u{2068}', r\"\\u2068\", \"FIRST STRONG ISOLATE\"),\n    ('\\u{2069}', r\"\\u2069\", \"POP DIRECTIONAL ISOLATE\"),\n];\n"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/non_snake_case_packages.rs",
+    "sha256": "a9b486327e0d79e008dbc150ed263af656701728b184e43757a2601193a2a15a",
+    "edits": [
+      {
+        "old": "### Example\n\n```toml\n[package]\nname = \"foo_bar\"\n```\n\nShould be written as:\n\n```toml\n[package]\nname = \"foo-bar\"\n```\n",
+        "new": "### Example\n\n```toml\n[package]\nname = \"foo-bar\"\n```\n\nShould be written as:\n\n```toml\n[package]\nname = \"foo_bar\"\n```\n"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/mod.rs",
+    "sha256": "1436791a00a5c1ac6a74289e4a5de5e37351d6aa94c9b046223fa8089fb92f4e",
+    "edits": [
+      {
+        "old": "fn find_lint_or_group<'a>(",
+        "new": "fn feature_name_replacement(\n    features: &crate::workspace::FeatureMap,\n    name: &str,\n) -> Result<String, &'static str> {\n    use cargo_util_schemas::manifest::FeatureName;\n    use toml_writer::ToTomlKey as _;\n\n    if features.contains_key(name) {\n        return Err(\"a feature with that name already exists\");\n    }\n    if FeatureName::new(name).is_err() {\n        return Err(\"the converted name is not a valid feature name\");\n    }\n    if name\n        .bytes()\n        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))\n    {\n        Ok(name.to_owned())\n    } else {\n        Ok(toml_writer::TomlKeyBuilder::new(name)\n            .as_basic()\n            .to_toml_key())\n    }\n}\n\nfn find_lint_or_group<'a>("
+      },
+      {
+        "old": "fn feature_name_replacement(",
+        "new": "fn feature_case_lint_enabled(\n    pkg: &crate::workspace::Package,\n    gctx: &crate::GlobalContext,\n    lint: &super::Lint,\n) -> bool {\n    let Some(cargo_lints) = pkg\n        .manifest()\n        .normalized_toml()\n        .lints\n        .as_ref()\n        .and_then(|lints| lints.lints.get(\"cargo\"))\n    else {\n        // Both case rules belong to the allow-by-default restriction group.\n        return false;\n    };\n    lint.level(\n        cargo_lints,\n        pkg.rust_version(),\n        pkg.manifest().unstable_features(),\n        gctx,\n    ).level != LintLevel::Allow\n}\n\nfn feature_name_replacement("
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/non_snake_case_features.rs",
+    "sha256": "49176f392c191f4022156bf37152b2138b564a5e324939972a7a5f855b191d41",
+    "edits": [
+      {
+        "old": "    for original_name in pkg.summary().features().keys() {",
+        "new": "    let features = pkg.summary().features();\n    for original_name in features.keys() {"
+      },
+      {
+        "old": "        if let Some(document) = document\n            && let Some(contents) = contents\n            && let Some(span) = get_key_value_span(document, &[\"features\", original_name])\n        {\n            let mut help = Group::with_title(Level::HELP.secondary_title(format!(\n                \"to change the feature name to `{snake_case}`, convert the `features` key\"\n            )));\n            help = help.element(\n                Snippet::source(contents)\n                    .path(manifest_path)\n                    .patch(Patch::new(span.key, snake_case.as_str())),\n            );\n            report.push(help);\n        }\n",
+        "new": "        match super::feature_name_replacement(features, &snake_case) {\n            Err(reason) => report.push(Group::with_title(Level::HELP.secondary_title(format!(\n                \"cannot suggest renaming the feature to `{snake_case}`: {reason}\"\n            )))),\n            Ok(replacement) => {\n                if let Some(document) = document\n                    && let Some(contents) = contents\n                    && let Some(span) = get_key_value_span(document, &[\"features\", original_name])\n                {\n                    let help = Group::with_title(Level::HELP.secondary_title(format!(\n                        \"to change the feature name to `{snake_case}`, convert the `features` key and update any references\"\n                    )))\n                    .element(\n                        Snippet::source(contents)\n                            .path(manifest_path)\n                            .patch(Patch::new(span.key, replacement)),\n                    );\n                    report.push(help);\n                }\n            }\n        }\n"
+      },
+      {
+        "old": "        match super::feature_name_replacement(features, &snake_case) {\n",
+        "new": "        let conflicting_case = heck::ToKebabCase::to_kebab_case(snake_case.as_str()) != snake_case\n            && super::feature_case_lint_enabled(pkg, gctx, super::non_kebab_case_features::LINT);\n        if conflicting_case\n            && (lint_level.force()\n                || gctx.shell().verbosity() != cargo_util_terminal::Verbosity::Quiet)\n            && !std::mem::replace(&mut pkg_stats.feature_case_conflict_reported, true)\n        {\n            report.push(Group::with_title(Level::HELP.secondary_title(\n                \"both feature naming lints are enabled; choose one naming policy or a feature name that satisfies both\",\n            )));\n        }\n        match super::feature_name_replacement(features, &snake_case) {\n"
+      },
+      {
+        "old": "            Ok(replacement) => {\n",
+        "new": "            Ok(_) if conflicting_case => {}\n            Ok(replacement) => {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/non_kebab_case_features.rs",
+    "sha256": "d058af9823c62fe2fdf84ca85672b84661b43cca084809775995f60000745143",
+    "edits": [
+      {
+        "old": "    for original_name in pkg.summary().features().keys() {",
+        "new": "    let features = pkg.summary().features();\n    for original_name in features.keys() {"
+      },
+      {
+        "old": "        if let Some(document) = document\n            && let Some(contents) = contents\n            && let Some(span) = get_key_value_span(document, &[\"features\", original_name])\n        {\n            let mut help = Group::with_title(Level::HELP.secondary_title(format!(\n                \"to change the feature name to `{kebab_case}`, convert the `features` key\"\n            )));\n            help = help.element(\n                Snippet::source(contents)\n                    .path(manifest_path)\n                    .patch(Patch::new(span.key, kebab_case.as_str())),\n            );\n            report.push(help);\n        }\n",
+        "new": "        match super::feature_name_replacement(features, &kebab_case) {\n            Err(reason) => report.push(Group::with_title(Level::HELP.secondary_title(format!(\n                \"cannot suggest renaming the feature to `{kebab_case}`: {reason}\"\n            )))),\n            Ok(replacement) => {\n                if let Some(document) = document\n                    && let Some(contents) = contents\n                    && let Some(span) = get_key_value_span(document, &[\"features\", original_name])\n                {\n                    let help = Group::with_title(Level::HELP.secondary_title(format!(\n                        \"to change the feature name to `{kebab_case}`, convert the `features` key and update any references\"\n                    )))\n                    .element(\n                        Snippet::source(contents)\n                            .path(manifest_path)\n                            .patch(Patch::new(span.key, replacement)),\n                    );\n                    report.push(help);\n                }\n            }\n        }\n"
+      },
+      {
+        "old": "        match super::feature_name_replacement(features, &kebab_case) {\n",
+        "new": "        let conflicting_case = heck::ToSnakeCase::to_snake_case(kebab_case.as_str()) != kebab_case\n            && super::feature_case_lint_enabled(pkg, gctx, super::non_snake_case_features::LINT);\n        if conflicting_case\n            && (lint_level.force()\n                || gctx.shell().verbosity() != cargo_util_terminal::Verbosity::Quiet)\n            && !std::mem::replace(&mut pkg_stats.feature_case_conflict_reported, true)\n        {\n            report.push(Group::with_title(Level::HELP.secondary_title(\n                \"both feature naming lints are enabled; choose one naming policy or a feature name that satisfies both\",\n            )));\n        }\n        match super::feature_name_replacement(features, &kebab_case) {\n"
+      },
+      {
+        "old": "            Ok(replacement) => {\n",
+        "new": "            Ok(_) if conflicting_case => {}\n            Ok(replacement) => {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/non_kebab_case_bins.rs",
+    "sha256": "6b1ab6b340c38400644e443a28a1532888a5e7d556fabe25f473d78f3acf0db9",
+    "edits": [
+      {
+        "old": "    for (i, bin) in manifest.normalized_toml().bin.iter().flatten().enumerate() {",
+        "new": "    let mut first_report = true;\n    for bin in manifest.normalized_toml().bin.iter().flatten() {"
+      },
+      {
+        "old": "        let emitted_source = LINT.emitted_source(lint_level, source);\n\n        let mut primary_source",
+        "new": "\n        let mut primary_source"
+      },
+      {
+        "old": "        if i == 0 {\n            primary_group = primary_group.element(Level::NOTE.message(emitted_source));\n        }",
+        "new": "        if first_report {\n            first_report = false;\n            primary_group = primary_group.element(Level::NOTE.message(LINT.emitted_source(\n                lint_level, source,\n            )));\n        }"
+      },
+      {
+        "old": "        if let Some((i, _target)) = manifest",
+        "new": "        if let Some((i, target)) = manifest"
+      },
+      {
+        "old": "            if let Some(document) = document\n                && let Some(contents) = contents\n                && let Some(span) = get_key_value_span(\n                    document,\n                    &[\"bin\".as_index(), i.as_index(), \"name\".as_index()],\n                )",
+        "new": "            if target.path.is_none() {\n                // A name-only edit changes how Cargo discovers the source file.\n                help = help.element(Level::NOTE.message(\n                    \"set `bin.path` to the current source file before changing its name\",\n                ));\n            } else if let Some(document) = document\n                && let Some(contents) = contents\n                && let Some(span) = get_key_value_span(\n                    document,\n                    &[\"bin\".as_index(), i.as_index(), \"name\".as_index()],\n                )"
+      },
+      {
+        "old": "            let (name_path, name_kind) = match directory {\n                Some(directory) => (directory, \"directory name\"),\n                None => (path, \"file stem\"),\n            };\n            let display_path = path.as_os_str().to_string_lossy();\n            let name_path_display = name_path.as_os_str().to_string_lossy();\n            let end = name_path_display.len()\n                - if directory.is_none() && name_path_display.ends_with(\".rs\") {\n                    3\n                } else {\n                    0\n                };\n            let start = name_path\n                .parent()\n                .map(|p| {\n                    let p = p.as_os_str().to_string_lossy();\n                    // Account for trailing slash that was removed\n                    p.len() + if p.is_empty() { 0 } else { 1 }\n                })\n                .unwrap_or(0);\n            let help = Level::HELP\n                .secondary_title(format!(\n                    \"to change the binary name to `{kebab_case}`, convert the {name_kind}\"\n                ))\n                .element(Snippet::source(display_path).patch(Patch::new(start..end, kebab_case)));\n            report.push(help);",
+        "new": "            let file = path.parent() == Some(Path::new(\"src/bin\"))\n                && path.file_stem() == Some(std::ffi::OsStr::new(original_name))\n                && path.extension() == Some(std::ffi::OsStr::new(\"rs\"));\n            if let Some((name_path, name_kind)) = directory\n                .map(|dir| (dir, \"directory name\"))\n                .or_else(|| file.then_some((path, \"file stem\")))\n            {\n                let display_path = path.as_os_str().to_string_lossy();\n                let end = name_path.as_os_str().to_string_lossy().len() - if file { 3 } else { 0 };\n                let start = end - original_name.len();\n                let help = Level::HELP\n                    .secondary_title(format!(\n                        \"to change the binary name to `{kebab_case}`, convert the {name_kind}\"\n                    ))\n                    .element(Snippet::source(display_path).patch(Patch::new(start..end, kebab_case)));\n                report.push(help);\n            } else {\n                let manifest_path = pkg.manifest_path();\n                let setting = if crate::workspace::parser::is_embedded(&manifest_path) {\n                    \"`package.name`\"\n                } else {\n                    \"`bin.name` together with `bin.path`\"\n                };\n                report.push(Group::with_title(Level::HELP.secondary_title(format!(\n                    \"to change the binary name to `{kebab_case}`, specify {setting}\"\n                ))));\n            }"
+      },
+      {
+        "old": "        if let Some((i, target)) = manifest\n",
+        "new": "        if manifest\n            .normalized_toml()\n            .bin\n            .iter()\n            .flatten()\n            .any(|other| other.name.as_deref() == Some(kebab_case.as_str()))\n        {\n            report.push(Group::with_title(Level::HELP.secondary_title(format!(\n                \"cannot suggest renaming the binary to `{kebab_case}`: a binary with that name already exists\"\n            ))));\n        } else if let Some((i, target)) = manifest\n"
+      }
+    ]
+  }
+]

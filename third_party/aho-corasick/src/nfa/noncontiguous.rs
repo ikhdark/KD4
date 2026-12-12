@@ -83,20 +83,18 @@ pub struct NFA {
     /// A set of states. Each state defines its own transitions, a fail
     /// transition and a set of indices corresponding to matches.
     ///
-    /// The first state is always the fail state, which is used only as a
-    /// sentinel. Namely, in the final NFA, no transition into the fail state
-    /// exists. (Well, they do, but they aren't followed. Instead, the state's
-    /// failure transition is followed.)
+    /// The first state (index 0) is always the dead state. It instructs a
+    /// search to stop in order to report the correct match, if any. Anchored
+    /// and leftmost searches can enter it, but unanchored standard searches
+    /// do not.
     ///
-    /// The second state (index 1) is always the dead state. Dead states are
-    /// in every automaton, but only used when leftmost-{first,longest} match
-    /// semantics are enabled. Specifically, they instruct search to stop
-    /// at specific points in order to report the correct match location. In
-    /// the standard Aho-Corasick construction, there are no transitions to
-    /// the dead state.
+    /// The second state (index 1) is always the fail state, which is used
+    /// only as a sentinel. A transition to it indicates a missing byte
+    /// transition: unanchored searches follow the current state's failure
+    /// transition instead, while anchored searches enter the dead state.
     ///
-    /// The third state (index 2) is generally intended to be the starting or
-    /// "root" state.
+    /// The unanchored and anchored start states are initially at indices 2
+    /// and 3, respectively. They may move when states are shuffled.
     states: Vec<State>,
     /// Transitions stored in a sparse representation via a linked list.
     ///
@@ -425,8 +423,7 @@ impl NFA {
         Ok(())
     }
 
-    /// This sets every possible transition (all 255 of them) for the given
-    /// state to the name `next` value.
+    /// This sets all 256 byte transitions for the given state to `next`.
     ///
     /// This is useful for efficiently initializing start/dead states.
     ///
@@ -1124,7 +1121,7 @@ impl<'a> Compiler<'a> {
         // represent a valid pointer to dense transitions. This permits
         // dense==0 to be a sentinel indicating "no dense transitions."
         self.nfa.dense.push(NFA::DEAD);
-        // the dead state, only used for leftmost and fixed to id==0
+        // The dead sentinel is fixed at ID 0.
         self.nfa.alloc_state(0)?;
         // the fail state, which is never entered and fixed to id==1
         self.nfa.alloc_state(0)?;

@@ -597,7 +597,7 @@ impl Language {
     }
 
     /// Get a list of all subtype symbols for a given supertype symbol.
-    #[doc(alias = "ts_language_supertype_map")]
+    #[doc(alias = "ts_language_subtypes")]
     #[must_use]
     pub fn subtypes_for_supertype(&self, supertype: u16) -> &[u16] {
         unsafe {
@@ -1101,10 +1101,10 @@ impl Parser {
     /// resets the parser.
     ///
     /// # Arguments:
-    /// * `callback` A function that takes a code point offset and position and returns a slice of
-    ///   UTF16-encoded text starting at that byte offset and position. The slices can be of any
-    ///   length. If the given position is at the end of the text, the callback should return an
-    ///   empty slice.
+    /// * `callback` A function that takes an offset and position and returns a slice of
+    ///   UTF-16 text starting there. The offset and column are measured in UTF-16 code units,
+    ///   and the row is a line index. The slices can be of any length. At the end of the text,
+    ///   return an empty slice.
     /// * `old_tree` A previous syntax tree parsed from the same document. If the text of the
     ///   document has changed since `old_tree` was created, then you must edit `old_tree` to match
     ///   the new text using [`Tree::edit`].
@@ -1234,10 +1234,10 @@ impl Parser {
     /// resets the parser.
     ///
     /// # Arguments:
-    /// * `callback` A function that takes a code point offset and position and returns a slice of
-    ///   UTF16-encoded text starting at that byte offset and position. The slices can be of any
-    ///   length. If the given position is at the end of the text, the callback should return an
-    ///   empty slice.
+    /// * `callback` A function that takes an offset and position and returns a slice of
+    ///   UTF-16 text starting there. The offset and column are measured in UTF-16 code units,
+    ///   and the row is a line index. The slices can be of any length. At the end of the text,
+    ///   return an empty slice.
     /// * `old_tree` A previous syntax tree parsed from the same document. If the text of the
     ///   document has changed since `old_tree` was created, then you must edit `old_tree` to match
     ///   the new text using [`Tree::edit`].
@@ -2142,7 +2142,7 @@ impl<'tree> Node<'tree> {
     }
 
     /// Get this node's first named child that contains or starts after the given byte offset.
-    #[doc(alias = "ts_node_first_named_child_for_point")]
+    #[doc(alias = "ts_node_first_named_child_for_byte")]
     #[must_use]
     pub fn first_named_child_for_byte(&self, byte: usize) -> Option<Self> {
         let byte = u32::try_from(byte).ok()?;
@@ -2808,7 +2808,7 @@ impl Query {
                             return Err(predicate_error(
                                 row,
                                 format!(
-                                    "Wrong number of arguments to #eq? predicate. Expected 2, got {}.",
+                                    "Wrong number of arguments to #{operator_name} predicate. Expected 2, got {}.",
                                     p.len() - 1
                                 ),
                             ));
@@ -2817,7 +2817,7 @@ impl Query {
                             return Err(predicate_error(
                                 row,
                                 format!(
-                                    "First argument to #eq? predicate must be a capture name. Got literal \"{}\".",
+                                    "First argument to #{operator_name} predicate must be a capture name. Got literal \"{}\".",
                                     query_error_name(string_values[p[1].value_id as usize]),
                                 ),
                             ));
@@ -2851,7 +2851,7 @@ impl Query {
                             return Err(predicate_error(
                                 row,
                                 format!(
-                                    "Wrong number of arguments to #match? predicate. Expected 2, got {}.",
+                                    "Wrong number of arguments to #{operator_name} predicate. Expected 2, got {}.",
                                     p.len() - 1
                                 ),
                             ));
@@ -2860,7 +2860,7 @@ impl Query {
                             return Err(predicate_error(
                                 row,
                                 format!(
-                                    "First argument to #match? predicate must be a capture name. Got literal \"{}\".",
+                                    "First argument to #{operator_name} predicate must be a capture name. Got literal \"{}\".",
                                     query_error_name(string_values[p[1].value_id as usize]),
                                 ),
                             ));
@@ -2869,7 +2869,7 @@ impl Query {
                             return Err(predicate_error(
                                 row,
                                 format!(
-                                    "Second argument to #match? predicate must be a literal. Got capture @{}.",
+                                    "Second argument to #{operator_name} predicate must be a literal. Got capture @{}.",
                                     query_error_name(capture_names[p[2].value_id as usize]),
                                 ),
                             ));
@@ -2920,7 +2920,7 @@ impl Query {
                             return Err(predicate_error(
                                 row,
                                 format!(
-                                    "Wrong number of arguments to #any-of? predicate. Expected at least 1, got {}.",
+                                    "Wrong number of arguments to #{operator_name} predicate. Expected at least 1, got {}.",
                                     p.len() - 1
                                 ),
                             ));
@@ -2929,7 +2929,7 @@ impl Query {
                             return Err(predicate_error(
                                 row,
                                 format!(
-                                    "First argument to #any-of? predicate must be a capture name. Got literal \"{}\".",
+                                    "First argument to #{operator_name} predicate must be a capture name. Got literal \"{}\".",
                                     query_error_name(string_values[p[1].value_id as usize]),
                                 ),
                             ));
@@ -2942,7 +2942,7 @@ impl Query {
                                 return Err(predicate_error(
                                     row,
                                     format!(
-                                        "Arguments to #any-of? predicate must be literals. Got capture @{}.",
+                                        "Arguments to #{operator_name} predicate must be literals. Got capture @{}.",
                                         query_error_name(capture_names[arg.value_id as usize]),
                                     ),
                                 ));
@@ -3076,11 +3076,11 @@ impl Query {
 
     /// Get the other user-defined predicates associated with the given index.
     ///
-    /// This includes predicate with operators other than:
-    /// * `match?`
-    /// * `eq?` and `not-eq?`
-    /// * `is?` and `is-not?`
-    /// * `set!`
+    /// This excludes the built-in operators:
+    /// * `eq?`, `not-eq?`, `any-eq?`, and `any-not-eq?`
+    /// * `match?`, `not-match?`, `any-match?`, and `any-not-match?`
+    /// * `any-of?` and `not-any-of?`
+    /// * `is?`, `is-not?`, and `set!`
     ///
     /// Query iteration does not evaluate custom predicates. Consumers using
     /// them for filtering should reject unsupported operators and evaluate
@@ -3110,6 +3110,7 @@ impl Query {
     ///
     /// Returns false and leaves the query unchanged if any built-in text
     /// predicate references the capture. An unknown name is a no-op.
+    /// The caller must keep captures needed by property or custom predicates.
     #[must_use]
     pub fn try_disable_capture(&mut self, name: &str) -> bool {
         let Some(index) = self.capture_index_for_name(name) else {
@@ -3178,7 +3179,11 @@ impl Query {
         }
     }
 
-    /// Check if a given pattern within a query has a single root node.
+    /// Check if a given pattern within a query is non-local.
+    ///
+    /// A non-local pattern has multiple root nodes and can match within a repeating sequence
+    /// of nodes in the grammar. Non-local patterns disable certain optimizations when running
+    /// a query on a specific range of a syntax tree.
     #[doc(alias = "ts_query_is_pattern_non_local")]
     #[must_use]
     pub fn is_pattern_non_local(&self, index: usize) -> bool {
@@ -3438,7 +3443,7 @@ impl QueryCursor {
     ///
     /// This is useful if you don't care about which pattern matched, and just
     /// want a single, ordered sequence of captures.
-    #[doc(alias = "ts_query_cursor_exec")]
+    #[doc(alias = "ts_query_cursor_exec_with_options")]
     pub fn captures_with_options<
         'query,
         'cursor: 'query,
@@ -3601,7 +3606,7 @@ impl QueryCursor {
 
     /// Set the point range within which all matches must be fully contained.
     ///
-    /// Set the range of bytes in which matches will be searched for. In contrast to
+    /// Set the range of points in which matches will be searched for. In contrast to
     /// `ts_query_cursor_set_point_range`, this will restrict the query cursor to only return
     /// matches where _all_ nodes are _fully_ contained within the given range. Both functions
     /// can be used together, e.g. to search for any matches that intersect line 5000, as

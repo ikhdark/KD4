@@ -307,11 +307,11 @@ impl<R: ServiceRole> Peer<R> {
     where
         R::PeerResp: RemainingTtl,
     {
-        let now = Instant::now();
         let mut cache = self.response_cache.write().await;
         if !cache.config.enabled {
             return None;
         }
+        let now = Instant::now();
         let keep_stale = cache.config.serve_stale_on_error;
 
         let private_key = Self::cache_key(

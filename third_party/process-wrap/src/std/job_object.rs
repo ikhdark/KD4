@@ -14,7 +14,8 @@ use windows::Win32::{Foundation::HANDLE, System::Threading::PROCESS_CREATION_FLA
 use crate::{
 	ChildExitStatus,
 	windows::{
-		JobObjectHandle, job_creation_flags, make_job_object, resume_initial_thread, wait_on_job,
+		JobObjectHandle, job_creation_flags, job_setup_error, make_job_object, resume_initial_thread,
+		wait_on_job,
 	},
 };
 
@@ -65,10 +66,11 @@ fn user_creation_flags(core: &CommandWrap) -> PROCESS_CREATION_FLAGS {
 	}
 }
 
-fn terminate_child(child: &mut dyn ChildWrapper) {
-	if child.start_kill().is_ok() {
-		let _ = child.wait();
+fn terminate_child(child: &mut dyn ChildWrapper) -> Option<(&'static str, Error)> {
+	if let Err(error) = child.start_kill() {
+		return Some(("terminate child", error));
 	}
+	child.wait().err().map(|error| ("wait for child", error))
 }
 
 fn child_process_handle(child: &dyn ChildWrapper) -> Option<BorrowedHandle<'_>> {
@@ -112,10 +114,14 @@ impl CommandWrapper for JobObject {
 		let handle = match child_process_handle(inner.as_ref()) {
 			Some(handle) => HANDLE(handle.as_raw_handle()),
 			None => {
-				terminate_child(&mut *inner);
-				return Err(Error::new(
-					ErrorKind::Unsupported,
-					"child wrapper does not expose a Windows process handle",
+				return Err(job_setup_error(
+					"obtain child process handle",
+					Error::new(
+						ErrorKind::Unsupported,
+						"child wrapper does not expose a Windows process handle",
+					),
+					None,
+					terminate_child(&mut *inner),
 				));
 			}
 		};
@@ -123,16 +129,24 @@ impl CommandWrapper for JobObject {
 		let job = match make_job_object(handle, kill_on_drop) {
 			Ok(job) => job,
 			Err(error) => {
-				terminate_child(&mut *inner);
-				return Err(error);
+				return Err(job_setup_error(
+					"create or assign job object",
+					error,
+					None,
+					terminate_child(&mut *inner),
+				));
 			}
 		};
 
 		if policy.resume_after_assignment {
 			if let Err(error) = resume_initial_thread(handle) {
-				let _ = job.terminate(1);
-				terminate_child(&mut *inner);
-				return Err(error);
+				let job_termination = job.terminate(1).err();
+				return Err(job_setup_error(
+					"resume initial child thread",
+					error,
+					job_termination,
+					terminate_child(&mut *inner),
+				));
 			}
 		}
 

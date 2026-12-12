@@ -18,6 +18,7 @@ function preview(spec, ts) {
   };
   const hash = value => crypto.createHash("sha256").update(value).digest("hex");
   const sources = new Map();
+  const sourceLimit = 1024 * 1024;
   let total = 0;
   for (const [name, expected] of files) {
     const full = clean(name);
@@ -26,7 +27,7 @@ function preview(spec, ts) {
     const fd = fs.openSync(full, "r");
     let raw;
     try {
-      const buffer = Buffer.alloc(1024 * 1024 - total + 1);
+      const buffer = Buffer.alloc(sourceLimit - total + 1);
       let count = 0;
       while (count < buffer.length) {
         const n = fs.readSync(fd, buffer, count, buffer.length - count, null);
@@ -38,8 +39,11 @@ function preview(spec, ts) {
       fs.closeSync(fd);
     }
     total += raw.length;
-    if (total > 1024 * 1024 || hash(raw) !== expected)
-      throw new Error("source budget exceeded or source hash changed: " + name);
+    if (total > sourceLimit)
+      throw new Error("declared project exceeds the 1 MiB source limit at " + name +
+        "; use a smaller, still complete declared project");
+    if (hash(raw) !== expected)
+      throw new Error("source hash changed: " + name + "; reread the source and refresh its expected hash");
     const text = raw.toString("utf8");
     if (!raw.equals(Buffer.from(text))) throw new Error("invalid UTF-8 source: " + name);
     sources.set(full, { name, text, expected });
@@ -69,11 +73,26 @@ function preview(spec, ts) {
       return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
     },
   });
+  const rejectDiagnostics = (name, reason, diagnostics) => {
+    if (!diagnostics.length) return;
+    const first = diagnostics[0];
+    let location = name;
+    if (first.file && first.start !== undefined) {
+      const { line, character } = first.file.getLineAndCharacterOfPosition(first.start);
+      location += ":" + (line + 1) + ":" + (character + 1);
+    }
+    const message = ts.flattenDiagnosticMessageText(first.messageText, " ");
+    const detail = message.slice(0, 512).replace(/[\x00-\x1f\x7f]/g, c => JSON.stringify(c).slice(1, -1)) +
+      (message.length > 512 ? "…" : "");
+    const omitted = diagnostics.length - 1;
+    throw new Error(reason + ": " + location + " TS" + first.code + ": " + detail +
+      (omitted ? " (" + omitted + " additional matching diagnostics omitted in this file)" : ""));
+  };
   const project = svc.getProgram();
-  for (const name of sources.keys()) {
-    if (svc.getSyntacticDiagnostics(name).length ||
-        svc.getSemanticDiagnostics(name).some(d => d.code === 2307 || d.code === 2792))
-      throw new Error("invalid syntax or unresolved module in declared project: " + name);
+  for (const [full, { name }] of sources) {
+    rejectDiagnostics(name, "invalid syntax in declared project", svc.getSyntacticDiagnostics(full));
+    rejectDiagnostics(name, "unresolved module in declared project",
+      svc.getSemanticDiagnostics(full).filter(d => d.code === 2307 || d.code === 2792));
   }
   const format = { insertSpaceAfterCommaDelimiter: true };
   let edits, destination;
@@ -130,8 +149,8 @@ function preview(spec, ts) {
       result = result.slice(0, span.start) + newText + result.slice(end);
       boundary = span.start;
     }
-    if (ts.createSourceFile(name, result, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS).parseDiagnostics.length)
-      throw new Error("language-service result did not parse: " + name);
+    rejectDiagnostics(name, "language-service result did not parse",
+      ts.createSourceFile(name, result, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS).parseDiagnostics);
     // Native move uses original path bytes, then removes it. A moved source
     // with edits needs an ordinary line hunk (codex-replace is update-only).
     patch += "*** Update File: " + name + "\n";

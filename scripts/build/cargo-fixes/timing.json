@@ -89,15 +89,19 @@
     "edits": [
       {
         "old": "    let compilation = compile_ws(ws, options, exec, retain_doc_locks)?;\n    if ws.gctx().warning_handling()? == WarningHandling::Deny\n        && (compilation.lint_warning_count + parse_pass_output.lint_warning_count) > 0\n    {\n        anyhow::bail!(\"warnings are denied by `build.warnings` configuration\")\n    }\n    Ok(compilation)",
-        "new": "    let logger = BuildLogger::maybe_new(ws, &options.build_config)?;\n    let result = (|| {\n        let compilation = compile_ws(ws, options, exec, retain_doc_locks, logger.as_ref())?;\n        if ws.gctx().warning_handling()? == WarningHandling::Deny\n            && (compilation.lint_warning_count + parse_pass_output.lint_warning_count) > 0\n        {\n            anyhow::bail!(\"warnings are denied by `build.warnings` configuration\")\n        }\n        Ok(compilation)\n    })();\n    if let Some(logger) = logger {\n        logger.log(LogMessage::BuildFinished {\n            success: result.is_ok(),\n            elapsed: ws.gctx().invocation_instant().elapsed().as_secs_f64(),\n        });\n    }\n    result"
+        "new": "    let logger = BuildLogger::maybe_new(ws, &options.build_config)?;\n    let validate = |compilation: &Compilation<'_>| {\n        if ws.gctx().warning_handling()? == WarningHandling::Deny\n            && (compilation.lint_warning_count + parse_pass_output.lint_warning_count) > 0\n        {\n            anyhow::bail!(\"warnings are denied by `build.warnings` configuration\");\n        }\n        Ok(())\n    };\n    let result = compile_ws(ws, options, exec, retain_doc_locks, logger.as_ref(), validate);\n    if let Some(logger) = logger {\n        logger.log(LogMessage::BuildFinished {\n            success: result.is_ok(),\n            elapsed: ws.gctx().invocation_instant().elapsed().as_secs_f64(),\n        });\n    }\n    result"
       },
       {
         "old": "fn compile_ws<'a>(\n    ws: &Workspace<'a>,\n    options: &CompileOptions,\n    exec: &Arc<dyn Executor>,\n    retain_doc_locks: bool,\n) -> CargoResult<Compilation<'a>> {\n    let interner = UnitInterner::new();\n    let logger = BuildLogger::maybe_new(ws, &options.build_config)?;\n\n    if let Some(ref logger) = logger {",
-        "new": "fn compile_ws<'a>(\n    ws: &Workspace<'a>,\n    options: &CompileOptions,\n    exec: &Arc<dyn Executor>,\n    retain_doc_locks: bool,\n    logger: Option<&BuildLogger>,\n) -> CargoResult<Compilation<'a>> {\n    let interner = UnitInterner::new();\n\n    if let Some(logger) = logger {"
+        "new": "fn compile_ws<'a>(\n    ws: &Workspace<'a>,\n    options: &CompileOptions,\n    exec: &Arc<dyn Executor>,\n    retain_doc_locks: bool,\n    logger: Option<&BuildLogger>,\n    validate: impl FnOnce(&Compilation<'a>) -> CargoResult<()>,\n) -> CargoResult<Compilation<'a>> {\n    let interner = UnitInterner::new();\n\n    if let Some(logger) = logger {"
       },
       {
         "old": "    let bcx = create_bcx(ws, options, &interner, logger.as_ref())?;",
         "new": "    let bcx = create_bcx(ws, options, &interner, logger)?;"
+      },
+      {
+        "old": "        return Compilation::new(&bcx);\n    }\n    crate::workspace::gc::auto_gc(bcx.gctx);\n    let build_runner = BuildRunner::new(&bcx)?;\n    if options.build_config.dry_run {\n        build_runner.dry_run()\n    } else if retain_doc_locks {\n        build_runner.compile_with_doc_locks(exec)\n    } else {\n        build_runner.compile(exec)\n    }",
+        "new": "        let compilation = Compilation::new(&bcx)?;\n        validate(&compilation)?;\n        return Ok(compilation);\n    }\n    crate::workspace::gc::auto_gc(bcx.gctx);\n    let build_runner = BuildRunner::new(&bcx)?;\n    if options.build_config.dry_run {\n        let compilation = build_runner.dry_run()?;\n        validate(&compilation)?;\n        Ok(compilation)\n    } else {\n        build_runner.compile_with_timing(exec, retain_doc_locks, validate)\n    }"
       }
     ]
   },
@@ -111,7 +115,7 @@
       },
       {
         "old": "    pub fn compile(self, exec: &Arc<dyn Executor>) -> CargoResult<Compilation<'gctx>> {\n        self.compile_inner(exec, false)\n    }\n\n    pub(crate) fn compile_with_doc_locks(\n        self,\n        exec: &Arc<dyn Executor>,\n    ) -> CargoResult<Compilation<'gctx>> {\n        self.compile_inner(exec, true)\n    }\n\n    fn compile_inner(\n        mut self,\n        exec: &Arc<dyn Executor>,\n        retain_doc_locks: bool,\n    ) -> CargoResult<Compilation<'gctx>> {\n        // A shared lock",
-        "new": "    pub fn compile(self, exec: &Arc<dyn Executor>) -> CargoResult<Compilation<'gctx>> {\n        self.compile_with_timing(exec, false)\n    }\n\n    pub(crate) fn compile_with_doc_locks(\n        self,\n        exec: &Arc<dyn Executor>,\n    ) -> CargoResult<Compilation<'gctx>> {\n        self.compile_with_timing(exec, true)\n    }\n\n    fn compile_with_timing(\n        mut self,\n        exec: &Arc<dyn Executor>,\n        retain_doc_locks: bool,\n    ) -> CargoResult<Compilation<'gctx>> {\n        let mut timings = None;\n        let (rustdoc_root_locks, mut error) = match self.compile_inner(exec, &mut timings) {\n            Ok(locks) => (locks, None),\n            Err(error) => (Vec::new(), Some(error)),\n        };\n        if let Some(mut timings) = timings {\n            if let Err(e) = timings.finished(&self, &error).context(\"failed to render timing report\") {\n                if error.is_some() {\n                    let _ = self.bcx.gctx.shell().warn(format!(\"{e:#}\"));\n                } else {\n                    error = Some(e);\n                }\n            }\n            // With --timings, the queue defers the machine terminal event so\n            // report failures still affect the existing success field.\n            if self.bcx.build_config.timing_report && self.bcx.build_config.emit_json() {\n                let msg = machine_message::BuildFinished { success: error.is_none() }\n                    .to_json_string();\n                if let Err(e) = writeln!(self.bcx.gctx.shell().out(), \"{msg}\") {\n                    if error.is_none() {\n                        error = Some(e.into());\n                    }\n                }\n            }\n        }\n        if let Some(error) = error {\n            return Err(error);\n        }\n        if retain_doc_locks && self.compilation.rustdoc_fingerprints.is_some() {\n            let files = self.files.take().expect(\"prepared build layouts\");\n            self.compilation.rustdoc_merge_locks = Some(compilation::RustdocMergeLocks {\n                _host: files.host,\n                _targets: files.target,\n                _roots: rustdoc_root_locks,\n            });\n        }\n        Ok(self.compilation)\n    }\n\n    fn compile_inner(\n        &mut self,\n        exec: &Arc<dyn Executor>,\n        timings: &mut Option<Timings>,\n    ) -> CargoResult<Vec<crate::util::FileLock>> {\n        // A shared lock"
+        "new": "    pub fn compile(self, exec: &Arc<dyn Executor>) -> CargoResult<Compilation<'gctx>> {\n        self.compile_with_timing(exec, false, |_| Ok(()))\n    }\n\n    pub(crate) fn compile_with_timing(\n        mut self,\n        exec: &Arc<dyn Executor>,\n        retain_doc_locks: bool,\n        validate: impl FnOnce(&Compilation<'gctx>) -> CargoResult<()>,\n    ) -> CargoResult<Compilation<'gctx>> {\n        let mut timings = None;\n        let (rustdoc_root_locks, mut error) = match self.compile_inner(exec, &mut timings) {\n            Ok(locks) => (locks, validate(&self.compilation).err()),\n            Err(error) => (Vec::new(), Some(error)),\n        };\n        if let Some(mut timings) = timings {\n            if let Err(e) = timings.finished(&self, &error).context(\"failed to render timing report\") {\n                if error.is_some() {\n                    let _ = self.bcx.gctx.shell().warn(format!(\"{e:#}\"));\n                } else {\n                    error = Some(e);\n                }\n            }\n            // The terminal event covers warning policy and report generation,\n            // not just the scheduler's result.\n            if self.bcx.build_config.emit_json() {\n                let msg = machine_message::BuildFinished { success: error.is_none() }\n                    .to_json_string();\n                if let Err(e) = writeln!(self.bcx.gctx.shell().out(), \"{msg}\") {\n                    if error.is_none() {\n                        error = Some(e.into());\n                    }\n                }\n            }\n        }\n        if let Some(error) = error {\n            return Err(error);\n        }\n        if retain_doc_locks && self.compilation.rustdoc_fingerprints.is_some() {\n            let files = self.files.take().expect(\"prepared build layouts\");\n            self.compilation.rustdoc_merge_locks = Some(compilation::RustdocMergeLocks {\n                _host: files.host,\n                _targets: files.target,\n                _roots: rustdoc_root_locks,\n            });\n        }\n        Ok(self.compilation)\n    }\n\n    fn compile_inner(\n        &mut self,\n        exec: &Arc<dyn Executor>,\n        timings: &mut Option<Timings>,\n    ) -> CargoResult<Vec<crate::util::FileLock>> {\n        // A shared lock"
       },
       {
         "old": "        queue.execute(&mut self)?;",
@@ -232,8 +236,8 @@
         "new": "        artifact: Artifact,\n        build_runner: &mut BuildRunner<'_, '_>,\n        when: EventTime,\n    ) -> CargoResult<()> {\n        if unit.mode.is_run_custom_build()\n            && let Err(e) = self.emit_log_messages(\n                unit,\n                build_runner,\n                unit.show_warnings(build_runner.bcx.gctx),\n            )\n        {\n            if artifact == Artifact::All {\n                self.timings.unit_finished(build_runner, id, Vec::new(), when);\n            }\n            return Err(e);\n        }\n        let unblocked = self.queue.finish(unit, &artifact);\n        match artifact {\n            Artifact::All => self.timings.unit_finished(build_runner, id, unblocked, when),\n            Artifact::Metadata => self\n                .timings\n                .unit_rmeta_finished(build_runner, id, unblocked, when),"
       },
       {
-        "old": "        if build_runner.bcx.build_config.emit_json() {\n            let mut shell = build_runner.bcx.gctx.shell();\n            let msg = machine_message::BuildFinished",
-        "new": "        if build_runner.bcx.build_config.emit_json()\n            && !build_runner.bcx.build_config.timing_report\n        {\n            let mut shell = build_runner.bcx.gctx.shell();\n            let msg = machine_message::BuildFinished"
+        "old": "        if build_runner.bcx.build_config.emit_json() {\n            let mut shell = build_runner.bcx.gctx.shell();\n            let msg = machine_message::BuildFinished {\n                success: errors.count == 0,\n            }\n            .to_json_string();\n            if let Err(e) = writeln!(shell.out(), \"{}\", msg) {\n                self.handle_error(&mut shell, &mut errors, e);\n            }\n        }\n\n",
+        "new": ""
       },
       {
         "old": "pub struct JobQueue<'gctx> {",
@@ -254,6 +258,10 @@
       {
         "old": "        build_runner: &BuildRunner<'_, 'gctx>,",
         "new": "        build_runner: &BuildRunner<'_, '_>,"
+      },
+      {
+        "old": "use crate::util::machine_message::{self, Message as _};\n",
+        "new": ""
       }
     ]
   },
@@ -284,6 +292,10 @@
       {
         "old": ".push(Message::Finish(self.id, Artifact::All, result));",
         "new": ".push(Message::Finish(self.id, Artifact::All, result, EventTime::now()));"
+      },
+      {
+        "old": "    /// See [`Message::Warning`].\n    pub fn warning(&self, warning: String) {",
+        "new": "    /// Apply warning denial to a structured diagnostic already forwarded to stdout.\n    pub fn count_forwarded_lint(&self) {\n        if self.warning_handling == WarningHandling::Deny {\n            self.messages.push(Message::WarningCount {\n                id: self.id,\n                lint: true,\n                emitted: true,\n                fixable: false,\n            });\n        }\n    }\n\n    /// See [`Message::Warning`].\n    pub fn warning(&self, warning: String) {"
       }
     ]
   },
@@ -534,6 +546,57 @@
       {
         "old": "        // We have some detailed compilation section timings, so we postprocess them\n        // Since it is possible that we do not have an end timestamp for a given compilation\n        // section, we need to iterate them and if an end is missing, we assign the end of\n        // the section to the start of the following section.\n        let mut sections = sections.into_iter().fold(\n            // The frontend section is currently implicit in rustc.\n            // It is assumed to start at compilation start and end when codegen starts,\n            // So we hard-code it here.\n            vec![(\n                SectionName::Frontend,\n                SectionData {\n                    start: 0.0,\n                    end: round_to_centisecond(end),\n                },\n            )],\n            |mut sections, (name, section)| {\n                let previous = sections.last_mut().unwrap();\n                // Setting the end of previous to the start of the current.\n                previous.1.end = section.start;\n\n                sections.push((\n                    SectionName::Named(name),\n                    SectionData {\n                        start: round_to_centisecond(section.start),\n                        end: round_to_centisecond(section.end.unwrap_or(end)),\n                    },\n                ));\n\n                sections\n            },\n        );\n\n        // We draw the sections in the pipeline graph in a way where the frontend\n        // section has the \"default\" build color, and then additional sections\n        // (codegen, link) are overlaid on top with a different color.\n        // However, there might be some time after the final (usually link) section,\n        // which definitely shouldn't be classified as \"Frontend\". We thus try to\n        // detect this situation and add a final \"Other\" section.\n        if let Some((_, section)) = sections.last()\n            && section.end < end\n        {\n            sections.push((\n                SectionName::Other,\n                SectionData {\n                    start: round_to_centisecond(section.end),\n                    end: round_to_centisecond(end),\n                },\n            ));\n        }\n",
         "new": "        // Infer a missing end from the next phase, but keep explicit ends.\n        // Overlapping phases retain their measured durations; only uncovered\n        // gaps (including the tail) are counted as Other.\n        let mut phases: Vec<_> = sections.into_iter().collect();\n        phases.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));\n        let section_data = |start, end| SectionData {\n            start: round_to_centisecond(start),\n            end: round_to_centisecond(end),\n        };\n        let mut covered_end = phases[0].1.start;\n        let mut sections = vec![(SectionName::Frontend, section_data(0.0, covered_end))];\n        for (index, (name, section)) in phases.iter().enumerate() {\n            if section.start > covered_end {\n                sections.push((SectionName::Other, section_data(covered_end, section.start)));\n            }\n            let section_end = section.end.unwrap_or_else(|| {\n                phases.get(index + 1).map_or(end, |(_, next)| next.start)\n            });\n            sections.push((SectionName::Named(name.clone()), section_data(section.start, section_end)));\n            covered_end = covered_end.max(section_end);\n        }\n        if covered_end < end {\n            sections.push((SectionName::Other, section_data(covered_end, end)));\n        }\n"
+      }
+    ]
+  }
+,
+  {
+    "path": "src/util/progress.rs",
+    "sha256": "87f147ba5e9f1f7e2ea55e31b79f64dc9eda77c427499eba1f2c57e49e011d6c",
+    "edits": [
+      {
+        "old": "                last_line: None,\n                fixed_width: progress_config.width,",
+        "new": "                last_line: None,\n                last_report: None,\n                fixed_width: progress_config.width,"
+      },
+      {
+        "old": "            Some(s) => s.print(ProgressOutput::PrintNow, msg, &mut shell),",
+        "new": "            Some(s) => {\n                s.try_update_max_width(&shell);\n                s.print(ProgressOutput::PrintNow, msg, &mut shell)\n            }"
+      },
+      {
+        "old": "    last_line: Option<String>,\n    fixed_width: Option<usize>,",
+        "new": "    last_line: Option<String>,\n    last_report: Option<StatusValue>,\n    fixed_width: Option<usize>,"
+      },
+      {
+        "old": "        self.try_update_max_width(shell);\n        if let Some(pbar) = self.format.progress(cur, max) {",
+        "new": "        // Use the same width for the bar and the rest of this frame.\n        self.try_update_max_width(shell);\n        if let Some(pbar) = self.format.progress(cur, max) {"
+      },
+      {
+        "old": "    fn print(&mut self, progress: ProgressOutput, msg: &str, shell: &mut Shell) -> CargoResult<()> {\n        self.throttle.update();\n        self.try_update_max_width(shell);",
+        "new": "    fn print(&mut self, progress: ProgressOutput, msg: &str, shell: &mut Shell) -> CargoResult<()> {\n        self.throttle.update();"
+      },
+      {
+        "old": "            // even if we don't have space we can still output progress report\n            if let Some(tb) = report {\n                write!(shell.err(), \"{tb}\\r\")?;\n            }\n            return Ok(());",
+        "new": "            // At this width only the report fits. Shell::err also clears any\n            // text still visible from a wider frame.\n            if let Some(tb) = report {\n                let text_visible = self.last_line.is_some() && !shell.is_cleared();\n                if self.last_report.as_ref() != Some(&tb) || text_visible {\n                    write!(shell.err(), \"{tb}\\r\")?;\n                    self.last_report = Some(tb);\n                }\n                self.last_line = None;\n            }\n            return Ok(());"
+      },
+      {
+        "old": "        // Only update if the line has changed.\n        if shell.is_cleared() || self.last_line.as_ref() != Some(&line) {",
+        "new": "        // Text and terminal reports can change independently.\n        let report_changed = report\n            .as_ref()\n            .is_some_and(|tb| self.last_report.as_ref() != Some(tb));\n        if shell.is_cleared() || self.last_line.as_ref() != Some(&line) || report_changed {"
+      },
+      {
+        "old": "                write!(shell.err(), \"{line}{tb}\\r\")?;\n            } else {",
+        "new": "                write!(shell.err(), \"{line}{tb}\\r\")?;\n                self.last_report = Some(tb);\n            } else {"
+      },
+      {
+        "old": "        let _ = write!(shell.err(), \"{}\", self.format.term_integration.remove());\n        // No need to clear if the progress is not currently being displayed.\n        if self.last_line.is_some() && !shell.is_cleared() {\n            shell.err_erase_line();\n            self.last_line = None;\n        }",
+        "new": "        let _ = write!(shell.err(), \"{}\", self.format.term_integration.remove());\n        self.last_report = None;\n        // No need to clear if the progress is not currently being displayed.\n        if self.last_line.take().is_some() && !shell.is_cleared() {\n            shell.err_erase_line();\n        }"
+      },
+      {
+        "old": "    fn try_update_max_width(&mut self, shell: &mut Shell) {",
+        "new": "    fn try_update_max_width(&mut self, shell: &Shell) {"
+      },
+      {
+        "old": "#[cfg_attr(test, derive(PartialEq, Debug))]\nenum StatusValue {",
+        "new": "#[derive(PartialEq, Eq)]\n#[cfg_attr(test, derive(Debug))]\nenum StatusValue {"
       }
     ]
   }

@@ -21,6 +21,7 @@ export type {
   ThreadItem,
   UnknownThreadItem,
   AgentMessageItem,
+  PlanItem,
   ReasoningItem,
   ContextCompactionItem,
   CommandExecutionItem,

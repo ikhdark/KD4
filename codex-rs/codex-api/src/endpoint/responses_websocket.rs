@@ -307,6 +307,11 @@ impl PendingWsSend {
         if !self.receipt.dispatch_started && self.receipt.is_closed() {
             return Poll::Ready(Err(WsSendError::NotSent));
         }
+        // Readiness can yield while draining earlier output. Keep admission until
+        // the sink is ready for the piece that can queue this request.
+        if self.pieces.is_some() || self.message.is_some() {
+            std::task::ready!(socket.as_mut().poll_ready(cx)).map_err(WsSendError::Socket)?;
+        }
         // Earlier pieces are local compression. Admission still orders the poll
         // that can queue the request for the peer.
         let dispatching = self.pieces.as_ref().is_none_or(|(text, next)| {
@@ -315,7 +320,6 @@ impl PendingWsSend {
         let guard = if dispatching { self.dispatch_guard.take() } else { None };
         let mut write = || {
             if let Some((text, next)) = self.pieces.as_mut() {
-                std::task::ready!(socket.as_mut().poll_ready(cx)).map_err(WsSendError::Socket)?;
                 let end = text.len().min(*next + WEBSOCKET_COMPRESSION_STEP_BYTES);
                 let last = end == text.len();
                 let piece = Frame::message_part(
@@ -340,7 +344,6 @@ impl PendingWsSend {
                 self.pieces = None;
             }
             if self.message.is_some() {
-                std::task::ready!(socket.as_mut().poll_ready(cx)).map_err(WsSendError::Socket)?;
                 self.receipt.dispatch_started = true;
                 last_write_id.fetch_add(1, Ordering::AcqRel);
                 socket

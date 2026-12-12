@@ -35,7 +35,7 @@ fn build_exec_helper_index() -> String {
                     "create_verified_texts", "verify_published_bytes", "replace_with_compensation",
                     "ensure_json_value"],
                 "native": {"apply_patch": ["arguments"]},
-                "apply_literal_edits": "await apply_literal_edits(from, to, [{path, source_sha256?, count?}]). For exact literal edits in generated or minified files, omit source_sha256 to stream an original-byte SHA-256 with inspect_files/checksum, apply one native count- and hash-guarded patch, and independently verify the written digest without a text snapshot. Keep an existing required hash when the edit depends on that revision. On refusal or unverified readback, do not retry.",
+                "apply_literal_edits": "await apply_literal_edits(from, to, [{path, source_sha256?, count?}]). For exact literal edits in generated or minified files, omit source_sha256 to stream an original-byte SHA-256 with inspect_files/checksum; keep an existing required hash when the edit depends on that revision. The helper runs one native count- and hash-guarded patch and independently verifies final digests for all targets, including no-ops, without a text snapshot. On refusal or unverified readback, do not retry.",
                 "apply_patch_plan_remove": "For authorized file removals, include remove: [[path, source_sha256], ...] in the same apply_patch_plan call. Each removal contributes a full-hash guard before all edits and a native delete hunk; it uses two of the 64 rows. Do not repeat the same removal guard in guard.",
                 "guarded_line": {
                     "signature": "await guarded_line(path, before, after, {expected_source_sha256} = {})",

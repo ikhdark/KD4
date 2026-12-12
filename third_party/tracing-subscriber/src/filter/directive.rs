@@ -45,6 +45,90 @@ enum ParseErrorKind {
     Other(Option<&'static str>),
 }
 
+pub(super) enum DirectiveSyntax {
+    Targets,
+    #[cfg(all(feature = "std", feature = "env-filter"))]
+    Env,
+}
+
+impl DirectiveSyntax {
+    fn field_list_start(&self, head: &str) -> Option<usize> {
+        match self {
+            Self::Targets => {
+                let target = head.split_once('=').map_or(head, |(target, _)| target);
+                target.find("[{").map(|i| i + 2)
+            }
+            #[cfg(all(feature = "std", feature = "env-filter"))]
+            Self::Env => {
+                let target_end = head.find(['[', '='])?;
+                let span = head[target_end..].strip_prefix('[')?;
+                let i = span.find(['{', ']'])?;
+                span[i..].starts_with('{').then_some(target_end + i + 2)
+            }
+        }
+    }
+
+    fn has_field_list_end(&self, tail: &str) -> bool {
+        let Some(tail) = tail.strip_prefix(']') else {
+            return false;
+        };
+        match self {
+            Self::Targets => tail.starts_with('='),
+            #[cfg(all(feature = "std", feature = "env-filter"))]
+            Self::Env => true,
+        }
+    }
+}
+
+/// Splits a list of directives without splitting a complete field list.
+pub(super) fn split_directives(input: &str, syntax: DirectiveSyntax) -> impl Iterator<Item = &str> {
+    let mut start = Some(0);
+    let mut commas = input.match_indices(',').peekable();
+    let mut closing_braces = input.match_indices('}').peekable();
+    core::iter::from_fn(move || {
+        let begin = start.take()?;
+        let mut separator = commas.next().map(|(i, _)| i);
+        if let Some(first_comma) = separator {
+            if let Some(fields_start) = syntax.field_list_start(&input[begin..first_comma]) {
+                while closing_braces
+                    .next_if(|&(i, _)| i < begin + fields_start)
+                    .is_some()
+                {}
+                if let Some(&(close, _)) = closing_braces.peek() {
+                    // An unclosed list doesn't own subsequent directives.
+                    if close > first_comma && syntax.has_field_list_end(&input[close + 1..]) {
+                        let mut lookahead = commas.clone();
+                        let mut comma = first_comma;
+                        loop {
+                            let next = lookahead.peek().map(|&(i, _)| i).unwrap_or(input.len());
+                            if syntax
+                                .field_list_start(&input[comma + 1..next.min(close)])
+                                .is_some()
+                            {
+                                // The closing brace belongs to a later selector.
+                                // Keep all commas after the first as recovery points.
+                                break;
+                            }
+
+                            match lookahead.next().map(|(i, _)| i) {
+                                Some(i) if i < close => comma = i,
+                                end => {
+                                    separator = end;
+                                    commas = lookahead;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        start = separator.map(|i| i + 1);
+        Some(&input[begin..separator.unwrap_or(input.len())])
+    })
+}
+
 // === impl DirectiveSet ===
 
 impl<T> DirectiveSet<T> {
@@ -92,7 +176,19 @@ impl<T: Match + Ord> DirectiveSet<T> {
         // ensures that, when finding a directive to match a span or event, we
         // search the directive set in most specific first order.
         match self.directives.binary_search(&directive) {
-            Ok(i) => self.directives[i] = directive,
+            Ok(i) => {
+                let lowers_max = *self.directives[i].level() == self.max_level
+                    && level < self.max_level;
+                self.directives[i] = directive;
+                if lowers_max {
+                    self.max_level = self
+                        .directives
+                        .iter()
+                        .map(|directive| *directive.level())
+                        .max()
+                        .unwrap_or(LevelFilter::OFF);
+                }
+            }
             Err(i) => self.directives.insert(i, directive),
         }
     }

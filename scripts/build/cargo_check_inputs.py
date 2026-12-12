@@ -1,18 +1,23 @@
 """Collect check-only Cargo input evidence; never authorize watcher filtering."""
 
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
+from urllib.parse import unquote
 
 from scripts.build.cargo_check_events import ControlPathWatch
+from scripts.build.cargo_resources import cargo_home_path
 
 _MAX_UNITS = 256
 _MAX_DEP_INFO_BYTES = 256 * 1024
 _MAX_INPUTS_PER_UNIT = 4096
 _MAX_RETAINED_UNIT_BYTES = 8 * 1024 * 1024
+_PREFERRED_UNITS = _MAX_UNITS // 4
+_MAX_DEFERRED_UNIT_BYTES = _MAX_RETAINED_UNIT_BYTES // 4
 _MAX_CONTROL_PATHS = 128
 _MAX_CONTROL_FILE_BYTES = 2 * 1024 * 1024
 _MAX_CONTROL_TOTAL_BYTES = 8 * 1024 * 1024
@@ -45,6 +50,26 @@ def _make_words(text):
 
 def _absolute_identity(path):
     return os.path.normcase(os.path.normpath(path))
+
+
+def _matches_requested_package(package, specs):
+    # Cargo's serialized IDs end in #name@version, or for a path package
+    # whose directory names it, #version. Don't infer package from target.name.
+    if package in specs:
+        return True
+    location, _, fragment = package.rpartition("#")
+    name, separator, version = fragment.partition("@")
+    if not separator and location.startswith("path+"):
+        name, version = unquote(location.rstrip("/").rsplit("/", 1)[-1]), fragment
+    if not name or not version:
+        return False
+    for spec in specs:
+        selector, delimiter, requested_version = spec.replace(":", "@", 1).partition("@")
+        if not fnmatchcase(name, selector):
+            continue
+        if not delimiter or version == requested_version or version.startswith(requested_version + "."):
+            return True
+    return False
 
 
 def _dep_inputs(artifact, source, bases):
@@ -94,9 +119,7 @@ def _control_paths(cwd, repo_root, context, env):
     """Include both preferred and shadowed filenames, even when absent."""
     working_dir = repo_root / context["workingDirectory"]
     paths = set()
-    cargo_home = cwd / Path(
-        env.get("CARGO_HOME") or (Path(env.get("HOME") or env.get("USERPROFILE") or Path.home()) / ".cargo")
-    )
+    cargo_home = cargo_home_path(env, cwd / working_dir)
     manifests = {cwd, working_dir}
     selected = context.get("selectedManifest")
     if selected is not None:
@@ -179,12 +202,21 @@ class CheckInputTracker:
         ).hexdigest()
         self.config_paths = sorted(context.get("configs", {}))
         self.selected_manifest = context.get("selectedManifest")
+        self._preferred_manifest = (
+            _absolute_identity(repo_root / self.selected_manifest)
+            if self.selected_manifest is not None else None
+        )
+        self._package_specs = frozenset(context.get("packages", ()))
         self.capture_id = capture_id
-        self.units = []
+        self._units = []
         self.gaps = set()
         self.artifact_count = 0
         self.unit_evidence_bytes = 0
         self.unit_evidence_omitted = 0
+        self._read_attempts = 0
+        self._ordinary_attempts = 0
+        self._deferred = []
+        self._deferred_bytes = 0
         self.terminal_success = False
         # The resource owner still rewrites jobs and environment before launch.
         self.launch_env_sha256 = hashlib.sha256(
@@ -193,17 +225,24 @@ class CheckInputTracker:
         self.control_paths = None
         self.control_watch = None
         self.controls_before = None
-        self.controls_summary = {"status": "unobserved", "eventWatch": {"status": "unobserved"}}
+        self.controls_summary = {
+            "status": "unavailable",
+            "reason": "control_observation_not_started",
+            "eventWatch": {"status": "unobserved"},
+        }
         if relocated:
+            self.controls_summary["reason"] = "relocated_control_paths_unbound"
             self.gaps.add("control paths for a relocated build are not yet bound")
         else:
             try:
                 paths = _control_paths(cwd, repo_root, context, env)
                 if len(paths) > _MAX_CONTROL_PATHS:
+                    self.controls_summary["reason"] = "control_path_limit"
                     self.gaps.add("control path observation limit exceeded")
                 else:
                     self.control_paths = paths
             except (OSError, RuntimeError, ValueError):
+                self.controls_summary["reason"] = "control_path_discovery_failed"
                 self.gaps.add("control path discovery failed")
 
     def start_controls(self):
@@ -224,9 +263,9 @@ class CheckInputTracker:
             return
         after = _capture_controls(before)
         events = self.control_watch.finish()
-        if events["status"] == "changed":
+        if events["signaledDirectories"]:
             self.gaps.add("a watched control directory reported a change during Cargo check")
-        elif events["status"] != "no_notifications_observed":
+        if events["status"] not in {"changed", "no_notifications_observed"}:
             self.gaps.add("control directory event coverage was unavailable")
         unknown = [path for path in before
                    if before[path]["state"] == "unknown" or after[path]["state"] == "unknown"]
@@ -252,21 +291,22 @@ class CheckInputTracker:
             self.gaps.add("build-script inputs are not certified")
         elif reason == "compiler-artifact":
             self.artifact_count += 1
-            if self.artifact_count > _MAX_UNITS:
-                self.unit_evidence_omitted += 1
-                self.gaps.add("compiler-artifact observation limit exceeded")
-            elif self.unit_evidence_bytes >= _MAX_RETAINED_UNIT_BYTES:
-                self.unit_evidence_omitted += 1
-                self.gaps.add("compiler-artifact evidence byte limit exceeded")
-            else:
-                self._observe_unit(message)
+            self._observe_artifact(message)
 
-    def _observe_unit(self, message):
+    def _omit(self, reason):
+        self.unit_evidence_omitted += 1
+        self.gaps.add(reason)
+
+    def _note_unit_error(self, error):
+        self.gaps.add(str(error) if isinstance(error, ValueError) and not isinstance(error, UnicodeError)
+                      else "unit dep-info could not be read or matched")
+
+    def _observe_artifact(self, message):
         try:
             target = message["target"]
             if not isinstance(target, dict) or not isinstance(target.get("kind"), list):
                 raise ValueError("invalid Cargo target")
-            if any(kind in {"custom-build", "proc-macro"} for kind in target["kind"]):
+            if any(kind in ("custom-build", "proc-macro") for kind in target["kind"]):
                 raise ValueError("build-time Rust execution inputs are not certified")
             package = message["package_id"]
             names = message["filenames"]
@@ -277,13 +317,12 @@ class CheckInputTracker:
             if len(artifacts) != 1:
                 raise ValueError("no directly identified check-only artifact")
             artifact = artifacts[0]
-            if not artifact.is_absolute() or not artifact.resolve().is_relative_to(self.target_dir):
+            if not artifact.is_absolute():
                 raise ValueError("observed artifact is outside the reserved target directory")
             source = Path(target["src_path"])
             manifest = Path(message["manifest_path"])
             if not source.is_absolute() or not manifest.is_absolute():
                 raise ValueError("Cargo unit source or manifest is not absolute")
-            sidecar, digest, inputs = _dep_inputs(artifact, source, {self.cwd, manifest.parent})
             unit = {
                 "packageId": package,
                 "manifestPath": str(manifest),
@@ -292,28 +331,82 @@ class CheckInputTracker:
                 "profile": message.get("profile"),
                 "fresh": message.get("fresh"),
                 "cargoArtifact": str(artifact),
-                "depInfoPath": str(sidecar),
-                "depInfoSha256": digest,
-                "observedInputs": inputs,
             }
-            size = len(json.dumps(unit, separators=(",", ":")).encode("ascii"))
-            if self.unit_evidence_bytes + size > _MAX_RETAINED_UNIT_BYTES:
-                self.unit_evidence_omitted += 1
-                self.gaps.add("compiler-artifact evidence byte limit exceeded")
+            preferred = (
+                _matches_requested_package(package, self._package_specs) if self._package_specs
+                else _absolute_identity(manifest) == self._preferred_manifest
+            )
+            if self._read_attempts >= _MAX_UNITS:
+                self._omit("compiler-artifact observation limit exceeded")
                 return
-            self.units.append(unit)
+            candidate = (self.artifact_count, artifact, source, manifest, unit)
+            if (not preferred and (self._package_specs or self._preferred_manifest is not None)
+                    and self._ordinary_attempts >= _MAX_UNITS - _PREFERRED_UNITS):
+                # Keep the late requested unit's share, but lend any unused
+                # slots to other candidates once all messages are available.
+                size = len(json.dumps(unit, separators=(",", ":")).encode("ascii")) + len(os.fsencode(source))
+                if (len(self._deferred) < _PREFERRED_UNITS
+                        and self._deferred_bytes + size <= _MAX_DEFERRED_UNIT_BYTES):
+                    self._deferred.append(candidate)
+                    self._deferred_bytes += size
+                else:
+                    self._omit("compiler-artifact observation limit exceeded")
+                return
+            self._observe_unit(candidate, preferred=preferred)
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
+            self._note_unit_error(error)
+
+    def _observe_unit(self, candidate, *, preferred):
+        sequence, artifact, source, manifest, unit = candidate
+        if not preferred and self.unit_evidence_bytes >= _MAX_RETAINED_UNIT_BYTES:
+            self._omit("compiler-artifact evidence byte limit exceeded")
+            return
+        try:
+            self._read_attempts += 1
+            self._ordinary_attempts += not preferred
+            if not artifact.resolve().is_relative_to(self.target_dir):
+                raise ValueError("observed artifact is outside the reserved target directory")
+            sidecar, digest, inputs = _dep_inputs(artifact, source, {self.cwd, manifest.parent})
+            unit.update(depInfoPath=str(sidecar), depInfoSha256=digest, observedInputs=inputs)
+            size = len(json.dumps(unit, separators=(",", ":")).encode("ascii"))
+            if preferred and self.unit_evidence_bytes + size > _MAX_RETAINED_UNIT_BYTES:
+                replaceable = sum(row[2] for row in self._units if not row[1])
+                if self.unit_evidence_bytes - replaceable + size <= _MAX_RETAINED_UNIT_BYTES:
+                    for index in range(len(self._units) - 1, -1, -1):
+                        if self.unit_evidence_bytes + size <= _MAX_RETAINED_UNIT_BYTES:
+                            break
+                        _, other_preferred, other_size, _ = self._units[index]
+                        if not other_preferred:
+                            del self._units[index]
+                            self.unit_evidence_bytes -= other_size
+                            self._omit("compiler-artifact evidence byte limit exceeded")
+            if self.unit_evidence_bytes + size > _MAX_RETAINED_UNIT_BYTES:
+                self._omit("compiler-artifact evidence byte limit exceeded")
+                return
+            self._units.append((sequence, preferred, size, unit))
             self.unit_evidence_bytes += size
         except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
-            self.gaps.add(str(error) if isinstance(error, ValueError) and not isinstance(error, UnicodeError)
-                          else "unit dep-info could not be read or matched")
+            self._note_unit_error(error)
 
     def summary(self, exit_code):
+        for candidate in self._deferred:
+            if self._read_attempts < _MAX_UNITS:
+                self._observe_unit(candidate, preferred=False)
+            else:
+                self._omit("compiler-artifact observation limit exceeded")
+        self._deferred.clear()
+        self._deferred_bytes = 0
         if exit_code != 0 or not self.terminal_success:
             self.gaps.add("no successful Cargo terminal record")
         if not self.artifact_count:
             self.gaps.add("no Cargo compiler-artifact records")
+        observed = (
+            self._units or bool(self.controls_summary["eventWatch"].get("signaledDirectories"))
+            or any(value["state"] != "unknown" for value in self.controls_summary.get("before", {}).values())
+        )
         return {
             "schemaVersion": 1,
+            "status": ("partial" if self.gaps else "available") if observed else "unavailable",
             "captureId": self.capture_id,
             "cwd": str(self.cwd),
             "targetDir": str(self.target_dir),
@@ -327,7 +420,7 @@ class CheckInputTracker:
             "cargoTerminalSuccess": exit_code == 0 and self.terminal_success,
             "compilerArtifacts": self.artifact_count,
             "artifactEvidenceOmittedByLimit": self.unit_evidence_omitted,
-            "observedUnits": self.units,
+            "observedUnits": [unit for _, _, _, unit in sorted(self._units)],
             "gaps": sorted(self.gaps),
             # Control directory notifications do not cover all source inputs
             # or certify the build graph. Do not admit restart filtering.

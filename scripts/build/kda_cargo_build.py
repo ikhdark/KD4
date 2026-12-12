@@ -31,6 +31,8 @@ from scripts.build.cargo_resources import (
     _DIRECT_CARGO_SHORTHANDS,
     _direct_cargo_subcommand_index,
     _publication_error,
+    cargo_build_option,
+    cargo_short_release,
     run_build,
 )
 from scripts.build.rust_tool_env import local_rust_env
@@ -81,99 +83,191 @@ def _delivery_recipe(preview: Path) -> dict:
             "stagedConfig": None if staged is None else str(staged)}
 
 
-def _selected_profile(args: Sequence[str]) -> str:
-    # Only Cargo options count: rustc/clippy arguments after -- do not.
-    options = iter(args)
-    for argument in options:
-        if argument == "--":
-            break
-        if argument == "--profile":
-            return next(options, "dev")
-        if argument.startswith("--profile="):
-            return argument.partition("=")[2]
-        if argument == "--release":
+def _cargo_options(args: Sequence[str]):
+    """Yield Cargo options and their values without inspecting forwarded argv."""
+    index = 0
+    while index < len(args) and args[index] != "--":
+        token = args[index]
+        try:
+            parsed = cargo_build_option(args, index)
+        except ValueError:
+            # Leave invalid argv to managed Cargo's validation/settlement.
+            return
+        flag, value, width = parsed if parsed is not None else (token, None, 1)
+        yield token, flag, value
+        index += width
+
+
+def _selected_profile(options) -> str:
+    for token, flag, value in options:
+        if flag == "--profile":
+            return value
+        if flag == "--release" or cargo_short_release(token):
             return "release"
-        if argument.startswith("-") and not argument.startswith("--"):
-            # Cargo accepts clusters such as -qr. Once a short option takes
-            # a value, the rest of this token is its value (e.g. -Fr).
-            for index, short in enumerate(argument[1:], start=1):
-                if short == "r":
-                    return "release"
-                if short in "CFjmpZ":
-                    if index == len(argument) - 1 and next(options, None) == "--":
-                        return "dev"
-                    break
-                if short not in "qv":
-                    break
     return "dev"
 
 
-def _uses_json_messages(args: Sequence[str]) -> bool:
-    value = None
-    for index, arg in enumerate(args):
-        if arg == "--":
-            break
-        if arg == "--message-format" and index + 1 < len(args):
-            value = args[index + 1]
-        elif arg.startswith("--message-format="):
-            value = arg.partition("=")[2]
-    return value is not None and "json" in value.split(",")
+_JSON_MESSAGE_FORMATS = {
+    "json", "json-render-diagnostics", "json-diagnostic-short",
+    "json-diagnostic-rendered-ansi",
+}
+_TARGET_SELECTORS = {
+    "--lib", "--bin", "--bins", "--example", "--examples",
+    "--test", "--tests", "--bench", "--benches", "--all-targets",
+}
+_CARGO_FRAME_LIMIT = 8 * 1024 * 1024
+
+
+def _uses_json_messages(options) -> bool:
+    # Cargo appends repeat occurrences, splits commas, and each JSON
+    # modifier independently selects JSON output.
+    return any(
+        _JSON_MESSAGE_FORMATS.intersection(value.lower().split(","))
+        for _, flag, value in options if flag == "--message-format"
+    )
+
+
+def _required_artifact(command, index, options, checkout):
+    """Require an artifact when the invocation unambiguously builds KDA's bin."""
+    if any(flag == "-C" for _, flag, _ in _cargo_options(command[1:index])):
+        return False
+    for _, flag, value in options:
+        if flag in {"--package", "-p", "--exclude", "--compile-time-deps"}:
+            # Selection can name another package or compile-time dependencies.
+            return False
+        if flag == "--manifest-path":
+            try:
+                if (checkout / value).resolve() != checkout / "Cargo.toml":
+                    return False
+            except (OSError, RuntimeError, ValueError):
+                return False  # Cargo owns validation of alternate paths.
+    return (
+        not any(flag in _TARGET_SELECTORS for _, flag, _ in options)
+        or any(flag in {"--bins", "--all-targets"} or (flag, value) == ("--bin", "cargo-kda")
+               for _, flag, value in options)
+    )
+
+
+def _proof_skip_reason(cwd, checkout, subcommand, options):
+    if cwd != checkout:
+        return "working-directory-is-not-kda-checkout-root"
+    if subcommand not in {"build", "b"}:
+        return "subcommand-does-not-build-kda-executable"
+    if not _uses_json_messages(options):
+        return "cargo-message-format-is-not-json"
+    if any(flag in {"--unit-graph", "--help"} or re.match(r"^-[qvr]*h", token)
+           for token, flag, _ in options):
+        return "cargo-request-does-not-compile"
+    return None
 
 
 class _CargoBuildOutput:
-    """Forward Cargo JSON while retaining only this checkout's executable."""
-    def __init__(self, reader, checkout, record):
+    """Forward stdout bytes, independently validating completed Cargo frames."""
+    def __init__(self, reader, checkout, record, required_artifact):
         self.reader = reader
         self.checkout = checkout
         self.record = record
-        self.tail = b""
+        self.required_artifact = required_artifact
+        self.tail = bytearray()
         self.artifacts = set()
-        self.completed = False
-        self.malformed = False
+        self.completed = None
+        self.issue = None
+
+    def _observe_line(self, line):
+        try:
+            row = json.loads(line)
+        except (UnicodeError, ValueError, RecursionError):
+            self.issue = "malformed-cargo-json"
+            return
+        if not isinstance(row, dict) or not isinstance(row.get("reason"), str):
+            self.issue = "malformed-cargo-record"
+            return
+        if self.completed is not None:
+            self.issue = "record-after-build-finished"
+            return
+        if row["reason"] == "build-finished":
+            success = row.get("success")
+            if type(success) is not bool:
+                self.issue = "invalid-build-finished-record"
+            else:
+                self.completed = success
+        elif row["reason"] == "compiler-artifact":
+            target = row.get("target")
+            profile = row.get("profile")
+            manifest = row.get("manifest_path")
+            if (not isinstance(target, dict) or target.get("name") != "cargo-kda"
+                    or target.get("kind") != ["bin"]
+                    or (isinstance(profile, dict) and profile.get("test") is True)
+                    or not isinstance(manifest, str)):
+                return
+            try:
+                if Path(manifest).resolve() != self.checkout / "Cargo.toml":
+                    return
+                executable = row.get("executable")
+                if not isinstance(executable, str) or not executable:
+                    self.issue = "missing-kda-artifact-path"
+                    return
+                self.artifacts.add(Path(executable))
+            except (OSError, RuntimeError, ValueError):
+                self.issue = "invalid-kda-artifact-path"
+
+    def _observe_chunk(self, chunk):
+        start = 0
+        while self.issue is None and start < len(chunk):
+            newline = chunk.find(b"\n", start)
+            end = len(chunk) if newline < 0 else newline
+            if len(self.tail) + end - start > _CARGO_FRAME_LIMIT:
+                self.issue = "oversized-cargo-record"
+                self.tail.clear()
+                break
+            if newline < 0:
+                self.tail.extend(chunk[start:])
+                break
+            if self.tail:
+                self.tail.extend(chunk[start:end])
+                self._observe_line(self.tail)
+                self.tail.clear()
+            else:
+                self._observe_line(chunk[start:end])
+            start = end + 1
 
     def forward(self):
         while chunk := self.reader.read(64 * 1024):
             sys.stdout.buffer.write(chunk)
             sys.stdout.buffer.flush()
-            if self.malformed:
-                continue
-            *lines, self.tail = (self.tail + chunk).split(b"\n")
-            if len(self.tail) > 8 * 1024 * 1024:
-                self.malformed = True
-                self.tail = b""
-                continue
-            for line in lines:
-                try:
-                    row = json.loads(line)
-                except (UnicodeError, ValueError):
-                    self.malformed = True
-                    continue
-                if not isinstance(row, dict):
-                    self.malformed = True
-                    continue
-                if row.get("reason") == "build-finished":
-                    self.completed = row.get("success") is True
-                target = row.get("target")
-                executable = row.get("executable")
-                manifest = row.get("manifest_path")
-                if (row.get("reason") == "compiler-artifact" and isinstance(target, dict)
-                        and target.get("name") == "cargo-kda" and target.get("kind") == ["bin"]
-                        and isinstance(executable, str) and isinstance(manifest, str)
-                        and Path(manifest).resolve(strict=False) == self.checkout / "Cargo.toml"):
-                    self.artifacts.add(Path(executable))
+            self._observe_chunk(chunk)
 
     def finish(self, result):
         self.forward()
-        if result.returncode or not self.artifacts:
+        state = self.record["resources"]["compilerDependencyProof"]
+        if result.returncode:
+            state.update(status="skipped", reason="cargo-exited-unsuccessfully")
             return
-        if self.malformed or self.tail or not self.completed or len(self.artifacts) != 1:
-            raise ValueError("cannot bind compiler dependencies to one completed KDA Cargo artifact")
+        issue = self.issue
+        if issue is None:
+            if self.tail:
+                issue = "unterminated-cargo-record"
+            elif self.completed is not True:
+                issue = "missing-successful-build-finished"
+            elif len(self.artifacts) > 1:
+                issue = "multiple-kda-artifacts"
+            elif not self.artifacts and self.required_artifact:
+                issue = "missing-kda-artifact"
+        if issue is not None:
+            state.update(status="failed", reason=issue)
+            raise ValueError(f"cannot bind compiler dependencies to a completed KDA artifact: {issue}")
+        if not self.artifacts:
+            state.update(status="skipped", reason="no-kda-executable-selected")
+            return
         from scripts.build.compiler_dependency_proof import publish_compiler_dependency_proof
         executable = next(iter(self.artifacts))
+        state.update(status="failed", reason="dependency-proof-not-published")
         proof = publish_compiler_dependency_proof(self.checkout, executable)
         # Bind the bytes observed under build custody before handing this
         # mutable Cargo path to a consumer such as update-local.ps1.
         self.record["cargoArtifact"] = {"path": str(executable), "sha256": proof.stem}
+        state.update(status="published")
+        del state["reason"]
 
 
 @contextlib.contextmanager
@@ -245,7 +339,6 @@ def main(argv=None):
                 (KD4_ROOT, "scripts/build/kda-cargo.ps1"),
                 (KD4_ROOT, "scripts/build/kda_cargo_build.py"),
                 (KD4_ROOT, "scripts/build/cargo_resources.py"),
-                (KD4_ROOT, "scripts/build/build-resources.toml"),
                 (KD4_ROOT, "scripts/build/cargo-config.toml"),
                 (KD4_ROOT, "scripts/build/compiler_dependency_proof.py"),
                 (KD4_ROOT, "scripts/common/process_owner.py"),
@@ -254,6 +347,7 @@ def main(argv=None):
                 (checkout, "scripts/build-cargo.ps1"),
             )
         },
+        # The resource owner records policySource from the actual parsed bytes.
         "resources": {},
     }
     if toolchain_source is not None:
@@ -264,11 +358,18 @@ def main(argv=None):
         env = os.environ.copy()
         env.update(local_rust_env(env, repo_root=checkout))
         env["RUSTUP_AUTO_INSTALL"] = "0"
-        env["KDA_BUILD_SELECTED_PROFILE"] = _selected_profile(command[index + 1:])
-        run_options = dict(cwd=cwd, env=env, resource_record=record["resources"],
+        options = tuple(_cargo_options(command[index + 1:]))
+        env["KDA_BUILD_SELECTED_PROFILE"] = _selected_profile(options)
+        resources = record["resources"]
+        run_options = dict(cwd=cwd, env=env, resource_record=resources,
                            cold=True, direct_cargo=True, stderr=sys.stderr)
-        if (cwd == checkout and command[index] in {"build", "b"}
-                and _uses_json_messages(command[index + 1:])):
+        skip_reason = _proof_skip_reason(cwd, checkout, command[index], options)
+        resources["compilerDependencyProof"] = (
+            {"status": "skipped", "reason": skip_reason} if skip_reason else
+            {"status": "not-complete", "reason": "cargo-output-not-finalized"}
+        )
+        if skip_reason is None:
+            required_artifact = _required_artifact(command, index, options, checkout)
             # The spool forwards unchanged JSON during the build and lets the
             # lease owner bind its depfile before admitting another build.
             evidence_owner = cwd / ".kda" / "analyzer-dependencies"
@@ -281,7 +382,7 @@ def main(argv=None):
                   _cargo_output_spool() as spool):
                 output = Path(spool) / "cargo.jsonl"
                 with output.open("xb", buffering=0) as writer, output.open("rb") as reader:
-                    observer = _CargoBuildOutput(reader, cwd, record)
+                    observer = _CargoBuildOutput(reader, cwd, record, required_artifact)
                     try:
                         result = run_build(command, stdout=writer, observe_output=observer.forward,
                                            after_output=observer.finish, **run_options)

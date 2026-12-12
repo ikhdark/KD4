@@ -8,10 +8,11 @@ use tokio::{
 };
 
 use tungstenite::{
-    client::uri_port,
-    error::Error,
+    client::{uri_mode, uri_port},
+    error::{Error, UrlError},
     handshake::client::{Request, Response},
     protocol::WebSocketConfig,
+    stream::Mode,
 };
 
 use crate::{domain, stream::MaybeTlsStream, Connector, IntoClientRequest, WebSocketStream};
@@ -90,6 +91,13 @@ async fn connect(
 ) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response), Error> {
     let domain = domain(&request)?;
     let port = uri_port(request.uri())?;
+
+    if (!cfg!(any(feature = "native-tls", feature = "__rustls-tls"))
+        || matches!(&connector, Some(Connector::Plain)))
+        && matches!(uri_mode(request.uri())?, Mode::Tls)
+    {
+        return Err(Error::Url(UrlError::TlsFeatureNotEnabled));
+    }
 
     let socket = connect_socket(&request, &domain, port, disable_nagle).await?;
 

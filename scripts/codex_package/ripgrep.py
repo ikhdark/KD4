@@ -16,6 +16,24 @@ RIPGREP_VERSION = "16.0.0"
 RIPGREP_MANIFEST = REPO_ROOT / "third_party" / "ripgrep" / "Cargo.toml"
 
 
+def validate_bundled_ripgrep_source() -> None:
+    for path in (RIPGREP_MANIFEST, RIPGREP_MANIFEST.with_name("Cargo.lock")):
+        if not path.is_file():
+            raise RuntimeError(f"Required bundled ripgrep source is missing: {path}")
+    try:
+        with RIPGREP_MANIFEST.open("rb") as handle:
+            package = tomllib.load(handle).get("package")
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+        raise RuntimeError(
+            f"Invalid bundled ripgrep manifest {RIPGREP_MANIFEST}: {error}"
+        ) from error
+    version = package.get("version") if isinstance(package, dict) else None
+    if version != RIPGREP_VERSION:
+        raise RuntimeError(
+            f"Expected bundled ripgrep {RIPGREP_VERSION}, found {version!r}: {RIPGREP_MANIFEST}"
+        )
+
+
 def resolve_rg_bin(
     spec: TargetSpec,
     rg_bin: Path | None,
@@ -33,14 +51,8 @@ def resolve_rg_bin(
 
     if build_outputs is None:
         raise RuntimeError("The bundled ripgrep build requires a package output scope")
-    for path in (RIPGREP_MANIFEST, RIPGREP_MANIFEST.with_name("Cargo.lock")):
-        if not path.is_file():
-            raise RuntimeError(f"Required bundled ripgrep source is missing: {path}")
-    with RIPGREP_MANIFEST.open("rb") as handle:
-        version = tomllib.load(handle).get("package", {}).get("version")
-    if version != RIPGREP_VERSION:
-        raise RuntimeError(f"Expected bundled ripgrep {RIPGREP_VERSION}, found {version}")
-
+    # Repeat the preflight check before launching Cargo in case the checkout changed.
+    validate_bundled_ripgrep_source()
     return build_ripgrep(
         spec,
         cargo=cargo,

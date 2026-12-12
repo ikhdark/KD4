@@ -234,14 +234,18 @@ impl AutoCfg {
             let output = try!(ac.new_probe_dir());
             ac.probe_in(&output, format_args!("{}", PROBE_DOC))
         };
-        if baseline.is_err() {
+        if let Err(std) = baseline {
             let output = try!(ac.new_probe_dir());
-            if ac.probe_in(&output, format_args!("#![no_std]\n{}", PROBE_DOC)).is_ok() {
-                ac.no_std = true;
-            } else {
-                // Neither worked, so assume nothing...
-                let warning = b"warning: autocfg could not probe for `std`\n";
-                stderr().write_all(warning).ok();
+            match ac.probe_in(&output, format_args!("#![no_std]\n{}", PROBE_DOC)) {
+                Ok(()) => ac.no_std = true,
+                Err(no_std) => {
+                    // A failed compiler invocation is not evidence about std.
+                    // Prefer a concrete I/O failure over a compiler exit status.
+                    if !no_std.warn_io("no_std") && !std.warn_io("std") {
+                        let warning = b"warning: autocfg could not probe for `std`\n";
+                        stderr().write_all(warning).ok();
+                    }
+                }
             }
         }
         Ok(ac)
@@ -349,10 +353,10 @@ impl AutoCfg {
 
     fn probe_fmt<'a>(&self, source: Arguments<'a>) -> Result<(), Error> {
         let output = try!(self.new_probe_dir());
-        self.probe_in(&output, source)
+        self.probe_in(&output, source).map_err(ProbeError::into_error)
     }
 
-    fn probe_in<'a>(&self, output: &ProbeDir, source: Arguments<'a>) -> Result<(), Error> {
+    fn probe_in<'a>(&self, output: &ProbeDir, source: Arguments<'a>) -> Result<(), ProbeError> {
         let mut command = self.rustc.command();
         command
             .arg("--crate-name")
@@ -373,7 +377,7 @@ impl AutoCfg {
         command.args(&self.rustflags);
 
         command.arg("-").stdin(Stdio::piped());
-        let mut child = try!(command.spawn().map_err(error::from_io));
+        let mut child = try!(command.spawn().map_err(|e| ProbeError::io("launch rustc or its wrapper", e)));
         write_probe_and_wait(&mut child, source)
     }
 
@@ -604,7 +608,42 @@ impl AutoCfg {
     }
 }
 
-fn write_probe_and_wait<'a>(child: &mut Child, source: Arguments<'a>) -> Result<(), Error> {
+// Retain the failed operation for the baseline diagnostic without changing the
+// public probe error returned by probe_raw.
+#[derive(Debug)]
+enum ProbeError {
+    Io(&'static str, Error),
+    Exit(Error),
+}
+
+impl ProbeError {
+    fn io(operation: &'static str, error: io::Error) -> Self {
+        ProbeError::Io(operation, error::from_io(error))
+    }
+
+    fn warn_io(&self, mode: &str) -> bool {
+        match *self {
+            ProbeError::Io(operation, ref error) => {
+                writeln!(
+                    stderr(),
+                    "warning: autocfg could not {} during the {} probe: {}",
+                    operation, mode, error
+                )
+                .ok();
+                true
+            }
+            ProbeError::Exit(_) => false,
+        }
+    }
+
+    fn into_error(self) -> Error {
+        match self {
+            ProbeError::Io(_, error) | ProbeError::Exit(error) => error,
+        }
+    }
+}
+
+fn write_probe_and_wait<'a>(child: &mut Child, source: Arguments<'a>) -> Result<(), ProbeError> {
     let mut stdin = child.stdin.take().expect("rustc stdin");
     let write_result = stdin.write_fmt(source);
     drop(stdin);
@@ -614,13 +653,13 @@ fn write_probe_and_wait<'a>(child: &mut Child, source: Arguments<'a>) -> Result<
         // Reap it and report the original write error, not a cleanup error.
         let _ = child.kill();
         let _ = child.wait();
-        return Err(error::from_io(write_error));
+        return Err(ProbeError::io("write to rustc stdin", write_error));
     }
 
     match child.wait() {
         Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(error::from_exit(status)),
-        Err(error) => Err(error::from_io(error)),
+        Ok(status) => Err(ProbeError::Exit(error::from_exit(status))),
+        Err(error) => Err(ProbeError::io("wait for rustc", error)),
     }
 }
 

@@ -1,3 +1,4 @@
+pub(super) use crate::filter::directive::{split_directives, DirectiveSyntax};
 pub(crate) use crate::filter::directive::{FilterVec, ParseError, StaticDirective};
 use crate::filter::{
     directive::{DirectiveSet, Match},
@@ -119,6 +120,7 @@ impl Directive {
     }
 
     pub(super) fn parse(from: &str, regex: bool) -> Result<Self, ParseError> {
+        let from = from.trim();
         let mut cur = Self {
             level: LevelFilter::TRACE,
             target: None,
@@ -140,7 +142,7 @@ impl Directive {
 
         use ParseState::*;
         let mut state = Start;
-        for (i, c) in from.trim().char_indices() {
+        for (i, c) in from.char_indices() {
             state = match (state, c) {
                 (Start, '[') => Span { span_start: i + 1 },
                 (Start, c) if !['-', ':', '_'].contains(&c) && !c.is_alphanumeric() => {

@@ -325,7 +325,7 @@ where
     I: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FromFnLayer")
+        f.debug_struct("FromFn")
             .field("f", &format_args!("{}", type_name::<F>()))
             .field("inner", &self.inner)
             .field("state", &self.state)

@@ -24,13 +24,19 @@ impl Matchers {
 unsafe impl Sync for Matchers {}
 unsafe impl Send for Matchers {}
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Settings {
+    pub(crate) config: Config,
+    pub(crate) sort_results: bool,
+    pub(crate) reverse_items: bool,
+}
+
 pub(crate) struct Worker<T: Sync + Send + 'static> {
     pub(crate) running: bool,
     matchers: Matchers,
     pub(crate) matches: Vec<Match>,
     pub(crate) pattern: MultiPattern,
-    pub(crate) sort_results: bool,
-    pub(crate) reverse_items: bool,
+    pub(crate) settings: Settings,
     pub(crate) canceled: Arc<AtomicBool>,
     pub(crate) was_canceled: bool,
     pub(crate) last_snapshot: u32,
@@ -42,16 +48,17 @@ impl<T: Sync + Send + 'static> Worker<T> {
     pub(crate) fn item_count(&self) -> u32 {
         self.last_snapshot - self.in_flight.len() as u32
     }
-    pub(crate) fn update_config(&mut self, config: Config) {
-        for matcher in self.matchers.0.iter_mut() {
-            matcher.get_mut().config = config.clone();
+    pub(crate) fn apply_settings(&mut self, settings: &Settings) -> bool {
+        // Atom matching mutates each matcher's case and normalization flags.
+        // Compare against the requested configuration, not that working state.
+        let rescore = self.settings.config != settings.config;
+        if rescore {
+            for matcher in self.matchers.0.iter_mut() {
+                matcher.get_mut().config = settings.config.clone();
+            }
         }
-    }
-    pub(crate) fn sort_results(&mut self, sort_results: bool) {
-        self.sort_results = sort_results;
-    }
-    pub(crate) fn reverse_items(&mut self, reverse_items: bool) {
-        self.reverse_items = reverse_items;
+        self.settings.clone_from(settings);
+        rescore
     }
 
     pub(crate) fn new(
@@ -76,8 +83,11 @@ impl<T: Sync + Send + 'static> Worker<T> {
             matches: Vec::new(),
             // just a placeholder
             pattern: MultiPattern::new(cols as usize),
-            sort_results: true,
-            reverse_items: false,
+            settings: Settings {
+                config,
+                sort_results: true,
+                reverse_items: false,
+            },
             canceled: Arc::new(AtomicBool::new(false)),
             was_canceled: false,
             items: Arc::new(boxcar::Vec::with_capacity(2 * 1024, cols)),
@@ -129,19 +139,15 @@ impl<T: Sync + Send + 'static> Worker<T> {
         }
     }
 
-    fn remove_in_flight_matches(&mut self) {
-        let mut off = 0;
-        self.in_flight.retain(|&i| {
-            let is_in_flight = self.items.get(i).is_none();
-            if is_in_flight {
-                self.matches.remove((i - off) as usize);
-                off += 1;
-            }
-            is_in_flight
-        });
-    }
-
     unsafe fn process_new_items_trivial(&mut self) {
+        self.in_flight.retain(|&idx| {
+            if self.items.get(idx).is_some() {
+                self.matches.push(Match { score: 0, idx });
+                false
+            } else {
+                true
+            }
+        });
         let new_snapshot = self.items.snapshot(self.last_snapshot);
         if new_snapshot.end() != self.last_snapshot {
             let end = new_snapshot.end();
@@ -157,7 +163,12 @@ impl<T: Sync + Send + 'static> Worker<T> {
         }
     }
 
-    pub(crate) unsafe fn run(&mut self, pattern_status: pattern::Status, cleared: bool) {
+    pub(crate) unsafe fn run(
+        &mut self,
+        pattern_status: pattern::Status,
+        cleared: bool,
+        order_only: bool,
+    ) {
         self.running = true;
         self.was_canceled = false;
 
@@ -165,6 +176,11 @@ impl<T: Sync + Send + 'static> Worker<T> {
             self.last_snapshot = 0;
             self.in_flight.clear();
             self.matches.clear();
+        }
+
+        if order_only {
+            self.was_canceled = self.sort_matches();
+            return;
         }
 
         // TODO: be smarter around reusing past results for rescoring
@@ -217,7 +233,7 @@ impl<T: Sync + Send + 'static> Worker<T> {
     }
 
     unsafe fn sort_matches(&mut self) -> bool {
-        if self.sort_results {
+        if self.settings.sort_results {
             par_quicksort(
                 &mut self.matches,
                 |match1, match2| {
@@ -246,7 +262,7 @@ impl<T: Sync + Send + 'static> Worker<T> {
                         .map(|haystack| haystack.len() as u32)
                         .sum();
                     if len1 == len2 {
-                        if self.reverse_items {
+                        if self.settings.reverse_items {
                             match2.idx < match1.idx
                         } else {
                             match1.idx < match2.idx
@@ -267,7 +283,7 @@ impl<T: Sync + Send + 'static> Worker<T> {
                     if match2.idx == u32::MAX {
                         return true;
                     }
-                    if self.reverse_items {
+                    if self.settings.reverse_items {
                         match2.idx < match1.idx
                     } else {
                         match1.idx < match2.idx
@@ -279,10 +295,20 @@ impl<T: Sync + Send + 'static> Worker<T> {
     }
 
     fn reset_matches(&mut self) {
+        // Parallel collection does not preserve slot order. Recheck readiness
+        // before rebuilding, then skip exactly the slots that are still pending.
+        self.in_flight.retain(|&idx| self.items.get(idx).is_none());
+        self.in_flight.sort_unstable();
+        self.in_flight.dedup();
+        let mut pending = self.in_flight.iter().copied().peekable();
         self.matches.clear();
         self.matches
-            .extend((0..self.last_snapshot).map(|idx| Match { score: 0, idx }));
-        // there are usually only very few in flight items (one for each writer)
-        self.remove_in_flight_matches();
+            .extend((0..self.last_snapshot).filter_map(|idx| {
+                if pending.next_if_eq(&idx).is_some() {
+                    None
+                } else {
+                    Some(Match { score: 0, idx })
+                }
+            }));
     }
 }

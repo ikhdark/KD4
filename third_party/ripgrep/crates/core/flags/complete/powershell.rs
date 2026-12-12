@@ -15,22 +15,61 @@ Register-ArgumentCompleter -Native -CommandName 'rg' -ScriptBlock {
 !VALUE_OPTIONS!
 
   $valueSpec = $null
+  $valueName = ''
+  $typeArgs = [System.Collections.Generic.List[string]]::new()
+  $literalContext = $true
   $hasPositional = $false
   for ($i = 1; $i -lt $commandAst.CommandElements.Count; $i++) {
     $element = $commandAst.CommandElements[$i]
     if ($element.Extent.EndOffset -ge $cursorPosition) { break }
+    $token = $element.Extent.Text
+    if ($element -is [StringConstantExpressionAst]) {
+      $token = $element.Value
+    } elseif ($element -isnot [CommandParameterAst] -or $null -ne $element.Argument) {
+      # Do not invoke arbitrary expressions or guess how many arguments they yield.
+      $literalContext = $false
+    }
     if ($null -ne $valueSpec) {
+      if ($valueName -ceq '--type-add' -or $valueName -ceq '--type-clear') {
+        $typeArgs.Add("$valueName=$token")
+      }
       $valueSpec = $null
       continue
     }
-    $token = $element.Extent.Text
-    if ($element -is [StringConstantExpressionAst]) { $token = $element.Value }
+
     if ($token -ceq '--' -or $token -ceq '--%') {
       [CompletionCompleters]::CompleteFilename($wordToComplete)
       return
     }
-    $valueSpec = $valueOptions[$token]
-    if (!$token.StartsWith('-')) { $hasPositional = $true }
+    if ($token.StartsWith('--')) {
+      $equals = $token.IndexOf('=')
+      if ($equals -lt 0) {
+        if ($token -ceq '--no-config') { $typeArgs.Add($token) }
+        $valueName = $token
+        $valueSpec = $valueOptions[$token]
+      } else {
+        $name = $token.Substring(0, $equals)
+        if ($name -ceq '--type-add' -or $name -ceq '--type-clear') {
+          $typeArgs.Add($token)
+        }
+      }
+    } elseif ($token.StartsWith('-')) {
+      # Short switches can be grouped. The first value option consumes the rest.
+      for ($j = 1; $j -lt $token.Length; $j++) {
+        $short = $token[$j]
+        $spec = $valueOptions["-$short"]
+        if ($null -ne $spec) {
+          if ($j -eq $token.Length - 1) {
+            $valueName = "-$short"
+            $valueSpec = $spec
+          }
+          break
+        }
+        if (!'!SHORT_SWITCHES!'.Contains($short)) { break }
+      }
+    } else {
+      $hasPositional = $true
+    }
   }
 
   $value = $wordToComplete
@@ -58,7 +97,9 @@ Register-ArgumentCompleter -Native -CommandName 'rg' -ScriptBlock {
     if ($valueSpec -is [array]) {
       $choices = $valueSpec
     } elseif ($valueSpec -eq 'filetype') {
-      $choices = @('all'; (& ($commandAst.GetCommandName()) --type-list) -replace ':.*$', '')
+      $typeFlags = @()
+      if ($literalContext) { $typeFlags = $typeArgs.ToArray() }
+      $choices = @('all'; (& ($commandAst.GetCommandName()) @typeFlags --type-list) -replace ':.*$', '')
     } elseif ($valueSpec -eq 'executable') {
       $choices = Get-Command -Name ([WildcardPattern]::Escape($value) + '*') `
         -CommandType Application -ErrorAction SilentlyContinue |
@@ -97,6 +138,7 @@ const TEMPLATE_FLAG: &'static str = "[CompletionResult]::new('!DASH_NAME!', '!NA
 pub(crate) fn generate() -> String {
     let mut flags = String::new();
     let mut value_options = String::new();
+    let mut short_switches = String::from("hV");
     for (i, flag) in FLAGS.iter().enumerate() {
         let doc = flag.doc_short().replace("'", "''");
 
@@ -136,7 +178,11 @@ pub(crate) fn generate() -> String {
             );
         }
 
-        if !flag.is_switch() {
+        if flag.is_switch() {
+            if let Some(byte) = flag.name_short() {
+                short_switches.push(char::from(byte));
+            }
+        } else {
             let spec = match flag.completion_type() {
                 CompletionType::Filename => "'filename'".to_string(),
                 CompletionType::Executable => "'executable'".to_string(),
@@ -168,6 +214,7 @@ pub(crate) fn generate() -> String {
         .trim_start()
         .replace("!FLAGS!", &flags)
         .replace("!VALUE_OPTIONS!", value_options.trim_end())
+        .replace("!SHORT_SWITCHES!", &short_switches)
 }
 
 fn powershell_choices<'a>(choices: impl Iterator<Item = &'a str>) -> String {

@@ -19,6 +19,7 @@ import codecs
 import contextlib
 import ctypes
 import json
+import math
 import os
 import queue
 import subprocess
@@ -38,12 +39,44 @@ if __name__ == "__main__":
     sys.modules["scripts.common.process_owner"] = sys.modules[__name__]
 
 
-class Operation:
-    def __init__(self, timeout=None):
-        self.deadline = time.monotonic() + timeout if timeout else None
-        self.cancelled = threading.Event()
+def _validate_timeout(timeout, *, optional=False):
+    if optional and timeout is None:
+        return
+    if timeout is None or not math.isfinite(timeout) or timeout <= 0:
+        requirement = "a finite positive number of seconds"
+        if optional:
+            requirement = f"None or {requirement}"
+        raise ValueError(f"timeout must be {requirement}")
+
+
+class _OperationCancellation:
+    def __init__(self):
+        self.event = threading.Event()
         self.error = None
         self.lock = threading.Lock()
+
+
+class Operation:
+    def __init__(self, timeout=None, *, parent=None):
+        _validate_timeout(timeout, optional=True)
+        self.deadline = None if timeout is None else time.monotonic() + timeout
+        self._cancellation = _OperationCancellation() if parent is None else parent._cancellation
+        if parent is not None and parent.deadline is not None:
+            self.deadline = parent.deadline if self.deadline is None else min(
+                parent.deadline, self.deadline
+            )
+        self.cancelled = self._cancellation.event
+
+    @property
+    def error(self):
+        return self._cancellation.error
+
+    def cancel_after_failure(self, error):
+        with self._cancellation.lock:
+            already_cancelled = isinstance(error, CancelledError) and self.cancelled.is_set()
+            if self.error is None and not already_cancelled:
+                self._cancellation.error = error
+            self.cancelled.set()
 
     def check(self):
         if self.cancelled.is_set():
@@ -63,13 +96,15 @@ def check_operation():
 
 @contextlib.contextmanager
 def operation(timeout=None):
+    """Share cancellation; a finite positive timeout can only tighten a parent deadline."""
     current = _operation.get()
-    if current is not None:
+    if current is not None and timeout is None:
         yield current
         return
-    token = _operation.set(Operation(timeout))
+    scope = Operation(timeout, parent=current)
+    token = _operation.set(scope)
     try:
-        yield _operation.get()
+        yield scope
     finally:
         _operation.reset(token)
 
@@ -82,19 +117,26 @@ class OwnedThreadPoolExecutor(ThreadPoolExecutor):
 
     def submit(self, fn, /, *args, **kwargs):
         context = copy_context()
+        scope = self.operation
+        current = _operation.get()
+        if (
+            current is not None
+            and current._cancellation is scope._cancellation
+            and current.deadline is not None
+            and (scope.deadline is None or current.deadline < scope.deadline)
+        ):
+            # Keep a tighter scope when this work starts on another thread,
+            # including when its deadline expired while the work was queued.
+            scope = current
 
         def execute():
-            token = _operation.set(self.operation)
+            token = _operation.set(scope)
             try:
-                self.operation.check()
-                try:
-                    return fn(*args, **kwargs)
-                except BaseException as error:
-                    with self.operation.lock:
-                        if self.operation.error is None:
-                            self.operation.error = error
-                        self.operation.cancelled.set()
-                    raise
+                scope.check()
+                return fn(*args, **kwargs)
+            except BaseException as error:
+                scope.cancel_after_failure(error)
+                raise
             finally:
                 _operation.reset(token)
 
@@ -375,9 +417,12 @@ def run_owned(
 ):
     """Run once; settle the Windows job before draining terminal output.
 
+    ``timeout`` is a finite positive number of seconds, or ``None`` for no
+    command-specific deadline. An active operation's deadline still applies.
     Timeout/cancellation exceptions retain captured ``output`` and ``stderr``.
     They remain failures even when cleanup successfully closes both pipes.
     """
+    _validate_timeout(timeout, optional=True)
     check_operation()
     if prepare_sccache:
         # Retain the legacy caller flag, but never contact or start a cache
@@ -393,7 +438,7 @@ def run_owned(
     child_exit = None
     try:
         with owned_process(args, **kwargs) as process:
-            deadline = time.monotonic() + timeout if timeout else None
+            deadline = None if timeout is None else time.monotonic() + timeout
             while True:
                 check_operation()
                 if on_poll is not None:
@@ -469,12 +514,13 @@ def run_finite(
 
     `observe` receives decoded chunks before diagnostic-tail truncation. Full logs
     are deliberately not persisted; callers must reject truncated machine output.
-    The deadline covers the primary command. Once it exits, the Windows job
-    is settled before the remaining output is drained. Capture uses one
+    A finite positive timeout covers the primary command. Once it exits, the
+    Windows job is settled before the remaining output is drained. Capture uses one
     buffered binary pipe; stderr can be merged, inherited, or redirected.
     """
-    if timeout <= 0 or output_limit <= 0:
-        raise ValueError("timeout and output_limit must be positive")
+    _validate_timeout(timeout)
+    if output_limit <= 0:
+        raise ValueError("output_limit must be positive")
     if stderr == subprocess.PIPE:
         raise ValueError("run_finite requires stderr to be merged, inherited, or redirected")
     if (
@@ -632,7 +678,7 @@ def main(argv=None):
     parser.add_argument(
         "--prepare-sccache",
         action="store_true",
-        help="Initialize a configured shared sccache before the owned command.",
+        help="Compatibility flag: bypass shared sccache without starting its daemon; keep explicit non-sccache wrappers.",
     )
     parser.add_argument(
         "--cargo-resources", action="store_true",

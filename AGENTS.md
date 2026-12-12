@@ -18,7 +18,7 @@
 
 ## Mandatory Benchmark Acceptance Criteria
 
-Every proposed optimization MUST demonstrate measurable improvement against the baseline in all of the following areas. No exceptions.
+Every proposed optimization MUST demonstrate measurable improvement against the baseline in at least one of the following areas while never regressing the others. No exceptions.
 
 - Prompt-cache stability and cache invalidation prevention.
 - Redundant reasoning elimination without restricting reasoning depth.

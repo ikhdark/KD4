@@ -14,7 +14,105 @@ listed overlays. The audit's historical tree is not a build input.
 - Outside the active Windows build/run path: 8.
 - Benchmark only: 32. No unmeasured optimization or speedup was adopted.
 
-## Verification
+## 2026-12-11 efficiency audit follow-up
+
+The follow-up addresses correctness without adopting the retrieval helper or
+unbenchmarked work reductions. Finding numbers here refer to
+`KD4_Cargo_Efficiency_Audit.txt`.
+
+- 08: [Timing and JSON completion](timing.json) use the compilation result
+  after warning policy; the analysis log records the final result. Structured
+  rustc warnings also enter Cargo's denial policy without duplicating JSON diagnostics.
+- 09: [Cargo fix](fix-and-cache.json) sends one batch of `Fixed` notices
+  after the last rollback-capable step. An unconfirmed notice does not revert
+  retained edits. Restoration failures identify the affected source paths.
+- 10, 12: [Vendor](operations.json) distinguishes validation I/O errors
+  from invalid or missing content and reports a failed backup deletion as
+  cleanup after publication, not as a failed package replacement.
+- 11: [ProcessBuilder](utility-crates.json) reports a failed stdin write
+  with the collected child status and captured diagnostics, if available.
+- 20: [Future incompatibility reports](compiler.json) distinguish deferred
+  advice from a checked result. Offline builds can refresh deferred advice
+  without introducing a repeat online lookup.
+- 22: COMP-02 remains partial. Exclusive invalidation is in place; skipping
+  a queued rebuild after the lock still needs freshness and scheduler
+  evidence plus a representative overlapping-build benchmark.
+
+The isolated Windows MSVC build authenticated the pinned source, applied all
+12 overlays (106 files), and produced Cargo 1.100.1. On that binary, the same
+warning-producing crate succeeded with `json` in warn mode and exited 101
+with either `json` or `json-render-diagnostics` in deny mode. Both the HTML
+outcome and the JSON completion event agreed with each exit. A separate
+`cargo fix` retained the edit and reported it once. The unstable analysis log
+and the remaining failure-injection paths were not exercised.
+
+## Ten additional source audits (2026-12-11)
+
+The ten supplied Cargo and Rust audits were read in full. Their workflow and
+benchmark recommendations are proposals, not executable instructions. Fixes
+target the pinned Cargo build overlays and KD4's active path-patched crates.
+The historical Cargo import and KDR are unchanged.
+
+| Audit | Disposition |
+|---|---|
+| Cargo Compiler and Agent Efficiency | [Compiler overlay](compiler.json) keeps explicit future-incompatibility details and omits commands for unsaved IDs. Both proc-macro spellings work. Prior SBOM and full dep-info comparison fixes remain. String copies, lazy feature resolution, interning, artifact JSON and build-script history sharing were not adopted. |
+| Cargo Agent Efficiency (2) | [Utilities](utility-crates.json) drain piped status output, distinguish post-spawn I/O from failed launch, and reject a file as a successful directory-creation race. Earlier EOF, stdin support, symlink-chain and cfg ordering fixes remain. Whole-manifest rewriting was not established; parsing/allocation proposals were not adopted. |
+| Cargo Rust Agent Efficiency | [Utilities](utility-crates.json) preserve malformed-URL diagnostics and propagate non-broken-pipe JSON output errors. [Cargo fix](fix-and-cache.json) avoids replacing or claiming byte-identical files, retains multipart rollback, traces partial overlaps, and checks protected directories after path resolution. [Registry overlay](cli-registry.json) retains existing structured rejection and wire-length checks and labels archive I/O accurately. |
+| Cargo CLI Efficiency | [CLI overlay](cli-registry.json) keeps feature-edge defaults for repeated selectors, retains errors for explicit report manifests, and limits version hints to parseable corrections. Existing transitive-override cleanup is preserved; the root write optimization was not adopted. |
+| Rust Agent Efficiency (2) | Corrected the async-trait expansion example, Axum zero-capture hint, and autocfg compiler-I/O diagnostics at the live crate owners. Optional path behavior, atoi's consumed-width contract and atomic ordering are unchanged. The Axum pair-index case still needs a compatibility decision for the public error. |
+| Cargo CLI Efficiency (1) | [CLI overlay](cli-registry.json) rejects mixed Git selectors and resolves bare feature qualifiers for a unique version-qualified add specification. Help registry reuse and listing setup avoidance were not adopted. |
+| Rust Retrieval and Agent Efficiency (2) | [Utilities](utility-crates.json) correct both build-rs cfg examples. The BM25 measurements did not cover KD4's tool-search ranking path; no retrieval, build-script or handler optimization was adopted. |
+| Rust Agent Efficiency (3) | No live defect was established for the ArrayVec, async-channel, executor or broadcast behaviors described by the audit. The async-broadcast and async-executor copies are not selected in the KD4 lockfile. No retrieval heuristic or cost estimate was adopted. |
+| KD4 Cargo Lint Efficiency | [Diagnostics overlay](diagnostics.json) attributes unknown lints to their declaring tables, renders valid TOML escapes, fixes the snake-case package example and suppresses unsafe feature rename patches without suppressing the findings. The lint traversal and formatting proposals were not adopted. |
+| KD4 Cargo Config and Diagnostics Efficiency | [Config overlay](config.json) transfers the winning list's definition along with its elements; sibling key restoration and build settings invalidation already existed. [Diagnostics overlay](diagnostics.json) locates gated lint declarations, avoids moving entire profiles and gives the first emitted binary lint its provenance. Deserialization, cloning and scan proposals were not adopted. |
+
+The Windows MSVC entrypoint completed both the initial build and the rebuild
+after the utility overlay changed. A local runner reproduced the wrong
+relative base on the installed binary; the rebuilt path used the override's
+directory and the default runner still worked. Disposable workloads verified
+feature-tree output, Git selector rejection, selected lint spans and guidance,
+and inline future warnings without a retrieval command when the report write
+failed. The process workload drained both pipes without configured stdin,
+transferred 1 MiB in each direction, retained final partial lines, and reported
+a broken stdin write as post-launch with exit code 7 and stderr. The autocfg
+probe preserved version detection when its compiler wrapper could not launch.
+
+Concurrent build edits replaced the shared executable during verification.
+They were preserved; the overlapping overlay preimages matched in required
+order. The runner, lint and report paths were also observed on a digest-checked
+snapshot of the replacement executable. These are targeted observations,
+not verification of every failure mode. The report manifest gate, live
+registry behavior, and original diagnostic-time source identity in Cargo fix
+were not exercised. The latter cannot be established by the final write guard
+alone. Same-stem external depfiles still need a compatible routing contract;
+an unrelated session-report limit overflow was noted but not changed.
+Nothing was installed or published; no tests or matched efficiency
+benchmarks were run.
+
+## Cargo Utilities efficiency audits
+
+- [Progress](timing.json) compares terminal report state as well as rendered
+  text and samples terminal width once per frame. The two throttle callers
+  already use `print_now` after reserving a tick.
+- [Source correctness](source-correctness.json) warns if the configured
+  documentation viewer exits unsuccessfully without changing Cargo's
+  best-effort `doc --open` result. Windows timing reports omit invalid CPU
+  intervals instead of plotting them as zero usage.
+- The [HTTP worker overlay](registry-transport.json) already removed the
+  exponential backoff and bounds each wait by libcurl's timer; it also
+  accounts for low speed per transfer. The historical import is unchanged.
+- The queue, completion, logging, cache, and allocation proposals have no
+  qualifying benchmark. Both Git transfer-rate callers sample at separate
+  intervals, so a same-timestamp counter update was not established there.
+
+The pinned Windows release build applied all 12 overlays to 109 files.
+An offline documentation build at width 20 emitted multiple terminal
+progress reports and wrote 10 finite CPU samples to the HTML timing report.
+The configured viewer read the generated index in both runs. Cargo warned
+for exit 37, did not warn for exit 0, and exited successfully in both.
+A live terminal resize and invalid CPU sampling interval were not induced.
+
+## Historical verification
 
 The Windows entrypoint authenticated the archive, applied ten required overlays
 to 76 staged files, and completed the locked, all-static MSVC release build
@@ -145,7 +243,7 @@ The renamed Rustup locator has only local call sites; the ledger's ambiguous
 | COMP-23 | Linux CPU usage double-counts guest execution time | Outside active workflow | [timing](timing.json) | Linux `/proc/stat` CPU arithmetic; outside the Windows run workflow. |
 | COMP-24 | Windows CPU reporting is limited to the primary processor group on large systems | Partial | [timing](timing.json) | Reports label processor-group measurement scope; whole-machine aggregation remains open. |
 | COMP-25 | One non-UTF-8 byte can hide an entire failed process output stream | Source patched | [utility-crates](utility-crates.json) |  |
-| COMP-26 | Future-incompatibility suggestions can block after Finished and repeat work on unchanged reports | Partial | [compiler](compiler.json) | Unchanged/local-only cases and contended locks no longer trigger the optional lookup. First-seen registry lookups after Finished still need a bounded/cache-only API. |
+| COMP-26 | Future-incompatibility suggestions can block after Finished and repeat work on unchanged reports | Partial | [compiler](compiler.json) | Checked or local-only reports skip the optional lookup; a matching deferred report can refresh in offline mode without retrying an online lookup. Contended locks never wait. First-seen registry lookups after Finished still need a bounded/cache-only API. |
 | COMP-27 | Removing all build-script rerun directives can force an extra incremental rebuild | Open | [compiler](compiler.json) | Removing the last explicit build-script rerun directive still needs an on-demand coordinator package fingerprint; scanning every explicit-script case is not an acceptable substitute. |
 | COMP-28 | Dependency dequeue repeatedly scans every remaining unit | Benchmark only | — | No measured benefit; no optimization adopted. |
 | COMP-29 | Priority setup materializes a transitive reverse-dependency set for every unit | Benchmark only | — | No measured benefit; no optimization adopted. |

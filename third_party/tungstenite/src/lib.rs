@@ -11,8 +11,8 @@
     unused_imports,
     unused_import_braces
 )]
-// This can be removed when `error::Error::Http`, `handshake::HandshakeError::Interrupted` and
-// `handshake::server::ErrorResponse` are boxed.
+// Keep this allowance for the unboxed `handshake::HandshakeError::Interrupted` and
+// `handshake::server::ErrorResponse`.
 #![allow(clippy::result_large_err)]
 
 #[cfg(feature = "handshake")]

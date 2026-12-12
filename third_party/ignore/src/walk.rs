@@ -1561,8 +1561,10 @@ impl WalkParallel {
             let mut visitor = builder.build();
             if self.paths.len() > 0 {
                 if let Some(err) = self.ig_root.initialization_error() {
-                    visitor.visit(Err(err));
-                    return;
+                    let fatal = err.is_ignore_reader_failure();
+                    if visitor.visit(Err(err)) == WalkState::Quit || fatal {
+                        return;
+                    }
                 }
             }
             let mut paths = Vec::new().into_iter();

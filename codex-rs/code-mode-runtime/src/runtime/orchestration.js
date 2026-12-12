@@ -1882,7 +1882,8 @@
             reasons.push("file_limit");
             truncated = true;
           } else {
-            const structural = enclosing && /\.(rs|py)$/i.test(entry.path);
+            // Match the native structural parser's source extensions (code_sections.rs).
+            const structural = enclosing && /\.(rs|py|js|mjs|cjs|jsx)$/i.test(entry.path);
             if (enclosing && !structural) reasons.push("enclosing_unsupported");
             if (entry.count > hits.length) {
               reasons.push("match_limit");

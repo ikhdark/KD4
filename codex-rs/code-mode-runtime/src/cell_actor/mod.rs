@@ -442,7 +442,8 @@ async fn run_cell<H: CellHost>(
                             .as_ref()
                             .and_then(|observer| observer_timer(observer, !content_items.is_empty()));
                     }
-                    RuntimeEvent::ContentItem { item, admitted_bytes } => {
+                    RuntimeEvent::ContentItem { leading_item, item, admitted_bytes } => {
+                        content_items.extend(leading_item.into_iter().map(output_item));
                         content_items.push(output_item(item));
                         admitted_output_bytes =
                             admitted_output_bytes.saturating_add(admitted_bytes);

@@ -25,6 +25,25 @@ use crate::process::SpawnedProcess;
 use crate::process::TerminalSize;
 use crate::process::publish_exit_status;
 
+/// `CreateProcessW` refused to create the ConPTY child. Setup, deadline and
+/// post-creation failures must not use this marker.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct ConPtySpawnError(pub std::io::Error);
+
+#[cfg(windows)]
+impl std::fmt::Display for ConPtySpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for ConPtySpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
 
 #[cfg(not(unix))]
 struct PtyChildTerminator {

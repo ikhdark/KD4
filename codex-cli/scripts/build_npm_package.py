@@ -153,11 +153,6 @@ def main() -> int:
     if not version:
         raise RuntimeError("Must specify --version or --release-version.")
 
-    validate_notice_inputs()
-    staging_dir = prepare_staging_dir(args.staging_dir)
-
-    stage_sources(staging_dir, version, package)
-
     vendor_src = args.vendor_src.resolve() if args.vendor_src else None
     native_components = PACKAGE_NATIVE_COMPONENTS.get(package, [])
     target_filter = PACKAGE_TARGET_FILTERS.get(package)
@@ -171,6 +166,21 @@ def main() -> int:
                 "pointing to a directory containing pre-installed binaries."
             )
 
+        validate_vendor_source(vendor_src)
+
+    if args.pack_output is not None:
+        validate_pack_paths(
+            args.pack_output,
+            cli_tarball=args.cli_tarball,
+            native_tarball=args.native_tarball,
+        )
+
+    validate_notice_inputs()
+    staging_dir = prepare_staging_dir(args.staging_dir)
+
+    stage_sources(staging_dir, version, package)
+
+    if native_components and vendor_src is not None:
         copy_native_binaries(
             vendor_src,
             staging_dir,
@@ -398,9 +408,10 @@ def stage_codex_sdk_sources(staging_dir: Path) -> None:
     if readme_src.exists():
         shutil.copy2(readme_src, staging_dir / "README.md")
 
-    license_src = REPO_ROOT / "LICENSE"
-    if license_src.exists():
-        shutil.copy2(license_src, staging_dir / "LICENSE")
+
+def validate_vendor_source(vendor_src: Path) -> None:
+    if not vendor_src.is_dir():
+        raise RuntimeError(f"Vendor source directory not found: {vendor_src}")
 
 
 def copy_native_binaries(
@@ -411,8 +422,7 @@ def copy_native_binaries(
     expected_version: str | None = None,
 ) -> None:
     vendor_src = vendor_src.resolve()
-    if not vendor_src.exists():
-        raise RuntimeError(f"Vendor source directory not found: {vendor_src}")
+    validate_vendor_source(vendor_src)
 
     components_set = set(components)
     if not components_set:
@@ -498,6 +508,21 @@ def copy_native_binaries(
             )
 
 
+def validate_pack_paths(
+    output_path: Path,
+    *,
+    cli_tarball: Path | None,
+    native_tarball: Path | None,
+) -> Path:
+    output_path = output_path.resolve()
+    if output_path.exists() and not output_path.is_file():
+        raise RuntimeError(f"npm pack output must be a file: {output_path}")
+    for option, tarball in (("--cli-tarball", cli_tarball), ("--native-tarball", native_tarball)):
+        if tarball is not None and not tarball.is_file():
+            raise RuntimeError(f"{option} must be an existing file: {tarball}")
+    return output_path
+
+
 def run_npm_pack(
     staging_dir: Path,
     output_path: Path,
@@ -505,9 +530,9 @@ def run_npm_pack(
     cli_tarball: Path | None = None,
     native_tarball: Path | None = None,
 ) -> Path:
-    output_path = output_path.resolve()
-    if output_path.exists() and not output_path.is_file():
-        raise RuntimeError(f"npm pack output must be a file: {output_path}")
+    output_path = validate_pack_paths(
+        output_path, cli_tarball=cli_tarball, native_tarball=native_tarball
+    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="codex-npm-pack-", dir=output_path.parent) as pack_dir_str:

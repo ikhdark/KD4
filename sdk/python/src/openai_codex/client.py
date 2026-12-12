@@ -1514,6 +1514,7 @@ class CodexClient:
                         notification.method == "item/agentMessage/delta"
                         and isinstance(notification.payload, AgentMessageDeltaNotification)
                         and notification.payload.turn_id == turn_id
+                        and notification.payload.thread_id == thread_id
                     ):
                         yield notification.payload
                         continue
@@ -1522,6 +1523,8 @@ class CodexClient:
                         and isinstance(notification.payload, TurnCompletedNotification)
                         and notification.payload.turn.id == turn_id
                     ):
+                        if notification.payload.thread_id != thread_id:
+                            raise CodexError("turn completion returned a different thread")
                         completed = True
                         _raise_for_failed_turn(notification.payload.turn)
                         break

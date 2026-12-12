@@ -1097,10 +1097,11 @@ impl McpConnectionManager {
     /// Monotonic identity for in-place changes to this manager's model-facing
     /// tool catalog. Replacing the manager is tracked by the owning runtime
     /// generation; this revision covers refreshes that reuse the manager.
-    pub fn tool_catalog_revision(&self) -> u64 {
+    pub async fn tool_catalog_revision(&self) -> u64 {
         for client in self.clients.values() {
             // Revoke invalid donor snapshots before reusing an aggregate.
             client.deferred_snapshot();
+            client.observe_catalog_transport_health().await;
         }
         self.tool_catalog_revision.load(Ordering::Acquire)
             // Pending servers are omitted from snapshots. Their first completed
@@ -1277,13 +1278,13 @@ impl McpConnectionManager {
     pub async fn list_all_tools_snapshot(&self) -> Arc<Vec<ToolInfo>> {
         // Retry one raced build, but never wait indefinitely for a quiet interval.
         for retry in [true, false] {
-            let revision = self.tool_catalog_revision();
+            let revision = self.tool_catalog_revision().await;
             if let Some(tools) = self.cached_tool_catalog(revision) {
                 return tools;
             }
 
             let tools = self.build_tool_catalog().await;
-            if revision != self.tool_catalog_revision() {
+            if revision != self.tool_catalog_revision().await {
                 if retry {
                     tokio::task::yield_now().await;
                     continue;

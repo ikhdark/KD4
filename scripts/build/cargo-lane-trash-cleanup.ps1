@@ -109,7 +109,7 @@ function Get-SafeTrashDirectory {
             return $null
         }
         $cargoLockNames = @(".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
-        foreach ($name in (@(".lane-active.lock", ".rust-test-runner.lock") + $cargoLockNames)) {
+        foreach ($name in @(".lane-active.lock", ".rust-test-runner.lock")) {
             $activeLock = Join-Path $item.FullName $name
             if (Test-Path -LiteralPath $activeLock) {
                 $probe = [IO.File]::Open($activeLock, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
@@ -120,10 +120,10 @@ function Get-SafeTrashDirectory {
         # contain published evidence or a marker for unconfirmed lane cleanup.
         $children = @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop)
         foreach ($child in $children) {
-            if ($child.Name -in @("test-runner-logs", ".lane-cleanup-unconfirmed") -or
+            if ($child.Name -in ($cargoLockNames + @("test-runner-logs", ".lane-cleanup-unconfirmed")) -or
                 $child.Name.StartsWith(".cargo-messages-", [StringComparison]::OrdinalIgnoreCase)) { return $null }
         }
-        # Cargo holds locks under a profile or a target/profile directory.
+        # Match Python's presence-based Cargo lock exclusion, even for idle locks.
         # Keep this bounded to two levels and never traverse junctions.
         foreach ($child in $children) {
             if (-not $child.PSIsContainer) { continue }
@@ -132,10 +132,9 @@ function Get-SafeTrashDirectory {
             foreach ($profile in $profiles) {
                 if (($profile.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
                 foreach ($name in $cargoLockNames) {
-                    $cargoLock = Join-Path $profile.FullName $name
-                    if (Test-Path -LiteralPath $cargoLock) {
-                        $probe = [IO.File]::Open($cargoLock, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-                        $probe.Dispose()
+                    foreach ($lockEntry in [IO.Directory]::EnumerateFileSystemEntries($profile.FullName, $name)) {
+                        # Match the directory entry even if it is a broken link.
+                        if ([IO.Path]::GetFileName($lockEntry) -eq $name) { return $null }
                     }
                 }
             }

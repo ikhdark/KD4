@@ -107,11 +107,14 @@ impl TaskContext {
         rx.await.map_err(|_| TaskExit::Cancelled)
     }
 
-    /// Update the task's human-readable status message.
+    /// Update the human-readable status message of an active task.
     pub fn set_status_message(&self, message: impl Into<String>) {
         let message = message.into();
         let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        if let Some(entry) = inner.tasks.get_mut(&self.task_id) {
+        if let Some(entry) = inner.tasks.get_mut(&self.task_id)
+            && entry.terminal.is_none()
+            && entry.task.status_message.as_ref() != Some(&message)
+        {
             entry.task.status_message = Some(message);
             entry.touch();
         }
@@ -256,7 +259,7 @@ struct TaskManagerInner {
 }
 
 impl TaskManagerInner {
-    fn settle(&mut self, id: &str, payload: TaskPayload, now: Instant) {
+    fn settle(&mut self, id: &str, mut payload: TaskPayload, now: Instant) {
         let Some(entry) = self.tasks.get_mut(id) else {
             return;
         };
@@ -264,6 +267,10 @@ impl TaskManagerInner {
             return;
         }
         if let Some(deadline) = entry.deadline {
+            // Expiry wins even if no API call has swept this task yet.
+            if deadline <= now {
+                payload = expired_task();
+            }
             self.deadlines.remove(&(deadline, id.to_owned()));
         }
         entry.deadline = task_deadline(now, entry.task.ttl_ms)
@@ -293,11 +300,7 @@ impl TaskManagerInner {
                 if let Some(handle) = entry.join_handle.take() {
                     handle.abort();
                 }
-                self.settle(
-                    &id,
-                    failed_task("task expired: TTL elapsed before completion"),
-                    now,
-                );
+                self.settle(&id, expired_task(), now);
             }
         }
     }
@@ -455,7 +458,8 @@ impl TaskOptions {
 /// tasks whose `ttl_ms` has elapsed are marked `failed` (their operation is
 /// aborted), and terminal tasks are evicted after being retained for one
 /// further `ttl_ms` window past their terminal transition so pollers can
-/// observe the final state.
+/// observe the final state. The running deadline also applies when opening
+/// the operation's start gate and settling its outcome, regardless of sweeps.
 ///
 /// Note that the retention window intentionally extends past the
 /// creation-based lifetime that `ttl_ms` advertises on the wire: a task that
@@ -542,8 +546,9 @@ impl TaskManager {
         };
         let inner = self.owner.inner.clone();
         let id_for_task = task_id.clone();
-        let originating_request = crate::service::ORIGINATING_REQUEST
-            .try_with(|id| id.clone())
+        let originating_request = crate::service::ORIGINATING_REQUEST.try_with(Clone::clone).ok();
+        let originating_version = crate::service::ORIGINATING_PROTOCOL_VERSION
+            .try_with(Clone::clone)
             .ok();
 
         // Serialize expiry/shutdown with operation installation. Tokio does
@@ -557,9 +562,13 @@ impl TaskManager {
             if ready.await.is_err() {
                 return;
             }
-            let result = AssertUnwindSafe(run_task_operation(originating_request, future))
-                .catch_unwind()
-                .await;
+            let result = AssertUnwindSafe(run_task_operation(
+                originating_request,
+                originating_version,
+                future,
+            ))
+            .catch_unwind()
+            .await;
             let payload = match result {
                 Ok(Ok(result)) => match payload_to_object(&result) {
                     Ok(result) => TaskPayload::Completed { result },
@@ -598,16 +607,20 @@ impl TaskManager {
             );
         });
         let mut state = self.owner.inner.lock().expect("task manager lock poisoned");
+        let now = Instant::now();
         if let Some(entry) = state.tasks.get_mut(&task_id)
             && entry.terminal.is_none()
         {
-            entry.join_handle = Some(handle);
-            let _ = start.send(());
-        } else {
-            // Closing the gate is sufficient to prevent polling user work;
-            // abort also releases the captured future promptly.
-            handle.abort();
+            if entry.deadline.is_none_or(|deadline| now < deadline) {
+                entry.join_handle = Some(handle);
+                let _ = start.send(());
+                return task;
+            }
+            state.settle(&task_id, expired_task(), now);
         }
+        // Closing the gate prevents polling user work; abort also releases
+        // the captured future promptly.
+        handle.abort();
         task
     }
 
@@ -637,14 +650,18 @@ impl TaskManager {
             .tasks
             .get_mut(task_id)
             .ok_or_else(|| unknown_task(task_id))?;
+        let mut changed = false;
         for (key, value) in input_responses {
             if let Some((_, tx)) = entry.pending_inputs.remove(&key) {
+                changed = true;
                 // Receiver dropped means the operation moved on; ignore.
                 let _ = tx.send(value);
             }
         }
-        entry.touch();
-        entry.task.status = entry.current_status();
+        if changed {
+            entry.touch();
+            entry.task.status = entry.current_status();
+        }
         Ok(())
     }
 
@@ -670,6 +687,9 @@ impl TaskManager {
             .tasks
             .get_mut(task_id)
             .ok_or_else(|| unknown_task(task_id))?;
+        if entry.cancel_requested {
+            return Ok(());
+        }
         entry.cancel_requested = true;
         let _ = entry.cancel_signal.send(true);
         if entry.terminal.is_none() {
@@ -697,6 +717,10 @@ impl TaskManager {
     }
 }
 
+fn expired_task() -> TaskPayload {
+    failed_task("task expired: TTL elapsed before completion")
+}
+
 fn failed_task(message: &'static str) -> TaskPayload {
     internal_task_failure(message, None)
 }
@@ -719,11 +743,20 @@ fn unknown_task(task_id: &str) -> McpError {
 
 async fn run_task_operation(
     originating_request: Option<crate::model::RequestId>,
+    originating_version: Option<Option<crate::model::ProtocolVersion>>,
     future: TaskFuture,
 ) -> Result<CallToolResult, TaskExit> {
+    let operation = async move {
+        match originating_version {
+            Some(version) => crate::service::ORIGINATING_PROTOCOL_VERSION
+                .scope(version, future)
+                .await,
+            None => future.await,
+        }
+    };
     match originating_request {
-        Some(id) => crate::service::ORIGINATING_REQUEST.scope(id, future).await,
-        None => future.await,
+        Some(id) => crate::service::ORIGINATING_REQUEST.scope(id, operation).await,
+        None => operation.await,
     }
 }
 

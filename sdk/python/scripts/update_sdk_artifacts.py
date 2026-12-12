@@ -2,7 +2,8 @@
 
 import argparse
 import ast
-import importlib
+import importlib.util
+import io
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tokenize
 import types
 import typing
 from collections.abc import Iterator
@@ -192,6 +194,11 @@ def _copy_package_tree(src: Path, dst: Path) -> None:
             "*.pyc",
         ),
     )
+    # Release stages rewrite project metadata; the checkout lock describes the
+    # development project, not the staged wheel build.
+    development_lock = dst / "uv.lock"
+    if development_lock.is_file():
+        development_lock.unlink()
 
 
 def _rewrite_project_version(pyproject_text: str, version: str) -> str:
@@ -442,7 +449,12 @@ def _extract_codex_package_archive(package_archive: Path, runtime_package_root: 
 
 def _flatten_string_enum_one_of(definition: dict[str, Any]) -> bool:
     branches = definition.get("oneOf")
-    if not isinstance(branches, list) or not branches:
+    if (
+        not isinstance(branches, list)
+        or not branches
+        or set(definition) - {"oneOf", "type", "title", "description"}
+        or definition.get("type", "string") != "string"
+    ):
         return False
 
     enum_values: list[str] = []
@@ -462,15 +474,13 @@ def _flatten_string_enum_one_of(definition: dict[str, Any]) -> bool:
 
         enum_values.append(enum[0])
 
-    description = definition.get("description")
-    title = definition.get("title")
-    definition.clear()
+    # A repeated branch matches its value more than once, which fails oneOf.
+    if len(set(enum_values)) != len(enum_values):
+        return False
+
+    definition.pop("oneOf")
     definition["type"] = "string"
     definition["enum"] = enum_values
-    if isinstance(description, str):
-        definition["description"] = description
-    if isinstance(title, str):
-        definition["title"] = title
     return True
 
 
@@ -621,18 +631,39 @@ def _annotate_variant_list(variants: list[Any], base: str | None) -> None:
         _annotate_schema(variant, base)
 
 
-def _annotate_schema(value: Any, base: str | None = None) -> None:
-    if isinstance(value, list):
-        for item in value:
-            _annotate_schema(item, base)
-        return
+# Map positions hold names, not schemas themselves. Draft 7 dependencies can
+# also contain required-name lists, which are filtered out below.
+_SCHEMA_MAP_KEYS = (
+    "definitions", "$defs", "properties", "patternProperties", "dependencies", "dependentSchemas",
+)
+_SCHEMA_CHILD_KEYS = (
+    "oneOf", "anyOf", "allOf", "items", "prefixItems", "additionalProperties",
+    "additionalItems", "contains", "not", "if", "then", "else", "propertyNames",
+    "unevaluatedItems", "unevaluatedProperties", "contentSchema",
+)
 
-    if not isinstance(value, dict):
-        return
 
+def _schema_children(
+    schema: dict[str, Any], *, skip: tuple[str, ...] = ()
+) -> Iterator[dict[str, Any]]:
+    """Yield subschemas without interpreting schema-shaped literal values."""
+    for key in _SCHEMA_MAP_KEYS:
+        if key not in skip and isinstance(children := schema.get(key), dict):
+            yield from (child for child in children.values() if isinstance(child, dict))
+    for key in _SCHEMA_CHILD_KEYS:
+        if key in skip:
+            continue
+        children = schema.get(key)
+        if key in {"oneOf", "anyOf", "allOf", "items", "prefixItems"} and isinstance(children, list):
+            yield from (child for child in children if isinstance(child, dict))
+        elif isinstance(children, dict):
+            yield children
+
+
+def _annotate_schema(value: dict[str, Any], base: str | None = None) -> None:
     # Python integers need no Rust width annotation. Keep the schema's numeric
     # constraints while removing formats unsupported by datamodel-code-generator.
-    if value.get("format") in {"uint", "uint8", "uint16", "uint32", "uint64"}:
+    if value.get("format") in ("uint", "uint8", "uint16", "uint32", "uint64"):
         value.pop("format")
 
     owner = value.get("title")
@@ -640,30 +671,20 @@ def _annotate_schema(value: Any, base: str | None = None) -> None:
     if isinstance(owner, str) and isinstance(props, dict):
         _set_discriminator_titles(props, owner)
 
-    one_of = value.get("oneOf")
-    if isinstance(one_of, list):
-        # Walk nested unions recursively so every inline branch gets the same
-        # title normalization treatment before we hand the bundle to Python
-        # codegen.
-        _annotate_variant_list(one_of, base)
+    for key in ("oneOf", "anyOf"):
+        variants = value.get(key)
+        if isinstance(variants, list):
+            # Preserve title normalization for inline branches of nested unions.
+            _annotate_variant_list(variants, base)
 
-    any_of = value.get("anyOf")
-    if isinstance(any_of, list):
-        _annotate_variant_list(any_of, base)
+    for key in ("definitions", "$defs"):
+        definitions = value.get(key)
+        if isinstance(definitions, dict):
+            for name, schema in definitions.items():
+                if isinstance(schema, dict):
+                    _annotate_schema(schema, name)
 
-    definitions = value.get("definitions")
-    if isinstance(definitions, dict):
-        for name, schema in definitions.items():
-            _annotate_schema(schema, name if isinstance(name, str) else base)
-
-    defs = value.get("$defs")
-    if isinstance(defs, dict):
-        for name, schema in defs.items():
-            _annotate_schema(schema, name if isinstance(name, str) else base)
-
-    for key, child in value.items():
-        if key in {"oneOf", "anyOf", "definitions", "$defs"}:
-            continue
+    for child in _schema_children(value, skip=("oneOf", "anyOf", "definitions", "$defs")):
         _annotate_schema(child, base)
 
 
@@ -698,33 +719,8 @@ def _normalize_nullable_typed_maps(schema: Any) -> None:
     """Keep nullable map values typed with the pinned generator's union parser."""
     if not isinstance(schema, dict):
         return
-    # Traverse schema positions only; enum/const/default/example payloads can
-    # contain the same keys as schemas and must remain literal data.
-    for key in ("definitions", "$defs", "properties", "patternProperties", "dependentSchemas"):
-        children = schema.get(key)
-        if isinstance(children, dict):
-            for child in children.values():
-                _normalize_nullable_typed_maps(child)
-    for key in (
-        "items",
-        "additionalItems",
-        "additionalProperties",
-        "contains",
-        "not",
-        "if",
-        "then",
-        "else",
-        "propertyNames",
-        "unevaluatedItems",
-        "unevaluatedProperties",
-        "anyOf",
-        "oneOf",
-        "allOf",
-        "prefixItems",
-    ):
-        children = schema.get(key)
-        for child in children if isinstance(children, list) else [children]:
-            _normalize_nullable_typed_maps(child)
+    for child in _schema_children(schema):
+        _normalize_nullable_typed_maps(child)
     types_ = schema.get("type")
     if (
         isinstance(types_, list)
@@ -768,20 +764,17 @@ def _legacy_goal_contract() -> tuple[dict[str, Any], dict[str, str]]:
     ):
         raise RuntimeError("Legacy Goal definitions must remain scoped to ThreadGoal models")
 
-    def require_refs(value: Any) -> None:
-        if isinstance(value, list):
-            for item in value:
-                require_refs(item)
-        elif isinstance(value, dict):
-            ref = value.get("$ref")
-            if ref is not None and ref not in {
-                f"#/definitions/{name}" for name in (*definitions, "RequestId")
-            }:
-                raise RuntimeError(f"Unsupported legacy Goal schema reference: {ref}")
-            for item in value.values():
-                require_refs(item)
+    allowed_refs = {f"#/definitions/{name}" for name in (*definitions, "RequestId")}
 
-    require_refs(definitions)
+    def require_refs(schema: dict[str, Any]) -> None:
+        ref = schema.get("$ref")
+        if ref is not None and (not isinstance(ref, str) or ref not in allowed_refs):
+            raise RuntimeError(f"Unsupported legacy Goal schema reference: {ref}")
+        for child in _schema_children(schema):
+            require_refs(child)
+
+    for definition in definitions.values():
+        require_refs(definition)
     for method, model in notifications.items():
         if not method.startswith("thread/goal/") or model not in definitions:
             raise RuntimeError(f"Invalid legacy Goal notification: {method}")
@@ -806,7 +799,21 @@ def _merge_legacy_goal_definitions(schema: dict[str, Any]) -> None:
 
 
 def _notification_method(variant: dict[str, Any]) -> str | None:
-    return _string_literal(variant.get("properties", {}).get("method"))
+    properties = variant.get("properties")
+    return _string_literal(properties.get("method")) if isinstance(properties, dict) else None
+
+
+def _notification_variants_by_method(
+    variants: list[Any],
+) -> dict[str, dict[str, Any]]:
+    by_method: dict[str, dict[str, Any]] = {}
+    for variant in variants:
+        if not isinstance(variant, dict) or (method := _notification_method(variant)) is None:
+            continue
+        previous = by_method.setdefault(method, variant)
+        if previous != variant:
+            raise RuntimeError(f"Conflicting server notification variants for method {method!r}")
+    return by_method
 
 
 def _retain_experimental_notifications(
@@ -816,7 +823,7 @@ def _retain_experimental_notifications(
     path = Path(__file__).with_name("compatibility") / "experimental_notifications.json"
     contract = json.loads(path.read_text(encoding="utf-8"))
     variants = notifications["oneOf"]
-    by_method = {_notification_method(variant): variant for variant in variants}
+    by_method = _notification_variants_by_method(variants)
     retained_methods: set[str] = set()
     retained_payloads: set[str] = set()
     insert_before: dict[str, list[dict[str, Any]]] = {}
@@ -848,11 +855,12 @@ def _retain_experimental_notifications(
             "Missing insertion anchors for retained experimental notifications: "
             + ", ".join(sorted(missing_anchors))
         )
-    notifications["oneOf"] = [
-        entry
-        for variant in variants
-        for entry in (*insert_before.get(_notification_method(variant), ()), variant)
-    ]
+    merged = []
+    for variant in variants:
+        if isinstance(variant, dict) and (method := _notification_method(variant)) is not None:
+            merged.extend(insert_before.pop(method, ()))
+        merged.append(variant)
+    notifications["oneOf"] = merged
     return retained_methods
 
 
@@ -906,17 +914,8 @@ def _preserve_inline_scalar_titles(schema: Any) -> None:
                 ):
                     variant.pop("title", None)
 
-    # Walk schema positions, not schema-shaped default or example payloads.
-    for key in ("definitions", "$defs", "properties", "patternProperties", "dependentSchemas"):
-        children = schema.get(key)
-        if isinstance(children, dict):
-            for child in children.values():
-                _preserve_inline_scalar_titles(child)
-    for key in (
-        "oneOf", "anyOf", "allOf", "items", "prefixItems", "additionalProperties",
-        "additionalItems", "contains", "not", "if", "then", "else", "propertyNames",
-    ):
-        _preserve_inline_scalar_titles(schema.get(key))
+    for child in _schema_children(schema):
+        _preserve_inline_scalar_titles(child)
 
 
 def _preserve_schema_assertion_field_types(definitions: dict[str, Any]) -> None:
@@ -1261,43 +1260,125 @@ def _validate_generated_defaults(out_path: Path) -> None:
     out_path.write_bytes(raw)
 
 
+def _generated_class(tree: ast.Module, name: str, *, optional: bool = False) -> ast.ClassDef | None:
+    matches = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name]
+    if not matches and optional:
+        return None
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected one generated class {name}")
+    return matches[0]
+
+
+def _generated_field(model: ast.ClassDef, name: str) -> ast.AnnAssign:
+    matches = [
+        node for node in model.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == name
+    ]
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected one generated field {model.name}.{name}")
+    return matches[0]
+
+
+def _same_expression(node: ast.AST | None, expression: str) -> bool:
+    return node is not None and ast.dump(node) == ast.dump(ast.parse(expression, mode="eval").body)
+
+
+def _annotation_parts(node: ast.expr, name: str) -> tuple[ast.expr, ...]:
+    if not isinstance(node, ast.Subscript) or not _same_expression(node.value, name):
+        return ()
+    return tuple(node.slice.elts) if isinstance(node.slice, ast.Tuple) else (node.slice,)
+
+
+def _apply_generated_edits(source: str, edits: list[tuple[ast.AST, str, str]]) -> str:
+    """Splice only the selected AST spans, using the parser's UTF-8 offsets."""
+    raw = source.encode("utf-8")
+    offsets = [0, *(match.end() for match in re.finditer(b"\n", raw))]
+    spans = []
+    for node, operation, replacement in edits:
+        start = offsets[node.lineno - 1] + node.col_offset
+        end = offsets[node.end_lineno - 1] + node.end_col_offset
+        if operation == "before":
+            end = start
+        elif operation == "after":
+            start = end
+        elif operation == "after_line":
+            line_end = raw.find(b"\n", end)
+            start = end = len(raw) if line_end < 0 else line_end
+        spans.append((start, end, replacement.encode("utf-8")))
+
+    for start, end, replacement_bytes in sorted(spans, reverse=True):
+        raw = raw[:start] + replacement_bytes + raw[end:]
+    return raw.decode("utf-8")
+
+
+def _add_pydantic_import(tree: ast.Module, name: str) -> list[tuple[ast.AST, str, str]]:
+    imports = [
+        node for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "pydantic"
+    ]
+    if any(alias.name == name and alias.asname in {None, name}
+           for node in imports for alias in node.names):
+        return []
+    for node in imports:
+        if all(alias.name != "*" for alias in node.names):
+            return [(node.names[0], "before", f"{name}, ")]
+    raise RuntimeError(f"Could not add generated Pydantic import: {name}")
+
+
 def _discriminate_thread_items(out_path: Path) -> None:
     """Dispatch the protocol's tagged items without changing their wire literals."""
     # The pinned codegen rewrites inline-variant literals when given a schema
     # discriminator. Annotate its completed union instead, preserving every model.
-    content = out_path.read_text()
-    pattern = r"(^class ThreadItem\(\n.*?^    root: )\((.*?)^    \)"
-    content, count = re.subn(
-        pattern,
-        lambda match: (
-            match[1]
-            + "Annotated["
-            + match[2].rstrip()
+    content = out_path.read_text(encoding="utf-8")
+    model = _generated_class(ast.parse(content), "ThreadItem")
+    assert model is not None
+    field = _generated_field(model, "root")
+    parts = _annotation_parts(field.annotation, "Annotated")
+    union = parts[0] if parts else field.annotation
+    bases = _annotation_parts(model.bases[0], "RootModel") if len(model.bases) == 1 else ()
+    if (
+        field.value is not None
+        or not isinstance(union, ast.BinOp)
+        or not isinstance(union.op, ast.BitOr)
+        or len(bases) != 1
+        or ast.dump(bases[0]) != ast.dump(union)
+    ):
+        raise RuntimeError("Unexpected generated ThreadItem.root union")
+    if parts:
+        if len(parts) == 2 and _same_expression(parts[1], 'Field(discriminator="type")'):
+            return
+        raise RuntimeError("Unexpected generated ThreadItem.root discriminator")
+
+    field_source = ast.get_source_segment(content, field)
+    if field_source is None:
+        raise RuntimeError("Could not locate generated ThreadItem.root source")
+    multiline = re.fullmatch(r"root: \((\n.*)\n    \)", field_source, flags=re.DOTALL)
+    if multiline is not None:
+        replacement = (
+            "root: Annotated[" + multiline[1].rstrip()
             + ',\n        Field(discriminator="type"),\n    ]'
-        ),
-        content,
-        flags=re.MULTILINE | re.DOTALL,
+        )
+    elif "\n" not in field_source:
+        union_source = ast.get_source_segment(content, union)
+        replacement = f'root: Annotated[{union_source}, Field(discriminator="type")]'
+    else:
+        raise RuntimeError("Unexpected generated ThreadItem.root layout")
+    out_path.write_text(
+        _apply_generated_edits(content, [(field, "replace", replacement)]), encoding="utf-8"
     )
-    if count != 1:
-        raise RuntimeError("Expected one generated ThreadItem root union")
-    out_path.write_text(content)
 
 
 def _preserve_open_error_enum(out_path: Path, schema_dir: Path) -> None:
     """Keep known error constants while accepting newer-server error strings."""
-    source = out_path.read_text()
-    class_start = source.find("class CodexErrorInfoValue(Enum):")
-    if class_start == -1:
-        raise RuntimeError("Generated SDK is missing CodexErrorInfoValue")
-    class_end = source.find("\n\nclass ", class_start)
-    if class_end == -1:
-        class_end = len(source)
-    class_source = (
-        source[class_start:class_end]
-        .replace("class CodexErrorInfoValue(Enum):", "class CodexErrorInfoValue(str, Enum):", 1)
-        .rstrip()
-    )
-    class_source += """
+    source = out_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    enum = _generated_class(tree, "CodexErrorInfoValue")
+    assert enum is not None
+    if len(enum.bases) != 1 or not _same_expression(enum.bases[0], "Enum"):
+        raise RuntimeError("Unexpected generated CodexErrorInfoValue enum")
+    missing_method = """
 
     @classmethod
     def _missing_(cls, value: object) -> CodexErrorInfoValue | None:
@@ -1306,9 +1387,7 @@ def _preserve_open_error_enum(out_path: Path, schema_dir: Path) -> None:
         member = str.__new__(cls, value)
         member._name_ = value
         member._value_ = value
-        return member
-"""
-    source = source[:class_start] + class_source + source[class_end:]
+        return member"""
     definition = json.loads(schema_bundle_path(schema_dir).read_text())["definitions"][
         "CodexErrorInfo"
     ]
@@ -1344,51 +1423,99 @@ def _preserve_open_error_enum(out_path: Path, schema_dir: Path) -> None:
             raise ValueError("invalid payload for known error variant")
         return value
 """
-    class_start = source.find("class CodexErrorInfo(")
-    if class_start == -1:
-        raise RuntimeError("Generated SDK is missing CodexErrorInfo")
-    class_end = source.find("\n\nclass ", class_start)
-    if class_end == -1:
-        class_end = len(source)
-    source = source[:class_end].rstrip() + validator + source[class_end:]
-    source = source.replace("from pydantic import ", "from pydantic import model_validator, ", 1)
-    out_path.write_text(source)
+    error = _generated_class(tree, "CodexErrorInfo")
+    assert error is not None
+    edits = [
+        (enum.bases[0], "replace", "str, Enum"),
+        (enum, "after_line", missing_method),
+        (error, "after_line", validator.rstrip("\n")),
+        *_add_pydantic_import(tree, "model_validator"),
+    ]
+    out_path.write_text(_apply_generated_edits(source, edits), encoding="utf-8")
+
+
+def _retained_image_result_edit(tree: ast.Module) -> list[tuple[ast.AST, str, str]]:
+    model = _generated_class(tree, "ImageGenerationThreadItem")
+    assert model is not None
+    field = _generated_field(model, "result")
+    parts = _annotation_parts(field.annotation, "Annotated")
+    value_type = parts[0] if parts else field.annotation
+    if any(
+        _same_expression(value_type, expression)
+        for expression in ("str | None", "None | str", "Result | None", "None | Result")
+    ) and (field.value is None or _same_expression(field.value, "None")):
+        return []
+    if _same_expression(field.annotation, "str") and field.value is None:
+        return [(field.annotation, "replace", "str | None")]
+    raise RuntimeError("Unexpected generated ImageGenerationThreadItem.result shape")
+
+
+def _retained_timing_alias_edits(source: str, tree: ast.Module) -> list[tuple[ast.AST, str, str]]:
+    timing = _generated_class(tree, "TurnTimingCounters", optional=True)
+    if timing is None:
+        return []
+    canonical = "continuationAfterTruncationCount"
+    legacy = "truncationInducedContinuationCount"
+    choices = f'AliasChoices("{canonical}", "{legacy}")'
+    edits = []
+    for field in timing.body:
+        if not (isinstance(field, ast.AnnAssign)
+                and isinstance(field.target, ast.Name)
+                and field.target.id == "continuation_after_truncation_count"):
+            continue
+        field_metadata = _annotation_parts(field.annotation, "Annotated")[1:]
+        if field.value is not None:
+            field_metadata += (field.value,)
+        for part in field_metadata:
+            if not isinstance(part, ast.Call) or not _same_expression(part.func, "Field"):
+                continue
+            alias = next((kw for kw in part.keywords if kw.arg == "alias"), None)
+            if alias is None or not _same_expression(alias.value, repr(canonical)):
+                continue
+            validation = next((kw for kw in part.keywords if kw.arg == "validation_alias"), None)
+            if validation is None:
+                line = source.split("\n")[alias.lineno - 1]
+                if not line.encode("utf-8")[:alias.col_offset].strip():
+                    indent = " " * alias.col_offset
+                    addition = (
+                        f",\n{indent}validation_alias=AliasChoices(\n"
+                        f'    {indent}"{canonical}",\n    {indent}"{legacy}",\n{indent})'
+                    )
+                else:
+                    addition = f", validation_alias={choices}"
+                edits.append((alias, "after", addition))
+            elif not _same_expression(validation.value, choices):
+                raise RuntimeError("Unexpected generated TurnTimingCounters continuation alias")
+            return [*edits, *_add_pydantic_import(tree, "AliasChoices")]
+    return []
 
 
 def _preserve_retained_wire_contracts(out_path: Path) -> None:
     """Keep runtime nullability and historical wire compatibility across regeneration."""
-    content = out_path.read_text()
-    content = re.sub(
-        r"(class ImageGenerationThreadItem\(BaseModel\):[\s\S]*?\n    result:) str(?=\n)",
-        r"\1 str | None",
-        content,
-        count=1,
-    )
-    canonical = 'alias="continuationAfterTruncationCount",'
-    compatible = (
-        canonical
-        + '\n            validation_alias=AliasChoices(\n                "continuationAfterTruncationCount",\n                "truncationInducedContinuationCount",\n            ),'
-    )
-    if canonical in content and "validation_alias=AliasChoices(" not in content:
-        content = content.replace(canonical, compatible, 1)
-    if "AliasChoices(" in content and "from pydantic import AliasChoices," not in content:
-        content = content.replace("from pydantic import ", "from pydantic import AliasChoices, ", 1)
+    content = out_path.read_text(encoding="utf-8")
+    tree = ast.parse(content)
+    edits = [*_retained_image_result_edit(tree), *_retained_timing_alias_edits(content, tree)]
     # Rust's canonical schema is now a string. Preserve the previous Python
     # helper classes and their branch order without publishing the old wire
     # shape as the current app-server JSON Schema.
-    match = re.search(
-        r"^class ThreadSource\(RootModel\[[^\n]+\]\):\n.*?(?=\n\nclass |\Z)",
-        content,
-        flags=re.MULTILINE | re.DOTALL,
-    )
-    if match is None or match.group().splitlines()[0] not in {
-        "class ThreadSource(RootModel[str]):",
-        "class ThreadSource(RootModel[ThreadSourceValue | FeatureThreadSource]):",
-        "class ThreadSource(RootModel[ThreadSourceValue | FeatureThreadSource | str]):",
-    }:
+    thread_source = _generated_class(tree, "ThreadSource")
+    assert thread_source is not None
+    if (
+        thread_source.decorator_list
+        or len(thread_source.bases) != 1
+        or not any(
+            _same_expression(thread_source.bases[0], shape)
+            for shape in (
+                "RootModel[str]",
+                "RootModel[ThreadSourceValue | FeatureThreadSource]",
+                "RootModel[ThreadSourceValue | FeatureThreadSource | str]",
+            )
+        )
+    ):
         raise RuntimeError("Unsupported generated ThreadSource wire model")
     helpers = ""
-    if "class ThreadSourceValue(Enum):" not in content:
+    source_values = _generated_class(tree, "ThreadSourceValue", optional=True)
+    if source_values is None:
         helpers += """class ThreadSourceValue(Enum):
     user = "User"
     subagent = "Subagent"
@@ -1396,7 +1523,8 @@ def _preserve_retained_wire_contracts(out_path: Path) -> None:
 
 
 """
-    if "class FeatureThreadSource(BaseModel):" not in content:
+    feature_source = _generated_class(tree, "FeatureThreadSource", optional=True)
+    if feature_source is None:
         helpers += """class FeatureThreadSource(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -1415,93 +1543,90 @@ def _preserve_retained_wire_contracts(out_path: Path) -> None:
         ThreadSourceValue | FeatureThreadSource | str, Field(union_mode="left_to_right")
     ]
 """
-    content = content[: match.start()] + helpers + compatible_source + content[match.end() :]
-    out_path.write_text(content)
+    edits.append((thread_source, "replace", helpers + compatible_source.rstrip("\n")))
+    out_path.write_text(_apply_generated_edits(content, edits), encoding="utf-8")
 
 
 def _require_nullable_chatgpt_account_email(out_path: Path) -> None:
     """Preserve required-but-nullable email semantics in the generated SDK model."""
-    source = out_path.read_text()
-    class_start = source.find("class ChatgptAccount(BaseModel):")
-    if class_start == -1:
-        raise RuntimeError("Generated SDK is missing ChatgptAccount")
-    class_end = source.find("\n\nclass ", class_start)
-    if class_end == -1:
-        class_end = len(source)
-
-    class_source = source[class_start:class_end]
-    nullable_required = "    email: str | None"
-    if class_source.splitlines().count(nullable_required) == 1:
+    source = out_path.read_text(encoding="utf-8")
+    model = _generated_class(ast.parse(source), "ChatgptAccount")
+    assert model is not None
+    field = _generated_field(model, "email")
+    if not _same_expression(field.annotation, "str | None"):
+        raise RuntimeError("Unexpected generated ChatgptAccount.email annotation")
+    if field.value is None:
         return
-    nullable_with_default = "    email: str | None = None"
-    if class_source.splitlines().count(nullable_with_default) != 1:
-        raise RuntimeError(
-            "Generated ChatgptAccount email did not have the expected nullable shape"
-        )
-    class_source = class_source.replace(
-        nullable_with_default,
-        "    email: str | None",
-        1,
+    if not _same_expression(field.value, "None"):
+        raise RuntimeError("Unexpected generated ChatgptAccount.email default")
+    out_path.write_text(
+        _apply_generated_edits(source, [(field, "replace", "email: str | None")]), encoding="utf-8"
     )
-    out_path.write_text(source[:class_start] + class_source + source[class_end:])
+
+
+def _generated_classes(tree: ast.Module) -> set[str]:
+    return {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+
+
+def _generated_assignments(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+        else:
+            continue
+        names.update(target.id for target in targets if isinstance(target, ast.Name))
+    return names
 
 
 def _notification_specs(
     server_notifications: dict[str, Any], retained_methods: set[str]
 ) -> list[tuple[str, str]]:
     """Map each server notification method to its generated payload model class."""
-    one_of = server_notifications.get("oneOf", [])
-    generated_source = (sdk_root() / "src" / "openai_codex" / "generated" / "v2_all.py").read_text()
+    variants = server_notifications.get("oneOf", [])
+    by_method = _notification_variants_by_method(variants)
+    generated = sdk_root() / "src" / "openai_codex" / "generated" / "v2_all.py"
+    tree = ast.parse(generated.read_text(encoding="utf-8"))
+    classes = _generated_classes(tree)
+    declarations = classes | _generated_assignments(tree)
+
+    _, legacy_notifications = _legacy_goal_contract()
+    current_methods = set(by_method)
+    for variant in variants:
+        # Preserve collision detection for the non-singleton enum case, which
+        # has no single dispatch method and is not entered in the registry.
+        if not isinstance(variant, dict) or _notification_method(variant) is not None:
+            continue
+        props = variant.get("properties")
+        if isinstance(props, dict):
+            current_methods.update(_enum_literals(props.get("method")) or ())
+    if collisions := current_methods & legacy_notifications.keys():
+        raise RuntimeError(
+            "Current notification methods collide with the legacy Goal contract: "
+            + ", ".join(sorted(collisions))
+        )
 
     specs: list[tuple[str, str]] = []
-
-    for variant in one_of:
-        props = variant.get("properties", {})
-        method_meta = props.get("method", {})
-        params_meta = props.get("params", {})
-
-        methods = method_meta.get("enum", [])
-        if len(methods) != 1:
-            continue
-        method = methods[0]
-        if not isinstance(method, str):
-            continue
-
-        ref = params_meta.get("$ref")
+    for method, variant in by_method.items():
+        params = variant["properties"].get("params")
+        ref = params.get("$ref") if isinstance(params, dict) else None
         if not isinstance(ref, str) or not ref.startswith("#/definitions/"):
             continue
-        class_name = ref.split("/")[-1]
-        if (
-            f"class {class_name}(" not in generated_source
-            and f"{class_name} =" not in generated_source
-        ):
-            # Skip schema variants that are not emitted into the generated v2 surface.
-            continue
-        specs.append((method, class_name))
+        class_name = ref.removeprefix("#/definitions/")
+        if class_name in declarations:
+            specs.append((method, class_name))
 
     if missing := retained_methods - {method for method, _ in specs}:
         raise RuntimeError(
             "Missing generated experimental notification payloads: " + ", ".join(sorted(missing))
         )
-
-    _, legacy_notifications = _legacy_goal_contract()
-    current_methods = {
-        method
-        for variant in one_of
-        for method in variant.get("properties", {}).get("method", {}).get("enum", [])
-    }
-    collisions = sorted(current_methods & legacy_notifications.keys())
-    if collisions:
-        raise RuntimeError(
-            "Current notification methods collide with the legacy Goal contract: "
-            + ", ".join(collisions)
-        )
     for method, class_name in legacy_notifications.items():
-        if f"class {class_name}(" not in generated_source:
-            raise RuntimeError(f"Missing generated legacy Goal payload: {class_name}")
+        if class_name not in classes:
+            raise RuntimeError(f"Missing generated legacy Goal payload for {method}: {class_name}")
         specs.append((method, class_name))
-    specs.sort()
-    return specs
+    return sorted(specs)
 
 
 def _notification_turn_id_specs(
@@ -1771,12 +1896,30 @@ def _model_arg_lines(fields: list[PublicFieldSpec], *, indent: str = "          
 def _replace_generated_block(source: str, block_name: str, body: str) -> str:
     start_tag = f"    # BEGIN GENERATED: {block_name}"
     end_tag = f"    # END GENERATED: {block_name}"
-    pattern = re.compile(rf"(?s){re.escape(start_tag)}\n.*?\n{re.escape(end_tag)}")
-    replacement = f"{start_tag}\n{body.rstrip()}\n{end_tag}"
-    updated, count = pattern.subn(replacement, source, count=1)
-    if count != 1:
-        raise RuntimeError(f"Could not update generated block: {block_name}")
-    return updated
+    lines = io.StringIO(source).readlines()
+    markers = [
+        (token.start[0] - 1, token.string.rstrip())
+        for token in tokenize.generate_tokens(io.StringIO(source).readline)
+        if token.type == tokenize.COMMENT
+        and token.string.startswith(("# BEGIN GENERATED:", "# END GENERATED:"))
+    ]
+    # Count misindented or inline duplicates, but accept only standalone,
+    # correctly indented marker lines.
+    starts = [index for index, tag in markers if tag == start_tag.strip()]
+    ends = [index for index, tag in markers if tag == end_tag.strip()]
+    if (
+        len(starts) != 1
+        or len(ends) != 1
+        or lines[starts[0]].rstrip("\r\n") != start_tag
+        or lines[ends[0]].rstrip("\r\n") != end_tag
+        or starts[0] >= ends[0]
+        or any(starts[0] < index < ends[0] for index, _ in markers)
+    ):
+        raise RuntimeError(f"Expected one ordered marker pair for generated block: {block_name}")
+    start, end = starts[0], ends[0]
+    newline = "\r\n" if lines[start].endswith("\r\n") else "\n"
+    replacement = body.rstrip().replace("\n", newline)
+    return "".join([*lines[: start + 1], replacement, newline, *lines[end:]])
 
 
 def _render_codex_block(
@@ -2099,32 +2242,40 @@ def prepare_generated_package() -> None:
 def _require_retained_generated_imports(package: Path, generated: Path) -> None:
     """Reject regeneration that removes names imported by retained SDK consumers."""
     modules = {"v2_all", "notification_registry"}
+    package_name = "openai_codex"
+    prefix = f"{package_name}.generated."
     exports: dict[str, set[str]] = {}
     for module in modules:
         tree = ast.parse((generated / f"{module}.py").read_text(encoding="utf-8"))
-        names: set[str] = set()
+        names = _generated_classes(tree) | _generated_assignments(tree)
         for node in tree.body:
-            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 names.add(node.name)
-            elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                names.update(alias.asname or alias.name for alias in node.names)
-            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                names.update(target.id for target in targets if isinstance(target, ast.Name))
+            elif isinstance(node, ast.Import):
+                names.update(alias.asname or alias.name.partition(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                names.update(alias.asname or alias.name for alias in node.names if alias.name != "*")
         exports[module] = names
 
     missing: list[str] = []
     for consumer in sorted(package.rglob("*.py")):
-        if "generated" in consumer.relative_to(package).parts:
+        relative = consumer.relative_to(package)
+        if "generated" in relative.parts:
             continue
+        consumer_package = ".".join((package_name, *relative.parent.parts))
         tree = ast.parse(consumer.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if not isinstance(node, ast.ImportFrom) or node.module is None:
                 continue
-            prefix = "generated." if node.level == 1 else "openai_codex.generated."
-            if not node.module.startswith(prefix):
+            absolute = node.module
+            if node.level:
+                try:
+                    absolute = importlib.util.resolve_name("." * node.level + absolute, consumer_package)
+                except ImportError:
+                    continue
+            if not absolute.startswith(prefix):
                 continue
-            module = node.module.removeprefix(prefix)
+            module = absolute.removeprefix(prefix)
             if module not in modules:
                 continue
             for alias in node.names:

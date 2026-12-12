@@ -145,13 +145,13 @@ impl StepContext {
                     // Required startup is validated by construction. Optional
                     // discovery must not hide another server's ready tools.
                     loop {
-                        let revision = self.mcp.manager().tool_catalog_revision();
+                        let revision = self.mcp.manager().tool_catalog_revision().await;
                         let (tools, resources_available, (pending_servers, failed_servers)) = tokio::join!(
                             self.mcp.manager().list_all_tools_snapshot(),
                             self.mcp.manager().has_ready_server_with_resources(),
                             self.mcp.manager().catalog_availability(),
                         );
-                        if revision == self.mcp.manager().tool_catalog_revision() {
+                        if revision == self.mcp.manager().tool_catalog_revision().await {
                             return McpToolSnapshot {
                                 temporarily_unavailable: false,
                                 revision,

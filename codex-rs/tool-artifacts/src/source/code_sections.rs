@@ -54,14 +54,20 @@ fn is_false(value: &bool) -> bool {
 
 const JAVASCRIPT: &str = "JavaScript";
 
+fn has_extension(path: &str, extension: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(extension))
+}
+
 fn is_javascript(path: &str) -> bool {
-    [".js", ".mjs", ".cjs", ".jsx"].iter().any(|extension| path.ends_with(extension))
+    // Keep search_files' enclosing admission in orchestration.js in sync.
+    ["js", "mjs", "cjs", "jsx"].iter().any(|extension| has_extension(path, extension))
 }
 
 fn source_language(path: &str) -> Option<(&'static str, tree_sitter::Language)> {
-    if path.ends_with(".rs") {
+    if has_extension(path, "rs") {
         Some(("Rust", tree_sitter_rust::LANGUAGE.into()))
-    } else if path.ends_with(".py") {
+    } else if has_extension(path, "py") {
         Some(("Python", tree_sitter_python::LANGUAGE.into()))
     } else if is_javascript(path) {
         Some((JAVASCRIPT, tree_sitter_javascript::LANGUAGE.into()))
@@ -358,6 +364,16 @@ pub(super) fn parse_with_basis(
     Some((items, complete, tree))
 }
 
+// An expression already represented by its named binding must not compete
+// with that same binding for enclosing lookups.
+fn is_unindexed_javascript_function(node: tree_sitter::Node<'_>) -> bool {
+    !node.parent().is_some_and(|parent| {
+        parent.kind() == "variable_declarator"
+            && parent.child_by_field_name("value") == Some(node)
+            && javascript_binding_kind(parent) == Some("function")
+    })
+}
+
 fn index_tree<'tree>(
     path: &str,
     source: &str,
@@ -366,7 +382,7 @@ fn index_tree<'tree>(
     tree: &'tree tree_sitter::Tree,
     mut emit_item: impl FnMut(CodeItem, tree_sitter::Node<'tree>, Option<tree_sitter::Node<'tree>>),
 ) -> Option<bool> {
-    let rust = path.ends_with(".rs");
+    let rust = has_extension(path, "rs");
     let javascript = is_javascript(path);
     let complete = !tree.root_node().has_error();
     // Charge owned identities before materialization, including repeated
@@ -418,6 +434,8 @@ fn index_tree<'tree>(
             "class_declaration" if javascript => Some("class"),
             "method_definition" if javascript => Some("method"),
             "variable_declarator" if javascript => javascript_binding_kind(node),
+            "arrow_function" | "function_expression" | "generator_function"
+                if javascript && is_unindexed_javascript_function(node) => Some("function_expression"),
             _ => None,
         };
         if let Some(kind) = kind {
@@ -429,7 +447,12 @@ fn index_tree<'tree>(
                 node.child_by_field_name("body")
             };
             // The node itself, except for JavaScript's owning statement.
-            let extent = if javascript { javascript_statement(node) } else { node };
+            let enclosure_only = kind == "function_expression";
+            let extent = if javascript && !enclosure_only {
+                javascript_statement(node)
+            } else {
+                node
+            };
             let signature_end = body.map_or(node.end_byte(), |body| body.start_byte());
             let signature = source[extent.start_byte()..signature_end].trim();
             let name = node
@@ -560,7 +583,11 @@ fn index_tree<'tree>(
             } else {
                 name.clone()
             });
-            let qualified_name = qualifiers.join(if rust { "::" } else { "." });
+            let qualified_name = if enclosure_only {
+                String::new()
+            } else {
+                qualifiers.join(if rust { "::" } else { "." })
+            };
             let mut start_line = extent.start_position().row + 1;
             let is_test = if rust {
                 kind == "mod" && name == "tests"
@@ -1011,8 +1038,8 @@ pub fn existing_tests_changed(
             Ok(headers)
         }
 
-        let python = path.ends_with(".py");
-        if !path.ends_with(".rs") && !python {
+        let python = has_extension(path, "py");
+        if !has_extension(path, "rs") && !python {
             return Err(UnsupportedOutline);
         }
         let unavailable = || {
@@ -1433,11 +1460,13 @@ pub(super) fn item_sections(
         }
         let value = (item.kind != "use").then(|| {
             let mut identity = json!({
-                "qualified_name": item.qualified_name,
                 "kind": item.kind,
                 "start_line": item.start_line,
                 "end_line": item.end_line,
             });
+            if !item.qualified_name.is_empty() {
+                identity["qualified_name"] = item.qualified_name.as_str().into();
+            }
             if item.syntax_error {
                 identity["syntax_error"] = true.into();
             }
@@ -1484,6 +1513,9 @@ pub(super) fn code_outline_sections(
     for item in items {
         if Instant::now() >= deadline {
             return None;
+        }
+        if item.qualified_name.is_empty() {
+            continue;
         }
         let import = item.kind == "use";
         if import {

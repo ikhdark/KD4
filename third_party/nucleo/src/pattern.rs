@@ -37,10 +37,9 @@ impl MultiPattern {
         }
     }
 
-    /// Reparses a column. By specifying `append` the caller promises that text passed
-    /// to the previous `reparse` invocation is a prefix of `new_text`. This enables
-    /// additional optimizations but can lead to missing matches if an incorrect value
-    /// is passed.
+    /// Reparses a column. When `append` indicates that the previous text is a
+    /// prefix of `new_text`, old matches may be reused if the parsed query can
+    /// only narrow the candidate set.
     pub fn reparse(
         &mut self,
         column: usize,
@@ -49,22 +48,17 @@ impl MultiPattern {
         normalization: Normalization,
         append: bool,
     ) {
-        let old_status = self.cols[column].1;
-        if append
-            && old_status != Status::Rescore
-            && self.cols[column]
-                .0
-                .atoms
-                .last()
-                .map_or(true, |last| !last.negative)
-        {
-            self.cols[column].1 = Status::Update;
+        let (pattern, status) = &mut self.cols[column];
+        if append && *status != Status::Rescore {
+            *status = if pattern.reparse_append(new_text, case_matching, normalization) {
+                Status::Update
+            } else {
+                Status::Rescore
+            };
         } else {
-            self.cols[column].1 = Status::Rescore;
+            pattern.reparse(new_text, case_matching, normalization);
+            *status = Status::Rescore;
         }
-        self.cols[column]
-            .0
-            .reparse(new_text, case_matching, normalization);
     }
 
     pub fn column_pattern(&self, column: usize) -> &Pattern {

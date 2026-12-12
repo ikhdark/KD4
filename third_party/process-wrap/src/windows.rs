@@ -4,6 +4,7 @@ mod initial_thread;
 pub(crate) use initial_thread::resume_initial_thread;
 
 use std::{
+	fmt,
 	io::{Error, Result},
 	os::windows::io::{
 		AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle as OwnedJobHandle,
@@ -48,6 +49,56 @@ impl Drop for OwnedHandle {
 pub(crate) struct JobCreationFlags {
 	pub flags: PROCESS_CREATION_FLAGS,
 	pub resume_after_assignment: bool,
+}
+
+#[derive(Debug)]
+struct IncompleteJobSetupCleanup {
+	stage: &'static str,
+	primary: Error,
+	job_termination: Option<Error>,
+	child_cleanup: Option<(&'static str, Error)>,
+}
+
+impl fmt::Display for IncompleteJobSetupCleanup {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "{}: {}", self.stage, self.primary)?;
+		if let Some(error) = &self.job_termination {
+			write!(f, "; cleanup failed to terminate job: {error}")?;
+		}
+		if let Some((operation, error)) = &self.child_cleanup {
+			write!(f, "; cleanup failed to {operation}: {error}")?;
+		}
+		Ok(())
+	}
+}
+
+impl std::error::Error for IncompleteJobSetupCleanup {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		Some(&self.primary)
+	}
+}
+
+pub(crate) fn job_setup_error(
+	stage: &'static str,
+	primary: Error,
+	job_termination: Option<Error>,
+	child_cleanup: Option<(&'static str, Error)>,
+) -> Error {
+	#[cfg(feature = "tracing")]
+	debug!(stage, error = %primary, "job setup failed");
+	if job_termination.is_none() && child_cleanup.is_none() {
+		// Preserve the original I/O error (including its raw OS code) on the usual path.
+		return primary;
+	}
+	Error::new(
+		primary.kind(),
+		IncompleteJobSetupCleanup {
+			stage,
+			primary,
+			job_termination,
+			child_cleanup,
+		},
+	)
 }
 
 pub(crate) fn job_creation_flags(user_flags: PROCESS_CREATION_FLAGS) -> JobCreationFlags {

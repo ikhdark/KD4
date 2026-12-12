@@ -46,10 +46,21 @@ def select(module, selector, value):
             selector,
         )
         if not isinstance(value, str) or "\n" in value or "\r" in value:
-            raise ValueError("import replacement must be a single import statement")
-        [replacement] = ast.parse(value).body
-        if not isinstance(replacement, ast.Import) or len(replacement.names) != 1:
-            raise ValueError("import replacement must name one module")
+            raise ValueError(f"{selector}: replacement must be a single import statement")
+        try:
+            statements = ast.parse(value).body
+        except SyntaxError as error:
+            raise ValueError(f"{selector}: invalid import replacement: {error.msg}") from error
+        if (
+            len(statements) != 1
+            or not isinstance(statements[0], ast.Import)
+            or len(statements[0].names) != 1
+        ):
+            raise ValueError(f"{selector}: replacement must import one module")
+        # AST columns are UTF-8 byte offsets. Extra tokens outside the parsed
+        # import (including comments and semicolons) can affect its neighbors.
+        if statements[0].end_col_offset != len(value.rstrip(" \t\f").encode()):
+            raise ValueError(f"{selector}: replacement must not have a trailing comment or separator")
         return node, value
     if len(parts) == 2 and parts[0] == "assignment":
         node = assignment(module.body, parts[1], selector)
@@ -84,7 +95,8 @@ def select(module, selector, value):
         raise ValueError(
             f"{selector}: expected a literal and a JSON integer, boolean, string or null"
         )
-    return node, repr(value)
+    original = -node.operand.value if negative_integer else node.value
+    return node, None if type(original) is type(value) and original == value else repr(value)
 
 
 def patch(path, expected, edits):
@@ -108,17 +120,21 @@ def patch(path, expected, edits):
         (
             offsets[node.lineno - 1] + node.col_offset,
             offsets[node.end_lineno - 1] + node.end_col_offset,
-            value.encode(),
+            value,
         )
         for node, value in (select(module, key, value) for key, value in edits.items())
     )
     result = raw
     boundary = len(raw)
-    for start, end, value in reversed(spans):
+    changed = []
+    for start, end, replacement in reversed(spans):
         if not 0 <= start < end <= boundary:
             raise ValueError("overlapping AST edits")
-        result = result[:start] + value + result[end:]
         boundary = start
+        if replacement is not None and (value := replacement.encode()) != raw[start:end]:
+            result = result[:start] + value + result[end:]
+            changed.append((start, end, value))
+    changed.reverse()
     compile(result[bom:].decode("utf-8"), path, "exec")
     if result == raw:
         return f"No changes (source SHA-256: {digest}).\n"
@@ -129,8 +145,6 @@ def patch(path, expected, edits):
         return f"@@ codex-replace {count} sha256:{digest}\n-{old}\n+{new}\n"
 
     options = [chunk(raw, result)]
-    changed = [(start, end, value) for start, end, value in spans
-               if raw[start:end] != value]
     if changed:
         start, end = changed[0][0], changed[-1][1]
         before = raw[start:end]

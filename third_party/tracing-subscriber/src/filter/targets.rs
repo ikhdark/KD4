@@ -8,7 +8,7 @@
 
 use crate::{
     filter::{
-        directive::{DirectiveSet, ParseError, StaticDirective},
+        directive::{split_directives, DirectiveSet, DirectiveSyntax, ParseError, StaticDirective},
         LevelFilter,
     },
     layer,
@@ -373,6 +373,9 @@ impl Targets {
     /// Returns whether a [target]-[`Level`] pair would be enabled
     /// by this `Targets`.
     ///
+    /// Directives requiring fields are not considered because this method
+    /// has no event or span metadata.
+    ///
     /// This method can be used with [`module_path!`] from `std` as the target
     /// in order to emulate the behavior of the [`tracing::event!`] and [`tracing::span!`]
     /// macros.
@@ -394,8 +397,6 @@ impl Targets {
     /// [target]: tracing_core::Metadata::target
     /// [`module_path!`]: std::module_path!
     pub fn would_enable(&self, target: &str, level: &Level) -> bool {
-        // "Correct" to call because `Targets` only produces `StaticDirective`'s with NO
-        // fields
         self.0.target_enabled(target, level)
     }
 }
@@ -428,7 +429,7 @@ where
 impl FromStr for Targets {
     type Err = ParseError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.split(',')
+        split_directives(s, DirectiveSyntax::Targets)
             .map(StaticDirective::from_str)
             .collect::<Result<_, _>>()
             .map(Self)

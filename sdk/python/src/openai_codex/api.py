@@ -43,7 +43,7 @@ from ._run import (
 )
 from .async_client import AsyncCodexClient
 from .client import ApprovalHandler, CodexClient, CodexConfig, _Operation, _params_dict
-from .errors import InvalidRequestError, MethodNotFoundError, TransportClosedError
+from .errors import CodexError, InvalidRequestError, MethodNotFoundError, TransportClosedError
 from .generated.v2_all import (
     AbsolutePathBuf,
     AdditionalContextEntry,
@@ -100,15 +100,22 @@ def _read_file_range_params(
     ).model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
+@dataclass(frozen=True, slots=True)
+class _RecordedAnswer:
+    text: str | None = None
+    verified_missing: bool = False
+
+
 def _exact_recorded_answer(
-    response: ThreadReadResponse, thread_id: str, turn_id: str
-) -> str | None:
+    response: ThreadReadResponse, thread_id: str, turn_id: str, *, consistent_miss: bool
+) -> _RecordedAnswer:
     if response.thread.id != thread_id:
         raise ValueError("thread/read returned a different thread")
     matches = [turn for turn in response.thread.turns if turn.id == turn_id]
-    if len(matches) != 1:
-        return None
-    return _recorded_turn_answer(matches[0])
+    if len(matches) == 1:
+        return _RecordedAnswer(_recorded_turn_answer(matches[0]))
+    # A duplicate is not an absence, nor is a miss after conflicting reads.
+    return _RecordedAnswer(verified_missing=consistent_miss and not matches)
 
 
 def _recorded_turn_answer(turn: Turn) -> str | None:
@@ -132,7 +139,9 @@ def _recorded_turn_answer(turn: Turn) -> str | None:
     return text if text and text.strip() else None
 
 
-def _read_recorded_answer(client: CodexClient, thread_id: str, turn_id: str) -> str | None:
+def _read_recorded_answer(
+    client: CodexClient, thread_id: str, turn_id: str
+) -> _RecordedAnswer:
     def page(cursor: str | None, limit: int, view: TurnItemsView) -> ThreadTurnsListResponse:
         params = ThreadTurnsListParams(
             thread_id=thread_id,
@@ -150,26 +159,30 @@ def _read_recorded_answer(client: CodexClient, thread_id: str, turn_id: str) -> 
     # Share one operation budget across pagination and the compatibility path.
     # Re-read on every call rather than caching across a history change.
     with client._operation():
+        consistent_miss = False
+        paginated = False
         try:
             cursor = None
             seen_cursors: set[str] = set()
             while True:
                 metadata = page(cursor, 64, TurnItemsView.not_loaded)
+                paginated = True
                 matches = [i for i, turn in enumerate(metadata.data) if turn.id == turn_id]
                 if len(matches) > 1:
-                    return None
+                    return _RecordedAnswer()
                 if matches:
                     index = matches[0]
                     if metadata.data[index].status != TurnStatus.completed:
-                        return None
+                        return _RecordedAnswer()
                     if index:
                         # Get an exclusive cursor immediately before the
                         # match. A turn ID is not an opaque protocol cursor.
                         prefix = page(cursor, index, TurnItemsView.not_loaded)
                         if (
                             prefix.next_cursor is None
-                            or len(prefix.data) != index
-                            or prefix.data[-1].id != metadata.data[index - 1].id
+                            or prefix.next_cursor in seen_cursors
+                            or [turn.id for turn in prefix.data]
+                            != [turn.id for turn in metadata.data[:index]]
                         ):
                             break
                         cursor = prefix.next_cursor
@@ -179,20 +192,27 @@ def _read_recorded_answer(client: CodexClient, thread_id: str, turn_id: str) -> 
                         and data[0].id == turn_id
                         and data[0].items_view == TurnItemsView.full
                     ):
-                        return _recorded_turn_answer(data[0])
+                        return _RecordedAnswer(_recorded_turn_answer(data[0]))
                     # History or the view changed between requests.
                     break
                 cursor = metadata.next_cursor
-                if cursor is None or cursor in seen_cursors:
-                    # Verify a miss in one snapshot before allowing explicit
-                    # fallback work; the history may have changed between pages.
+                if cursor is None:
+                    consistent_miss = True
+                    break
+                if cursor in seen_cursors:
                     break
                 seen_cursors.add(cursor)
         except (MethodNotFoundError, InvalidRequestError):
-            # Legacy runtimes lack pagination; rollback can invalidate a cursor.
-            pass
+            # Legacy runtimes may lack pagination; after a successful page,
+            # a rejected request can instead mean the history has changed.
+            consistent_miss = not paginated
+        # Verify absence in one snapshot, retaining the full read as a
+        # compatibility and recovery path. Inconsistency never enables fallback.
         return _exact_recorded_answer(
-            client.thread_read(thread_id, include_turns=True), thread_id, turn_id
+            client.thread_read(thread_id, include_turns=True),
+            thread_id,
+            turn_id,
+            consistent_miss=consistent_miss,
         )
 
 
@@ -775,7 +795,7 @@ class Thread:
         summary: ReasoningSummary | None = None,
         cancel_on_close: bool = True,
     ) -> TurnResult:
-        """Collect a turn, interrupting on premature exit unless detaching was requested."""
+        """Start and collect a new turn; request interruption on premature exit by default."""
         turn = self.turn(
             input,
             approval_mode=approval_mode,
@@ -840,11 +860,20 @@ class Thread:
         return self._client.thread_read(self.id, include_turns=include_turns)
 
     def recorded_answer(self, turn_id: str, *, fallback: RunInput | None = None) -> str | None:
-        """Read one completed final answer by ID; start a new turn only on an explicit fallback."""
+        """Read one completed final answer by ID without starting work by default.
+
+        An explicit `fallback` supplies new input using the current defaults, and
+        starts a turn only if a consistent history read verifies that the ID is
+        absent. A miss is not proof that earlier work had no effects: do not
+        supply fallback as a retry of uncertain work. Existing turns without
+        a recoverable answer (including active, interrupted, failed, silent, or
+        ambiguous turns) never start fallback. To deliberately start new work
+        with turn settings, call `run()` or `turn()` directly.
+        """
         answer = _read_recorded_answer(self._client, self.id, turn_id)
-        if answer is not None or fallback is None:
-            return answer
-        return self.run(fallback).final_response
+        if answer.verified_missing and fallback is not None:
+            return self.run(fallback).final_response
+        return answer.text
 
     def set_name(self, name: str) -> ThreadSetNameResponse:
         return self._client.thread_set_name(self.id, name)
@@ -895,7 +924,7 @@ class AsyncThread:
         summary: ReasoningSummary | None = None,
         cancel_on_close: bool = True,
     ) -> TurnResult:
-        """Collect a turn, interrupting on premature exit unless detaching was requested."""
+        """Start and collect a new turn; request interruption on premature exit by default."""
         turn = await self.turn(
             input,
             approval_mode=approval_mode,
@@ -968,14 +997,23 @@ class AsyncThread:
     async def recorded_answer(
         self, turn_id: str, *, fallback: RunInput | None = None
     ) -> str | None:
-        """Read one completed final answer by ID; start a new turn only on an explicit fallback."""
+        """Read one completed final answer by ID without starting work by default.
+
+        An explicit `fallback` supplies new input using the current defaults, and
+        starts a turn only if a consistent history read verifies that the ID is
+        absent. A miss is not proof that earlier work had no effects: do not
+        supply fallback as a retry of uncertain work. Existing turns without
+        a recoverable answer (including active, interrupted, failed, silent, or
+        ambiguous turns) never start fallback. To deliberately start new work
+        with turn settings, call `run()` or `turn()` directly.
+        """
         await self._codex._ensure_initialized()
         answer = await self._codex._client._run_sync(
             lambda: _read_recorded_answer(self._codex._client._sync, self.id, turn_id)
         )
-        if answer is not None or fallback is None:
-            return answer
-        return (await self.run(fallback)).final_response
+        if answer.verified_missing and fallback is not None:
+            return (await self.run(fallback)).final_response
+        return answer.text
 
     async def set_name(self, name: str) -> ThreadSetNameResponse:
         await self._codex._ensure_initialized()
@@ -1049,7 +1087,7 @@ class TurnHandle:
             return self._client.turn_interrupt(self.thread_id, self.id)
 
     def stream(self, *, cancel_on_close: bool = False) -> Iterator[Notification]:
-        """Yield this turn's notifications to one consumer at a time."""
+        """Yield this turn's raw notifications to one consumer; detach on close by default."""
         self._ensure_current()
         with self._router.consume_turn(self.id, owner=self._consumer) as notifications:
             if self._closed:
@@ -1065,6 +1103,8 @@ class TurnHandle:
                         and isinstance(event.payload, TurnCompletedNotification)
                         and event.payload.turn.id == self.id
                     ):
+                        if event.payload.thread_id != self.thread_id:
+                            raise CodexError("turn completion returned a different thread")
                         completion = event
                         break
                     yield event
@@ -1082,7 +1122,7 @@ class TurnHandle:
             yield completion
 
     def run(self, *, cancel_on_close: bool = True) -> TurnResult:
-        """Collect a turn, interrupting on premature exit unless detaching was requested."""
+        """Collect this started turn; request interruption on premature exit by default."""
         stream = self.stream(cancel_on_close=cancel_on_close)
         try:
             result = _collect_turn_result(stream, turn_id=self.id, thread_id=self.thread_id)
@@ -1165,7 +1205,7 @@ class AsyncTurnHandle:
         )
 
     async def stream(self, *, cancel_on_close: bool = False) -> AsyncIterator[Notification]:
-        """Yield this turn's notifications to one consumer at a time."""
+        """Yield this turn's raw notifications to one consumer; detach on close by default."""
         self._ensure_current()
         with self._router.consume_turn(self.id, owner=self._consumer) as notifications:
             if self._closed:
@@ -1183,6 +1223,8 @@ class AsyncTurnHandle:
                         and isinstance(event.payload, TurnCompletedNotification)
                         and event.payload.turn.id == self.id
                     ):
+                        if event.payload.thread_id != self.thread_id:
+                            raise CodexError("turn completion returned a different thread")
                         completion = event
                         break
                     yield event
@@ -1200,7 +1242,7 @@ class AsyncTurnHandle:
             yield completion
 
     async def run(self, *, cancel_on_close: bool = True) -> TurnResult:
-        """Collect a turn, interrupting on premature exit unless detaching was requested."""
+        """Collect this started turn; request interruption on premature exit by default."""
         stream = self.stream(cancel_on_close=cancel_on_close)
         try:
             result = await _collect_async_turn_result(

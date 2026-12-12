@@ -1151,15 +1151,17 @@ impl RmcpClient {
             )
             .await;
         result.map(|(result, _)| result).map_err(|source| {
-            let received_response = matches!(
+            // A reply of the wrong type (including an undeclared task or
+            // continuation) is not a completion receipt. Keep this call owned
+            // and do not treat the unexpected response as safe to resubmit.
+            let received_terminal_error = matches!(
                 operation_service_error(&source),
                 Some(
                     rmcp::service::ServiceError::McpError(_)
-                        | rmcp::service::ServiceError::UnexpectedResponse
                         | rmcp::service::ServiceError::InputRequiredRoundsExceeded { .. }
                 )
             );
-            if attempted.load(Ordering::Acquire) && !received_response && !is_timeout_error(&source) {
+            if attempted.load(Ordering::Acquire) && !received_terminal_error && !is_timeout_error(&source) {
                 ClientOperationError::CompletionUnknown { source }.into()
             } else {
                 source

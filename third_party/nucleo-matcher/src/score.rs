@@ -57,6 +57,15 @@ pub(crate) const BONUS_FIRST_CHAR_MULTIPLIER: u16 = 2;
 
 impl Config {
     #[inline]
+    pub(crate) fn max_first_char_bonus(&self) -> u16 {
+        self.bonus_boundary_white
+            .max(self.bonus_boundary_delimiter)
+            .max(BONUS_BOUNDARY)
+            .max(BONUS_NON_WORD)
+            .max(BONUS_CAMEL123)
+    }
+
+    #[inline]
     pub(crate) fn bonus_for(&self, prev_class: CharClass, class: CharClass) -> u16 {
         if class > CharClass::Delimiter {
             // transition from non word to word

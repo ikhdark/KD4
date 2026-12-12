@@ -85,35 +85,52 @@
           "\n-" + search + "\n+" + replacement + "\n";
       }).join("");
       const patch = await apply(body);
-      if (!sources.size || patch.success !== true) return patch;
+      if (patch.success !== true) return patch;
 
       const unverified = readback => Object.assign(
         new Error("patch succeeded but readback was not verified; do not retry"),
         {evidence: {patch, readback}},
       );
       if (!["committed", "unchanged"].includes(patch.outcome) || patch.changes_exact !== true ||
-          !Array.isArray(patch.changes)) throw unverified(null);
-      const reads = await Promise.allSettled([...sources.values()].map(async source => {
-        const key = publishedPathKey(source.path);
-        const matches = patch.changes.filter(change => publishedPathKey(change.path) === key);
-        const change = matches[0];
-        if (patch.environment_id !== source.environment_id || matches.length > 1 ||
-            (change && (change.kind !== "update" || change.move_path != null || change.outcome !== "committed")))
-          throw new Error("native receipt did not confirm this in-place update");
-        // The changes list omits no-op hunks. Verify the original guard
-        // against live bytes instead of treating an empty list as proof.
-        const receipt = change
-          ? change.write_receipt : {sha256: source.sha256, bytes: source.bytes_hashed};
-        if (!patchHash(receipt?.sha256) || !Number.isSafeInteger(receipt.bytes) || receipt.bytes < 0)
-          throw new Error("native receipt did not confirm final bytes");
-        const current = await checksum(source.path, receipt.sha256);
-        if (current.unchanged !== true || current.sha256 !== receipt.sha256 ||
-            current.bytes_hashed !== receipt.bytes || publishedPathKey(current.path) !== key ||
-            current.environment_id !== source.environment_id)
-          throw Object.assign(new Error("readback differs from the native receipt"), {evidence: current});
-        return current;
+          !Array.isArray(patch.manifest) || typeof patch.environment_id !== "string")
+        throw unverified(null);
+
+      // Bind every requested hunk to the native final endpoint receipt. The
+      // committed changes list omits no-ops and can contain intermediate writes.
+      const covered = new Set();
+      const readbackTargets = [];
+      for (const entry of patch.manifest) {
+        const ordinals = entry?.hunk_ordinals;
+        const receipt = entry?.after;
+        if (entry?.operation !== "update" || entry.role != null || entry.rolled_back !== false ||
+            !["committed", "unchanged"].includes(entry.outcome) ||
+            !Array.isArray(ordinals) || ordinals.length === 0 ||
+            receipt?.state !== "present" || !patchHash(receipt.sha256) ||
+            !Number.isSafeInteger(receipt.bytes) || receipt.bytes < 0)
+          throw unverified(null);
+        for (const ordinal of ordinals) {
+          if (!Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > edits.length || covered.has(ordinal))
+            throw unverified(null);
+          covered.add(ordinal);
+        }
+        const edit = edits[ordinals[0] - 1];
+        const source = edit.source_sha256 === undefined ? sources.get(edit.path) : undefined;
+        readbackTargets.push({path: source?.path ?? edit.path, source, receipt});
+      }
+      if (covered.size !== edits.length) throw unverified(null);
+      const reads = await Promise.allSettled(readbackTargets.map(async ({path, source, receipt}) => {
+        const readback = await checksum(path, receipt.sha256);
+        const key = publishedPathKey(readback.path);
+        if (key === undefined ||
+            (source && (publishedPathKey(source.path) !== key || source.environment_id !== patch.environment_id)) ||
+            readback.environment_id !== patch.environment_id ||
+            readback.unchanged !== true || readback.sha256 !== receipt.sha256 ||
+            readback.bytes_hashed !== receipt.bytes)
+          throw Object.assign(new Error("readback differs from the native receipt"), {evidence: readback});
+        return readback;
       }));
-      if (reads.some(row => row.status !== "fulfilled")) throw unverified(reads);
+      if (reads.some(row => row.status !== "fulfilled"))
+        throw unverified(reads.map((row, index) => ({path: readbackTargets[index].path, ...row})));
       return {...patch, readbacks: reads.map(row => row.value)};
     },
   });

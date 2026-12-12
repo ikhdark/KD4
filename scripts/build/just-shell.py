@@ -52,7 +52,7 @@ PYTHON_CPU_COUNT_ENV_VAR = "PYTHON_CPU_COUNT"
 MAX_DEFAULT_PYTHON_CPU_COUNT = 30
 DISABLE_SCRIPT_VENV_VALUES = frozenset({"1", "true", "yes", "on"})
 RUST_COMMAND_PATTERN = re.compile(
-    r"(?<![\w.-])(?:cargo|rustc|rustup)(?![\w.-])", re.IGNORECASE
+    r"(?<![\w.-])(?:cargo|rustc|rustup)(?:\.exe)?(?![\w.-])", re.IGNORECASE
 )
 
 

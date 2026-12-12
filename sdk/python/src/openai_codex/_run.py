@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import AsyncIterator, Iterator
 
 from .generated.v2_all import (
@@ -22,7 +22,7 @@ from .models import Notification
 
 @dataclass(slots=True)
 class TurnResult:
-    """Collected result returned after a turn completes."""
+    """Collected turn result; status and task postconditions determine success."""
 
     id: str
     status: TurnStatus
@@ -108,39 +108,62 @@ def _raise_for_failed_turn(
     raise TurnRunError(message, turn_id=turn.id, terminal=turn, result=result, thread_id=thread_id)
 
 
+@dataclass(slots=True)
+class _TurnResultCollector:
+    turn_id: str
+    thread_id: str | None
+    completed: TurnCompletedNotification | None = None
+    items: list[ThreadItem] = field(default_factory=list)
+    usage: ThreadTokenUsage | None = None
+
+    def observe(self, event: Notification) -> None:
+        payload = event.payload
+        if isinstance(payload, TurnCompletedNotification):
+            reported_turn_id = payload.turn.id
+        elif isinstance(payload, (ItemCompletedNotification, ThreadTokenUsageUpdatedNotification)):
+            reported_turn_id = payload.turn_id
+        else:
+            return
+        if reported_turn_id != self.turn_id or (
+            self.thread_id is not None and payload.thread_id != self.thread_id
+        ):
+            return
+        self.thread_id = payload.thread_id
+        if isinstance(payload, TurnCompletedNotification):
+            self.completed = payload
+        elif isinstance(payload, ItemCompletedNotification):
+            self.items.append(payload.item)
+        else:
+            self.usage = payload.token_usage
+
+    def run_error(self, error: Exception) -> TurnRunError:
+        completed = self.completed
+        return TurnRunError(
+            str(error),
+            turn_id=self.turn_id,
+            terminal=completed.turn if completed else None,
+            result=_turn_result(completed, self.items, self.usage) if completed else None,
+            items=self.items,
+            usage=self.usage,
+            thread_id=self.thread_id,
+        )
+
+    def finish(self) -> TurnResult:
+        return _finish_turn_result(
+            self.completed, self.items, self.usage, turn_id=self.turn_id, thread_id=self.thread_id
+        )
+
+
 def _collect_turn_result(
     stream: Iterator[Notification], *, turn_id: str, thread_id: str | None = None
 ) -> TurnResult:
-    completed: TurnCompletedNotification | None = None
-    items: list[ThreadItem] = []
-    usage: ThreadTokenUsage | None = None
-
+    collector = _TurnResultCollector(turn_id, thread_id)
     try:
         for event in stream:
-            payload = event.payload
-            if isinstance(payload, ItemCompletedNotification) and payload.turn_id == turn_id:
-                thread_id = payload.thread_id
-                items.append(payload.item)
-            elif (
-                isinstance(payload, ThreadTokenUsageUpdatedNotification)
-                and payload.turn_id == turn_id
-            ):
-                thread_id = payload.thread_id
-                usage = payload.token_usage
-            elif isinstance(payload, TurnCompletedNotification) and payload.turn.id == turn_id:
-                completed = payload
+            collector.observe(event)
     except Exception as error:
-        raise TurnRunError(
-            str(error),
-            turn_id=turn_id,
-            terminal=completed.turn if completed else None,
-            result=_turn_result(completed, items, usage) if completed else None,
-            items=items,
-            usage=usage,
-            thread_id=completed.thread_id if completed else thread_id,
-        ) from error
-
-    return _finish_turn_result(completed, items, usage, turn_id=turn_id, thread_id=thread_id)
+        raise collector.run_error(error) from error
+    return collector.finish()
 
 
 def _turn_result(
@@ -196,33 +219,10 @@ def _finish_turn_result(
 async def _collect_async_turn_result(
     stream: AsyncIterator[Notification], *, turn_id: str, thread_id: str | None = None
 ) -> TurnResult:
-    completed: TurnCompletedNotification | None = None
-    items: list[ThreadItem] = []
-    usage: ThreadTokenUsage | None = None
-
+    collector = _TurnResultCollector(turn_id, thread_id)
     try:
         async for event in stream:
-            payload = event.payload
-            if isinstance(payload, ItemCompletedNotification) and payload.turn_id == turn_id:
-                thread_id = payload.thread_id
-                items.append(payload.item)
-            elif (
-                isinstance(payload, ThreadTokenUsageUpdatedNotification)
-                and payload.turn_id == turn_id
-            ):
-                thread_id = payload.thread_id
-                usage = payload.token_usage
-            elif isinstance(payload, TurnCompletedNotification) and payload.turn.id == turn_id:
-                completed = payload
+            collector.observe(event)
     except Exception as error:
-        raise TurnRunError(
-            str(error),
-            turn_id=turn_id,
-            terminal=completed.turn if completed else None,
-            result=_turn_result(completed, items, usage) if completed else None,
-            items=items,
-            usage=usage,
-            thread_id=completed.thread_id if completed else thread_id,
-        ) from error
-
-    return _finish_turn_result(completed, items, usage, turn_id=turn_id, thread_id=thread_id)
+        raise collector.run_error(error) from error
+    return collector.finish()

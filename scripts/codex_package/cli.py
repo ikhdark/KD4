@@ -40,6 +40,7 @@ from .layout import validate_package_dir_destination
 from .layout import validate_package_dir
 from .layout import validate_package_input_roles
 from .ripgrep import resolve_rg_bin
+from .ripgrep import validate_bundled_ripgrep_source
 from .targets import PACKAGE_VARIANTS
 from .targets import REPO_ROOT
 from .targets import SUPPORTED_TARGETS
@@ -190,19 +191,31 @@ def main() -> int:
     if release_dir is not None:
         if variant.name != "codex":
             raise RuntimeError("--release-dir supports only the codex package variant")
-        release_archive = release_dir.resolve() / f"codex-package-{spec.target}.tar.gz"
+        release_dir = release_dir.resolve()
+        release_archive = release_dir / f"codex-package-{spec.target}.tar.gz"
         args.archive_output = [*args.archive_output, release_archive]
-    declared_paths = [path.resolve() for path in args.archive_output]
-    if release_dir is not None:
-        declared_paths += [
-            release_dir.resolve() / f"codex-package_{spec.target}_PROVENANCE.json",
-            release_dir.resolve() / "codex-package_SHA256SUMS",
-        ]
+    release_manifest_outputs = (
+        [path.resolve() for path in _release_manifest_paths(release_dir, spec.target)]
+        if release_dir is not None
+        else []
+    )
+    declared_paths = [
+        *(path.resolve() for path in args.archive_output),
+        *release_manifest_outputs,
+    ]
     package_dir_arg = getattr(args, "package_dir", None)
-    implicit_package = package_dir_arg is None
+    explicit_package = package_dir_arg.resolve() if package_dir_arg is not None else None
+    implicit_package = explicit_package is None
+    original_paths = (
+        declared_paths if explicit_package is None else [explicit_package, *declared_paths]
+    )
+    # A volume root cannot have a sibling publication reference to recover.
+    for path in original_paths:
+        if not path.name:
+            raise RuntimeError(f"Package output cannot be a volume root: {path}")
     # Recover before preflight: an interrupted no-clobber activation may
     # itself have created an output that would otherwise fail validation.
-    if implicit_package:
+    if explicit_package is None:
         pending_package = _find_implicit_package(declared_paths)
         if pending_package is not None:
             with publication_transaction(
@@ -211,16 +224,17 @@ def main() -> int:
                 pass
         package_dir = Path(tempfile.mkdtemp(prefix="codex-package-")).resolve()
     else:
-        package_dir = package_dir_arg.resolve()
-        if any(
-            _publication_reference(path).exists()
-            for path in [package_dir, *declared_paths]
-        ):
-            with publication_transaction([package_dir, *declared_paths]):
+        package_dir = explicit_package
+        if any(_publication_reference(path).exists() for path in original_paths):
+            with publication_transaction(original_paths):
                 pass
     output_paths = [package_dir, *declared_paths]
     implicit_identity = package_dir.lstat() if implicit_package else None
     try:
+        validate_publication_destinations(output_paths)
+        for path in release_manifest_outputs:
+            if path.exists() and not path.is_file():
+                raise RuntimeError(f"Release manifest output must be a file: {path}")
         validate_cli_request(args, spec, package_dir)
     except BaseException as error:
         if implicit_identity is not None:
@@ -302,13 +316,9 @@ def main() -> int:
                     )
             if release_dir is not None:
                 write_release_manifests(
-                    release_dir.resolve(),
+                    release_dir,
                     staged_package_dir,
-                    [
-                        path
-                        for path in archive_paths
-                        if path.parent == release_dir.resolve()
-                    ],
+                    [path for path in archive_paths if path.parent == release_dir],
                 )
 
     for archive_path in archive_paths:
@@ -459,6 +469,33 @@ def _publication_reference(path):
     return path.with_name("." + path.name + ".publish.json")
 
 
+def _publication_lock_path(path):
+    return path.with_name("." + path.name + ".publish.lock")
+
+
+def validate_publication_destinations(paths: list[Path]) -> None:
+    """Check resolved destinations before a new transaction creates any sidecars."""
+    for index, path in enumerate(paths):
+        for other in paths[index + 1:]:
+            if path.is_relative_to(other) or other.is_relative_to(path):
+                raise RuntimeError(
+                    f"Incompatible package output destinations: {path} and {other}"
+                )
+    for path in paths:
+        for owner in paths:
+            for sidecar in (_publication_lock_path(owner), _publication_reference(owner)):
+                if path.is_relative_to(sidecar) or sidecar.is_relative_to(path):
+                    raise RuntimeError(
+                        f"Package output {path} conflicts with publication sidecar "
+                        f"{sidecar} for {owner}"
+                    )
+        for parent in path.parents:
+            if parent.exists() and not parent.is_dir():
+                raise RuntimeError(
+                    f"Package output {path} needs a directory at {parent}"
+                )
+
+
 def _publication_stat(path):
     metadata = path.lstat()
     if stat.S_ISLNK(metadata.st_mode) or (
@@ -571,7 +608,8 @@ def _read_publication_reference(path):
         if not stat.S_ISREG(metadata.st_mode):
             raise RuntimeError(f"invalid publication recovery reference: {reference}")
         ref = json.loads(reference.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
+        # A file in the parent chain cannot contain a pending reference.
         return None
     if (
         not isinstance(ref, dict)
@@ -756,9 +794,7 @@ def publication_transaction(paths, *, implicit_package=None, recover_implicit=No
         return
     with ExitStack() as stack:
         for path in paths:
-            stack.enter_context(
-                exclusive_file_lock(path.with_name("." + path.name + ".publish.lock"))
-            )
+            stack.enter_context(exclusive_file_lock(_publication_lock_path(path)))
         recover_publication(paths, recover_implicit=recover_implicit)
         current = Publication(paths, implicit_package=implicit_package)
         token = _publication.set(current)
@@ -1038,10 +1074,12 @@ def validate_cli_request(
         if not (REPO_ROOT / name).is_file():
             raise RuntimeError(f"Required package input is missing: {name}")
 
-    # Cross-role aliases are already invalid; reject explicit ones before a
-    # build lease, Cargo compilation, or dependency download can start.
     rg_bin = getattr(args, "rg_bin", None)
-    if rg_bin is not None and rg_bin.is_file():
+    if rg_bin is None:
+        validate_bundled_ripgrep_source()
+    elif rg_bin.is_file():
+        # Reject explicit cross-role aliases before a build lease, Cargo
+        # compilation, or dependency download can start.
         for name in SourceBuildOutputs.__dataclass_fields__:
             path = getattr(args, name, None)
             if path is not None and path.is_file() and path.samefile(rg_bin):
@@ -1095,14 +1133,18 @@ def resolve_source_outputs(
     )
 
 
+def _release_manifest_paths(release_dir: Path, target: str) -> tuple[Path, Path]:
+    return (
+        release_dir / "codex-package_SHA256SUMS",
+        release_dir / f"codex-package_{target}_PROVENANCE.json",
+    )
+
+
 def write_release_manifests(release_dir, package_dir, archive_paths):
     metadata = json.loads(
         (package_dir / "codex-package.json").read_text(encoding="utf-8")
     )
-    paths = [
-        release_dir / "codex-package_SHA256SUMS",
-        release_dir / f"codex-package_{metadata['target']}_PROVENANCE.json",
-    ]
+    paths = _release_manifest_paths(release_dir, metadata["target"])
     with publication_transaction(paths):
         _write_release_manifests(release_dir, package_dir, archive_paths)
 
@@ -1133,28 +1175,51 @@ def _write_release_manifests(
         "buildIdentity": metadata["buildIdentity"],
         "artifacts": artifacts,
     }
+    checksum_path, provenance_path = _release_manifest_paths(
+        release_dir, metadata["target"]
+    )
+    # Validate the entire old manifest while holding the publication lock,
+    # before staging either manifest. A stale digest for an archive being
+    # replaced is expected; malformed or ambiguous existing records are not.
+    checksum_entries = _read_release_checksums(checksum_path)
+    checksum_entries.update({item["name"]: item["sha256"] for item in artifacts})
     write_text_atomically(
-        release_dir / f"codex-package_{metadata['target']}_PROVENANCE.json",
+        provenance_path,
         json.dumps(provenance, sort_keys=True, indent=2) + "\n",
     )
-    checksum_path = release_dir / "codex-package_SHA256SUMS"
-    checksum_entries: dict[str, str] = {}
-    if checksum_path.is_file():
-        with checksum_path.open(encoding="utf-8") as manifest:
-            for line in manifest:
-                record = re.fullmatch(
-                    r"([0-9a-fA-F]{64})  (.+)", line.removesuffix("\n")
-                )
-                if record is not None:
-                    digest, name = record.groups()
-                    checksum_entries[name] = digest.lower()
-    checksum_entries.update({item["name"]: item["sha256"] for item in artifacts})
     write_text_atomically(
         checksum_path,
         "".join(
             f"{digest}  {name}\n" for name, digest in sorted(checksum_entries.items())
         ),
     )
+
+
+def _read_release_checksums(path: Path) -> dict[str, str]:
+    entries: dict[str, str] = {}
+    line_numbers: dict[str, int] = {}
+    try:
+        # Preserve universal newline handling and diagnose invalid UTF-8 at
+        # its own row instead of failing while the text reader fills a buffer.
+        manifest = path.open(encoding="utf-8", errors="surrogateescape")
+    except FileNotFoundError:
+        return entries
+    with manifest:
+        for lineno, line in enumerate(manifest, start=1):
+            record = re.fullmatch(
+                r"([0-9a-fA-F]{64})  ([^\udc80-\udcff]+)", line.removesuffix("\n")
+            )
+            if record is None:
+                raise RuntimeError(f"Invalid release checksum record at {path}:{lineno}")
+            digest, name = record.groups()
+            if name in entries:
+                raise RuntimeError(
+                    f"Duplicate release checksum name {name!r} at {path}:{lineno} "
+                    f"(first recorded at line {line_numbers[name]})"
+                )
+            entries[name] = digest.lower()
+            line_numbers[name] = lineno
+    return entries
 
 
 def write_text_atomically(path: Path, contents: str) -> None:

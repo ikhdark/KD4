@@ -75,6 +75,8 @@ pub trait EventStore: Send + Sync + 'static {
     ///
     /// Verify the cursor's session before returning any stream, and use NotFound
     /// for a cursor that is unknown, expired, or outside the requested session.
+    /// Use Unsupported if session-bound replay cannot be provided. The local
+    /// session manager treats other store errors as retryable backend failures.
     /// The default never falls back to unscoped replay.
     async fn replay_session_events_after(
         &self,

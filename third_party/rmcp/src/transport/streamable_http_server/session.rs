@@ -71,6 +71,15 @@ pub enum RestoreOutcome<T> {
     NotSupported,
 }
 
+/// How the HTTP adapter should handle a failed SSE resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeErrorKind {
+    /// No replay is available for this cursor; retrying it will not help.
+    Unavailable,
+    /// The cursor was not rejected, but a backend failure prevented replay.
+    TemporaryBackendFailure,
+}
+
 /// Controls how MCP sessions are created, validated, and closed.
 ///
 /// The `StreamableHttpService` calls into this
@@ -112,6 +121,16 @@ pub trait SessionManager: Send + Sync + 'static {
     /// with `Mcp-Session-Id`.
     fn close_session(&self, id: &SessionId)
     -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Clean up after the HTTP service's session worker exits. The default
+    /// closes the session, as before. Managers that can restore the same ID
+    /// before the old worker reports exit should only retire a dead handle.
+    fn session_worker_finished(
+        &self,
+        id: &SessionId,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.close_session(id)
+    }
 
     /// Route a client request into the session and return an SSE stream
     /// carrying the server's response(s).
@@ -164,6 +183,14 @@ pub trait SessionManager: Send + Sync + 'static {
     ) -> impl Future<
         Output = Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error>,
     > + Send;
+
+    /// Classify a failure returned by [`Self::resume`].
+    ///
+    /// Existing managers default to an unavailable replay (HTTP 410).
+    /// Override to signal that retrying the same cursor may succeed (HTTP 503).
+    fn classify_resume_error(&self, _error: &Self::Error) -> ResumeErrorKind {
+        ResumeErrorKind::Unavailable
+    }
 
     /// Attempt to restore a previously-known session from external state,
     /// creating a fresh in-memory session worker with the given `id`.

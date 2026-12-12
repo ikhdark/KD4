@@ -9,7 +9,7 @@ use tower::util::Oneshot;
 use tower_service::Service;
 
 opaque_future! {
-    /// The response future for [`IntoService`](super::IntoService).
+    /// The response future for [`HandlerService`](super::HandlerService).
     pub type IntoServiceFuture<F> =
         Map<
             F,
