@@ -26,7 +26,7 @@ export class Codex {
 
   /**
    * Resumes a conversation with an agent based on the thread id.
-   * Threads are persisted in ~/.codex/sessions.
+   * Persisted sessions use the active Codex home (CODEX_HOME or ~/.codex by default).
    *
    * @param id The id of the thread to resume.
    * @returns A new thread instance.

@@ -46,12 +46,15 @@ def _ensure_runtime_dependencies(sdk_python_dir: Path) -> None:
         return
 
     python = sys.executable
+    project = str(sdk_python_dir).replace("'", "''")
     raise RuntimeError(
         "Missing required dependency: pydantic.\n"
         f"Interpreter: {python}\n"
-        "Install dependencies with the same interpreter used to run this example:\n"
-        f"  cd {sdk_python_dir} && uv sync --group dev\n"
-        "Then activate `.venv`, or reinstall with the Python interpreter above."
+        "To use the project environment in PowerShell:\n"
+        f"  Set-Location -LiteralPath '{project}' -ErrorAction Stop\n"
+        "  uv sync --group dev\n"
+        "Run the example with the project's .venv interpreter, or install dependencies "
+        "separately for the interpreter above."
     )
 
 

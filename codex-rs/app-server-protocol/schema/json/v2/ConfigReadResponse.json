@@ -334,7 +334,7 @@
           "type": "object"
         },
         {
-          "description": "User config layer from $CODEX_HOME/config.toml. This layer is special in that it is expected to be: - writable by the user - generally outside the workspace directory",
+          "description": "Active user config layer (by default, $CODEX_HOME/config.toml). This layer is special in that it is expected to be: - writable by the user - generally outside the workspace directory",
           "properties": {
             "file": {
               "allOf": [
@@ -342,7 +342,7 @@
                   "$ref": "#/definitions/AbsolutePathBuf"
                 }
               ],
-              "description": "This is the path to the user's config.toml file, though it is not guaranteed to exist."
+              "description": "Active user configuration path, which may not exist yet."
             },
             "profile": {
               "description": "Name of the selected profile config layered on top of the base user config, when this layer represents one.",

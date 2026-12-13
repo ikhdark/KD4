@@ -149,14 +149,14 @@
           "description": "Terminal width in character cells.",
           "format": "uint16",
           "maximum": 65535,
-          "minimum": 0,
+          "minimum": 1.0,
           "type": "integer"
         },
         "rows": {
           "description": "Terminal height in character cells.",
           "format": "uint16",
           "maximum": 65535,
-          "minimum": 0,
+          "minimum": 1.0,
           "type": "integer"
         }
       },
@@ -167,7 +167,7 @@
       "type": "object"
     }
   },
-  "description": "Run a standalone command (argv vector) in the server sandbox without creating a thread or turn.\n\nThe final `command/exec` response is deferred until the process exits and is sent only after all `command/exec/outputDelta` notifications for that connection have been emitted.",
+  "description": "Run a standalone command without creating a thread or turn. KD4 launches directly without sandbox isolation and rejects unsupported permission profiles.\n\nA successful response follows exit and any `command/exec/outputDelta` notifications. Append `stdoutBase64` and `stderrBase64` suffixes when present; use the capture fields to check completeness. An RPC error with `data.kind = process_exit_unconfirmed` can precede exit. Cleanup is pending; do not repeat the command.",
   "properties": {
     "command": {
       "description": "Command argv vector. Empty arrays are rejected.",
@@ -245,14 +245,14 @@
       "type": "boolean"
     },
     "streamStdoutStderr": {
-      "description": "Stream stdout/stderr via `command/exec/outputDelta` notifications.\n\nStreamed bytes are not duplicated into the final response and require a client-supplied `processId`.",
+      "description": "Stream stdout/stderr via `command/exec/outputDelta` notifications.\n\nStreamed bytes are not duplicated into the final response and require a client-supplied `processId`. Do not suppress these notifications: filtered deltas are not replayed in the final response.",
       "type": "boolean"
     },
     "timeoutMs": {
       "description": "Optional timeout in milliseconds.\n\nWhen omitted, the server default applies. Cannot be combined with `disableTimeout`.",
       "format": "int64",
       "maximum": 9223372036854775807,
-      "minimum": -9223372036854775808,
+      "minimum": 0.0,
       "type": [
         "integer",
         "null"

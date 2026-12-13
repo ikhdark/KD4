@@ -9,37 +9,29 @@ import type { AskForApproval } from "./AskForApproval";
 import type { ThreadResumeInitialTurnsPageParams } from "./ThreadResumeInitialTurnsPageParams";
 
 /**
- * There are three ways to resume a thread:
- * 1. By thread_id: load the thread from disk by thread_id and resume it.
- * 2. By history: instantiate the thread from memory and resume it.
- * 3. By path: load the thread from disk by path and resume it.
+ * Prefer `threadId` to resume a thread from disk. For a cold resume, supplied
+ * `history` takes precedence over a nonempty `path`, which takes precedence
+ * over `threadId`. An empty path is treated as absent.
  *
- * For non-running threads, the precedence is: history > non-empty path > thread_id.
- * If using history or a non-empty path for a non-running thread, the thread_id
- * param will be ignored.
- *
- * If thread_id identifies a running thread, app-server rejoins that thread and
- * treats a non-empty path as a consistency check against the active rollout path.
- * Empty string path values are treated as absent.
- *
- * Rejoining a subscribed or busy thread does not change its permissions.
- * Reasserting the active `:danger-full-access` profile is a no-op; other named `permissions` overrides and conflicting typed overrides are rejected;
- * stale `approvalPolicy` hints are ignored. Cold resume applies configuration overrides.
- *
- * Prefer using thread_id whenever possible.
+ * If `threadId` identifies a loaded thread, `history` is rejected and a nonempty
+ * `path` must match the active rollout. Rejoining a busy or subscribed thread
+ * preserves its configuration: reasserting the active `:danger-full-access`
+ * profile is a no-op; other named permissions and conflicting typed overrides
+ * are rejected. Stale `approvalPolicy` hints, `config`, and instruction
+ * overrides are ignored. An idle, unsubscribed runtime may instead be retired
+ * for a cold resume, which applies the overrides.
  */
 export type ThreadResumeParams = {threadId: string,
 /**
  * [UNSTABLE] FOR CODEX CLOUD - DO NOT USE.
- * If specified, the thread will be resumed with the provided history
- * instead of loaded from disk.
+ * Use this history instead of loading from disk. Not allowed when
+ * `threadId` identifies a loaded thread.
  */
 history?: Array<ResponseItem> | null,
 /**
  * [UNSTABLE] Specify the rollout path to resume from.
- * If specified for a non-running thread, the thread_id param will be ignored.
- * If thread_id identifies a running thread, the path must match the active
- * rollout path.
+ * A nonempty path overrides `threadId` for cold resume. For a loaded
+ * thread it must match the active rollout path.
  */
 path?: string | null,
 /**

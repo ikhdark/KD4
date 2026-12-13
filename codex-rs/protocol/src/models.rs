@@ -309,7 +309,7 @@ impl AdditionalPermissionProfile {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxEnforcement {
-    /// Codex owns sandbox construction for this profile.
+    /// Managed policy. KD4 rejects profiles that require isolation.
     #[default]
     Managed,
     /// No outer filesystem sandbox should be applied.
@@ -328,12 +328,12 @@ impl SandboxEnforcement {
     }
 }
 
-/// Filesystem permissions for profiles where Codex owns sandbox construction.
+/// Managed filesystem policy. KD4 does not provide sandbox isolation.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(tag = "type")]
 pub enum ManagedFileSystemPermissions<PathType = AbsolutePathBuf> {
-    /// Apply a managed filesystem sandbox from the listed entries.
+    /// Restrict filesystem access to the listed entries. Requires an isolating backend.
     #[serde(rename_all = "snake_case")]
     #[ts(rename_all = "snake_case")]
     Restricted {
@@ -342,7 +342,7 @@ pub enum ManagedFileSystemPermissions<PathType = AbsolutePathBuf> {
         #[ts(optional)]
         glob_scan_max_depth: Option<NonZeroUsize>,
     },
-    /// Apply a managed sandbox that allows all filesystem access.
+    /// Allow all filesystem access.
     Unrestricted,
 }
 
@@ -435,7 +435,7 @@ pub const BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS: &str = ":danger-full-a
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(tag = "type")]
 pub enum PermissionProfile<PathType = AbsolutePathBuf> {
-    /// Codex owns sandbox construction for this profile.
+    /// Managed policy. KD4 rejects profiles that require isolation.
     #[serde(rename_all = "snake_case")]
     #[ts(rename_all = "snake_case")]
     Managed {
@@ -962,7 +962,7 @@ pub enum MessagePhase {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema, TS)]
 pub struct InternalChatMessageMetadataPassthrough {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub turn_id: Option<String>,
 }
 

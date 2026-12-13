@@ -10,6 +10,7 @@ export type PluginShareUpdateTargetsParams = { remotePluginId: string,
  */
 discoverability: PluginShareUpdateDiscoverability,
 /**
+ * Only user and group targets are accepted, not workspace principals.
  * Identical entries are collapsed; conflicting roles for one principal are rejected.
  */
 shareTargets: Array<PluginShareTarget>, };

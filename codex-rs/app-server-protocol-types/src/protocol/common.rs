@@ -100,7 +100,8 @@ fn decode_jsonrpc_params<T: serde::de::DeserializeOwned>(
 pub struct FuzzyFileSearchParams {
     pub query: String,
     pub roots: Vec<String>,
-    // If provided, cancels the previous request with this value on the same connection.
+    /// Cancels the previous request with this value on the same connection.
+    #[ts(optional = nullable)]
     pub cancellation_token: Option<String>,
 }
 
@@ -131,10 +132,12 @@ pub struct FuzzyFileSearchResponse {
     /// Matches found among scanned entries, before the result limit is applied.
     /// If sent, this count must be at least the number of returned files.
     #[serde(default)]
+    #[ts(as = "Option<usize>", optional)]
     pub total_match_count: usize,
     /// Number of indexed files and directories, including entries that did not match.
     /// If sent, this count must be at least the number of returned files.
     #[serde(default)]
+    #[ts(as = "Option<usize>", optional)]
     pub scanned_file_count: usize,
     /// False if scanning was skipped or paths were omitted due to limits, cancellation, or errors.
     #[serde(default)]
@@ -291,6 +294,7 @@ pub enum FuzzyFileSearchIncompletenessReason {
 #[serde(rename_all = "camelCase")]
 #[ts(rename_all = "camelCase")]
 pub struct FuzzyFileSearchSessionStartParams {
+    #[schemars(length(min = 1))]
     pub session_id: String,
     pub roots: Vec<String>,
 }
@@ -307,7 +311,7 @@ pub struct FuzzyFileSearchSessionUpdateParams {
     /// Optional client-chosen ID, unique per update within this session. Use
     /// it to correlate progress and completion even when query text repeats.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub query_id: Option<String>,
 }
 
@@ -354,6 +358,8 @@ pub struct FuzzyFileSearchSessionUpdatedNotification {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, Default)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename_all = "camelCase")]
+/// Final results for the current query. Stopping the session or replacing
+/// the query can discard a completion that has not yet been delivered.
 pub struct FuzzyFileSearchSessionCompletedNotification {
     pub session_id: String,
     pub query: String,

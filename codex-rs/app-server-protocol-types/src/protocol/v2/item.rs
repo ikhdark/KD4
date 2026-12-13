@@ -1152,11 +1152,8 @@ pub struct CommandExecutionRequestApprovalParams {
     pub started_at_ms: i64,
     /// Unique identifier for this specific approval callback.
     ///
-    /// For regular shell/unified_exec approvals, this is null.
-    ///
-    /// For zsh-exec-bridge subcommand approvals, multiple callbacks can belong to
-    /// one parent `itemId`, so `approvalId` is a distinct opaque callback id
-    /// (a UUID) used to disambiguate routing.
+    /// Omitted for approval of the command itself. When several callbacks
+    /// share an `itemId`, use this opaque ID to distinguish them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub approval_id: Option<String>,
@@ -1390,7 +1387,7 @@ pub struct ToolRequestUserInputAnswer {
     pub answers: Vec<String>,
     /// Zero-based index of an actual displayed choice, never of typed Other text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub selected_option_index: Option<u32>,
 }
 
@@ -1402,12 +1399,13 @@ pub struct ToolRequestUserInputResponse {
     pub answers: HashMap<String, ToolRequestUserInputAnswer>,
     /// Legacy interruption flag, also a veto on accepting a modern answer.
     #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
     pub interrupted: bool,
     /// Absent or null for legacy clients. An interrupted or transport-error
     /// disposition is treated as an interruption even if the flag is false.
     /// An answered disposition with the flag set is treated as interrupted,
     /// not accepted. Timeout, skip and transport failure never imply approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub disposition: Option<codex_protocol::request_user_input::RequestUserInputDisposition>,
 }

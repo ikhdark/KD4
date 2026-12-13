@@ -353,18 +353,47 @@
     "cwd": {
       "allOf": [
         {
-          "$ref": "#/definitions/AbsolutePathBuf"
+          "allOf": [
+            {
+              "$ref": "#/definitions/AbsolutePathBuf"
+            }
+          ],
+          "description": "Absolute local working directory for this permission request."
+        },
+        {
+          "not": {
+            "anyOf": [
+              {
+                "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
+              },
+              {
+                "not": {
+                  "pattern": "^\\\\\\\\\\?\\\\"
+                },
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
+              }
+            ],
+            "type": "string"
+          },
+          "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
         }
-      ],
-      "description": "Local working directory for this permission request."
+      ]
     },
     "cwdUri": {
       "allOf": [
         {
-          "$ref": "#/definitions/PathUri"
+          "allOf": [
+            {
+              "$ref": "#/definitions/PathUri"
+            }
+          ],
+          "description": "The same local working directory as a file URI."
+        },
+        {
+          "format": "uri",
+          "pattern": "^[Ff][Ii][Ll][Ee]:"
         }
-      ],
-      "description": "The same local working directory as a file URI."
+      ]
     },
     "itemId": {
       "type": "string"

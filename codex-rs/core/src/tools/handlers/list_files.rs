@@ -87,7 +87,7 @@ fn bounded_listing_json(value: &mut serde_json::Value) -> Result<String, Functio
     let base_bytes = value.to_string().len();
     let Some(mut remaining) = limit.checked_sub(base_bytes) else {
         return Err(FunctionCallError::RespondToModel(
-            "list_files response envelope exceeds its byte limit".into(),
+            "inspect_files/list response envelope exceeds its byte limit".into(),
         ));
     };
     // Alternate between recovery frontiers and errors before packing the
@@ -238,7 +238,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
         let listed = async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
                 return Err(FunctionCallError::RespondToModel(
-                    "list_files requires function arguments".into(),
+                    "inspect_files/list requires function arguments".into(),
                 ));
             };
             let args: ListFilesArgs = parse_arguments(arguments)?;
@@ -267,7 +267,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
             if max_entries == 0 || max_directories == 0 {
                 return Err(FunctionCallError::RespondToModel(format!(
-                    "list_files requires max_depth 0-{MAX_DEPTH}, max_entries 1-{MAX_ENTRIES}, and max_directories 1-10000"
+                    "inspect_files/list requires max_depth 0-{MAX_DEPTH}, max_entries 1-{MAX_ENTRIES}, and max_directories 1-10000"
                 )));
             }
             let environment = wait_for_tool_environment(
@@ -277,7 +277,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
             .await?
             .ok_or_else(|| {
                 FunctionCallError::RespondToModel(
-                    "list_files requires a selected execution environment".into(),
+                    "inspect_files/list requires a selected execution environment".into(),
                 )
             })?;
             let path = environment
@@ -300,7 +300,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
             let outcome = tokio::select! {
                 biased;
                 _ = invocation.cancellation_token.cancelled() => {
-                    return Err(FunctionCallError::RespondToModel("list_files cancelled".into()));
+                    return Err(FunctionCallError::RespondToModel("inspect_files/list cancelled".into()));
                 }
                 result = filesystem.walk(&path, options.clone(), Some(&sandbox)) => result,
             };

@@ -4,6 +4,7 @@
 import type { InstalledApp } from "./InstalledApp";
 
 /**
- * Installed connectors from one committed snapshot. Missing runtime evidence is an RPC error.
+ * Installed connectors, empty when unauthenticated or workspace plugins are disabled.
+ * A missing runtime snapshot for an enabled workspace is an RPC error.
  */
 export type AppsInstalledResponse = { apps: Array<InstalledApp>, };

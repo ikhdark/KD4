@@ -32,7 +32,7 @@
       "description": "Absolute path to read. Accepts a native path or a `file:` URI."
     },
     "start": {
-      "description": "Zero-based starting byte offset.",
+      "description": "Zero-based byte offset. At EOF the result is empty. Offsets beyond EOF and ranges where `start + len` would overflow u64 are rejected.",
       "format": "uint64",
       "maximum": 18446744073709551615,
       "minimum": 0,

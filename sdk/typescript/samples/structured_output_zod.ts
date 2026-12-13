@@ -1,4 +1,6 @@
-#!/usr/bin/env -S NODE_NO_WARNINGS=1 pnpm ts-node-esm --files
+// PowerShell from sdk/typescript with the SDK built:
+// $env:CODEX_EXECUTABLE = 'C:\path\to\KD4\codex.exe'
+// pnpm exec ts-node-esm --files samples/structured_output_zod.ts
 
 import { Codex } from "@openai/codex-sdk";
 import { codexPathOverride, repositoryStatusPrompt, structuredResult } from "./helpers.ts";

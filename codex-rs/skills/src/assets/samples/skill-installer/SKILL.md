@@ -53,7 +53,7 @@ These scripts use the network. Use already-permitted network access; request add
 
 - `--method auto` tries direct download first and falls back to Git sparse checkout on HTTP 401, 403, or 404.
 - Aborts if the destination skill directory already exists.
-- The helper defaults to the legacy `$CODEX_HOME/skills/<skill-name>` location (`~/.codex/skills` when unset). Pass `--dest` to use the personal `$HOME/.agents/skills` root instead.
+- The helper defaults to the legacy `$CODEX_HOME/skills/<skill-name>` location (`~/.codex/skills` when unset or empty). Pass `--dest` to use the personal `$HOME/.agents/skills` root instead.
 - Multiple `--path` values install multiple skills in one run, each named from its path basename. `--name` overrides the destination name only for a single-path install; it is ignored when multiple paths are supplied.
 - Options: `--ref <ref>` (default `main`), `--dest <path>`, `--method auto|download|git`.
 
@@ -63,4 +63,4 @@ These scripts use the network. Use already-permitted network access; request add
 - Private GitHub repos can be accessed via existing git credentials or optional `GITHUB_TOKEN`/`GH_TOKEN` for download.
 - Git fallback tries HTTPS first, then SSH.
 - Bundled skills need no separate installation. For an explicitly requested separate copy, use a non-conflicting `--dest` or `--name`. Do not overwrite the managed `.system` directory; the helper rejects existing destinations.
-- The listing's installed annotations come from immediate subdirectories of the legacy `$CODEX_HOME/skills` root; they do not inventory all discovered skills.
+- The listing's installed annotations come from immediate subdirectories of the legacy `$CODEX_HOME/skills` root; they neither validate those folders nor inventory all discovered skills.

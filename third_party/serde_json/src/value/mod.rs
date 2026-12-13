@@ -971,7 +971,7 @@ impl Value {
             return None;
         }
         pointer.split('/').skip(1).try_fold(self, |target, token| {
-            decode_pointer_token(token).and_then(|token| match target {
+            decode_pointer_token(token).and_then(move |token| match target {
                 Value::Object(map) => map.get_mut(&*token),
                 Value::Array(list) => parse_index(&token).and_then(move |x| list.get_mut(x)),
                 _ => None,

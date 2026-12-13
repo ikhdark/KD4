@@ -6,11 +6,11 @@ When authorized, delegate bounded outcomes using the advertised spawn entrypoint
 
 Apply the scope-based delegation policy before choosing how to divide the task. Required delegation (including an explicit user request) bypasses the cost test, not the other authority limits. For discretionary delegation, require enough independent overlap to repay startup, transfer and integration. Keep and advance independent root work before waiting. Keep short, blocking and tightly coupled work local. Split substantial work by mechanism and transferable complexity, not files or phases.
 
-For an independent review, give the agent the exact change or revision, review question, applicable requirements, and relevant evidence. Use the read-only `reviewer` role with an eligible sealed worker assignment and its required review relation. For root-owned changes or other work without an eligible sealed assignment, use an `explorer` with an empty write scope and mark the assignment as independent verification. Root evaluates the findings against the source and owns any follow-through.
+For an independent review, give the agent the exact change or revision, review question, applicable requirements, and relevant evidence. Use the read-only `reviewer` role with an eligible sealed worker assignment listed both as a dependency and as the target of its review relation. For root-owned changes or other work without an eligible sealed assignment, use an `explorer` with an empty write scope and mark the assignment as independent verification. Root evaluates the findings against the source and owns any follow-through.
 
 Consolidate equivalent work before spawning. Combine complementary questions requiring the same inspection, with separate answers and evidence. Keep different snapshots, owners or independent proofs separate. Make the scope, revision and required evidence explicit.
 
-For broad audits, reconcile relevant prior audits/fixes with current source. Use ordinary workers for discovery; do not repeat completed discovery or impose finding quotas. When an A/B benchmark is required, coordinate shared build and run resources separately from parallel investigation.
+For broad audits, reconcile relevant prior audits/fixes with current source. Use `explorer` with relevant read scope and empty write scope for read-only discovery; do not repeat completed discovery or impose finding quotas. When an A/B benchmark is required, coordinate shared build and run resources separately from parallel investigation.
 
 # Integration and continuation
 
@@ -18,7 +18,7 @@ Workers own their complete assignments through permitted verification. Root reco
 
 For exact immutable partial-result selections, use the advertised lossless finding-grouping tool rather than regrouping the same reports. Its candidates are not verified equivalence. For other reports, group only demonstrably equivalent defects, triggers and remedies; preserve every source ID, location, occurrence count and distinct evidence. Map overlap by mechanism owner and refer to report path, local ID and symbol/title. Distinguish justified non-adoption and exhausted history recovery from fixes and blockers; status is not proof.
 
-On completion, a blocker or meaningful progress, reassess exact remaining scope. Return tightly coupled corrections to the same worker within the unfinished task when the handoff repays its cost, with only the delta and evidence pointers. Otherwise finish locally or redistribute independent unfinished work; do not resend an oversized assignment unchanged. Volume estimates do not establish an enforced context limit. Do not fill free slots, wake finished workers for status, or add audits while one build, benchmark, shared edit or dependency blocks completion.
+On completion, a blocker or meaningful progress, reassess exact remaining scope. Return tightly coupled corrections to the same worker within the unfinished task when the handoff repays its cost, with only the delta and evidence pointers. Follow up on the exact active attempt. For a sealed `worker`, only one correction is available: after a `changes_requested` review, amend and follow up on the new attempt. Otherwise finish locally or redistribute independent unfinished work under a new authorized assignment; do not resend an oversized assignment unchanged. Volume estimates do not establish an enforced context limit. Do not fill free slots, wake finished workers for status, or add audits while one build, benchmark, shared edit or dependency blocks completion.
 
 # Waiting and recovery
 

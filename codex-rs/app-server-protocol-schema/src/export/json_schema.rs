@@ -200,7 +200,7 @@ fn describe_stable_sandbox(name: &str, schema: &mut Value) {
         .any(|type_name| definition_matches_type(name, type_name))
         && let Some(description) = schema.pointer_mut("/properties/sandbox/description")
     {
-        *description = "Legacy sandbox policy retained for compatibility. Exact permission information is exposed by the experimental protocol export.".into();
+        *description = "Legacy compatibility view. Use permissionProfile for the effective permissions.".into();
     }
 }
 
@@ -488,12 +488,28 @@ fn constrain_thread_contract(name: &str, object: &mut Map<String, Value>) {
 
     match name {
         "ThreadListResponse" | "ThreadSearchResponse" | "ThreadTurnsListResponse"
-        | "ThreadItemsListResponse" | "TurnsPage" => {
+        | "ThreadItemsListResponse" | "TurnsPage" | "ThreadLoadedListResponse" => {
+            // Page responses always emit cursor keys, including terminal nulls.
+            let loaded = name == "ThreadLoadedListResponse";
+            let filtered = matches!(name, "ThreadListResponse" | "ThreadSearchResponse");
+            let mut empty = Map::new();
+            if let Some(required) = object.get_mut("required").and_then(Value::as_array_mut) {
+                required.push(json!("nextCursor"));
+                if !loaded {
+                    required.push(json!("backwardsCursor"));
+                }
+            }
+            if !loaded {
+                empty.insert("backwardsCursor".into(), json!({"type": "null"}));
+            }
+            if !filtered {
+                empty.insert("nextCursor".into(), json!({"type": "null"}));
+            }
             object.insert("if".into(), json!({
                 "required": ["data"], "properties": { "data": { "maxItems": 0 } }
             }));
             object.insert("then".into(), json!({
-                "properties": { "backwardsCursor": { "type": "null" } }
+                "properties": empty
             }));
             match name {
                 "ThreadListResponse" => {
@@ -530,6 +546,10 @@ fn constrain_path_contract(name: &str, object: &mut Map<String, Value>) {
         "ServerPackageLayout" => &["packageDir", "binDir", "resourcesDir", "pathDir"],
         "ServerRuntimeInfo" => &["executablePath", "expectedLocalBinaryPath"],
         "ProjectRoot" => &["path"],
+        "PermissionsRequestApprovalParams" => {
+            wrap_property(object, "cwdUri", json!({"format": "uri", "pattern": "^[Ff][Ii][Ll][Ee]:"}));
+            &["cwd"]
+        }
         "ThreadBackgroundTerminal" => &["cwd"],
         "ConfigWriteResponse" => &["filePath"],
         _ => return,
@@ -606,6 +626,42 @@ fn constrain_embedded_schema(name: &str, object: &mut Map<String, Value>) {
     }
 }
 
+// MCP inventory goes through protocol conversion. Tool result blocks instead
+// carry rmcp's original resource links, including its unsigned byte counts.
+fn constrain_mcp_contract(name: &str, object: &mut Map<String, Value>) {
+    use serde_json::json;
+
+    match name {
+        "Tool" => {
+            wrap_property(object, "inputSchema", json!({"type": "object"}));
+            wrap_property(object, "outputSchema", json!({"type": ["object", "null"]}));
+        }
+        "McpToolContentBlock" => {
+            let Some(variants) = object.get_mut("oneOf").and_then(Value::as_array_mut) else {
+                return;
+            };
+            for variant in variants.iter_mut().filter_map(Value::as_object_mut) {
+                if let Some(fields) = variant.get_mut("properties").and_then(Value::as_object_mut)
+                    && fields.get("type").and_then(string_literal) == Some("resource_link")
+                {
+                    fields.insert("uri".into(), json!({"type": "string"}));
+                    fields.insert("size".into(), json!({
+                        "type": ["integer", "null"], "format": "uint64",
+                        "minimum": 0, "maximum": u64::MAX
+                    }));
+                    variant.insert("description".into(), "Resource link returned by an MCP tool.".into());
+                }
+                wrap_property(variant, "annotations", json!({"properties": {
+                    "audience": {"type": ["array", "null"], "items": {"enum": ["user", "assistant"]}},
+                    "priority": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+                    "lastModified": {"type": ["string", "null"]}
+                }}));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Add relationships between fields that Schemars cannot infer from Rust field types.
 fn constrain_app_server_object(name: &str, schema: &mut Value) {
     constrain_timing_contract(name, schema);
@@ -615,6 +671,46 @@ fn constrain_app_server_object(name: &str, schema: &mut Value) {
     constrain_thread_contract(name, object);
     constrain_path_contract(name, object);
     constrain_embedded_schema(name, object);
+    constrain_mcp_contract(name, object);
+    use serde_json::json;
+
+    match name {
+        "ProcessSpawnParams" => {
+            object.insert("if".into(), json!({
+                "required": ["size"], "properties": {"size": {"type": "object"}}
+            }));
+            object.insert("then".into(), json!({
+                "required": ["tty"], "properties": {"tty": {"const": true}}
+            }));
+        }
+        "CommandExecWriteParams" | "ProcessWriteStdinParams" => {
+            // Empty bytes are valid. Only null and omission mean no delta.
+            object.insert("anyOf".into(), json!([
+                {"required": ["deltaBase64"], "properties": {"deltaBase64": {"type": "string"}}},
+                {"required": ["closeStdin"], "properties": {"closeStdin": {"const": true}}}
+            ]));
+        }
+        "PluginShareTarget" => {
+            wrap_property(object, "principalType", json!({"enum": ["user", "group"]}));
+        }
+        "PluginShareSaveParams" => {
+            object.insert("if".into(), json!({
+                "required": ["remotePluginId"], "properties": {"remotePluginId": {"type": "string"}}
+            }));
+            object.insert("then".into(), json!({"properties": {
+                "discoverability": {"type": "null"}, "shareTargets": {"type": "null"}
+            }}));
+        }
+        "CancelLoginAccountParams" => {
+            // Uuid::parse_str accepts simple, hyphenated, braced and URN spellings.
+            let uuid = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
+            wrap_property(object, "loginId", json!({
+                "pattern": format!(r"^(?:[0-9a-fA-F]{{32}}|{uuid}|\{{{uuid}\}}|[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:{uuid})$"),
+                "not": {"pattern": r"\s"}
+            }));
+        }
+        _ => {}
+    }
     if name == "ResponseItem" {
         reject_mismatched_output_tags(object);
     }

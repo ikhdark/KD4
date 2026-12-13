@@ -8,6 +8,7 @@ import type { SkillScope } from "./SkillScope";
 
 export type SkillMetadata = { name: string, description: string,
 /**
- * Legacy short_description from SKILL.md. Prefer SKILL.json interface.short_description.
+ * Legacy SKILL.md short description or a local description override.
+ * For display, prefer `interface.shortDescription` from agents/openai.yaml.
  */
 shortDescription?: string, interface?: SkillInterface, dependencies?: SkillDependencies, path: AbsolutePathBuf, scope: SkillScope, enabled: boolean, };

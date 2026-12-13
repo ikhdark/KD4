@@ -30,17 +30,20 @@ impl ProcessTerminalSize {
 /// `process/spawn` returns after the process has started and the connection-scoped
 /// `processHandle` has been registered. Process output and exit are reported via
 /// `process/outputDelta` and `process/exited` notifications. If the exit cannot
-/// be confirmed, the server reports `process/exitUnconfirmed` instead.
+/// be confirmed, `process/exitUnconfirmed` reports whether cleanup is pending.
+/// While pending, the handle stays reserved and `process/exited` may still follow.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ProcessSpawnParams {
     /// Command argv vector. Empty arrays are rejected.
+    #[schemars(length(min = 1))]
     pub command: Vec<String>,
     /// Client-supplied, connection-scoped process handle.
     ///
     /// Duplicate active handles are rejected on the same connection. The same
-    /// handle can be reused after the prior process exits.
+    /// handle is reusable only after terminal publication or cleanup releases it.
+    #[schemars(length(min = 1))]
     pub process_handle: String,
     /// Absolute working directory for the process.
     pub cwd: AbsolutePathBuf,
@@ -82,6 +85,7 @@ pub struct ProcessSpawnParams {
     )]
     #[ts(type = "number | null")]
     #[ts(optional = nullable)]
+    #[schemars(range(min = 0))]
     pub timeout_ms: Option<Option<i64>>,
     /// Optional environment overrides merged into the app-server process
     /// environment.
@@ -102,8 +106,8 @@ pub struct ProcessSpawnParams {
 #[ts(export_to = "v2/")]
 pub struct ProcessSpawnResponse {}
 
-/// Write stdin bytes to a running `process/spawn` session, close stdin, or
-/// both.
+/// Supply `deltaBase64` (at most 4 MiB decoded), set `closeStdin` to true,
+/// or do both for pipe stdin.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -111,12 +115,11 @@ pub struct ProcessWriteStdinParams {
     /// Client-supplied, connection-scoped `processHandle` from `process/spawn`.
     pub process_handle: String,
     /// Optional stdin bytes encoded as standard padded base64.
-    #[schemars(with = "Option<ExactOutputBase64>")]
+    #[schemars(with = "Option<super::command_exec::StdinDeltaBase64>")]
     #[ts(optional = nullable)]
     pub delta_base64: Option<String>,
-    /// Close input after queued bytes. Unix PTYs drain accepted input and return
-    /// an error because terminal input cannot be half-closed reliably. No
-    /// terminal-control bytes are synthesized; use pipe stdin for EOF.
+    /// Close pipe stdin after queued bytes. PTYs reject this flag before accepting
+    /// any bytes from the same request. No terminal-control bytes are synthesized.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub close_stdin: bool,
 }
@@ -182,12 +185,11 @@ pub struct ProcessOutputDeltaNotification {
     /// Base64-encoded output bytes.
     #[schemars(with = "ExactOutputBase64")]
     pub delta_base64: String,
-    /// True on the final streamed chunk for this stream when output was
-    /// truncated by `outputBytesCap`.
+    /// True on a final streamed chunk if emitted after output was truncated by `outputBytesCap`. Consult terminal capture for completeness.
     pub cap_reached: bool,
 }
 
-/// Terminal observation failure for `process/spawn`. No exit code or
+/// Exit observation failure for `process/spawn`. No exit code or
 /// successful descendant shutdown is asserted.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -207,25 +209,19 @@ pub struct ProcessExitUnconfirmedNotification {
 pub struct ProcessExitedNotification {
     /// Client-supplied, connection-scoped `processHandle` from `process/spawn`.
     pub process_handle: String,
-    /// Process exit code.
+    /// Process exit code, or 124 on timeout. An exit code of 124 alone does not prove timeout.
     pub exit_code: i32,
     /// Buffered stdout capture.
     ///
-    /// Empty when stdout was streamed via `process/outputDelta`.
+    /// When streaming, contains any undelivered stdout suffix. Prefer the raw suffix when present.
     pub stdout: String,
-    /// Whether stdout reached `outputBytesCap`.
-    ///
-    /// In streaming mode, stdout is empty and cap state is also reported on the
-    /// final stdout `process/outputDelta` notification.
+    /// Whether `outputBytesCap` truncated stdout. Check this terminal flag even if no final delta reported truncation.
     pub stdout_cap_reached: bool,
     /// Buffered stderr capture.
     ///
-    /// Empty when stderr was streamed via `process/outputDelta`.
+    /// When streaming, contains any undelivered stderr suffix. Prefer the raw suffix when present.
     pub stderr: String,
-    /// Whether stderr reached `outputBytesCap`.
-    ///
-    /// In streaming mode, stderr is empty and cap state is also reported on the
-    /// final stderr `process/outputDelta` notification.
+    /// Whether `outputBytesCap` truncated stderr. Check this terminal flag even if no final delta reported truncation.
     pub stderr_cap_reached: bool,
     /// Exact undelivered stdout suffix, appended after streamed raw deltas.
     /// When present use these bytes, not the lossy legacy text projection.

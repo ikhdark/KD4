@@ -6,7 +6,8 @@ set shell := ["python", "-c", 'import os, runpy; runpy.run_path(os.environ["JUST
 set windows-shell := ["python", "-c", 'import os, runpy; runpy.run_path(os.environ["JUST_SHELL"], run_name="__main__")']
 
 python := "python"
-# Busy reusable lanes wait for their owner; this value is not an admission timeout.
+# Warm wait for sealed snapshots or explicit cold overflow, not an admission timeout.
+# In-place and shared-checkout mirrors default to 60s; --no-cold-overflow waits for reuse.
 rust_validation_wait_seconds := "0"
 
 # Display help without starting PowerShell.
@@ -331,7 +332,7 @@ sdk-ts-check:
 sdk-python-check:
     $env:UV_PROJECT_ENVIRONMENT = (Join-Path $env:KD4_JUST_ROOT ".cache/sdk-python-check"); uv sync --directory (Join-Path $env:KD4_JUST_ROOT "sdk/python") --group dev --no-install-package openai-codex-cli-bin; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --directory (Join-Path $env:KD4_JUST_ROOT "sdk/python") --no-sync ruff check .; exit $LASTEXITCODE
 
-# Lint the codex-cli npm wrapper entrypoint.
+# Check the codex-cli npm wrapper entrypoint for syntax errors.
 [no-cd]
 codex-cli-wrapper-check:
     node --check (Join-Path $env:KD4_JUST_ROOT "codex-cli/bin/codex.js")

@@ -24,6 +24,7 @@ from .archive import package_entries
 from .archive import resolve_zstd_command
 from .archive import validate_archive_output
 from .archive import write_archive
+from scripts.build.rust_tool_env import installed_kd4_cargo
 from scripts.build.package_cargo import package_build_lease
 from scripts.build.package_cargo import SourceBuildOutputs
 from scripts.build.package_cargo import build_source_binaries
@@ -90,7 +91,7 @@ def parse_args() -> argparse.Namespace:
         default=[],
         help=(
             "Optional archive output path. May be repeated. Supported suffixes: "
-            ".tar.gz, .tgz, .tar.zst, .zip. Archives require validation."
+            ".tar.gz, .tgz, .tar.zst, .zip. Archives require validation, --release-version and the release profile."
         ),
     )
     parser.add_argument(
@@ -98,7 +99,7 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help=(
             "Emit the installer-owned codex-package-<target>.tar.gz asset plus "
-            "checksum and provenance manifests into this directory."
+            "checksum and provenance manifests into this directory. Requires the codex variant, --release-version and the release profile."
         ),
     )
     parser.add_argument(
@@ -108,8 +109,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--cargo",
-        default="cargo",
-        help="Cargo executable to use for source-built package artifacts.",
+        default=str(installed_kd4_cargo(os.environ) or "cargo"),
+        help="Cargo executable for source builds. Prefers the installed KD4 dispatcher, then PATH.",
     )
     parser.add_argument(
         "--cargo-profile",

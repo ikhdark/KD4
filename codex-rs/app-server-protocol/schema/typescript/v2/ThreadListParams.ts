@@ -24,7 +24,8 @@ sortKey?: ThreadSortKey | null,
 sortDirection?: SortDirection | null,
 /**
  * Optional source filter; when set, only sessions from these source kinds
- * are returned. When omitted or empty, defaults to interactive sources.
+ * are returned. An empty list selects interactive sources. Omission or null
+ * selects all sources for parent or ancestor queries, interactive sources otherwise.
  */
 sourceKinds?: Array<ThreadSourceKind> | null,
 /**
@@ -52,4 +53,4 @@ parentThreadId?: string | null,
  * Optional ancestor thread filter. Returns spawned descendants at any depth, excluding the
  * ancestor itself. Mutually exclusive with `parentThreadId`.
  */
-ancestorThreadId?: string | null};
+ancestorThreadId?: string | null} & ({ parentThreadId?: null } | { ancestorThreadId?: null });

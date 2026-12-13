@@ -196,8 +196,8 @@ impl WorkspaceRootsToml {
 // As with workspace roots, keep the flattened map's value constraints in the schema.
 #[schemars(deny_unknown_fields)]
 pub struct FilesystemPermissionsToml {
-    /// Optional maximum depth for expanding unreadable glob patterns on
-    /// platforms that snapshot glob matches before sandbox startup.
+    /// Compatibility setting for glob expansion depth. KD4 does not snapshot
+    /// glob matches into a sandbox before launch.
     #[schemars(range(min = 1))]
     pub glob_scan_max_depth: Option<usize>,
     #[serde(flatten)]
@@ -337,6 +337,6 @@ impl std::fmt::Display for NetworkUnixSocketPermissionToml {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkToml {
-    /// Allow network access inside the platform sandbox.
+    /// Network access requested by this profile. KD4 cannot enforce network isolation.
     pub enabled: Option<bool>,
 }

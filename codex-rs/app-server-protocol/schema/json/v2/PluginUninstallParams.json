@@ -2,7 +2,8 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
     "pluginId": {
-      "minLength": 1,
+      "description": "Remote ID or local plugin@marketplace key. Local segments cannot be Windows device names.",
+      "pattern": "^(?:[A-Za-z0-9_~-]+|[A-Za-z0-9_-]+@[A-Za-z0-9_-]+)$",
       "type": "string"
     }
   },

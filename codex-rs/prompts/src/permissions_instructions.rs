@@ -12,28 +12,28 @@ const APPROVAL_POLICY_NEVER: &str =
 If an operation is blocked by policy or the operating system, continue permitted independent work and report the blocker. Do not evade the restriction through another tool.
 "#;
 const APPROVAL_POLICY_UNLESS_TRUSTED: &str =
-    r#"`approval_policy` is `untrusted`: the harness asks the user before most shell commands except a limited allowlist of safe read commands.
+    r#"`approval_policy` is `untrusted`: explicit command rules apply. Unmatched commands generally require approval unless recognized as safe; environment overrides may require approval independently. Execution does not prove user consent.
 "#;
 const APPROVAL_POLICY_ON_REQUEST: &str =
     r#"# Approval requests
 
-Approval policy is `on-request`. The harness asks the user before a command that matches a prompting exec-policy rule or is flagged as potentially destructive; other commands start without a prompt, so a command that ran has not necessarily been approved by the user.
+Approval policy is `on-request`. Explicit rules may allow, prompt or forbid commands. Potentially destructive unmatched commands require approval. Hooks or cached decisions may satisfy an approval without a user prompt; execution is not proof of user consent.
 
 Obtain consent for destructive actions not covered by the user's request by asking in a message before taking them. Do not evade the approval flow by switching tools or techniques, or by delegating to another agent.
 "#;
 const COMMAND_APPROVAL_REQUESTS: &str =
     r#"## Command approval details
 
-- For a command that may require approval, put a short user-facing question in `justification`, for example: "Do you want to delete the generated build directory?" It is shown only when approval is requested.
-- Optionally propose a reusable `prefix_rule` when a reasonably scoped rule would help with similar future commands.
+- Only when advertised by the command tool, put a short user-facing question in `justification`, for example: "Do you want to delete the generated build directory?" It is shown only when approval is requested.
+- If the tool advertises it, optionally propose a reusable `prefix_rule` when a reasonably scoped rule would help with similar future commands.
 
 If a command is rejected or fails, retry the whole command only when safe to repeat; otherwise resume the failed portion with its required inputs and working directory. Use the returned result to avoid replaying completed effects; inspect state only when uncertainty about those effects matters.
 
 ## Command segmentation
 
-Segmentation follows the active shell. Simple pipelines and command lists can be evaluated independently. PowerShell `&` invokes a command, `-and`/`-or` are expression operators, and cmd.exe `^` escapes characters; do not interpret them as POSIX separators. Unsupported syntax may require approval for the whole invocation.
+Only recognized harness-owned, profile-free PowerShell invocations can be split into simple commands for policy checks. Otherwise policy evaluates the whole argument vector. PowerShell `&` invokes a command, `-and`/`-or` are expression operators, and cmd.exe `^` escapes characters; do not interpret them as POSIX separators. Unsupported syntax may require approval for the whole invocation.
 
-Commands using redirection, substitutions, environment assignments, or wildcard patterns are not matched against reusable rules because those features can broaden what a rule authorizes.
+Do not assume redirection, substitutions, environment assignments or wildcard patterns match simple reusable prefixes; these features can broaden what a rule authorizes.
 
 ## Prefix rules
 
@@ -167,7 +167,7 @@ fn approved_command_prefixes_text(exec_policy: &Policy) -> Option<String> {
 
 fn approved_command_prefixes_section(prefixes: &str) -> String {
     format!(
-        "## Approved command prefixes\nThe following prefix rules have already been approved: {prefixes}"
+        "## Configured allow prefixes\nThese configured rules are not evidence of user consent: {prefixes}"
     )
 }
 
@@ -180,8 +180,8 @@ fn granular_instructions(granular_config: GranularApprovalConfig, exec_policy: &
     // command approval prompts; it no longer refers to a sandbox.
     let command_approvals_allowed = granular_config.allows_sandbox_approval();
     let categories = [
-        (command_approvals_allowed, "command approvals"),
-        (granular_config.allows_rules_approval(), "`rules`"),
+        (command_approvals_allowed, "ordinary command and patch approvals (sandbox_approval; not an execution sandbox)"),
+        (granular_config.allows_rules_approval(), "`rules` (independent of command approval hints)"),
         (granular_config.allows_skill_approval(), "`skill_approval`"),
         (
             granular_config.allows_mcp_elicitations(),

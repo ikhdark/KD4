@@ -210,7 +210,7 @@ pub struct ThreadStartResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sandbox: Option<LegacySandboxPolicy>,
-    /// Exact permission profile enforced for this thread.
+    /// Effective permission profile. KD4 rejects profiles requiring sandbox isolation.
     pub permission_profile: PermissionProfile,
     /// Named or implicit built-in profile that produced the active
     /// permissions, when known.
@@ -293,7 +293,7 @@ pub struct ThreadSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub collaboration_mode: Option<LegacyCollaborationMode>,
-    /// Exact permission profile enforced for this thread.
+    /// Effective permission profile. KD4 rejects profiles requiring sandbox isolation.
     pub permission_profile: PermissionProfile,
     pub active_permission_profile: Option<ActivePermissionProfile>,
     pub model: String,
@@ -330,24 +330,17 @@ pub struct ThreadSettingsUpdateRejectedNotification {
 )]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-/// There are three ways to resume a thread:
-/// 1. By thread_id: load the thread from disk by thread_id and resume it.
-/// 2. By history: instantiate the thread from memory and resume it.
-/// 3. By path: load the thread from disk by path and resume it.
+/// Prefer `threadId` to resume a thread from disk. For a cold resume, supplied
+/// `history` takes precedence over a nonempty `path`, which takes precedence
+/// over `threadId`. An empty path is treated as absent.
 ///
-/// For non-running threads, the precedence is: history > non-empty path > thread_id.
-/// If using history or a non-empty path for a non-running thread, the thread_id
-/// param will be ignored.
-///
-/// If thread_id identifies a running thread, app-server rejoins that thread and
-/// treats a non-empty path as a consistency check against the active rollout path.
-/// Empty string path values are treated as absent.
-///
-/// Rejoining a subscribed or busy thread does not change its permissions.
-/// Reasserting the active `:danger-full-access` profile is a no-op; other named `permissions` overrides and conflicting typed overrides are rejected;
-/// stale `approvalPolicy` hints are ignored. Cold resume applies configuration overrides.
-///
-/// Prefer using thread_id whenever possible.
+/// If `threadId` identifies a loaded thread, `history` is rejected and a nonempty
+/// `path` must match the active rollout. Rejoining a busy or subscribed thread
+/// preserves its configuration: reasserting the active `:danger-full-access`
+/// profile is a no-op; other named permissions and conflicting typed overrides
+/// are rejected. Stale `approvalPolicy` hints, `config`, and instruction
+/// overrides are ignored. An idle, unsubscribed runtime may instead be retired
+/// for a cold resume, which applies the overrides.
 pub struct ThreadResumeParams {
     pub thread_id: String,
 
@@ -358,15 +351,14 @@ pub struct ThreadResumeParams {
     pub dynamic_tool_executor: bool,
 
     /// [UNSTABLE] FOR CODEX CLOUD - DO NOT USE.
-    /// If specified, the thread will be resumed with the provided history
-    /// instead of loaded from disk.
+    /// Use this history instead of loading from disk. Not allowed when
+    /// `threadId` identifies a loaded thread.
     #[ts(optional = nullable)]
     pub history: Option<Vec<ResponseItem>>,
 
     /// [UNSTABLE] Specify the rollout path to resume from.
-    /// If specified for a non-running thread, the thread_id param will be ignored.
-    /// If thread_id identifies a running thread, the path must match the active
-    /// rollout path.
+    /// A nonempty path overrides `threadId` for cold resume. For a loaded
+    /// thread it must match the active rollout path.
     #[serde(
         default,
         deserialize_with = "crate::protocol::serde_helpers::deserialize_empty_path_as_none"
@@ -441,7 +433,7 @@ pub struct ThreadResumeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sandbox: Option<LegacySandboxPolicy>,
-    /// Exact permission profile enforced for this thread.
+    /// Effective permission profile. KD4 rejects profiles requiring sandbox isolation.
     pub permission_profile: PermissionProfile,
     /// Named or implicit built-in profile that produced the active
     /// permissions, when known.
@@ -500,26 +492,21 @@ impl From<ThreadTurnsListResponse> for TurnsPage {
 )]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
-/// There are two ways to fork a thread:
-/// 1. By thread_id: load the thread from disk by thread_id and fork it into a new thread.
-/// 2. By path: load the thread from disk by path and fork it into a new thread.
-///
-/// If using a non-empty path, the thread_id param will be ignored.
-/// Empty string path values are treated as absent.
-///
-/// Prefer using thread_id whenever possible.
+/// Fork a persisted thread by `threadId` (preferred) or rollout `path`.
+/// A nonempty path overrides `threadId`. An empty path is treated as absent.
 pub struct ThreadForkParams {
     pub thread_id: String,
 
     /// Optional last turn id to fork through, inclusive.
     ///
-    /// When specified, turns after `last_turn_id` are omitted from the fork.
-    /// The referenced turn cannot be in progress.
+    /// The turn must remain in history after rollbacks and have persisted start
+    /// and terminal boundaries, with no other turn starting between them.
+    /// Later turns are omitted.
     #[ts(optional = nullable)]
     pub last_turn_id: Option<String>,
 
     /// [UNSTABLE] Specify the rollout path to fork from.
-    /// If specified, the thread_id param will be ignored.
+    /// Only a nonempty path overrides `threadId`.
     #[serde(
         default,
         deserialize_with = "crate::protocol::serde_helpers::deserialize_empty_path_as_none"
@@ -589,7 +576,7 @@ pub struct ThreadForkResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sandbox: Option<LegacySandboxPolicy>,
-    /// Exact permission profile enforced for this thread.
+    /// Effective permission profile. KD4 rejects profiles requiring sandbox isolation.
     pub permission_profile: PermissionProfile,
     /// Named or implicit built-in profile that produced the active
     /// permissions, when known.
@@ -680,6 +667,7 @@ pub struct ThreadIncrementElicitationParams {
     pub thread_id: String,
     /// Also hold new tool handler admissions until this lease is released.
     #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
     pub hold_dispatch: bool,
 }
 
@@ -922,7 +910,7 @@ pub struct ThreadBackgroundTerminalsTerminateResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-/// DEPRECATED: `thread/rollback` will be removed soon.
+/// Deprecated: `thread/rollback`.
 pub struct ThreadRollbackParams {
     pub thread_id: String,
     /// The number of turns to drop from the end of the thread. Must be >= 1.
@@ -939,9 +927,8 @@ pub struct ThreadRollbackParams {
 pub struct ThreadRollbackResponse {
     /// The updated thread after applying the rollback, with `turns` populated.
     ///
-    /// The ThreadItems stored in each Turn are lossy since we explicitly do not
-    /// persist all agent interactions, such as command executions. This is the same
-    /// behavior as `thread/resume`.
+    /// As with `thread/resume`, items are reconstructed from persisted history.
+    /// They can include command executions but not every transient event.
     pub thread: Thread,
 }
 

@@ -11,4 +11,4 @@ queuedSubmissionIds: Array<string>,
 /**
  * When present, require this snapshot revision before making a new change.
  */
-expectedRevision?: number, };
+expectedRevision?: number | null, };

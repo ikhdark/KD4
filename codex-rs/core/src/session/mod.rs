@@ -3543,8 +3543,8 @@ impl Session {
                 .and_then(Option::as_ref)
             {
                 let summary = format!(
-                    "Automatic completion delivery to parent {parent_thread_id} failed. Read agent_task({{\"operation\":\"get\",\"arguments\":{{\"assignment_id\":\"{}\"}}}}) to recover the retained outcome; do not re-execute the child.",
-                    binding.assignment_id,
+                    "Automatic completion delivery to parent {parent_thread_id} failed. Read agent_task({{\"operation\":\"get\",\"arguments\":{{\"assignment_id\":\"{}\",\"attempt_id\":\"{}\"}}}}) to recover the retained outcome; do not re-execute the child.",
+                    binding.assignment_id, binding.attempt_id,
                 );
                 if let Err(error) = self
                     .services
@@ -6622,9 +6622,15 @@ impl Session {
             }
             if let Some(available_skills) = available_skills {
                 skill_catalog_present = true;
-                let warning_message = available_skills.warning_message.clone();
-                let skills_instructions =
-                    AvailableSkillsInstructions::from_available_skills(&available_skills);
+                let (skills_instructions, unlisted) =
+                    AvailableSkillsInstructions::with_omission_count(&available_skills);
+                let warning_message = if unlisted > 0 {
+                    Some(format!(
+                        "The names-only skills index omitted {unlisted} entries. Use skill:catalog for the discovered host catalog."
+                    ))
+                } else {
+                    available_skills.warning_message.clone()
+                };
                 if !estimate && let Some(warning_message) = warning_message {
                     self.send_event_raw(Event {
                         id: String::new(),

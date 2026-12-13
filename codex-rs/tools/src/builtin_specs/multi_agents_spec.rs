@@ -62,7 +62,7 @@ impl WaitAgentTimeoutOptions {
             let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(
                 codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
                 format!(
-                    "wait_agent: timeout_ms must be an integer from {} through {}; no wait was started",
+                    "agent_team/wait: timeout_ms must be an integer from {} through {}; no wait was started",
                     self.min_timeout_ms, self.max_timeout_ms,
                 ),
             );
@@ -124,14 +124,11 @@ pub fn create_send_message_tool() -> ToolSpec {
         (
             "target".to_string(),
             JsonSchema::string(Some(
-                "Relative or canonical task name to message, as `task_name` from spawn_agent."
+                "Relative or canonical task name to message, as `task_name` from agent_control/spawn."
                     .to_string(),
             )),
         ),
-        // `spawn_agent` takes and returns this value under the name `task_name`,
-        // so a caller carrying that field forward is using this tool's own
-        // vocabulary. Accepting it avoids failing the whole cell, along with any
-        // unrelated work batched before the call, over a spelling.
+        // Preserve the task_name spelling returned by agent_control/spawn.
         ("task_name".to_string(), task_name_alias_schema()),
         ("message_id".into(), JsonSchema::string(Some("Optional retry identity (1..256 bytes), scoped to sender and recipient. Reuse only for the identical message. The returned acknowledgment confirms queue admission or prior acceptance, not consumption or task completion.".into()))),
         ("progress".into(), JsonSchema { description: Some("Opt-in replaceable progress snapshot only. Never set on results, errors, blockers, control messages or meaningful transitions. Coalesces queued snapshots by sender/recipient/task/attempt and increasing revision, without crossing ordinary-message barriers. Does not authorize progress reporting or ancestor messages.".into()), ..JsonSchema::object(BTreeMap::from([
@@ -150,7 +147,7 @@ pub fn create_send_message_tool() -> ToolSpec {
 
     ToolSpec::Function(ResponsesApiTool {
         name: "send_message".to_string(),
-        description: "Queue a message for a child or peer, or the same message for explicit targets, without starting a new turn. Batches return success, partial_success or failed with accepted_targets, failed_targets and per-recipient acknowledgments/failures; partial outcomes remain data, not permission to resend accepted recipients. Sub-agents cannot message ancestors: use agent_task/publish for nonterminal evidence or dependencies when assigned a typed task; otherwise include blockers in the final answer for host delivery. Do not send routine progress or request acknowledgment. Use followup_task for in-scope corrections or urgent instructions on an active typed attempt."
+        description: "Queue a message for a child or peer, or the same message for explicit targets, without starting a new turn. Batches return success, partial_success or failed with accepted_targets, failed_targets and per-recipient acknowledgments/failures; partial outcomes remain data, not permission to resend accepted recipients. Sub-agents cannot message ancestors: use agent_task/publish for nonterminal evidence or dependencies when assigned a typed task; otherwise include blockers in the final answer for host delivery. Do not send routine progress or request acknowledgment. The root can use followup_task for in-scope corrections or urgent instructions on an active typed attempt."
             .to_string(),
         strict: false,
         defer_loading: None,
@@ -177,7 +174,7 @@ pub fn create_followup_task_tool() -> ToolSpec {
         (
             "target".to_string(),
             JsonSchema::string(Some(
-                "Agent id, or canonical task name as `task_name` from spawn_agent, to send a follow-up task to."
+                "Agent id, or canonical task name as `task_name` from agent_control/spawn, to send a follow-up task to."
                     .to_string(),
             )),
         ),
@@ -204,7 +201,7 @@ pub fn create_followup_task_tool() -> ToolSpec {
 
     ToolSpec::Function(ResponsesApiTool {
         name: "followup_task".to_string(),
-        description: "Send an authorized in-scope correction or urgent instruction to an existing non-root agent's exact active typed attempt; trigger a turn if idle. If running, deliver promptly at message boundaries while sampling, or after the pending tool call completes. An accepted follow-up can include coverage_id for the parent plan inventory; acceptance does not settle it. Use send_message for information that does not require a new turn. For an eligible correction to a sealed worker assignment, recover agent_task/get and use agent_control/amend, then pass the assignment_id and exact new attempt_id; this preserves the original receipt and write boundaries. Use agent_control/spawn for a new authorized assignment; followup_task cannot open a new assignment."
+        description: "Root only: send an authorized in-scope correction or urgent instruction to an existing non-root agent's exact active typed attempt; trigger a turn if idle. If running, deliver promptly at message boundaries while sampling, or after the pending tool call completes. An accepted follow-up can include coverage_id for the parent plan inventory; acceptance does not settle it. Use send_message for information that does not require a new turn. For an eligible correction to a sealed worker assignment, recover agent_task/get and use agent_control/amend, then pass the assignment_id and exact new attempt_id; this preserves the original receipt and write boundaries. Use agent_control/spawn for a new authorized assignment; followup_task cannot open a new assignment."
             .to_string(),
         strict: false,
         defer_loading: None,
@@ -222,7 +219,7 @@ pub fn create_followup_task_tool() -> ToolSpec {
 pub fn create_wait_agent_tool_v2(options: WaitAgentTimeoutOptions) -> ToolSpec {
     ToolSpec::Function(ResponsesApiTool {
         name: "wait_agent".to_string(),
-        description: "Wait in-turn. Supply nonempty targets (bound descendant task names or thread IDs) for selected-child completion subscriptions; completion_mode is any (default), ready, or all. Pins current assignment attempts and returns durable terminal outcomes with exact agent_task/get recovery by assignment_id and attempt_id, not deliverable acceptance. For repeated any or ready waits, remove returned terminal attempts from the next target set; pending means not returned by this call, not necessarily still running. Repeating an already-terminal target may return immediately again; include it again only for a newly opened attempt or intentional recovery. No status polling, mailbox consumption, cursor advancement or worker cancellation; cancellation/deadline returns partial outcomes and pending obligations. Independent of unrelated mail; omit targets for the existing progress/input wait. mailbox_only:true waits for mailbox, deferred-result or new user input even when descendants settled. Default progress mode returns at the first event, not necessarily completion, or immediately when owned assignments settled. On input wake return from the exec cell and process input. Empty typed_deltas alone is not a reason to wait again. Default-mode admission bookkeeping and delivered completion events are folded internally. Acceptance and dependency waits return a distinct readiness delta when observed; input or deadlines may wake them first. Omit cursor to continue from the automatically retained position; supply one only to replay. Message content arrives on your next request."
+        description: "Wait in-turn. Supply nonempty targets (bound descendant task names or thread IDs) for selected-child completion subscriptions; completion_mode is any (default), ready, or all. Pins current assignment attempts and returns durable terminal outcomes with exact agent_task/get recovery by assignment_id and attempt_id, not deliverable acceptance. For repeated any or ready waits, remove returned terminal attempts from the next target set; pending means not returned by this call, not necessarily still running. Repeating an already-terminal target may return immediately again; include it again only for a newly opened attempt or intentional recovery. No status polling, mailbox consumption, cursor advancement or worker cancellation; cancellation/deadline returns partial outcomes and pending obligations. Independent of unrelated mail; omit targets for the existing progress/input wait. mailbox_only:true waits for mailbox, deferred-result or new user input even when descendants settled. Default progress mode returns at the first event, not necessarily completion, or immediately when owned assignments settled. On input wake process the new input. Empty typed_deltas alone is not a reason to wait again. Default-mode admission bookkeeping and delivered completion events are folded internally. Acceptance and dependency waits return a distinct readiness delta when observed; input or deadlines may wake them first. Omit cursor to continue from the automatically retained position; supply one only to replay. Message content arrives on your next request."
             .to_string(),
         strict: false,
         defer_loading: None,
@@ -240,10 +237,10 @@ pub fn create_list_agents_tool() -> ToolSpec {
         )),
     )]);
     properties.insert("compact".into(), JsonSchema::boolean(Some(
-        "Omit repeated task-message previews; ordinary terminal reports stay inline and oversized reports have exact recovery. Default false.".into(),
+        "Omit repeated task-message previews; terminal reports exceeding the aggregate budget have exact recovery. Default false.".into(),
     )));
     properties.insert("status_only".into(), JsonSchema::boolean(Some(
-        "Opt in to liveness polling without task previews or completed report/surfaced-result bodies. Completed statuses become distinct completed/completed_with_surface strings with exact immutable completed_report_recovery arguments. If report retention fails, full reports remain inline. Errors and stopped reports keep their classification; only oversized report bodies move to recovery. Default false.".into(),
+        "Opt in to liveness polling without task previews or completed report/surfaced-result bodies. Completed statuses become distinct completed/completed_with_surface strings with exact immutable completed_report_recovery arguments. If report retention fails, full reports remain inline. Errors and stopped reports keep their classification; report offloading depends on aggregate size. Default false.".into(),
     )));
     properties.insert("since_revision".into(), JsonSchema::string(Some(
         "Prior visible-view revision for the same root, prefix, compact and status_only modes. An exact match returns unchanged:true with empty arrays (retain the previous visible snapshot); otherwise a replacement snapshot includes additions and deletions. Omitted task previews do not affect this revision. Omitted reports have a separate canonical completed_report_recovery identity, returned even when the visible view is unchanged.".into(),
@@ -252,7 +249,7 @@ pub fn create_list_agents_tool() -> ToolSpec {
     ToolSpec::Function(ResponsesApiTool {
         name: "list_agents".to_string(),
         description:
-            "List live agents in the current root thread tree, including /root and possibly the caller. For subagent cancellation, select only the intended active descendants; do not forward every returned row to interrupt_agent. For routine liveness polling use status_only:true and reuse since_revision; terminal reports are delivered automatically. Full details remain the default for small reports; large terminal reports use exact recovery even in a full view. Recover omitted reports with completed_report_recovery through the advertised read_tool_output entrypoint; for a current snapshot request status_only:false with a targeted path_prefix and no since_revision before waking the worker just to resend text. Revisions and completed lifecycle statuses do not certify source freshness or task completion."
+            "List live agents in the current root thread tree, including /root and possibly the caller. For subagent cancellation, select only the intended active descendants; do not forward every returned row to agent_control/interrupt. For routine liveness polling use status_only:true and reuse since_revision; terminal reports are delivered automatically. Full views can offload terminal reports for exact recovery when their aggregate exceeds the budget. Recover omitted reports with completed_report_recovery through the advertised read_tool_output entrypoint; for a current snapshot request status_only:false with a targeted path_prefix and no since_revision before waking the worker just to resend text. Revisions and completed lifecycle statuses do not certify source freshness or task completion."
                 .to_string(),
         strict: false,
         defer_loading: None,
@@ -266,7 +263,7 @@ pub fn create_interrupt_agent_tool_v2() -> ToolSpec {
     let properties = BTreeMap::from([(
         "target".to_string(),
         JsonSchema::string(Some(
-            "Agent id or canonical task name to interrupt (from spawn_agent).".to_string(),
+            "Agent id or canonical task name to interrupt (from agent_control/spawn).".to_string(),
         )),
     )]);
 
@@ -447,7 +444,7 @@ fn list_agents_output_schema() -> Value {
                     "type": "object",
                     "additionalProperties": true
                 },
-                "description": "Durable typed-task status including workspace identity and strategy, progress, lease, pending gates, stale reason, and next action."
+                "description": "Durable typed-task status including workspace identity and epoch, progress, lease, pending gates, stale reason, and next action."
             },
             "unresolved_descendants": {
                 "type": "array",
@@ -693,7 +690,7 @@ fn wait_output_schema_v2() -> Value {
             },
             "previous_delivery": {
                 "type": "object",
-                "description": "Recovery receipt for the previous automatic-cursor wait result; if that result was not received, read artifact_id with read_tool_output.",
+                "description": "Recovery receipt for the previous automatic-cursor wait result; if that result was not received, use previous_delivery.artifact_id with read_tool_output and a root JSON pointer (empty string) or exact byte ranges; follow continuations.",
                 "properties": {
                     "cursor": {"type": ["string", "null"]},
                     "artifact_id": {"type": "string"},
@@ -753,16 +750,10 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
     ])
 }
 
-/// Accepts the recipient under the name `spawn_agent` uses for the same value.
-///
-/// `spawn_agent` both takes and returns it as `task_name`, so carrying that
-/// field into `send_message` is a natural reading of this API rather than an
-/// invented argument. `additionalProperties: false` turned it into a hard
-/// failure of the entire exec cell, discarding any work the cell had already
-/// completed, so the alias is published instead of rejected.
+/// Accept the spawn result's task_name in direct messages and follow-ups.
 fn task_name_alias_schema() -> JsonSchema {
     JsonSchema::string(Some(
-        "Alias for target, accepting spawn_agent's `task_name` directly.".to_string(),
+        "Alias for target, accepting task_name from agent_control/spawn directly.".to_string(),
     ))
 }
 
@@ -770,7 +761,7 @@ pub fn criterion_evidence_policy_schema() -> JsonSchema {
     JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("report_only"), json!("source_inspection"), json!("validation_execution")], Some("Explicit assurance policy for this criterion, not inferred coverage.".into()))),
         ("required_evidence".into(), JsonSchema::string(Some("Exact assignment required_evidence entry supporting this criterion; required for inspection/execution, omitted or null for report_only.".into())).allow_null()),
-        ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], Some("Defaults to current. Current source acquisition is rehashed. Current validation_execution requires an exact required_evidence command and a matching native input-bound receipt. Relative source operands are resolved from the assignment repository root; use an absolute operand for launches from another directory. A worker's successful native exec can attach current proof only to its own declared, active attempt. Parent exec can also attach successful native evidence to matching active attempts; unbound receipts can only establish historical execution. Choose historical only for an explicitly historical execution requirement, never to weaken a current-correctness requirement.".into()))),
+        ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], Some("Defaults to current. Current source acquisition is rehashed. Current validation_execution requires an exact required_evidence command and a matching native input-bound receipt. Relative source operands are resolved from the assignment repository root; use an absolute operand for launches from another directory. A worker's successful native exec can attach current proof only to its own declared, active attempt. Parent exec can also attach successful native evidence to matching active attempts; unbound receipts can only establish historical execution. Use only freshness values admitted by the operation schema. Historical execution cannot establish current correctness.".into()))),
     ]), Some(vec!["kind".into()]), Some(false.into()))
 }
 
@@ -860,7 +851,7 @@ fn typed_assignment_schema() -> JsonSchema {
     ]), Some(vec!["kind".into(), "required_evidence".into()]), Some(false.into()));
     let validation_command = JsonSchema {
         pattern: Some(r"^\[".into()),
-        ..JsonSchema::string(Some("Exact argv encoded as a JSON array string. Relative source operands are resolved from the assignment repository root; use an absolute operand for launches from another directory. Include the identical string in required_evidence.".into()))
+        ..JsonSchema::string(Some("Exact argv as a JSON array string. Current proof supports only absolute node.exe, --check or -c, and one literal .cjs path; no parent components. Use report_only for other permitted checks. Relative source operands are resolved from the assignment repository root; use an absolute operand for launches from another directory. Include the identical string in required_evidence.".into()))
     };
     let validation_policy = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("validation_execution")], None)),
@@ -902,7 +893,7 @@ fn typed_assignment_schema() -> JsonSchema {
     ]), Some(vec!["architect_assignment_id".into(), "architect_attempt_id".into(), "contract_version".into(), "contract_sha256".into()]), Some(false.into()));
     JsonSchema {
         one_of: Some(assignment_role_constraints()),
-        description: Some("Required typed contract for every spawn. Declare the outcome, read and write scopes, nonempty assignment-specific criteria with evidence policies, required evidence, and stop condition. Writable roles must declare owned source inspection and can specify typed path/create/delete/move prohibitions. Source manifests and complete observed handoff deltas are verified; missing/invalid/oversized capture rejects launch. Opaque commands, external IO and nested delegation cannot enforce this footprint. Workers can run permitted builds, benchmarks and verification within their assignment; collect other results with report_only criteria. Native input-bound validation criteria are additive to owned source inspection. Root owns integration and acceptance. Historical evidence is never promoted to current correctness.".into()),
+        description: Some("Required typed contract for every spawn. Declare the outcome, read and write scopes, nonempty assignment-specific criteria with evidence policies, required evidence, and stop condition. Writable roles must declare owned source inspection and can specify typed path/create/delete/move prohibitions. Writable launch requires a valid bounded source manifest; the observed delta is checked at handoff. Read-only manifests cover supplied handles only and may be incomplete. Opaque commands, external IO and nested delegation cannot enforce this footprint. Workers can run permitted builds, benchmarks and verification within their assignment; collect other results with report_only criteria. Native input-bound validation criteria are additive to owned source inspection. Root owns integration and acceptance. Historical evidence is never promoted to current correctness.".into()),
         ..JsonSchema::object(BTreeMap::from([
             ("role".into(), JsonSchema::string_enum(
                 vec![json!("worker"), json!("explorer"), json!("architect"), json!("reviewer"), json!("verifier"), json!("integrator")],
@@ -958,17 +949,17 @@ fn spawn_agent_tool_description_v2(
 
     let tool_description = format!(
         r#"
-        Spawns an agent to work on the specified task. Under `/root/task1`, task_name "task_3" creates `/root/task1/task_3`; its parent can use either name, other branches must use the full path.
+        Root only: agent_control/spawn with task_name "task_3" creates `/root/task_3`. The root can use either name; peers use the full path.
 Registered leaf names take precedence over compact UUIDs; use a hyphenated UUID to select a concrete thread unambiguously.
 Every new worker receives a durable task binding and a typed task capsule as its sole structured bootstrap. No parent conversation or conversation-derived capability selection is inherited. Include relevant facts and restrictions in the assignment, bind evidence in the criteria, and use `relevant_handles` for scoped file or symbol references.
-Complete accepted worker call; replace the values and add optional fields only when needed: {{"task_name":"fix_parser","assignment":{{"role":"worker","objective":"<outcome>","read_scope":[{{"path":"src/parser.rs","recursive":false}}],"write_scope":[{{"path":"src/parser.rs","recursive":false}}],"acceptance_criteria":[{{"id":"edit","text":"<observable result>","evidence_policy":{{"kind":"source_inspection","required_evidence":"inspect:src/parser.rs"}}}}],"required_evidence":["inspect:src/parser.rs"],"stop_condition":"<when to stop>"}}}}
-Complete accepted read-only call: {{"task_name":"inspect_parser","assignment":{{"role":"explorer","objective":"Identify which parser path consumes the input","read_scope":[{{"path":"src/parser.rs","recursive":false}}],"write_scope":[],"acceptance_criteria":[{{"id":"path","text":"Report the consumer and its source location","evidence_policy":{{"kind":"report_only"}}}}],"required_evidence":[],"stop_condition":"Stop when the caller-to-consumer path is identified"}}}}
+Complete accepted worker call; replace the values and add optional fields only when needed: {{"operation":"spawn","arguments":{{"task_name":"fix_parser","assignment":{{"role":"worker","objective":"<outcome>","read_scope":[{{"path":"src/parser.rs","recursive":false}}],"write_scope":[{{"path":"src/parser.rs","recursive":false}}],"acceptance_criteria":[{{"id":"edit","text":"<observable result>","evidence_policy":{{"kind":"source_inspection","required_evidence":"inspect:src/parser.rs"}}}}],"required_evidence":["inspect:src/parser.rs"],"stop_condition":"<when to stop>"}}}}}}
+Complete accepted read-only call: {{"operation":"spawn","arguments":{{"task_name":"inspect_parser","assignment":{{"role":"explorer","objective":"Identify which parser path consumes the input","read_scope":[{{"path":"src/parser.rs","recursive":false}}],"write_scope":[],"acceptance_criteria":[{{"id":"path","text":"Report the consumer and its source location","evidence_policy":{{"kind":"report_only"}}}}],"required_evidence":[],"stop_condition":"Stop when the caller-to-consumer path is identified"}}}}}}
 {default_model_guidance}
 Only call this tool for a concrete, bounded subtask that can run independently alongside useful local work; otherwise continue locally.
 Apply the base instructions for audit/review scope, verification, validation, and completion, and applicable assignment restrictions.
 Fit assignments to actual worker context, reserving reasoning/evidence/reporting space; partition by cohesive subsystems and execution paths, not just file size.
 Every task requires a typed `assignment`. Include the task type, scope, exclusions, detection criteria, user restrictions, evidence, and stop condition in the contract. For a general read-only task, use `role: "explorer"` and `write_scope: []`; use criterion-specific evidence policies, including `report_only` for narrative findings. Writable work requires explicit write scopes and owned source-inspection evidence policies. Never infer write authority from natural-language instructions. Assign permitted worker-run builds, benchmarks and verification as additional `report_only` criteria when not covered by native input-bound evidence; ask for raw evidence and exact inputs. Native source acquisition is not semantic acceptance; root owns integration and acceptance.
-Launch authorized independent assignments in the same batch, not a serial spawn loop. In exec, use bounded Promise.allSettled and retain every success and failure; failed siblings do not justify respawning successes.
+Launch authorized independent assignments in the same batch, not a serial spawn loop. Use direct agent_control calls, never Code Mode; retain every success and failure; failed siblings do not justify respawning successes.
 Sequence only real dependencies or shared-resource conflicts. Integrate completions with the next substantive step/final, not an acknowledgment-only model round.
 It can message its children and peers, but cannot message ancestors. Its final answer and terminal outcome are delivered to its parent automatically when it finishes.
 Supply `task_name` and a valid typed `assignment`; invalid contracts are rejected before execution. Workers can run commands and manage their own processes under inherited permissions, approval and validation policy. Commands are not OS-confined to assignment scopes. Read-only roles must remain read-only. Writable workers use the scope-checked patch owner, submit native assignment-specific evidence and an exact scoped change declaration; root independently reviews acceptance. The returned assignment_id and attempt_id identify the initial attempt; overlap warnings are advisory, never redundancy or completion proof."#
@@ -1047,7 +1038,7 @@ fn wait_agent_tool_parameters_v2(options: WaitAgentTimeoutOptions) -> JsonSchema
         (
             "cursor".to_string(),
             JsonSchema::string(Some(
-                "Omit to continue from the caller's automatically retained cursor. Set a cursor returned by wait_agent only to replay from that position."
+                "Omit to continue from the caller's automatically retained cursor. Set a cursor returned by agent_team/wait only to replay from that position."
                     .to_string(),
             )),
         ),

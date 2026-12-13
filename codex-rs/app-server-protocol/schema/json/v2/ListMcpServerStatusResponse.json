@@ -383,38 +383,7 @@
           ]
         },
         "inputSchema": {
-          "anyOf": [
-            {
-              "properties": {
-                "$schema": {
-                  "type": "string"
-                },
-                "type": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "items": {
-                        "type": "string"
-                      },
-                      "type": "array"
-                    }
-                  ]
-                }
-              },
-              "type": "object"
-            },
-            {
-              "type": "boolean"
-            }
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "outputSchema": {
-          "anyOf": [
+          "allOf": [
             {
               "anyOf": [
                 {
@@ -444,7 +413,55 @@
               ]
             },
             {
-              "type": "null"
+              "type": "object"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "outputSchema": {
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "$schema": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      },
+                      "type": "object"
+                    },
+                    {
+                      "type": "boolean"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            {
+              "type": [
+                "object",
+                "null"
+              ]
             }
           ]
         },

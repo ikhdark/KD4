@@ -114,7 +114,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
                 min_items: Some(2),
                 max_items: Some(2),
                 ..JsonSchema::array(artifact, Some(
-                    "When the entire request is to choose one of two already verified build artifacts, ask one question with exactly two distinct, nonblank option labels. Bind each option to its artifact in displayed order. A native click returns the selected artifact's path, digest and size after rechecking both files. The host adds a dismissal control that selects nothing and grants no consent. This neither runs nor publishes either file; leave it absent when further work is required.".to_string()
+                    "Direct interactive root calls only. When the entire request is to choose one of two already verified build artifacts, ask one question with exactly two distinct, nonblank option labels. Bind each option to its artifact in displayed order. A native click returns the selected artifact's path, digest and size after rechecking both files. The host adds a dismissal control that selects nothing and grants no consent. This neither runs nor publishes either file; leave it absent when further work is required.".to_string()
                 ))
             },
         ),
@@ -180,7 +180,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
 
     ToolSpec::Function(ResponsesApiTool {
         name: REQUEST_USER_INPUT_TOOL_NAME.to_string(),
-        description: "Request user input for one to three short questions. Decision questions stay pending until the user answers or cancels, even without a recorded plan; no recommendation is selected automatically for them. The dedicated artifact picker has separate dismissal and timeout behavior. Use this only for conflicting requirements or a decision that is the user's alone and that evidence cannot settle. To propose reducing authorized plan scope, use scope_reduction with one declared question and the exact revision and target IDs; the host renders the effects and approval options. Neither free-form text nor a timeout, dismissal, or refusal can authorize retirement. Without approval continue all original actionable work. The scope reduction choice does not change scope until the matching update_plan succeeds. If explicit consent is required for another decision and the tool is unavailable, ask in a message and wait.".into(),
+        description: "Request user input for one to three short questions. Decision questions stay pending until the user answers or cancels, even without a recorded plan; no recommendation is selected automatically for them. The dedicated artifact picker has separate dismissal and timeout behavior. Use this only for conflicting requirements or a decision that is the user's alone and that evidence cannot settle. Only the interactive root may call directly for artifact handoff or scope reduction. To propose reducing authorized plan scope, use scope_reduction with one declared question and the exact revision and target IDs; the host renders the effects and approval options. Neither free-form text nor a timeout, dismissal, or refusal can authorize retirement. Without approval continue all original actionable work. The scope reduction choice does not change scope until the matching update_plan succeeds. If explicit consent is required for another decision and the tool is unavailable, ask in a message and wait.".into(),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema {

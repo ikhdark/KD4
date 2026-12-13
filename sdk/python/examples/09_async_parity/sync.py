@@ -20,4 +20,4 @@ with Codex(config=runtime_config()) as codex:
 
     print("Thread:", thread.id)
     print("Turn:", result.id)
-    print("Text:", result.final_response.strip())
+    print("Text:", result.final_response.strip() if result.final_response is not None else "(no prose)")

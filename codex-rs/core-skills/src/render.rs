@@ -17,14 +17,14 @@ const MAX_SKILL_METADATA_TOKEN_BUDGET: usize = 2_000;
 const MAX_DEFAULT_CONTEXT_SKILL_DESCRIPTION_CHARS: usize = 240;
 const TRUNCATED_SKILL_DESCRIPTION_SUFFIX: &str = "...";
 const SKILL_DESCRIPTION_TRUNCATION_WARNING_THRESHOLD_CHARS: usize = 100;
-pub const SKILL_DESCRIPTION_TRUNCATED_WARNING: &str = "Skill descriptions were shortened to fit the skills context budget. Codex can still see every skill, but some descriptions are shorter. Disable unused skills or plugins to leave more room for the rest.";
+pub const SKILL_DESCRIPTION_TRUNCATED_WARNING: &str = "Skill descriptions were shortened during catalog preparation. The host index shows names only; use skill:catalog for available descriptions. Disable unused skills or plugins to leave more room for the rest.";
 pub const SKILL_DESCRIPTIONS_REMOVED_WARNING_PREFIX: &str =
-    "Exceeded skills context budget. All skill descriptions were removed and";
+    "The skills context budget was exceeded;";
 pub const SKILLS_INTRO_WITH_ABSOLUTE_PATHS: &str = "Load full instructions through the skill locator. For omitted or newly relevant host skills, search read_file(path=\"skill:catalog\") before assuming a capability is unavailable. For other sources, use their provider-specific discovery routes.";
 pub const SKILLS_HOW_TO_USE: &str = r###"- Use the smallest skill set named by the user or clearly matched by the task. Announce each skill on first use in the conversation, state ordering when needed, and reassess relevance on later turns without repeating the announcement.
 - Match skills to the requested workflow, not incidental file formats or ordinary tool operations. Routine file reads, JSON/CSV transformations and command/session management do not by themselves require catalog searches; use native tools directly unless the user names a skill or the outcome needs a specialized workflow.
 - Before task actions, the main agent must read each selected `SKILL.md` completely. Do not delegate that reading or interpretation.
-- Load `skill:` locators with `read_file`, and file, environment, orchestrator, or custom resources through their stated provider; resolve relative references from the skill source.
+- Load host `skill:<name-or-id>` locators with `read_file`. Executor `skill://` identifiers select provider resources; use the provider's permitted reader or its supplied filesystem path, not a host lookup. Load file, environment, orchestrator, or custom resources through their stated provider; resolve relative references from the skill source.
 - Read task-required linked instructions with the same mechanism, load only relevant variants, and reuse supplied scripts, templates, and assets.
 - If a named skill or required read is unavailable, state it and use the safest fallback. Retry shell invocation/transport failures through a permitted dedicated read-only route; never bypass permission denials with another tool."###;
 
@@ -205,7 +205,7 @@ fn build_available_skills_from_lines(
             "were"
         };
         Some(format!(
-            "{} {} additional {} {} not included in the model-visible skills list.",
+            "{} {} additional {} {} omitted before final index rendering.",
             SKILL_DESCRIPTIONS_REMOVED_WARNING_PREFIX, report.omitted_count, skill_word, verb
         ))
     } else if report.average_truncated_description_chars()

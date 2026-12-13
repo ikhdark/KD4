@@ -90,11 +90,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--version",
-        help="Version number to write to package.json inside the staged package.",
+        help="Staged package.json version. Supply --version or --release-version; if both are supplied they must agree.",
     )
     parser.add_argument(
         "--release-version",
-        help=("Version to stage for npm release."),
+        help=("Version to stage for npm release; must agree with --version if supplied."),
     )
     parser.add_argument(
         "--staging-dir",

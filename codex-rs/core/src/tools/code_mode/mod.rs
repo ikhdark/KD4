@@ -851,7 +851,7 @@ async fn call_nested_tool(
     let payload = match build_nested_tool_payload(tool_kind, &tool_name, input) {
         Ok(payload) => payload,
         Err(error) => {
-            let failure = FunctionCallError::RespondToModel(error.clone());
+            let failure = crate::tools::handlers::argument_refusal(error.clone(), "nested_payload");
             exec.turn.turn_timing_state.record_native_nested_result(
                 &nested_call_id, cell_id.as_str(), &runtime_tool_call_id,
                 parent_tool_call_id.as_deref(), failure.model_message().len(),

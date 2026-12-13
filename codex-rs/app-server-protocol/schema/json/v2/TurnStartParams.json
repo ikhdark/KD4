@@ -361,6 +361,7 @@
       "description": "Override the approval policy for this turn and subsequent turns."
     },
     "clientUserMessageId": {
+      "description": "Retry identity scoped to this thread. While the receipt is retained, retrying the same request returns the original turn without starting another. Reusing the ID with different contents is rejected.",
       "type": [
         "string",
         "null"

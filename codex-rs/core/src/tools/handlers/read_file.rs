@@ -61,7 +61,7 @@ const READ_FILE_NOT_FOUND_HELP: &str = "A settled live README or AGENTS discover
 /// resolve_tool keeps the complete contract, including paging and encoding detail.
 pub(crate) fn eager_read_file_description() -> String {
     format!(
-        "Read a file without shell quoting. Path alone returns a first page capped at about {DEFAULT_FILE_READ_TOKEN_CEILING} tokens plus continuation; small files fit inline. Use lines for known ranges and tail for the end of a text snapshot. Prefer explicit line ranges or supported symbols for known code; do not dump whole files to locate one function, and do not print a data file that a command will process: sample it with a structured selector if its shape is unknown (`resolve_tool(\"read_file\").section(\"structured\")`; use `section(\"json_pointer\")` for an exact JSON value). Symbol, enclosing and search with enclosing:true support Rust (.rs), Python (.py) and JavaScript (.js, .mjs, .cjs, .jsx); section outline/item IDs also support Markdown; for other languages use fixed-string search or line ranges. In code mode explicit selections return up to 1 MiB to the script independently of its display budget: consume it there and print only needed evidence. Use read_tool_output with the artifact_id and continuation only for needed remaining ranges. A complete inline read may have no retained artifact; that is not a read failure. Text snapshots are limited to {MAX_FILE_MIB} MiB; larger files take bytes selectors. For original bytes pass encoding:\"hex\" or \"base64\" beside path, not inside the bytes selector. Pass a skill: locator to read its SKILL.md. For raw filesystem bytes use `resolve_tool(\"read_file\").section(\"raw_byte_ranges\")`; for paging, UTF-16, HTML and unsupported text see `section(\"details\")`.\n\nresults[] is normalized, not request-ordered: match rows by their echoed selector, and sort resolved ranges before multi-range patches. A print keeps the full source_sha256 and omits what only restates success, so no complete or status means a complete selection, and file_complete distinguishes whole-file from bounded reads; follow continuation only when provided. Script values keep every field: path, total_lines, source_sha256, canonical_bytes, complete, file_complete, retained_artifact_complete, results[]{{selector,status,complete,canonical_range,exact_bytes,text|value|data_hex|data_base64}} and, when partial, artifact_id, continuation and page_selectors. A UTF-8 byte selection without an explicit encoding returns text and its byte length in exact_bytes. Explicit hex/base64 uses read_mode:byte_ranges: file_revision guards later raw pages; it is not source_sha256 and cannot bind a raw prefix to a text or structured snapshot. Only a single complete original-byte selection returns readback_sha256. {READ_FILE_NOT_FOUND_HELP}",
+        "Read a file without shell quoting. Path alone returns a first page capped at about {DEFAULT_FILE_READ_TOKEN_CEILING} tokens plus continuation; small files fit inline. Use lines for known ranges and tail for the end of a text snapshot. Prefer explicit line ranges or supported symbols for known code; do not dump whole files to locate one function, and do not print a data file that a command will process: sample it with a structured selector if its shape is unknown (`resolve_tool(\"read_file\").section(\"structured\")`; use `section(\"json_pointer\")` for an exact JSON value). Symbol, enclosing and search with enclosing:true support Rust (.rs), Python (.py) and JavaScript (.js, .mjs, .cjs, .jsx); section outline/item IDs also support Markdown; for other languages use fixed-string search or line ranges. In code mode explicit selections return up to 1 MiB to the script independently of its display budget: consume it there and print only needed evidence. Use read_tool_output with the artifact_id and continuation only for needed remaining ranges. A complete inline read may have no retained artifact; that is not a read failure. Text snapshots are limited to {MAX_FILE_MIB} MiB; larger files take bytes selectors. For original bytes pass encoding:\"hex\" or \"base64\" beside path, not inside the bytes selector. For host skills use skill:<name> or an exact skill:catalog locator; incomplete discovery requires an exact locator. For raw filesystem bytes use `resolve_tool(\"read_file\").section(\"raw_byte_ranges\")`; for paging, UTF-16, HTML and unsupported text see `section(\"details\")`.\n\nLive byte results preserve selector_index, including duplicates. Snapshot results[] is normalized, not request-ordered: match rows by their echoed selector, and sort resolved ranges before multi-range patches. A print keeps the full source_sha256 and omits what only restates success, so no complete or status means a complete selection, and file_complete distinguishes whole-file from bounded reads; follow continuation only when provided. Script values keep every field: path, total_lines, source_sha256, canonical_bytes, complete, file_complete, retained_artifact_complete, results[]{{selector,status,complete,canonical_range,exact_bytes,text|value|data_hex|data_base64}} and, when partial, artifact_id, continuation and page_selectors. A UTF-8 byte selection without an explicit encoding returns text and its byte length in exact_bytes. Explicit hex/base64 uses read_mode:byte_ranges: file_revision guards later raw pages; it is not source_sha256 and cannot bind a raw prefix to a text or structured snapshot. Only a single complete original-byte selection returns readback_sha256. {READ_FILE_NOT_FOUND_HELP}",
     )
 }
 
@@ -519,7 +519,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             serde_json::to_value(file_selector_schema()).unwrap_or_default();
         output["properties"]["recovery"] = json!({
             "type": "object",
-            "description": "Immutable continuation hint: snapshot binds the retained selector representation; remaining_selectors lists the admitted first batch. Call tools.read_tool_output(recovery.arguments) when present; never rerun the producer. If omitted_selectors is nonzero, batch remaining continuations and child_selectors from the same read_file receipt against snapshot.artifact_id; follow each recovery continuation. Completeness describes this receipt, not future recovery.",
+            "description": "Immutable continuation hint: snapshot binds the retained selector representation; remaining_selectors lists the admitted first batch. Call tools.read_tool_output(recovery.arguments) when present; never rerun the producer. If omitted_selectors is nonzero, arguments may be absent. Batch uncovered selectors against snapshot.artifact_id: page continuation, incomplete rows' search value.missing_context, child_selectors for errors or empty search hydration (include any byte suffix through canonical_range.end), and continuations not covered by exact children. Limit successful search continuations to remaining matches on the requested page. Follow each recovery continuation. Completeness describes this receipt, not future recovery.",
             "properties": {
                 "tool": {"const": "read_tool_output"},
                 "snapshot": {"type":"object", "properties":{
@@ -584,7 +584,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 ("revision".to_string(), JsonSchema::string(Some("Read an exact Git blob at this commit revision instead of the workspace. Path is repository-root-relative (repository selected by environment cwd). Resolves once to immutable commit_oid/blob_oid in git_source; reuse returned commit_oid as revision to pin later selectors, or recover the retained snapshot. All source selectors and the 8 MiB UTF-8 limit apply. Local environments with full disk read access only; no fetching, filters, text conversion or replacement objects. Historical path/URI are distinct from workspace evidence. Omit for current contents.".into())).allow_null()),
                 ("if_file_revision".to_string(), JsonSchema::string(Some("Opaque file_revision from a live filesystem byte-range read at any file size. Requires filesystem bytes-only selectors and refuses changed file identity or metadata. Not a hash, snapshot, or if_source_hash freshness shortcut. Cannot combine with revision or if_source_hash.".into())).allow_null()),
                 ("if_source_hash".to_string(), JsonSchema { pattern: Some("^[0-9a-fA-F]{12,64}$".into()), ..JsonSchema::string(Some("Optional source_sha256 from a previous read, whole or a 12–64 character hexadecimal prefix: on a match returns unchanged:true without content or retention. Reacquire current contents through the same authorized owner and compare the whole selected representation, not just requested ranges. On a match and complete selector resolution, return unchanged:true without content or retention; invalid, missing or partial selections keep their normal results. Omit when you need content (including a new selection); a match is not evidence that you previously acquired these selectors. Default rendered HTML and explicit exact markup have different identities.".to_string())) }.allow_null()),
-                ("force_fresh".to_string(), JsonSchema::boolean(Some("Bypass structured-action replay lookup and storage; every call reads current contents.".to_string()))),
+                ("force_fresh".to_string(), JsonSchema::boolean(Some("Bypass structured-action replay lookup and storage. An explicit revision still selects that Git blob.".to_string()))),
                 ("full_snapshot".to_string(), JsonSchema::boolean(Some("Code Mode only, without selectors: use the bounded script payload for the first page of the default snapshot, with immutable continuation if needed. Prefer read_files(paths, {full:true}) to consume all pages.".into()))),
                 ("resume_filter".to_string(), JsonSchema::object(BTreeMap::from([
                     ("parent_cell_id".into(), JsonSchema::string(Some("Exact originating Code Mode cell identity.".into()))),
@@ -1945,7 +1945,7 @@ async fn read_environment_file(
                             .iter()
                             .any(|stop| stop.reason != "depth_limit"));
                 return Err(diagnostic_error(format!(
-                    "read_file requires a regular file; this path is a directory. Immediate entries (not file contents): {}. Use a file path, or list_files for a larger listing.",
+                    "read_file requires a regular file; this path is a directory. Immediate entries (not file contents): {}. Use a file path, or inspect_files with operation 'list' if available for a larger listing.",
                     json!({"path":path.inferred_native_path_string(), "entries":listing.entries,
                         "complete": !truncated && listing.errors.is_empty(),
                         "truncated":truncated, "errors":listing.errors})
@@ -2018,6 +2018,8 @@ async fn read_skill_locator(
 ) -> Result<(String, String), FunctionCallError> {
     let turn = &invocation.step_context.turn;
     let snapshot = &turn.turn_skills.snapshot;
+    let incomplete = snapshot.outcome().errors.iter().any(|error| !error.is_warning)
+        || snapshot.outcome().has_retryable_read_failures();
     if args.path == "skill:catalog" {
         // Complete JSONL records use the same immutable snapshot and selector
         // machinery as files. Never expose host paths or silently drop entries.
@@ -2040,10 +2042,13 @@ async fn read_skill_locator(
             })
             .collect::<Vec<_>>();
         entries.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-        let contents = entries
+        let mut contents = String::new();
+        if incomplete {
+            contents.push_str("{\"discovery_incomplete\":true,\"guidance\":\"Use exact catalog locators; missing names are inconclusive.\"}\n");
+        }
+        contents.extend(entries
             .into_iter()
-            .map(|(_, _, entry)| format!("{entry}\n"))
-            .collect::<String>();
+            .map(|(_, _, entry)| format!("{entry}\n")));
         if contents.len() > MAX_FILE_BYTES {
             return Err(FunctionCallError::RespondToModel(
                 "enabled skill catalog exceeds the read_file snapshot limit".to_string(),
@@ -2053,6 +2058,12 @@ async fn read_skill_locator(
     }
     let skill = match snapshot.resolve_catalog_locator(&args.path) {
         Some(skill) => skill,
+        None if incomplete => {
+            return Err(FunctionCallError::RespondToModel(format!(
+                "Host skill discovery is incomplete; cannot resolve `{}` by name. Use an exact locator from skill:catalog.",
+                args.path
+            )));
+        }
         None => match snapshot.enabled_skills_named(&args.path).as_slice() {
             [skill] => *skill,
             [] => {

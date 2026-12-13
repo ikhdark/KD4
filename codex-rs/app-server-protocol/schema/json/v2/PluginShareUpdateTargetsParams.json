@@ -15,7 +15,17 @@
           "type": "string"
         },
         "principalType": {
-          "$ref": "#/definitions/PluginSharePrincipalType"
+          "allOf": [
+            {
+              "$ref": "#/definitions/PluginSharePrincipalType"
+            },
+            {
+              "enum": [
+                "user",
+                "group"
+              ]
+            }
+          ]
         },
         "role": {
           "$ref": "#/definitions/PluginShareTargetRole"
@@ -54,10 +64,11 @@
     },
     "remotePluginId": {
       "minLength": 1,
+      "pattern": "^[A-Za-z0-9_~-]+$",
       "type": "string"
     },
     "shareTargets": {
-      "description": "Identical entries are collapsed; conflicting roles for one principal are rejected.",
+      "description": "Only user and group targets are accepted, not workspace principals. Identical entries are collapsed; conflicting roles for one principal are rejected.",
       "items": {
         "$ref": "#/definitions/PluginShareTarget"
       },

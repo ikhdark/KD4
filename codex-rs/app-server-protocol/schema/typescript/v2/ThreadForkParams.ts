@@ -7,26 +7,21 @@ import type { AskForApproval } from "./AskForApproval";
 import type { ThreadSource } from "./ThreadSource";
 
 /**
- * There are two ways to fork a thread:
- * 1. By thread_id: load the thread from disk by thread_id and fork it into a new thread.
- * 2. By path: load the thread from disk by path and fork it into a new thread.
- *
- * If using a non-empty path, the thread_id param will be ignored.
- * Empty string path values are treated as absent.
- *
- * Prefer using thread_id whenever possible.
+ * Fork a persisted thread by `threadId` (preferred) or rollout `path`.
+ * A nonempty path overrides `threadId`. An empty path is treated as absent.
  */
 export type ThreadForkParams = { threadId: string,
 /**
  * Optional last turn id to fork through, inclusive.
  *
- * When specified, turns after `last_turn_id` are omitted from the fork.
- * The referenced turn cannot be in progress.
+ * The turn must remain in history after rollbacks and have persisted start
+ * and terminal boundaries, with no other turn starting between them.
+ * Later turns are omitted.
  */
 lastTurnId?: string | null,
 /**
  * [UNSTABLE] Specify the rollout path to fork from.
- * If specified, the thread_id param will be ignored.
+ * Only a nonempty path overrides `threadId`.
  */
 path?: string | null,
 /**

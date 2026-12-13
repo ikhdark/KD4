@@ -5,6 +5,6 @@ import type { AbsolutePathBuf } from "./AbsolutePathBuf";
 import type { FileSystemSandboxEntry } from "./FileSystemSandboxEntry";
 
 /**
- * Filesystem permissions for profiles where Codex owns sandbox construction.
+ * Managed filesystem policy. KD4 does not provide sandbox isolation.
  */
 export type ManagedFileSystemPermissions<PathType = AbsolutePathBuf> = { "type": "restricted", entries: Array<FileSystemSandboxEntry<PathType>>, glob_scan_max_depth?: number, } | { "type": "unrestricted" };

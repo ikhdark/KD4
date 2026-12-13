@@ -586,7 +586,7 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
         ToolFailureCode::StaleInput => ("Patch source revision is stale.", "the current source revision after reconciling intended changes"),
         ToolFailureCode::MissingAnchor => ("Patch anchor or contiguous old lines were not found.", "an existing anchor followed immediately by the complete old lines"),
         ToolFailureCode::AmbiguousAnchor => ("Patch anchor matches more than one location.", "one uniquely identified source location"),
-        ToolFailureCode::PermissionDenied => ("Patch filesystem access was denied.", "access permitted by the active filesystem policy"),
+        ToolFailureCode::PermissionDenied => ("Patch filesystem access was denied.", "access permitted by the selected filesystem and host"),
         ToolFailureCode::Failed => ("Patch filesystem operation failed.", "an available target through the selected filesystem owner"),
         _ => ("Patch input does not match the source contract.", "valid paths and ordered, exact source preimages"),
     };

@@ -135,7 +135,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
         );
         ToolSpec::Function(ResponsesApiTool {
             name: "wait_processes".into(),
-            description: "Observe process exit/failure for 1–64 distinct existing exec_command handles. mode any returns after the first settled outcome (including unavailable handles); all (default) waits for every outcome. Nonzero exits and stale/missing handles are independent outcomes, never fail-fast errors that erase siblings. timeout_ms is one total monotonic observation budget for the group, not per process; nested caller deadlines can shorten it. A synchronous history lookup already in progress may overrun the deadline, but late results are not accepted. After a timely any result, ready siblings are included only within the same deadline; unobserved siblings remain pending. Returns status completed, timed_out, deadline_exceeded or cancelled and ordered per-process outcomes (exited, failed, unavailable, pending, timed_out or cancelled). completed describes the wait, not command success; inspect each exit_code/succeeded. This tool never writes input, terminates processes, acknowledges/consumes output, or retires handles. Cancelling or dropping the wait closes only its subscriptions. Collect unread output afterward with ordinary write_stdin using each original handle.".into(),
+            description: "Observe process exit/failure for 1–64 distinct existing exec_command handles. mode any returns after the first settled outcome (including unavailable handles); all (default) waits for every outcome. Nonzero exits and stale/missing handles are independent outcomes, never fail-fast errors that erase siblings. timeout_ms is one total monotonic observation budget for the group, not per process; nested caller deadlines can shorten it. A synchronous history lookup already in progress may overrun the deadline, but late results are not accepted. After a timely any result, ready siblings are included only within the same deadline; unobserved siblings remain pending. Returns status completed, timed_out, deadline_exceeded or cancelled and ordered per-process outcomes (exited, failed, unavailable, pending, timed_out or cancelled). completed describes the wait, not command success; inspect each exit_code/succeeded. This tool never writes input, terminates processes, acknowledges/consumes output, or retires handles. Cancelling or dropping the wait closes only its subscriptions. Collect unread output afterward with ordinary manage_process/interact using each original handle.".into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
@@ -154,7 +154,27 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                     ..JsonSchema::integer(Some(format!("Total group wait budget; default {}, maximum {} milliseconds.", 30_000_u64.min(self.max_timeout_ms), self.max_timeout_ms)))
                 }),
             ]), Some(vec!["processes".into()]), Some(false.into())),
-            output_schema: None,
+            output_schema: Some(json!({
+                "type": "object",
+                "required": ["mode", "status", "elapsed_ms", "outcomes"],
+                "properties": {
+                    "mode": {"enum": ["any", "all"]},
+                    "status": {"enum": ["completed", "timed_out", "deadline_exceeded", "cancelled"]},
+                    "elapsed_ms": {"type": "integer", "minimum": 0},
+                    "outcomes": {"type": "array", "items": {
+                        "type": "object",
+                        "required": ["session_id", "incarnation", "status"],
+                        "properties": {
+                            "session_id": {"type": "integer"},
+                            "incarnation": {"type": "string"},
+                            "status": {"enum": ["exited", "failed", "unavailable", "pending", "timed_out", "cancelled"]},
+                            "exit_code": {"type": ["integer", "null"]},
+                            "succeeded": {"type": ["boolean", "null"]},
+                            "error": {"type": ["string", "null"]}
+                        }
+                    }}
+                }
+            }).into()),
         })
     }
 

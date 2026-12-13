@@ -9,11 +9,11 @@ export type InitializeCapabilities = {
 /**
  * Opt into receiving experimental API methods and fields.
  */
-experimentalApi: boolean,
+experimentalApi?: boolean,
 /**
  * Opt into `attestation/generate` requests for upstream `x-oai-attestation`.
  */
-requestAttestation: boolean,
+requestAttestation?: boolean,
 /**
  * Allow downstream MCP servers to request OpenAI extended form elicitations.
  */
@@ -38,5 +38,6 @@ stdioReattach?: boolean,
  * (for example `thread/started`). Matching is exact and case-sensitive.
  * Unrecognized names do not suppress any notification; the server logs
  * their positions. Transport control frames are negotiated separately.
+ * At most 256 entries, each at most 1,024 UTF-8 bytes.
  */
 optOutNotificationMethods?: Array<string> | null, };

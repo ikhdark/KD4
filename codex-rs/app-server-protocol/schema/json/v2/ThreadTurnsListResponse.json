@@ -6027,7 +6027,7 @@
         },
         "backgroundProcessExpected": {
           "default": false,
-          "description": "A retained running process is expected only when the response returned a background process identifier for a later `write_stdin` call.",
+          "description": "A retained running process is expected only when the response returned a background process identifier for a later `manage_process/interact` call.",
           "type": "boolean"
         },
         "callId": {
@@ -7241,11 +7241,16 @@
     }
   },
   "required": [
-    "data"
+    "data",
+    "nextCursor",
+    "backwardsCursor"
   ],
   "then": {
     "properties": {
       "backwardsCursor": {
+        "type": "null"
+      },
+      "nextCursor": {
         "type": "null"
       }
     }

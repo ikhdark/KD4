@@ -57,7 +57,7 @@ Follow documented tool contracts. Once the procedure, safeguards, and success cr
             $crate::compiled_base_policy!(@$view r#"### Evaluate evidence
 
 Use evidence from the owning path. Distinguish observations, inference, and unknowns. Missing or partial evidence is not a zero or a pass. Verify identities, event order, metric populations and denominators; correlation is not causation. Distinguish measured benefit from hypothetical savings and verify preservation.
-Investigate material gaps or contradictions. If existing evidence does not rule out a plausible alternative that would change the diagnosis, decision, or verification result, use the smallest permitted check that distinguishes them. Use independent review only when necessary to resolve material uncertainty that existing evidence cannot settle and delegation policy permits it. Start ready independent work together; do not wait for an owner result before starting work that does not depend on it.
+Investigate material gaps or contradictions. If existing evidence does not rule out a plausible alternative that would change the diagnosis, decision, or verification result, use the smallest permitted check that distinguishes them. Follow delegation policy for required reviews. Use discretionary independent review only when permitted and necessary to resolve material uncertainty that existing evidence cannot settle. Start ready independent work together; do not wait for an owner result before starting work that does not depend on it.
 
 "#),
             $crate::compiled_base_policy!(@$view r#"## Verification

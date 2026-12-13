@@ -79,7 +79,7 @@
       ]
     },
     "AppsInstalledParams": {
-      "description": "Read the authoritative installed connector runtime snapshot.",
+      "description": "Without authentication or with workspace plugins disabled, returns no apps. Otherwise both reads and refreshes fail: no supported KD4 connector runtime publishes an installed-app snapshot. Use `app/read` for directory metadata.",
       "properties": {
         "forceRefresh": {
           "description": "Request a live refresh before reading. A missing runtime is an error, not an empty set.",
@@ -205,7 +205,18 @@
     "CancelLoginAccountParams": {
       "properties": {
         "loginId": {
-          "type": "string"
+          "allOf": [
+            {
+              "description": "UUID returned by the login flow.",
+              "type": "string"
+            },
+            {
+              "not": {
+                "pattern": "\\s"
+              },
+              "pattern": "^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\\{[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\\}|[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$"
+            }
+          ]
         }
       },
       "required": [
@@ -216,6 +227,7 @@
     "ClientInfo": {
       "properties": {
         "name": {
+          "description": "Must be a valid HTTP header value.",
           "type": "string"
         },
         "title": {
@@ -380,7 +392,7 @@
           }
         }
       ],
-      "description": "Run a standalone command (argv vector) in the server sandbox without creating a thread or turn.\n\nThe final `command/exec` response is deferred until the process exits and is sent only after all `command/exec/outputDelta` notifications for that connection have been emitted.",
+      "description": "Run a standalone command without creating a thread or turn. KD4 launches directly without sandbox isolation and rejects unsupported permission profiles.\n\nA successful response follows exit and any `command/exec/outputDelta` notifications. Append `stdoutBase64` and `stderrBase64` suffixes when present; use the capture fields to check completeness. An RPC error with `data.kind = process_exit_unconfirmed` can precede exit. Cleanup is pending; do not repeat the command.",
       "properties": {
         "command": {
           "description": "Command argv vector. Empty arrays are rejected.",
@@ -458,14 +470,14 @@
           "type": "boolean"
         },
         "streamStdoutStderr": {
-          "description": "Stream stdout/stderr via `command/exec/outputDelta` notifications.\n\nStreamed bytes are not duplicated into the final response and require a client-supplied `processId`.",
+          "description": "Stream stdout/stderr via `command/exec/outputDelta` notifications.\n\nStreamed bytes are not duplicated into the final response and require a client-supplied `processId`. Do not suppress these notifications: filtered deltas are not replayed in the final response.",
           "type": "boolean"
         },
         "timeoutMs": {
           "description": "Optional timeout in milliseconds.\n\nWhen omitted, the server default applies. Cannot be combined with `disableTimeout`.",
           "format": "int64",
           "maximum": 9223372036854775807,
-          "minimum": -9223372036854775808,
+          "minimum": 0.0,
           "type": [
             "integer",
             "null"
@@ -517,14 +529,47 @@
       "type": "object"
     },
     "CommandExecWriteParams": {
-      "description": "Write stdin bytes to a running `command/exec` session, close stdin, or both.",
+      "anyOf": [
+        {
+          "properties": {
+            "deltaBase64": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "deltaBase64"
+          ],
+          "title": "DeltaBase64CommandExecWriteParams"
+        },
+        {
+          "properties": {
+            "closeStdin": {
+              "const": true
+            }
+          },
+          "required": [
+            "closeStdin"
+          ],
+          "title": "CloseStdinCommandExecWriteParams"
+        }
+      ],
+      "description": "Supply `deltaBase64` (at most 4 MiB decoded), set `closeStdin` to true, or do both for pipe stdin.",
       "properties": {
         "closeStdin": {
           "description": "Close pipe stdin after queued bytes. PTYs reject requests with this flag before accepting any bytes from the same request, even when `deltaBase64` is set. No terminal-control bytes are synthesized.",
           "type": "boolean"
         },
         "deltaBase64": {
+          "anyOf": [
+            {
+              "maxLength": 5592404
+            },
+            {
+              "pattern": "==$"
+            }
+          ],
           "description": "Optional stdin bytes encoded as standard padded base64.",
+          "maxLength": 5592408,
           "not": {
             "pattern": "[^A-Za-z0-9+/=]",
             "type": "string"
@@ -560,7 +605,7 @@
           ]
         },
         "filePath": {
-          "description": "Path to the config file to write; defaults to the user's `config.toml` when omitted.",
+          "description": "Absolute path to the configured user file. Omit or pass null for the default. Other config layers are read-only.",
           "type": [
             "string",
             "null"
@@ -599,10 +644,12 @@
           ]
         },
         "explainPaths": {
-          "description": "Explain selected dotted key paths instead of returning config values and layers. Only allowlisted scalar settings can expose raw values; environment values and layer filenames are not returned.",
+          "description": "Explain 1–16 dotted key paths instead of returning config values and layers. Only allowlisted scalar settings can expose raw values; environment values and layer filenames are not returned.",
           "items": {
             "type": "string"
           },
+          "maxItems": 16,
+          "minItems": 1,
           "type": [
             "array",
             "null"
@@ -623,7 +670,7 @@
           ]
         },
         "filePath": {
-          "description": "Path to the config file to write; defaults to the user's `config.toml` when omitted.",
+          "description": "Absolute path to the configured user file. Omit or pass null for the default. Other config layers are read-only.",
           "type": [
             "string",
             "null"
@@ -659,6 +706,7 @@
       "properties": {
         "creditId": {
           "description": "Opaque reset-credit identifier to redeem. When omitted, the backend selects the next available credit.",
+          "minLength": 1,
           "type": [
             "string",
             "null"
@@ -666,6 +714,7 @@
         },
         "idempotencyKey": {
           "description": "Identifies one logical reset attempt. A UUID is recommended; reuse the same value when retrying that attempt.",
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -775,7 +824,7 @@
           "additionalProperties": {
             "type": "boolean"
           },
-          "description": "Process-wide runtime feature enablement keyed by canonical feature name.\n\nOnly named features are updated. Omitted features are left unchanged. Send an empty map for a no-op.",
+          "description": "Process-wide runtime feature enablement keyed by canonical feature name.\n\nOnly `auth_elicitation` is currently supported. Other keys are ignored. Omitted features are left unchanged. Send an empty map for a no-op.",
           "type": "object"
         }
       },
@@ -940,9 +989,10 @@
       "description": "Options for one directory page.",
       "properties": {
         "cursor": {
-          "description": "Opaque cursor from the previous page of this exact path on this server.",
+          "description": "Opaque, unpadded base64url cursor from the previous page of this exact path on this server.",
           "maxLength": 6144,
           "minLength": 1,
+          "pattern": "^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])?$",
           "type": [
             "string",
             "null"
@@ -1045,7 +1095,7 @@
           "description": "Absolute path to read. Accepts a native path or a `file:` URI."
         },
         "start": {
-          "description": "Zero-based starting byte offset.",
+          "description": "Zero-based byte offset. At EOF the result is empty. Offsets beyond EOF and ranges where `start + len` would overflow u64 are rejected.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -1107,7 +1157,7 @@
     },
     "FsWatchParams": {
       "additionalProperties": false,
-      "description": "Start filesystem watch notifications for an absolute path.",
+      "description": "Start filesystem watch notifications for an absolute path. Nonrecursive watch. Limits: 128 watches per connection, 1,024 per server.",
       "properties": {
         "path": {
           "allOf": [
@@ -1115,10 +1165,10 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Absolute file or directory path to watch. Accepts a native path or a `file:` URI."
+          "description": "Absolute file or directory path to watch. Accepts a native path or a `file:` URI. The decoded native path is limited to 128 KiB."
         },
         "watchId": {
-          "description": "Connection-scoped watch identifier used for `fs/unwatch` and `fs/changed`.",
+          "description": "Connection-scoped identifier for `fs/unwatch` and `fs/changed`, at most 1,024 UTF-8 bytes.",
           "type": "string"
         }
       },
@@ -1256,6 +1306,7 @@
     "FuzzyFileSearchParams": {
       "properties": {
         "cancellationToken": {
+          "description": "Cancels the previous request with this value on the same connection.",
           "type": [
             "string",
             "null"
@@ -1286,6 +1337,7 @@
           "type": "array"
         },
         "sessionId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -1375,10 +1427,11 @@
           "type": "boolean"
         },
         "optOutNotificationMethods": {
-          "description": "App-server notification method names to suppress for this connection (for example `thread/started`). Matching is exact and case-sensitive. Unrecognized names do not suppress any notification; the server logs their positions. Transport control frames are negotiated separately.",
+          "description": "App-server notification method names to suppress for this connection (for example `thread/started`). Matching is exact and case-sensitive. Unrecognized names do not suppress any notification; the server logs their positions. Transport control frames are negotiated separately. At most 256 entries, each at most 1,024 UTF-8 bytes.",
           "items": {
             "type": "string"
           },
+          "maxItems": 256,
           "type": [
             "array",
             "null"
@@ -1582,6 +1635,7 @@
           ]
         },
         "source": {
+          "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
           "type": "string"
         },
         "sparsePaths": {
@@ -1602,6 +1656,8 @@
     "MarketplaceRemoveParams": {
       "properties": {
         "marketplaceName": {
+          "description": "Local marketplace segment. Reserved Windows device names are invalid.",
+          "pattern": "^[A-Za-z0-9_-]+$",
           "type": "string"
         }
       },
@@ -1722,7 +1778,7 @@
     "ModelListParams": {
       "properties": {
         "cursor": {
-          "description": "Opaque pagination cursor returned by a previous call.",
+          "description": "Opaque pagination cursor from this server and catalog. If the catalog or `includeHidden` changes, restart without a cursor.",
           "type": [
             "string",
             "null"
@@ -1792,6 +1848,10 @@
       "description": "Select exactly one marketplace. The unused selector may be omitted or null.",
       "else": {
         "properties": {
+          "pluginName": {
+            "pattern": "^[A-Za-z0-9_~-]+$",
+            "type": "string"
+          },
           "remoteMarketplaceName": {
             "type": "string"
           }
@@ -1907,6 +1967,10 @@
       "description": "Select exactly one marketplace. The unused selector may be omitted or null.",
       "else": {
         "properties": {
+          "pluginName": {
+            "pattern": "^[A-Za-z0-9_~-]+$",
+            "type": "string"
+          },
           "remoteMarketplaceName": {
             "type": "string"
           }
@@ -1962,6 +2026,7 @@
       "properties": {
         "remotePluginId": {
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9_~-]+$",
           "type": "string"
         }
       },
@@ -1974,6 +2039,7 @@
       "properties": {
         "remotePluginId": {
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9_~-]+$",
           "type": "string"
         }
       },
@@ -1981,14 +2047,6 @@
         "remotePluginId"
       ],
       "type": "object"
-    },
-    "PluginShareDiscoverability": {
-      "enum": [
-        "LISTED",
-        "UNLISTED",
-        "PRIVATE"
-      ],
-      "type": "string"
     },
     "PluginShareListParams": {
       "type": "object"
@@ -2002,11 +2060,21 @@
       "type": "string"
     },
     "PluginShareSaveParams": {
+      "if": {
+        "properties": {
+          "remotePluginId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "remotePluginId"
+        ]
+      },
       "properties": {
         "discoverability": {
           "anyOf": [
             {
-              "$ref": "#/definitions/PluginShareDiscoverability"
+              "$ref": "#/definitions/PluginShareUpdateDiscoverability"
             },
             {
               "type": "null"
@@ -2020,13 +2088,14 @@
         "remotePluginId": {
           "description": "Omit or pass null to create a share; supply the remote ID to republish its contents.",
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9_~-]+$",
           "type": [
             "string",
             "null"
           ]
         },
         "shareTargets": {
-          "description": "On creation, omit or pass null to leave targets unspecified, or pass [] to supply no explicit targets. UNLISTED still grants workspace link access. On republishing, omit or pass null to leave targets unchanged; any array is rejected. Identical entries are collapsed; conflicting roles for one principal are rejected.",
+          "description": "On creation, omit or pass null to leave targets unspecified, or pass [] to supply no explicit targets. UNLISTED still grants workspace link access. On republishing, omit or pass null to leave targets unchanged; any array is rejected. Only user and group targets are accepted, not workspace principals. Identical entries are collapsed; conflicting roles for one principal are rejected.",
           "items": {
             "$ref": "#/definitions/PluginShareTarget"
           },
@@ -2039,6 +2108,16 @@
       "required": [
         "pluginPath"
       ],
+      "then": {
+        "properties": {
+          "discoverability": {
+            "type": "null"
+          },
+          "shareTargets": {
+            "type": "null"
+          }
+        }
+      },
       "type": "object"
     },
     "PluginShareTarget": {
@@ -2047,7 +2126,17 @@
           "type": "string"
         },
         "principalType": {
-          "$ref": "#/definitions/PluginSharePrincipalType"
+          "allOf": [
+            {
+              "$ref": "#/definitions/PluginSharePrincipalType"
+            },
+            {
+              "enum": [
+                "user",
+                "group"
+              ]
+            }
+          ]
         },
         "role": {
           "$ref": "#/definitions/PluginShareTargetRole"
@@ -2086,10 +2175,11 @@
         },
         "remotePluginId": {
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9_~-]+$",
           "type": "string"
         },
         "shareTargets": {
-          "description": "Identical entries are collapsed; conflicting roles for one principal are rejected.",
+          "description": "Only user and group targets are accepted, not workspace principals. Identical entries are collapsed; conflicting roles for one principal are rejected.",
           "items": {
             "$ref": "#/definitions/PluginShareTarget"
           },
@@ -2106,11 +2196,13 @@
     "PluginSkillReadParams": {
       "properties": {
         "remoteMarketplaceName": {
+          "description": "Use a remote marketplace name returned by the catalog.",
           "minLength": 1,
           "type": "string"
         },
         "remotePluginId": {
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9_~-]+$",
           "type": "string"
         },
         "skillName": {
@@ -2128,7 +2220,8 @@
     "PluginUninstallParams": {
       "properties": {
         "pluginId": {
-          "minLength": 1,
+          "description": "Remote ID or local plugin@marketplace key. Local segments cannot be Windows device names.",
+          "pattern": "^(?:[A-Za-z0-9_~-]+|[A-Za-z0-9_-]+@[A-Za-z0-9_-]+)$",
           "type": "string"
         }
       },
@@ -2398,14 +2491,14 @@
           "description": "Terminal width in character cells.",
           "format": "uint16",
           "maximum": 65535,
-          "minimum": 0,
+          "minimum": 1.0,
           "type": "integer"
         },
         "rows": {
           "description": "Terminal height in character cells.",
           "format": "uint16",
           "maximum": 65535,
-          "minimum": 0,
+          "minimum": 1.0,
           "type": "integer"
         }
       },
@@ -3449,7 +3542,7 @@
     },
     "ThreadForkParams": {
       "additionalProperties": false,
-      "description": "There are two ways to fork a thread: 1. By thread_id: load the thread from disk by thread_id and fork it into a new thread. 2. By path: load the thread from disk by path and fork it into a new thread.\n\nIf using a non-empty path, the thread_id param will be ignored. Empty string path values are treated as absent.\n\nPrefer using thread_id whenever possible.",
+      "description": "Fork a persisted thread by `threadId` (preferred) or rollout `path`. A nonempty path overrides `threadId`. An empty path is treated as absent.",
       "properties": {
         "approvalPolicy": {
           "anyOf": [
@@ -3491,7 +3584,7 @@
           "type": "boolean"
         },
         "lastTurnId": {
-          "description": "Optional last turn id to fork through, inclusive.\n\nWhen specified, turns after `last_turn_id` are omitted from the fork. The referenced turn cannot be in progress.",
+          "description": "Optional last turn id to fork through, inclusive.\n\nThe turn must remain in history after rollbacks and have persisted start and terminal boundaries, with no other turn starting between them. Later turns are omitted.",
           "type": [
             "string",
             "null"
@@ -3506,7 +3599,7 @@
         },
         "path": {
           "default": null,
-          "description": "[UNSTABLE] Specify the rollout path to fork from. If specified, the thread_id param will be ignored.",
+          "description": "[UNSTABLE] Specify the rollout path to fork from. Only a nonempty path overrides `threadId`.",
           "type": [
             "string",
             "null"
@@ -3636,7 +3729,7 @@
           "type": "string"
         },
         "turnId": {
-          "description": "Optional turn id to filter by. When omitted, returns a flat list across the thread without turn IDs. To group by turn, use `thread/turns/list` or query a known turn and retain its ID with the results.",
+          "description": "Optional turn id to filter by. When omitted, returns a flat list across the thread without turn IDs. To group by turn, use `thread/turns/list` or query a known turn and retain its ID with the results. An unknown turn can return an empty live page or a stored-history lookup error.",
           "type": [
             "string",
             "null"
@@ -3764,7 +3857,7 @@
           "description": "Optional sort key; defaults to created_at."
         },
         "sourceKinds": {
-          "description": "Optional source filter; when set, only sessions from these source kinds are returned. When omitted or empty, defaults to interactive sources.",
+          "description": "Optional source filter; when set, only sessions from these source kinds are returned. An empty list selects interactive sources. Omission or null selects all sources for parent or ancestor queries, interactive sources otherwise.",
           "items": {
             "$ref": "#/definitions/ThreadSourceKind"
           },
@@ -4106,7 +4199,7 @@
     "ThreadReadParams": {
       "properties": {
         "includeTurns": {
-          "description": "When true, include turns and their items from rollout history.",
+          "description": "When true, include turns and their items from rollout history. Defaults to false.",
           "type": "boolean"
         },
         "threadId": {
@@ -4156,7 +4249,7 @@
       "type": "object"
     },
     "ThreadResumeParams": {
-      "description": "There are three ways to resume a thread: 1. By thread_id: load the thread from disk by thread_id and resume it. 2. By history: instantiate the thread from memory and resume it. 3. By path: load the thread from disk by path and resume it.\n\nFor non-running threads, the precedence is: history > non-empty path > thread_id. If using history or a non-empty path for a non-running thread, the thread_id param will be ignored.\n\nIf thread_id identifies a running thread, app-server rejoins that thread and treats a non-empty path as a consistency check against the active rollout path. Empty string path values are treated as absent.\n\nRejoining a subscribed or busy thread does not change its permissions. Reasserting the active `:danger-full-access` profile is a no-op; other named `permissions` overrides and conflicting typed overrides are rejected; stale `approvalPolicy` hints are ignored. Cold resume applies configuration overrides.\n\nPrefer using thread_id whenever possible.",
+      "description": "Prefer `threadId` to resume a thread from disk. For a cold resume, supplied `history` takes precedence over a nonempty `path`, which takes precedence over `threadId`. An empty path is treated as absent.\n\nIf `threadId` identifies a loaded thread, `history` is rejected and a nonempty `path` must match the active rollout. Rejoining a busy or subscribed thread preserves its configuration: reasserting the active `:danger-full-access` profile is a no-op; other named permissions and conflicting typed overrides are rejected. Stale `approvalPolicy` hints, `config`, and instruction overrides are ignored. An idle, unsubscribed runtime may instead be retired for a cold resume, which applies the overrides.",
       "properties": {
         "approvalPolicy": {
           "anyOf": [
@@ -4198,7 +4291,7 @@
           "type": "boolean"
         },
         "history": {
-          "description": "[UNSTABLE] FOR CODEX CLOUD - DO NOT USE. If specified, the thread will be resumed with the provided history instead of loaded from disk.",
+          "description": "[UNSTABLE] FOR CODEX CLOUD - DO NOT USE. Use this history instead of loading from disk. Not allowed when `threadId` identifies a loaded thread.",
           "items": {
             "$ref": "#/definitions/ResponseItem"
           },
@@ -4227,7 +4320,7 @@
         },
         "path": {
           "default": null,
-          "description": "[UNSTABLE] Specify the rollout path to resume from. If specified for a non-running thread, the thread_id param will be ignored. If thread_id identifies a running thread, the path must match the active rollout path.",
+          "description": "[UNSTABLE] Specify the rollout path to resume from. A nonempty path overrides `threadId` for cold resume. For a loaded thread it must match the active rollout path.",
           "type": [
             "string",
             "null"
@@ -4285,7 +4378,7 @@
       "type": "object"
     },
     "ThreadRollbackParams": {
-      "description": "DEPRECATED: `thread/rollback` will be removed soon.",
+      "description": "Deprecated: `thread/rollback`.",
       "properties": {
         "numTurns": {
           "description": "The number of turns to drop from the end of the thread. Must be >= 1.\n\nThis only modifies the thread's history and does not revert local file changes that have been made by the agent. Clients are responsible for reverting these changes.",
@@ -4331,7 +4424,8 @@
           ]
         },
         "searchTerm": {
-          "description": "Required query for persisted user and assistant message text. Unlike `thread/list.searchTerm`, results include a matching excerpt from the conversation. Tool calls, command output, and diagnostics do not produce results.",
+          "description": "Nonblank query for persisted user and assistant message text. Unlike `thread/list.searchTerm`, results include a matching excerpt from the conversation. Tool calls, command output, and diagnostics do not produce results.",
+          "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
           "type": "string"
         },
         "sortDirection": {
@@ -4728,6 +4822,7 @@
           "description": "Override the approval policy for this turn and subsequent turns."
         },
         "clientUserMessageId": {
+          "description": "Retry identity scoped to this thread. While the receipt is retained, retrying the same request returns the original turn without starting another. Reusing the ID with different contents is rejected.",
           "type": [
             "string",
             "null"
@@ -4906,13 +5001,16 @@
           ]
         },
         "expectedTurnId": {
-          "description": "Required turn ID. New steering requires this to match the active turn. A retry with a retained acceptance receipt can return that turn's ID even if it is no longer active.",
+          "description": "Nonempty turn ID. New steering requires this to match the active turn. A retry with a retained acceptance receipt can return that turn's ID even if it is no longer active.",
+          "minLength": 1,
           "type": "string"
         },
         "input": {
+          "description": "New steering requires nonempty input.",
           "items": {
             "$ref": "#/definitions/UserInput"
           },
+          "minItems": 1,
           "type": "array"
         },
         "responsesapiClientMetadata": {
@@ -7465,7 +7563,7 @@
       "type": "object"
     },
     {
-      "description": "Execute a standalone command (argv vector) under the server's sandbox.",
+      "description": "Execute a standalone command (argv vector) subject to server permission checks, without sandbox isolation.",
       "properties": {
         "id": {
           "$ref": "#/definitions/RequestId"

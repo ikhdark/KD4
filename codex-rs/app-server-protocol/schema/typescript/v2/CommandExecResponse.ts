@@ -4,25 +4,25 @@
 import type { ProcessOutputCaptureState } from "./ProcessOutputCaptureState";
 
 /**
- * Final buffered result for `command/exec`.
+ * Final buffered result for `command/exec`. Capture describes the process
+ * streams, not client receipt. Deltas filtered by `optOutNotificationMethods`
+ * are not included in the buffered suffix.
  */
 export type CommandExecResponse = {
 /**
- * Process exit code.
+ * Process exit code, or 124 on timeout. An exit code of 124 alone does not prove timeout.
  */
 exitCode: number,
 /**
  * Buffered stdout capture.
  *
- * When streaming, contains only the undelivered suffix, or is empty if
- * every captured byte was sent via `command/exec/outputDelta`.
+ * When streaming, contains only the suffix not handed off for delta delivery.
  */
 stdout: string,
 /**
  * Buffered stderr capture.
  *
- * When streaming, contains only the undelivered suffix, or is empty if
- * every captured byte was sent via `command/exec/outputDelta`.
+ * When streaming, contains only the suffix not handed off for delta delivery.
  */
 stderr: string,
 /**

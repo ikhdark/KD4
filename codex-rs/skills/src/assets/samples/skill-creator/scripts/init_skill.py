@@ -326,9 +326,9 @@ def init_skill(skill_name, path, resources, include_examples, interface_override
             "2. Create resource directories only if needed (scripts/, references/, assets/)"
         )
     print("3. Update agents/openai.yaml if the UI metadata should differ")
-    print("4. Run the validator when ready to check the skill structure")
+    print("4. Run the validator when permitted by the active validation policy")
     print(
-        "5. Forward-test complex skills with realistic user requests to ensure they work as intended"
+        "5. Verify complex skills with realistic user requests only when the active policy permits it"
     )
 
     return skill_dir

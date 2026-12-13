@@ -2,11 +2,13 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
     "remoteMarketplaceName": {
+      "description": "Use a remote marketplace name returned by the catalog.",
       "minLength": 1,
       "type": "string"
     },
     "remotePluginId": {
       "minLength": 1,
+      "pattern": "^[A-Za-z0-9_~-]+$",
       "type": "string"
     },
     "skillName": {

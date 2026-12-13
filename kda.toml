@@ -48,6 +48,9 @@ exclude = [
     # Local evidence, scratch and personal files.
     "**/.kda/**",
     ".codex/**",
+    ".local/scratch/**",
+    ".local/builds/**",
+    ".builds/**",
     ".scratch/**",
     ".tmp/**",
     "lanes/**",

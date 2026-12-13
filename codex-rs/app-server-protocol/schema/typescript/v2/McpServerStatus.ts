@@ -14,4 +14,4 @@ toolErrors?: Array<string>, resources: Array<Resource>, resourceTemplates: Array
 /**
  * Resource discovery or conversion errors. Nonempty means this server's resource inventory is incomplete.
  */
-resourceErrors: Array<string>, };
+resourceErrors: Array<string>, } & { tools: Record<string, Tool & { inputSchema: Record<string, unknown>, outputSchema?: Record<string, unknown> | null }> };

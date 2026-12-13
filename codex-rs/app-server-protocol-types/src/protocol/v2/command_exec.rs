@@ -33,12 +33,14 @@ impl CommandExecTerminalSize {
 // wire types, defaults and descriptions in the conditional schema below.
 macro_rules! command_exec_params {
     ($(#[$meta:meta])* $vis:vis struct $name:ident $(, ts = $ts:ident)? $(, schema = $schema:ident)?) => {
-        /// Run a standalone command (argv vector) in the server sandbox without
-        /// creating a thread or turn.
+        /// Run a standalone command without creating a thread or turn. KD4 launches
+        /// directly without sandbox isolation and rejects unsupported permission profiles.
         ///
-        /// The final `command/exec` response is deferred until the process exits and is
-        /// sent only after all `command/exec/outputDelta` notifications for that
-        /// connection have been emitted.
+        /// A successful response follows exit and any `command/exec/outputDelta`
+        /// notifications. Append `stdoutBase64` and `stderrBase64` suffixes when
+        /// present; use the capture fields to check completeness. An RPC error
+        /// with `data.kind = process_exit_unconfirmed` can precede exit. Cleanup
+        /// is pending; do not repeat the command.
         $(#[$meta])*
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         $vis struct $name {
@@ -67,7 +69,8 @@ macro_rules! command_exec_params {
             /// Stream stdout/stderr via `command/exec/outputDelta` notifications.
             ///
             /// Streamed bytes are not duplicated into the final response and require a
-            /// client-supplied `processId`.
+            /// client-supplied `processId`. Do not suppress these notifications:
+            /// filtered deltas are not replayed in the final response.
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             pub stream_stdout_stderr: bool,
             /// Optional per-stream stdout/stderr capture cap in bytes.
@@ -94,6 +97,7 @@ macro_rules! command_exec_params {
             /// `disableTimeout`.
             $(#[$ts(type = "number | null")])?
             $(#[$ts(optional = nullable)])?
+            $(#[$schema(range(min = 0))])?
             pub timeout_ms: Option<i64>,
             /// Optional working directory. Defaults to the server cwd.
             $(#[$ts(optional = nullable)])?
@@ -212,6 +216,23 @@ fn negated_schema(schema: Schema) -> Schema {
     negated.into()
 }
 
+/// The process and command writers share the PTY owner's 4 MiB decoded limit.
+pub(super) struct StdinDeltaBase64;
+
+impl JsonSchema for StdinDeltaBase64 {
+    fn is_referenceable() -> bool {
+        false
+    }
+
+    fn schema_name() -> String {
+        "StdinDeltaBase64".to_owned()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        super::fs::bounded_base64_schema(generator, 4 * 1024 * 1024)
+    }
+}
+
 /// Schema-only representation of bytes encoded by base64's STANDARD engine.
 pub(super) struct ExactOutputBase64;
 
@@ -260,22 +281,22 @@ pub struct ProcessOutputCaptureState {
     pub drain_timed_out: bool,
 }
 
-/// Final buffered result for `command/exec`.
+/// Final buffered result for `command/exec`. Capture describes the process
+/// streams, not client receipt. Deltas filtered by `optOutNotificationMethods`
+/// are not included in the buffered suffix.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct CommandExecResponse {
-    /// Process exit code.
+    /// Process exit code, or 124 on timeout. An exit code of 124 alone does not prove timeout.
     pub exit_code: i32,
     /// Buffered stdout capture.
     ///
-    /// When streaming, contains only the undelivered suffix, or is empty if
-    /// every captured byte was sent via `command/exec/outputDelta`.
+    /// When streaming, contains only the suffix not handed off for delta delivery.
     pub stdout: String,
     /// Buffered stderr capture.
     ///
-    /// When streaming, contains only the undelivered suffix, or is empty if
-    /// every captured byte was sent via `command/exec/outputDelta`.
+    /// When streaming, contains only the suffix not handed off for delta delivery.
     pub stderr: String,
     /// Exact undelivered stdout suffix, appended after streamed raw deltas.
     /// When present use these bytes, not the lossy legacy `stdout` projection.
@@ -297,8 +318,8 @@ pub struct CommandExecResponse {
     pub stderr_capture: Option<ProcessOutputCaptureState>,
 }
 
-/// Write stdin bytes to a running `command/exec` session, close stdin, or
-/// both.
+/// Supply `deltaBase64` (at most 4 MiB decoded), set `closeStdin` to true,
+/// or do both for pipe stdin.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -307,7 +328,7 @@ pub struct CommandExecWriteParams {
     /// `command/exec` request.
     pub process_id: String,
     /// Optional stdin bytes encoded as standard padded base64.
-    #[schemars(with = "Option<ExactOutputBase64>")]
+    #[schemars(with = "Option<super::command_exec::StdinDeltaBase64>")]
     #[ts(optional = nullable)]
     pub delta_base64: Option<String>,
     /// Close pipe stdin after queued bytes. PTYs reject requests with this
@@ -370,7 +391,7 @@ pub enum CommandExecOutputStream {
 /// Base64-encoded output chunk emitted for a streaming `command/exec` request.
 ///
 /// These notifications are connection-scoped. If the originating connection
-/// closes, the server terminates the process.
+/// closes, the server requests termination; this does not confirm process exit.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -383,7 +404,6 @@ pub struct CommandExecOutputDeltaNotification {
     /// Base64-encoded output bytes.
     #[schemars(with = "ExactOutputBase64")]
     pub delta_base64: String,
-    /// `true` on the final streamed chunk for a stream when `outputBytesCap`
-    /// truncated later output on that stream.
+    /// True on a final streamed chunk if emitted after output was truncated by `outputBytesCap`. Consult terminal capture for completeness.
     pub cap_reached: bool,
 }

@@ -9,4 +9,4 @@ export type ToolRequestUserInputAnswer = { answers: Array<string>,
 /**
  * Zero-based index of an actual displayed choice, never of typed Other text.
  */
-selectedOptionIndex?: number, };
+selectedOptionIndex?: number | null, };

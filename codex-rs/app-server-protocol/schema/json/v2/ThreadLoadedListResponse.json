@@ -1,5 +1,15 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "if": {
+    "properties": {
+      "data": {
+        "maxItems": 0
+      }
+    },
+    "required": [
+      "data"
+    ]
+  },
   "properties": {
     "data": {
       "description": "Thread ids for sessions currently loaded in memory.",
@@ -17,8 +27,16 @@
     }
   },
   "required": [
-    "data"
+    "data",
+    "nextCursor"
   ],
+  "then": {
+    "properties": {
+      "nextCursor": {
+        "type": "null"
+      }
+    }
+  },
   "title": "ThreadLoadedListResponse",
   "type": "object"
 }

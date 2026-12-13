@@ -59,7 +59,7 @@
       "type": "string"
     }
   },
-  "description": "There are two ways to fork a thread: 1. By thread_id: load the thread from disk by thread_id and fork it into a new thread. 2. By path: load the thread from disk by path and fork it into a new thread.\n\nIf using a non-empty path, the thread_id param will be ignored. Empty string path values are treated as absent.\n\nPrefer using thread_id whenever possible.",
+  "description": "Fork a persisted thread by `threadId` (preferred) or rollout `path`. A nonempty path overrides `threadId`. An empty path is treated as absent.",
   "properties": {
     "approvalPolicy": {
       "anyOf": [
@@ -101,7 +101,7 @@
       "type": "boolean"
     },
     "lastTurnId": {
-      "description": "Optional last turn id to fork through, inclusive.\n\nWhen specified, turns after `last_turn_id` are omitted from the fork. The referenced turn cannot be in progress.",
+      "description": "Optional last turn id to fork through, inclusive.\n\nThe turn must remain in history after rollbacks and have persisted start and terminal boundaries, with no other turn starting between them. Later turns are omitted.",
       "type": [
         "string",
         "null"
@@ -116,7 +116,7 @@
     },
     "path": {
       "default": null,
-      "description": "[UNSTABLE] Specify the rollout path to fork from. If specified, the thread_id param will be ignored.",
+      "description": "[UNSTABLE] Specify the rollout path to fork from. Only a nonempty path overrides `threadId`.",
       "type": [
         "string",
         "null"

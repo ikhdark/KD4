@@ -1223,10 +1223,10 @@
       ]
     },
     "ManagedFileSystemPermissions_for_AbsolutePathBuf": {
-      "description": "Filesystem permissions for profiles where Codex owns sandbox construction.",
+      "description": "Managed filesystem policy. KD4 does not provide sandbox isolation.",
       "oneOf": [
         {
-          "description": "Apply a managed filesystem sandbox from the listed entries.",
+          "description": "Restrict filesystem access to the listed entries. Requires an isolating backend.",
           "properties": {
             "entries": {
               "items": {
@@ -1259,7 +1259,7 @@
           "type": "object"
         },
         {
-          "description": "Apply a managed sandbox that allows all filesystem access.",
+          "description": "Allow all filesystem access.",
           "properties": {
             "type": {
               "enum": [
@@ -1502,7 +1502,7 @@
       "description": "Canonical active runtime permissions for a conversation, turn, or command.",
       "oneOf": [
         {
-          "description": "Codex owns sandbox construction for this profile.",
+          "description": "Managed policy. KD4 rejects profiles that require isolation.",
           "properties": {
             "file_system": {
               "$ref": "#/definitions/ManagedFileSystemPermissions_for_AbsolutePathBuf"
@@ -7026,7 +7026,7 @@
         },
         "backgroundProcessExpected": {
           "default": false,
-          "description": "A retained running process is expected only when the response returned a background process identifier for a later `write_stdin` call.",
+          "description": "A retained running process is expected only when the response returned a background process identifier for a later `manage_process/interact` call.",
           "type": "boolean"
         },
         "callId": {
@@ -8255,7 +8255,7 @@
           "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
         }
       ],
-      "description": "Exact permission profile enforced for this thread."
+      "description": "Effective permission profile. KD4 rejects profiles requiring sandbox isolation."
     },
     "reasoningEffort": {
       "anyOf": [

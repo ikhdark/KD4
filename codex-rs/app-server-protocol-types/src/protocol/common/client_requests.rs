@@ -1153,7 +1153,7 @@ client_request_definitions! {
         response: v2::FeedbackUploadResponse,
     },
 
-    /// Execute a standalone command (argv vector) under the server's sandbox.
+    /// Execute a standalone command (argv vector) subject to server permission checks, without sandbox isolation.
     OneOffCommandExec => "command/exec" {
         params: v2::CommandExecParams,
         inspect_params: true,

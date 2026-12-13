@@ -58,8 +58,8 @@ pub enum ConfigEdit {
     SetProjectTrustLevel { path: PathBuf, level: TrustLevel },
     /// Toggle a feature without replacing its structured configuration.
     SetFeatureEnabled { key: String, enabled: bool },
-    /// Set the value stored at the exact dotted path. Mixed multi-agent v2
-    /// representations preserve the enabled member and independent settings.
+    /// Set the value at the exact dotted path. Address individual multi-agent v2
+    /// settings to preserve their siblings.
     SetPath {
         segments: Vec<String>,
         value: TomlItem,

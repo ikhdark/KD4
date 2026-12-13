@@ -115,26 +115,25 @@ impl UriBasedFileOpener {
     }
 }
 
-/// Settings that govern if and what will be written to `~/.codex/history.jsonl`.
+/// Compatibility settings for legacy command history. KD4 session rollouts are recorded separately.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
 #[serde(default)]
 #[schemars(deny_unknown_fields)]
 pub struct History {
-    /// Controls history persistence: `save-all` writes entries to disk; `none` disables history writes.
+    /// Legacy history persistence preference; does not control session rollouts.
     pub persistence: HistoryPersistence,
 
-    /// If set, the maximum size of the history file in bytes. The oldest entries
-    /// are dropped once the file exceeds this limit.
+    /// Legacy command history byte limit, not a rollout limit.
     pub max_bytes: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Default, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum HistoryPersistence {
-    /// Save all history entries to disk.
+    /// Legacy save-all preference.
     #[default]
     SaveAll,
-    /// Do not write history to disk.
+    /// Legacy no-history preference.
     None,
 }
 

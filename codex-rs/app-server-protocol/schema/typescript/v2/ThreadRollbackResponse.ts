@@ -7,8 +7,7 @@ export type ThreadRollbackResponse = {
 /**
  * The updated thread after applying the rollback, with `turns` populated.
  *
- * The ThreadItems stored in each Turn are lossy since we explicitly do not
- * persist all agent interactions, such as command executions. This is the same
- * behavior as `thread/resume`.
+ * As with `thread/resume`, items are reconstructed from persisted history.
+ * They can include command executions but not every transient event.
  */
 thread: Thread, };

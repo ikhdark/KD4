@@ -201,7 +201,7 @@ pub struct ThreadSettingsOverrides {
     /// update selected a profile rather than supplying raw permissions.
     pub active_permission_profile: Option<ActivePermissionProfile>,
 
-    /// Updated Windows sandbox mode for tool execution.
+    /// Legacy Windows sandbox setting; does not enable isolation in KD4.
     pub windows_sandbox_level: Option<WindowsSandboxLevel>,
 
     /// Updated model slug. When set, the model info is derived automatically.
@@ -602,23 +602,21 @@ impl Op {
 #[serde(rename_all = "kebab-case")]
 #[strum(serialize_all = "kebab-case")]
 pub enum AskForApproval {
-    /// Under this policy, only "known safe" commands—as determined by
-    /// `is_safe_command()`—that **only read files** are auto‑approved.
-    /// Everything else will ask the user to approve.
+    /// Apply explicit command rules and require approval for unmatched commands
+    /// unless recognized as safe. Additional checks may still require approval.
     #[serde(rename = "untrusted")]
     #[strum(serialize = "untrusted")]
     UnlessTrusted,
 
-    /// The model decides when to ask the user for approval.
+    /// The runtime evaluates command rules and risk to determine when approval is required.
     #[serde(alias = "on-failure")]
     #[default]
     OnRequest,
 
     /// Fine-grained controls for individual approval flows.
     ///
-    /// When a field is `true`, commands in that category are allowed. When it
-    /// is `false`, those requests are automatically rejected instead of shown
-    /// to the user.
+    /// A true field permits approval prompts in that category; it does not grant approval.
+    /// False rejects those requests without prompting.
     #[strum(serialize = "granular")]
     Granular(GranularApprovalConfig),
 
@@ -629,15 +627,14 @@ pub enum AskForApproval {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 pub struct GranularApprovalConfig {
-    /// Whether to allow shell command approval requests, including inline
-    /// `with_additional_permissions` and `require_escalated` requests.
+    /// Whether to allow ordinary command and patch approval prompts. This compatibility key does not enable a sandbox.
     pub sandbox_approval: bool,
     /// Whether to allow prompts triggered by execpolicy `prompt` rules.
     pub rules: bool,
     /// Whether to allow approval prompts triggered by skill script execution.
     #[serde(default)]
     pub skill_approval: bool,
-    /// Whether to allow prompts triggered by the `request_permissions` tool.
+    /// Whether to allow legacy permission request prompts. This does not register a tool.
     #[serde(default)]
     pub request_permissions: bool,
     /// Whether to allow MCP elicitation prompts.
@@ -2493,7 +2490,7 @@ pub struct TurnTimingToolCall {
     #[serde(default)]
     pub exec_cleanup_state_observed: bool,
     /// A retained running process is expected only when the response returned
-    /// a background process identifier for a later `write_stdin` call.
+    /// a background process identifier for a later `manage_process/interact` call.
     #[serde(default)]
     pub background_process_expected: bool,
     /// The process manager still retained this call after foreground cleanup.
@@ -3634,7 +3631,7 @@ pub struct ThreadSettingsSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub profile_workspace_roots: Option<Vec<AbsolutePathBuf>>,
-    /// Effective Windows sandbox implementation for future tool execution.
+    /// Compatibility Windows sandbox setting, not an isolation guarantee.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub windows_sandbox_level: Option<WindowsSandboxLevel>,
@@ -5877,7 +5874,7 @@ pub struct SkillMetadata {
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    /// Legacy short_description from SKILL.md. Prefer SKILL.json interface.short_description.
+    /// Legacy short_description from SKILL.md. Prefer interface.short_description in agents/openai.yaml.
     pub short_description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

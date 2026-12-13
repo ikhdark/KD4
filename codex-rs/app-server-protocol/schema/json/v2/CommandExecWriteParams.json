@@ -1,13 +1,46 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "description": "Write stdin bytes to a running `command/exec` session, close stdin, or both.",
+  "anyOf": [
+    {
+      "properties": {
+        "deltaBase64": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "deltaBase64"
+      ],
+      "title": "DeltaBase64v2::CommandExecWriteParams"
+    },
+    {
+      "properties": {
+        "closeStdin": {
+          "const": true
+        }
+      },
+      "required": [
+        "closeStdin"
+      ],
+      "title": "CloseStdinv2::CommandExecWriteParams"
+    }
+  ],
+  "description": "Supply `deltaBase64` (at most 4 MiB decoded), set `closeStdin` to true, or do both for pipe stdin.",
   "properties": {
     "closeStdin": {
       "description": "Close pipe stdin after queued bytes. PTYs reject requests with this flag before accepting any bytes from the same request, even when `deltaBase64` is set. No terminal-control bytes are synthesized.",
       "type": "boolean"
     },
     "deltaBase64": {
+      "anyOf": [
+        {
+          "maxLength": 5592404
+        },
+        {
+          "pattern": "==$"
+        }
+      ],
       "description": "Optional stdin bytes encoded as standard padded base64.",
+      "maxLength": 5592408,
       "not": {
         "pattern": "[^A-Za-z0-9+/=]",
         "type": "string"

@@ -5,13 +5,15 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
 
 /**
  * Start filesystem watch notifications for an absolute path.
+ * Nonrecursive watch. Limits: 128 watches per connection, 1,024 per server.
  */
 export type FsWatchParams = {
 /**
- * Connection-scoped watch identifier used for `fs/unwatch` and `fs/changed`.
+ * Connection-scoped identifier for `fs/unwatch` and `fs/changed`, at most 1,024 UTF-8 bytes.
  */
 watchId: string,
 /**
  * Absolute file or directory path to watch. Accepts a native path or a `file:` URI.
+ * The decoded native path is limited to 128 KiB.
  */
 path: AbsolutePathBuf, };

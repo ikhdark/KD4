@@ -6,4 +6,4 @@ export type ThreadQueueDeleteParams = { threadId: string, queuedSubmissionId: st
 /**
  * When present, require this snapshot revision before making a new change.
  */
-expectedRevision?: number, };
+expectedRevision?: number | null, };

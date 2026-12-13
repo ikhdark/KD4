@@ -56,7 +56,10 @@ pub(super) async fn maybe_record_workflow_checkpoint(
     // Authored replacements are eligible only for references they actually
     // carry. The compiled policy's host-side reference source is selected by
     // the same snapshot owner that provides the stripped request text.
-    if !base_policy.contains("<!-- policy:") {
+    if !base_policy.contains("<!-- policy:")
+        || (!uses_embedded_policy
+            && !crate::context::WorkflowCheckpoint::has_authored_references(base_policy))
+    {
         return Ok(());
     }
     let workflow_checkpoint = {

@@ -11,7 +11,7 @@ export type PermissionsRequestApprovalParams = { threadId: string, turnId: strin
  */
 startedAtMs: number,
 /**
- * Local working directory for this permission request.
+ * Absolute local working directory for this permission request.
  */
 cwd: AbsolutePathBuf,
 /**

@@ -14,7 +14,7 @@
           "$ref": "#/definitions/AbsolutePathBuf"
         }
       ],
-      "description": "Canonicalized path associated with the watch. Non-Unicode paths use `file:` URIs."
+      "description": "Path matched at registration, not necessarily canonicalized. Non-Unicode paths use `file:` URIs."
     }
   },
   "required": [

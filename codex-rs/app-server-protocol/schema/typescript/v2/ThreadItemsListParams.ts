@@ -7,7 +7,8 @@ export type ThreadItemsListParams = { threadId: string,
 /**
  * Optional turn id to filter by. When omitted, returns a flat list across
  * the thread without turn IDs. To group by turn, use `thread/turns/list` or
- * query a known turn and retain its ID with the results.
+ * query a known turn and retain its ID with the results. An unknown turn
+ * can return an empty live page or a stored-history lookup error.
  */
 turnId?: string | null,
 /**

@@ -3188,7 +3188,7 @@ fn account_for_removed_steps(
             }
             if !previous_by_id.contains_key(id.as_str()) && lineage.orphan(id, mapped).is_none() {
                 return Err(format!(
-                    "step {} continues unknown step or unresolved orphan ID {id}; use step_ids or lineage from the previous result. No changes were made.",
+                    "step {} continues unknown step or unresolved orphan ID {id}; use returned step_ids or unresolved orphan IDs from retained plan obligations. No changes were made.",
                     quoted_step(&item.step)
                 ));
             }

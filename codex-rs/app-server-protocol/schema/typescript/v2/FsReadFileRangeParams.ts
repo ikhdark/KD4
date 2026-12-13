@@ -12,7 +12,8 @@ export type FsReadFileRangeParams = {
  */
 path: AbsolutePathBuf,
 /**
- * Zero-based starting byte offset.
+ * Zero-based byte offset. At EOF the result is empty. Offsets beyond EOF
+ * and ranges where `start + len` would overflow u64 are rejected.
  */
 start: number,
 /**
@@ -23,4 +24,4 @@ len: number,
  * Refuse a weak metadata revision different from a preceding range response.
  * Matching revisions do not bind the ranges to one content version.
  */
-expectedRevision?: string, };
+expectedRevision?: string | null, };

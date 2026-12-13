@@ -814,7 +814,7 @@ pub(super) async fn thread_confined_artifact_error(
                 audit["recovery"]["arguments"]["source_thread_id"].as_str()
         {
             return format!(
-                "artifact handle {artifact_id} was found in another thread ({owner_thread_id}, a descendant agent of this thread), not this one; this ownership hint does not authenticate its bytes or retention. This tool reads only artifacts retained by the calling thread. To read it, call read_tool_output with source_thread_id \"{owner_thread_id}\" and artifact_id \"{artifact_id}\"; that call re-verifies the descendant lineage. Output already in context remains usable. Do not replay its producer."
+                "artifact handle {artifact_id} was found in another thread ({owner_thread_id}, a descendant agent of this thread), not this one; this ownership hint does not authenticate its bytes or retention. Cross-thread access requires verified descendant ownership. To read it, call read_tool_output with source_thread_id \"{owner_thread_id}\" and artifact_id \"{artifact_id}\"; that call re-verifies the descendant lineage. Output already in context remains usable. Do not replay its producer."
             );
         }
         break;

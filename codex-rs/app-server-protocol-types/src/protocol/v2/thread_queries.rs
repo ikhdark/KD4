@@ -30,7 +30,8 @@ pub struct ThreadListParams {
     #[ts(optional = nullable)]
     pub sort_direction: Option<SortDirection>,
     /// Optional source filter; when set, only sessions from these source kinds
-    /// are returned. When omitted or empty, defaults to interactive sources.
+    /// are returned. An empty list selects interactive sources. Omission or null
+    /// selects all sources for parent or ancestor queries, interactive sources otherwise.
     #[ts(optional = nullable)]
     pub source_kinds: Option<Vec<ThreadSourceKind>>,
     /// Optional archived filter; when set to true, only archived threads are returned.
@@ -91,9 +92,10 @@ pub struct ThreadSearchParams {
     /// If false or null, only non-archived threads are returned.
     #[ts(optional = nullable)]
     pub archived: Option<bool>,
-    /// Required query for persisted user and assistant message text. Unlike
+    /// Nonblank query for persisted user and assistant message text. Unlike
     /// `thread/list.searchTerm`, results include a matching excerpt from the
     /// conversation. Tool calls, command output, and diagnostics do not produce results.
+    #[schemars(schema_with = "codex_protocol::validation::nonblank_text_schema")]
     pub search_term: String,
 }
 
@@ -206,7 +208,7 @@ pub struct ThreadLoadedListResponse {
 #[ts(export_to = "v2/")]
 pub struct ThreadReadParams {
     pub thread_id: String,
-    /// When true, include turns and their items from rollout history.
+    /// When true, include turns and their items from rollout history. Defaults to false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_turns: bool,
 }
@@ -295,7 +297,8 @@ pub struct ThreadItemsListParams {
     pub thread_id: String,
     /// Optional turn id to filter by. When omitted, returns a flat list across
     /// the thread without turn IDs. To group by turn, use `thread/turns/list` or
-    /// query a known turn and retain its ID with the results.
+    /// query a known turn and retain its ID with the results. An unknown turn
+    /// can return an empty live page or a stored-history lookup error.
     #[ts(optional = nullable)]
     pub turn_id: Option<String>,
     /// Opaque cursor to pass to the next call to continue after the last item.

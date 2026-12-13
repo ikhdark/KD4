@@ -57,15 +57,14 @@ pub enum ConfigLayerSource {
         name: String,
     },
 
-    /// User config layer from $CODEX_HOME/config.toml. This layer is special
+    /// Active user config layer (by default, $CODEX_HOME/config.toml). This layer is special
     /// in that it is expected to be:
     /// - writable by the user
     /// - generally outside the workspace directory
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
     User {
-        /// This is the path to the user's config.toml file, though it is not
-        /// guaranteed to exist.
+        /// Active user configuration path, which may not exist yet.
         file: AbsolutePathBuf,
 
         /// Name of the selected profile config layered on top of the base
@@ -319,7 +318,7 @@ pub struct OverriddenMetadata {
 pub struct ConfigWriteResponse {
     pub status: WriteStatus,
     pub version: String,
-    /// Canonical path to the config file that was written.
+    /// Absolute user config path. May retain an equivalent path supplied by the caller.
     pub file_path: AbsolutePathBuf,
     pub overridden_metadata: Option<OverriddenMetadata>,
 }
@@ -347,11 +346,12 @@ pub struct ConfigReadParams {
     /// project layers between `cwd` and the project/repo root).
     #[ts(optional = nullable)]
     pub cwd: Option<String>,
-    /// Explain selected dotted key paths instead of returning config values and layers.
+    /// Explain 1–16 dotted key paths instead of returning config values and layers.
     /// Only allowlisted scalar settings can expose raw values; environment values
     /// and layer filenames are not returned.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[schemars(length(min = 1, max = 16))]
+    #[ts(optional = nullable)]
     pub explain_paths: Option<Vec<String>>,
 }
 
@@ -379,7 +379,9 @@ pub struct ConfigReadResponse {
 pub struct ConfigRequirements {
     #[experimental(nested)]
     pub allowed_approval_policies: Option<Vec<AskForApproval>>,
+    /// Legacy requirements field. KD4 rejects requirements that mandate sandbox modes.
     pub allowed_sandbox_modes: Option<Vec<SandboxMode>>,
+    /// Legacy field. KD4 rejects Windows sandbox implementation requirements.
     pub allowed_windows_sandbox_implementations: Option<Vec<WindowsSandboxSetupMode>>,
     pub allowed_permission_profiles: Option<BTreeMap<String, bool>>,
     pub default_permissions: Option<String>,
@@ -574,7 +576,8 @@ pub struct ConfigValueWriteParams {
     pub key_path: String,
     pub value: JsonValue,
     pub merge_strategy: MergeStrategy,
-    /// Path to the config file to write; defaults to the user's `config.toml` when omitted.
+    /// Absolute path to the configured user file. Omit or pass null for the default.
+    /// Other config layers are read-only.
     #[ts(optional = nullable)]
     pub file_path: Option<String>,
     #[ts(optional = nullable)]
@@ -586,7 +589,8 @@ pub struct ConfigValueWriteParams {
 #[ts(export_to = "v2/")]
 pub struct ConfigBatchWriteParams {
     pub edits: Vec<ConfigEdit>,
-    /// Path to the config file to write; defaults to the user's `config.toml` when omitted.
+    /// Absolute path to the configured user file. Omit or pass null for the default.
+    /// Other config layers are read-only.
     #[ts(optional = nullable)]
     pub file_path: Option<String>,
     #[ts(optional = nullable)]

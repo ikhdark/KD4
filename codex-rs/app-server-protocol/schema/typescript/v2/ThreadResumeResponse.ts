@@ -22,7 +22,7 @@ instructionSources: Array<LegacyAppPathString>, approvalPolicy: AskForApproval,
  */
 approvalsReviewer: ApprovalsReviewer, sandbox?: LegacySandboxPolicy,
 /**
- * Exact permission profile enforced for this thread.
+ * Effective permission profile. KD4 rejects profiles requiring sandbox isolation.
  */
 permissionProfile: PermissionProfile<AbsolutePathBuf>,
 /**

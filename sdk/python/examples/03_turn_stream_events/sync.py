@@ -10,6 +10,7 @@ from _bootstrap import ensure_local_sdk_src, runtime_config
 ensure_local_sdk_src()
 
 from openai_codex import Codex
+from openai_codex._run import _TurnResultCollector
 
 with Codex(config=runtime_config()) as codex:
     thread = codex.thread_start(model="gpt-5.4", config={"model_reasoning_effort": "high"})
@@ -18,11 +19,11 @@ with Codex(config=runtime_config()) as codex:
     event_count = 0
     saw_started = False
     saw_delta = False
-    completed_status = None
-    completed_texts = []
+    collector = _TurnResultCollector(turn.id, turn.thread_id)
 
     for event in turn.stream():
         event_count += 1
+        collector.observe(event)
         if event.method == "turn/started":
             saw_started = True
             print("stream.started")
@@ -31,26 +32,20 @@ with Codex(config=runtime_config()) as codex:
             delta = event.payload.delta
             if delta:
                 if not saw_delta:
-                    print("assistant> ", end="", flush=True)
+                    print("progress> ", end="", flush=True)
                 print(delta, end="", flush=True)
                 saw_delta = True
             continue
-        if event.method == "item/completed":
-            root = event.payload.item.root
-            if root.type == "agentMessage":
-                completed_texts.append(root.text)
-            continue
-        if event.method == "turn/completed":
-            completed_status = event.payload.turn.status.value
 
-    if completed_status is None:
-        raise RuntimeError("stream ended without turn/completed")
     if saw_delta:
         print()
-    else:
-        final_text = "".join(completed_texts).strip()
-        print("assistant>", final_text)
+    # Reuse the local SDK's terminal selection without consuming the stream twice.
+    result = collector.finish()
+    if result.surfaced_result is not None:
+        print("result>", result.surfaced_result.value)
+    elif result.final_response is not None:
+        print("assistant>", result.final_response)
 
     print("stream.started.seen:", saw_started)
-    print("stream.completed:", completed_status)
+    print("stream.completed:", result.status.value)
     print("events.count:", event_count)

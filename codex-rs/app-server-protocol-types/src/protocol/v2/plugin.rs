@@ -91,6 +91,7 @@ pub struct HooksListResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct MarketplaceAddParams {
+    #[schemars(schema_with = "codex_protocol::validation::nonblank_text_schema")]
     pub source: String,
     #[ts(optional = nullable)]
     pub ref_name: Option<String>,
@@ -111,6 +112,8 @@ pub struct MarketplaceAddResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct MarketplaceRemoveParams {
+    /// Local marketplace segment. Reserved Windows device names are invalid.
+    #[schemars(regex(pattern = r"^[A-Za-z0-9_-]+$"))]
     pub marketplace_name: String,
 }
 
@@ -303,7 +306,7 @@ fn plugin_target_params_schema(
         "remoteMarketplaceName".to_string(),
         Option::<String>::json_schema(generator),
     );
-    let selector = |name: &str, kind: InstanceType, required: bool| {
+    let selector = |name: &str, kind: InstanceType, required: bool| -> schemars::schema::Schema {
         let mut selector = SchemaObject::default();
         let fields = selector.object();
         if required {
@@ -324,7 +327,11 @@ fn plugin_target_params_schema(
     let rules = schema.subschemas();
     rules.if_schema = Some(Box::new(selector("marketplacePath", InstanceType::String, true)));
     rules.then_schema = Some(Box::new(selector("remoteMarketplaceName", InstanceType::Null, false)));
-    rules.else_schema = Some(Box::new(selector("remoteMarketplaceName", InstanceType::String, true)));
+    let mut remote = selector("remoteMarketplaceName", InstanceType::String, true).into_object();
+    let mut id = String::json_schema(generator).into_object();
+    id.string().pattern = Some(r"^[A-Za-z0-9_~-]+$".to_owned());
+    remote.object().properties.insert("pluginName".into(), id.into());
+    rules.else_schema = Some(Box::new(remote.into()));
     schema.into()
 }
 
@@ -332,9 +339,10 @@ fn plugin_target_params_schema(
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginSkillReadParams {
+    /// Use a remote marketplace name returned by the catalog.
     #[schemars(length(min = 1))]
     pub remote_marketplace_name: String,
-    #[schemars(length(min = 1))]
+    #[schemars(length(min = 1), regex(pattern = r"^[A-Za-z0-9_~-]+$"))]
     pub remote_plugin_id: String,
     #[schemars(length(min = 1))]
     pub skill_name: String,
@@ -355,15 +363,18 @@ pub struct PluginShareSaveParams {
     pub plugin_path: AbsolutePathBuf,
     /// Omit or pass null to create a share; supply the remote ID to republish its contents.
     #[ts(optional = nullable)]
-    #[schemars(length(min = 1))]
+    #[schemars(length(min = 1), regex(pattern = r"^[A-Za-z0-9_~-]+$"))]
     pub remote_plugin_id: Option<String>,
     /// On creation, omit or pass null to leave visibility to the service default.
     /// On republishing, omit or pass null to leave visibility unchanged; other values are rejected.
     #[ts(optional = nullable)]
+    #[schemars(with = "Option<PluginShareUpdateDiscoverability>")]
+    #[ts(as = "Option<PluginShareUpdateDiscoverability>")]
     pub discoverability: Option<PluginShareDiscoverability>,
     /// On creation, omit or pass null to leave targets unspecified, or pass [] to supply
     /// no explicit targets. UNLISTED still grants workspace link access.
     /// On republishing, omit or pass null to leave targets unchanged; any array is rejected.
+    /// Only user and group targets are accepted, not workspace principals.
     /// Identical entries are collapsed; conflicting roles for one principal are rejected.
     #[ts(optional = nullable)]
     pub share_targets: Option<Vec<PluginShareTarget>>,
@@ -381,10 +392,11 @@ pub struct PluginShareSaveResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginShareUpdateTargetsParams {
-    #[schemars(length(min = 1))]
+    #[schemars(length(min = 1), regex(pattern = r"^[A-Za-z0-9_~-]+$"))]
     pub remote_plugin_id: String,
     /// Supply visibility and targets together; omission does not preserve either value.
     pub discoverability: PluginShareUpdateDiscoverability,
+    /// Only user and group targets are accepted, not workspace principals.
     /// Identical entries are collapsed; conflicting roles for one principal are rejected.
     pub share_targets: Vec<PluginShareTarget>,
 }
@@ -413,7 +425,7 @@ pub struct PluginShareListResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginShareCheckoutParams {
-    #[schemars(length(min = 1))]
+    #[schemars(length(min = 1), regex(pattern = r"^[A-Za-z0-9_~-]+$"))]
     pub remote_plugin_id: String,
 }
 
@@ -434,7 +446,7 @@ pub struct PluginShareCheckoutResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginShareDeleteParams {
-    #[schemars(length(min = 1))]
+    #[schemars(length(min = 1), regex(pattern = r"^[A-Za-z0-9_~-]+$"))]
     pub remote_plugin_id: String,
 }
 
@@ -495,6 +507,7 @@ pub enum PluginSharePrincipalType {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginShareTarget {
+    #[ts(type = "\"user\" | \"group\"")]
     pub principal_type: PluginSharePrincipalType,
     pub principal_id: String,
     pub role: PluginShareTargetRole,
@@ -548,7 +561,8 @@ pub struct SkillMetadata {
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    /// Legacy short_description from SKILL.md. Prefer SKILL.json interface.short_description.
+    /// Legacy SKILL.md short description or a local description override.
+    /// For display, prefer `interface.shortDescription` from agents/openai.yaml.
     pub short_description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -1119,7 +1133,8 @@ pub struct PluginInstallResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginUninstallParams {
-    #[schemars(length(min = 1))]
+    /// Remote ID or local plugin@marketplace key. Local segments cannot be Windows device names.
+    #[schemars(regex(pattern = r"^(?:[A-Za-z0-9_~-]+|[A-Za-z0-9_-]+@[A-Za-z0-9_-]+)$"))]
     pub plugin_id: String,
 }
 

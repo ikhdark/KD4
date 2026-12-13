@@ -10,8 +10,8 @@ export type ResourceContent = {
 /**
  * The URI of this resource.
  */
-uri: string, mimeType?: string, text: string, _meta?: JsonValue, } | {
+uri: string, mimeType?: string, text: string, _meta?: { [key in string]: JsonValue }, } | {
 /**
  * The URI of this resource.
  */
-uri: string, mimeType?: string, blob: string, _meta?: JsonValue, };
+uri: string, mimeType?: string, blob: string, _meta?: { [key in string]: JsonValue }, };

@@ -10,12 +10,12 @@ export type FuzzyFileSearchResponse = { files: Array<FuzzyFileSearchResult>,
  * Matches found among scanned entries, before the result limit is applied.
  * If sent, this count must be at least the number of returned files.
  */
-totalMatchCount: number,
+totalMatchCount?: number,
 /**
  * Number of indexed files and directories, including entries that did not match.
  * If sent, this count must be at least the number of returned files.
  */
-scannedFileCount: number,
+scannedFileCount?: number,
 /**
  * False if scanning was skipped or paths were omitted due to limits, cancellation, or errors.
  */

@@ -88,7 +88,8 @@ pub struct ExperimentalFeatureListResponse {
 pub struct ExperimentalFeatureEnablementSetParams {
     /// Process-wide runtime feature enablement keyed by canonical feature name.
     ///
-    /// Only named features are updated. Omitted features are left unchanged.
+    /// Only `auth_elicitation` is currently supported. Other keys are ignored.
+    /// Omitted features are left unchanged.
     /// Send an empty map for a no-op.
     pub enablement: BTreeMap<String, bool>,
 }

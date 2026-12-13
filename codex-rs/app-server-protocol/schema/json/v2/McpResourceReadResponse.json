@@ -5,7 +5,13 @@
       "anyOf": [
         {
           "properties": {
-            "_meta": true,
+            "_meta": {
+              "additionalProperties": true,
+              "type": [
+                "object",
+                "null"
+              ]
+            },
             "mimeType": {
               "type": [
                 "string",
@@ -28,7 +34,13 @@
         },
         {
           "properties": {
-            "_meta": true,
+            "_meta": {
+              "additionalProperties": true,
+              "type": [
+                "object",
+                "null"
+              ]
+            },
             "blob": {
               "type": "string"
             },

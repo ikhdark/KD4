@@ -2165,7 +2165,7 @@ fn get_agent_task_spec() -> ToolSpec {
                 (
                     "assignment_id",
                     JsonSchema::string(Some(
-                        "UUIDv7 assignment identifier from spawn_agent; use your own ID for evaluation handoffs.".to_string(),
+                        "UUIDv7 assignment identifier from agent_control/spawn; use your own ID for evaluation handoffs.".to_string(),
                     )),
                 ),
                 (
@@ -2586,7 +2586,7 @@ fn function_spec(name: &str, description: &str, parameters: JsonSchema) -> ToolS
 
 fn assignment_id_schema() -> JsonSchema {
     JsonSchema::string(Some(
-        "UUIDv7 assignment identifier returned by spawn_agent.".to_string(),
+        "UUIDv7 assignment identifier returned by agent_control/spawn.".to_string(),
     ))
 }
 

@@ -2,6 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
     "cancellationToken": {
+      "description": "Cancels the previous request with this value on the same connection.",
       "type": [
         "string",
         "null"

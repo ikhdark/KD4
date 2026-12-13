@@ -147,7 +147,7 @@
       "description": "Optional sort key; defaults to created_at."
     },
     "sourceKinds": {
-      "description": "Optional source filter; when set, only sessions from these source kinds are returned. When omitted or empty, defaults to interactive sources.",
+      "description": "Optional source filter; when set, only sessions from these source kinds are returned. An empty list selects interactive sources. Omission or null selects all sources for parent or ancestor queries, interactive sources otherwise.",
       "items": {
         "$ref": "#/definitions/ThreadSourceKind"
       },

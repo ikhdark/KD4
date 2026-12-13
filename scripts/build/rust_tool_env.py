@@ -80,6 +80,16 @@ def direct_compiler_env(env: Mapping[str, str]) -> dict[str, str]:
     return updates
 
 
+def installed_kd4_cargo(env: Mapping[str, str]) -> Path | None:
+    """Match the publisher's Get-CodexRustCargoPath without bypassing Rustup."""
+    program_files = env.get("ProgramW6432") or env.get("ProgramFiles")
+    if program_files and Path(program_files).is_absolute():
+        dispatcher = Path(program_files) / "KD4 Cargo" / "cargo.exe"
+        if dispatcher.is_file():
+            return dispatcher
+    return None
+
+
 def local_rust_env(
     env: Mapping[str, str],
     *,

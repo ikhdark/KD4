@@ -201,7 +201,7 @@ impl std::io::Write for Sha256Writer {
 fn preserve_local_turn_request_digest(request: &mut Value) {
     // Before selection was removed, omitting it serialized as null in the
     // durable input receipt fingerprint. Retain those receipts across upgrades.
-    // This is hash-format padding only; the RPC rejects the old field.
+    // This is hash-format padding only; the decoded request has no such field.
     if let Value::Object(request) = request {
         request.insert("environments".to_string(), Value::Null);
     }
@@ -2221,7 +2221,7 @@ impl TurnRequestProcessor {
 const MAX_CONCURRENT_BUG_CLASSIFIERS: usize = 4;
 const BUG_CLASSIFIER_SCHEMA_VERSION: &str = "bug-classification-v2";
 const BUG_CLASSIFIER_PROMPT_VERSION: &str = "bug-classifier-prompt-v3";
-const BUG_CLASSIFIER_INSTRUCTIONS: &str = "Classify the supplied bug report. Return only the requested JSON object. The summary may be abstractive. For every other populated field, copy the fact exactly as a quote from the report. If the quote occurs once, set occurrence to null. If it occurs more than once, specify the 1-based occurrence from left to right, including overlapping occurrences. For severity, quote only a stated critical, high, medium, or low label in its original case, or use null if no supported severity is stated. Do not infer facts that are not stated in the report.";
+const BUG_CLASSIFIER_INSTRUCTIONS: &str = "Classify the supplied bug report. Return only the requested JSON object. The summary may be abstractive. For every other populated field, copy the fact exactly as a quote from the report. For a unique quote prefer null for occurrence (1 also identifies the first match). If it occurs more than once, specify the 1-based occurrence from left to right, including overlapping occurrences. For severity quote only a whole critical, high, medium or low label in original case, alone on a line, after severity:, severity=, severity is or severity level:, or immediately before the word severity. Otherwise use null. Do not infer facts that are not stated in the report.";
 
 struct BugDispatch {
     store: tokio::sync::OnceCell<BugStore>,

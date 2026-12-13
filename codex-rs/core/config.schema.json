@@ -44,7 +44,7 @@
       "type": "object"
     },
     "AltScreenMode": {
-      "description": "Controls whether the TUI uses the terminal's alternate screen buffer.\n\n- `auto` (default): Use alternate screen mode. - `always`: Always use alternate screen mode. - `never`: Never use alternate screen mode. Runs in inline mode, preserving scrollback.\n\nThe CLI flag `--no-alt-screen` can override this setting at runtime.",
+      "description": "Controls whether the TUI uses the terminal's alternate screen buffer.\n\n- `auto` (default): Use alternate screen mode. - `always`: Always use alternate screen mode. - `never`: Never use alternate screen mode. Runs in inline mode, preserving scrollback.\n\nThis compatibility preference has no KD4 CLI override.",
       "oneOf": [
         {
           "description": "Use alternate screen mode.",
@@ -204,14 +204,14 @@
       "description": "Determines the conditions under which the user is consulted to approve running the command proposed by Codex.",
       "oneOf": [
         {
-          "description": "Under this policy, only \"known safe\" commands—as determined by `is_safe_command()`—that **only read files** are auto‑approved. Everything else will ask the user to approve.",
+          "description": "Apply explicit command rules and require approval for unmatched commands unless recognized as safe. Additional checks may still require approval.",
           "enum": [
             "untrusted"
           ],
           "type": "string"
         },
         {
-          "description": "The model decides when to ask the user for approval.",
+          "description": "The runtime evaluates command rules and risk to determine when approval is required.",
           "enum": [
             "on-request"
           ],
@@ -219,7 +219,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Fine-grained controls for individual approval flows.\n\nWhen a field is `true`, commands in that category are allowed. When it is `false`, those requests are automatically rejected instead of shown to the user.",
+          "description": "Fine-grained controls for individual approval flows.\n\nA true field permits approval prompts in that category; it does not grant approval. False rejects those requests without prompting.",
           "properties": {
             "granular": {
               "$ref": "#/definitions/GranularApprovalConfig"
@@ -345,7 +345,7 @@
       },
       "properties": {
         "glob_scan_max_depth": {
-          "description": "Optional maximum depth for expanding unreadable glob patterns on platforms that snapshot glob matches before sandbox startup.",
+          "description": "Compatibility setting for glob expansion depth. KD4 does not snapshot glob matches into a sandbox before launch.",
           "format": "uint",
           "maximum": 9223372036854775807,
           "minimum": 1.0,
@@ -376,7 +376,7 @@
         },
         "request_permissions": {
           "default": false,
-          "description": "Whether to allow prompts triggered by the `request_permissions` tool.",
+          "description": "Whether to allow legacy permission request prompts. This does not register a tool.",
           "type": "boolean"
         },
         "rules": {
@@ -384,7 +384,7 @@
           "type": "boolean"
         },
         "sandbox_approval": {
-          "description": "Whether to allow shell command approval requests, including inline `with_additional_permissions` and `require_escalated` requests.",
+          "description": "Whether to allow ordinary command and patch approval prompts. This compatibility key does not enable a sandbox.",
           "type": "boolean"
         },
         "skill_approval": {
@@ -402,10 +402,10 @@
     },
     "History": {
       "additionalProperties": false,
-      "description": "Settings that govern if and what will be written to `~/.codex/history.jsonl`.",
+      "description": "Compatibility settings for legacy command history. KD4 session rollouts are recorded separately.",
       "properties": {
         "max_bytes": {
-          "description": "If set, the maximum size of the history file in bytes. The oldest entries are dropped once the file exceeds this limit.",
+          "description": "Legacy command history byte limit, not a rollout limit.",
           "format": "uint",
           "maximum": 9223372036854775807,
           "minimum": 0.0,
@@ -418,7 +418,7 @@
             }
           ],
           "default": "save-all",
-          "description": "Controls history persistence: `save-all` writes entries to disk; `none` disables history writes."
+          "description": "Legacy history persistence preference; does not control session rollouts."
         }
       },
       "type": "object"
@@ -426,14 +426,14 @@
     "HistoryPersistence": {
       "oneOf": [
         {
-          "description": "Save all history entries to disk.",
+          "description": "Legacy save-all preference.",
           "enum": [
             "save-all"
           ],
           "type": "string"
         },
         {
-          "description": "Do not write history to disk.",
+          "description": "Legacy no-history preference.",
           "enum": [
             "none"
           ],
@@ -851,7 +851,7 @@
       "additionalProperties": false,
       "properties": {
         "enabled": {
-          "description": "Allow network access inside the platform sandbox.",
+          "description": "Network access requested by this profile. KD4 cannot enforce network isolation.",
           "type": "boolean"
         }
       },
@@ -1488,7 +1488,7 @@
       "type": "object"
     },
     "TrustLevel": {
-      "description": "Represents the trust level for a project directory. This determines the approval policy and sandbox mode applied.",
+      "description": "Represents the trust level for a project directory. Project trust influences approval defaults; it does not enable sandbox isolation.",
       "enum": [
         "trusted",
         "untrusted"
@@ -2841,7 +2841,7 @@
       "description": "Settings for app-specific controls."
     },
     "background_terminal_max_timeout": {
-      "description": "Maximum poll window for background terminal output (`write_stdin`), in milliseconds. Default: `300000` (5 minutes).",
+      "description": "Maximum poll window for background terminal output (`manage_process/interact`), in milliseconds. Default: `300000` (5 minutes).",
       "format": "uint64",
       "maximum": 9223372036854775807,
       "minimum": 0.0,
@@ -2852,7 +2852,7 @@
       "type": "string"
     },
     "check_for_update_on_startup": {
-      "description": "When `true`, checks for Codex updates on startup and surfaces update prompts. Set to `false` only if your Codex updates are centrally managed. Defaults to `true`.",
+      "description": "Startup update preference retained for compatibility (default `true`). KD4 CLI does not check at startup; doctor probes independently.",
       "type": "boolean"
     },
     "config_version": {
@@ -2976,7 +2976,7 @@
       "default": {
         "persistence": "save-all"
       },
-      "description": "Settings that govern if and what will be written to `~/.codex/history.jsonl`."
+      "description": "Compatibility settings for legacy command history. KD4 session rollouts are recorded separately."
     },
     "hooks": {
       "allOf": [
@@ -3155,7 +3155,7 @@
           "$ref": "#/definitions/SkillsConfig"
         }
       ],
-      "description": "User-level skill config entries keyed by SKILL.md path."
+      "description": "User-level skill configuration selected by skill name or local SKILL.md path."
     },
     "sqlite_home": {
       "allOf": [
@@ -3214,7 +3214,7 @@
           "$ref": "#/definitions/WindowsToml"
         }
       ],
-      "description": "Windows-specific configuration."
+      "description": "Empty Windows compatibility table; does not configure permissions."
     }
   },
   "title": "ConfigToml",

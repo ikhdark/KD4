@@ -2,8 +2,10 @@
 # Check analyzer freshness with KDA_ANALYZER_CHECKOUT_ROOT set to the KDA
 # checkout, then: cargo kda op --root . --json '{"op":"status"}'
 # Discover operations/schema with catalog; do not invent contracts or tool IDs.
-# Diagnose: cargo kda op --root . --json '{"op":"gate","execute_workspace":true}'
-# Review: cargo kda op --root . --json '{"op":"review","base":"HEAD"}'
+# Diagnose: cargo kda op --root . --json '{"op":"gate"}'
+# Only when workspace execution is authorized:
+#   cargo kda op --root . --json '{"op":"gate","execute_workspace":true}'
+#   cargo kda op --root . --json '{"op":"review","base":"HEAD"}'
 # Follow returned next_calls and artifact IDs for retained evidence, witnesses,
 # consumers, unknown boundaries, and authorized evidence plans before making repairs.
 # Apply only reviewed, revision-matching edits. Verify the observable behavior

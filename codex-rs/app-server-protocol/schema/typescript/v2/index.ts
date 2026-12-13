@@ -394,6 +394,8 @@ export type { SkillsListResponse } from "./SkillsListResponse";
 export type { SortDirection } from "./SortDirection";
 export type { SpendControlLimitSnapshot } from "./SpendControlLimitSnapshot";
 export type { SubAgentActivityKind } from "./SubAgentActivityKind";
+export type { SubmittedTextElement } from "./SubmittedTextElement";
+export type { SubmittedUserInput } from "./SubmittedUserInput";
 export type { SurfacedToolResult } from "./SurfacedToolResult";
 export type { TerminalInteractionNotification } from "./TerminalInteractionNotification";
 export type { TextElement } from "./TextElement";

@@ -13,6 +13,7 @@
       "items": {
         "$ref": "#/definitions/AbsolutePathBuf"
       },
+      "minItems": 1,
       "type": "array"
     },
     "watchId": {

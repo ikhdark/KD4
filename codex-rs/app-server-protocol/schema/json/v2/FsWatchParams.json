@@ -7,7 +7,7 @@
       "type": "string"
     }
   },
-  "description": "Start filesystem watch notifications for an absolute path.",
+  "description": "Start filesystem watch notifications for an absolute path. Nonrecursive watch. Limits: 128 watches per connection, 1,024 per server.",
   "properties": {
     "path": {
       "allOf": [
@@ -15,10 +15,10 @@
           "$ref": "#/definitions/AbsolutePathBuf"
         }
       ],
-      "description": "Absolute file or directory path to watch. Accepts a native path or a `file:` URI."
+      "description": "Absolute file or directory path to watch. Accepts a native path or a `file:` URI. The decoded native path is limited to 128 KiB."
     },
     "watchId": {
-      "description": "Connection-scoped watch identifier used for `fs/unwatch` and `fs/changed`.",
+      "description": "Connection-scoped identifier for `fs/unwatch` and `fs/changed`, at most 1,024 UTF-8 bytes.",
       "type": "string"
     }
   },

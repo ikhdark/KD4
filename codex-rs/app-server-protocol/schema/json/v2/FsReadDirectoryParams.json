@@ -11,9 +11,10 @@
       "description": "Options for one directory page.",
       "properties": {
         "cursor": {
-          "description": "Opaque cursor from the previous page of this exact path on this server.",
+          "description": "Opaque, unpadded base64url cursor from the previous page of this exact path on this server.",
           "maxLength": 6144,
           "minLength": 1,
+          "pattern": "^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])?$",
           "type": [
             "string",
             "null"

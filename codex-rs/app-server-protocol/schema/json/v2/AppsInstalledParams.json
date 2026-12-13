@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "description": "Read the authoritative installed connector runtime snapshot.",
+  "description": "Without authentication or with workspace plugins disabled, returns no apps. Otherwise both reads and refreshes fail: no supported KD4 connector runtime publishes an installed-app snapshot. Use `app/read` for directory metadata.",
   "properties": {
     "forceRefresh": {
       "description": "Request a live refresh before reading. A missing runtime is an error, not an empty set.",

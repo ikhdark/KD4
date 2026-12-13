@@ -326,6 +326,7 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
         ] {
             if let Some(branch) = unique_output_variant(schema, |branch| {
                 branch.pointer(discriminator).and_then(JsonValue::as_bool) == Some(true)
+                    && (section != "status_result" || branch.pointer("/properties/status").is_some())
             }) {
                 let suffix = focused_root_notice(branch, "output_schema", &mut needs_output_root);
                 schemas.push((section, format!("{branch}{suffix}")));

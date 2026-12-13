@@ -58,8 +58,12 @@ pub struct AdditionalContextEntry {
 #[ts(export_to = "v2/")]
 pub struct TurnStartParams {
     pub thread_id: String,
+    /// Retry identity scoped to this thread. While the receipt is retained,
+    /// retrying the same request returns the original turn without starting
+    /// another. Reusing the ID with different contents is rejected.
     #[ts(optional = nullable)]
     pub client_user_message_id: Option<String>,
+    #[ts(as = "Vec<SubmittedUserInput>")]
     pub input: Vec<UserInput>,
     /// Optional metadata to enrich Codex's ResponsesAPI turn metadata.
     ///
@@ -169,6 +173,9 @@ pub struct TurnSteerParams {
     /// without an identity are not deduplicated.
     #[ts(optional = nullable)]
     pub client_user_message_id: Option<String>,
+    /// New steering requires nonempty input.
+    #[schemars(length(min = 1))]
+    #[ts(as = "Vec<SubmittedUserInput>")]
     pub input: Vec<UserInput>,
     /// Optional metadata to enrich Codex's ResponsesAPI turn metadata.
     ///
@@ -182,9 +189,10 @@ pub struct TurnSteerParams {
     /// Optional client-provided context fragments keyed by an opaque source identifier.
     #[ts(optional = nullable)]
     pub additional_context: Option<IndexMap<String, AdditionalContextEntry>>,
-    /// Required turn ID. New steering requires this to match the active turn.
+    /// Nonempty turn ID. New steering requires this to match the active turn.
     /// A retry with a retained acceptance receipt can return that turn's ID
     /// even if it is no longer active.
+    #[schemars(length(min = 1))]
     pub expected_turn_id: String,
 }
 
@@ -366,6 +374,30 @@ pub enum UserInput {
         name: String,
         path: String,
     },
+}
+
+// Requests accept omitted spans and placeholders. Keep the fully materialized
+// UserInput and TextElement types for returned messages and queue snapshots.
+#[derive(TS)]
+#[ts(export_to = "v2/", tag = "type", rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(super) enum SubmittedUserInput {
+    Text {
+        text: String,
+        #[ts(optional)]
+        text_elements: Option<Vec<SubmittedTextElement>>,
+    },
+    #[ts(untagged)]
+    Canonical(UserInput),
+}
+
+#[derive(TS)]
+#[ts(export_to = "v2/", rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(super) struct SubmittedTextElement {
+    byte_range: ByteRange,
+    #[ts(optional = nullable)]
+    placeholder: Option<String>,
 }
 
 impl UserInput {

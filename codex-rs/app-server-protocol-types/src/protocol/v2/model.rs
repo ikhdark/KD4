@@ -40,7 +40,8 @@ pub struct ModelProviderCapabilitiesReadResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ModelListParams {
-    /// Opaque pagination cursor returned by a previous call.
+    /// Opaque pagination cursor from this server and catalog. If the catalog
+    /// or `includeHidden` changes, restart without a cursor.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
     /// Page size. Omitted or null means 100, zero means one, and larger values

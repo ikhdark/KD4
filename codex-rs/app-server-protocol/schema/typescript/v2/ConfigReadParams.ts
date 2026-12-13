@@ -10,8 +10,8 @@ export type ConfigReadParams = { includeLayers?: boolean,
  */
 cwd?: string | null,
 /**
- * Explain selected dotted key paths instead of returning config values and layers.
+ * Explain 1–16 dotted key paths instead of returning config values and layers.
  * Only allowlisted scalar settings can expose raw values; environment values
  * and layer filenames are not returned.
  */
-explainPaths?: Array<string>, };
+explainPaths?: Array<string> | null, } & { explainPaths?: [string, ...string[]] | null };

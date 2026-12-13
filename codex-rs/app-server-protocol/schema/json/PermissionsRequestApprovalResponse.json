@@ -360,7 +360,8 @@
           "$ref": "#/definitions/PermissionGrantScope"
         }
       ],
-      "default": "turn"
+      "default": "turn",
+      "description": "Omission grants permissions for this turn only."
     }
   },
   "required": [

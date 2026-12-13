@@ -211,6 +211,8 @@ fn generate_ts_files(out_dir: &Path, options: GenerateTsOptions) -> Result<()> {
         filter_experimental_ts(out_dir)?;
     }
 
+    typescript::apply_wire_constraints(&v2_out_dir, options.experimental_api)?;
+
     if options.generate_indices {
         generate_index_ts(out_dir, Some(&v2_out_dir))?;
         generate_index_ts(&v2_out_dir, None)?;

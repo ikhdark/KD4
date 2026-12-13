@@ -301,7 +301,8 @@ pub enum ResourceContent {
         mime_type: Option<String>,
         text: String,
         #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[ts(optional, as = "Option<McpMetadata>")]
+        #[schemars(with = "Option<McpMetadata>")]
         meta: Option<serde_json::Value>,
     },
     #[serde(rename_all = "camelCase")]
@@ -314,7 +315,8 @@ pub enum ResourceContent {
         mime_type: Option<String>,
         blob: String,
         #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[ts(optional, as = "Option<McpMetadata>")]
+        #[schemars(with = "Option<McpMetadata>")]
         meta: Option<serde_json::Value>,
     },
 }

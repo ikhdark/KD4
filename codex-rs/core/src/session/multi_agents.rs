@@ -40,7 +40,7 @@ pub(crate) fn full_usage_hint_text(
 
 fn render_usage_hint(text: &str, config: &MultiAgentV2Config) -> String {
     let slots = config.max_concurrent_threads_per_session;
-    format!("{text}\nThis session has {slots} total concurrency slots, including one occupied by the root.")
+    format!("{text}\nThe configured limit is {slots} concurrent executions including the root, not a count of free slots or a workload budget.")
 }
 
 fn configured_usage_hint_text_for_source<'a>(

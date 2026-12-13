@@ -448,13 +448,14 @@ impl CoreToolRuntime for NativeToolGroup {
         payload: &ToolPayload,
     ) -> Result<Option<NativeOperationRoute>, FunctionCallError> {
         let ToolPayload::Function { arguments } = payload else {
-            return Err(FunctionCallError::RespondToModel(
-                "native tool groups require JSON function arguments".into(),
+            return Err(super::argument_refusal(
+                "native tool groups require JSON function arguments".into(), "group_arguments",
             ));
         };
-        let args: Arguments = parse_arguments(arguments)?;
+        let args: Arguments = parse_arguments(arguments)
+            .map_err(super::before_launch(|message| super::argument_refusal(message, "group_arguments")))?;
         let (name, runtime) = self.operations.get(&args.operation).ok_or_else(|| {
-            FunctionCallError::RespondToModel(format!(
+            super::argument_refusal(format!(
                 "operation {:?} is unavailable for {}; available operations: {}",
                 args.operation,
                 self.name,
@@ -463,7 +464,7 @@ impl CoreToolRuntime for NativeToolGroup {
                     .cloned()
                     .collect::<Vec<_>>()
                     .join(", ")
-            ))
+            ), "group_operation")
         })?;
         Ok(Some(NativeOperationRoute {
             name: name.clone(),

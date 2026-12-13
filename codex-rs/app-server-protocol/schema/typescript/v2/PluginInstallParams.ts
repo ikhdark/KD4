@@ -14,4 +14,4 @@ marketplacePath?: AbsolutePathBuf | null,
 /**
  * Select a remote marketplace by its name.
  */
-remoteMarketplaceName?: string | null, pluginName: string, };
+remoteMarketplaceName?: string | null, pluginName: string, } & ({ marketplacePath: string, remoteMarketplaceName?: null } | { marketplacePath?: null, remoteMarketplaceName: string });

@@ -9,4 +9,4 @@ export type TurnCompletedNotification = { threadId: string,
 /**
  * A terminal snapshot, never a turn with status `inProgress`.
  */
-turn: Turn, timing?: TurnTiming, surfacedResult?: SurfacedToolResult, };
+turn: Turn, timing?: TurnTiming, surfacedResult?: SurfacedToolResult, } & { turn: { status: Exclude<Turn["status"], "inProgress"> } };

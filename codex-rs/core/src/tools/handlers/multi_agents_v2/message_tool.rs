@@ -33,10 +33,7 @@ pub(crate) enum MessageDeliveryMode {
 /// Input for the MultiAgentV2 `send_message` tool.
 pub(crate) struct SendMessageArgs {
     pub(crate) target: Option<String>,
-    /// `spawn_agent` names this same value `task_name` in both its arguments
-    /// and its result, so a caller forwarding that field is reading this API as
-    /// written. Rejecting it failed the whole exec cell, including work the cell
-    /// had already completed, over a spelling.
+    /// Accept task_name forwarded directly from agent_control/spawn.
     pub(crate) task_name: Option<String>,
     pub(crate) targets: Option<Vec<String>>,
     pub(crate) message: String,

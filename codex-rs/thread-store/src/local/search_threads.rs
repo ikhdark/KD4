@@ -287,7 +287,11 @@ async fn search_threads_fresh(
     let search_term = params.search_term.as_str();
     let cursor = position.as_deref().map(parse_bound_cursor).transpose()?;
     let runtime = require_thread_index(store).await?;
-    let rg_command = InstallContext::current().rg_command();
+    let (rg_command, rg_lease) = InstallContext::current()
+        .rg_command_for_launch()
+        .map_err(|err| ThreadStoreError::Internal {
+            message: format!("failed to verify bundled ripgrep: {err}"),
+        })?;
     let query = RolloutSearchQuery::new(search_term).map_err(|err| ThreadStoreError::Internal {
         message: format!("failed to prepare rollout search: {err}"),
     })?;
@@ -302,6 +306,7 @@ async fn search_threads_fresh(
         .map_err(|err| ThreadStoreError::Internal {
             message: format!("failed to search rollout contents: {err}"),
         })?;
+    drop(rg_lease);
     SearchObservation::advance(observation, Some(1));
     if let Some(observation) = observation.as_mut() {
         observation.matched_rollouts = matching_rollouts.len() as u64;

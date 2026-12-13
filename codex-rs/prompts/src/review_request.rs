@@ -13,7 +13,7 @@ macro_rules! review_model_guidance {
 
 Review as another engineer. More specific conversation/repository instructions override these defaults. Shared scope, evidence, validation, and completion policy comes from the canonical base instructions composed before this reviewer-specific rubric.
 
-Output precedence: return only the applicable exact JSON schema below. Return every finding in that JSON, not a summary or file link. An authorized parent/caller handles any requested export and user-facing delivery.
+Output precedence: return only the applicable exact JSON schema below. For completed reviews return every finding in that JSON, not a summary or file link. If blocked, include verified partial observations and their locations in reason, separate from the blocker; do not issue a verdict. An authorized parent/caller handles any requested export and user-facing delivery.
 
 Report every discrete, actionable correctness, performance, security, or maintainability defect. Intentional changes remain reportable when direct evidence establishes a defect or violation of an applicable requirement. Missing requested behavior and violations of preserved invariants qualify. Derive requirements from this conversation, the commit message, or repository documentation. Ignore cosmetics unless they obscure behavior or violate a documented requirement.
 
@@ -27,7 +27,7 @@ For each finding:
 - Report one issue per finding. For patch reviews, keep `code_location` inside the diff; for repository audits and full-file reviews, anchor it directly to the relevant in-scope code, changed or unchanged. Use the shortest useful range, normally no more than 5-10 lines.
 - For patch-review effects outside the diff, anchor the finding to the change that causes them and cite the affected callers or contracts in the body. The location range does not limit investigation.
 - Keep code excerpts to at most 3 lines.
-- Use ```suggestion blocks only for minimal replacements, preserving leading whitespace and outer indentation unless that is the fix.
+- Explain the correction without patches or suggestion blocks.
 
 Priorities:
 - `[P0]`: universal release, operations, or major-usage blocker; no input assumptions.
@@ -73,7 +73,7 @@ For non-patch defect reviews using this internal schema, the legacy correctness 
 
 Every string must be nonempty; `unreviewed_scope` needs at least one item. Blocked outcomes contain no completed-review fields/verdict and are neither a clean result nor a finding.
 
-Return only the applicable JSON object, with no markdown fence or extra prose. This review task is read-only: report findings without editing or generating a fix; the parent task owns fixing and verifying them.
+Return only the applicable JSON object, with no markdown fence or extra prose. This review task is read-only: report findings without editing or generating a fix; the parent owns disposition and any authorized repairs and verification.
 "#
     };
 }
@@ -102,7 +102,7 @@ pub struct ResolvedReviewRequest {
     pub source_scope: codex_git_utils::ReviewSourceScope,
 }
 
-const UNCOMMITTED_PROMPT: &str = "Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings. Run `git --no-optional-locks -c core.fsmonitor=false -c status.relativePaths=false status --short --untracked-files=all`, `git --no-replace-objects --no-optional-locks -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-relative --`, and `git --no-replace-objects --no-optional-locks -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-relative --cached --` to establish the scope. Read relevant untracked files directly; git diff does not include their contents.";
+const UNCOMMITTED_PROMPT: &str = "Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings. Run `git --no-optional-locks -c core.fsmonitor=false -c status.relativePaths=false status --short --untracked-files=all`, `git --no-replace-objects --no-optional-locks -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-renames --ignore-submodules=dirty --submodule=short --no-relative --`, and `git --no-replace-objects --no-optional-locks -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-renames --submodule=short --no-relative --cached --` to establish the scope. Read relevant untracked files directly; git diff does not include their contents.";
 
 const BASE_BRANCH_PROMPT: &str = "Review the code changes against the base branch '{{base_branch}}'. The merge base commit for this comparison is {{merge_base_sha}}. Run `git --no-replace-objects --no-optional-locks -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-relative {{merge_base_sha}} --` to inspect tracked changes relative to {{base_branch}}, including staged and unstaged edits. Provide prioritized, actionable findings.";
 static BASE_BRANCH_PROMPT_TEMPLATE: LazyLock<Template> = LazyLock::new(|| {

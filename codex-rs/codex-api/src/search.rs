@@ -30,22 +30,22 @@ pub enum SearchInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, JsonSchema)]
 pub struct SearchCommands {
-    /// Query the internet search engine for a given list of queries.
+    /// Search the internet with up to four queries; four require medium or long response_length.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_query: Option<Vec<SearchQuery>>,
     /// Query the image search engine for a given list of queries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_query: Option<Vec<SearchQuery>>,
-    /// Open pages by reference id or URL.
+    /// Open pages by nonblank reference id or URL.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open: Option<Vec<OpenOperation>>,
-    /// Open links from previously opened pages.
+    /// Open links from previously opened pages using nonblank page references.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub click: Option<Vec<ClickOperation>>,
-    /// Find text patterns in pages.
+    /// Find text patterns in pages using nonblank page references.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub find: Option<Vec<FindOperation>>,
-    /// Take screenshots of PDF pages.
+    /// Take screenshots of PDF pages using nonblank page references.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<Vec<ScreenshotOperation>>,
     /// Look up prices for the given stock symbols.
@@ -60,7 +60,7 @@ pub struct SearchCommands {
     /// Get time for the given UTC offsets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<Vec<TimeOperation>>,
-    /// Set the length of the response to be returned.
+    /// Set response length. Include at least one operation; length alone is not an operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_length: Option<SearchResponseLength>,
 }

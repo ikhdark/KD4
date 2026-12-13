@@ -11,11 +11,11 @@ export type ToolRequestUserInputResponse = { answers: { [key in string]: ToolReq
 /**
  * Legacy interruption flag, also a veto on accepting a modern answer.
  */
-interrupted: boolean,
+interrupted?: boolean,
 /**
  * Absent or null for legacy clients. An interrupted or transport-error
  * disposition is treated as an interruption even if the flag is false.
  * An answered disposition with the flag set is treated as interrupted,
  * not accepted. Timeout, skip and transport failure never imply approval.
  */
-disposition?: RequestUserInputDisposition, };
+disposition?: RequestUserInputDisposition | null, };

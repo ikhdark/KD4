@@ -15,4 +15,4 @@ content?: JsonValue | null,
  * MCP result metadata is an object whose values may be any JSON.
  * The opt-in openai/form extension may return opaque JSON metadata.
  */
-_meta?: JsonValue | null, };
+_meta?: JsonValue | null, } & ({ action: "accept" } | { action: Exclude<McpServerElicitationAction, "accept">, content?: null });

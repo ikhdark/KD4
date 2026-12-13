@@ -20,14 +20,16 @@ use crate::protocol::server_info::ServerRuntimeInfo;
 pub struct InitializeParams {
     pub client_info: ClientInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub capabilities: Option<InitializeCapabilities>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientInfo {
+    /// Must be a valid HTTP header value.
     pub name: String,
+    #[ts(optional = nullable)]
     pub title: Option<String>,
     pub version: String,
 }
@@ -38,9 +40,11 @@ pub struct ClientInfo {
 pub struct InitializeCapabilities {
     /// Opt into receiving experimental API methods and fields.
     #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
     pub experimental_api: bool,
     /// Opt into `attestation/generate` requests for upstream `x-oai-attestation`.
     #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
     pub request_attestation: bool,
     /// Allow downstream MCP servers to request OpenAI extended form elicitations.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -62,6 +66,8 @@ pub struct InitializeCapabilities {
     /// (for example `thread/started`). Matching is exact and case-sensitive.
     /// Unrecognized names do not suppress any notification; the server logs
     /// their positions. Transport control frames are negotiated separately.
+    /// At most 256 entries, each at most 1,024 UTF-8 bytes.
+    #[schemars(length(max = 256))]
     #[ts(optional = nullable)]
     pub opt_out_notification_methods: Option<Vec<String>>,
 }
@@ -219,7 +225,9 @@ pub struct GitDiffToRemoteParams {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct GetAuthStatusParams {
+    #[ts(optional = nullable)]
     pub include_token: Option<bool>,
+    #[ts(optional = nullable)]
     pub refresh_token: Option<bool>,
 }
 

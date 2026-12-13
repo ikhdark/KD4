@@ -17,6 +17,10 @@ STRICT_LINTS = [
 ]
 NOISE_LINT = "unknown_lints"
 TOOLCHAIN_CHANNEL = "nightly-2025-09-18"
+TOOLCHAIN_INSTALL = (
+    f"rustup toolchain install {TOOLCHAIN_CHANNEL} "
+    "--component llvm-tools-preview --component rustc-dev --component rust-src"
+)
 
 _TARGET_SELECTION_ARGS = {
     "--all-targets",
@@ -239,10 +243,7 @@ def ensure_source_prerequisites(env: MutableMapping[str, str]) -> None:
         "argument-comment-lint source wrapper requires rustup.\n"
         "Install rustup and make it available on PATH, then rerun this wrapper.\n"
         f"After rustup is available, install the {TOOLCHAIN_CHANNEL} toolchain with:\n"
-        f"  rustup toolchain install {TOOLCHAIN_CHANNEL} \\\n"
-        "    --component llvm-tools-preview \\\n"
-        "    --component rustc-dev \\\n"
-        "    --component rust-src",
+        f"  {TOOLCHAIN_INSTALL}",
     )
     toolchains = run_capture(["rustup", "toolchain", "list"], env=env)
     if not any(line.startswith(TOOLCHAIN_CHANNEL) for line in toolchains.splitlines()):
@@ -250,10 +251,7 @@ def ensure_source_prerequisites(env: MutableMapping[str, str]) -> None:
             "argument-comment-lint source wrapper requires the "
             f"{TOOLCHAIN_CHANNEL} toolchain with rustc-dev support.\n"
             "Install it with:\n"
-            f"  rustup toolchain install {TOOLCHAIN_CHANNEL} \\\n"
-            "    --component llvm-tools-preview \\\n"
-            "    --component rustc-dev \\\n"
-            "    --component rust-src"
+            f"  {TOOLCHAIN_INSTALL}"
         )
 
 

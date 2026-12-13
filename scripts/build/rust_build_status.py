@@ -6613,15 +6613,15 @@ def main(argv: list[str] | None = None) -> int:
         "--warm-wait-seconds",
         type=_nonnegative_wait_seconds,
         default=0.0,
-        help="Wait this long for a busy warm lane before starting a cold sibling, for mirrored builds "
-        f"and with --allow-cold-overflow. Other in-place builds start a sibling after {IN_PLACE_SIBLING_WAIT_SECONDS:g}s; "
+        help="Wait this long for a busy warm lane before starting a cold sibling, for sealed snapshots "
+        f"and with --allow-cold-overflow. Other in-place and shared-checkout mirror builds start a sibling after {IN_PLACE_SIBLING_WAIT_SECONDS:g}s; "
         "with --no-cold-overflow, wait until a lane is free.",
     )
     overflow_options = run_lane_parser.add_mutually_exclusive_group()
     overflow_options.add_argument(
         "--allow-cold-overflow", action="store_true", default=None,
         help="Start a cold sibling as soon as --warm-wait-seconds has passed. Without this flag "
-        "the same happens automatically once a busy lane family has made the request wait.",
+        "the default delay depends on the lane type (see --warm-wait-seconds).",
     )
     overflow_options.add_argument(
         "--no-cold-overflow", dest="allow_cold_overflow", action="store_false",

@@ -10,10 +10,11 @@
 
   Usage:
     - Right-click PowerShell and "Run as Administrator" (VS Build Tools require elevation)
-    - From the repo root (codex-rs), run:
+    - From the codex-rs workspace directory, run:
         powershell -ExecutionPolicy Bypass -File scripts/setup-windows.ps1
 
   Notes:
+    - This workstation setup is separate from just install. Just workflows also require Python and pwsh.
     - Requires winget (Windows Package Manager) when a prerequisite needs installation.
     - Reruns reuse available tools and complete Visual Studio installations.
     - Use -HostOnly to omit extra MSVC target toolchains; the default still
@@ -426,7 +427,14 @@ try {
   # Cargo ignore the target rustflags in .cargo/config.toml.
   Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
   # The VS developer environment entered above persists for this process.
-  & cargo build
+  $cargo = 'cargo'
+  $rustEnv = Join-Path $PSScriptRoot '..\..\scripts\build\common-rust-env.ps1'
+  if (Test-Path -LiteralPath $rustEnv -PathType Leaf) {
+    . $rustEnv
+    $cargo = Get-CodexRustCargoPath
+    if (-not $cargo) { throw 'cargo.exe is not available to the workspace build.' }
+  }
+  & $cargo build
   Assert-LastExitCode "cargo build"
 }
 finally {

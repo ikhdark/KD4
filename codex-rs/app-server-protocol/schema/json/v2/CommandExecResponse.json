@@ -22,17 +22,17 @@
       "type": "object"
     }
   },
-  "description": "Final buffered result for `command/exec`.",
+  "description": "Final buffered result for `command/exec`. Capture describes the process streams, not client receipt. Deltas filtered by `optOutNotificationMethods` are not included in the buffered suffix.",
   "properties": {
     "exitCode": {
-      "description": "Process exit code.",
+      "description": "Process exit code, or 124 on timeout. An exit code of 124 alone does not prove timeout.",
       "format": "int32",
       "maximum": 2147483647,
       "minimum": -2147483648,
       "type": "integer"
     },
     "stderr": {
-      "description": "Buffered stderr capture.\n\nWhen streaming, contains only the undelivered suffix, or is empty if every captured byte was sent via `command/exec/outputDelta`.",
+      "description": "Buffered stderr capture.\n\nWhen streaming, contains only the suffix not handed off for delta delivery.",
       "type": "string"
     },
     "stderrBase64": {
@@ -58,7 +58,7 @@
       ]
     },
     "stdout": {
-      "description": "Buffered stdout capture.\n\nWhen streaming, contains only the undelivered suffix, or is empty if every captured byte was sent via `command/exec/outputDelta`.",
+      "description": "Buffered stdout capture.\n\nWhen streaming, contains only the suffix not handed off for delta delivery.",
       "type": "string"
     },
     "stdoutBase64": {

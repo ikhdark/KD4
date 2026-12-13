@@ -6,6 +6,7 @@ import type { MergeStrategy } from "./MergeStrategy";
 
 export type ConfigValueWriteParams = { keyPath: string, value: JsonValue, mergeStrategy: MergeStrategy,
 /**
- * Path to the config file to write; defaults to the user's `config.toml` when omitted.
+ * Absolute path to the configured user file. Omit or pass null for the default.
+ * Other config layers are read-only.
  */
 filePath?: string | null, expectedVersion?: string | null, };

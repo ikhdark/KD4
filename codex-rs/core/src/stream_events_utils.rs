@@ -678,7 +678,7 @@ pub(crate) async fn handle_output_item_done(
             }
             let failure_detail = ToolCallRuntime::search_failure_detail_for_call_id(
                 &call_id,
-                &crate::FunctionCallError::RespondToModel(message),
+                &crate::tools::handlers::argument_refusal(message, "search_arguments"),
             );
             let response = ResponseInputItem::ToolSearchOutput {
                 call_id,

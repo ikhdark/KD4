@@ -138,7 +138,7 @@ struct RootOptions {
     #[arg(long = "image-path", value_name = "FILE", num_args = 1)]
     image_paths: Vec<PathBuf>,
 
-    /// Configure when the model requires human approval before executing a command.
+    /// Render this approval policy in `debug prompt-input`; not an approval switch for exec.
     #[arg(long = "ask-for-approval", short = 'a')]
     approval_policy: Option<ApprovalModeCliArg>,
 }
@@ -184,7 +184,7 @@ enum Subcommand {
     /// Diagnose local Codex installation, config, auth, and runtime health.
     Doctor(DoctorCommand),
 
-    /// Read one task, account usage report, or weekly account window and print a JSON receipt.
+    /// Read up to 100 disjoint tasks (1,000 thread IDs total), an account usage report or a weekly window as JSON. The diagnostic control requires one root.
     TaskUsageRead {
         /// Path to a JSON object containing the tasks to read.
         #[arg(value_name = "REQUEST_JSON", value_hint = clap::ValueHint::FilePath, required_unless_present_any = ["weekly_window", "plan_limit_history", "account_probe"])]
@@ -626,7 +626,7 @@ enum FeaturesSubcommand {
 
 #[derive(Debug, Parser)]
 struct FeatureSetArgs {
-    /// Feature key to update (for example: unified_exec).
+    /// Feature key to update (see `codex features list`).
     feature: String,
 }
 
@@ -725,7 +725,7 @@ fn try_parse_multitool_cli(
     {
         return Err(MultitoolCli::command().error(
             clap::error::ErrorKind::ArgumentConflict,
-            "root --permissions is supported with exec, review, doctor, and debug prompt-input; for sandbox pass --permissions after the subcommand",
+            "root --permissions is supported with exec, doctor, and debug prompt-input; for sandbox pass --permissions after the subcommand",
         ));
     }
     // Clap intentionally permits inherited global args on subcommands, so
@@ -1150,7 +1150,7 @@ fn profile_v2_for_subcommand<'a>(
         Ok(Some(profile_v2))
     } else {
         anyhow::bail!(
-            "--profile only applies to `codex exec`, `codex review`, `codex mcp`, `codex sandbox`, `codex debug prompt-input`, and `codex task-usage-read`."
+            "--profile only applies to `codex exec`, `codex mcp`, `codex sandbox`, `codex debug prompt-input`, and `codex task-usage-read`."
         )
     }
 }

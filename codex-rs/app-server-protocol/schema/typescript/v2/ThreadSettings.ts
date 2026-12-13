@@ -18,6 +18,6 @@ export type ThreadSettings = { cwd: AbsolutePathBuf, approvalPolicy: AskForAppro
  */
 approvalsReviewer: ApprovalsReviewer, sandboxPolicy?: LegacySandboxPolicy, collaborationMode?: LegacyCollaborationMode,
 /**
- * Exact permission profile enforced for this thread.
+ * Effective permission profile. KD4 rejects profiles requiring sandbox isolation.
  */
 permissionProfile: PermissionProfile<AbsolutePathBuf>, activePermissionProfile: ActivePermissionProfile | null, model: string, modelProvider: string, serviceTier: string | null, effort: ReasoningEffort | null, summary: ReasoningSummary | null, personality: Personality | null, };

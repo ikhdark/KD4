@@ -122,7 +122,8 @@ impl Session {
             || tracked("plugins_instructions")
         {
             world_state.add_section(PluginsInstructionsState::new(
-                step_context.mcp.plugins_available(),
+                turn_context.model_info.include_plugin_usage_instructions
+                    && step_context.mcp.plugins_available(),
             ));
         }
         let ready_selected_capability_roots = step_context

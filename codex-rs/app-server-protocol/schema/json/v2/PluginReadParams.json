@@ -9,6 +9,10 @@
   "description": "Select exactly one marketplace. The unused selector may be omitted or null.",
   "else": {
     "properties": {
+      "pluginName": {
+        "pattern": "^[A-Za-z0-9_~-]+$",
+        "type": "string"
+      },
       "remoteMarketplaceName": {
         "type": "string"
       }

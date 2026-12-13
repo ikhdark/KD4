@@ -92,6 +92,7 @@ pub struct ThreadQueueAddParams {
     /// limit. The durable queue is limited to 100 entries and 16 MiB of serialized state,
     /// including any sealed local image data.
     #[schemars(length(min = 1))]
+    #[ts(as = "Vec<super::turn::SubmittedUserInput>")]
     pub input: Vec<UserInput>,
     /// Stable identity within this thread. Retrying the same input returns the existing
     /// submission while its entry or bounded receipt is retained; different input conflicts.
@@ -121,10 +122,11 @@ pub struct ThreadQueueUpdateParams {
     pub queued_submission_id: String,
     /// Replacement input must contain usable content.
     #[schemars(length(min = 1))]
+    #[ts(as = "Vec<super::turn::SubmittedUserInput>")]
     pub input: Vec<UserInput>,
     /// When present, require this snapshot revision before making a new change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number")]
+    #[ts(optional = nullable, type = "number | null")]
     pub expected_revision: Option<u64>,
 }
 
@@ -152,6 +154,7 @@ pub struct ThreadQueueReplaceParams {
     pub expected_revision: u64,
     /// Replacement input must contain usable content.
     #[schemars(length(min = 1))]
+    #[ts(as = "Vec<super::turn::SubmittedUserInput>")]
     pub input: Vec<UserInput>,
     /// When true, omit input from the acknowledgement without changing the
     /// stored submission, revision, or retry identity. Older servers may
@@ -164,7 +167,7 @@ pub struct ThreadQueueReplaceParams {
     /// must match `expectedRevision`; omission is supported but cannot be looked up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "nullable_replacement_operation_id_schema")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub operation_id: Option<String>,
 }
 
@@ -286,7 +289,7 @@ pub struct ThreadQueueDeleteParams {
     pub queued_submission_id: String,
     /// When present, require this snapshot revision before making a new change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number")]
+    #[ts(optional = nullable, type = "number | null")]
     pub expected_revision: Option<u64>,
 }
 
@@ -313,7 +316,7 @@ pub struct ThreadQueueReorderParams {
     pub queued_submission_ids: Vec<String>,
     /// When present, require this snapshot revision before making a new change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number")]
+    #[ts(optional = nullable, type = "number | null")]
     pub expected_revision: Option<u64>,
 }
 
@@ -350,7 +353,7 @@ pub struct ThreadQueueStartParams {
     /// When present, require this snapshot revision before making a new change.
     /// Already accepted starts can still be replayed; no new turn is dispatched on a mismatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number")]
+    #[ts(optional = nullable, type = "number | null")]
     pub expected_revision: Option<u64>,
 }
 

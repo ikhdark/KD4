@@ -3,6 +3,7 @@
   "properties": {
     "creditId": {
       "description": "Opaque reset-credit identifier to redeem. When omitted, the backend selects the next available credit.",
+      "minLength": 1,
       "type": [
         "string",
         "null"
@@ -10,6 +11,7 @@
     },
     "idempotencyKey": {
       "description": "Identifies one logical reset attempt. A UUID is recommended; reuse the same value when retrying that attempt.",
+      "minLength": 1,
       "type": "string"
     }
   },

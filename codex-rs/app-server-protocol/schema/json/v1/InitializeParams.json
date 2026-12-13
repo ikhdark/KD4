@@ -4,6 +4,7 @@
     "ClientInfo": {
       "properties": {
         "name": {
+          "description": "Must be a valid HTTP header value.",
           "type": "string"
         },
         "title": {
@@ -39,10 +40,11 @@
           "type": "boolean"
         },
         "optOutNotificationMethods": {
-          "description": "App-server notification method names to suppress for this connection (for example `thread/started`). Matching is exact and case-sensitive. Unrecognized names do not suppress any notification; the server logs their positions. Transport control frames are negotiated separately.",
+          "description": "App-server notification method names to suppress for this connection (for example `thread/started`). Matching is exact and case-sensitive. Unrecognized names do not suppress any notification; the server logs their positions. Transport control frames are negotiated separately. At most 256 entries, each at most 1,024 UTF-8 bytes.",
           "items": {
             "type": "string"
           },
+          "maxItems": 256,
           "type": [
             "array",
             "null"

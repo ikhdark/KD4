@@ -14,6 +14,6 @@ export type FsReadDirectoryPageParams = {
  */
 limit?: number | null,
 /**
- * Opaque cursor from the previous page of this exact path on this server.
+ * Opaque, unpadded base64url cursor from the previous page of this exact path on this server.
  */
 cursor?: string | null, };

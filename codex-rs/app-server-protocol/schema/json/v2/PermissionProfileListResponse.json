@@ -4,7 +4,7 @@
     "PermissionProfileSummary": {
       "properties": {
         "allowed": {
-          "description": "Whether the effective requirements allow selecting this profile.",
+          "description": "Whether both the effective requirements and the Windows execution backend allow this profile.",
           "type": "boolean"
         },
         "description": {

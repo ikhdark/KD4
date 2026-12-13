@@ -267,7 +267,7 @@ async fn spawn_agent_with_coverage(
     args.validate_generic()?;
     if turn.session_source.is_non_root_agent() {
         return Err(pre_effect_capability_refusal(
-            "spawn_agent: only the root actor may admit a new worker",
+            "agent_control/spawn: only the root actor may admit a new worker",
         ));
     }
     // The role selects a store contract, not a runtime configuration profile.
@@ -287,7 +287,7 @@ async fn spawn_agent_with_coverage(
     // `None` means no local environment was ready or starting.
     .ok_or_else(|| {
         pre_effect_capability_refusal(
-            "spawn_agent: durable assignments require a selected local environment",
+            "agent_control/spawn: durable assignments require a selected local environment",
         )
     })?;
     if cancellation_token.is_cancelled() {
@@ -298,16 +298,16 @@ async fn spawn_agent_with_coverage(
     let admission_cwd = primary.native_cwd().clone();
     let admission_cwd = if let Some(cwd) = args.cwd.as_deref() {
         let selected = tokio::fs::canonicalize(cwd).await.map_err(|error| {
-            pre_effect_refusal("spawn_agent_cwd", format!("spawn_agent: cannot resolve cwd {cwd}: {error}"))
+            pre_effect_refusal("spawn_agent_cwd", format!("agent_control/spawn: cannot resolve cwd {cwd}: {error}"))
         })?;
         if !tokio::fs::metadata(&selected).await.is_ok_and(|metadata| metadata.is_dir()) {
-            return Err(pre_effect_refusal("spawn_agent_cwd", "spawn_agent: cwd must be an existing local directory",
+            return Err(pre_effect_refusal("spawn_agent_cwd", "agent_control/spawn: cwd must be an existing local directory",
             ));
         }
         if !config.permissions.file_system_sandbox_policy()
             .can_read_path_with_cwd(&selected, admission_cwd.as_path())
         {
-            return Err(pre_effect_refusal("spawn_agent_cwd", "spawn_agent: selected cwd is outside inherited read permissions",
+            return Err(pre_effect_refusal("spawn_agent_cwd", "agent_control/spawn: selected cwd is outside inherited read permissions",
             ));
         }
         // Changing a task's location is not a permission grant. Pin any implicit
@@ -362,7 +362,7 @@ async fn spawn_agent_with_coverage(
             } else {
                 "spawn_agent_assignment"
             };
-            return Err(pre_effect_refusal(kind, format!("spawn_agent: {error}")));
+            return Err(pre_effect_refusal(kind, format!("agent_control/spawn: {error}")));
         }
     }
     if let Some(service_tier) = args.service_tier.as_ref() {
@@ -420,7 +420,7 @@ async fn spawn_agent_with_coverage(
         .await
         .map_err(|error| {
             FunctionCallError::RespondToModel(format!(
-                "spawn_agent: parent coverage could not be retained; no worker was started: {error}"
+                "agent_control/spawn: parent coverage could not be retained; no worker was started: {error}"
             ))
         })?;
     coverage.retained = coverage_id.is_some();
@@ -492,12 +492,12 @@ async fn spawn_agent_with_coverage(
         let coordinator = session.services.agent_control.task_coordinator();
         let store = coordinator.store().ok_or_else(|| {
             FunctionCallError::RespondToModel(
-                "spawn_agent: durable typed assignment store became unavailable".to_string(),
+                "agent_control/spawn: durable typed assignment store became unavailable".to_string(),
             )
         })?;
         let root_session_id = coordinator.root_session_id().ok_or_else(|| {
             FunctionCallError::RespondToModel(
-                "spawn_agent: durable typed assignments require persistent local session state"
+                "agent_control/spawn: durable typed assignments require persistent local session state"
                     .to_string(),
             )
         })?;
@@ -516,7 +516,7 @@ async fn spawn_agent_with_coverage(
         .await?
         .map_err(|error| {
             FunctionCallError::RespondToModel(format!(
-                "spawn_agent: repository root discovery failed: {error}"
+                "agent_control/spawn: repository root discovery failed: {error}"
             ))
         })?;
         let relevant_handles = args.assignment.relevant_handles.clone();
@@ -556,7 +556,7 @@ async fn spawn_agent_with_coverage(
                 if matches!(&error, StoreError::DependencyBlocked { .. }) {
                     let mut failure = codex_protocol::tool_failure::ToolFailure::new(
                         codex_protocol::tool_failure::ToolFailureCode::Failed,
-                        format!("spawn_agent: {}", task_store_error_detail("spawn_agent", error)),
+                        format!("agent_control/spawn: {}", task_store_error_detail("spawn_agent", error)),
                     )
                     .with_completed_execution();
                     failure.dispatch_state = Some(
@@ -1045,7 +1045,7 @@ struct SpawnAgentArgs {
 impl SpawnAgentArgs {
     fn validate_generic(&self) -> Result<(), FunctionCallError> {
         if self.cwd.as_deref().is_some_and(|cwd| !Path::new(cwd).is_absolute()) {
-            return Err(pre_effect_refusal("spawn_agent_cwd", "spawn_agent: cwd must be an absolute local directory; assignment scopes remain repository-relative"));
+            return Err(pre_effect_refusal("spawn_agent_cwd", "agent_control/spawn: cwd must be an absolute local directory; assignment scopes remain repository-relative"));
         }
         Ok(())
     }
@@ -1343,8 +1343,8 @@ async fn normalize_relevant_handles(
 }
 
 const TYPED_RECEIPT_LIFECYCLE: &str = "This is an explicit typed assignment. Before acting on a follow-up, use agent_task/get with your own assignment_id to recover the current attempt and effective contract; the immutable bootstrap may describe an earlier attempt. Otherwise use agent_task/get only when effective contract details are missing or you need to disambiguate recorded evidence. The receipt automatically cites unambiguous eligible recorded evidence for passing criteria. Before your final response, call agent_task/submit_receipt with the actual outcome and available evidence; report missing validation honestly. A final response alone does not seal this typed assignment. Your read_scope names primary inputs and overlap identity, not a read restriction: read and search any other relevant, permitted file; write_scope and prohibited_changes limit changes.";
-const TYPED_DEPENDENCY_RECEIPTS: &str = "\n\nUse dependency_receipt_pins to fetch the admitted prerequisite receipts by assignment_id and attempt_id. If the pins are absent or you are resuming, use agent_task/get with your own assignment_id and read task.dependency_admissions; do not substitute a prerequisite's latest attempt. These pins are historical, not current authorization.";
-const TYPED_WRITABLE_VALIDATION: &str = "\n\nUse permitted native tools to verify your work. The parent owns any required commands, including builds and benchmarks; report the exact remaining verification and inputs. Run a check the contract names, or one direct check of your changed files. Do not search for fixtures, retained evidence, prior results or workloads the contract does not name; report that verification as not run. For report_only criteria, put the actual outcome, input identity and raw result or locator in criterion_results.evidence. Report failures and unperformed work honestly. Reports do not replace native source evidence or root acceptance.";
+const TYPED_DEPENDENCY_RECEIPTS: &str = "\n\nUse dependency_receipt_pins to fetch the admitted prerequisite receipts by assignment_id and attempt_id. If the pins are absent or you are resuming, use agent_task/get with your own assignment_id and read task.dependency_admissions (for compact results, use dependency_provenance.recovery_json_pointer with canonical_recovery.artifact_id via read_tool_output); do not substitute a prerequisite's latest attempt. These pins are historical, not current authorization.";
+const TYPED_WRITABLE_VALIDATION: &str = "\n\nUse permitted native tools to verify your work. Run permitted checks assigned by the contract, including explicitly assigned builds or benchmarks, or one direct check of your changed files. The parent coordinates shared runs and owns remaining verification; report exact inputs and gaps. Do not search for fixtures, retained evidence, prior results or workloads the contract does not name; report that verification as not run. For report_only criteria, put the actual outcome, input identity and raw result or locator in criterion_results.evidence. Report failures and unperformed work honestly. Reports do not replace native source evidence or root acceptance.";
 
 /// The one mandatory call's argument shape with this assignment's criterion
 /// IDs. Every typed worker submits a receipt, so stating the shape once in
@@ -1368,7 +1368,7 @@ fn typed_receipt_arguments(assignment: &Assignment, attempt: &Attempt) -> String
         "declared_changes": [{"path": "<repository-relative path>", "summary": "<change>"}],
     });
     format!(
-        "\n\nComplete submit_agent_receipt arguments for the contract admitted at spawn; call it with these directly, without printing its description first (replace each placeholder; a correction may add criterion IDs but never removes the original IDs; declared_changes is [] when nothing changed; add blockers, risks or next_action only when they exist; omit evidence_ref and validation_call_ids):\n{arguments}"
+        "\n\nBase agent_task/submit_receipt arguments for the contract admitted at spawn; call it with these directly, without printing its description first (replace each placeholder; a correction may add criterion IDs but never removes the original IDs; declared_changes is [] when nothing changed; add blockers, risks or next_action only when they exist; normally omit evidence_ref and validation_call_ids for auto-citation; explicitly cite criterion_results[].evidence_ref for historical execution or when automatic citation cannot identify the evidence; include architecture_contract only for a completed Architect receipt, where it is required):\n{arguments}"
     )
 }
 
@@ -1476,10 +1476,10 @@ fn typed_task_store_error_message(error: StoreError) -> String {
         // Name the next action once: a vague failure cost a generation per
         // retry and per re-planned batch of spawns in the audited sessions.
         format!(
-            "spawn_agent: no new agent was returned: {detail}. Report that delegation was unavailable. Continue locally only if the user's requirements permit solo work; required delegation remains an unmet obligation. Do not claim subagents were used or automatically replay the spawn."
+            "agent_control/spawn: no new agent was returned: {detail}. Report that delegation was unavailable. Continue locally only if the user's requirements permit solo work; required delegation remains an unmet obligation. Do not claim subagents were used or automatically replay the spawn."
         )
     } else {
-        format!("spawn_agent: {detail}")
+        format!("agent_control/spawn: {detail}")
     }
 }
 

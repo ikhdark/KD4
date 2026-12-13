@@ -15,4 +15,4 @@ path?: AbsolutePathBuf | null,
 /**
  * Name-based selector. Must not be blank after trimming; omit or set to null when selecting by path.
  */
-name?: string | null, enabled: boolean, };
+name?: string | null, enabled: boolean, } & ({ path: AbsolutePathBuf, name?: null } | { path?: null, name: string });

@@ -16,8 +16,8 @@ use std::path::PathBuf;
         CODEX_EXEC_CACHE_GROUP, when nonblank, selects an opaque installation-scoped routing \
         key for root exec jobs; blank or unset uses default routing. Interactive clients, \
         spawned agents and auxiliary requests do not use named groups. On OpenAI Responses \
-        Lite, named groups place nonempty tool declarations before base policy, so policy \
-        edits can preserve that tool prefix; changing tools can invalidate it. Shared keys \
+        Lite, named groups change routing, not prefix order: base policy precedes tool \
+        declarations, and changing either can invalidate cached content. Shared keys \
         do not merge sessions or histories or guarantee a cache hit; concurrent jobs can contend.",
     override_usage = "codex exec [OPTIONS] [PROMPT]\n       codex exec [OPTIONS] <COMMAND> [ARGS]"
 )]

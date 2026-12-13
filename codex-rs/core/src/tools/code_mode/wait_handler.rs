@@ -86,7 +86,7 @@ where
     T: for<'de> Deserialize<'de>,
 {
     serde_json::from_str(arguments).map_err(|err| {
-        FunctionCallError::RespondToModel(format!("failed to parse function arguments: {err}"))
+        crate::tools::handlers::argument_refusal(format!("failed to parse function arguments: {err}"), "wait_arguments")
     })
 }
 

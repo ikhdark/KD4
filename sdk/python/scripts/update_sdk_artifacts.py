@@ -309,7 +309,7 @@ def stage_python_sdk_package(
             shutil.rmtree(sdk_bin_dir)
 
         pyproject_path = private_stage / "pyproject.toml"
-        pyproject_text = pyproject_path.read_text()
+        pyproject_text = pyproject_path.read_text(encoding="utf-8")
         pyproject_text = _rewrite_project_name(pyproject_text, SDK_DISTRIBUTION_NAME)
         pyproject_text = _rewrite_project_version(pyproject_text, package_version)
         pyproject_text = _rewrite_runtime_dependency(pyproject_text, runtime_version)
@@ -380,7 +380,7 @@ def stage_python_runtime_package(
         private_stage = Path(td) / "runtime"
         _copy_package_tree(python_runtime_root(), private_stage)
         pyproject_path = private_stage / "pyproject.toml"
-        pyproject_text = pyproject_path.read_text()
+        pyproject_text = pyproject_path.read_text(encoding="utf-8")
         pyproject_text = _rewrite_project_name(pyproject_text, RUNTIME_DISTRIBUTION_NAME)
         pyproject_text = _rewrite_project_version(pyproject_text, package_version)
         if platform_tag is None:
@@ -1100,7 +1100,7 @@ def generate_v2_all(schema_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         normalized_bundle = Path(td) / schema_bundle_path(schema_dir).name
-        normalized_bundle.write_text(_normalized_schema_bundle_text(schema_dir))
+        normalized_bundle.write_text(_normalized_schema_bundle_text(schema_dir), encoding="utf-8")
         run_python_module(
             "datamodel_code_generator",
             [
@@ -1147,7 +1147,7 @@ def generate_v2_all(schema_dir: Path) -> None:
 
 def _preserve_numeric_timing_map_values(out_path: Path) -> None:
     """Keep native int map values with the generated nonnegative constraint."""
-    source = out_path.read_text()
+    source = out_path.read_text(encoding="utf-8")
     tree = ast.parse(source)
     # Accept only the known native integer bounds; retain whichever wire
     # constraint the schema emitted instead of dropping the u64 maximum.
@@ -1187,7 +1187,7 @@ def _preserve_numeric_timing_map_values(out_path: Path) -> None:
         ):
             raise RuntimeError(f"Unexpected generated timing map value: {name}")
         source = source.replace(annotation, f"dict[str, {ast.unparse(alias.value.args[1])}]")
-    out_path.write_text(source)
+    out_path.write_text(source, encoding="utf-8")
 
 
 def _validate_generated_defaults(out_path: Path) -> None:
@@ -1760,17 +1760,17 @@ def generate_notification_registry(schema_dir: Path) -> None:
         ]
     )
 
-    out.write_text("\n".join(lines))
+    out.write_text("\n".join(lines), encoding="utf-8")
 
 
 def _normalize_generated_timestamps(root: Path) -> None:
     timestamp_re = re.compile(r"^#\s+timestamp:\s+.+$", flags=re.MULTILINE)
     py_files = [root] if root.is_file() else sorted(root.rglob("*.py"))
     for py_file in py_files:
-        content = py_file.read_text()
+        content = py_file.read_text(encoding="utf-8")
         normalized = timestamp_re.sub("#   timestamp: <normalized>", content)
         if normalized != content:
-            py_file.write_text(normalized)
+            py_file.write_text(normalized, encoding="utf-8")
 
 
 FIELD_ANNOTATION_OVERRIDES: dict[str, str] = {
@@ -2213,7 +2213,7 @@ def _render_public_api_flat_methods(public_api_path: Path, module: types.ModuleT
         exclude={"thread_id", "input", "client_user_message_id", *settings_fields},
     )
 
-    source = public_api_path.read_text()
+    source = public_api_path.read_text(encoding="utf-8")
     source = _replace_generated_block(
         source,
         "Codex.flat_methods",
@@ -2244,7 +2244,7 @@ def _render_public_api_flat_methods(public_api_path: Path, module: types.ModuleT
         "AsyncThread.flat_methods",
         _render_async_thread_block(turn_start_fields),
     )
-    public_api_path.write_text(source)
+    public_api_path.write_text(source, encoding="utf-8")
     run_python_module("ruff", ["format", str(public_api_path)], cwd=sdk_root())
 
 
@@ -2254,7 +2254,7 @@ def prepare_generated_package() -> None:
     if generated_dir.exists():
         shutil.rmtree(generated_dir)
     generated_dir.mkdir(parents=True)
-    (generated_dir / "__init__.py").write_text(GENERATED_PACKAGE_INIT)
+    (generated_dir / "__init__.py").write_text(GENERATED_PACKAGE_INIT, encoding="utf-8")
 
 
 def _require_retained_generated_imports(package: Path, generated: Path) -> None:

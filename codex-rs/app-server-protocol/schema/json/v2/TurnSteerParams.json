@@ -264,13 +264,16 @@
       ]
     },
     "expectedTurnId": {
-      "description": "Required turn ID. New steering requires this to match the active turn. A retry with a retained acceptance receipt can return that turn's ID even if it is no longer active.",
+      "description": "Nonempty turn ID. New steering requires this to match the active turn. A retry with a retained acceptance receipt can return that turn's ID even if it is no longer active.",
+      "minLength": 1,
       "type": "string"
     },
     "input": {
+      "description": "New steering requires nonempty input.",
       "items": {
         "$ref": "#/definitions/UserInput"
       },
+      "minItems": 1,
       "type": "array"
     },
     "responsesapiClientMetadata": {

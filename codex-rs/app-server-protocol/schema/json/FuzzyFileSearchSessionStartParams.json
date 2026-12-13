@@ -8,6 +8,7 @@
       "type": "array"
     },
     "sessionId": {
+      "minLength": 1,
       "type": "string"
     }
   },

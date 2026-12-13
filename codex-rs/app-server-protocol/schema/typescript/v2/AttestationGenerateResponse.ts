@@ -4,6 +4,6 @@
 
 export type AttestationGenerateResponse = {
 /**
- * Opaque client attestation token.
+ * Opaque client attestation token. Must not be empty or whitespace-only.
  */
 token: string, };

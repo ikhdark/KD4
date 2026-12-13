@@ -294,11 +294,11 @@ pub struct ConfigToml {
     /// Validation policy marker. Full .5 (`full.5`) is the only accepted value.
     pub validation_mode: Option<ValidationMode>,
 
-    /// Maximum poll window for background terminal output (`write_stdin`), in milliseconds.
+    /// Maximum poll window for background terminal output (`manage_process/interact`), in milliseconds.
     /// Default: `300000` (5 minutes).
     pub background_terminal_max_timeout: Option<u64>,
 
-    /// Settings that govern if and what will be written to `~/.codex/history.jsonl`.
+    /// Compatibility settings for legacy command history. KD4 session rollouts are recorded separately.
     #[serde(default = "default_history")]
     pub history: Option<History>,
 
@@ -367,7 +367,7 @@ pub struct ConfigToml {
     /// Agent-related settings (thread limits, etc.).
     pub agents: Option<AgentsToml>,
 
-    /// User-level skill config entries keyed by SKILL.md path.
+    /// User-level skill configuration selected by skill name or local SKILL.md path.
     pub skills: Option<SkillsConfig>,
 
     /// Lifecycle hooks configured inline in TOML plus user-level overrides.
@@ -395,9 +395,8 @@ pub struct ConfigToml {
     #[serde(default)]
     pub project_root_markers: Option<Vec<String>>,
 
-    /// When `true`, checks for Codex updates on startup and surfaces update prompts.
-    /// Set to `false` only if your Codex updates are centrally managed.
-    /// Defaults to `true`.
+    /// Startup update preference retained for compatibility (default `true`).
+    /// KD4 CLI does not check at startup; doctor probes independently.
     pub check_for_update_on_startup: Option<bool>,
 
     /// When true, disables burst-paste detection for typed input entirely.
@@ -425,7 +424,7 @@ pub struct ConfigToml {
     /// OTEL configuration.
     pub otel: Option<OtelConfigToml>,
 
-    /// Windows-specific configuration.
+    /// Empty Windows compatibility table; does not configure permissions.
     #[serde(default)]
     pub windows: Option<WindowsToml>,
 

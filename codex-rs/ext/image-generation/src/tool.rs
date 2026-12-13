@@ -1025,9 +1025,10 @@ fn imagegen_tool_spec() -> ToolSpec {
                  all targets have paths readable by the local executor (relative to the captured cwd). \
                  Otherwise use the smallest `num_last_images_to_include` covering all targets since \
                  the latest compaction checkpoint, or since session start if there is no checkpoint. \
+                 Include recent images only if every selected image is authorized for this request. \
                  Use one selector, up to {MAX_EDIT_IMAGES} images, without dropping targets. \
                  If no selector fits, explain why and ask to reattach, narrow, or agree to split. \
-                 In Code Mode use `generatedImage(result)`. For image-only requests, let the image \
+                 In Code Mode use `generatedImage(result)`. For preview-only requests, let the image \
                  stand alone; otherwise finish saving, integration, and verification and report \
                  final paths. Authorized local post-processing, including chroma-key removal for \
                  transparency, is allowed; preserve the generated original."

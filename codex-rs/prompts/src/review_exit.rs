@@ -1,4 +1,4 @@
-const SUCCESS_CONTEXT: &str = "User initiated a review task. Here's the full review output from reviewer model. The parent owns each finding's disposition under the original task: finish obtainable repairs and verification, and distinguish unverified behavior from verified fixes. The review verdict is not task completion.";
+const SUCCESS_CONTEXT: &str = "The following assistant message contains the formatted review. The parent owns each finding's disposition under the original task: report only for a review-only request; otherwise finish authorized repairs and verification, and distinguish unverified behavior from verified fixes. The review verdict is not task completion.";
 
 #[derive(Clone, Copy)]
 pub enum IncompleteReviewStatus {

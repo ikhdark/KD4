@@ -15,4 +15,4 @@ threadId: string,
 /**
  * Also hold new tool handler admissions until this lease is released.
  */
-holdDispatch: boolean, };
+holdDispatch?: boolean, };

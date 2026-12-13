@@ -11,4 +11,4 @@ item: ThreadItem, threadId: string, turnId: string,
 /**
  * Unix timestamp (in milliseconds) when this item lifecycle completed.
  */
-completedAtMs: number, };
+completedAtMs: number, } & { item: Exclude<ThreadItem, { type: "mcpToolCall" }> | (Extract<ThreadItem, { type: "mcpToolCall" }> & { status: Exclude<Extract<ThreadItem, { type: "mcpToolCall" }>["status"], "inProgress"> }) };

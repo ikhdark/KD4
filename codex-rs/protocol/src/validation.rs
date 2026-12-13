@@ -25,7 +25,7 @@ pub fn nonblank_text_schema_pattern() -> String {
     format!("[^{SCHEMA_WHITESPACE}]")
 }
 
-pub(crate) fn nonblank_text_schema(generator: &mut SchemaGenerator) -> Schema {
+pub fn nonblank_text_schema(generator: &mut SchemaGenerator) -> Schema {
     let mut schema = String::json_schema(generator).into_object();
     schema.string().pattern = Some(nonblank_text_schema_pattern());
     schema.into()

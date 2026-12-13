@@ -857,7 +857,7 @@ fn installation_check(show_details: bool) -> DoctorCheck {
             } => {
                 status = CheckStatus::Fail;
                 summary =
-                    "npm install -g @openai/codex would update a different install".to_string();
+                    "The npm global prefix targets a different installation; use matched KD4 packages".to_string();
                 remediation = Some(format!(
                     "Fix PATH or npm prefix so the running package root ({}) matches the npm global package root ({}).",
                     running_package_root.display(),
@@ -2180,7 +2180,7 @@ async fn websocket_reachability_check(
                 "Responses WebSocket endpoint could not be built",
                 details,
                 "endpoint build failed (details redacted)".to_string(),
-                "Report the endpoint build failure; the ChatGPT Codex endpoint is fixed.",
+                "Check the configured endpoint, including any openai_base_url override, and report the redacted failure.",
             );
         }
     }

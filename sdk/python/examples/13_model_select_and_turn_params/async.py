@@ -32,7 +32,7 @@ REASONING_RANK = {
 }
 
 
-def _pick_highest_model(models):
+def _pick_visible_upgrade_endpoint(models):
     visible = [m for m in models if not m.hidden]
     if not visible:
         raise RuntimeError("models response did not include visible models")
@@ -41,6 +41,7 @@ def _pick_highest_model(models):
     top_candidates = [m for m in visible if not (m.upgrade and m.upgrade in known_names)]
     if not top_candidates:
         raise RuntimeError("models response did not include top-level visible models")
+    # Lexical tie-break, not a model capability ranking.
     return max(top_candidates, key=lambda m: (m.model, m.id))
 
 
@@ -72,7 +73,7 @@ OUTPUT_SCHEMA = {
 async def main() -> None:
     async with AsyncCodex(config=runtime_config()) as codex:
         models = await codex.models(include_hidden=True)
-        selected_model = _pick_highest_model(models.data)
+        selected_model = _pick_visible_upgrade_endpoint(models.data)
         selected_effort = _pick_highest_turn_effort(selected_model)
 
         print("selected.model:", selected_model.model)

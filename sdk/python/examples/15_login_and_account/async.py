@@ -17,7 +17,7 @@ from openai_codex import AsyncCodex
 async def main() -> None:
     async with AsyncCodex(config=runtime_config()) as codex:
         # Browser login returns a live handle. Open `auth_url` and await `wait()`
-        # in a real app; this example cancels immediately so it stays non-blocking.
+        # in a real app; this example requests cancellation and waits for confirmation without opening a browser.
         login = await codex.login_chatgpt()
         canceled = await login.cancel()
         completed = await login.wait()

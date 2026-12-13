@@ -191,14 +191,13 @@ impl InterruptedTurnHistoryMarker {
     }
 }
 
-/// Shared model-visible marker used by both the real interrupt path and
-/// interrupted fork snapshots.
+/// Synthetic boundary for a snapshot copied mid-turn.
 pub(crate) fn interrupted_turn_history_marker(
     marker: InterruptedTurnHistoryMarker,
 ) -> Option<ResponseItem> {
     turn_boundary_history_marker(
         marker,
-        crate::context::TurnAborted::INTERRUPTED_DEVELOPER_GUIDANCE,
+        "This fork copied a turn in progress. The boundary does not mean the source stopped or the user interrupted it. Reconcile uncertain effects with the owner before continuing; do not duplicate live work or reuse source process handles.",
     )
 }
 

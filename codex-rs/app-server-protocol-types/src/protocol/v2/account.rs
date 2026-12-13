@@ -125,6 +125,7 @@ fn browser_login_url_schema(
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct CancelLoginAccountParams {
+    /// UUID returned by the login flow.
     pub login_id: String,
 }
 
@@ -221,10 +222,12 @@ pub enum RateLimitResetCreditStatus {
 pub struct ConsumeAccountRateLimitResetCreditParams {
     /// Identifies one logical reset attempt. A UUID is recommended; reuse the same value when
     /// retrying that attempt.
+    #[schemars(length(min = 1))]
     pub idempotency_key: String,
     /// Opaque reset-credit identifier to redeem. When omitted, the backend selects the next
     /// available credit.
     #[ts(optional = nullable)]
+    #[schemars(length(min = 1))]
     pub credit_id: Option<String>,
 }
 

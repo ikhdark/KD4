@@ -4888,7 +4888,7 @@ class ThreadQueueListParams(BaseModel):
     limit: Annotated[
         int | None,
         Field(
-            description="Defaults to 100. The server clamps supplied values to 1â€“100, including zero to one.",
+            description="Defaults to 100. The server clamps supplied values to 1–100, including zero to one.",
             ge=0,
             le=4294967295,
         ),
@@ -8203,7 +8203,7 @@ class CommandExecOutputDeltaNotification(BaseModel):
         bool,
         Field(
             alias="capReached",
-            description="`true` on the final streamed chunk for a stream when `outputBytesCap` truncated later output on that stream.",
+            description="True on a final streamed chunk if emitted after output was truncated by `outputBytesCap`. Consult terminal capture for completeness.",
         ),
     ]
     delta_base64: Annotated[
@@ -8335,7 +8335,7 @@ class CommandExecResponse(BaseModel):
     )
     exit_code: Annotated[
         int,
-        Field(alias="exitCode", description="Process exit code.", ge=-2147483648, le=2147483647),
+        Field(alias="exitCode", description="Process exit code, or 124 on timeout. An exit code of 124 alone does not prove timeout.", ge=-2147483648, le=2147483647),
     ]
     stderr: Annotated[
         str,
@@ -9403,7 +9403,7 @@ class ProcessExitedNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    exit_code: Annotated[int, Field(alias="exitCode", description="Process exit code.")]
+    exit_code: Annotated[int, Field(alias="exitCode", description="Process exit code, or 124 on timeout. An exit code of 124 alone does not prove timeout.")]
     process_handle: Annotated[
         str,
         Field(
@@ -9414,7 +9414,7 @@ class ProcessExitedNotification(BaseModel):
     stderr: Annotated[
         str,
         Field(
-            description="Buffered stderr capture.\n\nEmpty when stderr was streamed via `process/outputDelta`."
+            description="Buffered stderr capture.\n\nWhen streaming, contains any undelivered stderr suffix. Prefer the raw suffix when present."
         ),
     ]
     stderr_base64: Annotated[str | None, Field(alias="stderrBase64")] = None
@@ -9422,14 +9422,14 @@ class ProcessExitedNotification(BaseModel):
         bool,
         Field(
             alias="stderrCapReached",
-            description="Whether stderr reached `outputBytesCap`.\n\nIn streaming mode, stderr is empty and cap state is also reported on the final stderr `process/outputDelta` notification.",
+            description="Whether `outputBytesCap` truncated stderr. Check this terminal flag even if no final delta reported truncation.",
         ),
     ]
     stderr_capture: Annotated[ProcessOutputCaptureState | None, Field(alias="stderrCapture")] = None
     stdout: Annotated[
         str,
         Field(
-            description="Buffered stdout capture.\n\nEmpty when stdout was streamed via `process/outputDelta`."
+            description="Buffered stdout capture.\n\nWhen streaming, contains any undelivered stdout suffix. Prefer the raw suffix when present."
         ),
     ]
     stdout_base64: Annotated[
@@ -9443,7 +9443,7 @@ class ProcessExitedNotification(BaseModel):
         bool,
         Field(
             alias="stdoutCapReached",
-            description="Whether stdout reached `outputBytesCap`.\n\nIn streaming mode, stdout is empty and cap state is also reported on the final stdout `process/outputDelta` notification.",
+            description="Whether `outputBytesCap` truncated stdout. Check this terminal flag even if no final delta reported truncation.",
         ),
     ]
     stdout_capture: Annotated[
@@ -9463,7 +9463,7 @@ class ProcessOutputDeltaNotification(BaseModel):
         bool,
         Field(
             alias="capReached",
-            description="True on the final streamed chunk for this stream when output was truncated by `outputBytesCap`.",
+            description="True on a final streamed chunk if emitted after output was truncated by `outputBytesCap`. Consult terminal capture for completeness.",
         ),
     ]
     delta_base64: Annotated[
@@ -9550,7 +9550,7 @@ class ProjectListParams(BaseModel):
     limit: Annotated[
         int | None,
         Field(
-            description="Defaults to 25 when omitted or null. The server clamps provided values to 1â€“100.",
+            description="Defaults to 25 when omitted or null. The server clamps provided values to 1–100.",
             ge=0,
             le=4294967295,
         ),
@@ -9989,7 +9989,7 @@ class SkillMetadata(BaseModel):
         str | None,
         Field(
             alias="shortDescription",
-            description="Legacy short_description from SKILL.md. Prefer SKILL.json interface.short_description.",
+            description="Legacy short_description from SKILL.md. Prefer interface.short_description in agents/openai.yaml.",
         ),
     ] = None
 
@@ -11660,7 +11660,7 @@ class TurnTimingToolCall(_WireDefaultModel):
         bool | None,
         Field(
             alias="backgroundProcessExpected",
-            description="A retained running process is expected only when the response returned a background process identifier for a later `write_stdin` call.",
+            description="A retained running process is expected only when the response returned a background process identifier for a later `manage_process/interact` call.",
         ),
     ] = False
     call_id: Annotated[str, Field(alias="callId")]

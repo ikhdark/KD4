@@ -558,7 +558,7 @@ pub struct Config {
     pub config_lock_toml: Option<Arc<ConfigLockfileToml>>,
     pub(crate) config_lock_user_config_file: Option<AbsolutePathBuf>,
 
-    /// Settings that govern if and what will be written to `~/.codex/history.jsonl`.
+    /// Compatibility settings for legacy command history. KD4 session rollouts are recorded separately.
     pub history: History,
 
     /// Optional extra configuration fields for the thread.
@@ -606,9 +606,7 @@ pub struct Config {
     /// Additional parameters for the standalone web search tool.
     pub web_search_config: Option<WebSearchConfig>,
 
-    /// Whether to register the experimental request_user_input tool.
-
-    /// Maximum poll window for background terminal output (`write_stdin`), in milliseconds.
+    /// Maximum poll window for background terminal output (`manage_process/interact`), in milliseconds.
     /// Default: `300000` (5 minutes).
     pub background_terminal_max_timeout: u64,
 
@@ -628,9 +626,8 @@ pub struct Config {
     /// Collection of various notices we show the user
     pub notices: Notice,
 
-    /// When `true`, checks for Codex updates on startup and surfaces update prompts.
-    /// Set to `false` only if your Codex updates are centrally managed.
-    /// Defaults to `true`.
+    /// Startup update preference retained for compatibility (default `true`).
+    /// KD4 CLI does not check at startup; doctor probes independently.
     pub check_for_update_on_startup: bool,
 
     /// When true, disables burst-paste detection for typed input entirely.

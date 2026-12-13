@@ -13,4 +13,4 @@ turnId: string | null,
  * Running preview with empty entries and no completion timing.
  * Hook-produced output is reported by hook/completed.
  */
-run: HookRunSummary, };
+run: HookRunSummary, } & ({ run: { scope: "thread" } } | { run: { scope: "turn" }, turnId: string }) & { run: { status: "running", entries: [], completedAt: null, durationMs: null } };

@@ -956,14 +956,13 @@ fn project_doc_truncation_notice(
     let end = original_bytes.min(start.saturating_add(32 * 1024));
     let mut arguments = serde_json::json!({
         "path": source_path,
-        "environment_id": environment_id,
         "selectors": [{"kind": "bytes", "start": start, "end": end}],
     });
     if invalid_utf8 {
         arguments["encoding"] = serde_json::json!("base64");
     }
     notice.push_str(&format!(
-        "\nBefore relying on the missing instructions, continue with read_file: {arguments}. Use any returned continuation and the remaining byte range through {original_bytes}. This reads the live source; if it changed, reread the complete file."
+        "\nBefore relying on the missing instructions, in environment {environment_id}, continue with read_file: {arguments}. Use any returned continuation and the remaining byte range through {original_bytes}. This reads the live source; if it changed, reread the complete file."
     ));
     notice
 }

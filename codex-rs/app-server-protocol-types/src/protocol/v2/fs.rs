@@ -59,7 +59,8 @@ pub struct FsReadFileRangeParams {
     #[schemars(with = "AbsolutePathBuf")]
     #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
-    /// Zero-based starting byte offset.
+    /// Zero-based byte offset. At EOF the result is empty. Offsets beyond EOF
+    /// and ranges where `start + len` would overflow u64 are rejected.
     #[ts(type = "number")]
     pub start: u64,
     /// Maximum bytes to return, from 1 through 65,536 inclusive.
@@ -68,7 +69,7 @@ pub struct FsReadFileRangeParams {
     /// Refuse a weak metadata revision different from a preceding range response.
     /// Matching revisions do not bind the ranges to one content version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub expected_revision: Option<String>,
 }
 
@@ -118,7 +119,7 @@ fn write_file_data_schema(generator: &mut SchemaGenerator) -> Schema {
     bounded_base64_schema(generator, FsWriteFileParams::MAX_DECODED_BYTES)
 }
 
-fn bounded_base64_schema(generator: &mut SchemaGenerator, max_decoded_bytes: usize) -> Schema {
+pub(super) fn bounded_base64_schema(generator: &mut SchemaGenerator, max_decoded_bytes: usize) -> Schema {
     let max_base64_chars = (max_decoded_bytes.div_ceil(3) * 4) as u32;
     let mut schema = ExactOutputBase64::json_schema(generator).into_object();
     schema.string().max_length = Some(max_base64_chars);
@@ -231,10 +232,10 @@ pub struct FsReadDirectoryPageParams {
     #[ts(optional = nullable)]
     #[schemars(range(min = 1, max = 1024))]
     pub limit: Option<u32>,
-    /// Opaque cursor from the previous page of this exact path on this server.
+    /// Opaque, unpadded base64url cursor from the previous page of this exact path on this server.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
-    #[schemars(length(min = 1, max = 6144))]
+    #[schemars(length(min = 1, max = 6144), regex(pattern = r"^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])?$"))]
     pub cursor: Option<String>,
 }
 
@@ -353,10 +354,12 @@ pub struct FsCopyResponse {}
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
+/// Nonrecursive watch. Limits: 128 watches per connection, 1,024 per server.
 pub struct FsWatchParams {
-    /// Connection-scoped watch identifier used for `fs/unwatch` and `fs/changed`.
+    /// Connection-scoped identifier for `fs/unwatch` and `fs/changed`, at most 1,024 UTF-8 bytes.
     pub watch_id: String,
     /// Absolute file or directory path to watch. Accepts a native path or a `file:` URI.
+    /// The decoded native path is limited to 128 KiB.
     #[serde(with = "absolute_path_wire")]
     #[schemars(with = "AbsolutePathBuf")]
     #[ts(as = "AbsolutePathBuf")]
@@ -368,7 +371,7 @@ pub struct FsWatchParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct FsWatchResponse {
-    /// Canonicalized path associated with the watch. Non-Unicode paths use `file:` URIs.
+    /// Path matched at registration, not necessarily canonicalized. Non-Unicode paths use `file:` URIs.
     #[serde(with = "absolute_path_wire")]
     #[schemars(with = "AbsolutePathBuf")]
     #[ts(as = "AbsolutePathBuf")]
@@ -401,7 +404,7 @@ pub struct FsChangedNotification {
     /// sent as lossless `file:` URIs that can be passed to filesystem requests.
     /// The watch root is reported if detailed changes could not be retained.
     #[serde(with = "absolute_path_wire::list")]
-    #[schemars(with = "Vec<AbsolutePathBuf>")]
+    #[schemars(with = "Vec<AbsolutePathBuf>", length(min = 1))]
     #[ts(as = "Vec<AbsolutePathBuf>")]
     pub changed_paths: Vec<AbsolutePathBuf>,
 }

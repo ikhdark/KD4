@@ -115,7 +115,7 @@ impl Handler {
         {
             return Err(FunctionCallError::structured(ToolFailure::handler_refusal(
                 ToolFailureCode::InvalidInput,
-                "wait_agent: nonempty targets selects completion waiting; do not combine it with mailbox_only or cursor. completion_mode requires targets",
+                "agent_team/wait: nonempty targets selects completion waiting; do not combine it with mailbox_only or cursor. completion_mode requires targets",
                 "wait_agent_arguments",
             )));
         }
@@ -128,7 +128,7 @@ impl Handler {
         }) {
             return Err(FunctionCallError::structured(ToolFailure::handler_refusal(
                 ToolFailureCode::InvalidInput,
-                "wait_agent: acceptance requires nonempty targets with nonempty criterion selections",
+                "agent_team/wait: acceptance requires nonempty targets with nonempty criterion selections",
                 "wait_agent_arguments",
             )));
         }

@@ -62,7 +62,7 @@ impl CodeModeService {
         let error = self.availability.as_ref().err()?;
         (!self.unavailable_warning_emitted.swap(true, Ordering::Relaxed)).then(|| {
             format!(
-                "Code Mode is unavailable because {error}. Tools run only through Code Mode, so tool calls fail closed until this is fixed; check that the matching `codex-code-mode-host` is installed and Code Mode is permitted."
+                "Code Mode is unavailable because {error}. Cells and ordinary nested tool calls fail closed until this is fixed; check that the matching `codex-code-mode-host` is installed and Code Mode is permitted."
             )
         })
     }

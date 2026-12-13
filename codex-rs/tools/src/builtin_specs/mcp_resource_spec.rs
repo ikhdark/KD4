@@ -10,13 +10,13 @@ pub fn create_list_mcp_resources_tool() -> ToolSpec {
         (
             "server".to_string(),
             nonblank_selector(
-                "MCP server name. Omit to list the selected resource kind from every configured server.",
+                "MCP server name. Omit to list the selected resource kind from eligible enabled servers supporting resources.",
             ).allow_null(),
         ),
         (
             "cursor".to_string(),
             nonblank_selector(
-                "Opaque cursor for an explicit single-server page. Omit to collect all bounded pages from the selected server or servers. A cursor requires `server` and must come from the same resource kind.",
+                "Opaque cursor for an explicit single-server page. Omit to start at the first page; page_only, prefix stopping, bounds or failures can limit collection. A cursor requires `server` and must come from the same resource kind.",
             ).allow_null(),
         ),
         page_only_property(),
@@ -110,7 +110,7 @@ fn page_only_property() -> (String, JsonSchema) {
     (
         "page_only".to_string(),
         JsonSchema::boolean(Some(
-            "With an explicit server, request just one page: the first page without a cursor or the continuation page with a cursor. Omit or set false to preserve exhaustive listing when no cursor is supplied.".to_string(),
+            "With an explicit server, request just one page: the first page without a cursor or the continuation page with a cursor. Omit or set false without a cursor for bounded collection subject to any prefix stop.".to_string(),
         )),
     )
 }

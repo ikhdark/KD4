@@ -91,8 +91,10 @@ pub(super) const fn default_enabled() -> bool {
 #[ts(export_to = "v2/")]
 pub struct PtyTerminalSize {
     /// Terminal height in character cells.
+    #[schemars(range(min = 1))]
     pub rows: u16,
     /// Terminal width in character cells.
+    #[schemars(range(min = 1))]
     pub cols: u16,
 }
 

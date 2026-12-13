@@ -602,7 +602,7 @@
     },
     "AppsInstalledParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Read the authoritative installed connector runtime snapshot.",
+      "description": "Without authentication or with workspace plugins disabled, returns no apps. Otherwise both reads and refreshes fail: no supported KD4 connector runtime publishes an installed-app snapshot. Use `app/read` for directory metadata.",
       "properties": {
         "forceRefresh": {
           "description": "Request a live refresh before reading. A missing runtime is an error, not an empty set.",
@@ -621,7 +621,7 @@
     },
     "AppsInstalledResponse": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Installed connectors from one committed snapshot. Missing runtime evidence is an RPC error.",
+      "description": "Installed connectors, empty when unauthenticated or workspace plugins are disabled. A missing runtime snapshot for an enabled workspace is an RPC error.",
       "properties": {
         "apps": {
           "items": {
@@ -845,7 +845,18 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "loginId": {
-          "type": "string"
+          "allOf": [
+            {
+              "description": "UUID returned by the login flow.",
+              "type": "string"
+            },
+            {
+              "not": {
+                "pattern": "\\s"
+              },
+              "pattern": "^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\\{[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\\}|[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$"
+            }
+          ]
         }
       },
       "required": [
@@ -877,6 +888,7 @@
     "ClientInfo": {
       "properties": {
         "name": {
+          "description": "Must be a valid HTTP header value.",
           "type": "string"
         },
         "title": {
@@ -3332,7 +3344,7 @@
           "type": "object"
         },
         {
-          "description": "Execute a standalone command (argv vector) under the server's sandbox.",
+          "description": "Execute a standalone command (argv vector) subject to server permission checks, without sandbox isolation.",
           "properties": {
             "id": {
               "$ref": "#/definitions/RequestId"
@@ -4109,10 +4121,10 @@
     },
     "CommandExecOutputDeltaNotification": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Base64-encoded output chunk emitted for a streaming `command/exec` request.\n\nThese notifications are connection-scoped. If the originating connection closes, the server terminates the process.",
+      "description": "Base64-encoded output chunk emitted for a streaming `command/exec` request.\n\nThese notifications are connection-scoped. If the originating connection closes, the server requests termination; this does not confirm process exit.",
       "properties": {
         "capReached": {
-          "description": "`true` on the final streamed chunk for a stream when `outputBytesCap` truncated later output on that stream.",
+          "description": "True on a final streamed chunk if emitted after output was truncated by `outputBytesCap`. Consult terminal capture for completeness.",
           "type": "boolean"
         },
         "deltaBase64": {
@@ -4308,7 +4320,7 @@
           }
         }
       ],
-      "description": "Run a standalone command (argv vector) in the server sandbox without creating a thread or turn.\n\nThe final `command/exec` response is deferred until the process exits and is sent only after all `command/exec/outputDelta` notifications for that connection have been emitted.",
+      "description": "Run a standalone command without creating a thread or turn. KD4 launches directly without sandbox isolation and rejects unsupported permission profiles.\n\nA successful response follows exit and any `command/exec/outputDelta` notifications. Append `stdoutBase64` and `stderrBase64` suffixes when present; use the capture fields to check completeness. An RPC error with `data.kind = process_exit_unconfirmed` can precede exit. Cleanup is pending; do not repeat the command.",
       "properties": {
         "command": {
           "description": "Command argv vector. Empty arrays are rejected.",
@@ -4386,14 +4398,14 @@
           "type": "boolean"
         },
         "streamStdoutStderr": {
-          "description": "Stream stdout/stderr via `command/exec/outputDelta` notifications.\n\nStreamed bytes are not duplicated into the final response and require a client-supplied `processId`.",
+          "description": "Stream stdout/stderr via `command/exec/outputDelta` notifications.\n\nStreamed bytes are not duplicated into the final response and require a client-supplied `processId`. Do not suppress these notifications: filtered deltas are not replayed in the final response.",
           "type": "boolean"
         },
         "timeoutMs": {
           "description": "Optional timeout in milliseconds.\n\nWhen omitted, the server default applies. Cannot be combined with `disableTimeout`.",
           "format": "int64",
           "maximum": 9223372036854775807,
-          "minimum": -9223372036854775808,
+          "minimum": 0.0,
           "type": [
             "integer",
             "null"
@@ -4442,17 +4454,17 @@
     },
     "CommandExecResponse": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Final buffered result for `command/exec`.",
+      "description": "Final buffered result for `command/exec`. Capture describes the process streams, not client receipt. Deltas filtered by `optOutNotificationMethods` are not included in the buffered suffix.",
       "properties": {
         "exitCode": {
-          "description": "Process exit code.",
+          "description": "Process exit code, or 124 on timeout. An exit code of 124 alone does not prove timeout.",
           "format": "int32",
           "maximum": 2147483647,
           "minimum": -2147483648,
           "type": "integer"
         },
         "stderr": {
-          "description": "Buffered stderr capture.\n\nWhen streaming, contains only the undelivered suffix, or is empty if every captured byte was sent via `command/exec/outputDelta`.",
+          "description": "Buffered stderr capture.\n\nWhen streaming, contains only the suffix not handed off for delta delivery.",
           "type": "string"
         },
         "stderrBase64": {
@@ -4478,7 +4490,7 @@
           ]
         },
         "stdout": {
-          "description": "Buffered stdout capture.\n\nWhen streaming, contains only the undelivered suffix, or is empty if every captured byte was sent via `command/exec/outputDelta`.",
+          "description": "Buffered stdout capture.\n\nWhen streaming, contains only the suffix not handed off for delta delivery.",
           "type": "string"
         },
         "stdoutBase64": {
@@ -4536,14 +4548,47 @@
     },
     "CommandExecWriteParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Write stdin bytes to a running `command/exec` session, close stdin, or both.",
+      "anyOf": [
+        {
+          "properties": {
+            "deltaBase64": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "deltaBase64"
+          ],
+          "title": "DeltaBase64v2::CommandExecWriteParams"
+        },
+        {
+          "properties": {
+            "closeStdin": {
+              "const": true
+            }
+          },
+          "required": [
+            "closeStdin"
+          ],
+          "title": "CloseStdinv2::CommandExecWriteParams"
+        }
+      ],
+      "description": "Supply `deltaBase64` (at most 4 MiB decoded), set `closeStdin` to true, or do both for pipe stdin.",
       "properties": {
         "closeStdin": {
           "description": "Close pipe stdin after queued bytes. PTYs reject requests with this flag before accepting any bytes from the same request, even when `deltaBase64` is set. No terminal-control bytes are synthesized.",
           "type": "boolean"
         },
         "deltaBase64": {
+          "anyOf": [
+            {
+              "maxLength": 5592404
+            },
+            {
+              "pattern": "==$"
+            }
+          ],
           "description": "Optional stdin bytes encoded as standard padded base64.",
+          "maxLength": 5592408,
           "not": {
             "pattern": "[^A-Za-z0-9+/=]",
             "type": "string"
@@ -4854,7 +4899,7 @@
           ]
         },
         "filePath": {
-          "description": "Path to the config file to write; defaults to the user's `config.toml` when omitted.",
+          "description": "Absolute path to the configured user file. Omit or pass null for the default. Other config layers are read-only.",
           "type": [
             "string",
             "null"
@@ -5003,7 +5048,7 @@
           "type": "object"
         },
         {
-          "description": "User config layer from $CODEX_HOME/config.toml. This layer is special in that it is expected to be: - writable by the user - generally outside the workspace directory",
+          "description": "Active user config layer (by default, $CODEX_HOME/config.toml). This layer is special in that it is expected to be: - writable by the user - generally outside the workspace directory",
           "properties": {
             "file": {
               "allOf": [
@@ -5011,7 +5056,7 @@
                   "$ref": "#/definitions/AbsolutePathBuf"
                 }
               ],
-              "description": "This is the path to the user's config.toml file, though it is not guaranteed to exist."
+              "description": "Active user configuration path, which may not exist yet."
             },
             "profile": {
               "description": "Name of the selected profile config layered on top of the base user config, when this layer represents one.",
@@ -5123,10 +5168,12 @@
           ]
         },
         "explainPaths": {
-          "description": "Explain selected dotted key paths instead of returning config values and layers. Only allowlisted scalar settings can expose raw values; environment values and layer filenames are not returned.",
+          "description": "Explain 1–16 dotted key paths instead of returning config values and layers. Only allowlisted scalar settings can expose raw values; environment values and layer filenames are not returned.",
           "items": {
             "type": "string"
           },
+          "maxItems": 16,
+          "minItems": 1,
           "type": [
             "array",
             "null"
@@ -5216,6 +5263,7 @@
           ]
         },
         "allowedSandboxModes": {
+          "description": "Legacy requirements field. KD4 rejects requirements that mandate sandbox modes.",
           "items": {
             "$ref": "#/definitions/SandboxMode"
           },
@@ -5225,6 +5273,7 @@
           ]
         },
         "allowedWindowsSandboxImplementations": {
+          "description": "Legacy field. KD4 rejects Windows sandbox implementation requirements.",
           "items": {
             "$ref": "#/definitions/WindowsSandboxSetupMode"
           },
@@ -5309,7 +5358,7 @@
           ]
         },
         "filePath": {
-          "description": "Path to the config file to write; defaults to the user's `config.toml` when omitted.",
+          "description": "Absolute path to the configured user file. Omit or pass null for the default. Other config layers are read-only.",
           "type": [
             "string",
             "null"
@@ -5381,7 +5430,7 @@
                   "$ref": "#/definitions/AbsolutePathBuf"
                 }
               ],
-              "description": "Canonical path to the config file that was written."
+              "description": "Absolute user config path. May retain an equivalent path supplied by the caller."
             },
             {
               "not": {
@@ -5673,6 +5722,7 @@
       "properties": {
         "creditId": {
           "description": "Opaque reset-credit identifier to redeem. When omitted, the backend selects the next available credit.",
+          "minLength": 1,
           "type": [
             "string",
             "null"
@@ -5680,6 +5730,7 @@
         },
         "idempotencyKey": {
           "description": "Identifies one logical reset attempt. A UUID is recommended; reuse the same value when retrying that attempt.",
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -6267,7 +6318,7 @@
           "additionalProperties": {
             "type": "boolean"
           },
-          "description": "Process-wide runtime feature enablement keyed by canonical feature name.\n\nOnly named features are updated. Omitted features are left unchanged. Send an empty map for a no-op.",
+          "description": "Process-wide runtime feature enablement keyed by canonical feature name.\n\nOnly `auth_elicitation` is currently supported. Other keys are ignored. Omitted features are left unchanged. Send an empty map for a no-op.",
           "type": "object"
         }
       },
@@ -6799,6 +6850,7 @@
           "items": {
             "$ref": "#/definitions/AbsolutePathBuf"
           },
+          "minItems": 1,
           "type": "array"
         },
         "watchId": {
@@ -7002,9 +7054,10 @@
       "description": "Options for one directory page.",
       "properties": {
         "cursor": {
-          "description": "Opaque cursor from the previous page of this exact path on this server.",
+          "description": "Opaque, unpadded base64url cursor from the previous page of this exact path on this server.",
           "maxLength": 6144,
           "minLength": 1,
+          "pattern": "^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])?$",
           "type": [
             "string",
             "null"
@@ -7142,7 +7195,7 @@
           "description": "Absolute path to read. Accepts a native path or a `file:` URI."
         },
         "start": {
-          "description": "Zero-based starting byte offset.",
+          "description": "Zero-based byte offset. At EOF the result is empty. Offsets beyond EOF and ranges where `start + len` would overflow u64 are rejected.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -7291,7 +7344,7 @@
     "FsWatchParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "additionalProperties": false,
-      "description": "Start filesystem watch notifications for an absolute path.",
+      "description": "Start filesystem watch notifications for an absolute path. Nonrecursive watch. Limits: 128 watches per connection, 1,024 per server.",
       "properties": {
         "path": {
           "allOf": [
@@ -7299,10 +7352,10 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Absolute file or directory path to watch. Accepts a native path or a `file:` URI."
+          "description": "Absolute file or directory path to watch. Accepts a native path or a `file:` URI. The decoded native path is limited to 128 KiB."
         },
         "watchId": {
-          "description": "Connection-scoped watch identifier used for `fs/unwatch` and `fs/changed`.",
+          "description": "Connection-scoped identifier for `fs/unwatch` and `fs/changed`, at most 1,024 UTF-8 bytes.",
           "type": "string"
         }
       },
@@ -7323,7 +7376,7 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Canonicalized path associated with the watch. Non-Unicode paths use `file:` URIs."
+          "description": "Path matched at registration, not necessarily canonicalized. Non-Unicode paths use `file:` URIs."
         }
       },
       "required": [
@@ -7526,6 +7579,7 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "cancellationToken": {
+          "description": "Cancels the previous request with this value on the same connection.",
           "type": [
             "string",
             "null"
@@ -7710,6 +7764,7 @@
     },
     "FuzzyFileSearchSessionCompletedNotification": {
       "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Final results for the current query. Stopping the session or replacing the query can discard a completion that has not yet been delivered.",
       "properties": {
         "cancelled": {
           "type": "boolean"
@@ -7756,6 +7811,7 @@
           "type": "array"
         },
         "sessionId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -8860,10 +8916,11 @@
           "type": "boolean"
         },
         "optOutNotificationMethods": {
-          "description": "App-server notification method names to suppress for this connection (for example `thread/started`). Matching is exact and case-sensitive. Unrecognized names do not suppress any notification; the server logs their positions. Transport control frames are negotiated separately.",
+          "description": "App-server notification method names to suppress for this connection (for example `thread/started`). Matching is exact and case-sensitive. Unrecognized names do not suppress any notification; the server logs their positions. Transport control frames are negotiated separately. At most 256 entries, each at most 1,024 UTF-8 bytes.",
           "items": {
             "type": "string"
           },
+          "maxItems": 256,
           "type": [
             "array",
             "null"
@@ -9452,10 +9509,10 @@
       "type": "object"
     },
     "ManagedFileSystemPermissions_for_AbsolutePathBuf": {
-      "description": "Filesystem permissions for profiles where Codex owns sandbox construction.",
+      "description": "Managed filesystem policy. KD4 does not provide sandbox isolation.",
       "oneOf": [
         {
-          "description": "Apply a managed filesystem sandbox from the listed entries.",
+          "description": "Restrict filesystem access to the listed entries. Requires an isolating backend.",
           "properties": {
             "entries": {
               "items": {
@@ -9488,7 +9545,7 @@
           "type": "object"
         },
         {
-          "description": "Apply a managed sandbox that allows all filesystem access.",
+          "description": "Allow all filesystem access.",
           "properties": {
             "type": {
               "enum": [
@@ -9612,6 +9669,7 @@
           ]
         },
         "source": {
+          "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
           "type": "string"
         },
         "sparsePaths": {
@@ -9681,6 +9739,8 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "marketplaceName": {
+          "description": "Local marketplace segment. Reserved Windows device names are invalid.",
+          "pattern": "^[A-Za-z0-9_-]+$",
           "type": "string"
         }
       },
@@ -10175,7 +10235,13 @@
     "McpServerToolCallResponse": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
-        "_meta": true,
+        "_meta": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "content": {
           "items": {
             "$ref": "#/definitions/McpToolContentBlock"
@@ -10364,10 +10430,44 @@
               ]
             },
             "annotations": {
-              "additionalProperties": true,
-              "type": [
-                "object",
-                "null"
+              "allOf": [
+                {
+                  "additionalProperties": true,
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                {
+                  "properties": {
+                    "audience": {
+                      "items": {
+                        "enum": [
+                          "user",
+                          "assistant"
+                        ]
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "lastModified": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "priority": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    }
+                  }
+                }
               ]
             },
             "text": {
@@ -10398,10 +10498,44 @@
               ]
             },
             "annotations": {
-              "additionalProperties": true,
-              "type": [
-                "object",
-                "null"
+              "allOf": [
+                {
+                  "additionalProperties": true,
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                {
+                  "properties": {
+                    "audience": {
+                      "items": {
+                        "enum": [
+                          "user",
+                          "assistant"
+                        ]
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "lastModified": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "priority": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    }
+                  }
+                }
               ]
             },
             "data": {
@@ -10436,10 +10570,44 @@
               ]
             },
             "annotations": {
-              "additionalProperties": true,
-              "type": [
-                "object",
-                "null"
+              "allOf": [
+                {
+                  "additionalProperties": true,
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                {
+                  "properties": {
+                    "audience": {
+                      "items": {
+                        "enum": [
+                          "user",
+                          "assistant"
+                        ]
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "lastModified": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "priority": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    }
+                  }
+                }
               ]
             },
             "data": {
@@ -10474,10 +10642,44 @@
               ]
             },
             "annotations": {
-              "additionalProperties": true,
-              "type": [
-                "object",
-                "null"
+              "allOf": [
+                {
+                  "additionalProperties": true,
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                {
+                  "properties": {
+                    "audience": {
+                      "items": {
+                        "enum": [
+                          "user",
+                          "assistant"
+                        ]
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "lastModified": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "priority": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    }
+                  }
+                }
               ]
             },
             "resource": {
@@ -10499,7 +10701,7 @@
           "type": "object"
         },
         {
-          "description": "A known resource that the server is capable of reading.",
+          "description": "Resource link returned by an MCP tool.",
           "properties": {
             "_meta": {
               "additionalProperties": true,
@@ -10509,12 +10711,46 @@
               ]
             },
             "annotations": {
-              "anyOf": [
+              "allOf": [
                 {
-                  "$ref": "#/definitions/McpResourceAnnotations"
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/McpResourceAnnotations"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 {
-                  "type": "null"
+                  "properties": {
+                    "audience": {
+                      "items": {
+                        "enum": [
+                          "user",
+                          "assistant"
+                        ]
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "lastModified": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "priority": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    }
+                  }
                 }
               ]
             },
@@ -10543,9 +10779,9 @@
               "type": "string"
             },
             "size": {
-              "format": "int64",
-              "maximum": 9223372036854775807,
-              "minimum": -9223372036854775808,
+              "format": "uint64",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -10565,7 +10801,6 @@
               "type": "string"
             },
             "uri": {
-              "format": "uri",
               "type": "string"
             }
           },
@@ -10790,7 +11025,7 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "cursor": {
-          "description": "Opaque pagination cursor returned by a previous call.",
+          "description": "Opaque pagination cursor from this server and catalog. If the catalog or `includeHidden` changes, restart without a cursor.",
           "type": [
             "string",
             "null"
@@ -11436,7 +11671,7 @@
     "PermissionProfileSummary": {
       "properties": {
         "allowed": {
-          "description": "Whether the effective requirements allow selecting this profile.",
+          "description": "Whether both the effective requirements and the Windows execution backend allow this profile.",
           "type": "boolean"
         },
         "description": {
@@ -11461,7 +11696,7 @@
       "description": "Canonical active runtime permissions for a conversation, turn, or command.",
       "oneOf": [
         {
-          "description": "Codex owns sandbox construction for this profile.",
+          "description": "Managed policy. KD4 rejects profiles that require isolation.",
           "properties": {
             "file_system": {
               "$ref": "#/definitions/ManagedFileSystemPermissions_for_AbsolutePathBuf"
@@ -11694,6 +11929,10 @@
       "description": "Select exactly one marketplace. The unused selector may be omitted or null.",
       "else": {
         "properties": {
+          "pluginName": {
+            "pattern": "^[A-Za-z0-9_~-]+$",
+            "type": "string"
+          },
           "remoteMarketplaceName": {
             "type": "string"
           }
@@ -12107,6 +12346,10 @@
       "description": "Select exactly one marketplace. The unused selector may be omitted or null.",
       "else": {
         "properties": {
+          "pluginName": {
+            "pattern": "^[A-Za-z0-9_~-]+$",
+            "type": "string"
+          },
           "remoteMarketplaceName": {
             "type": "string"
           }
@@ -12206,6 +12449,7 @@
       "properties": {
         "remotePluginId": {
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9_~-]+$",
           "type": "string"
         }
       },
@@ -12315,6 +12559,7 @@
       "properties": {
         "remotePluginId": {
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9_~-]+$",
           "type": "string"
         }
       },
@@ -12454,11 +12699,21 @@
     },
     "PluginShareSaveParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
+      "if": {
+        "properties": {
+          "remotePluginId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "remotePluginId"
+        ]
+      },
       "properties": {
         "discoverability": {
           "anyOf": [
             {
-              "$ref": "#/definitions/PluginShareDiscoverability"
+              "$ref": "#/definitions/PluginShareUpdateDiscoverability"
             },
             {
               "type": "null"
@@ -12472,13 +12727,14 @@
         "remotePluginId": {
           "description": "Omit or pass null to create a share; supply the remote ID to republish its contents.",
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9_~-]+$",
           "type": [
             "string",
             "null"
           ]
         },
         "shareTargets": {
-          "description": "On creation, omit or pass null to leave targets unspecified, or pass [] to supply no explicit targets. UNLISTED still grants workspace link access. On republishing, omit or pass null to leave targets unchanged; any array is rejected. Identical entries are collapsed; conflicting roles for one principal are rejected.",
+          "description": "On creation, omit or pass null to leave targets unspecified, or pass [] to supply no explicit targets. UNLISTED still grants workspace link access. On republishing, omit or pass null to leave targets unchanged; any array is rejected. Only user and group targets are accepted, not workspace principals. Identical entries are collapsed; conflicting roles for one principal are rejected.",
           "items": {
             "$ref": "#/definitions/PluginShareTarget"
           },
@@ -12491,6 +12747,16 @@
       "required": [
         "pluginPath"
       ],
+      "then": {
+        "properties": {
+          "discoverability": {
+            "type": "null"
+          },
+          "shareTargets": {
+            "type": "null"
+          }
+        }
+      },
       "title": "PluginShareSaveParams",
       "type": "object"
     },
@@ -12517,7 +12783,17 @@
           "type": "string"
         },
         "principalType": {
-          "$ref": "#/definitions/PluginSharePrincipalType"
+          "allOf": [
+            {
+              "$ref": "#/definitions/PluginSharePrincipalType"
+            },
+            {
+              "enum": [
+                "user",
+                "group"
+              ]
+            }
+          ]
         },
         "role": {
           "$ref": "#/definitions/PluginShareTargetRole"
@@ -12557,10 +12833,11 @@
         },
         "remotePluginId": {
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9_~-]+$",
           "type": "string"
         },
         "shareTargets": {
-          "description": "Identical entries are collapsed; conflicting roles for one principal are rejected.",
+          "description": "Only user and group targets are accepted, not workspace principals. Identical entries are collapsed; conflicting roles for one principal are rejected.",
           "items": {
             "$ref": "#/definitions/PluginShareTarget"
           },
@@ -12599,11 +12876,13 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "remoteMarketplaceName": {
+          "description": "Use a remote marketplace name returned by the catalog.",
           "minLength": 1,
           "type": "string"
         },
         "remotePluginId": {
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9_~-]+$",
           "type": "string"
         },
         "skillName": {
@@ -12862,7 +13141,8 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "pluginId": {
-          "minLength": 1,
+          "description": "Remote ID or local plugin@marketplace key. Local segments cannot be Windows device names.",
+          "pattern": "^(?:[A-Za-z0-9_~-]+|[A-Za-z0-9_-]+@[A-Za-z0-9_-]+)$",
           "type": "string"
         }
       },
@@ -13343,14 +13623,14 @@
           "description": "Terminal width in character cells.",
           "format": "uint16",
           "maximum": 65535,
-          "minimum": 0,
+          "minimum": 1.0,
           "type": "integer"
         },
         "rows": {
           "description": "Terminal height in character cells.",
           "format": "uint16",
           "maximum": 65535,
-          "minimum": 0,
+          "minimum": 1.0,
           "type": "integer"
         }
       },
@@ -14054,7 +14334,13 @@
       "anyOf": [
         {
           "properties": {
-            "_meta": true,
+            "_meta": {
+              "additionalProperties": true,
+              "type": [
+                "object",
+                "null"
+              ]
+            },
             "mimeType": {
               "type": [
                 "string",
@@ -14077,7 +14363,13 @@
         },
         {
           "properties": {
-            "_meta": true,
+            "_meta": {
+              "additionalProperties": true,
+              "type": [
+                "object",
+                "null"
+              ]
+            },
             "blob": {
               "type": "string"
             },
@@ -16065,7 +16357,7 @@
           "$ref": "#/definitions/SkillScope"
         },
         "shortDescription": {
-          "description": "Legacy short_description from SKILL.md. Prefer SKILL.json interface.short_description.",
+          "description": "Legacy SKILL.md short description or a local description override. For display, prefer `interface.shortDescription` from agents/openai.yaml.",
           "type": [
             "string",
             "null"
@@ -17238,7 +17530,7 @@
     "ThreadForkParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "additionalProperties": false,
-      "description": "There are two ways to fork a thread: 1. By thread_id: load the thread from disk by thread_id and fork it into a new thread. 2. By path: load the thread from disk by path and fork it into a new thread.\n\nIf using a non-empty path, the thread_id param will be ignored. Empty string path values are treated as absent.\n\nPrefer using thread_id whenever possible.",
+      "description": "Fork a persisted thread by `threadId` (preferred) or rollout `path`. A nonempty path overrides `threadId`. An empty path is treated as absent.",
       "properties": {
         "approvalPolicy": {
           "anyOf": [
@@ -17280,7 +17572,7 @@
           "type": "boolean"
         },
         "lastTurnId": {
-          "description": "Optional last turn id to fork through, inclusive.\n\nWhen specified, turns after `last_turn_id` are omitted from the fork. The referenced turn cannot be in progress.",
+          "description": "Optional last turn id to fork through, inclusive.\n\nThe turn must remain in history after rollbacks and have persisted start and terminal boundaries, with no other turn starting between them. Later turns are omitted.",
           "type": [
             "string",
             "null"
@@ -17295,7 +17587,7 @@
         },
         "path": {
           "default": null,
-          "description": "[UNSTABLE] Specify the rollout path to fork from. If specified, the thread_id param will be ignored.",
+          "description": "[UNSTABLE] Specify the rollout path to fork from. Only a nonempty path overrides `threadId`.",
           "type": [
             "string",
             "null"
@@ -17404,7 +17696,7 @@
               "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
             }
           ],
-          "description": "Exact permission profile enforced for this thread."
+          "description": "Effective permission profile. KD4 rejects profiles requiring sandbox isolation."
         },
         "reasoningEffort": {
           "anyOf": [
@@ -18468,7 +18760,7 @@
           "type": "string"
         },
         "turnId": {
-          "description": "Optional turn id to filter by. When omitted, returns a flat list across the thread without turn IDs. To group by turn, use `thread/turns/list` or query a known turn and retain its ID with the results.",
+          "description": "Optional turn id to filter by. When omitted, returns a flat list across the thread without turn IDs. To group by turn, use `thread/turns/list` or query a known turn and retain its ID with the results. An unknown turn can return an empty live page or a stored-history lookup error.",
           "type": [
             "string",
             "null"
@@ -18516,11 +18808,16 @@
         }
       },
       "required": [
-        "data"
+        "data",
+        "nextCursor",
+        "backwardsCursor"
       ],
       "then": {
         "properties": {
           "backwardsCursor": {
+            "type": "null"
+          },
+          "nextCursor": {
             "type": "null"
           }
         }
@@ -18645,7 +18942,7 @@
           "description": "Optional sort key; defaults to created_at."
         },
         "sourceKinds": {
-          "description": "Optional source filter; when set, only sessions from these source kinds are returned. When omitted or empty, defaults to interactive sources.",
+          "description": "Optional source filter; when set, only sessions from these source kinds are returned. An empty list selects interactive sources. Omission or null selects all sources for parent or ancestor queries, interactive sources otherwise.",
           "items": {
             "$ref": "#/definitions/ThreadSourceKind"
           },
@@ -18706,7 +19003,9 @@
         }
       },
       "required": [
-        "data"
+        "data",
+        "nextCursor",
+        "backwardsCursor"
       ],
       "then": {
         "properties": {
@@ -18745,6 +19044,16 @@
     },
     "ThreadLoadedListResponse": {
       "$schema": "http://json-schema.org/draft-07/schema#",
+      "if": {
+        "properties": {
+          "data": {
+            "maxItems": 0
+          }
+        },
+        "required": [
+          "data"
+        ]
+      },
       "properties": {
         "data": {
           "description": "Thread ids for sessions currently loaded in memory.",
@@ -18762,8 +19071,16 @@
         }
       },
       "required": [
-        "data"
+        "data",
+        "nextCursor"
       ],
+      "then": {
+        "properties": {
+          "nextCursor": {
+            "type": "null"
+          }
+        }
+      },
       "title": "ThreadLoadedListResponse",
       "type": "object"
     },
@@ -19482,7 +19799,7 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "includeTurns": {
-          "description": "When true, include turns and their items from rollout history.",
+          "description": "When true, include turns and their items from rollout history. Defaults to false.",
           "type": "boolean"
         },
         "threadId": {
@@ -19547,7 +19864,7 @@
     },
     "ThreadResumeParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "There are three ways to resume a thread: 1. By thread_id: load the thread from disk by thread_id and resume it. 2. By history: instantiate the thread from memory and resume it. 3. By path: load the thread from disk by path and resume it.\n\nFor non-running threads, the precedence is: history > non-empty path > thread_id. If using history or a non-empty path for a non-running thread, the thread_id param will be ignored.\n\nIf thread_id identifies a running thread, app-server rejoins that thread and treats a non-empty path as a consistency check against the active rollout path. Empty string path values are treated as absent.\n\nRejoining a subscribed or busy thread does not change its permissions. Reasserting the active `:danger-full-access` profile is a no-op; other named `permissions` overrides and conflicting typed overrides are rejected; stale `approvalPolicy` hints are ignored. Cold resume applies configuration overrides.\n\nPrefer using thread_id whenever possible.",
+      "description": "Prefer `threadId` to resume a thread from disk. For a cold resume, supplied `history` takes precedence over a nonempty `path`, which takes precedence over `threadId`. An empty path is treated as absent.\n\nIf `threadId` identifies a loaded thread, `history` is rejected and a nonempty `path` must match the active rollout. Rejoining a busy or subscribed thread preserves its configuration: reasserting the active `:danger-full-access` profile is a no-op; other named permissions and conflicting typed overrides are rejected. Stale `approvalPolicy` hints, `config`, and instruction overrides are ignored. An idle, unsubscribed runtime may instead be retired for a cold resume, which applies the overrides.",
       "properties": {
         "approvalPolicy": {
           "anyOf": [
@@ -19589,7 +19906,7 @@
           "type": "boolean"
         },
         "history": {
-          "description": "[UNSTABLE] FOR CODEX CLOUD - DO NOT USE. If specified, the thread will be resumed with the provided history instead of loaded from disk.",
+          "description": "[UNSTABLE] FOR CODEX CLOUD - DO NOT USE. Use this history instead of loading from disk. Not allowed when `threadId` identifies a loaded thread.",
           "items": {
             "$ref": "#/definitions/ResponseItem"
           },
@@ -19618,7 +19935,7 @@
         },
         "path": {
           "default": null,
-          "description": "[UNSTABLE] Specify the rollout path to resume from. If specified for a non-running thread, the thread_id param will be ignored. If thread_id identifies a running thread, the path must match the active rollout path.",
+          "description": "[UNSTABLE] Specify the rollout path to resume from. A nonempty path overrides `threadId` for cold resume. For a loaded thread it must match the active rollout path.",
           "type": [
             "string",
             "null"
@@ -19738,7 +20055,7 @@
               "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
             }
           ],
-          "description": "Exact permission profile enforced for this thread."
+          "description": "Effective permission profile. KD4 rejects profiles requiring sandbox isolation."
         },
         "reasoningEffort": {
           "anyOf": [
@@ -19783,7 +20100,7 @@
     },
     "ThreadRollbackParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "DEPRECATED: `thread/rollback` will be removed soon.",
+      "description": "Deprecated: `thread/rollback`.",
       "properties": {
         "numTurns": {
           "description": "The number of turns to drop from the end of the thread. Must be >= 1.\n\nThis only modifies the thread's history and does not revert local file changes that have been made by the agent. Clients are responsible for reverting these changes.",
@@ -19812,7 +20129,7 @@
               "$ref": "#/definitions/Thread"
             }
           ],
-          "description": "The updated thread after applying the rollback, with `turns` populated.\n\nThe ThreadItems stored in each Turn are lossy since we explicitly do not persist all agent interactions, such as command executions. This is the same behavior as `thread/resume`."
+          "description": "The updated thread after applying the rollback, with `turns` populated.\n\nAs with `thread/resume`, items are reconstructed from persisted history. They can include command executions but not every transient event."
         }
       },
       "required": [
@@ -19849,7 +20166,8 @@
           ]
         },
         "searchTerm": {
-          "description": "Required query for persisted user and assistant message text. Unlike `thread/list.searchTerm`, results include a matching excerpt from the conversation. Tool calls, command output, and diagnostics do not produce results.",
+          "description": "Nonblank query for persisted user and assistant message text. Unlike `thread/list.searchTerm`, results include a matching excerpt from the conversation. Tool calls, command output, and diagnostics do not produce results.",
+          "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
           "type": "string"
         },
         "sortDirection": {
@@ -19943,7 +20261,9 @@
         }
       },
       "required": [
-        "data"
+        "data",
+        "nextCursor",
+        "backwardsCursor"
       ],
       "then": {
         "properties": {
@@ -20063,7 +20383,7 @@
               "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
             }
           ],
-          "description": "Exact permission profile enforced for this thread."
+          "description": "Effective permission profile. KD4 rejects profiles requiring sandbox isolation."
         },
         "personality": {
           "anyOf": [
@@ -20341,7 +20661,7 @@
               "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
             }
           ],
-          "description": "Exact permission profile enforced for this thread."
+          "description": "Effective permission profile. KD4 rejects profiles requiring sandbox isolation."
         },
         "reasoningEffort": {
           "anyOf": [
@@ -20682,11 +21002,16 @@
         }
       },
       "required": [
-        "data"
+        "data",
+        "nextCursor",
+        "backwardsCursor"
       ],
       "then": {
         "properties": {
           "backwardsCursor": {
+            "type": "null"
+          },
+          "nextCursor": {
             "type": "null"
           }
         }
@@ -20984,38 +21309,7 @@
           ]
         },
         "inputSchema": {
-          "anyOf": [
-            {
-              "properties": {
-                "$schema": {
-                  "type": "string"
-                },
-                "type": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "items": {
-                        "type": "string"
-                      },
-                      "type": "array"
-                    }
-                  ]
-                }
-              },
-              "type": "object"
-            },
-            {
-              "type": "boolean"
-            }
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "outputSchema": {
-          "anyOf": [
+          "allOf": [
             {
               "anyOf": [
                 {
@@ -21045,7 +21339,55 @@
               ]
             },
             {
-              "type": "null"
+              "type": "object"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "outputSchema": {
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "$schema": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      },
+                      "type": "object"
+                    },
+                    {
+                      "type": "boolean"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            {
+              "type": [
+                "object",
+                "null"
+              ]
             }
           ]
         },
@@ -21893,6 +22235,7 @@
           "description": "Override the approval policy for this turn and subsequent turns."
         },
         "clientUserMessageId": {
+          "description": "Retry identity scoped to this thread. While the receipt is retained, retrying the same request returns the original turn without starting another. Reusing the ID with different contents is rejected.",
           "type": [
             "string",
             "null"
@@ -22112,13 +22455,16 @@
           ]
         },
         "expectedTurnId": {
-          "description": "Required turn ID. New steering requires this to match the active turn. A retry with a retained acceptance receipt can return that turn's ID even if it is no longer active.",
+          "description": "Nonempty turn ID. New steering requires this to match the active turn. A retry with a retained acceptance receipt can return that turn's ID even if it is no longer active.",
+          "minLength": 1,
           "type": "string"
         },
         "input": {
+          "description": "New steering requires nonempty input.",
           "items": {
             "$ref": "#/definitions/UserInput"
           },
+          "minItems": 1,
           "type": "array"
         },
         "responsesapiClientMetadata": {
@@ -25496,7 +25842,7 @@
         },
         "backgroundProcessExpected": {
           "default": false,
-          "description": "A retained running process is expected only when the response returned a background process identifier for a later `write_stdin` call.",
+          "description": "A retained running process is expected only when the response returned a background process identifier for a later `manage_process/interact` call.",
           "type": "boolean"
         },
         "callId": {
@@ -26441,11 +26787,16 @@
         }
       },
       "required": [
-        "data"
+        "data",
+        "nextCursor",
+        "backwardsCursor"
       ],
       "then": {
         "properties": {
           "backwardsCursor": {
+            "type": "null"
+          },
+          "nextCursor": {
             "type": "null"
           }
         }

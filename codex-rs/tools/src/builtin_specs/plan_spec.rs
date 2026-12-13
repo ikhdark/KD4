@@ -148,7 +148,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ("criterion_id".into(), JsonSchema::string(None)),
     ]), Some(vec!["assignment_id".into(), "attempt_id".into(), "criterion_id".into()]), Some(false.into()));
     let inventory = JsonSchema {
-        description: Some("Register exact required IDs from an established inventory or record evidence-backed dispositions for individual IDs. Blocked, unverified and not_applicable remain unresolved; neither checklist completion nor a reclassification can remove an inventory obligation. Ordinary rows use the evidence or rationale from the completed work without a native receipt; a no_defect result requires actual completed examination of that in-scope item. Rows explicitly bound to validation_argv or worker_evidence close only as verified with the matching proof.".into()),
+        description: Some("Register exact required IDs from an established inventory (new external IDs cannot start with inventory: or host-delegation-), or record evidence-backed dispositions for individual IDs. Blocked, unverified and not_applicable remain unresolved; neither checklist completion nor a reclassification can remove an inventory obligation. Ordinary rows use the evidence or rationale from the completed work without a native receipt; a no_defect result requires actual completed examination of that in-scope item. Rows explicitly bound to validation_argv or worker_evidence close only as verified with the matching proof.".into()),
         any_of: Some(vec![
             required_value("required", nonempty_array()),
             required_value("dispositions", nonempty_array()),
@@ -197,7 +197,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ("receipt".into(), JsonSchema::string_enum(vec![json!("status_v1"), json!("full_v1")], Some("For routine status updates where only changed statuses and unresolved IDs are needed, request status_v1. Effects other than status-only, no-op, and already-satisfied return the standard view. Use full_v1 for tagged full display state, including per-step CAS revisions. Omission preserves the standard Code Mode view; omitted receipt on direct set and inventory calls may omit unrelated inventory rows.".into()))),
         ("measurements".into(), JsonSchema::object(BTreeMap::from([
             ("requests".into(), bounded_array(annotations, Some(
-                "Optional evidence-backed rework/necessity/time annotations for at most 128 retained requests. Totals require complete classification. Does not complete requirements or authorize work.".into()), 128)),
+                "Optional evidence-backed rework/necessity/time annotations for at most 128 retained requests (32 KiB packet). rework requires revision evidence; any unnecessary label requires necessityEvidenceRef. Totals require complete classification. Does not complete requirements or authorize work.".into()), 128)),
             ("recovery".into(), JsonSchema::object(BTreeMap::from([
                 ("events".into(), bounded_array(JsonSchema::object(
                     BTreeMap::from([("event_id".into(), nonblank_text("Retained native recovery event ID."))]),
@@ -215,7 +215,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ("inventory".into(), inventory.allow_null()),
         ("explanation".into(), JsonSchema::string(None).allow_null()),
         ("expected_revision".into(), JsonSchema::string(Some(
-            "Revision returned by the last update, required after the plan changed since this sampling step. Rejects stale writes without mutation. An exact closure already durably satisfied in this turn may return already_satisfied; do not retry a stale write.".into())).allow_null()),
+            "Use the full returned revision for resolve, worker proof, scope retirement and blocker reporting. For ordinary changes after sampling supply the current revision or, for set by stable IDs, matching expected_step_revisions. Stale writes are rejected without mutation. An exact closure already durably satisfied in this turn may return already_satisfied; do not retry a stale write.".into())).allow_null()),
         ("expected_step_revisions".into(), JsonSchema {
             description: Some("With set and stable step IDs, map each updated step ID to its observed revision from a full_v1 receipt to reject stale changes without replacing the checklist.".into()),
             ..JsonSchema::object(BTreeMap::new(), None, Some(JsonSchema {
@@ -251,7 +251,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
                 ("obligation_ids".into(), JsonSchema {
                     min_items: Some(1),
                     ..JsonSchema::array(JsonSchema::string(None), Some(
-                        "Exact still-unresolved requirement IDs. Complete independently ready work first. An admitted report asks the user for the missing prerequisite on an interactive turn; it never resolves these IDs.".into()))
+                        "Every unresolved ID must be listed and name the same exact prerequisite. Complete independently ready work first. Only an interactive root turn can open the question; it never resolves these IDs.".into()))
                 }),
                 ("receipt_call_id".into(), JsonSchema::string(Some(
                     "The receipt_call_id from a current native read_file NotFound in the primary environment.".into()))),

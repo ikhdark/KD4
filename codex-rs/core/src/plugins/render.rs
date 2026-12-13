@@ -35,11 +35,17 @@ pub(crate) fn render_explicit_plugin_instructions(
         ));
     }
 
+    if !plugin.app_connector_ids.is_empty() {
+        lines.push(
+            "- This plugin declares app connectors. Check the current app catalog for availability and authorization; the declaration alone grants neither.".to_string(),
+        );
+    }
+
     if lines.len() == 1 {
         return None;
     }
 
-    lines.push("Use these plugin-associated capabilities to help solve the task.".to_string());
+    lines.push("Use relevant plugin capabilities only when available and authorized.".to_string());
 
     Some(lines.join("\n"))
 }

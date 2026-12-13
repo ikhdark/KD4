@@ -52,6 +52,16 @@ pub struct WorkflowCheckpoint {
 }
 
 impl WorkflowCheckpoint {
+    pub fn has_authored_references(text: &str) -> bool {
+        let definitions = PolicyDefinitions::from_text(text);
+        WORKFLOW_POLICIES
+            .into_iter()
+            .chain([AUTHORED_REVIEW_POLICY, FILE_EDIT_POLICY, GUIDANCE_EDIT_POLICY])
+            .chain(VERIFICATION_POLICIES)
+            .chain(AUTHORED_COMPLETION_POLICIES)
+            .any(|policy| definitions.get(policy.0).is_some())
+    }
+
     pub fn for_history(
         items: &[ResponseItem],
         base_policy: &str,

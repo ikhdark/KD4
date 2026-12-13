@@ -122,7 +122,7 @@ fn catalog_preview(tools: &[Value]) -> Option<Value> {
             "total": tools.len(),
             "omitted": omitted,
             "descriptions_shortened": descriptions_shortened,
-            "recovery": "Use read_tool_output on the retained output for the complete catalog."
+            "recovery": "Use read_tool_output on the retained output with a root JSON pointer (empty string) or bounded byte ranges; follow continuations for the complete catalog."
         })
     };
     // Reserve the enclosing JSON and the largest possible metadata first.

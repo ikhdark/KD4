@@ -511,7 +511,7 @@ fn find_spawn_agent_model_name(
             };
             // Leading text matched by multi_agents_v2/spawn.rs pre_effect_settings_refusal.
             FunctionCallError::RespondToModel(format!(
-                "Unknown model `{requested_preview}{requested_suffix}` for spawn_agent. Available models ({catalog_size} total): {suggestions}.{catalog_hint}"
+                "Unknown model `{requested_preview}{requested_suffix}` for agent_control/spawn. Available models ({catalog_size} total): {suggestions}.{catalog_hint}"
             ))
         })
 }

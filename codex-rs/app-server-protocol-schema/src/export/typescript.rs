@@ -107,6 +107,90 @@ pub(super) fn prettier_file_batches<'a>(
     Ok(batches)
 }
 
+// ts-rs emits the shared payload shapes. Narrow only the messages whose wire
+// contracts constrain those shapes, keeping the generated fields and imports.
+pub(super) fn apply_wire_constraints(v2: &Path, experimental_api: bool) -> Result<()> {
+    let stdin = "({ deltaBase64: string } | { closeStdin: true })";
+    let marketplace = "({ marketplacePath: string, remoteMarketplaceName?: null } | { marketplacePath?: null, remoteMarketplaceName: string })";
+    let hook_scope = r#"({ run: { scope: "thread" } } | { run: { scope: "turn" }, turnId: string })"#;
+    let hook_preview = format!(
+        r#"{hook_scope} & {{ run: {{ status: "running", entries: [], completedAt: null, durationMs: null }} }}"#
+    );
+    let nonempty_input = "{ input: [SubmittedUserInput, ...SubmittedUserInput[]] }";
+    let stable = [
+        ("ThreadQueueAddParams", nonempty_input),
+        ("ThreadQueueReplaceParams", nonempty_input),
+        ("ThreadQueueUpdateParams", nonempty_input),
+        ("TurnSteerParams", nonempty_input),
+        (
+            "ThreadInjectItemsParams",
+            "{ items: [InjectedResponseItem, ...InjectedResponseItem[]] }",
+        ),
+        ("ThreadListParams", "({ parentThreadId?: null } | { ancestorThreadId?: null })"),
+        ("ProjectListParams", "({ sortKey: ProjectSortKey } | { sortDirection?: null })"),
+        (
+            "SkillsConfigWriteParams",
+            "({ path: AbsolutePathBuf, name?: null } | { path?: null, name: string })",
+        ),
+        ("ConfigReadParams", "{ explainPaths?: [string, ...string[]] | null }"),
+        (
+            "CommandExecParams",
+            concat!(
+                "{ command: [string, ...string[]] }",
+                " & ({ processId: string } | { tty?: false, streamStdin?: false, streamStdoutStderr?: false, disableTimeout?: false })",
+                " & ({ tty: true } | { size?: null })",
+                " & ({ disableTimeout?: false } | { timeoutMs?: null })",
+                " & ({ disableOutputCap?: false } | { outputBytesCap?: null })",
+            ),
+        ),
+        (
+            "CommandExecutionRequestApprovalParams",
+            "{ availableDecisions?: [CommandExecutionApprovalDecision, ...CommandExecutionApprovalDecision[]] | null }",
+        ),
+        (
+            "TurnCompletedNotification",
+            r#"{ turn: { status: Exclude<Turn["status"], "inProgress"> } }"#,
+        ),
+        (
+            "ItemCompletedNotification",
+            r#"{ item: Exclude<ThreadItem, { type: "mcpToolCall" }> | (Extract<ThreadItem, { type: "mcpToolCall" }> & { status: Exclude<Extract<ThreadItem, { type: "mcpToolCall" }>["status"], "inProgress"> }) }"#,
+        ),
+        (
+            "McpServerElicitationRequestResponse",
+            r#"({ action: "accept" } | { action: Exclude<McpServerElicitationAction, "accept">, content?: null })"#,
+        ),
+        ("HookStartedNotification", hook_preview.as_str()),
+        ("HookCompletedNotification", hook_scope),
+        ("PluginReadParams", marketplace),
+        ("PluginInstallParams", marketplace),
+        (
+            "PluginShareSaveParams",
+            "({ remotePluginId?: null } | { remotePluginId: string, discoverability?: null, shareTargets?: null })",
+        ),
+        ("CommandExecWriteParams", stdin),
+        (
+            "McpServerStatus",
+            "{ tools: Record<string, Tool & { inputSchema: Record<string, unknown>, outputSchema?: Record<string, unknown> | null }> }",
+        ),
+    ];
+    let experimental = [
+        ("ProcessWriteStdinParams", stdin),
+        (
+            "ProcessSpawnParams",
+            "{ command: [string, ...string[]] } & ({ tty: true } | { size?: null })",
+        ),
+    ];
+    let constraints = stable.iter().chain(experimental.iter().filter(|_| experimental_api));
+    for &(name, constraint) in constraints {
+        let path = v2.join(format!("{name}.ts"));
+        let content = fs::read_to_string(&path)?;
+        let (prefix, body, suffix) = split_type_alias(&content)
+            .with_context(|| format!("Expected a generated type alias for {name}"))?;
+        fs::write(path, format!("{prefix}{body} & {constraint}{suffix}"))?;
+    }
+    Ok(())
+}
+
 pub(super) fn filter_experimental_ts(out_dir: &Path) -> Result<()> {
     let registered_fields = experimental_fields();
     let experimental_method_types = experimental_method_types();

@@ -16,11 +16,8 @@ startedAtMs: number,
 /**
  * Unique identifier for this specific approval callback.
  *
- * For regular shell/unified_exec approvals, this is null.
- *
- * For zsh-exec-bridge subcommand approvals, multiple callbacks can belong to
- * one parent `itemId`, so `approvalId` is a distinct opaque callback id
- * (a UUID) used to disambiguate routing.
+ * Omitted for approval of the command itself. When several callbacks
+ * share an `itemId`, use this opaque ID to distinguish them.
  */
 approvalId?: string | null,
 /**
@@ -56,4 +53,4 @@ proposedNetworkPolicyAmendments?: Array<NetworkPolicyAmendment> | null,
  * If supplied, it must contain at least one decision. Omission or null
  * retains legacy defaults; an empty list must never imply approval.
  */
-availableDecisions?: Array<CommandExecutionApprovalDecision> | null};
+availableDecisions?: Array<CommandExecutionApprovalDecision> | null} & { availableDecisions?: [CommandExecutionApprovalDecision, ...CommandExecutionApprovalDecision[]] | null };

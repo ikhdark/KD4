@@ -7,4 +7,4 @@ export type FuzzyFileSearchSessionUpdateParams = { sessionId: string, query: str
  * Optional client-chosen ID, unique per update within this session. Use
  * it to correlate progress and completion even when query text repeats.
  */
-queryId?: string, };
+queryId?: string | null, };

@@ -24,9 +24,9 @@ def _format_usage(usage: object) -> str:
     last = usage.last
     total = usage.total
     return (
-        "usage>\n"
-        f"  last: input={last.input_tokens} output={last.output_tokens} reasoning={last.reasoning_output_tokens} total={last.total_tokens} cached={last.cached_input_tokens}\n"
-        f"  total: input={total.input_tokens} output={total.output_tokens} reasoning={total.reasoning_output_tokens} total={total.total_tokens} cached={total.cached_input_tokens}"
+        "usage> known provider counts (including compaction); incomplete coverage means subtotals, absent coverage is unknown\n"
+        f"  latest publication: input={last.input_tokens} output={last.output_tokens} reasoning={last.reasoning_output_tokens} total={last.total_tokens} cached={last.cached_input_tokens}\n"
+        f"  cumulative thread: input={total.input_tokens} output={total.output_tokens} reasoning={total.reasoning_output_tokens} total={total.total_tokens} cached={total.cached_input_tokens}"
     )
 
 

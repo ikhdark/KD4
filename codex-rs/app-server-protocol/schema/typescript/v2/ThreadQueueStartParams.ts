@@ -7,4 +7,4 @@ export type ThreadQueueStartParams = { threadId: string, queuedSubmissionId: str
  * When present, require this snapshot revision before making a new change.
  * Already accepted starts can still be replayed; no new turn is dispatched on a mismatch.
  */
-expectedRevision?: number, };
+expectedRevision?: number | null, };

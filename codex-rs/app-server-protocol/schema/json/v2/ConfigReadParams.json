@@ -9,10 +9,12 @@
       ]
     },
     "explainPaths": {
-      "description": "Explain selected dotted key paths instead of returning config values and layers. Only allowlisted scalar settings can expose raw values; environment values and layer filenames are not returned.",
+      "description": "Explain 1–16 dotted key paths instead of returning config values and layers. Only allowlisted scalar settings can expose raw values; environment values and layer filenames are not returned.",
       "items": {
         "type": "string"
       },
+      "maxItems": 16,
+      "minItems": 1,
       "type": [
         "array",
         "null"

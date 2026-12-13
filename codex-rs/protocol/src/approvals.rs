@@ -111,7 +111,7 @@ pub struct ExecApprovalRequestEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cwd_uri: Option<PathUri>,
-    /// Optional human-readable reason for the approval (e.g. retry without sandbox).
+    /// Optional human-readable reason for requesting approval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Optional network context for a blocked request that can be approved.

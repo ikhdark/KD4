@@ -6,7 +6,9 @@ use ts_rs::TS;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-/// Read the authoritative installed connector runtime snapshot.
+/// Without authentication or with workspace plugins disabled, returns no apps.
+/// Otherwise both reads and refreshes fail: no supported KD4 connector runtime
+/// publishes an installed-app snapshot. Use `app/read` for directory metadata.
 pub struct AppsInstalledParams {
     /// Optional loaded thread id used to evaluate effective app configuration.
     #[ts(optional = nullable)]
@@ -33,7 +35,8 @@ pub struct InstalledApp {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-/// Installed connectors from one committed snapshot. Missing runtime evidence is an RPC error.
+/// Installed connectors, empty when unauthenticated or workspace plugins are disabled.
+/// A missing runtime snapshot for an enabled workspace is an RPC error.
 pub struct AppsInstalledResponse {
     pub apps: Vec<InstalledApp>,
 }

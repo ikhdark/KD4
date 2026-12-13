@@ -226,7 +226,7 @@ impl ContextContributor for ImageGenerationExtension {
                  Attachments do not authorize CLI use; neither do ordinary quality, size, destination, or batch requests. \
                  For authorized CLI work consult `references/cli.md` and `references/image-api.md` (`references/codex-network.md` for network issues). \
                  Native transparency requires `gpt-image-1.5 --background transparent --output-format png`; do not switch models silently. \
-                 Use one CLI batch job per asset (`n` for variants); it needs a local `OPENAI_API_KEY`, unlike the built-in tool. Never ask for secrets in chat. \
+                 Use `generate-batch` with one job per generated asset (`n` for variants), or `edit` for edits; it needs a local `OPENAI_API_KEY`, unlike the built-in tool. Never ask for secrets in chat. \
                  Unless preview-only, copy finals to their destination with versioned names unless overwrite is authorized, keep originals, and verify integration.",
                 assets.display()
             ))]

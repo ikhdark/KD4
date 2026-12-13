@@ -17,4 +17,4 @@ sortKey?: ProjectSortKey | null,
  * A non-null direction requires a non-null sortKey.
  * Defaults to asc for position and desc for recencyAt.
  */
-sortDirection?: SortDirection | null, };
+sortDirection?: SortDirection | null, } & ({ sortKey: ProjectSortKey } | { sortDirection?: null });

@@ -15,8 +15,8 @@ use crate::agent::status::AgentHandoff;
 use crate::context::InterAgentCompletionMessage;
 
 const COMPLETION_MESSAGE_MAX_TOKENS: usize = 4_000;
-const ERROR_NEXT_ACTION: &str = "This agent's turn failed. The full sealed error remains available through agent_task/get; retrieve it with the assignment id returned by spawn_agent before deciding whether to retry. If you still need this agent, use the available collaboration tools to give it another task.";
-const TYPED_COMPLETION_NEXT_ACTION: &str = "The full sealed receipt remains available through agent_task/get; retrieve it with the assignment id returned by spawn_agent.";
+const ERROR_NEXT_ACTION: &str = "This agent's turn failed. The full sealed error remains available through agent_task/get; use the assignment_id and producer attempt_id from this handoff before deciding whether to retry. Respect attempt state and delegation policy before any follow-up.";
+const TYPED_COMPLETION_NEXT_ACTION: &str = "The full sealed receipt remains available through agent_task/get; use the assignment_id and producer attempt_id from this handoff.";
 
 pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     control: &crate::agent::AgentControl,

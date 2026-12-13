@@ -9,5 +9,8 @@ import type { McpElicitationPrimitiveSchema } from "./McpElicitationPrimitiveSch
  *
  * This matches the `requestedSchema` shape from the MCP 2025-11-25
  * `ElicitRequestFormParams` schema.
+ * Required names must exist in `properties`, required bounds must be feasible,
+ * and each `oneOf` choice must have a distinct constant. The server checks
+ * these relationships in addition to the structural schema.
  */
 export type McpElicitationSchema = { $schema?: string, title?: string, description?: string, type: McpElicitationObjectType, properties: { [key in string]: McpElicitationPrimitiveSchema }, required?: Array<string>, };

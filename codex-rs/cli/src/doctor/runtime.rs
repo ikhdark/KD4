@@ -469,15 +469,34 @@ fn verify_desktop_gui_binding(
 
 /// Verifies that the search command selected by the install context is usable.
 ///
-/// Package-layout installs should point at a bundled ripgrep binary, while local
-/// installs without that layout usually resolve rg from PATH. A warning here
+/// Packages and pinned local builds use bundled ripgrep. Unpinned local
+/// builds can resolve rg from PATH. A warning here
 /// means features that depend on file search may degrade even when the CLI
 /// launches.
 pub(super) async fn search_check() -> DoctorCheck {
     let current_exe = env::current_exe().ok();
     let install_context = doctor_install_context(current_exe.as_deref());
-    let rg_command = install_context.rg_command();
-    let provider = search_provider(&install_context);
+    let (rg_command, _lease) = match install_context.rg_command_for_launch() {
+        Ok(command) => command,
+        Err(err) => {
+            return DoctorCheck::new(
+                "runtime.search",
+                "search",
+                CheckStatus::Warning,
+                "bundled ripgrep could not be verified",
+            )
+            .details(vec![
+                "search provider: bundled".to_string(),
+                format!("search command readiness: {err}"),
+            ])
+            .remediation("Restore codex-rg.exe from the same local build as codex.exe.");
+        }
+    };
+    let provider = if rg_command.is_absolute() {
+        "bundled"
+    } else {
+        "system"
+    };
     search_check_for_command(&rg_command, provider).await
 }
 
@@ -517,28 +536,6 @@ fn install_method_name(context: &InstallContext) -> &'static str {
         InstallMethod::Bun => "bun",
         InstallMethod::Pnpm => "pnpm",
         InstallMethod::Other => "local build",
-    }
-}
-
-fn search_provider(context: &InstallContext) -> &'static str {
-    let rg_command = context.rg_command();
-    let from_package_layout = context
-        .package_layout
-        .as_ref()
-        .and_then(|package_layout| package_layout.path_dir.as_ref())
-        .is_some_and(|path_dir| rg_command.starts_with(path_dir));
-    let from_legacy_standalone = matches!(
-        &context.method,
-        InstallMethod::Standalone {
-            resources_dir: Some(resources_dir),
-            ..
-        } if rg_command.starts_with(resources_dir)
-    );
-
-    if from_package_layout || from_legacy_standalone {
-        "bundled"
-    } else {
-        "system"
     }
 }
 

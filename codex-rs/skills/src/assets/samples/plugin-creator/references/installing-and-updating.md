@@ -13,8 +13,8 @@ source being edited. For initial plugin or marketplace creation, use the scaffol
 
 2. Read that marketplace's name:
 
-   ```bash
-   python3 scripts/read_marketplace_name.py
+   ```powershell
+   python scripts/read_marketplace_name.py
    ```
 
    With no argument, the helper reads the personal marketplace at
@@ -29,8 +29,8 @@ source being edited. For initial plugin or marketplace creation, use the scaffol
 
 3. Update the plugin manifest's cachebuster:
 
-   ```bash
-   python3 scripts/update_plugin_cachebuster.py <plugin-path>
+   ```powershell
+   python scripts/update_plugin_cachebuster.py <plugin-path>
    ```
 
    By default the helper uses a UTC timestamp with a random suffix. Use
@@ -48,7 +48,7 @@ source being edited. For initial plugin or marketplace creation, use the scaffol
 
 4. Reinstall once, using the name returned for the confirmed marketplace:
 
-   ```bash
+   ```powershell
    codex plugin add <plugin-name>@<marketplace-name>
    ```
 

@@ -1,6 +1,6 @@
 # CLI reference (`scripts/image_gen.py`)
 
-This file is for the fallback CLI mode only. Read it when the user explicitly asks to use `scripts/image_gen.py` / CLI / API / model controls, or after the user explicitly confirms that a transparent-output request should use the `gpt-image-1.5` true-transparency fallback path.
+This file is for the fallback CLI mode only. Read it when the user explicitly asks to use `scripts/image_gen.py` / CLI / API / model controls, or with informed consent for fallback when the built-in tool is unavailable, chroma-key removal fails, or native transparency or a complex cutout is needed.
 
 `generate-batch` is a CLI subcommand in this fallback path. It is not a top-level mode of the skill.
 The word `batch` in a user request is not CLI opt-in by itself.
@@ -12,30 +12,15 @@ The word `batch` in a user request is not CLI opt-in by itself.
 
 Real API calls require **network access** + `OPENAI_API_KEY`. `--dry-run` does not.
 
-## Quick start (works from any repo)
-Set a stable path to the installed skill CLI (default `CODEX_HOME` is `~/.codex`).
+## Locate the CLI on Windows
 
-PowerShell on Windows:
+Use the imagegen asset directory reported by the runtime, not a guessed Codex home. In PowerShell, replace the placeholder with that absolute directory and use the authorized Python environment:
 
 ```powershell
-if (-not $env:CODEX_HOME) { $env:CODEX_HOME = Join-Path $HOME ".codex" }
-$IMAGE_GEN = Join-Path $env:CODEX_HOME "skills/.system/imagegen/scripts/image_gen.py"
+$IMAGE_GEN = Join-Path '<reported imagegen directory>' 'scripts/image_gen.py'
 ```
 
-Bash:
-
-```bash
-export CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
-export IMAGE_GEN="$CODEX_HOME/skills/.system/imagegen/scripts/image_gen.py"
-```
-
-For a source-checkout workflow, set `IMAGE_GEN` to this skill's actual
-`scripts/image_gen.py` instead. Editing bundled source does not update an
-already installed system-skill cache.
-
-The multiline examples below use Bash syntax. In PowerShell, put Python commands
-on one line or use PowerShell continuation syntax, and create batch JSONL inputs
-with your editor or PowerShell rather than the Bash here-document.
+For an authorized source-checkout workflow, use that checkout's script instead. Editing source does not refresh installed assets.
 
 Install dependencies into that environment with its package manager. In uv-managed environments, `uv pip install ...` remains the preferred path.
 
@@ -43,10 +28,10 @@ Install dependencies into that environment with its package manager. In uv-manag
 
 Dry-run (no API call; no network required; does not require the `openai` package):
 
-```bash
-python "$IMAGE_GEN" generate \
-  --prompt "Test" \
-  --out output/imagegen/test.png \
+```powershell
+python "$IMAGE_GEN" generate `
+  --prompt "Test" `
+  --out output/imagegen/test.png `
   --dry-run
 ```
 
@@ -56,19 +41,19 @@ Notes:
 
 Generate (requires `OPENAI_API_KEY` + network):
 
-```bash
-python "$IMAGE_GEN" generate \
-  --prompt "A cozy alpine cabin at dawn" \
-  --size 1024x1024 \
+```powershell
+python "$IMAGE_GEN" generate `
+  --prompt "A cozy alpine cabin at dawn" `
+  --size 1024x1024 `
   --out output/imagegen/alpine-cabin.png
 ```
 
 Edit:
 
-```bash
-python "$IMAGE_GEN" edit \
-  --image input.png \
-  --prompt "Replace only the background with a warm sunset" \
+```powershell
+python "$IMAGE_GEN" edit `
+  --image input.png `
+  --prompt "Replace only the background with a warm sunset" `
   --out output/imagegen/sunset-edit.png
 ```
 
@@ -117,31 +102,31 @@ Popular `gpt-image-2` sizes:
 
 Fast draft:
 
-```bash
-python "$IMAGE_GEN" generate \
-  --prompt "A product thumbnail of a matte ceramic mug on a stone surface" \
-  --quality low \
-  --size 1024x1024 \
+```powershell
+python "$IMAGE_GEN" generate `
+  --prompt "A product thumbnail of a matte ceramic mug on a stone surface" `
+  --quality low `
+  --size 1024x1024 `
   --out output/imagegen/mug-draft.png
 ```
 
 Final 2K landscape:
 
-```bash
-python "$IMAGE_GEN" generate \
-  --prompt "A polished landing-page hero image of a matte ceramic mug on a stone surface" \
-  --quality high \
-  --size 2048x1152 \
+```powershell
+python "$IMAGE_GEN" generate `
+  --prompt "A polished landing-page hero image of a matte ceramic mug on a stone surface" `
+  --quality high `
+  --size 2048x1152 `
   --out output/imagegen/mug-hero.png
 ```
 
 4K landscape:
 
-```bash
-python "$IMAGE_GEN" generate \
-  --prompt "A detailed architectural visualization at golden hour" \
-  --size 3840x2160 \
-  --quality high \
+```powershell
+python "$IMAGE_GEN" generate `
+  --prompt "A detailed architectural visualization at golden hour" `
+  --size 3840x2160 `
+  --quality high `
   --out output/imagegen/architecture-4k.png
 ```
 
@@ -149,12 +134,12 @@ True transparent fallback request:
 
 Ask for confirmation before using this command unless the user already explicitly requested `gpt-image-1.5`, `scripts/image_gen.py`, or CLI fallback.
 
-```bash
-python "$IMAGE_GEN" generate \
-  --model gpt-image-1.5 \
-  --prompt "A clean product cutout on a transparent background" \
-  --background transparent \
-  --output-format png \
+```powershell
+python "$IMAGE_GEN" generate `
+  --model gpt-image-1.5 `
+  --prompt "A clean product cutout on a transparent background" `
+  --background transparent `
+  --output-format png `
   --out output/imagegen/product-cutout.png
 ```
 
@@ -169,13 +154,13 @@ These are explicit CLI controls. They are not built-in `image_gen` tool argument
 
 Example:
 
-```bash
-python "$IMAGE_GEN" edit \
-  --model gpt-image-1.5 \
-  --image input.png \
-  --prompt "Change only the background" \
-  --quality high \
-  --input-fidelity high \
+```powershell
+python "$IMAGE_GEN" edit `
+  --model gpt-image-1.5 `
+  --image input.png `
+  --prompt "Change only the background" `
+  --quality high `
+  --input-fidelity high `
   --out output/imagegen/background-edit.png
 ```
 
@@ -200,41 +185,41 @@ Mask notes:
 
 Generate with augmentation fields:
 
-```bash
-python "$IMAGE_GEN" generate \
-  --prompt "A minimal hero image of a ceramic coffee mug" \
-  --use-case "product-mockup" \
-  --style "clean product photography" \
-  --composition "wide product shot with usable negative space for page copy" \
-  --constraints "no logos, no text" \
+```powershell
+python "$IMAGE_GEN" generate `
+  --prompt "A minimal hero image of a ceramic coffee mug" `
+  --use-case "product-mockup" `
+  --style "clean product photography" `
+  --composition "wide product shot with usable negative space for page copy" `
+  --constraints "no logos, no text" `
   --out output/imagegen/mug-hero.png
 ```
 
 Generate + also write a downscaled copy for fast web loading:
 
-```bash
-python "$IMAGE_GEN" generate \
-  --prompt "A cozy alpine cabin at dawn" \
-  --size 1024x1024 \
-  --downscale-max-dim 1024 \
+```powershell
+python "$IMAGE_GEN" generate `
+  --prompt "A cozy alpine cabin at dawn" `
+  --size 1024x1024 `
+  --downscale-max-dim 1024 `
   --out output/imagegen/alpine-cabin.png
 ```
 
 Generate multiple prompts concurrently (async batch):
 
-```bash
-mkdir -p tmp/imagegen output/imagegen/batch
-cat > tmp/imagegen/prompts.jsonl << 'EOF'
+```powershell
+$jobs = Join-Path ([IO.Path]::GetTempPath()) ("imagegen-" + [guid]::NewGuid() + ".jsonl")
+@'
 {"prompt":"Cavernous hangar interior with a compact shuttle parked near the center","use_case":"stylized-concept","composition":"wide-angle, low-angle","lighting":"volumetric light rays through drifting fog","constraints":"no logos or trademarks; no watermark","size":"1536x1024"}
 {"prompt":"Gray wolf in profile in a snowy forest","use_case":"photorealistic-natural","composition":"eye-level","constraints":"no logos or trademarks; no watermark","size":"1024x1024"}
-EOF
+'@ | Set-Content -LiteralPath $jobs -Encoding utf8NoBOM
 
-python "$IMAGE_GEN" generate-batch \
-  --input tmp/imagegen/prompts.jsonl \
-  --out-dir output/imagegen/batch \
+python "$IMAGE_GEN" generate-batch `
+  --input $jobs `
+  --out-dir output/imagegen/batch `
   --concurrency 5
 
-rm -f tmp/imagegen/prompts.jsonl
+Remove-Item -LiteralPath $jobs
 ```
 
 Notes:
@@ -248,7 +233,7 @@ Notes:
 
 ## CLI notes
 - Supported sizes depend on the model. `gpt-image-2` supports flexible constrained sizes; older GPT Image models support `1024x1024`, `1536x1024`, `1024x1536`, or `auto`.
-- True transparent CLI outputs require `output_format` to be `png` or `webp` and are not supported by `gpt-image-2`.
+- For this workflow native transparency requires `gpt-image-1.5 --background transparent --output-format png`; do not switch models silently.
 - Use `--prompt-file` with `generate` or `edit`. For `generate-batch`, supply each job's prompt in JSONL through `--input`.
 - `--output-compression`, `--moderation`, `--force`, and `--no-augment` are shared options. `--max-attempts` (default `3`, range `1–10`) and `--fail-fast` apply only to `generate-batch`; fail-fast stops new requests while allowing already admitted jobs to finish. `--concurrency` is also batch-only (default `5`, range `1–25`).
 - This CLI is intended for GPT Image models. Do not assume older non-GPT image-model behavior applies here.

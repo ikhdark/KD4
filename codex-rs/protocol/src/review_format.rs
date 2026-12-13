@@ -11,7 +11,7 @@ fn format_location(item: &ReviewFinding) -> String {
 }
 
 /// Fallback text used when a review contains no displayable output.
-pub const REVIEW_FALLBACK_MESSAGE: &str = "Reviewer failed to output a response.";
+pub const REVIEW_FALLBACK_MESSAGE: &str = "No completed review verdict. See the review handoff for status and recovery details.";
 
 /// Format a full review findings block as plain text lines.
 ///

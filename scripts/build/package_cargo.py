@@ -941,6 +941,9 @@ def cargo_build_env(
                 raise RuntimeError(
                     "RUSTY_V8_ARCHIVE_SHA256 does not match the selected local archive"
                 )
+            # V8's build script runs in its crate directory, not CODEX_RS_ROOT.
+            # Pass the same local file we hashed, including for relative overrides.
+            env["RUSTY_V8_ARCHIVE"] = str(archive_path)
             # Upstream enforces this pin and treats it as a rerun input.
             env["RUSTY_V8_ARCHIVE_SHA256"] = digest
     env.setdefault("RUST_MIN_STACK", DEFAULT_RUST_MIN_STACK)

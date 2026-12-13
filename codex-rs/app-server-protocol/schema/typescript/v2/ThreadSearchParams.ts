@@ -33,7 +33,7 @@ sourceKinds?: Array<ThreadSourceKind> | null,
  */
 archived?: boolean | null,
 /**
- * Required query for persisted user and assistant message text. Unlike
+ * Nonblank query for persisted user and assistant message text. Unlike
  * `thread/list.searchTerm`, results include a matching excerpt from the
  * conversation. Tool calls, command output, and diagnostics do not produce results.
  */

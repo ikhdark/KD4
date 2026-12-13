@@ -102,6 +102,14 @@ def prepare_recipe_environment(
     if needs_rust is None:
         needs_rust = command_needs_rust_tooling(command)
     if needs_rust:
+        # New installs may not be on the parent shell's PATH yet. Keep this
+        # preference local to the recipe and its children.
+        dispatcher = shared_rust_tool_env.installed_kd4_cargo(os.environ)
+        if dispatcher is not None:
+            path = os.environ.get("PATH", "")
+            directory = str(dispatcher.parent)
+            if Path(path.split(os.pathsep, 1)[0]) != dispatcher.parent:
+                os.environ["PATH"] = directory + os.pathsep + path if path else directory
         os.environ.update(
             shared_rust_tool_env.local_rust_env(
                 os.environ,

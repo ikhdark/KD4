@@ -69,10 +69,10 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-const ARTIFACT_EXPIRED_MESSAGE: &str = "artifact expired or does not belong to this thread. The producing operation already ran; a missing artifact does not mean it failed or had no effects. Use output already in context or inspect the state it changed; rerun it only if it is read-only or safely repeatable.";
+const ARTIFACT_EXPIRED_MESSAGE: &str = "artifact handle could not be resolved in this thread. This does not establish execution, failure or absence of effects. Use available output or reconcile state with the owner; do not replay the producer for recovery.";
 // A command's output writer holds its artifact until the process exits; a
 // yielded poll does not release it.
-const ARTIFACT_WRITING_MESSAGE: &str = "artifact is still being written; a running command's output artifact becomes readable after the command exits, not when it yields. For a live command, resume it with write_stdin using its original session_id and incarnation; do not poll this artifact or rerun the producer. Other artifact writes finish shortly";
+const ARTIFACT_WRITING_MESSAGE: &str = "artifact is still being written; command logs become readable when capture finalizes, not merely on yield or exit. For a live command, resume it with manage_process/interact using its original session_id and incarnation; do not poll this artifact or rerun the producer. Other writes may still be pending";
 const ACTIVE_TOOL_HISTORY_PROTECTION_EXTENSION: &str = "active-tool-history";
 const ACTIVE_TOOL_HISTORY_PROTECTION_MARKER_BYTES: &[u8] = b"KD4_ACTIVE_TOOL_HISTORY_ARTIFACT_V1\n";
 const DURABLE_RECEIPT_PROTECTION_EXTENSION: &str = "durable-receipt";
@@ -6543,7 +6543,7 @@ impl ReadToolOutputError {
                 owner_thread_id,
                 known_descendant: false,
             } => format!(
-                "artifact handle was found in another thread ({owner_thread_id}), not this one; this ownership hint does not authenticate its bytes or retention. read_tool_output reads only artifacts retained by the calling thread. Have the owning thread recover it and share the needed evidence; output already in context remains usable. Do not replay its producer."
+                "artifact handle was found in another thread ({owner_thread_id}), not this one; this ownership hint does not authenticate its bytes or retention. For a verified descendant, use read_tool_output with source_thread_id; otherwise ask the owner for the needed evidence; output already in context remains usable. Do not replay its producer."
             ),
         }
     }

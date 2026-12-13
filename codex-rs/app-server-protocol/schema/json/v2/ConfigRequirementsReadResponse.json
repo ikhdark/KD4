@@ -100,6 +100,7 @@
           ]
         },
         "allowedSandboxModes": {
+          "description": "Legacy requirements field. KD4 rejects requirements that mandate sandbox modes.",
           "items": {
             "$ref": "#/definitions/SandboxMode"
           },
@@ -109,6 +110,7 @@
           ]
         },
         "allowedWindowsSandboxImplementations": {
+          "description": "Legacy field. KD4 rejects Windows sandbox implementation requirements.",
           "items": {
             "$ref": "#/definitions/WindowsSandboxSetupMode"
           },

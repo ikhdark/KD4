@@ -8,4 +8,4 @@ export type HookCompletedNotification = { threadId: string,
  * Required and nonempty for turn-scoped runs. Thread-scoped runs can
  * omit it or optionally identify the turn during which they ran.
  */
-turnId: string | null, run: HookCompletedRunSummary, };
+turnId: string | null, run: HookCompletedRunSummary, } & ({ run: { scope: "thread" } } | { run: { scope: "turn" }, turnId: string });

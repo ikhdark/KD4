@@ -416,7 +416,7 @@ impl ServiceTier {
 }
 
 /// Represents the trust level for a project directory.
-/// This determines the approval policy and sandbox mode applied.
+/// Project trust influences approval defaults; it does not enable sandbox isolation.
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -431,7 +431,7 @@ pub enum TrustLevel {
 /// - `always`: Always use alternate screen mode.
 /// - `never`: Never use alternate screen mode. Runs in inline mode, preserving scrollback.
 ///
-/// The CLI flag `--no-alt-screen` can override this setting at runtime.
+/// This compatibility preference has no KD4 CLI override.
 #[derive(
     Debug, Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS,
 )]

@@ -81,7 +81,7 @@ workspaceEvidenceBeforeTimedOutGitDependencies: Array<string>, workspaceEvidence
 execCleanupStateObserved: boolean,
 /**
  * A retained running process is expected only when the response returned
- * a background process identifier for a later `write_stdin` call.
+ * a background process identifier for a later `manage_process/interact` call.
  */
 backgroundProcessExpected: boolean,
 /**

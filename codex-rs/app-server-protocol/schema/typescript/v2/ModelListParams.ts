@@ -4,7 +4,8 @@
 
 export type ModelListParams = {
 /**
- * Opaque pagination cursor returned by a previous call.
+ * Opaque pagination cursor from this server and catalog. If the catalog
+ * or `includeHidden` changes, restart without a cursor.
  */
 cursor?: string | null,
 /**

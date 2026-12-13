@@ -20,8 +20,7 @@ id: string,
  */
 name: string, } | { "type": "user",
 /**
- * This is the path to the user's config.toml file, though it is not
- * guaranteed to exist.
+ * Active user configuration path, which may not exist yet.
  */
 file: AbsolutePathBuf,
 /**

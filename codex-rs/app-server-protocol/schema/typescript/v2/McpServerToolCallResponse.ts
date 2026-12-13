@@ -4,4 +4,4 @@
 import type { JsonValue } from "../serde_json/JsonValue";
 import type { McpToolContentBlock } from "./McpToolContentBlock";
 
-export type McpServerToolCallResponse = { content: Array<McpToolContentBlock>, structuredContent?: JsonValue, isError?: boolean, _meta?: JsonValue, };
+export type McpServerToolCallResponse = { content: Array<McpToolContentBlock>, structuredContent?: JsonValue, isError?: boolean, _meta?: { [key in string]: JsonValue }, };

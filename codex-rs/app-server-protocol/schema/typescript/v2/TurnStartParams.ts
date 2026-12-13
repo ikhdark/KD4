@@ -8,9 +8,15 @@ import type { ReasoningSummary } from "../ReasoningSummary";
 import type { JsonValue } from "../serde_json/JsonValue";
 import type { AdditionalContextEntry } from "./AdditionalContextEntry";
 import type { AskForApproval } from "./AskForApproval";
-import type { UserInput } from "./UserInput";
+import type { SubmittedUserInput } from "./SubmittedUserInput";
 
-export type TurnStartParams = { threadId: string, clientUserMessageId?: string | null, input: Array<UserInput>,
+export type TurnStartParams = { threadId: string,
+/**
+ * Retry identity scoped to this thread. While the receipt is retained,
+ * retrying the same request returns the original turn without starting
+ * another. Reusing the ID with different contents is rejected.
+ */
+clientUserMessageId?: string | null, input: Array<SubmittedUserInput>,
 /**
  * Optional metadata to enrich Codex's ResponsesAPI turn metadata.
  *

@@ -102,7 +102,6 @@ const WEB_EVENT_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn web_search_spec() -> &'static ToolSpec {
     static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
-        // parse schema without compaction that removes field metadata/descriptions for nested discovery
         let parameters = match parse_tool_input_schema_without_compaction(&commands_schema()) {
             Ok(parameters) => parameters,
             Err(err) => panic!("search command schema should parse: {err}"),
@@ -658,8 +657,7 @@ fn validate_commands(commands: &SearchCommands) -> Result<(), FunctionCallError>
             "four search queries require response_length medium or long",
         ));
     }
-    // Empty search queries remain supported by the documented accidental-call
-    // escape hatch. Opaque references are valid, but blank references are not.
+    // Empty query text is accepted. Page references may be opaque but not blank.
     let references = commands
         .open
         .iter()

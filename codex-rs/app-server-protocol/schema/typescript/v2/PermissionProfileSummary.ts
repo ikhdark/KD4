@@ -12,6 +12,6 @@ id: string,
  */
 description: string | null,
 /**
- * Whether the effective requirements allow selecting this profile.
+ * Whether both the effective requirements and the Windows execution backend allow this profile.
  */
 allowed: boolean, };

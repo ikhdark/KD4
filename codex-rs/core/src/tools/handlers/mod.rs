@@ -411,10 +411,14 @@ pub(crate) async fn wait_for_observed_tool_environment(
 /// is released on drop.
 /// A refusal of arguments the decoder accepted.
 pub(crate) fn command_argument_refusal(message: String) -> FunctionCallError {
+    argument_refusal(message, "command_arguments")
+}
+
+pub(crate) fn argument_refusal(message: String, kind: &str) -> FunctionCallError {
     FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::handler_refusal(
         codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
         message,
-        "command_arguments",
+        kind,
     ))
 }
 

@@ -7,7 +7,7 @@ import type { CommandExecOutputStream } from "./CommandExecOutputStream";
  * Base64-encoded output chunk emitted for a streaming `command/exec` request.
  *
  * These notifications are connection-scoped. If the originating connection
- * closes, the server terminates the process.
+ * closes, the server requests termination; this does not confirm process exit.
  */
 export type CommandExecOutputDeltaNotification = {
 /**
@@ -24,7 +24,6 @@ stream: CommandExecOutputStream,
  */
 deltaBase64: string,
 /**
- * `true` on the final streamed chunk for a stream when `outputBytesCap`
- * truncated later output on that stream.
+ * True on a final streamed chunk if emitted after output was truncated by `outputBytesCap`. Consult terminal capture for completeness.
  */
 capReached: boolean, };

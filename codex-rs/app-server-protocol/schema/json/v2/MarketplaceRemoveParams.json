@@ -2,6 +2,8 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
     "marketplaceName": {
+      "description": "Local marketplace segment. Reserved Windows device names are invalid.",
+      "pattern": "^[A-Za-z0-9_-]+$",
       "type": "string"
     }
   },

@@ -91,10 +91,44 @@
               ]
             },
             "annotations": {
-              "additionalProperties": true,
-              "type": [
-                "object",
-                "null"
+              "allOf": [
+                {
+                  "additionalProperties": true,
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                {
+                  "properties": {
+                    "audience": {
+                      "items": {
+                        "enum": [
+                          "user",
+                          "assistant"
+                        ]
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "lastModified": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "priority": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    }
+                  }
+                }
               ]
             },
             "text": {
@@ -125,10 +159,44 @@
               ]
             },
             "annotations": {
-              "additionalProperties": true,
-              "type": [
-                "object",
-                "null"
+              "allOf": [
+                {
+                  "additionalProperties": true,
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                {
+                  "properties": {
+                    "audience": {
+                      "items": {
+                        "enum": [
+                          "user",
+                          "assistant"
+                        ]
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "lastModified": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "priority": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    }
+                  }
+                }
               ]
             },
             "data": {
@@ -163,10 +231,44 @@
               ]
             },
             "annotations": {
-              "additionalProperties": true,
-              "type": [
-                "object",
-                "null"
+              "allOf": [
+                {
+                  "additionalProperties": true,
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                {
+                  "properties": {
+                    "audience": {
+                      "items": {
+                        "enum": [
+                          "user",
+                          "assistant"
+                        ]
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "lastModified": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "priority": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    }
+                  }
+                }
               ]
             },
             "data": {
@@ -201,10 +303,44 @@
               ]
             },
             "annotations": {
-              "additionalProperties": true,
-              "type": [
-                "object",
-                "null"
+              "allOf": [
+                {
+                  "additionalProperties": true,
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                {
+                  "properties": {
+                    "audience": {
+                      "items": {
+                        "enum": [
+                          "user",
+                          "assistant"
+                        ]
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "lastModified": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "priority": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    }
+                  }
+                }
               ]
             },
             "resource": {
@@ -226,7 +362,7 @@
           "type": "object"
         },
         {
-          "description": "A known resource that the server is capable of reading.",
+          "description": "Resource link returned by an MCP tool.",
           "properties": {
             "_meta": {
               "additionalProperties": true,
@@ -236,12 +372,46 @@
               ]
             },
             "annotations": {
-              "anyOf": [
+              "allOf": [
                 {
-                  "$ref": "#/definitions/McpResourceAnnotations"
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/McpResourceAnnotations"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 {
-                  "type": "null"
+                  "properties": {
+                    "audience": {
+                      "items": {
+                        "enum": [
+                          "user",
+                          "assistant"
+                        ]
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "lastModified": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "priority": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    }
+                  }
                 }
               ]
             },
@@ -270,9 +440,9 @@
               "type": "string"
             },
             "size": {
-              "format": "int64",
-              "maximum": 9223372036854775807,
-              "minimum": -9223372036854775808,
+              "format": "uint64",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -292,7 +462,6 @@
               "type": "string"
             },
             "uri": {
-              "format": "uri",
               "type": "string"
             }
           },
@@ -310,7 +479,13 @@
       "anyOf": [
         {
           "properties": {
-            "_meta": true,
+            "_meta": {
+              "additionalProperties": true,
+              "type": [
+                "object",
+                "null"
+              ]
+            },
             "mimeType": {
               "type": [
                 "string",
@@ -333,7 +508,13 @@
         },
         {
           "properties": {
-            "_meta": true,
+            "_meta": {
+              "additionalProperties": true,
+              "type": [
+                "object",
+                "null"
+              ]
+            },
             "blob": {
               "type": "string"
             },
@@ -359,7 +540,13 @@
     }
   },
   "properties": {
-    "_meta": true,
+    "_meta": {
+      "additionalProperties": true,
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "content": {
       "items": {
         "$ref": "#/definitions/McpToolContentBlock"

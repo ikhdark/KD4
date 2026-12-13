@@ -1,6 +1,6 @@
-# One shared local default with scripts/build/just-shell.py and
-# scripts/codex_package/cargo.py; override everywhere with
-# CODEX_SCCACHE_CACHE_SIZE.
+# CODEX_SCCACHE_CACHE_SIZE overrides this default for sccache-perf and
+# sccache-enabled local publishing. Direct Just and package compiler
+# environments do not apply this cache size.
 $script:CodexRustSccacheCacheSizeDefault = "80G"
 
 

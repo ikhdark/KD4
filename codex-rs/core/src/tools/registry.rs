@@ -2035,7 +2035,10 @@ impl ToolRegistry {
                 ToolSpec::Freeform(_) => {
                     "raw text in a custom/freeform tool call, not JSON function arguments"
                 }
-                ToolSpec::Function(_) | ToolSpec::ToolSearch { .. } => {
+                ToolSpec::ToolSearch { .. } => {
+                    "a dedicated search payload via tool_search in Code Mode, not a direct function call"
+                }
+                ToolSpec::Function(_) => {
                     "JSON arguments in a function tool call, not raw custom/freeform text"
                 }
                 _ => "the call format declared in its advertised tool schema",

@@ -175,6 +175,8 @@ pub struct McpServerToolCallResponse {
     pub is_error: Option<bool>,
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    #[schemars(with = "Option<BTreeMap<String, JsonValue>>")]
+    #[ts(as = "Option<BTreeMap<String, JsonValue>>")]
     pub meta: Option<JsonValue>,
 }
 
@@ -386,6 +388,9 @@ pub struct McpServerElicitationRequestParams {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
+/// Required names must exist in `properties`, required bounds must be feasible,
+/// and each `oneOf` choice must have a distinct constant. The server checks
+/// these relationships in addition to the structural schema.
 pub struct McpElicitationSchema {
     #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
     #[ts(optional, rename = "$schema")]
@@ -618,6 +623,7 @@ pub struct McpElicitationLegacyTitledEnumSchema {
     pub description: Option<String>,
     #[serde(rename = "enum")]
     #[ts(rename = "enum")]
+    #[schemars(length(min = 1))]
     pub enum_: Vec<String>,
     #[serde(rename = "enumNames", skip_serializing_if = "Option::is_none")]
     #[ts(optional, rename = "enumNames")]
@@ -654,6 +660,7 @@ pub struct McpElicitationUntitledSingleSelectEnumSchema {
     pub description: Option<String>,
     #[serde(rename = "enum")]
     #[ts(rename = "enum")]
+    #[schemars(length(min = 1))]
     pub enum_: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

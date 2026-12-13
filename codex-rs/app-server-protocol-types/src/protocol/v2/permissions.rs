@@ -596,7 +596,7 @@ pub struct PermissionProfileSummary {
     pub id: String,
     /// Optional user-facing description for display in clients.
     pub description: Option<String>,
-    /// Whether the effective requirements allow selecting this profile.
+    /// Whether both the effective requirements and the Windows execution backend allow this profile.
     pub allowed: bool,
 }
 
@@ -803,7 +803,7 @@ pub struct PermissionsRequestApprovalParams {
     /// Unix timestamp (in milliseconds) when this approval request started.
     #[ts(type = "number")]
     pub started_at_ms: i64,
-    /// Local working directory for this permission request.
+    /// Absolute local working directory for this permission request.
     pub cwd: AbsolutePathBuf,
     /// The same local working directory as a file URI.
     pub cwd_uri: PathUri,
@@ -825,7 +825,9 @@ v2_enum_from_core!(
 #[ts(export_to = "v2/")]
 pub struct PermissionsRequestApprovalResponse {
     pub permissions: GrantedPermissionProfile,
+    /// Omission grants permissions for this turn only.
     #[serde(default)]
+    #[ts(as = "Option<PermissionGrantScope>", optional)]
     pub scope: PermissionGrantScope,
 }
 

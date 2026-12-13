@@ -26,6 +26,10 @@ impl AvailableSkillsInstructions {
     /// Names only: this sits in every request's shared prefix, and a visible index answers
     /// "does a skill apply?" without a catalog probe on every task.
     pub fn from_available_skills(available_skills: &AvailableSkills) -> Self {
+        Self::with_omission_count(available_skills).0
+    }
+
+    pub fn with_omission_count(available_skills: &AvailableSkills) -> (Self, usize) {
         let mut index = String::new();
         let mut name_checkpoints = Vec::new();
         let mut unlisted = available_skills.report.omitted_count;
@@ -55,11 +59,12 @@ impl AvailableSkillsInstructions {
             index.truncate(name_checkpoints.pop().expect("the footer fits on its own"));
             unlisted += 1;
         }
-        Self {
+        let instructions = Self {
             body: format!(
                 "\n## Skills\nAvailable: {index}.\nWhen the user names one or one clearly fits the requested workflow, read it with read_file(path=\"skill:<name>\") before acting. Otherwise do not look for skills; only when the user asks for a capability none of these names covers, read_file(path=\"skill:catalog\", selectors=[{{kind:\"search\", query:\"<keyword>\"}}]) searches their descriptions. Use provider-specific discovery for other skill sources.\n"
             ),
-        }
+        };
+        (instructions, unlisted)
     }
 }
 

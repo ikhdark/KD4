@@ -296,6 +296,7 @@ default-features = false
 version = "0.2"
 
 [dependencies.process-wrap]
+path = "../process-wrap"
 version = "11.0"
 features = ["tokio1"]
 optional = true
@@ -336,6 +337,7 @@ features = ["arbitrary_precision"]
 version = "0.11"
 
 [dependencies.sse-stream]
+path = "../sse-stream"
 version = "0.2.4"
 optional = true
 

@@ -4,12 +4,14 @@
 import type { CommandExecTerminalSize } from "./CommandExecTerminalSize";
 
 /**
- * Run a standalone command (argv vector) in the server sandbox without
- * creating a thread or turn.
+ * Run a standalone command without creating a thread or turn. KD4 launches
+ * directly without sandbox isolation and rejects unsupported permission profiles.
  *
- * The final `command/exec` response is deferred until the process exits and is
- * sent only after all `command/exec/outputDelta` notifications for that
- * connection have been emitted.
+ * A successful response follows exit and any `command/exec/outputDelta`
+ * notifications. Append `stdoutBase64` and `stderrBase64` suffixes when
+ * present; use the capture fields to check completeness. An RPC error
+ * with `data.kind = process_exit_unconfirmed` can precede exit. Cleanup
+ * is pending; do not repeat the command.
  */
 export type CommandExecParams = {
 /**
@@ -42,7 +44,8 @@ streamStdin?: boolean,
  * Stream stdout/stderr via `command/exec/outputDelta` notifications.
  *
  * Streamed bytes are not duplicated into the final response and require a
- * client-supplied `processId`.
+ * client-supplied `processId`. Do not suppress these notifications:
+ * filtered deltas are not replayed in the final response.
  */
 streamStdoutStderr?: boolean,
 /**
@@ -92,4 +95,4 @@ size?: CommandExecTerminalSize | null,
 /**
  * Named permissions profile for this command. When omitted, use the configured default.
  */
-permissions?: string | null, };
+permissions?: string | null, } & { command: [string, ...string[]] } & ({ processId: string } | { tty?: false, streamStdin?: false, streamStdoutStderr?: false, disableTimeout?: false }) & ({ tty: true } | { size?: null }) & ({ disableTimeout?: false } | { timeoutMs?: null }) & ({ disableOutputCap?: false } | { outputBytesCap?: null });

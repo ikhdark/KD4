@@ -890,7 +890,7 @@ impl ExecCommandHandler {
                 // complete answer or for a no-match result.
                 if nested_search_window && let Some(process_id) = response.process_id {
                     let notice = format!(
-                        "Search still running after {} s: this output is partial and is not a no-match result. Poll with manage_process/interact using session_id {process_id} and incarnation from this result's session_capabilities. To stop the search and narrow the scope, use the same two fields with terminate: true.",
+                        "Search collection incomplete ({} s observation window): the process may be running or have unread output after exit. This is not a no-match result. Poll with manage_process/interact using session_id {process_id} and incarnation from this result's session_capabilities. To stop the search and narrow the scope, use the same two fields with terminate: true.",
                         super::NESTED_SEARCH_EXEC_YIELD_TIME_MS / 1000,
                     );
                     response.repair_notice = Some(match response.repair_notice.take() {

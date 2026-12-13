@@ -50,7 +50,7 @@ impl ContextualUserFragment for PluginsInstructionsUnavailable {
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Borrowed(
-            "\n## Plugins\nPlugins are currently unavailable. Previously provided plugin guidance no longer applies.\n",
+            "\n## Plugins\nPreviously provided plugin guidance no longer applies. The current model or available capabilities no longer supply it; do not assume earlier tools remain available.\n",
         )
     }
 }

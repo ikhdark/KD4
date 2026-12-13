@@ -187,7 +187,7 @@
           "$ref": "#/definitions/SkillScope"
         },
         "shortDescription": {
-          "description": "Legacy short_description from SKILL.md. Prefer SKILL.json interface.short_description.",
+          "description": "Legacy SKILL.md short description or a local description override. For display, prefer `interface.shortDescription` from agents/openai.yaml.",
           "type": [
             "string",
             "null"

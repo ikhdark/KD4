@@ -54,13 +54,17 @@ async def main() -> None:
             summary=SUMMARY,
         )
         result = await turn.run()
-        structured_text = result.final_response.strip()
-        try:
-            structured = json.loads(structured_text)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                f"Expected JSON matching OUTPUT_SCHEMA, got: {structured_text!r}"
-            ) from exc
+        if result.surfaced_result is not None:
+            structured = result.surfaced_result.value
+        elif result.final_response is not None:
+            try:
+                structured = json.loads(result.final_response)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("Expected JSON matching OUTPUT_SCHEMA") from exc
+        else:
+            raise RuntimeError("No structured result or final response")
+        if not isinstance(structured, dict) or set(structured) != set(OUTPUT_SCHEMA["required"]):
+            raise RuntimeError("Expected exactly the summary and actions keys")
 
         summary = structured["summary"]
         actions = structured["actions"]

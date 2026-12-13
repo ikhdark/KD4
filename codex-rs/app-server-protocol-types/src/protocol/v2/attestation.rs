@@ -12,7 +12,8 @@ pub struct AttestationGenerateParams {}
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct AttestationGenerateResponse {
-    /// Opaque client attestation token.
+    /// Opaque client attestation token. Must not be empty or whitespace-only.
+    #[schemars(schema_with = "codex_protocol::validation::nonblank_text_schema")]
     pub token: String,
 }
 

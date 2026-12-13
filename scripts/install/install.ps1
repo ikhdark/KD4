@@ -7,7 +7,7 @@ exposes the selected binary on PATH. Release archives must use the current
 package layout. Conflicts with npm, bun, or older standalone installs are
 handled separately.
 .PARAMETER Release
-Semantic version or latest. Defaults to CODEX_RELEASE, then latest.
+Semantic version at least 0.133.0 (not a prerelease of that floor) or latest. Defaults to CODEX_RELEASE, then latest.
 .PARAMETER ReleaseRepository
 GitHub owner/name. Defaults to CODEX_RELEASE_REPOSITORY, then ikhdark/KD4.
 .PARAMETER Uninstall
@@ -2060,10 +2060,10 @@ if ($prioritizeVisibleBin) {
     }
 }
 
-Write-Step "Current PowerShell session: codex"
-Write-Step "Future PowerShell windows: open a new PowerShell window and run: codex"
+Write-Step "Current PowerShell session: codex --help"
+Write-Step "Future PowerShell windows: open a new PowerShell window and run: codex --help"
 $codexCommand = Join-Path $visibleBinDir "codex.exe"
-if (Prompt-YesNo "Start Codex now?") {
-    Write-Step "Launching Codex"
-    & $codexCommand
+if (Prompt-YesNo "Show Codex help now?") {
+    Write-Step "Showing Codex help"
+    & $codexCommand --help
 }

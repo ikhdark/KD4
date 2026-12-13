@@ -4,6 +4,6 @@
 
 export type ThreadReadParams = { threadId: string,
 /**
- * When true, include turns and their items from rollout history.
+ * When true, include turns and their items from rollout history. Defaults to false.
  */
 includeTurns?: boolean, };

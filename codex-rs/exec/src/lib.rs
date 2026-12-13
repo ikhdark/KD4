@@ -1970,7 +1970,7 @@ impl std::fmt::Display for PromptDecodeError {
         match self {
             PromptDecodeError::InvalidUtf8 { valid_up_to } => write!(
                 f,
-                "input is not valid UTF-8 (invalid byte at offset {valid_up_to}). Convert it to UTF-8 and retry (e.g., `iconv -f <ENC> -t UTF-8 prompt.txt`)."
+                "input is not valid UTF-8 (invalid byte at offset {valid_up_to}). Use the original encoding to save a UTF-8 copy and retry."
             ),
             PromptDecodeError::InvalidUtf16 { encoding } => write!(
                 f,
@@ -2100,6 +2100,10 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
 }
 
 fn prompt_with_stdin_context(prompt: &str, stdin_text: &str) -> String {
+    if stdin_text.contains("</stdin>") || stdin_text.contains("<stdin>") {
+        let encoded = stdin_text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        return format!("{prompt}\n\n<stdin encoding=\"xml-escaped\">\n{encoded}\n</stdin>");
+    }
     let mut combined = format!("{prompt}\n\n<stdin>\n{stdin_text}");
     if !stdin_text.ends_with('\n') {
         combined.push('\n');

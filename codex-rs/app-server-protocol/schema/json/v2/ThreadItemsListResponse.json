@@ -2011,11 +2011,16 @@
     }
   },
   "required": [
-    "data"
+    "data",
+    "nextCursor",
+    "backwardsCursor"
   ],
   "then": {
     "properties": {
       "backwardsCursor": {
+        "type": "null"
+      },
+      "nextCursor": {
         "type": "null"
       }
     }

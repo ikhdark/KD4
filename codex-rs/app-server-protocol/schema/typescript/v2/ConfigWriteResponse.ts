@@ -7,6 +7,6 @@ import type { WriteStatus } from "./WriteStatus";
 
 export type ConfigWriteResponse = { status: WriteStatus, version: string,
 /**
- * Canonical path to the config file that was written.
+ * Absolute user config path. May retain an equivalent path supplied by the caller.
  */
 filePath: AbsolutePathBuf, overriddenMetadata: OverriddenMetadata | null, };

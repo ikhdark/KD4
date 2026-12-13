@@ -1145,7 +1145,11 @@ fn loadable_tool_names(spec: &LoadableToolSpec) -> Vec<ToolName> {
     spec.callable_tool_names()
 }
 
-impl CoreToolRuntime for ToolSearchHandler {}
+impl CoreToolRuntime for ToolSearchHandler {
+    fn matches_kind(&self, payload: &ToolPayload) -> bool {
+        matches!(payload, ToolPayload::ToolSearch { .. })
+    }
+}
 
 impl ToolSearchHandler {
     fn identity_query_key(
@@ -1264,7 +1268,17 @@ impl ToolSearchHandler {
         }
         let query = self.search_index.query_terms(&key.query, &self.exact_name_index);
         let query_terms = &query.tokens;
-        let missing_names = if self.exact_name_index.contains_key(&key.query) {
+        let in_scope = |name: &str| {
+            self.exact_name_index.get(name).is_some_and(|ids| {
+                ids.iter().any(|id| matches_source(id.info(&self.search_infos), key.source.as_deref()))
+            })
+        };
+        let named_batch = key.source.is_some()
+            && query.source_qualifiers.is_empty()
+            && key.query.split_whitespace().all(|name| self.exact_name_index.contains_key(name));
+        let missing_names = if named_batch {
+            key.query.split_whitespace().filter(|name| !in_scope(name)).map(str::to_owned).collect()
+        } else if self.exact_name_index.contains_key(&key.query) {
             Vec::new()
         } else {
             key.query
@@ -1285,20 +1299,14 @@ impl ToolSearchHandler {
         let partial_name_lookup = !missing_names.is_empty()
             && query.source_qualifiers.is_empty()
             && key.query.split_whitespace().count() > 1
-            && query_terms.iter().all(|term| term.contains('_'))
-            && key.query.split_whitespace().any(|name| {
-                self.exact_name_index.get(name).is_some_and(|ids| {
-                    ids.iter().any(|id| {
-                        matches_source(id.info(&self.search_infos), key.source.as_deref())
-                    })
-                })
-            });
+            && (named_batch || query_terms.iter().all(|term| term.contains('_')))
+            && key.query.split_whitespace().any(in_scope);
         // Wholly missing name lookups remain strict. Mixed capability queries
         // may contain project/account/file identifiers.
         if !missing_names.is_empty()
             && !partial_name_lookup
             && query.source_qualifiers.is_empty()
-            && (key.query.split_whitespace().count() == 1
+            && (named_batch || key.query.split_whitespace().count() == 1
                 || query_terms.iter().all(|term| term.contains('_')))
         {
             // Eager native tools are outside this deferred index. Give a
@@ -1309,7 +1317,7 @@ impl ToolSearchHandler {
                 "Use plain-language capability terms to search for alternatives."
             };
             return Err(FunctionCallError::RespondToModel(format!(
-                "No deferred tool by these exact names exists in the current inventory: {}. {guidance}",
+                "No deferred tool by these exact names exists in the selected scope: {}. {guidance}",
                 missing_names
                     .iter()
                     .map(String::as_str)
@@ -1342,11 +1350,7 @@ impl ToolSearchHandler {
         let mut seen_exact = HashSet::new();
         let explicit_names = key.query.split_whitespace().collect::<Vec<_>>();
         let explicit_multi_name = explicit_names.len() > 1
-            && explicit_names.iter().all(|term| {
-                self.exact_name_index.get(*term).is_some_and(|ids| {
-                    ids.iter().any(|id| matches_source(id.info(&self.search_infos), key.source.as_deref()))
-                })
-            });
+            && explicit_names.iter().all(|term| in_scope(term));
         let identity_terms = self.identity_query_terms(&key.query);
         let exact_terms = if self.exact_name_index.contains_key(&key.query) {
             vec![key.query.as_str()]
@@ -1921,7 +1925,7 @@ fn validate_tool_search_query(
     if query.is_empty() {
         return Err(FunctionCallError::RespondToModel(
             if source.is_some() {
-                "A source scope needs a capability term or exact tool name, for example `spawn_agent source:agents`. In Code Mode, filter ALL_TOOL_NAMES locally to inspect names without a search. No search ran."
+                "A source scope needs a capability term or exact tool name, using `capability source:<advertised-source>` from the current deferred catalog. In Code Mode, filter ALL_TOOL_NAMES locally to inspect names without a search. No search ran."
             } else {
                 "query must not be empty"
             }.to_string(),
