@@ -451,6 +451,42 @@ async fn release_turn_start_after_submission_error(
     }
 }
 
+// The phone groups recent threads by cwd. Resolve a new chat's folder before
+// settings validation, never by running a shell or sending the command to a model.
+async fn remote_project_folder(argument: &str) -> Result<AbsolutePathBuf, JSONRPCErrorError> {
+    let argument = argument.trim();
+    let argument = argument
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .unwrap_or(argument);
+    let path = std::path::Path::new(argument);
+    let invalid = || invalid_request(
+        "Use /project followed by a Desktop folder name or an absolute Windows folder, e.g. /project C:/Work/My App",
+    );
+    let mut components = path.components();
+    let folder = match components.next() {
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_)) && path.is_absolute() =>
+        {
+            path.to_path_buf()
+        }
+        Some(std::path::Component::Normal(name)) if components.next().is_none() => {
+            std::path::PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(invalid)?)
+                .join("Desktop")
+                .join(name)
+        }
+        _ => return Err(invalid()),
+    };
+    let folder = AbsolutePathBuf::from_absolute_path_checked(folder).map_err(|_| invalid())?;
+    if !tokio::fs::metadata(folder.as_path()).await.is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(invalid_request(format!(
+            "Cannot open folder {}. Check the path and folder permissions on the PC.",
+            folder.display()
+        )));
+    }
+    Ok(folder)
+}
+
 fn validate_user_input_image_urls(input: &[V2UserInput]) -> Result<(), JSONRPCErrorError> {
     if let Some(error) = input.iter().find_map(|item| match item {
         V2UserInput::Image { url, .. } => image_url_error(url),
@@ -1451,6 +1487,26 @@ impl TurnRequestProcessor {
                 None => (None, None),
             };
 
+        // Match only a standalone, directly submitted command. Replay identities
+        // above continue to refer to the original request, not the resolved path.
+        let project = if !queued
+            && params.output_schema.is_none()
+            && let [V2UserInput::Text { text, text_elements }] = params.input.as_slice()
+            && text_elements.is_empty()
+            && let Some(argument) = text.trim().strip_prefix("/project")
+            && (argument.is_empty() || argument.starts_with(' '))
+            && !argument.contains(['\r', '\n'])
+            && self.outgoing.connection_is_remote_control(request_id.connection_id).await
+        {
+            Some(remote_project_folder(argument).await?)
+        } else {
+            None
+        };
+        let (cwd, runtime_workspace_roots) = match &project {
+            Some(folder) => (Some(folder.clone()), Some(vec![folder.clone()])),
+            None => (resolve_request_cwd(params.cwd)?, params.runtime_workspace_roots),
+        };
+
         // Map v2 input items to core input items.
         let mapped_items: Vec<CoreInputItem> = params
             .input
@@ -1458,13 +1514,12 @@ impl TurnRequestProcessor {
             .map(V2UserInput::into_core)
             .collect();
         let client_user_message_id = params.client_user_message_id;
-        let cwd = resolve_request_cwd(params.cwd)?;
-        let thread_settings = self
+        let mut thread_settings = self
             .build_thread_settings_overrides(
                 thread.as_ref(),
                 ThreadSettingsBuildParams {
                     cwd,
-                    runtime_workspace_roots: params.runtime_workspace_roots,
+                    runtime_workspace_roots,
                     approval_policy: params.approval_policy,
                     permissions: params.permissions,
                     model: params.model,
@@ -1475,6 +1530,7 @@ impl TurnRequestProcessor {
                 },
             )
             .await?;
+        thread_settings.open_remote_project = project.is_some();
 
         // Start the turn by submitting the user input. Return its submission id as turn_id.
         let turn_op = Op::UserInput {
@@ -1758,6 +1814,7 @@ impl TurnRequestProcessor {
         }
 
         Ok(codex_protocol::protocol::ThreadSettingsOverrides {
+            open_remote_project: false,
             cwd,
             workspace_roots: runtime_workspace_roots,
             profile_workspace_roots,

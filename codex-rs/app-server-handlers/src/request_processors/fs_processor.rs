@@ -93,7 +93,7 @@ impl FsRequestProcessor {
         diagnostic_operation: Option<&str>,
     ) -> Result<FsReadFileResponse, JSONRPCErrorError> {
         let mut observation = fs_observation(diagnostic_operation, "fs/readFile");
-        let max_bytes = params.max_bytes.unwrap_or(FsReadFileParams::MAX_BYTES);
+        let max_bytes = params.max_bytes.unwrap_or(FsReadFileParams::DEFAULT_BYTES);
         if max_bytes > FsReadFileParams::MAX_BYTES {
             finish_fs_observation(&mut observation, "invalid_size_limit", || {
                 serde_json::json!({"max_bytes":FsReadFileParams::MAX_BYTES})

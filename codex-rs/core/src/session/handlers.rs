@@ -107,6 +107,7 @@ fn thread_settings_update(
     thread_settings: ThreadSettingsOverrides,
 ) -> SessionSettingsUpdate {
     let ThreadSettingsOverrides {
+        open_remote_project: _,
         cwd,
         workspace_roots,
         profile_workspace_roots,
@@ -236,6 +237,25 @@ pub(super) async fn user_input_or_turn_inner(
             return;
         }
     };
+    let open_project = thread_settings.open_remote_project;
+    if open_project {
+        // Check under the same start gate as task installation. Never rebase
+        // existing conversation history onto a different project's files.
+        let fresh_root = {
+            let state = sess.state.lock().await;
+            !state.session_configuration.session_source.is_non_root_agent()
+                && !state.history.raw_items().iter().any(is_user_turn_boundary)
+        };
+        if !fresh_root || start_only_admission.is_none() {
+            if let Some((permit, admission)) = start_only_admission.take() {
+                drop(permit);
+                let _ = admission.send(Err(CodexErr::InvalidRequest(
+                    "Send /project as the first message in a new chat. This chat has not moved.".into(),
+                )));
+            }
+            return;
+        }
+    }
     let emit_thread_settings_applied = thread_settings != ThreadSettingsOverrides::default();
     let updates = if emit_thread_settings_applied {
         thread_settings_update(thread_settings)
@@ -345,6 +365,9 @@ pub(super) async fn user_input_or_turn_inner(
     };
     sess.maybe_emit_model_warnings_for_turn(current_context.as_ref())
         .await;
+    if open_project {
+        current_context.extension_data.insert(super::turn::OpenedRemoteProject);
+    }
     if allow_no_prose && current_context.final_output_json_schema.is_none() {
         current_context
             .extension_data

@@ -143,6 +143,8 @@ pub enum DiagnosticOriginSource {
     Unknown,
     Fresh(ThreadId),
     Captured(DiagnosticOrigin),
+    /// Call provenance only; keep normal history admission and timestamps.
+    Sampled(DiagnosticOrigin),
     Copied(DiagnosticOrigins),
 }
 
@@ -158,9 +160,15 @@ impl DiagnosticOriginSource {
         }
         match self {
             Self::Unknown => None,
+            Self::Fresh(_) if matches!(item, RolloutItem::ResponseItem(_)) => None,
             Self::Fresh(thread_id) => Some(DiagnosticOrigin::new(*thread_id, timestamp)),
-            Self::Captured(origin) if index == 0 => Some(origin.clone()),
-            Self::Captured(_) => None,
+            Self::Captured(origin) if index == 0 && matches!(item, RolloutItem::EventMsg(_)) => {
+                Some(origin.clone())
+            }
+            Self::Sampled(origin) if index == 0 && matches!(item, RolloutItem::ResponseItem(_)) => {
+                Some(origin.clone())
+            }
+            Self::Captured(_) | Self::Sampled(_) => None,
             Self::Copied(origins) => origins.get(&index).cloned(),
         }
     }
@@ -3538,6 +3546,72 @@ impl<'a> RolloutLineRef<'a> {
         })
     }
 
+    // Project only onto the persisted payload. Provider input, live events and
+    // canonical history hashes must not acquire local diagnostic fields.
+    fn projected(&self) -> impl serde::Serialize + '_ {
+        use codex_protocol::models::ResponseItem;
+        use codex_protocol::protocol::EventMsg;
+
+        #[derive(serde::Serialize)]
+        #[serde(untagged)]
+        enum Payload<'a> {
+            Call {
+                #[serde(flatten)]
+                call: &'a ResponseItem,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                turn_id: Option<&'a str>,
+                // Explicit null forbids inferring a request from record order.
+                sampling_request_id: Option<&'a str>,
+            },
+            Event {
+                #[serde(flatten)]
+                event: &'a EventMsg,
+                turn_id: &'a str,
+            },
+        }
+
+        #[derive(serde::Serialize)]
+        #[serde(untagged)]
+        enum Line<'a> {
+            Ordinary(&'a RolloutLineRef<'a>),
+            Observed {
+                timestamp: &'a str,
+                format_version: u32,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                diagnostic_origin: Option<&'a DiagnosticOrigin>,
+                #[serde(rename = "type")]
+                kind: &'static str,
+                payload: Payload<'a>,
+            },
+        }
+
+        let turn_id = self.diagnostic_origin.and_then(|origin| origin.turn_id.as_deref());
+        let (kind, payload) = match self.item {
+            RolloutItem::ResponseItem(call) if self.item.is_origin_diagnostic()
+                && self.diagnostic_origin.is_some() => {
+                ("response_item", Payload::Call {
+                    call,
+                    turn_id: call.turn_id().or(turn_id),
+                    sampling_request_id: self.diagnostic_origin
+                        .and_then(|origin| origin.sampling_request_id.as_deref()),
+                })
+            }
+            RolloutItem::EventMsg(event @ (EventMsg::Warning(_) | EventMsg::Error(_)
+                | EventMsg::StreamError(_) | EventMsg::ModelReroute(_))) => {
+                let Some(turn_id) = turn_id else { return Line::Ordinary(self) };
+                ("event_msg", Payload::Event { event, turn_id })
+            }
+            _ => return Line::Ordinary(self),
+        };
+        Line::Observed {
+            timestamp: &self.timestamp,
+            format_version: self.format_version,
+            diagnostic_origin: self.diagnostic_origin,
+            kind,
+            payload,
+        }
+    }
+
     fn write_jsonl(&self, mut writer: impl Write) -> std::io::Result<()> {
         use codex_protocol::items::TurnItem;
         use codex_protocol::protocol::EventMsg;
@@ -3572,7 +3646,7 @@ impl<'a> RolloutLineRef<'a> {
             };
             serde_json::to_writer(&mut writer, &line)?;
         } else {
-            serde_json::to_writer(&mut writer, self)?;
+            serde_json::to_writer(&mut writer, &self.projected())?;
         }
         writer.write_all(b"\n")
     }
@@ -3822,7 +3896,7 @@ impl JsonlWriter {
                 )
                 .map(Some)
             } else {
-                serde_json::to_value(&line)
+                serde_json::to_value(line.projected())
                     .map_err(IoError::other)
                     .and_then(|value| crate::payload_artifact::store_value(path, value))
             };

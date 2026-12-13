@@ -94,6 +94,6 @@ Hand off the changes, what was verified, and material uncertainty without presen
     (@text $heading:literal, $body:literal, $id:literal) => { concat!($heading, $body) };
     (@references $text:literal) => { "" };
     (@references $heading:literal, $body:literal, $id:literal) => {
-        concat!("<!-- policy:", $id, " -->\n", $body, "<!-- /policy:", $id, " -->\n")
+        concat!("<!-- policy:", $id, " -->\n", $heading, $body, "<!-- /policy:", $id, " -->\n")
     };
 }

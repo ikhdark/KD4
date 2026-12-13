@@ -7,6 +7,6 @@
  */
 export type FsReadFileResponse = {
 /**
- * File contents encoded as standard padded base64, up to 10 MiB decoded.
+ * File contents encoded as standard padded base64, up to 32 MiB decoded.
  */
 dataBase64: string, };

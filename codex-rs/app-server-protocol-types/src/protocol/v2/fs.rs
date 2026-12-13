@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
-/// Read an entire file of up to 10 MiB from the host filesystem.
+/// Read an entire file of up to 32 MiB from the host filesystem.
 /// Use `fs/readFileRange` when only part of a file is needed.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -20,7 +20,7 @@ pub struct FsReadFileParams {
     #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
     /// Refuse a file above this many bytes without returning partial data.
-    /// Defaults to 10 MiB. Zero permits only empty files.
+    /// Defaults to 32 MiB over remote control and 10 MiB otherwise. Zero permits only empty files.
     /// A size or revision refusal has error data reason `fileReadLimitOrRevisionChanged`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
@@ -29,8 +29,10 @@ pub struct FsReadFileParams {
 }
 
 impl FsReadFileParams {
-    // Bound both the raw read buffer and the base64-expanded JSON-RPC response.
-    pub const MAX_BYTES: usize = 10 * 1024 * 1024;
+    pub const DEFAULT_BYTES: usize = 10 * 1024 * 1024;
+    // Remote clients use whole-file reads for downloads. Even after base64
+    // expansion this stays below the 100 MiB remote message ceiling.
+    pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 }
 
 /// Base64-encoded file contents returned by `fs/readFile`.
@@ -38,7 +40,7 @@ impl FsReadFileParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct FsReadFileResponse {
-    /// File contents encoded as standard padded base64, up to 10 MiB decoded.
+    /// File contents encoded as standard padded base64, up to 32 MiB decoded.
     #[schemars(schema_with = "read_file_data_schema")]
     pub data_base64: String,
 }

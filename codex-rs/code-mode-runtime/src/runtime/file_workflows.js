@@ -45,6 +45,24 @@
     return "*** Add File: " + path + "\n@@ codex-text " + JSON.stringify(content) + "\n";
   };
 
+  const checksum = (path, if_sha256) => tools.inspect_files({
+    operation: "checksum", arguments: {path, ...(if_sha256 === undefined ? {} : {if_sha256})},
+  });
+  const acquirePatchSources = async paths => {
+    const sources = new Map();
+    const observed = await Promise.allSettled(paths.map(path => checksum(path)));
+    for (const [i, row] of observed.entries()) {
+      const source = row.value;
+      if (row.status !== "fulfilled" || !patchHash(source?.sha256) ||
+          !patchPath(source.path) || publishedPathKey(source.path) === undefined ||
+          typeof source.environment_id !== "string" ||
+          source.environment_id !== observed[0]?.value?.environment_id)
+        throw Object.assign(new Error("source checksum unavailable; no edit attempted"), {evidence: observed});
+      sources.set(paths[i], source);
+    }
+    return sources;
+  };
+
   Object.defineProperty(globalThis, "apply_literal_edits", {
     value: async function apply_literal_edits(from, to, files) {
       if (typeof from !== "string" || !from || typeof to !== "string" ||
@@ -62,22 +80,7 @@
       // bundle. Acquire the original-byte guard through the native checksum
       // owner; the normal patch owner still checks scope, revision, and count.
       const paths = [...new Set(edits.filter(edit => edit.source_sha256 === undefined).map(edit => edit.path))];
-      const sources = new Map();
-      const checksum = (path, if_sha256) => tools.inspect_files({
-        operation: "checksum", arguments: {path, ...(if_sha256 === undefined ? {} : {if_sha256})},
-      });
-      if (paths.length) {
-        const observed = await Promise.allSettled(paths.map(path => checksum(path)));
-        for (const [i, row] of observed.entries()) {
-          const source = row.value;
-          if (row.status !== "fulfilled" || !patchHash(source?.sha256) ||
-              !patchPath(source.path) || publishedPathKey(source.path) === undefined ||
-              typeof source.environment_id !== "string" ||
-              source.environment_id !== observed[0]?.value?.environment_id)
-            throw Object.assign(new Error("source checksum unavailable; no edit attempted"), {evidence: observed});
-          sources.set(paths[i], source);
-        }
-      }
+      const sources = paths.length ? await acquirePatchSources(paths) : new Map();
       const body = edits.map(({path, source_sha256, count}) => {
         const source = sources.get(path);
         return "*** Update File: " + (source_sha256 === undefined ? source.path : path) +
@@ -148,18 +151,23 @@
           throw new TypeError("expected a patch-safe path and exactly " + size + " tuple fields");
         return row;
       };
-      const plus = (lines, allowEmpty) => {
+      // Capture the actual primitive values used to build the patch, not live
+      // caller objects that may change during checksum acquisition or preflight.
+      const draft = replace.length ? {guard: [], update: [], replace: [], add: [], remove: []} : null;
+      const plus = (lines, allowEmpty, saved) => {
         if (!Array.isArray(lines) || (!allowEmpty && !lines.length))
           throw new TypeError("expected replacement lines");
         return Array.from(lines, line => {
           if (typeof line !== "string" || /[\r\n\0]/.test(line))
             throw new TypeError("expected newline-free text lines");
+          saved?.push(line);
           return "+" + line + "\n";
         }).join("");
       };
       const guards = Array.from(guard, row => {
         const [path, hash] = tuple(row, 2);
         if (!patchHash(hash)) throw new TypeError("expected a full dependency source hash");
+        draft?.guard.push([path, hash]);
         return "*** Guard File: " + path + "\n*** Expect: sha256:" + hash + "\n";
       });
       let previousPath, previousHash;
@@ -173,33 +181,72 @@
         const header = path === previousPath && hash === previousHash ? "" : "*** Update File: " + path + "\n";
         previousPath = path;
         previousHash = hash;
-        return header + "@@ codex-range " + start + ":" + end + " sha256:" + hash + "\n" + plus(lines, false);
+        const saved = draft && [];
+        draft?.update.push([path, hash, start, end, saved]);
+        return header + "@@ codex-range " + start + ":" + end + " sha256:" + hash + "\n" + plus(lines, false, saved);
       });
-      let literalPath, literalHash;
-      const replacements = Array.from(replace, row => {
-        const [path, hash, from, to, count = 1] = tuple(row, row?.length === 5 ? 5 : 4);
-        if (!patchHash(hash) || typeof from !== "string" || !from || typeof to !== "string" ||
-            !Number.isSafeInteger(count) || count < 0)
-          throw new TypeError("expected a full source hash, nonempty search text, replacement and nonnegative count");
-        const header = path === literalPath && hash === literalHash ? "" : "*** Update File: " + path + "\n";
-        literalPath = path;
-        literalHash = hash;
-        return header + "@@ codex-replace " + count + " sha256:" + hash +
-          "\n-" + JSON.stringify(from) + "\n+" + JSON.stringify(to) + "\n";
+      // Do not reinterpret a missing or invalid tuple guard as a fresh edit.
+      // Only the distinct object form asks for a checksum at plan execution.
+      const acquire = new Set();
+      const literals = Array.from(replace, row => {
+        const fresh = !Array.isArray(row);
+        const [path, hash, from, to, count = 1] = fresh
+          ? (() => {
+              const item = fileOptions("replace", row, ["path", "from", "to", "count"]);
+              return [item.path, undefined, item.from, item.to, item.count];
+            })()
+          : tuple(row, row?.length === 5 ? 5 : 4);
+        if (!patchPath(path) || (!fresh && !patchHash(hash)) || typeof from !== "string" || !from ||
+            typeof to !== "string" || !Number.isSafeInteger(count) || count < 0)
+          throw new TypeError("expected a patch path, guarded tuple or fresh literal object, and nonnegative count");
+        if (fresh) acquire.add(path);
+        return {path, hash, from, to, count};
       });
       const additions = Array.from(add, row => {
         const [path, content] = tuple(row, 2);
+        const saved = typeof content === "string" ? content : draft && [];
+        draft?.add.push([path, saved]);
         return typeof content === "string"
           ? exactTextAdd(path, content)
-          : "*** Add File: " + path + "\n" + plus(content, true);
+          : "*** Add File: " + path + "\n" + plus(content, true, saved);
       });
       const removals = Array.from(remove, row => {
         const [path, hash] = tuple(row, 2);
         if (!patchHash(hash)) throw new TypeError("expected a full removal source hash");
+        draft?.remove.push([path, hash]);
         guards.push("*** Guard File: " + path + "\n*** Expect: sha256:" + hash + "\n");
         return "*** Delete File: " + path + "\n";
       });
-      return apply([...guards, ...updates, ...replacements, ...additions, ...removals].join(""));
+      const sources = acquire.size ? await acquirePatchSources([...acquire]) : new Map();
+      let literalPath, literalHash;
+      const replacements = literals.map(({path, hash, from, to, count}) => {
+        if (hash === undefined) {
+          const source = sources.get(path);
+          path = source.path;
+          hash = source.sha256;
+        }
+        const header = path === literalPath && hash === literalHash ? "" : "*** Update File: " + path + "\n";
+        literalPath = path;
+        literalHash = hash;
+        draft?.replace.push([path, hash, from, to, count]);
+        return header + "@@ codex-replace " + count + " sha256:" + hash +
+          "\n-" + JSON.stringify(from) + "\n+" + JSON.stringify(to) + "\n";
+      });
+      const patch = await apply([...guards, ...updates, ...replacements, ...additions, ...removals].join(""));
+      // Publish a recoverable draft only on a confirmed no-effect refusal.
+      // Never reacquire a fresh guard or replay an operation on the caller's behalf.
+      if (!draft || patch.success !== false || patch.outcome !== "failed" ||
+          patch.changes_exact !== true || !Array.isArray(patch.changes) || patch.changes.length ||
+          patch.tool_failure?.effects !== "none") return patch;
+      try {
+        const key = "patch_plan:" + patch.operation_id;
+        if (!patch.operation_id || load(key) !== undefined)
+          return {...patch, draft_error: "missing or reused operation key; no draft stored"};
+        store(key, draft);
+        return {...patch, draft_key: key};
+      } catch (error) {
+        return {...patch, draft_error: error?.message ?? String(error)};
+      }
     },
   });
 
@@ -312,6 +359,199 @@
         parts.some(part => !part || part === "." || part === "..")) return undefined;
     return drive ? normalized[0].toUpperCase() + normalized.slice(1) : normalized;
   };
+  Object.defineProperty(globalThis, "diff_turn_changes", {
+    value: async function diff_turn_changes(paths) {
+      if (paths !== undefined && (!Array.isArray(paths) || !paths.length || !paths.every(patchPath)))
+        throw new TypeError("expected nonempty workspace-relative paths or omit paths");
+      const requested = paths && new Set(paths.map(path => path.replaceAll("\\", "/").replace(/^\.\//, "")));
+      const [row] = await read_files(["context:turn-diff"], {full:true});
+      const snapshot = JSON.parse(full_read_text(row));
+      if (snapshot.scope !== "tracked_patch_history" || snapshot.current_source_verified !== false ||
+          row.value.initial.environment_id !== "host-context" || !Array.isArray(snapshot.files))
+        throw Object.assign(new Error("tracked patch history unavailable"), {evidence:row});
+      // Match review_patch's text budget; the complete historical row
+      // remains available for omitted diffs without another acquisition.
+      let remaining = 32768;
+      const missing = new Set(requested);
+      const files = [], all_files = [];
+      let omitted = 0, omitted_bodies = 0;
+      for (const {before, after, diff} of snapshot.files) {
+        if (typeof before !== "string" || typeof after !== "string" || typeof diff !== "string")
+          throw Object.assign(new Error("invalid tracked patch entry"), {evidence:row});
+        if (requested && !requested.has(before) && !requested.has(after)) continue;
+        missing.delete(before);
+        missing.delete(after);
+        const file = {path:after, before, after, diff};
+        all_files.push(file);
+        if (files.length >= 128) { omitted++; continue; }
+        if (diff.length <= remaining) {
+          remaining -= diff.length;
+          files.push(file);
+        } else {
+          // Bound serialization, not access. Keep even a single oversized hunk
+          // available in this cell without another read at a different revision.
+          omitted_bodies++;
+          files.push(Object.defineProperty({path:after, before, after, diff_omitted:true}, "diff", {value:diff}));
+        }
+      }
+      const complete = !missing.size && !omitted && !omitted_bodies;
+      const result = {...snapshot, files, complete, omitted, omitted_bodies, unmatched:[...missing]};
+      if (omitted || omitted_bodies)
+        result.recovery = "Use result.all_files in this cell for all matched bodies; history only.";
+      return Object.defineProperties(result, {snapshot:{value:row}, all_files:{value:all_files}});
+    },
+  });
+
+  // Use the mutation owner's paired hunk coordinates. Matching equal-looking
+  // lines here could move a change to the wrong occurrence in repeated code.
+  const reviewCursor = content => {
+    let line = 1, offset = 0;
+    const advance = target => {
+      if (target < line) throw new Error("unordered native patch sections");
+      while (line < target) {
+        if (offset >= content.length) throw new Error("patch section exceeds snapshot");
+        const next = content.indexOf("\n", offset);
+        offset = next < 0 ? content.length : next + 1;
+        line++;
+      }
+      return offset;
+    };
+    return {
+      take(start, count) {
+        // Unified diffs name the preceding line for a zero-length side.
+        const previous = offset;
+        if (!count) start++;
+        const first = advance(start);
+        const end = advance(start + count);
+        return { gap: content.slice(previous, first), start, count, text: content.slice(first, end) };
+      },
+      rest: () => content.slice(offset),
+    };
+  };
+  const reviewSections = (change, original, current, budget) => {
+    const left = reviewCursor(original), right = reviewCursor(current);
+    const sections = [];
+    let omitted = 0;
+    const append = (before, after) => {
+      if (before.gap !== after.gap || before.text === after.text)
+        throw new Error("native patch coordinates do not cover the observed changes");
+      if (!budget.sections) { omitted++; return; }
+      budget.sections--;
+      const size = before.text.length + after.text.length;
+      const include = size <= budget.remaining;
+      if (include) budget.remaining -= size;
+      const side = ({start, count, text}) => ({start, count, ...(include && {text})});
+      sections.push({before:side(before), after:side(after), text_included:include});
+    };
+    if (change.kind === "add") {
+      if (current) {
+        let count = current.endsWith("\n") ? 0 : 1;
+        for (const _ of current.matchAll(/\n/g)) count++;
+        append(left.take(0, 0), right.take(1, count));
+      }
+    } else {
+      if (change.diff_format !== "hunk_headers" || change.diff_complete !== true ||
+          !change.unified_diff?.endsWith("\n"))
+        return {complete:false, reason:"missing or truncated native hunk headers", sections};
+      for (const header of change.unified_diff.slice(0, -1).split("\n")) {
+        const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@$/.exec(header);
+        if (!match) throw new Error("invalid native patch coordinates");
+        append(left.take(Number(match[1]), Number(match[2] ?? 1)),
+          right.take(Number(match[3]), Number(match[4] ?? 1)));
+      }
+      if (left.rest() !== right.rest()) throw new Error("uncovered change after native patch sections");
+    }
+    return {complete:!omitted && sections.every(s => s.text_included), omitted, sections};
+  };
+
+  Object.defineProperty(globalThis, "review_patch", {
+    value: async function review_patch(patch, before = []) {
+      const evidence = {patch, before};
+      const native = (receipt, name, field) => {
+        const {provenance} = extract_result(receipt, {
+          fields:[{name:field, pointer:"/" + field}], format:"text",
+        });
+        if (provenance.tool?.name !== name || provenance.tool.namespace !== null)
+          throw new Error("expected an unmodified native " + name + " receipt");
+      };
+      try {
+        native(patch, "apply_patch", "operation_id");
+        if (patch.success !== true || patch.historical_receipt === true || patch.changes_exact !== true ||
+            !Array.isArray(patch.changes) || patch.changes.length > 32 ||
+            patch.outcome !== (patch.changes.length ? "committed" : "unchanged") ||
+            typeof patch.environment_id !== "string" || !patch.environment_id ||
+            !Array.isArray(patch.manifest) || !Array.isArray(before) || before.length > 32)
+          throw new Error("expected an exact successful patch and up to 32 before rows");
+        const prior = new Map();
+        for (const row of before) {
+          const {initial, pages, file_complete} = row.value;
+          const captured = {status:row.status, value:{initial, pages:Array.from(pages), file_complete}};
+          native(initial, "read_file", "source_sha256");
+          for (const page of captured.value.pages) native(page, "read_tool_output", "artifact_id");
+          const key = publishedPathKey(initial.path);
+          if (!key || prior.has(key) || initial.environment_id !== patch.environment_id)
+            throw new Error("invalid, duplicate or cross-environment before snapshot");
+          prior.set(key, {initial:{...initial}, content:full_read_text(captured)});
+        }
+        const endpoints = new Map();
+        for (const entry of patch.manifest) {
+          if (entry.outcome === "unchanged") continue;
+          if (entry.outcome !== "committed" || entry.rolled_back !== false || entry.role != null ||
+              entry.hunk_ordinals?.length !== 1 || endpoints.has(entry.path))
+            throw new Error("expected distinct single-publication endpoints");
+          endpoints.set(entry.path, {operation:entry.operation, before:{...entry.before}, after:{...entry.after}});
+        }
+        const changes = new Map();
+        for (const change of patch.changes) {
+          const key = publishedPathKey(change.path);
+          if (!key || changes.has(key) || change.move_path !== null || change.outcome !== "committed" ||
+              !["add", "update"].includes(change.kind) || !patchHash(change.write_receipt?.sha256) ||
+              (change.kind === "update") !== prior.has(key))
+            throw new Error("expected one before snapshot per update and distinct native adds or updates");
+          changes.set(key, change);
+        }
+        if (changes.size !== endpoints.size) throw new Error("incomplete native change inventory");
+
+        // Capture expectations before yielding. Never read a proposed path or
+        // use a predicted postimage as evidence of what is on disk.
+        const targets = Array.from(changes, ([key, change]) => ({
+          key, ...change, write_receipt:{...change.write_receipt},
+        }));
+        const {operation_id, outcome, environment_id:environment} = patch;
+        const readbacks = evidence.readbacks = targets.length
+          ? await read_files(targets.map(t => t.path), {full:true}) : [];
+        const budget = {sections:128, remaining:32768};
+        const files = targets.map((change, index) => {
+          const row = readbacks[index];
+          const current = full_read_text(row);
+          const initial = row.value.initial;
+          const entry = endpoints.get(initial.canonical_uri);
+          const source = prior.get(change.key);
+          const matches = (snapshot, identity) => identity?.state === "present" &&
+            snapshot.environment_id === environment && publishedPathKey(snapshot.path) === change.key &&
+            snapshot.canonical_uri === initial.canonical_uri && snapshot.source_sha256 === identity.sha256 &&
+            snapshot.canonical_bytes === identity.bytes && (snapshot.readback_sha256 === identity.sha256 ||
+              (snapshot.snapshot_original_utf8 === true &&
+                (snapshot.canonical_sha256 ?? snapshot.source_sha256) === identity.sha256));
+          if (entry?.operation !== change.kind || !matches(initial, entry.after) ||
+              change.write_receipt.sha256 !== initial.source_sha256 ||
+              change.write_receipt.bytes !== initial.canonical_bytes ||
+              !(source ? matches(source.initial, entry.before) : entry.before?.state === "absent"))
+            throw new Error("before or current source differs from the native receipt: " + change.path);
+          endpoints.delete(initial.canonical_uri);
+          return {path:change.path, kind:change.kind, before_sha256:source?.initial.source_sha256 ?? null,
+            readback_sha256:initial.source_sha256, ...reviewSections(change, source?.content ?? "", current, budget)};
+        });
+        // Keep complete, reusable rows available without echoing entire files.
+        return Object.defineProperty({operation_id, outcome, environment_id:environment,
+          complete:files.every(file => file.complete), files}, "readbacks", {value:readbacks});
+      } catch (cause) {
+        throw Object.assign(new Error("patch review unverified; do not replay the write: " + (cause?.message ?? String(cause)),
+          {cause}), {evidence});
+      }
+    },
+  });
+
   Object.defineProperty(globalThis, "verify_published_bytes", {
     value: owned(async (helper, patch, expected) => {
       const noReads = () => Array.isArray(expected) && expected.length <= 32

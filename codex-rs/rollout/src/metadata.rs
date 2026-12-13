@@ -610,7 +610,13 @@ pub(crate) fn rollout_record_tag(line: &[u8]) -> Option<(&[u8], &[u8])> {
         let (_, origin) = take_string_field(origin, b"")?;
         let (_, origin) = take_string_field(origin, br#","thread_id":""#)?;
         let (_, mut origin) = take_string_field(origin, br#","timestamp":""#)?;
-        for key in [br#","event_id":""#.as_slice(), br#","physical_attempt_id":""#.as_slice()] {
+        for key in [
+            br#","event_id":""#.as_slice(),
+            br#","turn_id":""#.as_slice(),
+            br#","sampling_request_id":""#.as_slice(),
+            br#","physical_attempt_id":""#.as_slice(),
+            br#","parent_mcp_startup_attempt_id":""#.as_slice(),
+        ] {
             if origin.starts_with(key) {
                 (_, origin) = take_string_field(origin, key)?;
             }

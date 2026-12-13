@@ -228,6 +228,8 @@ pub(crate) fn prepare_sampling_prompt_with_workspace_identity(
     }
 }
 
+pub(super) struct OpenedRemoteProject;
+
 async fn finish_stopped_session_start(
     sess: &Session,
     turn_context: &TurnContext,
@@ -350,6 +352,36 @@ pub(crate) fn run_turn<'a>(
         if inspected.outcome.should_stop {
             record_inspected_inputs(&sess, &turn_context, &input).await?;
             return Ok(TurnTaskResult::default());
+        }
+        if turn_context.extension_data.remove::<OpenedRemoteProject>().is_some() {
+            record_inspected_inputs(&sess, &turn_context, &input).await?;
+            let text = format!(
+                "Opened {}. Continue here. The phone's Projects list groups recent chats by folder, so older folders can drop off. To reopen one, send /project followed by its path in a new chat.",
+                turn_context.cwd().display()
+            );
+            let message = ResponseItem::Message {
+                id: None,
+                role: "assistant".into(),
+                content: vec![ContentItem::OutputText { text: text.clone() }],
+                phase: Some(codex_protocol::models::MessagePhase::FinalAnswer),
+                internal_chat_message_metadata_passthrough: None,
+            };
+            let item = handle_non_tool_response_item(
+                &sess,
+                TurnItemContributorPolicy::Run(turn_context.extension_data.as_ref()),
+                &message,
+            )
+            .await
+            .ok_or_else(|| CodexErr::Fatal("Could not display the opened project".into()))?;
+            sess.record_conversation_items(&turn_context, &[message]).await?;
+            sess.emit_turn_item_started(&turn_context, &item).await;
+            crate::stream_events_utils::emit_finalized_assistant_text_replay(&sess, &turn_context, &item).await;
+            sess.emit_turn_item_completed(&turn_context, item).await;
+            return Ok(TurnTaskResult {
+                last_agent_message: Some(text),
+                defer_pending_input: true,
+                ..TurnTaskResult::default()
+            });
         }
         let turn_diff_tracker = Arc::new(tokio::sync::Mutex::new(
             TurnDiffTracker::with_environment_display_roots([]),
@@ -4112,7 +4144,7 @@ fn try_run_sampling_request<'a>(
         let mut in_flight: FuturesOrdered<BoxFuture<'static, InFlightToolResult>> =
             FuturesOrdered::new();
         let mut completed_in_flight = VecDeque::new();
-        let response_item_recorder = OrderedResponseItemRecorder::default();
+        let response_item_recorder = OrderedResponseItemRecorder::new(attempt_identity.clone());
         let mut earlier_tool_calls_eligible = true;
         let mut needs_follow_up = false;
         let mut tool_result_continuation = false;

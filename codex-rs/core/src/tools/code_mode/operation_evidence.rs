@@ -44,6 +44,69 @@ fn inline_receipt_text(evidence: &JsonValue) -> Option<String> {
     String::from_utf8(output.0).ok()
 }
 
+/// Keep diagnostic fields beside an out-of-line receipt. The reference
+/// remains authoritative; never copy file bodies, command output or arguments
+/// into the projection, or drop individual ranges to fit the inline bound.
+fn result_diagnostics(result: &JsonValue, read: bool, failed: bool) -> Option<JsonValue> {
+    if failed {
+        let failure = result.get("tool_failure")?.as_object()?;
+        let mut diagnostic = serde_json::json!({
+            "code": failure.get("code").and_then(JsonValue::as_str),
+            "execution_state": failure.get("execution_state").and_then(JsonValue::as_str),
+            "details": {"handler_refusal": result.pointer("/tool_failure/details/handler_refusal")
+                .and_then(JsonValue::as_str)},
+        });
+        if let Some(message) = failure.get("message").and_then(JsonValue::as_str).filter(|s| s.len() <= 4096) {
+            diagnostic["message"] = JsonValue::String(message.to_owned());
+        }
+        return Some(serde_json::json!({"tool_failure": diagnostic}));
+    }
+    if !read || result["complete"] != true || result["unchanged"] == true
+        || !result["tool_failure"].is_null()
+    {
+        return None;
+    }
+    let rows = result["results"].as_array()?;
+    if rows.is_empty() || rows.len() > MAX_INLINE_RECEIPT_BYTES / 100 {
+        return None;
+    }
+    let mut ranges = Vec::with_capacity(rows.len());
+    for row in rows {
+        let kind = row.pointer("/selector/kind")?.as_str()?;
+        if !matches!(kind, "lines" | "bytes") || row["complete"] != true || row["status"] != "ok" {
+            return None;
+        }
+        ranges.push(serde_json::json!({
+            "selector": {"kind": kind}, "complete": row["complete"], "status": row["status"],
+            "canonical_range": row["canonical_range"], "exact_bytes": row["exact_bytes"],
+        }));
+    }
+    let mut fields = serde_json::json!({"results": ranges});
+    for key in ["complete", "environment_id", "canonical_uri", "source_sha256",
+        "readback_sha256", "source_encoding", "read_mode", "encoding"]
+    {
+        if let Some(value) = result.get(key) {
+            fields[key] = value.clone();
+        }
+    }
+    Some(fields)
+}
+
+fn reference_text(mut reference: JsonValue, diagnostics: Option<JsonValue>) -> Option<String> {
+    if let Some(fields) = diagnostics {
+        reference["result_scope"] = JsonValue::String("diagnostic_fields_only".to_owned());
+        reference["result"] = fields;
+        if let Some(text) = inline_receipt_text(&reference) {
+            return Some(text);
+        }
+        // Never displace an existing inline reference with a larger projection.
+        let map = reference.as_object_mut()?;
+        map.remove("result");
+        map.remove("result_scope");
+    }
+    inline_receipt_text(&reference)
+}
+
 pub(super) fn publish(
     exec: &ExecContext,
     cell_id: &CellId,
@@ -136,6 +199,7 @@ fn publish_envelope(
         "tool_name": tool_name.to_string(),
     });
     let tool_is_launch = tool_name.namespace.is_none() && tool_name.name == "exec_command";
+    let read = tool_name.namespace.is_none() && tool_name.name == "read_file";
     // These receipts are also native lifecycle boundaries, rather than only
     // passive export evidence. Keep the plan before direct delivery and a
     // yielded command's launch receipt before the next callback can retire it.
@@ -167,7 +231,7 @@ fn publish_envelope(
                     "output_artifact_id": result["raw_output_artifact_id"],
                     "delivered_view_bytes": result["delivered_view_bytes"],
                 }));
-            let reference_text = exact_result.as_ref().and_then(|slot| slot.get()).and_then(
+            let retained_text = exact_result.as_ref().and_then(|slot| slot.get()).and_then(
                 |(id, sha256, bytes)| {
                     let mut reference = serde_json::json!({
                         "payload": payload,
@@ -181,10 +245,10 @@ fn publish_envelope(
                     if let Some(view) = &command_view {
                         reference["command_view"] = view.clone();
                     }
-                    inline_receipt_text(&reference)
+                    reference_text(reference, result_diagnostics(&result, read, failed))
                 },
             );
-            let text = if let Some(text) = reference_text {
+            let text = if let Some(text) = retained_text {
                 text
             } else {
                 // Only an inline or fallback receipt needs the full envelope.
@@ -196,39 +260,39 @@ fn publish_envelope(
                 if let Some(text) = inline_receipt_text(&evidence) {
                     text
                 } else {
-                let canonical = codex_tools::CanonicalToolResult::json(evidence);
-                // A producer's stdout artifact is not the native JSON receipt.
-                // Retain this exact envelope with the existing artifact owner.
-                let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact_with_id(
-                    &turn.config.codex_home,
-                    &session.thread_id.to_string(),
-                    &canonical,
-                    crate::tools::command_output_artifact::ToolOutputArtifactId::new(),
-                ).await;
-                let content = if artifact.complete && let Some(id) = artifact.artifact_id() {
-                    session.register_tool_artifact_origin(
-                        id.clone(), call_id.clone(), canonical.exact_bytes, canonical.sha256.clone(),
+                    let diagnostics = result_diagnostics(&evidence["result"], read, failed);
+                    let canonical = codex_tools::CanonicalToolResult::json(evidence);
+                    // A producer's stdout artifact is not the native JSON receipt.
+                    // Retain this exact envelope with the existing artifact owner.
+                    let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact_with_id(
+                        &turn.config.codex_home,
+                        &session.thread_id.to_string(),
+                        &canonical,
+                        crate::tools::command_output_artifact::ToolOutputArtifactId::new(),
                     ).await;
-                    let mut reference = serde_json::json!({"evidence_reference": {
-                        "artifact_id": id, "canonical_sha256": canonical.sha256,
-                        "canonical_bytes": canonical.exact_bytes,
-                        "recovery": {"tool": "read_tool_output", "arguments": {
-                            "artifact_id": id, "selectors": [{"kind": "bytes", "start": 0, "end": canonical.exact_bytes}],
-                        }},
-                    }});
-                    if let Some(view) = command_view {
-                        reference["command_view"] = view;
+                    if artifact.complete && let Some(id) = artifact.artifact_id() {
+                        session.register_tool_artifact_origin(
+                            id.clone(), call_id.clone(), canonical.exact_bytes, canonical.sha256.clone(),
+                        ).await;
+                        let mut reference = serde_json::json!({"evidence_reference": {
+                            "artifact_id": id, "canonical_sha256": canonical.sha256,
+                            "canonical_bytes": canonical.exact_bytes,
+                            "recovery": {"tool": "read_tool_output", "arguments": {
+                                "artifact_id": id, "selectors": [{"kind": "bytes", "start": 0, "end": canonical.exact_bytes}],
+                            }},
+                        }});
+                        if let Some(view) = command_view {
+                            reference["command_view"] = view;
+                        }
+                        reference_text(reference.clone(), diagnostics).unwrap_or_else(|| reference.to_string())
+                    } else {
+                        // Retention failure must not manufacture a successful
+                        // receipt or leave an unresolvable reference in the export.
+                        serde_json::json!({"evidence_unavailable": true,
+                            "canonical_sha256": canonical.sha256,
+                            "canonical_bytes": canonical.exact_bytes,
+                            "notice": "Native operation receipt retention failed; do not replay effects."}).to_string()
                     }
-                    reference
-                } else {
-                    // Retention failure must not manufacture a successful
-                    // receipt or leave an unresolvable reference in the export.
-                    serde_json::json!({"evidence_unavailable": true,
-                        "canonical_sha256": canonical.sha256,
-                        "canonical_bytes": canonical.exact_bytes,
-                        "notice": "Native operation receipt retention failed; do not replay effects."})
-                };
-                content.to_string()
                 }
             };
             // Materialized items persist in both legacy and paginated rollouts;

@@ -90,7 +90,8 @@ function Get-PgoBuildProof {
     return Invoke-PgoOwnedProbe -Options $Options -Description "PGO build proof" -Action {
         $paths = @(
             (Get-BuiltCodexPath -RepoRoot $RepoRoot -Profile $Profile),
-            (Get-BuiltCodeModeHostPath -RepoRoot $RepoRoot -Profile $Profile)
+            (Get-BuiltCodeModeHostPath -RepoRoot $RepoRoot -Profile $Profile),
+            (Get-BuiltRipgrepPath -RepoRoot $RepoRoot -Profile $Profile)
         )
         $stampPath = Get-BuildStampPath -RepoRoot $RepoRoot -Profile $Profile
         $stamp = Read-BuildStamp -StampPath $stampPath
@@ -100,8 +101,8 @@ function Get-PgoBuildProof {
         if ($null -eq $stamp -or $stamp.SourceFingerprint -cne $decision.SourceSnapshot.Fingerprint) {
             throw "PGO build stamp changed while collecting proof. Rerun its build stage."
         }
-        $names = @("codex.exe", "codex-code-mode-host.exe")
-        $hashes = @($stamp.CodexSha256, $stamp.CodeModeHostSha256)
+        $names = @("codex.exe", "codex-code-mode-host.exe", "codex-rg.exe")
+        $hashes = @($stamp.CodexSha256, $stamp.CodeModeHostSha256, $stamp.RipgrepSha256)
         $entries = for ($index = 0; $index -lt $paths.Count; $index++) {
             [pscustomobject]@{ relativePath = $names[$index]; sourcePath = $paths[$index]; sha256 = $hashes[$index] }
         }
@@ -297,7 +298,7 @@ function Read-PgoState {
 
 function Assert-PgoTrainingBundle {
     param([object]$State)
-    $expected = @("codex.exe", "codex-code-mode-host.exe")
+    $expected = @("codex.exe", "codex-code-mode-host.exe", "codex-rg.exe")
     if (-not $State.prepared -or @($State.entries).Count -ne $expected.Count) { throw "PGO preparation is incomplete. Rerun Prepare." }
     foreach ($name in $expected) {
         $entry = @($State.entries | Where-Object { $_.relativePath -ceq $name })

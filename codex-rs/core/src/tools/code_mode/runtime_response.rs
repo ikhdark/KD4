@@ -204,6 +204,16 @@ pub(super) async fn handle_runtime_response(
                     ..
                 }
             );
+            // The priority diagnostic can already carry the entire native
+            // rejection. Never infer identity from a bounded preview.
+            let reported = match &response {
+                RuntimeResponse::Result { error_text: Some(error), .. } => error
+                    .strip_prefix("Error: ")
+                    .or_else(|| error.strip_prefix("Unhandled promise rejection: Error: "))
+                    .and_then(|body| body.lines().next())
+                    .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok()),
+                _ => None,
+            };
             let mut directory = Vec::with_capacity(packet.nested_recovery.len());
             for (ordinal, entry) in packet.nested_recovery {
                 // A retained structured selection already has an exact recovery
@@ -291,6 +301,21 @@ pub(super) async fn handle_runtime_response(
                     preserve_emitted_prefix_offsets |= compacted_escaped;
                     compacted |= compacted_escaped;
                     compacted |= compact_exact_failed_command_streams(entry);
+                    // Keep the full record in canonical_text. Failure fitting
+                    // reserves the diagnostic before this display copy.
+                    if entry["failed"] == true
+                        && let Some(failure) = reported.as_ref().and_then(|v| v.get("tool_failure"))
+                        && let Some(call_id) = entry["call_id"].as_str()
+                        && failure.pointer("/details/operation_history/parameters_and_original_result/call_id")
+                            .and_then(serde_json::Value::as_str) == Some(call_id)
+                        && failure["effects"] == "none"
+                        && failure["live_operations"].as_array().is_some_and(Vec::is_empty)
+                        && entry.pointer("/outcome/result/tool_failure") == Some(failure)
+                    {
+                        entry["outcome"]["result"]["tool_failure"] =
+                            serde_json::json!({"see":"Script error: tool_failure for this call_id"});
+                        compacted = true;
+                    }
                 }
             }
             if compacted {

@@ -1116,6 +1116,7 @@ pub(super) struct RuntimeState {
     total_stored_value_bytes: usize,
     stored_value_writes: HashMap<String, StoredValue>,
     storage_limit_rejected: bool,
+    edit_source: Option<String>,
     stored_value_reads: Option<HashSet<String>>,
     enabled_tools: Arc<EnabledToolCatalog>,
     next_tool_call_id: u64,
@@ -1314,6 +1315,7 @@ fn run_runtime<'s>(
         total_stored_value_bytes,
         stored_value_writes: HashMap::new(),
         storage_limit_rejected: false,
+        edit_source: None,
         stored_value_reads: Some(HashSet::new()),
         enabled_tools: config.enabled_tools,
         next_tool_call_id: 1,
@@ -1339,6 +1341,13 @@ fn run_runtime<'s>(
         v8::scope!(let scope, scope);
         module_loader::evaluate_main_module(scope, &config.source)
     };
+    // A local anchor check can throw before apply_patch_plan ever sees the
+    // replacements. Keep only the submitted text, never the module or closures.
+    if config.source.len() <= 128 * 1024
+        && let Some(state) = scope.get_slot_mut::<RuntimeState>()
+    {
+        state.edit_source = Some(config.source);
+    }
     let pending_promise = match evaluation {
         Ok(pending_promise) => pending_promise,
         Err(error_text) => {
@@ -1564,6 +1573,35 @@ fn send_result(
             .is_some_and(|state| state.storage_limit_rejected)
     {
         stored_value_writes.clear();
+    }
+    // Preserve the normal store transaction, including concurrent read checks,
+    // cancellation and quota rejection. Never replay code or replace a user key.
+    let mut error_text = error_text;
+    if let Some(error) = error_text.as_mut()
+        && !error.contains("\nHelper ")
+        && let Some(state) = scope.get_slot::<RuntimeState>()
+        && state.next_tool_call_id == 1
+        && state.next_notification_id == 1
+        && !state.storage_limit_rejected
+        && let Some(source) = &state.edit_source
+        // A previously stored builder can fail inside its own anchor check.
+        // The caller's source need not name a patch or storage operation.
+        && (state.stored_value_reads.as_ref().is_none_or(|reads| !reads.is_empty())
+            || ["apply_patch", "replace", "store("].iter().any(|marker| source.contains(*marker)))
+        && state.stored_values.keys().filter(|key| key.starts_with("edit_source:")).count() < 4
+    {
+        let key = format!("edit_source:{}", uuid::Uuid::new_v4());
+        if !state.stored_values.contains_key(&key) && !stored_value_writes.contains_key(&key) {
+            let draft = StoredValue::new(&key, JsonValue::String(source.clone()));
+            if state.stored_values.len() < MAX_SESSION_STORED_VALUES
+                && state.total_stored_value_bytes.saturating_add(draft.bytes) <= MAX_SESSION_STORED_VALUE_BYTES
+            {
+                stored_value_writes.insert(key.clone(), draft);
+                error.push_str(&format!(
+                    "\nDraft source: load({key:?}) after store commit. Reuse only needed text; revalidate anchors and guards, do not replay the cell. Retire with deleteStored."
+                ));
+            }
+        }
     }
     if !stored_value_writes.is_empty() {
         let reads = scope

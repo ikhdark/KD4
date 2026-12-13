@@ -4,7 +4,7 @@
 import type { AbsolutePathBuf } from "../AbsolutePathBuf";
 
 /**
- * Read an entire file of up to 10 MiB from the host filesystem.
+ * Read an entire file of up to 32 MiB from the host filesystem.
  * Use `fs/readFileRange` when only part of a file is needed.
  */
 export type FsReadFileParams = {
@@ -14,7 +14,7 @@ export type FsReadFileParams = {
 path: AbsolutePathBuf,
 /**
  * Refuse a file above this many bytes without returning partial data.
- * Defaults to 10 MiB. Zero permits only empty files.
+ * Defaults to 32 MiB over remote control and 10 MiB otherwise. Zero permits only empty files.
  * A size or revision refusal has error data reason `fileReadLimitOrRevisionChanged`.
  */
 maxBytes?: number | null, };

@@ -779,6 +779,8 @@ impl TurnContext {
             let mut settings = turn.to_turn_context_item();
             settings.turn_id = None;
             settings.current_date = None;
+            // turn_settings_v1 already hashes the tier separately.
+            settings.service_tier = None;
             // Desktop's per-thread visualization root is not a runtime
             // setting; keeping it made every thread's settings identity unique.
             if let Some(roots) = settings.workspace_roots.as_mut() {
@@ -836,6 +838,9 @@ impl TurnContext {
             permission_profile: Some(self.permission_profile()),
             network: self.turn_context_network_item(),
             model: self.model_info.slug.clone(),
+            service_tier: self.config.service_tier.as_deref()
+                .filter(|tier| codex_model_client::client::is_service_tier_label(tier))
+                .map(str::to_owned),
             comp_hash: self.model_info.comp_hash.clone(),
             personality: Some(self.personality),
 

@@ -541,6 +541,7 @@ use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::CompactedItem;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::Event;
+use codex_protocol::protocol::DiagnosticOrigin;
 use codex_protocol::protocol::DiagnosticOrigins;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecApprovalRequestEvent;
@@ -2232,10 +2233,13 @@ impl Session {
                     // Rewrite only the child's copied observations. This keeps
                     // their turn attribution and makes every inherited prefix
                     // safe to resume without billing the parent's work again.
-                    if let RolloutItem::EventMsg(EventMsg::TokenCount(event)) = rollout_item
-                        && let Some(info) = event.info.as_mut()
-                    {
-                        *info = info.for_fork();
+                    if let RolloutItem::EventMsg(EventMsg::TokenCount(event)) = rollout_item {
+                        // Retain the parent's original attempt for history recovery,
+                        // including receipt-only rows, but never meter it here.
+                        event.usage_source = Some("inherited".to_owned());
+                        if let Some(info) = event.info.as_mut() {
+                            *info = info.for_fork();
+                        }
                     }
                 }
                 self.apply_rollout_reconstruction_with_marker(
@@ -3226,13 +3230,13 @@ impl Session {
         if visible_candidate {
             let mut local_receipt = None;
             let receipt = publication_receipt.unwrap_or(&mut local_receipt);
-            self.send_event_raw_with_receipt(event, persist, Some(&mut *receipt)).await;
+            self.send_event_raw_with_receipt(event, persist, Some(&mut *receipt), Some(turn_context)).await;
             if let Some(published) = receipt.as_ref() {
                 turn_context.record_first_visible_publication();
                 turn_context.turn_timing_state.record_assistant_text_publication(published);
             }
         } else {
-            self.send_event_raw_with_receipt(event, persist, publication_receipt).await;
+            self.send_event_raw_with_receipt(event, persist, publication_receipt, Some(turn_context)).await;
         }
         post_dispatch
     }
@@ -3581,7 +3585,7 @@ impl Session {
     }
 
     async fn send_event_raw_with_persistence(&self, event: Event, persist: bool) {
-        self.send_event_raw_with_receipt(event, persist, None).await;
+        self.send_event_raw_with_receipt(event, persist, None, None).await;
     }
 
     async fn send_event_raw_with_receipt(
@@ -3589,11 +3593,20 @@ impl Session {
         event: Event,
         persist: bool,
         publication_receipt: Option<&mut Option<EventMsg>>,
+        turn: Option<&TurnContext>,
     ) {
         // Rollout evidence is admitted before publication and independent of
         // model context.
         if persist && event.msg.is_rollout_diagnostic() {
-            if let Err(error) = self.append_dispatch_diagnostic(&event.id, &event.msg, None).await {
+            // Startup and resume can use a default context solely for dispatch.
+            // Its submission ID must not create a fictitious turn in a reader.
+            let turn_id = match turn {
+                Some(turn) if turn.turn_timing_state.started_at_unix_secs().await.is_some() => {
+                    Some(turn.sub_id.as_str())
+                }
+                _ => None,
+            };
+            if let Err(error) = self.append_dispatch_diagnostic(&event.id, &event.msg, None, turn_id).await {
                 error!("failed to queue rollout diagnostic: {error:#}");
             }
         } else if persist
@@ -3606,6 +3619,13 @@ impl Session {
                 // prefix once, before the matching terminal event is dispatched.
                 if let Err(error) = self.persist_rollout_items_ordered(&rollout_items).await {
                     error!("failed to queue turn-start rollout item: {error:#}");
+                }
+            } else if let (Some(turn), EventMsg::TokenCount(count)) = (turn, &event.msg)
+                && let Some(receipt) = &count.sampling_attempt
+            {
+                match self.persist_rollout_items_ordered(&rollout_items).await {
+                    Ok(()) => turn.turn_timing_state.note_sampling_receipt_published(receipt),
+                    Err(error) => error!("failed to queue sampling receipt: {error:#}"),
                 }
             } else {
                 self.persist_rollout_items(&rollout_items).await;
@@ -3680,6 +3700,7 @@ impl Session {
         event_id: &str,
         msg: &EventMsg,
         physical_attempt_id: Option<&str>,
+        turn_id: Option<&str>,
     ) -> std::io::Result<()> {
         let live_thread = self.live_thread();
         let mut origin = codex_protocol::protocol::DiagnosticOrigin::new(
@@ -3687,6 +3708,7 @@ impl Session {
             chrono::Utc::now(),
         );
         origin.event_id = (!event_id.is_empty()).then(|| event_id.to_owned());
+        origin.turn_id = turn_id.filter(|id| !id.is_empty()).map(str::to_owned);
         origin.physical_attempt_id = physical_attempt_id.map(str::to_owned);
         let redacted = codex_mcp::redacted_mcp_diagnostic(msg);
         live_thread
@@ -3812,7 +3834,7 @@ impl Session {
         if self.live_thread().should_persist_event(&msg) {
             match tokio::time::timeout(
                 Duration::from_secs(5),
-                self.append_dispatch_diagnostic(turn_id, &msg, None),
+                self.append_dispatch_diagnostic(turn_id, &msg, None, Some(turn_id)),
             )
             .await
             {
@@ -5309,7 +5331,7 @@ impl Session {
         turn_context: &Arc<TurnContext>,
         items: &[ResponseItem],
     ) -> std::io::Result<()> {
-        self.record_conversation_items_committed(turn_context, items, true, None, None, false)
+        self.record_conversation_items_committed(turn_context, items, true, None, None, false, None)
             .await
     }
 
@@ -5321,7 +5343,16 @@ impl Session {
         turn_context: &Arc<TurnContext>,
         items: &[ResponseItem],
     ) -> std::io::Result<()> {
-        self.record_conversation_items_committed(turn_context, items, false, None, None, false)
+        self.record_sampled_items_ordered(turn_context, items, None).await
+    }
+
+    pub(crate) async fn record_sampled_items_ordered(
+        self: &Arc<Self>,
+        turn_context: &Arc<TurnContext>,
+        items: &[ResponseItem],
+        origin: Option<DiagnosticOrigin>,
+    ) -> std::io::Result<()> {
+        self.record_conversation_items_committed(turn_context, items, false, None, None, false, origin)
             .await
     }
 
@@ -5341,6 +5372,7 @@ impl Session {
             Some(call_id.to_owned()),
             pending_continuation_ack,
             false,
+            None,
         )
         .await
     }
@@ -5353,6 +5385,7 @@ impl Session {
         post_tool_context_call_id: Option<String>,
         pending_continuation_ack: Option<crate::tools::code_mode::PendingContinuationAcknowledgment>,
         anchor_steering: bool,
+        sampled_origin: Option<DiagnosticOrigin>,
     ) -> std::io::Result<()> {
         codex_rollout::RolloutRecorder::validate_response_items(items)?;
         let executions = items
@@ -5491,9 +5524,12 @@ impl Session {
                 }
                 // Record append acceptance before a separate flush can fail. A retry
                 // can then retry durability without appending the same batch again.
-                session
-                    .persist_rollout_items_ordered(&rollout_items)
-                    .await?;
+                if let Some(origin) = sampled_origin {
+                    session.live_thread().append_sampled_items_ordered(&rollout_items, origin)
+                        .await.map_err(std::io::Error::other)?;
+                } else {
+                    session.persist_rollout_items_ordered(&rollout_items).await?;
+                }
                 if let Some(staged) = staged {
                     staged.commit_published();
                 }
@@ -5936,6 +5972,7 @@ impl Session {
                 &turn_context.sub_id,
                 &msg,
                 attempt.map(|identity| identity.physical_attempt_id.as_str()),
+                Some(&turn_context.sub_id),
             )
             .await
         {
@@ -9004,7 +9041,7 @@ impl Session {
         // Its durable input receipt retains the original admission kind.
         let anchor_steering = steering || identity.is_receipted_steering();
         self.record_conversation_items_committed(
-            turn_context, std::slice::from_ref(&response_item), false, None, None, anchor_steering,
+            turn_context, std::slice::from_ref(&response_item), false, None, None, anchor_steering, None,
         ).await?;
         let turn_item = TurnItem::UserMessage(user_message_item);
         self.emit_turn_item_started(turn_context, &turn_item).await;

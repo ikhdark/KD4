@@ -906,9 +906,11 @@
       if (!options || typeof options !== "object" || nativeIsArray(options) ||
           Reflect.ownKeys(options).some(key => ![
             "concurrency", "full", "revision", "source_hashes", "refresh_hashes", "line_ranges", "selectors_by_path",
+            "outline", "symbols",
           ].includes(key)))
         throw new TypeError("read_files expects local read options");
-      const { concurrency = 4, full = false, revision, source_hashes, refresh_hashes, line_ranges, selectors_by_path } = options;
+      const { concurrency = 4, full = false, revision, source_hashes, refresh_hashes,
+        line_ranges, selectors_by_path, outline = false, symbols } = options;
       // Repeated exact paths share one observation within this batch; paths
       // are not canonicalized across aliases.
       if (
@@ -919,12 +921,41 @@
         throw new TypeError("read_files requires an array of up to 32 nonempty paths");
       }
       integer(concurrency, 1, 16, "concurrency");
+      if (typeof outline !== "boolean")
+        throw new TypeError("outline must be boolean");
+      if (outline || symbols !== undefined) {
+        if (full || line_ranges !== undefined || selectors_by_path !== undefined ||
+            (outline && symbols !== undefined))
+          throw new TypeError("choose only one of outline, symbols, full, line_ranges or selectors_by_path");
+        if (!outline && (!symbols || typeof symbols !== "object" || nativeIsArray(symbols)))
+          throw new TypeError("symbols must declare names for every requested path");
+      }
       if (typeof full !== "boolean")
         throw new TypeError("full must be boolean");
       const requested = [...paths];
       const unique = [...new Set(requested)];
       const selected = new Map();
-      if (selectors_by_path !== undefined) {
+      if (outline) {
+        for (const path of unique)
+          selected.set(path, [{ kind: "section", id: "outline" }]);
+      } else if (symbols !== undefined) {
+        let count = 0;
+        for (const path of unique) {
+          const names = ownDescriptor(symbols, path)?.value;
+          const n = nativeIsArray(names) && ownDescriptor(names, "length")?.value;
+          if (!Number.isSafeInteger(n) || n < 1 || n > 64 - count)
+            throw new TypeError(`symbols requires names for every path and at most 64 total: ${path}`);
+          const selectors = [];
+          for (let i = 0; i < n; ++i) {
+            const name = ownDescriptor(names, i)?.value;
+            if (typeof name !== "string" || !name.trim())
+              throw new TypeError(`symbols requires nonempty symbol names: ${path}`);
+            arrayPush(selectors, { kind: "symbol", name });
+          }
+          count += selectors.length;
+          selected.set(path, selectors);
+        }
+      } else if (selectors_by_path !== undefined) {
         if (full || line_ranges !== undefined)
           throw new TypeError("selectors_by_path cannot combine with full or line_ranges");
         if (!selectors_by_path || typeof selectors_by_path !== "object" || nativeIsArray(selectors_by_path))
@@ -1929,7 +1960,54 @@
             ]);
             try {
               const source = entry.source = await read({ path: entry.path, selectors });
-              if (source.complete !== true) reasons.push("selection_incomplete");
+              // An explicit enclosing selector is strict, but search hydration
+              // can use the requested line context where a complete index has
+              // no item. Keep the native receipt (including its errors) intact.
+              let selectionComplete = source.complete === true;
+              if (structural) {
+                const spans = new Map();
+                const contextOnly = [];
+                const bound = new Set();
+                for (const binding of source.selector_bindings ?? []) {
+                  const hit = selectors[binding.selector_index];
+                  const range = binding.resolved_selectors?.[0];
+                  if (hit?.kind !== "enclosing" || range?.kind !== "bytes" ||
+                      !source.results?.some(row => row.status === "ok" && row.complete === true &&
+                        typeof row.text === "string" && row.canonical_range?.start <= range.start &&
+                        row.canonical_range.end >= range.end)) continue;
+                  bound.add(hit.line);
+                  const key = range.start + ":" + range.end;
+                  if (!spans.has(key)) spans.set(key, { start: range.start, end: range.end, lines: [] });
+                  spans.get(key).lines.push(hit.line);
+                }
+                entry.enclosures = [...spans.values()];
+                // Match only the complete-index miss emitted by structure.rs;
+                // ambiguity, parser recovery, timeouts and omissions stay failures.
+                const errors = source.selector_errors ?? [];
+                for (const error of errors) {
+                  const hit = selectors[error.selector_index];
+                  if (hit?.kind !== "enclosing" || error.parse_complete !== true ||
+                      error.selector?.line !== hit.line || error.selector.kind !== "enclosing") continue;
+                  const miss = `no enclosing code item at line ${hit.line}`;
+                  if (error.message === miss ||
+                      error.message === miss + " Candidates are nearby code items, not verified enclosures.")
+                    contextOnly.push(hit.line);
+                }
+                if (contextOnly.length) {
+                  entry.context_only_lines = contextOnly;
+                  selectionComplete = errors.length === contextOnly.length &&
+                    !source.selector_errors_omitted && !source.selector_bindings_omitted &&
+                    !source.continuation && source.results?.every(row =>
+                      row.complete === true && row.status === "ok" && typeof row.text === "string") &&
+                    selectors.every(request => request.kind === "enclosing" ||
+                      source.results.some(({ selector }) => selector.kind === "lines" &&
+                        selector.start <= request.start && selector.end >= Math.min(request.end, source.total_lines)));
+                }
+                if (hits.some(hit => !bound.has(hit.line) && !contextOnly.includes(hit.line))) {
+                  selectionComplete = false;
+                }
+              }
+              if (!selectionComplete) reasons.push("selection_incomplete");
               truncated ||= source.continuation != null || source.results?.some(row =>
                 ["selector_too_large", "aggregate_omitted"].includes(row.status) ||
                 row.continuation != null) === true;

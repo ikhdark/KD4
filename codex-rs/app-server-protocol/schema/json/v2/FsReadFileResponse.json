@@ -5,14 +5,14 @@
     "dataBase64": {
       "anyOf": [
         {
-          "maxLength": 13981012
+          "maxLength": 44739240
         },
         {
-          "pattern": "==$"
+          "pattern": "=$"
         }
       ],
-      "description": "File contents encoded as standard padded base64, up to 10 MiB decoded.",
-      "maxLength": 13981016,
+      "description": "File contents encoded as standard padded base64, up to 32 MiB decoded.",
+      "maxLength": 44739244,
       "not": {
         "pattern": "[^A-Za-z0-9+/=]",
         "type": "string"

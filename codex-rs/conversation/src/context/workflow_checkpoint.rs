@@ -62,25 +62,30 @@ impl WorkflowCheckpoint {
         // compaction can remove the policy without resetting reminder counters.
         // Exact developer text also avoids treating quoted or partial policy as
         // a surviving copy. Never rewrite a previously sent history item.
-        // Preserve the full wire text and its exact identity across the
-        // template migration so a retained pre-upgrade copy still counts.
+        // Embedded policy IDs are host-only. Use the headings from the same
+        // macro as the visible text, bound to the current policy revision.
+        // Authored overrides retain their own annotation references.
         let definitions = PolicyDefinitions::from_text(base_policy);
         let mut text = String::from(WORKFLOW_INTRO);
+        if uses_embedded_policy {
+            let revision = hex::encode(sha2::Sha256::digest(base_policy.as_bytes()));
+            text.push_str(&format!(" Policy revision: {}.", &revision[..12]));
+        }
         text.push('\n');
         for policy in WORKFLOW_POLICIES {
-            policy.append_to(&mut text, &definitions);
+            policy.append_to(&mut text, &definitions, uses_embedded_policy);
         }
         if !uses_embedded_policy {
-            AUTHORED_REVIEW_POLICY.append_to(&mut text, &definitions);
+            AUTHORED_REVIEW_POLICY.append_to(&mut text, &definitions, uses_embedded_policy);
         }
         if activity.file_edits_observed {
             text.push_str("Task activity: file edits observed.\n");
         }
         if activity.effects_unverified {
-            text.push_str("Task activity: workspace effects are unverified; possible edits are not confirmed edits.\n");
+            text.push_str("Tracking may not cover all workspace effects. This does not invalidate confirmed edits or establish additional changes.\n");
         }
         if activity.file_edits_observed || activity.effects_unverified {
-            FILE_EDIT_POLICY.append_to(&mut text, &definitions);
+            FILE_EDIT_POLICY.append_to(&mut text, &definitions, uses_embedded_policy);
         }
         if activity.guidance_edits_observed {
             text.push_str("Task activity: documentation/guidance edits observed.\n");
@@ -88,18 +93,18 @@ impl WorkflowCheckpoint {
         // Keep preservation reminders for untracked effects without
         // asserting that documentation or guidance was changed.
         if activity.guidance_edits_observed || activity.effects_unverified {
-            GUIDANCE_EDIT_POLICY.append_to(&mut text, &definitions);
+            GUIDANCE_EDIT_POLICY.append_to(&mut text, &definitions, uses_embedded_policy);
         }
         text.push_str(VERIFICATION_CLOSURE_INTRO);
         text.push('\n');
         for policy in VERIFICATION_POLICIES {
-            policy.append_to(&mut text, &definitions);
+            policy.append_to(&mut text, &definitions, uses_embedded_policy);
         }
         if uses_embedded_policy {
-            EMBEDDED_COMPLETION_POLICY.append_to(&mut text, &definitions);
+            EMBEDDED_COMPLETION_POLICY.append_to(&mut text, &definitions, uses_embedded_policy);
         } else {
             for policy in AUTHORED_COMPLETION_POLICIES {
-                policy.append_to(&mut text, &definitions);
+                policy.append_to(&mut text, &definitions, uses_embedded_policy);
             }
         }
         let checkpoint = Self {
@@ -125,9 +130,17 @@ impl WorkflowCheckpoint {
 struct PolicyReference(&'static str);
 
 impl PolicyReference {
-    fn append_to(self, text: &mut String, definitions: &PolicyDefinitions<'_>) {
+    fn append_to(self, text: &mut String, definitions: &PolicyDefinitions<'_>, embedded: bool) {
         let Self(id) = self;
         if let Some(body) = definitions.get(id) {
+            if embedded && let Some(heading) = body.lines().next()
+                && let Some(title) = heading.strip_prefix("### ").or_else(|| heading.strip_prefix("## "))
+            {
+                text.push_str("- ");
+                text.push_str(title);
+                text.push('\n');
+                return;
+            }
             // A changed policy changes the full-fragment identity. Historical
             // notices remain append-only and never become a stale policy copy.
             let digest = hex::encode(sha2::Sha256::digest(body.as_bytes()));

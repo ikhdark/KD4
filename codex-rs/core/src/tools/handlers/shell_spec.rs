@@ -161,7 +161,7 @@ pub(crate) fn create_exec_command_tool_for_policy(
     ToolSpec::Function(ResponsesApiTool {
         name: "exec_command".to_string(),
         description: format!(
-            "Runs an executable through `program`/`args`, or explicit PowerShell 7 source through `cmd` or `script_body`, returning output or a session ID for ongoing interaction. Resume a returned session_id with manage_process/interact; do not restart the command while it is live or its effects are uncertain.\n\n{}\n\n{}\n\n{}",
+            "Runs an executable through `program`/`args`, or explicit PowerShell 7 source through `cmd` or `script_body`, returning output or a session ID for ongoing interaction. Pass Cargo as a standalone program with literal args and environment overrides in env, not a compound shell command. Resume a returned session_id with manage_process/interact; do not restart the command while it is live or its effects are uncertain.\n\n{}\n\n{}\n\n{}",
             rg_search_admission_guidance(),
             filesystem_safety_guidance(),
             DEPENDENT_LAUNCH_GUIDANCE,
@@ -796,7 +796,7 @@ fn filesystem_safety_guidance() -> &'static str {
 /// resolve_tool serves as sections.
 pub(crate) fn eager_exec_command_description(windows_environment: bool) -> String {
     let windows = if windows_environment {
-        "\nWindows: PowerShell does not expand wildcards for native `rg`, so use --glob. Use `-LiteralPath` for deletes and moves, and `Start-Process -WindowStyle Hidden` for background helpers. Pass multiline interpreter code as one literal argument: `program` with `args:[\"-c\", code]`. In a multi-step PowerShell script a failed native command does not stop later steps: check `$LASTEXITCODE` before dependent steps. A single command needs no guard; exit_code reports it."
+        "\nWindows: Launch Cargo directly with `program:\"cargo\", args:[...], env:{...}` (including TEMP or CARGO_TARGET_DIR overrides), not shell setup followed by Cargo. PowerShell does not expand wildcards for native `rg`, so use --glob. Use `-LiteralPath` for deletes and moves, and `Start-Process -WindowStyle Hidden` for background helpers. Pass multiline interpreter code as one literal argument: `program` with `args:[\"-c\", code]`. In a multi-step PowerShell script a failed native command does not stop later steps: check `$LASTEXITCODE` before dependent steps. A single command needs no guard; exit_code reports it."
     } else {
         ""
     };

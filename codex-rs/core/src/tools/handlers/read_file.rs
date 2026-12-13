@@ -654,6 +654,14 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             let mut inspection_proof_error = None;
             let mut git_source = None;
             let mut decoded_source = None;
+            if args.path == crate::turn_diff_tracker::TURN_DIFF_LOCATOR
+                && (args.revision.is_some() || args.encoding.is_some() || args.if_file_revision.is_some()
+                    || !turn.file_system_sandbox_policy().has_full_disk_read_access())
+            {
+                return Err(FunctionCallError::RespondToModel(
+                    "Tracked patch history requires full read access and no file revision or encoding options.".into(),
+                ));
+            }
             if args.path == crate::session::resume_inventory::LOCATOR
                 && (args.revision.is_some()
                     || args.encoding.is_some() || args.if_file_revision.is_some())
@@ -693,9 +701,18 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             } else if args.path
                 == crate::turn_diff_tracker::TURN_DIFF_LOCATOR
             {
-                return Err(FunctionCallError::RespondToModel(
-                    "context:turn-diff is not available; tracked deltas are not a reliable review source yet.".to_string(),
-                ));
+                let environment = wait_for_tool_environment(
+                    &invocation.step_context.environments,
+                    &invocation.cancellation_token,
+                ).await?.ok_or_else(|| FunctionCallError::RespondToModel(
+                    "Tracked patch history requires a selected environment.".into(),
+                ))?;
+                let contents = {
+                    let tracker = invocation.tracker.lock().await;
+                    tracker.review_snapshot(&environment.environment_id, MAX_FILE_BYTES)
+                        .map_err(FunctionCallError::RespondToModel)?
+                };
+                (contents, args.path.clone(), "host-context".to_string(), args.path.clone())
             } else if args.path == crate::session::resume_inventory::LOCATOR {
                 if args.selectors.is_none() {
                     args.selectors = Some(vec![FileSelector::Exact(

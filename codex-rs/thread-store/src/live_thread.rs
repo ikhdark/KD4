@@ -441,6 +441,17 @@ impl LiveThread {
         .await
     }
 
+    /// The origin describes only the first item. A synthetic response or
+    /// recovery notice in the same atomic batch does not inherit its identity.
+    pub async fn append_sampled_items_ordered(
+        &self,
+        items: &[RolloutItem],
+        origin: codex_protocol::protocol::DiagnosticOrigin,
+    ) -> ThreadStoreResult<()> {
+        self.append_items_with_durability(items, false, Some(DiagnosticOriginSource::Sampled(origin)))
+            .await
+    }
+
     pub fn should_persist_event(&self, event: &EventMsg) -> bool {
         should_persist_event_msg(event)
     }

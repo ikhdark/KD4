@@ -22,6 +22,8 @@ const MAX_DETAIL_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DETAIL_NEEDLE_BYTES: usize = 256 * 1024;
 const DETAIL_EXCERPT_BYTES: usize = 160;
 const DETAIL_SITES: usize = 8;
+const DETAIL_LINE_LIMIT: usize = 64;
+const SITE_CONTEXT_BYTES: usize = 1024;
 
 /// Search state for one unchanged snapshot, including independent conflict
 /// diagnostics. A large existing file can still support a single literal edit:
@@ -109,6 +111,36 @@ fn excerpt(text: &str) -> &str {
     &text[..text.floor_char_boundary(DETAIL_EXCERPT_BYTES.min(text.len()))]
 }
 
+// A nearby outer line often identifies the containing table or function.
+// Report the actual line, not an inferred syntax scope or an edit selector.
+fn site_context(source: &str, start: usize, line: usize) -> String {
+    let mut left = source.ceil_char_boundary(start.saturating_sub(SITE_CONTEXT_BYTES));
+    if left > 0 && !source[..left].ends_with('\n') {
+        let Some(end) = source[left..start].find('\n') else {
+            return format!("L{line} byte {start}: {:?}", excerpt(&source[start..]));
+        };
+        left += end + 1;
+    }
+    let right = source.floor_char_boundary((start + DETAIL_EXCERPT_BYTES).min(source.len()));
+    let window = &source[left..right];
+    let before = &window[..start - left];
+    let offset = before.rfind('\n').map_or(0, |index| index + 1);
+    let current = window[offset..].lines().next().unwrap_or_default();
+    let indent = current.len() - current.trim_start().len();
+    let mut context = format!("L{line} byte {start}: {:?}", excerpt(current.trim_start()));
+    if let Some((distance, outer)) = window[..offset].lines().rev().enumerate().find(|(_, row)| {
+        let trimmed = row.trim_start();
+        !trimmed.is_empty() && row.len() - trimmed.len() < indent
+    }) {
+        context.push_str(&format!(
+            " (less-indented L{}: {:?})",
+            line - distance - 1,
+            excerpt(outer.trim_start())
+        ));
+    }
+    context
+}
+
 /// Name the rejected search string and where it stops matching, so the
 /// correction is one chunk instead of a fresh read of the whole file.
 /// Diagnostic only: it never selects or widens a match.
@@ -132,15 +164,24 @@ fn count_mismatch_detail(
         let mut line = 1usize;
         let mut cursor = 0usize;
         let mut lines = Vec::new();
-        for (start, _) in source.match_indices(needle).take(DETAIL_SITES) {
+        let mut contexts = Vec::new();
+        for (start, _) in source.match_indices(needle).take(DETAIL_LINE_LIMIT) {
             line += source[cursor..start].matches('\n').count();
             cursor = start;
             lines.push(line.to_string());
+            if contexts.len() < DETAIL_SITES
+                && work.try_spend(SITE_CONTEXT_BYTES + DETAIL_EXCERPT_BYTES)
+            {
+                contexts.push(site_context(source, start, line));
+            }
         }
         return Ok(format!(
-            ". Search string starts {head:?}; occurrences begin at source lines {}{}",
+            ". Search string starts {head:?}; occurrences begin at source lines {}{}; nearby context for {}/{} sites: {}",
             lines.join(", "),
-            if observed > lines.len() { ", ..." } else { "" }
+            if observed > lines.len() { ", ..." } else { "" },
+            contexts.len(),
+            observed,
+            contexts.join("; ")
         ));
     }
     // Whether a prefix occurs is monotone in its length: bisect on boundaries.

@@ -554,6 +554,7 @@ fn build_code_mode_executors(
     let mut direct_only_tool_names = Vec::new();
     let mut has_nested_apply_patch = false;
     let mut has_nested_list_files = false;
+    let mut has_nested_file_search = false;
     let mut lazy_builtin_tool_names = Vec::new();
     let mut canonical_input_schemas = HashMap::new();
     let mut effective_contract_revisions = HashMap::new();
@@ -580,8 +581,11 @@ fn build_code_mode_executors(
             executor.effective_contract_revision().to_owned(),
         );
         has_nested_apply_patch |= executor.tool_name() == &ToolName::plain("apply_patch");
-        has_nested_list_files |= executor.tool_name() == &ToolName::plain("inspect_files")
-            && executor.runtime().operation_routes().contains_key("list");
+        if executor.tool_name() == &ToolName::plain("inspect_files") {
+            let routes = executor.runtime().operation_routes();
+            has_nested_list_files |= routes.contains_key("list");
+            has_nested_file_search |= routes.get("search") == Some(&ToolName::plain("file_search"));
+        }
         if executor.authorization_class() != TypedToolClass::DynamicExternal
             && executor.tool_name().name == "read_file"
             && let ToolSpec::Function(tool) = &mut spec
@@ -787,6 +791,13 @@ fn build_code_mode_executors(
             r#"- `await tools.inspect_files({operation:"list", arguments:{path, include?, exclude?, exclude_directories?, include_hidden?, include_ignored?, include_metadata?, summary_only?, max_depth?, max_entries?}})`: include/exclude/exclude_directories are arrays of case-sensitive basename patterns, never booleans. Default depth 8 and 2000 entries; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind}], truncated, complete}`; check completeness and per-path errors. summary_only:true aggregates counts and bytes. For root-relative patterns and other options, resolve_tool("inspect_files") gives the full contract."#.to_string(),
         );
     }
+    // Derive availability from the same admitted group used by resolve_tool,
+    // not installation layout, PATH or a sibling inspect_files operation.
+    eager_nested_tool_descriptions.push(if has_nested_file_search {
+        r#"- `await search_files(pattern, {path?, glob?, fixed?, ignore_case?, lines?, max_per_file?, count_only?, hydrate?, enclosing?, context_lines?, preferred_paths?, page_size?, cursor?, hidden?, no_ignore?})`: uses the admitted `inspect_files/search` operation (trusted bundled ripgrep). Returns `{files:[{path,count,lines?,source?,hydration?}],match_count,complete,errors?,hint?}`. With `count_only:true`, read `match_count` and `file_count` instead of `files`; do not request lines, hydration or pagination. A string pattern is a regex unless `fixed:true`; an array of 1–64 literals shares one scan. Preferred result paths request hydration unless explicitly disabled or counting only. For paged results, choose page_size: 1–1000 once; pass the returned continuation as cursor with the same pattern and filters. Check complete and coverage before treating a miss as absence. With enclosing, `files[].enclosures` groups resolved byte spans by hit lines; `context_only_lines` marks verified module-level misses with line context. Native selector errors remain visible."#.to_owned()
+    } else {
+        "Native file search is unavailable. Use read_file search selectors for known files.".to_owned()
+    });
     if !lazy_builtin_tool_names.is_empty() {
         // Names only: built-ins keep this line stable when external inventories change.
         lazy_builtin_tool_names.sort();
@@ -1176,7 +1187,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
             .file_system_sandbox_policy()
             .has_full_disk_read_access()
         {
-            if codex_install_context::InstallContext::current().trusted_bundled_rg().is_some() {
+            if crate::tools::handlers::FileSearchHandler::bundled_rg().is_ok() {
                 planned_tools.add_with_authorization_class(
                     crate::tools::handlers::FileSearchHandler,
                     TypedToolClass::ReadSearch,

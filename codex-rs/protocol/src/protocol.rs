@@ -177,6 +177,9 @@ pub struct McpServerRefreshConfig {
 /// on their own.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ThreadSettingsOverrides {
+    /// One-shot, host-resolved project command. Never part of persisted settings.
+    pub open_remote_project: bool,
+
     /// Updated host-native working directory for this thread.
     pub cwd: Option<AbsolutePathBuf>,
 
@@ -3945,6 +3948,11 @@ impl TokenUsageInfo {
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct TokenCountEvent {
+    /// Origin of this observation, not of the cumulative ledger. Older rows,
+    /// aggregate snapshots and quota-only updates have no attempt source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub usage_source: Option<String>,
     pub info: Option<TokenUsageInfo>,
     pub rate_limits: Option<RateLimitSnapshot>,
     /// Exact provider receipt for a conversational sampling attempt. Aggregate,
@@ -4417,6 +4425,12 @@ pub struct DiagnosticOrigin {
     /// Original harness event ID. Startup and submission events can have non-turn IDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
+    /// Known turn owner, distinct from startup or submission event IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// Logical request that emitted this call, independent of physical retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_request_id: Option<String>,
     /// Present only when the producer knows the physical model attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_attempt_id: Option<String>,
@@ -4432,6 +4446,8 @@ impl DiagnosticOrigin {
             thread_id,
             timestamp,
             event_id: None,
+            turn_id: None,
+            sampling_request_id: None,
             physical_attempt_id: None,
             parent_mcp_startup_attempt_id: None,
         }
@@ -5323,6 +5339,10 @@ pub struct TurnContextItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<TurnContextNetworkItem>,
     pub model: String,
+    /// Resolved turn setting, not evidence of the tier sent or billed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comp_hash: Option<String>,
     /// A missing legacy field supplies no evidence; `null` clears the setting.
@@ -5446,6 +5466,11 @@ impl EventMsg {
 impl RolloutItem {
     pub fn is_origin_diagnostic(&self) -> bool {
         matches!(self, Self::EventMsg(event) if event.is_rollout_diagnostic())
+            || matches!(self, Self::ResponseItem(
+                ResponseItem::FunctionCall { .. }
+                | ResponseItem::CustomToolCall { .. }
+                | ResponseItem::ToolSearchCall { .. }
+            ))
     }
 }
 

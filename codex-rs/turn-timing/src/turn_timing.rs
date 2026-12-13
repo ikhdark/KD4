@@ -21,6 +21,7 @@ use codex_protocol::protocol::NextSampleBlockReason;
 use codex_protocol::protocol::SamplingGenerationId;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
+use codex_protocol::protocol::SamplingAttemptUsageReceipt;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::ToolExecutionId;
 use codex_protocol::protocol::ToolLifecycleBoundary;
@@ -258,6 +259,9 @@ type ModelUsageIdentity = (String, String);
 struct ModelUsageReceipts {
     seen: BTreeSet<ModelUsageIdentity>,
     pending: BTreeMap<ModelUsageIdentity, TokenUsage>,
+    // Accounting can finish before publication (extension hooks, tool waits
+    // or cancellation). Keep delivery debt separate from billable work.
+    unpublished: BTreeMap<ModelUsageIdentity, TokenUsage>,
     /// Attempts already handed out as unreported, so each is named once.
     unreported: BTreeSet<ModelUsageIdentity>,
 }
@@ -267,12 +271,14 @@ impl ModelUsageReceipts {
         if !self.seen.insert(identity.clone()) {
             return false;
         }
+        self.unpublished.insert(identity.clone(), usage.clone());
         self.pending.insert(identity, usage.clone());
         true
     }
 
     fn claim(&mut self, identity: ModelUsageIdentity, usage: &TokenUsage) -> bool {
         if self.seen.insert(identity.clone()) {
+            self.unpublished.insert(identity, usage.clone());
             return true;
         }
         if self.pending.get(&identity) != Some(usage) {
@@ -4362,6 +4368,25 @@ impl TurnTimingState {
         );
         self.model_usage_receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .claim(identity, usage)
+    }
+
+    pub fn note_sampling_receipt_published(&self, receipt: &SamplingAttemptUsageReceipt) {
+        let key = (receipt.sampling_request_id.clone(), receipt.physical_attempt_id.clone());
+        let mut receipts = self.model_usage_receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if receipts.unpublished.get(&key) == Some(&receipt.usage) {
+            receipts.unpublished.remove(&key);
+        }
+    }
+
+    /// Snapshotted after worker settlement. Never consume accounting claims
+    /// or discard a receipt merely because a previous append was interrupted.
+    pub fn unpublished_sampling_receipts(&self) -> Vec<SamplingAttemptUsageReceipt> {
+        self.model_usage_receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unpublished.iter().map(|((request, attempt), usage)| SamplingAttemptUsageReceipt {
+                sampling_request_id: request.clone(),
+                physical_attempt_id: attempt.clone(),
+                usage: usage.clone(),
+            }).collect()
     }
 
     /// Caller holds the session accounting lock through the synchronous commit.

@@ -57,6 +57,7 @@ use codex_app_server_protocol_types::ClientRequestSerializationScope;
 use codex_app_server_protocol_types::ClientResponsePayload;
 use codex_app_server_protocol_types::ConfigWarningNotification;
 use codex_app_server_protocol_types::ExperimentalApi;
+use codex_app_server_protocol_types::FsReadFileParams;
 use codex_app_server_protocol_types::JSONRPCError;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::JSONRPCNotification;
@@ -840,7 +841,14 @@ impl MessageProcessor {
                     None => deserialize_client_request(request),
                 };
                 let result = match decoded {
-                    Ok(codex_request) => {
+                    Ok(mut codex_request) => {
+                        // Remote file links use a single read for preview and download.
+                        // Respect explicit client limits, including zero.
+                        if remote
+                            && let ClientRequest::FsReadFile { params, .. } = &mut codex_request
+                        {
+                            params.max_bytes.get_or_insert(FsReadFileParams::MAX_BYTES);
+                        }
                         // Websocket callers finalize outbound readiness in lib.rs after mirroring
                         // session state into outbound state and sending initialize notifications to
                         // this specific connection. Passing `None` avoids marking the connection

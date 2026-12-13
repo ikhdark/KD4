@@ -683,6 +683,40 @@ impl TurnDiffTracker {
         Ok(())
     }
 
+    /// A lock-consistent historical view for review, not a live filesystem
+    /// snapshot. Never drain UI deltas or silently drop a different environment.
+    pub(crate) fn review_snapshot(&self, environment: &str, max_bytes: usize) -> Result<String, String> {
+        self.ensure_exact_diff(None).map_err(|_| {
+            "Tracked diff is partial or unavailable; review individual patch receipts and current files.".to_owned()
+        })?;
+        let too_large = || "Tracked diff exceeds the snapshot limit; review individual patch receipts.".to_owned();
+        let mut files = Vec::new();
+        let mut remaining = max_bytes;
+        for ((_, left), diff) in &self.rendered_diffs {
+            let right = self.rename_destination(left).unwrap_or(left);
+            if left.environment_id != environment || right.environment_id != environment {
+                return Err("Tracked diff spans another execution environment.".into());
+            }
+            let relative = |path| self.relative_workspace_path(path)
+                .ok_or_else(|| "Tracked diff includes an endpoint outside the workspace.".to_owned());
+            let before = relative(left)?;
+            let after = relative(right)?;
+            remaining = remaining.checked_sub(diff.len()).and_then(|n| n.checked_sub(before.len()))
+                .and_then(|n| n.checked_sub(after.len())).and_then(|n| n.checked_sub(32))
+                .ok_or_else(too_large)?;
+            files.push(serde_json::json!({"before":before, "after":after, "diff":diff}));
+        }
+        let snapshot = serde_json::json!({
+            "scope":"tracked_patch_history", "current_source_verified":false,
+            "environment_id":environment, "mutation_revision":self.mutation_revision,
+            "unproven_command_revision":self.unproven_command_revision, "files":files,
+        }).to_string();
+        if snapshot.len() > max_bytes {
+            return Err(too_large());
+        }
+        Ok(snapshot)
+    }
+
     /// Machine replay is one executor-root-relative patch, never the UI's
     /// environment-prefixed aggregate. Selection of a partial environment set
     /// is explicit; omitted selection refuses rather than dropping edits.

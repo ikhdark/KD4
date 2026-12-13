@@ -566,13 +566,23 @@ const PROACTIVE_RETIREMENT_TARGET_DENOMINATOR: i64 = 3;
 const CACHED_INPUT_COST_NUMERATOR: u128 = 1;
 const CACHED_INPUT_COST_DENOMINATOR: u128 = 10;
 
+/// The Pro Max weekly calibration for Astra weights cached input at
+/// 1 / 21.84 = 25 / 546. Do not extrapolate it to other plans or models.
 /// The published Codex credit rate card (read 2026-12-10) bills cached input
 /// at a twentieth of the uncached rate for the GPT-6.1 and GPT-6.2 models and
 /// at a tenth for the other text models it lists. A cheaper cached token makes
 /// keeping outputs cheaper and the rewrite relatively dearer, so those models
 /// retire later. Models the card does not name keep the tenth.
-fn cached_input_cost_ratio(model_slug: &str) -> (u128, u128) {
-    if model_slug.starts_with("gpt-6.1") || model_slug.starts_with("gpt-6.2") {
+fn cached_input_cost_ratio(turn_context: &TurnContext) -> (u128, u128) {
+    let model_slug = turn_context.model_info.slug.as_str();
+    if model_slug == "gpt-6.3-astra"
+        && turn_context.auth_manager.as_ref()
+            .and_then(|manager| manager.auth_cached())
+            .and_then(|auth| auth.account_plan_type())
+            == Some(codex_protocol::account::PlanType::ProMax)
+    {
+        (25, 546)
+    } else if model_slug.starts_with("gpt-6.1") || model_slug.starts_with("gpt-6.2") {
         (1, 20)
     } else {
         (CACHED_INPUT_COST_NUMERATOR, CACHED_INPUT_COST_DENOMINATOR)
@@ -692,7 +702,7 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
     let headroom =
         u64::try_from(limit.saturating_sub(status.auto_compact_scope_tokens)).unwrap_or(0);
     let (cached_cost_numerator, cached_cost_denominator) =
-        cached_input_cost_ratio(&turn_context.model_info.slug);
+        cached_input_cost_ratio(turn_context);
     observation.supporting_state = serde_json::json!({
         "target_tokens":target, "excess_tokens":excess,
         "headroom_tokens":headroom,

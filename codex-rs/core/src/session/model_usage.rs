@@ -162,6 +162,26 @@ impl Session {
             .mark_model_responses_accounted(count);
     }
 
+    /// Persist observed receipts left behind by interrupted delivery, without
+    /// repeating live notifications or replaying session accounting.
+    pub(crate) async fn persist_unpublished_sampling_receipts(&self, turn_context: &TurnContext) {
+        let timing = &turn_context.turn_timing_state;
+        for receipt in timing.unpublished_sampling_receipts() {
+            let event = TokenCountEvent {
+                usage_source: Some("provider_metered".to_owned()),
+                info: None,
+                rate_limits: None,
+                sampling_attempt: Some(receipt.clone()),
+            };
+            let item = codex_protocol::protocol::RolloutItem::EventMsg(EventMsg::TokenCount(event));
+            if let Err(error) = self.persist_rollout_items_ordered(&[item]).await {
+                warn!(%error, "failed to append recovered sampling receipt");
+                break;
+            }
+            timing.note_sampling_receipt_published(&receipt);
+        }
+    }
+
     /// Names every dispatched attempt that ended without a provider usage
     /// receipt, with the local estimate of the prompt it sent. The provider
     /// reports usage only when a response completes, so these are estimates.
@@ -458,7 +478,12 @@ impl Session {
         )
         .await;
         let info = self.state.lock().await.published_token_info();
-        Some(TokenCountEvent { info, rate_limits: None, sampling_attempt: None })
+        Some(TokenCountEvent {
+            usage_source: Some("local_estimate".to_owned()),
+            info,
+            rate_limits: None,
+            sampling_attempt: None,
+        })
     }
 
     pub(crate) async fn bind_rate_limit_account(
@@ -494,7 +519,7 @@ impl Session {
             state.set_rate_limits(new_rate_limits);
             state.active_rate_limits().cloned()
         };
-        self.send_token_count(turn_context, TokenCountEvent { info: None, rate_limits, sampling_attempt: None }).await;
+        self.send_token_count(turn_context, TokenCountEvent { usage_source: None, info: None, rate_limits, sampling_attempt: None }).await;
     }
 
     pub(crate) async fn send_token_count_event(&self, turn_context: &TurnContext) {
@@ -517,7 +542,12 @@ impl Session {
             // active model's capacity, including an explicitly unknown value.
             info.model_context_window = turn_context.model_context_window();
         }
-        self.send_token_count(turn_context, TokenCountEvent { info, rate_limits: None, sampling_attempt }).await;
+        self.send_token_count(turn_context, TokenCountEvent {
+            usage_source: sampling_attempt.as_ref().map(|_| "provider_metered".to_owned()),
+            info,
+            rate_limits: None,
+            sampling_attempt,
+        }).await;
     }
 
     /// Usage and quota are independently produced. Publish changed usage even

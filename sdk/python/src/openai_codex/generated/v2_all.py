@@ -1513,9 +1513,9 @@ class FsReadFileParams(BaseModel):
         int | None,
         Field(
             alias="maxBytes",
-            description="Refuse a file above this many bytes without returning partial data. Defaults to 10 MiB. Zero permits only empty files. A size or revision refusal has error data reason `fileReadLimitOrRevisionChanged`.",
+            description="Refuse a file above this many bytes without returning partial data. Defaults to 32 MiB over remote control and 10 MiB otherwise. Zero permits only empty files. A size or revision refusal has error data reason `fileReadLimitOrRevisionChanged`.",
             ge=0,
-            le=10485760,
+            le=33554432,
         ),
     ] = None
     path: Annotated[
@@ -1592,8 +1592,8 @@ class DataBase642(RootModel[str]):
     root: Annotated[
         str,
         Field(
-            description="File contents encoded as standard padded base64, up to 10 MiB decoded.",
-            max_length=13981012,
+            description="File contents encoded as standard padded base64, up to 32 MiB decoded.",
+            max_length=44739240,
             pattern="^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
         ),
     ]
@@ -1603,9 +1603,9 @@ class DataBase643(RootModel[str]):
     root: Annotated[
         str,
         Field(
-            description="File contents encoded as standard padded base64, up to 10 MiB decoded.",
-            max_length=13981016,
-            pattern="==$",
+            description="File contents encoded as standard padded base64, up to 32 MiB decoded.",
+            max_length=44739244,
+            pattern="=$",
         ),
     ]
 
@@ -1618,7 +1618,7 @@ class FsReadFileResponse(BaseModel):
         DataBase642 | DataBase643,
         Field(
             alias="dataBase64",
-            description="File contents encoded as standard padded base64, up to 10 MiB decoded.",
+            description="File contents encoded as standard padded base64, up to 32 MiB decoded.",
         ),
     ]
 

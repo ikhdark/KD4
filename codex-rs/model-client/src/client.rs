@@ -288,7 +288,7 @@ struct ProviderTierObservation {
     invalid: bool,
 }
 
-fn is_service_tier_label(tier: &str) -> bool {
+pub fn is_service_tier_label(tier: &str) -> bool {
     !tier.is_empty()
         && tier.len() <= 64
         && tier.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))

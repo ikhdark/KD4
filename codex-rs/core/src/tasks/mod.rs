@@ -1928,6 +1928,7 @@ impl Session {
         if usage_changed {
             self.send_token_count_event(turn_context.as_ref()).await;
         }
+        self.persist_unpublished_sampling_receipts(&turn_context).await;
         self.record_unreported_model_usage(turn_context.as_ref()).await;
 
         // Accepted tool completions can still own context extraction and identity
@@ -2650,6 +2651,8 @@ impl Session {
         abort_worker_and_wait(&finalization.task).await;
         self.settle_paired_lifecycle(finalization).await;
         self.settle_terminal_task_usage(&turn_context).await;
+        self.persist_unpublished_sampling_receipts(&turn_context).await;
+        self.record_unreported_model_usage(&turn_context).await;
         self.services
             .command_execution
             .finish_turn_before_terminal(&turn_context.sub_id)

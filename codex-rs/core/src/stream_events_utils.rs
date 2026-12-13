@@ -151,20 +151,20 @@ struct OrderedResponseItemRecorderState {
 
 #[derive(Clone)]
 pub(crate) struct OrderedResponseItemRecorder {
+    attempt: Option<crate::client_common::ResponseAttemptIdentity>,
     state: Arc<Mutex<OrderedResponseItemRecorderState>>,
     capacity: Arc<tokio::sync::Semaphore>,
 }
 
-impl Default for OrderedResponseItemRecorder {
-    fn default() -> Self {
+impl OrderedResponseItemRecorder {
+    pub(crate) fn new(attempt: Option<crate::client_common::ResponseAttemptIdentity>) -> Self {
         Self {
+            attempt,
             state: Arc::default(),
             capacity: Arc::new(tokio::sync::Semaphore::new(32)),
         }
     }
-}
 
-impl OrderedResponseItemRecorder {
     async fn normalize_call_id(&self, sess: &Session, item: &mut ResponseItem) {
         let Some((_, is_call, raw_id)) = crate::tool_occurrence::identity(item) else {
             return;
@@ -231,6 +231,21 @@ impl OrderedResponseItemRecorder {
             || completed_item_defers_mailbox_delivery_to_next_turn(&item),
             |facts| facts.defers_mailbox_delivery_to_next_turn,
         );
+        // Bind the call before the queue can overlap another dispatch. Neither
+        // this metadata nor the identity of a retry enters model history.
+        let origin = matches!(&item, ResponseItem::FunctionCall { .. }
+            | ResponseItem::CustomToolCall { .. } | ResponseItem::ToolSearchCall { .. })
+            .then(|| {
+                let mut origin = codex_protocol::protocol::DiagnosticOrigin::new(
+                    sess.thread_id, chrono::Utc::now(),
+                );
+                origin.turn_id = Some(turn_context.sub_id.clone());
+                if let Some(attempt) = &self.attempt {
+                    origin.sampling_request_id = Some(attempt.sampling_request_id.clone());
+                    origin.physical_attempt_id = Some(attempt.physical_attempt_id.clone());
+                }
+                origin
+            });
         let required_sess = Arc::clone(&sess);
         let required_turn_context = Arc::clone(&turn_context);
         let required_barrier = async move {
@@ -241,7 +256,7 @@ impl OrderedResponseItemRecorder {
             items.push(item);
             items.extend(following_items);
             required_sess
-                .record_conversation_items_ordered(&required_turn_context, &items)
+                .record_sampled_items_ordered(&required_turn_context, &items, origin)
                 .await
                 .map_err(|error| error.to_string())
         }
