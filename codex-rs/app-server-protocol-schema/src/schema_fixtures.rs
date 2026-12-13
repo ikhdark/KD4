@@ -1,9 +1,13 @@
 use anyhow::Context;
 use anyhow::Result;
+use sha2::Digest;
+use sha2::Sha256;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::io::Read;
 use std::path::Path;
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SchemaFixtureOptions {
@@ -17,6 +21,23 @@ pub fn write_schema_fixtures_with_options(
     options: SchemaFixtureOptions,
 ) -> Result<()> {
     std::fs::create_dir_all(schema_root)?;
+    // Snapshot both destinations under the publication lock. Do not keep
+    // other writers waiting on generation or an external formatter.
+    let publication_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(schema_root.join(".schema-publication.lock"))?;
+    publication_lock
+        .lock()
+        .context("failed to lock schema publication root")?;
+    let baseline = [
+        ("typescript", fixture_snapshot(&schema_root.join("typescript"))?),
+        ("json", fixture_snapshot(&schema_root.join("json"))?),
+    ];
+    publication_lock.unlock()?;
+
     let staging = tempfile::Builder::new()
         .prefix(".schema-staging-")
         .tempdir_in(schema_root)?;
@@ -33,14 +54,6 @@ pub fn write_schema_fixtures_with_options(
     )?;
     crate::generate_json_with_experimental(&json_out_dir, options.experimental_api)?;
 
-    // Each generation owns a staging tree. Serialize only publication and
-    // rollback, using the same persistent lock file for all writers.
-    let publication_lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(schema_root.join(".schema-publication.lock"))?;
     publication_lock
         .lock()
         .context("failed to lock schema publication root")?;
@@ -48,15 +61,21 @@ pub fn write_schema_fixtures_with_options(
     // Publish only after both generators (including the formatter) succeed.
     // Readers can observe the rename boundary, but successful writers cannot
     // interleave generations and failures restore already-published siblings.
-    // Compare before the first rename. Unreadable entries still go through
-    // normal replacement; filesystem type and spelling are part of equality.
-    let changed = ["typescript", "json"]
-        .into_iter()
-        .filter(|label| {
-            !same_fixture_tree(&staging.path().join(label), &schema_root.join(label))
-                .unwrap_or(false)
-        })
-        .collect::<Vec<_>>();
+    // An equivalent concurrent publication is already complete. A different
+    // one invalidates this generation, including an absent-to-present change.
+    let mut changed = Vec::new();
+    for (label, expected) in baseline {
+        let destination = schema_root.join(label);
+        if same_fixture_tree(&staging.path().join(label), &destination).unwrap_or(false) {
+            continue;
+        }
+        anyhow::ensure!(
+            fixture_snapshot(&destination)? == expected,
+            "schema destination changed during generation: {}",
+            destination.display()
+        );
+        changed.push(label);
+    }
     let mut published = Vec::new();
     for label in changed {
         let destination = schema_root.join(label);
@@ -102,6 +121,62 @@ pub fn write_schema_fixtures_with_options(
     }
     drop(publication_lock);
     Ok(())
+}
+
+#[derive(PartialEq)]
+enum FixtureEntry {
+    Directory,
+    Link(PathBuf),
+    File([u8; 32]),
+}
+
+// Preserve exact spelling and empty directories. Never follow a junction
+// outside the output tree or confuse an unreadable entry with an absent one.
+fn fixture_snapshot(root: &Path) -> io::Result<BTreeMap<PathBuf, FixtureEntry>> {
+    let mut snapshot = BTreeMap::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(relative) = pending.pop() {
+        let path = if relative.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&relative)
+        };
+        let info = match fs::symlink_metadata(&path) {
+            Ok(info) => info,
+            Err(error) if relative.as_os_str().is_empty() && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(snapshot);
+            }
+            Err(error) => return Err(error),
+        };
+        #[cfg(windows)]
+        let link = std::os::windows::fs::MetadataExt::file_attributes(&info) & 0x400 != 0;
+        #[cfg(not(windows))]
+        let link = info.is_symlink();
+        let entry = if link {
+            FixtureEntry::Link(fs::read_link(&path)?)
+        } else if info.is_dir() {
+            for child in fs::read_dir(&path)? {
+                pending.push(relative.join(child?.file_name()));
+            }
+            FixtureEntry::Directory
+        } else if info.is_file() {
+            let mut file = fs::File::open(&path)?;
+            let mut digest = Sha256::new();
+            let mut buffer = [0; 8192];
+            loop {
+                let count = read_retrying_interrupted(&mut file, &mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                digest.update(&buffer[..count]);
+            }
+            FixtureEntry::File(digest.finalize().into())
+        } else {
+            return Err(io::Error::other(format!("unsupported schema entry: {}", path.display())));
+        };
+        snapshot.insert(relative, entry);
+    }
+    Ok(snapshot)
 }
 
 fn same_fixture_tree(new: &Path, existing: &Path) -> io::Result<bool> {

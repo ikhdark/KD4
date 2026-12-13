@@ -94,6 +94,7 @@ pub enum ApplyPatchError {
 #[derive(Debug, PartialEq)]
 pub struct PreflightEndpointFailure {
     pub hunk_index: usize,
+    pub destination: bool,
     pub observed: Option<PatchByteIdentity>,
 }
 
@@ -602,8 +603,10 @@ async fn apply_hunks_with_verified_action(
         if hunks.is_empty() {
             anyhow::bail!("No files were modified.");
         }
-        let (previous_updates, resolved) =
+        let parser::MutationEndpoints { previous_updates, resolved, conflicts } =
             parser::resolve_mutation_endpoints(hunks, cwd, fs, sandbox, is_cancelled).await?;
+        // A verified action can acquire new aliases before admission.
+        finish_preflight(conflicts)?;
         _transaction = transaction::acquire(hunks, revision_guards, cwd, fs, sandbox, Some(&resolved), is_cancelled).await?;
         validate_revision_guards_interruptible(revision_guards, cwd, fs, sandbox, is_cancelled).await?;
         let destinations = capture_destination_preimages_interruptible(hunks, cwd, fs, sandbox, is_cancelled).await?;
@@ -611,6 +614,7 @@ async fn apply_hunks_with_verified_action(
             "patch destination changed after verification; no files were changed");
         let prepared = preflight_hunks_interruptible(
             hunks, &previous_updates, cwd, fs, sandbox, is_cancelled, Some(&action.prepared),
+            PreflightConflicts::default(),
         ).await?;
         for (path, change) in action.changes() {
             check_patch_cancelled(is_cancelled)?;
@@ -1043,8 +1047,9 @@ async fn apply_hunks_to_files(
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> anyhow::Result<()> {
     check_patch_cancelled(is_cancelled)?;
-    let (previous_updates, _) =
+    let parser::MutationEndpoints { previous_updates, conflicts, .. } =
         parser::resolve_mutation_endpoints(hunks, cwd, fs, sandbox, is_cancelled).await?;
+    finish_preflight(conflicts)?;
 
     anyhow::ensure!(capture_destination_preimages_interruptible(hunks, cwd, fs, sandbox, is_cancelled).await? == *destinations,
         "patch destination changed during preparation; no files were changed");
@@ -1423,7 +1428,9 @@ impl ConflictReport {
 }
 
 #[derive(Default)]
-struct PreflightConflicts {
+pub(crate) struct PreflightConflicts {
+    rejected: Vec<PreflightEndpointFailure>,
+    blocked_sources: HashSet<usize>,
     errors: Vec<ApplyPatchError>,
     // Index the first occurrence, not a second copy of every rendered message.
     first_by_fingerprint: HashMap<u64, usize>,
@@ -1431,6 +1438,16 @@ struct PreflightConflicts {
 }
 
 impl PreflightConflicts {
+    fn record_guards(&mut self, result: Result<(), ApplyPatchError>) -> Result<(), ApplyPatchError> {
+        match result {
+            Err(error @ ApplyPatchError::RevisionGuardMismatch(_)) => {
+                self.push(error, false);
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
     fn push(&mut self, error: ApplyPatchError, independent: bool) {
         let message = error.to_string();
         let fingerprint = self.first_by_fingerprint.hasher().hash_one(&message);
@@ -1538,16 +1555,10 @@ async fn validate_revision_guards_interruptible(
 
 /// Prepare every update and report every independently invalid chunk in one
 /// response. A successful result is reusable only against these exact bytes.
-pub(crate) async fn preflight_hunks(
-    hunks: &[Hunk],
-    previous_updates: &[Option<usize>],
-    cwd: &PathUri,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
-) -> std::result::Result<Vec<Option<AppliedPatch>>, ApplyPatchError> {
-    preflight_hunks_interruptible(hunks, previous_updates, cwd, fs, sandbox, &|| false, None).await
-}
-
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preflight carries endpoint and guard conflicts alongside the verified snapshot"
+)]
 async fn preflight_hunks_interruptible(
     hunks: &[Hunk],
     previous_updates: &[Option<usize>],
@@ -1556,13 +1567,16 @@ async fn preflight_hunks_interruptible(
     sandbox: Option<&FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
     verified: Option<&[Option<AppliedPatch>]>,
+    mut failures: PreflightConflicts,
 ) -> Result<Vec<Option<AppliedPatch>>, ApplyPatchError> {
     let mut prepared = Vec::with_capacity(hunks.len());
-    let mut failures = PreflightConflicts::default();
-    let mut rejected = Vec::new();
     let final_updates = final_update_roots(hunks, previous_updates);
     for (ordinal, hunk) in hunks.iter().enumerate() {
         check_patch_cancelled(is_cancelled)?;
+        if failures.blocked_sources.contains(&ordinal) {
+            prepared.push(None);
+            continue;
+        }
         let path = hunk.resolve_path(cwd)?;
         match hunk {
             Hunk::UpdateFile { chunks, .. } => {
@@ -1585,7 +1599,7 @@ async fn preflight_hunks_interruptible(
                     None => match read_update_source(&path, fs, sandbox).await {
                         Ok(contents) => Arc::from(contents),
                         Err(error) => {
-                            rejected.push(rejected_read(ordinal, &error));
+                            failures.rejected.push(rejected_read(ordinal, &error));
                             failures.push(error, false);
                             prepared.push(None);
                             continue;
@@ -1707,7 +1721,7 @@ async fn preflight_hunks_interruptible(
                     },
                 )
                 .await?;
-                rejected.extend(rejected_source);
+                failures.rejected.extend(rejected_source);
             }
             Hunk::DeleteFile { .. } => match fs.read_file_text(&path, sandbox).await {
                 Ok(contents) => prepared.push(Some(AppliedPatch {
@@ -1717,7 +1731,7 @@ async fn preflight_hunks_interruptible(
                 Err(source) => {
                     let observed = (source.kind() == io::ErrorKind::NotFound)
                         .then_some(PatchByteIdentity::Absent);
-                    rejected.push(PreflightEndpointFailure { hunk_index: ordinal, observed });
+                    failures.rejected.push(PreflightEndpointFailure { hunk_index: ordinal, destination: false, observed });
                     failures.push(ApplyPatchError::IoError(IoError {
                         context: format!(
                             "Failed to delete file {}",
@@ -1732,14 +1746,14 @@ async fn preflight_hunks_interruptible(
                 match fs.get_metadata(&path, sandbox).await {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Ok(_) => {
-                        rejected.push(PreflightEndpointFailure { hunk_index: ordinal, observed: None });
+                        failures.rejected.push(PreflightEndpointFailure { hunk_index: ordinal, destination: false, observed: None });
                         failures.push(ApplyPatchError::ComputeReplacements(format!(
                             "Add File is create-only; {} already exists. Use Update File with a current codex-range source hash. No files were changed.",
                             path.inferred_native_path_string(),
                         )), false);
                     }
                     Err(source) => {
-                        rejected.push(PreflightEndpointFailure { hunk_index: ordinal, observed: None });
+                        failures.rejected.push(PreflightEndpointFailure { hunk_index: ordinal, destination: false, observed: None });
                         failures.push(ApplyPatchError::IoError(IoError {
                             context: format!("Failed to inspect addition {}", path.inferred_native_path_string()),
                             source,
@@ -1750,8 +1764,14 @@ async fn preflight_hunks_interruptible(
             }
         }
     }
+    finish_preflight(failures)?;
+    Ok(prepared)
+}
+
+fn finish_preflight(mut failures: PreflightConflicts) -> Result<(), ApplyPatchError> {
+    let rejected = failures.rejected;
     let error = match failures.errors.len() {
-        0 => return Ok(prepared),
+        0 => return Ok(()),
         1 => match failures.errors.remove(0) {
             ApplyPatchError::ComputeReplacements(message) if message.len() > MAX_CONFLICT_BYTES => {
                 ApplyPatchError::ComputeReplacements(failures.report.finish())
@@ -1803,7 +1823,7 @@ fn rejected_read(hunk_index: usize, error: &ApplyPatchError) -> PreflightEndpoin
         }
         _ => None,
     };
-    PreflightEndpointFailure { hunk_index, observed }
+    PreflightEndpointFailure { hunk_index, destination: false, observed }
 }
 
 fn observed_preimage(hunk_index: usize, previous: Option<usize>, contents: &str) -> PreflightEndpointFailure {
@@ -1812,7 +1832,7 @@ fn observed_preimage(hunk_index: usize, previous: Option<usize>, contents: &str)
         sha256: hex::encode(Sha256::digest(contents.as_bytes())),
         bytes: Some(contents.len()),
     });
-    PreflightEndpointFailure { hunk_index, observed }
+    PreflightEndpointFailure { hunk_index, destination: false, observed }
 }
 
 /// Capture every publication endpoint before any write, including absence.

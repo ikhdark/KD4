@@ -153,7 +153,7 @@
       };
       // Capture the actual primitive values used to build the patch, not live
       // caller objects that may change during checksum acquisition or preflight.
-      const draft = replace.length ? {guard: [], update: [], replace: [], add: [], remove: []} : null;
+      const draft = update.length || replace.length ? {guard: [], update: [], replace: [], add: [], remove: []} : null;
       const plus = (lines, allowEmpty, saved) => {
         if (!Array.isArray(lines) || (!allowEmpty && !lines.length))
           throw new TypeError("expected replacement lines");
@@ -170,21 +170,33 @@
         draft?.guard.push([path, hash]);
         return "*** Guard File: " + path + "\n*** Expect: sha256:" + hash + "\n";
       });
-      let previousPath, previousHash;
-      const updates = Array.from(update, row => {
+      // Keep the caller's draft order, but serialize each snapshot at its first
+      // appearance. A new guard starts a new boundary even if an older hash
+      // recurs later: ranges can chain, conflicting literal guards must fail.
+      const updates = [];
+      const latest = new Map();
+      const appendChunk = (path, hash, chunk) => {
+        const key = publishedPathKey(path) ?? path;
+        let group = latest.get(key);
+        if (!group || group.hash !== hash) {
+          group = {hash, parts: ["*** Update File: " + path + "\n"]};
+          latest.set(key, group);
+          updates.push(group.parts);
+        }
+        group.parts.push(chunk);
+      };
+      for (const row of update) {
         const [path, hash, start, end, lines] = tuple(row, 5);
         if (!patchHash(hash) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
             start < 1 || end < start)
           throw new TypeError("expected a full source hash and an inclusive one-based range");
-        // Adjacent ranges from one snapshot must reach the native parser as one file hunk.
-        // A new hash (or a different file) retains the caller's ordered verification boundary.
-        const header = path === previousPath && hash === previousHash ? "" : "*** Update File: " + path + "\n";
-        previousPath = path;
-        previousHash = hash;
-        const saved = draft && [];
-        draft?.update.push([path, hash, start, end, saved]);
-        return header + "@@ codex-range " + start + ":" + end + " sha256:" + hash + "\n" + plus(lines, false, saved);
-      });
+        const saved = [];
+        draft.update.push([path, hash, start, end, saved]);
+        appendChunk(path, hash, "@@ codex-range " + start + ":" + end + " sha256:" + hash + "\n" +
+          plus(lines, false, saved));
+      }
+      // Native range and literal chunks cannot share a hunk.
+      latest.clear();
       // Do not reinterpret a missing or invalid tuple guard as a fresh edit.
       // Only the distinct object form asks for a checksum at plan execution.
       const acquire = new Set();
@@ -218,21 +230,20 @@
         return "*** Delete File: " + path + "\n";
       });
       const sources = acquire.size ? await acquirePatchSources([...acquire]) : new Map();
-      let literalPath, literalHash;
-      const replacements = literals.map(({path, hash, from, to, count}) => {
-        if (hash === undefined) {
-          const source = sources.get(path);
+      for (let {path, hash, from, to, count} of literals) {
+        // Bind matching fresh and guarded spellings to the same resolved path
+        // in both the wire patch and the draft. Never refresh a supplied hash.
+        const source = sources.get(path);
+        if (source) {
           path = source.path;
-          hash = source.sha256;
+          hash ??= source.sha256;
         }
-        const header = path === literalPath && hash === literalHash ? "" : "*** Update File: " + path + "\n";
-        literalPath = path;
-        literalHash = hash;
-        draft?.replace.push([path, hash, from, to, count]);
-        return header + "@@ codex-replace " + count + " sha256:" + hash +
-          "\n-" + JSON.stringify(from) + "\n+" + JSON.stringify(to) + "\n";
-      });
-      const patch = await apply([...guards, ...updates, ...replacements, ...additions, ...removals].join(""));
+        draft.replace.push([path, hash, from, to, count]);
+        appendChunk(path, hash, "@@ codex-replace " + count + " sha256:" + hash +
+          "\n-" + JSON.stringify(from) + "\n+" + JSON.stringify(to) + "\n");
+      }
+      const body = [...guards, ...updates.map(parts => parts.join("")), ...additions, ...removals].join("");
+      const patch = await apply(body);
       // Publish a recoverable draft only on a confirmed no-effect refusal.
       // Never reacquire a fresh guard or replay an operation on the caller's behalf.
       if (!draft || patch.success !== false || patch.outcome !== "failed" ||

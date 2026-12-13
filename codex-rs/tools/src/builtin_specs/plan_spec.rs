@@ -300,7 +300,43 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ..JsonSchema::object(properties, None, Some(false.into()))
     };
     // Compile each result variant separately to bound macro recursion without changing the schema.
-    let status_output = json!({"type":"object","properties":{"receipt":{"const":"status_v1"},"changed":{"type":"array","description":"Changed [step ID,status] pairs.","items":{"type":"array","minItems":2,"maxItems":2,"prefixItems":[{"type":"string"},{"enum":["pending","in_progress","completed"]}]}},"unresolved":{"type":"array","items":{"type":"string"}},"effect":{"enum":["status_only","no_op","already_satisfied"]},"revision":{"type":"string"},"completion_authority":{"const":"checklist_only"}},"required":["receipt","changed","unresolved","effect","revision","completion_authority"],"additionalProperties":false});
+    let changed = json!({
+        "type":"array","description":"New or status-changed [step ID,status] pairs for current rows.",
+        "items":{"type":"array","minItems":2,"maxItems":2,"prefixItems":[
+            {"type":"string"},{"enum":["pending","in_progress","completed"]}
+        ]}
+    });
+    let unresolved = json!({"type":"array","items":{"type":"string"},
+        "description":"Same IDs as obligations.unresolved. Only an explicit empty list reports no open ledger entries."});
+    let obligations = json!({"type":"object","description":"Derived from the existing requirement owner. Inventory IDs need explicit dispositions or authorized supersession; checklist requirements retain their completion and resolve rules.","properties":{
+        "completed":{"type":"integer","minimum":0},
+        "superseded":{"type":"integer","minimum":0},
+        "unresolved":{"type":"array","items":{"type":"string"}}
+    },"required":["completed","superseded","unresolved"],"additionalProperties":false});
+    let pending = json!({
+        "type":"object",
+        "description":"When no checklist step remains unfinished, open obligations by exact ID. For resolve-only use revision as expected_revision. For inventory.dispositions use the qualified key. No entry authorizes automatic closure.",
+        "additionalProperties":{"type":"object","properties":{
+            "kind":{"enum":["pin","approved_plan","checklist","inventory","delegation","lineage"]},
+            "owner":{"enum":["agent","parent","native_followup","plan_store"]},
+            "source":{"type":["object","string","null"],"description":"Input reference, external inventory ID, or null if unavailable."},
+            "requirement":{"type":"string"},
+            "required_evidence":{"type":"string"},
+            "next_operation":{"enum":["resolve","plan.continues","inventory.dispositions","await_owner","recover_history"]},
+            "validation_argv":{"type":"array","items":{"type":"string"}},
+            "worker_evidence":{"type":"object"},
+            "disposition":{"type":"object"}
+        },"required":["kind","owner","source","required_evidence","next_operation"],"additionalProperties":false}
+    });
+    let status_output = json!({
+        "type":"object","properties":{
+            "receipt":{"const":"status_v1"},"changed":changed,"unresolved":unresolved,
+            "obligations":obligations,"pending":pending,
+            "effect":{"enum":["status_only","no_op","already_satisfied"]},
+            "revision":{"type":"string"},"completion_authority":{"const":"checklist_only"}
+        },"required":["receipt","changed","unresolved","obligations","effect","revision","completion_authority"],
+        "additionalProperties":false
+    });
     let display_output = json!({
             "type":"object",
             "oneOf":[
@@ -348,14 +384,10 @@ pub fn create_update_plan_tool() -> ToolSpec {
                         },"required":["status","evidence"],"additionalProperties":false}
                     },"required":["requirement"],"additionalProperties":false
                 }},
-                "obligations":{"type":"object","description":"Derived from the existing requirement owner. Inventory IDs need explicit dispositions or authorized supersession; checklist requirements retain their completion and resolve rules.","properties":{
-                    "completed":{"type":"integer","minimum":0},
-                    "superseded":{"type":"integer","minimum":0},
-                    "unresolved":{"type":"array","items":{"type":"string"}}
-                },"required":["completed","superseded","unresolved"],"additionalProperties":false},
+                "changed":changed,"unresolved":unresolved,"obligations":obligations,"pending":pending
 
             },
-            "required":["current_plan","revision","step_ids","message","effect","no_progress","completion_authority","lineage_complete","pinned_requirements","obligations"],
+            "required":["current_plan","revision","step_ids","message","effect","no_progress","completion_authority","lineage_complete","pinned_requirements","obligations","changed","unresolved"],
             "additionalProperties":false
         });
     let blocked_output = json!({

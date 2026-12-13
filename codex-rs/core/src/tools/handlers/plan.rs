@@ -12,6 +12,7 @@ use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
+use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use codex_protocol::protocol::EventMsg;
 use codex_tools::JsonToolOutput;
@@ -51,7 +52,8 @@ impl DirectInventorySelection {
 }
 
 pub struct PlanToolOutput {
-    status_receipt: Option<JsonValue>,
+    status_v1: bool,
+    changed: Vec<(String, StepStatus)>,
     full_v1: bool,
     direct_inventory_summary: Option<DirectInventorySelection>,
     current_plan: UpdatePlanArgs,
@@ -68,10 +70,39 @@ const VALIDATION_RECEIPT_CONCURRENCY: usize = 2;
 
 impl PlanToolOutput {
     fn response_result(&self, direct_inventory_summary: Option<&DirectInventorySelection>) -> JsonValue {
-        if let Some(receipt) = &self.status_receipt {
-            return receipt.clone();
+        // Project both lookup paths from the same owner, even on a compact
+        // request that falls back to a structural display result.
+        let (mut response, obligations) = if self.status_v1 {
+            let response = serde_json::json!({
+                "receipt": "status_v1", "effect": self.effect.as_str(),
+                "revision": self.revision,
+                "completion_authority": crate::plan_store::checklist_completion_authority(),
+            });
+            (response, self.lineage.obligation_summary(&self.current_plan))
+        } else {
+            let view = self.response_view();
+            (self.display_result(&view, direct_inventory_summary), view.obligations)
+        };
+        response["changed"] = serde_json::json!(self.changed);
+        response["unresolved"] = serde_json::json!(obligations.unresolved);
+        if self.status_v1 {
+            response["obligations"] = serde_json::json!(obligations);
         }
-        let view = self.response_view();
+        if !obligations.unresolved.is_empty()
+            && self.current_plan.plan.iter().all(|step| step.status == StepStatus::Completed)
+        {
+            response["pending"] = serde_json::json!(
+                self.lineage.pending_after_checklist(&obligations.unresolved)
+            );
+        }
+        response
+    }
+
+    fn display_result(
+        &self,
+        view: &PlanToolResponse,
+        direct_inventory_summary: Option<&DirectInventorySelection>,
+    ) -> JsonValue {
         let step_revisions = self.full_v1.then(|| {
             view.step_ids
                 .iter()
@@ -466,26 +497,11 @@ impl PlanHandler {
                     &step_context, &staged, mutation_revision,
                 ),
             ).await.ok_or_else(cancelled)?.map_err(no_effects)?;
-            let status_receipt = (status_v1
-                && (staged.update.effect == PlanUpdateEffect::StatusOnly
-                    || staged.update.effect.is_no_progress()))
-            .then(|| {
-                let update = &staged.update;
-                let changed = if update.effect == PlanUpdateEffect::StatusOnly {
-                    staged.changed_step_states()
-                } else {
-                    Vec::new()
-                };
-                serde_json::json!({
-                    "receipt": "status_v1", "effect": update.effect.as_str(),
-                    "revision": staged.revision(),
-                    "changed": changed,
-                    "unresolved": update.lineage.obligation_summary(&update.current).unresolved,
-                    "completion_authority": crate::plan_store::checklist_completion_authority(),
-                })
-            });
             let output = PlanToolOutput {
-                status_receipt,
+                status_v1: status_v1
+                    && (staged.update.effect == PlanUpdateEffect::StatusOnly
+                        || staged.update.effect.is_no_progress()),
+                changed: staged.changed_step_states(),
                 full_v1,
                 direct_inventory_summary,
                 current_plan: staged.update.current.clone(),

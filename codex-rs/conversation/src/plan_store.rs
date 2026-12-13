@@ -352,6 +352,62 @@ impl PlanLineage {
         summary
     }
 
+    /// Receipt-only guidance for an exhausted checklist, including a pin- or
+    /// inventory-only plan. Never treat absence of a row as proof of completion.
+    pub fn pending_after_checklist(&self, unresolved: &[String]) -> BTreeMap<String, serde_json::Value> {
+        let mapped = mapped_requirement_ids(&self.step_requirements);
+        unresolved.iter().map(|id| {
+            let Some(row) = self.requirements.get(id) else {
+                return (id.clone(), serde_json::json!({
+                    "kind": "lineage", "owner": "plan_store", "source": null,
+                    "required_evidence": PLAN_LINEAGE_GAP_TEXT, "next_operation": "recover_history",
+                }));
+            };
+            let detail = if let Some(item) = &row.inventory {
+                // Keep the qualified obligation ID as the disposition key:
+                // external IDs can themselves start with "inventory:".
+                let external = id.strip_prefix(INVENTORY_ID_PREFIX).unwrap_or(id);
+                let mut detail = self.render_inventory_row(id, row, item);
+                let (kind, owner, evidence, operation) = if item.native_followup {
+                    ("delegation", "native_followup", "exact native follow-up settlement", "await_owner")
+                } else if external.starts_with(DELEGATION_ID_PREFIX) {
+                    ("delegation", "parent", "reconcile assigned and remaining work; native follow-ups require owner settlement", "inventory.dispositions")
+                } else if item.validation_argv.is_some() {
+                    ("inventory", "agent", "verified with matching validation_receipt_id", "inventory.dispositions")
+                } else if item.worker_evidence.is_some() {
+                    ("inventory", "agent", "verified with matching worker_proof", "inventory.dispositions")
+                } else {
+                    ("inventory", "agent", "verified or no_defect with evidence", "inventory.dispositions")
+                };
+                detail["kind"] = kind.into();
+                detail["owner"] = owner.into();
+                detail["source"] = external.into();
+                detail["required_evidence"] = evidence.into();
+                detail["next_operation"] = operation.into();
+                detail
+            } else {
+                let kind = if id.starts_with(APPROVED_PLAN_ID_PREFIX) {
+                    "approved_plan"
+                } else if row.source.is_some() {
+                    "pin"
+                } else {
+                    "checklist"
+                };
+                let operation = if kind == "pin" || mapped.contains(id.as_str()) {
+                    "resolve"
+                } else {
+                    "plan.continues"
+                };
+                serde_json::json!({
+                    "kind": kind, "owner": "agent", "source": row.source, "requirement": row.text,
+                    "required_evidence": "completed requirement and all mapped descendants",
+                    "next_operation": operation,
+                })
+            };
+            (id.clone(), detail)
+        }).collect()
+    }
+
     pub fn step_id(&self, text: &str) -> String {
         // Preserve IDs published by older builds, including renamed steps.
         let legacy = hex::encode(Sha256::digest(text.as_bytes()));

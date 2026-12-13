@@ -208,12 +208,14 @@ pub async fn verify_apply_patch_args(
         revision_guards,
         ..
     } = args;
-    let previous_updates = validate_mutation_endpoints(&hunks, cwd, fs, sandbox).await?;
-    crate::validate_revision_guards(&revision_guards, cwd, fs, sandbox).await?;
-    // Preflight has already read every delete and update source and derived
-    // each update, so the proposed changes reuse that snapshot.
-    let prepared =
-        crate::preflight_hunks(&hunks, &previous_updates, cwd, fs, sandbox).await?;
+    let MutationEndpoints { previous_updates, mut conflicts, .. } =
+        resolve_mutation_endpoints(&hunks, cwd, fs, sandbox, &|| false).await?;
+    conflicts.record_guards(crate::validate_revision_guards(&revision_guards, cwd, fs, sandbox).await)?;
+    // Preflight checks independent sources even if another endpoint collided.
+    // A rejected plan can never yield a prepared action.
+    let prepared = crate::preflight_hunks_interruptible(
+        &hunks, &previous_updates, cwd, fs, sandbox, &|| false, None, conflicts,
+    ).await?;
     let destination_preimages =
         crate::capture_destination_preimages(&hunks, cwd, fs, sandbox).await?;
     crate::validate_revision_guards(&revision_guards, cwd, fs, sandbox).await?;
@@ -304,17 +306,12 @@ pub async fn verify_apply_patch_args(
     })
 }
 
-/// Check the complete endpoint set before preparing the patch.
-/// Repeated `Update File` hunks without a move edit one file in sequence: for
-/// each hunk, the result names the earlier hunk whose result it edits.
-pub(crate) async fn validate_mutation_endpoints(
-    hunks: &[Hunk],
-    cwd: &PathUri,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
-) -> Result<Vec<Option<usize>>, ApplyPatchError> {
-    resolve_mutation_endpoints(hunks, cwd, fs, sandbox, &|| false).await
-        .map(|(previous_updates, _)| previous_updates)
+/// Only unguarded in-place chains can edit a predecessor's result. Every
+/// consumer must reject conflicts before publishing any of these endpoints.
+pub(crate) struct MutationEndpoints {
+    pub(crate) previous_updates: Vec<Option<usize>>,
+    pub(crate) resolved: HashMap<PathUri, String>,
+    pub(crate) conflicts: crate::PreflightConflicts,
 }
 
 pub(crate) async fn resolve_mutation_endpoints(
@@ -323,7 +320,8 @@ pub(crate) async fn resolve_mutation_endpoints(
     fs: &dyn ExecutorFileSystem,
     sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(Vec<Option<usize>>, HashMap<PathUri, String>), ApplyPatchError> {
+) -> Result<MutationEndpoints, ApplyPatchError> {
+    let mut conflicts = crate::PreflightConflicts::default();
     let mut resolved: HashMap<PathUri, String> = HashMap::new();
     let mut mutation_endpoints = HashMap::new();
     let mut previous_updates = vec![None; hunks.len()];
@@ -357,7 +355,8 @@ pub(crate) async fn resolve_mutation_endpoints(
             if chunks.iter().any(|chunk| crate::unique_anchor::is_anchor_chunk(chunk)
                 || chunk.change_context.as_deref()
                 .is_some_and(|context| context.starts_with(crate::counted_replace::PREFIX))));
-        for path in std::iter::once(source_path).chain(move_path) {
+        for (position, path) in std::iter::once(source_path).chain(move_path).enumerate() {
+            let destination = position != 0;
             crate::check_patch_cancelled(is_cancelled)?;
             let identity = match resolved.get(&path) {
                 Some(identity) => identity.clone(),
@@ -367,8 +366,8 @@ pub(crate) async fn resolve_mutation_endpoints(
                     identity
                 }
             };
-            if let Some((previous_path, previous_hunk, previous_in_place, previous_snapshot_guarded)) =
-                mutation_endpoints.insert(identity, (path.clone(), hunk_index + 1, in_place, snapshot_guarded))
+            if let Some((previous_path, previous_hunk, previous_in_place, previous_snapshot_guarded, previous_destination)) =
+                mutation_endpoints.insert(identity, (path.clone(), hunk_index + 1, in_place, snapshot_guarded, destination))
             {
                 // Literal and anchor edits bind to the starting file, not an
                 // earlier hunk's result, including aliased endpoint spellings.
@@ -381,18 +380,28 @@ pub(crate) async fn resolve_mutation_endpoints(
                 } else {
                     ""
                 };
-                return Err(ParseError::InvalidPatchError(format!(
+                conflicts.push(ParseError::InvalidPatchError(format!(
                     "{same_move}path '{}' (hunk {}) is mutated more than once in the same patch; it identifies the same endpoint as '{}' (hunk {previous_hunk}). Combine edits into one Update File hunk, including edits to a move destination.",
                     path.inferred_native_path_string(),
                     hunk_index + 1,
                     previous_path.inferred_native_path_string(),
-                ))
-                .into());
+                )).into(), false);
+                for (index, is_destination) in [(previous_hunk - 1, previous_destination), (hunk_index, destination)] {
+                    conflicts.rejected.push(crate::PreflightEndpointFailure {
+                        hunk_index: index, destination: is_destination, observed: None,
+                    });
+                }
+                // A second mutation cannot assume either the original bytes or
+                // its predecessor's output. A move destination collision alone
+                // does not invalidate the independent move source.
+                if !destination {
+                    conflicts.blocked_sources.insert(hunk_index);
+                }
             }
         }
     }
 
-    Ok((previous_updates, resolved))
+    Ok(MutationEndpoints { previous_updates, resolved, conflicts })
 }
 
 /// Resolve existing endpoints through links and resolve the closest existing

@@ -344,13 +344,14 @@ impl PatchManifest {
             .collect()
     }
 
-    /// A source preflight failure reached this hunk but published nothing.
-    /// For a move, the source is last in the hunk's publication-order entries.
-    fn reject_preflight(&mut self, index: usize, observed: Option<&PatchByteIdentity>) {
-        if let Some(source) = self.hunk_range(index).last() {
-            let entry = &mut self.entries[source].receipt;
+    /// Publication order puts a move's destination first and source last.
+    fn reject_preflight(&mut self, endpoint: &crate::PreflightEndpointFailure) {
+        let mut range = self.hunk_range(endpoint.hunk_index);
+        let target = if endpoint.destination { range.next() } else { range.next_back() };
+        if let Some(target) = target {
+            let entry = &mut self.entries[target].receipt;
             entry.outcome = PatchFileOutcome::Failed;
-            if let Some(identity) = observed {
+            if let Some(identity) = &endpoint.observed {
                 entry.before = identity.clone();
                 entry.after = identity.clone();
             }
@@ -361,7 +362,7 @@ impl PatchManifest {
         if let ApplyPatchError::PreflightRejected { error, rejected } = error {
             self.reject(error);
             for endpoint in rejected {
-                self.reject_preflight(endpoint.hunk_index, endpoint.observed.as_ref());
+                self.reject_preflight(endpoint);
             }
             return;
         }

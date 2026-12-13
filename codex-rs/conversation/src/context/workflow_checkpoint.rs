@@ -142,6 +142,11 @@ struct PolicyReference(&'static str);
 impl PolicyReference {
     fn append_to(self, text: &mut String, definitions: &PolicyDefinitions<'_>, embedded: bool) {
         let Self(id) = self;
+        // Authored overrides need not define the whole built-in policy set.
+        // An incomplete or conflicting annotation still needs a diagnostic.
+        if !embedded && !definitions.0.contains_key(id) {
+            return;
+        }
         if let Some(body) = definitions.get(id) {
             if embedded && let Some(heading) = body.lines().next()
                 && let Some(title) = heading.strip_prefix("### ").or_else(|| heading.strip_prefix("## "))
