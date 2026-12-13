@@ -3,6 +3,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::Hash;
 
+mod receipts;
+
 /// The two display encodings used by Code Mode's packEvidenceSequence.
 /// Callers choose whether to send this projection and account for its framing.
 pub fn pack_evidence_sequence(values: &[Value]) -> Option<Value> {
@@ -550,6 +552,7 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
         return Some(projected);
     }
     let routine = RoutineSuccess::of(tool, raw);
+    let committed_patch = matches!(routine, Some(RoutineSuccess::Patch));
     let complete_read = is_complete_read(tool, raw);
     let listing = is_listing(tool, raw)
         .then(|| compact_listing_entries(raw))
@@ -566,12 +569,18 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
         reference_printed_patch_conflict_duplicates(raw, &mut projected);
         compact_refused_patch(raw, &mut projected);
         compact_committed_patch_digests(raw, &mut projected);
+        if committed_patch
+            && let Some(printed) = projected.as_object_mut()
+        {
+            receipts::change_columns(printed);
+        }
     }
     if tool.namespace.is_none()
         && matches!(tool.name.as_str(), "exec_command" | "write_stdin")
         && let Some(object) = projected.as_object_mut()
     {
         compact_failed_action_echoes(raw, object);
+        receipts::pipe_origin(raw, object);
     }
     if let Some(table) = listing
         && let Some(object) = projected.as_object_mut()
@@ -588,6 +597,7 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
         compact_printed_search_matches(object);
         if complete_read && tool.name == "read_file" {
             compact_original_readback_digest(object);
+            receipts::line_coverage(raw, object);
         }
         // Print exact aliases once, without changing native/direct receipts.
         // Only omit an alias when its matching primary field remains visible.
@@ -1810,7 +1820,11 @@ impl RoutineSuccess {
                             change.shift_remove("outcome");
                         }
                         if change.get("diff_complete") == Some(&Value::Bool(true)) {
-                            remove(change, &["diff_complete", "diff_bytes", "diff_format"]);
+                            remove(change, &["diff_complete", "diff_bytes"]);
+                            // Completeness of a header list does not mean it includes diff bodies.
+                            if change.get("diff_format").is_none_or(Value::is_null) {
+                                change.shift_remove("diff_format");
+                            }
                         }
                         // The committed hash is what a later guard or freshness check names.
                         if let Some(receipt) =
@@ -2101,6 +2115,9 @@ fn plan_receipt(raw: &Value) -> Option<Value> {
     // original user input still precedes this result after compaction.
     if let Some(revisions) = raw["lineage"].get("step_revisions") {
         projected.insert("step_revisions".into(), revisions.clone());
+    }
+    if raw.get("tool_failure").is_none() {
+        receipts::delegation_inventory(&mut projected);
     }
     Some(Value::Object(projected))
 }

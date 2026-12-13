@@ -1098,14 +1098,66 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
           return count;
         });
       }
-      if (original.complete === true && projectSearchLineRanges(display)) {
-        changed = true;
-        if (!paged) projectUniformSearchPreviews(display);
+      if (original.complete === true) {
+        const ranges = projectSearchLineRanges(display);
+        changed ||= ranges;
+        if (!paged) {
+          if (multipattern && projectSparseFileCounts(display, original.pattern_counts))
+            changed = true;
+          if (file.source) {
+            if (projectVerifiedPreviews(display, file)) changed = true;
+          } else if (projectUniformSearchPreviews(display, ranges) ||
+                     (multipattern && projectMixedSearchCounts(display))) {
+            changed = true;
+          }
+        }
       }
       return changed ? display : file;
     });
-    if (files.some((file, index) => file !== value.files[index]))
-      set(value, {original, projected: {...value, files}, searchContext: context});
+    const paths = original.complete === true && !paged && !hasOwn(value, 'file_paths')
+      ? projectSearchPaths(files) : undefined;
+    if (paths || files.some((file, index) => file !== value.files[index])) {
+      const projected = paths ? {file_paths: paths.file_paths, ...value, files: paths.files} : {...value, files};
+      set(value, {original, projected, searchContext: context});
+    }
+  }
+  function projectSearchPaths(files) {
+    // Factor only literal directory prefixes; keep mixed Windows separators
+    // and case. Never change a native source locator or a paginated path.
+    if (files.length < 4 || !files.every(file => typeof file?.path === 'string' &&
+        !hasOwn(file, 'path_suffix') && !hasOwn(file, 'source') && !hasOwn(file, 'hydration'))) return;
+    let prefix = files[0].path;
+    for (const file of files) {
+      let end = 0;
+      while (end < prefix.length && prefix[end] === file.path[end]) ++end;
+      if (!end) return;
+      prefix = prefix.slice(0, end);
+    }
+    prefix = prefix.slice(0, Math.max(prefix.lastIndexOf('/'), prefix.lastIndexOf('\\')) + 1);
+    if (!prefix || files.some(file => file.path.length === prefix.length)) return;
+    const file_paths = {prefix, rule: 'path = prefix + path_suffix (literal)'};
+    // JSON escapes each prefix identically. Compare just the added header,
+    // renamed keys and removed prefixes, without serializing hit bodies.
+    const removed = (displaySize(prefix, true) - 2) * files.length;
+    if (removed <= displaySize({file_paths}, true) - 1 + '_suffix'.length * files.length) return;
+    return {file_paths, files: files.map(({path, ...row}) =>
+      ({path_suffix: path.slice(prefix.length), ...row}))};
+  }
+  function projectSparseFileCounts(file, totals) {
+    // Unlisted IDs have explicit zero pairs, not unknown counts. Preserve
+    // the order of the root ID list and decline extended or partial rows.
+    const counts = file.pattern_counts;
+    if (!isArray(counts) || !isArray(totals) || counts.length !== totals.length ||
+        counts.length < 4 || !counts.every((item, index) => typeof item?.id === 'string' &&
+          item.id === totals[index]?.id && keys(item).length === 3 &&
+          isSafeInteger(item.occurrences) && isSafeInteger(item.matching_lines))) return false;
+    const nonzero = counts.filter(item => item.occurrences !== 0 || item.matching_lines !== 0);
+    if (counts.length - nonzero.length < 2) return false;
+    const compact = {order: 'root.pattern_counts', nonzero,
+      unlisted_ids: {occurrences: 0, matching_lines: 0}};
+    if (displaySize(compact, true) >= displaySize(counts, true)) return false;
+    file.pattern_counts = compact;
+    return true;
   }
   function projectPageSource(file, context) {
     if (!isArray(file.lines) || !file.lines.length) return undefined;
@@ -1161,16 +1213,76 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
     file.line_ranges = ranges;
     return true;
   }
-  function projectUniformSearchPreviews(file) {
-    if (['source', 'hydration', 'line_texts', 'line_pattern_counts'].some(key => hasOwn(file, key)))
-      return;
+  function projectUniformSearchPreviews(file, ranges) {
+    if (!isArray(file.lines) || file.lines.length < 4 ||
+        ['source', 'hydration', 'line_texts', 'line_pattern_counts'].some(key => hasOwn(file, key)))
+      return false;
     const counts = file.lines[0]?.pattern_counts;
-    if (!isArray(counts) || !file.lines.every(row =>
-        keys(row).length === 2 && typeof row.text === 'string' && same(row.pattern_counts, counts)))
-      return;
-    file.line_texts = file.lines.map(row => row.text);
-    file.line_pattern_counts = counts;
+    if (!isArray(counts) || !counts.length || !file.lines.every(row =>
+        keys(row).length === (ranges ? 2 : 3) && (ranges || isSafeInteger(row.line)) &&
+        typeof row.text === 'string' && same(row.pattern_counts, counts))) return false;
+    const lines = file.lines;
     delete file.lines;
+    // Show the shared counts before the rows that rely on them, even
+    // when a large result has to be delivered in several pieces.
+    file.line_pattern_counts = counts;
+    if (ranges) file.line_texts = lines.map(row => row.text);
+    else file.lines = lines.map(({line, text}) => ({line, text}));
+    return true;
+  }
+  function projectMixedSearchCounts(file) {
+    if (!isArray(file.lines) || file.lines.length < 8 || hasOwn(file, 'line_count_sets') ||
+        hasOwn(file, 'hydration')) return false;
+    // Intern ordered pairs, not just IDs. Bound the dictionary, and compare
+    // only the fields that change; previews can be much larger than counts.
+    const index = new Map(), sets = [], indices = [];
+    let saved = 0;
+    for (const hit of file.lines) {
+      const counts = hit.pattern_counts;
+      if (hasOwn(hit, 'count_set_index') || !isArray(counts) ||
+          !counts.every(p => typeof p?.id === 'string' &&
+            isSafeInteger(p.occurrences) && keys(p).length === 2)) return false;
+      const key = stringify(counts);
+      if (!index.has(key)) {
+        if (sets.length === 64) return false;
+        index.set(key, sets.length);
+        sets.push(counts);
+      }
+      const id = index.get(key);
+      indices.push(id);
+      saved += 'pattern_counts'.length + utf8Size(key) - 'count_set_index'.length - NativeString(id).length;
+    }
+    if (sets.length < 2 || saved <= displaySize({line_count_sets: sets}, true) - 1) return false;
+    const lines = file.lines;
+    delete file.lines;
+    file.line_count_sets = sets;
+    file.lines = lines.map(({pattern_counts, ...row}, i) => ({...row, count_set_index: indices[i]}));
+    return true;
+  }
+  function projectVerifiedPreviews(display, file) {
+    // Share only exact previews at verified line coordinates. Keep the
+    // original source object so framing and extraction retain its identity.
+    const source = file.source;
+    if (!isArray(file.lines) || !file.lines.length || file.lines.length > 32 ||
+        file.matches_verified !== file.lines.length || file.hydration?.complete !== true ||
+        source.complete !== true || source.delivered_selection_complete !== true ||
+        !isArray(source.results) || hasOwn(file, 'line_text_from')) return false;
+    const byLine = new Map();
+    for (const row of source.results) {
+      if (row.selector?.kind !== 'lines' || row.status !== 'ok' || row.complete !== true ||
+          typeof row.text !== 'string' || hasOwn(row, 'shared')) return false;
+      const lines = row.text.split(/\r?\n/);
+      for (let i = 0; i < lines.length && row.selector.start + i <= row.selector.end; i++)
+        byLine.set(row.selector.start + i, lines[i]);
+    }
+    if (!file.lines.every(hit => !hit.truncated && typeof hit.text === 'string' &&
+        byLine.get(hit.line) === hit.text)) return false;
+    const shared = {line_text_from: 'source.results at each hit line',
+      lines: display.lines.map(({text, ...hit}) => hit)};
+    if (displaySize(shared, true) >= displaySize({lines: display.lines}, true)) return false;
+    display.line_text_from = shared.line_text_from;
+    display.lines = shared.lines;
+    return true;
   }
   // This shape is a real read-file search selector, not the script-visible
   // search_files helper's reassembled object. Keep the original match count
@@ -1681,11 +1793,13 @@ fn project_tool_callback(
 
 /// Compact only the whole presentation of an exact retained command result.
 fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map<String, Value>) {
-    let Some(stdout) = raw["stdout"].as_str() else {
+    let (Some(stdout), Some(stderr), Some(display)) =
+        (raw["stdout"].as_str(), raw["stderr"].as_str(), raw["output"].as_str())
+    else {
         return;
     };
-    if !(512..=128 * 1024).contains(&stdout.len())
-        || raw["stderr"] != ""
+    let bytes = stdout.len().saturating_add(stderr.len());
+    if !(512..=128 * 1024).contains(&bytes)
         || raw["exit_code"] != 0
         || raw["execution_state"] != "exited"
         || !raw["session_id"].is_null()
@@ -1703,8 +1817,7 @@ fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map<String, Va
         || raw["stream_chunks_complete"] != true
         || raw["retained_artifact_complete"] != true
         || raw["raw_output_artifact_retention_limit_hit"] != false
-        || raw["output"] != stdout
-        || printed.get("output").and_then(Value::as_str) != Some(stdout)
+        || printed.get("output").and_then(Value::as_str) != Some(display)
         || printed.contains_key("stdout_line_runs")
     {
         return;
@@ -1714,7 +1827,7 @@ fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map<String, Va
     else {
         return;
     };
-    let bytes = stdout.len() as u64;
+    let bytes = bytes as u64;
     let reference = &raw["output_reference"];
     if raw["raw_output_artifact_bytes"] != bytes
         || reference["artifact_id"] != artifact_id
@@ -1725,6 +1838,31 @@ fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map<String, Va
         || reference.pointer("/recovery/arguments/artifact_id").and_then(Value::as_str)
             != Some(artifact_id)
     {
+        return;
+    }
+    if !stderr.is_empty() || display != stdout {
+        // Exact merged displays and Windows LF views use a separate codec.
+        // Never pass normalized bytes to the exact-stdout layouts below.
+        let warnings = !stderr.is_empty();
+        if display.len() > 128 * 1024 || display.contains(['\0', '\x1b'])
+            || printed.contains_key("retained_output")
+            || printed.contains_key("raw_output_artifact_id")
+            || printed.contains_key("output_in_order_with_git_warnings")
+            || printed.contains_key("output_in_order_with_numbered_lines")
+            || (warnings && !stderr.contains("warning: in the working copy of '"))
+            || (!warnings && stdout.replace("\r\n", "\n") != display)
+        {
+            return;
+        }
+        if let Some(candidate) = compact_display_runs(display, warnings) {
+            // This layout factors every repeated label in a run. The surrounding
+            // literal spans are not redundant; require the complete replacement
+            // (including its artifact route) to shrink as well.
+            let plain = serde_json::json!({"output": display}).to_string();
+            select_command_layout(
+                printed, display, artifact_id, &plain, plain.len() - 1, std::iter::once(candidate),
+            );
+        }
         return;
     }
     let mut runs: Vec<(usize, &str)> = Vec::new();
@@ -1738,9 +1876,6 @@ fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map<String, Va
         }
     }
     let runs = serde_json::json!({"stdout_line_runs": runs});
-    let plain = serde_json::json!({"output": stdout}).to_string();
-    let mut plain_tokens = None;
-    let mut best = None;
     // Every layout but line runs starts from the same regular-line split, so
     // it is made once. Layouts are built in the same preference order, each
     // only when its turn comes, so a rejected one is dropped before the next.
@@ -1760,17 +1895,102 @@ fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map<String, Va
                     regular.and_then(|(ending, lines)| compact_stdout_git_rows(ending, lines, layout))
                 }),
         );
-    for candidate in candidates.flatten() {
-        let mut candidate = candidate;
+    // Exact stdout layouts still require a quarter of the whole encoding saved.
+    let plain = serde_json::json!({"output": stdout}).to_string();
+    select_command_layout(
+        printed, stdout, artifact_id, &plain, plain.len() * 3 / 4, candidates.flatten(),
+    );
+}
+
+// Preserve literal nonmatches and exact separators. These layouts describe the
+// displayed text only: line numbers and offsets are not retained-log selectors.
+fn compact_display_runs(display: &str, warnings: bool) -> Option<Value> {
+    const PREFIX: &str = "warning: in the working copy of '";
+    const ENDINGS: [&str; 2] = [
+        "', LF will be replaced by CRLF the next time Git touches it\n",
+        "', CRLF will be replaced by LF the next time Git touches it\n",
+    ];
+
+    // Key by exact warning direction or by exact path including the separator.
+    fn split(line: &str, warnings: bool) -> Option<(&str, &str)> {
+        if warnings {
+            let body = line.strip_prefix(PREFIX)?;
+            let suffix = ENDINGS.into_iter().find(|suffix| body.ends_with(suffix))?;
+            let path = body.strip_suffix(suffix)?;
+            return (!path.is_empty() && !path.contains('\r')).then_some((suffix, path));
+        }
+        let drive = line.as_bytes().first()?.is_ascii_alphabetic()
+            && line.as_bytes().get(1) == Some(&b':');
+        let offset = if drive { 2 } else { 0 };
+        let separator = offset + line.get(offset..)?.find(':')?;
+        let (prefix, body) = line.split_at(separator + 1);
+        let (digits, _) = body.split_once(':')?;
+        (prefix.contains(['/', '\\']) && !prefix.contains(['\t', '\r', '\n'])
+            && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            .then_some((prefix, body))
+    }
+    let mut lines = display.split_inclusive('\n').peekable();
+    let mut chunks = Vec::new();
+    let mut plain = String::new();
+    while let Some(first) = lines.next() {
+        let Some((key, value)) = split(first, warnings) else {
+            plain.push_str(first);
+            continue;
+        };
+        let mut values = vec![value];
+        while let Some((next, value)) = lines.peek().and_then(|line| split(line, warnings)) {
+            if next != key {
+                break;
+            }
+            values.push(value);
+            lines.next();
+        }
+        if values.len() == 1 {
+            plain.push_str(first);
+            continue;
+        }
+        if !plain.is_empty() {
+            chunks.push(Value::String(std::mem::take(&mut plain)));
+        }
+        chunks.push(if warnings {
+            serde_json::json!({"before_path": PREFIX, "paths": values, "after_each_path": key})
+        } else {
+            serde_json::json!({"prefix_each_line": key, "numbered_lines": values})
+        });
+    }
+    if chunks.is_empty() {
+        return None;
+    }
+    if !plain.is_empty() {
+        chunks.push(Value::String(plain));
+    }
+    Some(if warnings {
+        serde_json::json!({"output_in_order_with_git_warnings": chunks})
+    } else {
+        serde_json::json!({"output_in_order_with_numbered_lines": chunks})
+    })
+}
+
+fn select_command_layout(
+    printed: &mut serde_json::Map<String, Value>,
+    display: &str,
+    artifact_id: &str,
+    plain: &str,
+    max_encoded_bytes: usize,
+    candidates: impl Iterator<Item = Value>,
+) {
+    let mut plain_tokens = None;
+    let mut best = None;
+    for mut candidate in candidates {
         candidate["raw_output_artifact_id"] = Value::from(artifact_id);
         let serialized = candidate.to_string();
         let bytes = serialized.len();
-        if bytes * 4 > plain.len() * 3 {
+        if bytes > max_encoded_bytes {
             continue;
         }
         use codex_utils_output_truncation::model_token_count;
         let tokens = model_token_count(&serialized);
-        let plain_tokens = *plain_tokens.get_or_insert_with(|| model_token_count(&plain));
+        let plain_tokens = *plain_tokens.get_or_insert_with(|| model_token_count(plain));
         if tokens.saturating_add(8) <= plain_tokens
             && best.as_ref().is_none_or(|(previous, _)| (tokens, bytes) < *previous)
         {
@@ -1779,7 +1999,7 @@ fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map<String, Va
     }
     if let Some((_, Value::Object(replacement))) = best {
         printed.shift_remove("output");
-        if printed.get("retained_output").and_then(Value::as_str) == Some(stdout) {
+        if printed.get("retained_output").and_then(Value::as_str) == Some(display) {
             printed.shift_remove("retained_output");
         }
         printed.extend(replacement);

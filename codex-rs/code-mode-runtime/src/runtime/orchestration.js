@@ -1602,7 +1602,10 @@
       args.push(...(jsonSearch
         ? ["--json", ...(lines && !paged ? ["--max-count", String(max_per_file + 1)] : [])]
         : ["--count", "--stats"]));
-      for (const item of patterns) args.push("--regexp", item.pattern);
+      // Only the producer needs the literal union. Keep the complete
+      // ordered ID list for classification, including deliberate aliases.
+      const probes = [...new Set(patterns.map(item => item.pattern))];
+      for (const probe of probes) args.push("--regexp", probe);
       args.push("--", ...new Set(paths));
       const scopeOptions = { path: paths, glob: globs, hidden, no_ignore, lines, max_per_file,
         ...(paged ? { page_size: null } : {}) };
@@ -1611,7 +1614,7 @@
       try {
         evidence.result = await inspect({
           operation: "search", arguments: {
-            paths: [...new Set(paths)], patterns: patterns.map(item => item.pattern), globs,
+            paths: [...new Set(paths)], patterns: probes, globs,
             fixed, ignore_case, ascii_case: literal && ignore_case, hidden, no_ignore,
             json: jsonSearch, ...(!jsonSearch ? { count_stats: true } : {}),
             ...(lines && !paged && jsonSearch ? { max_count: max_per_file + 1 } : {}),
@@ -1854,6 +1857,14 @@
                   if (offset === hit.start) {
                     start = Math.max(0, at - 80);
                     if (start && /[\uDC00-\uDFFF]/.test(text[start])) --start;
+                    // Move only as far as needed to keep the whole first
+                    // match, without counting UTF-8 byte offsets as JS indices.
+                    const match = hit.match?.text;
+                    if (typeof match === "string" && match.length <= 238 &&
+                        at + match.length > start + 238 && text.startsWith(match, at)) {
+                      start = at + match.length - 238;
+                      if (/[\uDC00-\uDFFF]/.test(text[start])) ++start;
+                    }
                     end = Math.min(text.length, start + 238);
                   }
                 }
@@ -1958,8 +1969,34 @@
                 end: hit.line + context_lines },
               ...(structural ? [{ kind: "enclosing", line: hit.line }] : []),
             ]);
+            // Structural selector bindings refer to the original request indices.
+            // Keep the unmerged requests: native normalization can intentionally
+            // decline an oversized union so that smaller windows remain usable.
+            let windows = selectors;
+            if (!structural && selectors.length > 1) {
+              windows = [];
+              for (const row of selectors) {
+                const last = windows.at(-1);
+                if (last && row.start >= last.start && row.start <= last.end + 1)
+                  last.end = Math.max(last.end, row.end);
+                else windows.push({ ...row });
+              }
+            }
             try {
-              const source = entry.source = await read({ path: entry.path, selectors });
+              let source = entry.source = await read({ path: entry.path, selectors: windows });
+              if (windows.length < selectors.length && source.complete !== true &&
+                  (source.continuation != null || source.results?.some(row =>
+                    row.status === "selector_too_large" || row.status === "aggregate_omitted"))) {
+                // The incomplete union cannot establish the requested coverage.
+                // Retain it on drift or a failed split; don't combine snapshots.
+                const split = await read({ path: entry.path, selectors });
+                if (source.source_sha256 && source.source_sha256 === split.source_sha256 &&
+                    source.canonical_sha256 === split.canonical_sha256 &&
+                    source.canonical_uri && source.canonical_uri === split.canonical_uri &&
+                    source.environment_id && source.environment_id === split.environment_id)
+                  source = entry.source = split;
+                else reasons.push("source_changed");
+              }
               // An explicit enclosing selector is strict, but search hydration
               // can use the requested line context where a complete index has
               // no item. Keep the native receipt (including its errors) intact.

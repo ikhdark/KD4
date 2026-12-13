@@ -67,7 +67,15 @@ function makeSourceRetrieval(search) {
     const skipFallback = (combined.coverage?.observed?.files_searched === 0 &&
       combined.coverage.scope_exhausted === true) ||
       (failedScope && (relax || combined.coverage.scope_exhausted === true));
-    const needExact = relatedPatterns.length > 0 && !combined.search_complete && !skipFallback;
+    // A narrower literal containing an exact term cannot displace an
+    // exact line under the shared cap. Only skip the fallback for that
+    // single limit; never turn the retained prefix into complete evidence.
+    const exactOwnsCap = combined.coverage?.reasons?.length === 1 &&
+      combined.coverage.reasons[0] === "line_limit" &&
+      relatedPatterns.every(related =>
+        exactPatterns.some(exact => related.pattern.includes(exact.pattern)));
+    const needExact = relatedPatterns.length > 0 && !combined.search_complete &&
+      !skipFallback && !exactOwnsCap;
     const capped = needExact ? cappedFiles(combined) : null;
     let narrowed = null;
     if (capped) {

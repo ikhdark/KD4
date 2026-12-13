@@ -1509,6 +1509,12 @@ pub(crate) enum SpawnAgentResult {
     },
 }
 
+impl SpawnAgentResult {
+    fn display_value(&self) -> JsonValue {
+        display::spawn(tool_output_code_mode_result(self, "spawn_agent"))
+    }
+}
+
 impl ToolOutput for SpawnAgentResult {
     fn log_preview(&self) -> String {
         tool_output_json_text(self, "spawn_agent")
@@ -1519,11 +1525,16 @@ impl ToolOutput for SpawnAgentResult {
     }
 
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
-        crate::tools::handlers::multi_agents_common::tool_output_projection_metadata(self, true)
+        Some(codex_tools::ToolOutputProjectionMetadata::from_json(&self.display_value(), true, None))
+    }
+
+    fn canonical_result(&self, _payload: &ToolPayload) -> Option<codex_tools::CanonicalToolResult> {
+        // The default uses spillable display text; retain the full original snapshot instead.
+        Some(codex_tools::CanonicalToolResult::text(tool_output_json_text(self, "spawn_agent")))
     }
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(call_id, payload, self, Some(true), "spawn_agent")
+        tool_output_response_item(call_id, payload, &self.display_value(), Some(true), "spawn_agent")
     }
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {

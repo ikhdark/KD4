@@ -2092,7 +2092,8 @@ impl ToolOutput for GetAgentTaskResult {
                 call_id, payload, &task_projection(self), Some(true), GET_AGENT_TASK_TOOL,
             );
         }
-        tool_output_response_item(call_id, payload, self, Some(true), GET_AGENT_TASK_TOOL)
+        let view = display::task(self.code_mode_result(payload));
+        tool_output_response_item(call_id, payload, &view, Some(true), GET_AGENT_TASK_TOOL)
     }
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {

@@ -44,6 +44,7 @@ pub(crate) use task::SubmitAgentReceiptHandler;
 pub(crate) use task::WaiveAgentGateHandler;
 pub(crate) use wait::Handler as WaitAgentHandler;
 
+mod display;
 mod interrupt_agent;
 mod edit_intents;
 pub(crate) use edit_intents::Handler as DeclareEditIntentsHandler;

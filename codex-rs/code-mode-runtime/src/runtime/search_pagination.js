@@ -197,7 +197,8 @@ const __codex_paginate_search = (search) => {
   };
   const present = (result, pattern, contextLines) => {
     if (Array.isArray(pattern) || result.pagination ||
-        (result.complete && result.files?.some(file => file.lines?.length >= 16))) {
+        (result.complete && (result.files?.length >= 4 ||
+          result.files?.some(file => file.lines?.length >= 4 || file.hydration?.complete)))) {
       registerSearchProjection(result, contextLines);
     }
     return result;
@@ -337,7 +338,17 @@ const __codex_paginate_search = (search) => {
         const selected = entry.lines.slice(Math.max(0, start - offset), Math.max(0, end - offset));
         offset += entry.lines.length;
         if (!selected.length) continue;
-        files.push({ ...entry, lines: selected, count: selected.length,
+        // A page slices lines, not the acquired source and its verification
+        // receipt. Do not present whole-file counts as page checks. An
+        // incomplete selection cannot say which page owns a verified hit.
+        const hydrationScope = entry.hydration && selected.length !== entry.count ? {
+          hydration_scope: {
+            kind: "whole_file_search", matching_lines: entry.count,
+            page_matches_verified: entry.hydration.complete === true &&
+              entry.matches_verified === entry.count ? selected.length : null,
+          },
+        } : {};
+        files.push({ ...entry, ...hydrationScope, lines: selected, count: selected.length,
           pattern_counts: entry.pattern_counts.map(item => ({ ...item,
             occurrences: selected.reduce((sum, line) => sum + (line.pattern_counts.find(p => p.id === item.id)?.occurrences ?? 0), 0),
             matching_lines: selected.filter(line => line.pattern_counts.some(p => p.id === item.id)).length })) });
