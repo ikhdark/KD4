@@ -16,4 +16,5 @@ workspace = true
 codex-protocol = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 codex-utils-path-uri = { workspace = true }
+sha2 = { workspace = true }
 

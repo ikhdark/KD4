@@ -29,6 +29,7 @@ impl EnvironmentsState {
                 shell: Some(shell),
                 os: Some(os),
                 filesystem: Some(filesystem),
+                relative_cwd: false,
             },
             EnvironmentState::Starting(cwd) => EnvironmentsSnapshot {
                 cwd: Some(cwd.as_path().to_string_lossy().into_owned()),
@@ -46,6 +47,13 @@ impl EnvironmentsState {
             snapshot,
             comparison: Arc::default(),
         }
+    }
+
+    /// Keep the native cwd in the snapshot for comparisons and replay. Only
+    /// the model-facing view of a bound workspace uses the tool-relative alias.
+    pub fn with_relative_cwd(mut self) -> Self {
+        self.snapshot.relative_cwd = self.snapshot.status == EnvironmentStatus::Available;
+        self
     }
 }
 
@@ -132,7 +140,12 @@ impl ContextualUserFragment for EnvironmentsState {
         let mut rendered = "\n".to_string();
         rendered.push_str(ENVIRONMENT_REPLACEMENT);
         rendered.push('\n');
-        push_optional_element(&mut rendered, "cwd", self.snapshot.cwd.as_deref());
+        let cwd = if self.snapshot.relative_cwd {
+            Some(".")
+        } else {
+            self.snapshot.cwd.as_deref()
+        };
+        push_optional_element(&mut rendered, "cwd", cwd);
         push_optional_element(&mut rendered, "os", self.snapshot.os.as_deref());
         push_optional_element(&mut rendered, "status", Some(self.snapshot.status.as_str()));
         push_optional_element(&mut rendered, "shell", self.snapshot.shell.as_deref());
@@ -258,6 +271,8 @@ pub enum EnvironmentState {
 pub struct EnvironmentsSnapshot {
     status: EnvironmentStatus,
     cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    relative_cwd: bool,
     filesystem: Option<Arc<str>>,
     shell: Option<String>,
     os: Option<String>,

@@ -136,6 +136,13 @@ async fn run_remote_compact_task_inner(
     let trigger = compaction_metadata.trigger();
     let reason = compaction_metadata.reason();
     let phase = compaction_metadata.phase();
+    tracing::info!(target: "codex_core::compact",
+        turn_id = %turn_context.sub_id,
+        branch = if client_session.is_some() { "inline_remote" } else { "manual_remote" },
+        soft_basis = ?turn_context.config.model_auto_compact_token_limit_scope,
+        completed_tool_history_projection = turn_context.config.completed_tool_history_projection,
+        ?trigger, ?reason, ?phase, "selected remote compaction"
+    );
     let mut analytics_details = CompactionAnalyticsDetails {
         active_context_tokens_before: Some(sess.get_total_token_usage().await),
         ..Default::default()
@@ -190,6 +197,18 @@ async fn run_remote_compact_task_inner(
     let status = compaction_status_from_result(&result);
     let codex_error = result.as_ref().err();
     if result.is_ok() && run_post_compact_hook_gate(sess, turn_context, trigger).await {
+        // The hook stops continuation, not the already durable installation.
+        tracing::info!(
+            target: "codex_core::compact",
+            {
+                event.name = "codex.compaction.post_hook_stopped",
+                thread_id = %sess.thread_id,
+                turn_id = %turn_context.sub_id,
+                ?trigger,
+                ?phase,
+            },
+            "post-compact hook stopped continuation after installation"
+        );
         attempt
             .track(sess.as_ref(), status, codex_error, analytics_details)
             .await;
@@ -284,7 +303,6 @@ async fn run_remote_compact_task_inner_impl(
         // never mark that locally injected content as already inherited.
         client_session.invalidate_provider_history_inheritance("installed remote checkpoint");
     }
-    sess.recompute_token_usage(turn_context).await;
 
     compaction_item.tokens_before = analytics_details.active_context_tokens_before;
     compaction_item.tokens_after = Some(sess.get_total_token_usage().await);
@@ -482,6 +500,10 @@ async fn collect_compaction_output(
                     .map_err(terminal_error)?;
                 }
                 if let Some(model) = model_mismatch {
+                    tracing::warn!(target: "codex_core::compact",
+                        branch = "rejected_wrong_model", %requested_model, reported_model = %model,
+                        "rejected checkpoint from unexpected model"
+                    );
                     return Err(terminal_error(CodexErr::InvalidRequest(format!(
                         "Remote compaction requested {requested_model} but the provider reported {model}. Original history was retained."
                     ))));

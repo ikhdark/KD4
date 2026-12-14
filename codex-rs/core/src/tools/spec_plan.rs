@@ -1034,6 +1034,21 @@ fn restrict_worker_tool_exposure(
 
 #[instrument(level = "trace", skip_all)]
 fn add_tool_sources(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) -> Result<(), String> {
+    // Build the benchmark catalog from scratch, before Code Mode records
+    // nested capabilities. No shell, process aliases, edits, agents, plugins,
+    // recovery readers, or caller-supplied tools enter this registry.
+    if codex_sandboxing::retrieval_fixture().is_some() {
+        planned_tools.add_with_authorization_class(ReadFileHandler, TypedToolClass::ReadSearch);
+        planned_tools.add_with_authorization_class(ListFilesHandler, TypedToolClass::ReadSearch);
+        crate::tools::handlers::FileSearchHandler::bundled_rg()
+            .map_err(|e| format!("retrieval fixture requires trusted bundled ripgrep: {e}"))?;
+        planned_tools.add_with_authorization_class(
+            crate::tools::handlers::FileSearchHandler, TypedToolClass::ReadSearch,
+        );
+        return crate::tools::handlers::native_tools::consolidate_native_tools(
+            &mut planned_tools.runtimes, search_tool_enabled(context.step_context.turn.as_ref()),
+        );
+    }
     add_unified_exec_tools(context, planned_tools);
     if !cfg!(windows) {
         for runtime in &mut planned_tools.runtimes {

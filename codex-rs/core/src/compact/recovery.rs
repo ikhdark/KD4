@@ -45,6 +45,7 @@ pub(crate) async fn prepare_remote_task_input_checkpoint(
     let task_items = task_compaction_items(source_items);
     let mut retained =
         build_task_input_checkpoint_with_details(&task_items, !observations.is_empty());
+    retain_unknown_tool_outcomes(&untrimmed_items[window_start..], &mut retained.items);
     bound_compaction_tool_outputs(sess, &mut retained.items).await?;
     let omission_receipt_ids = new_omission_receipt_ids(&retained.items, source_items);
     let needs_source_recovery = retained.needs_source_recovery();
@@ -67,6 +68,58 @@ pub(crate) async fn prepare_remote_task_input_checkpoint(
     let sidecar = persist_compaction_recovery(sess, canonical).await?;
     install_text_recovery_sidecar(&mut retained.items, sidecar, &omission_receipt_ids)?;
     Ok(retained)
+}
+
+// Keep this warning separate from tool pairs: projection normalizes away
+// orphan outputs, and an opaque checkpoint need not mention missing results.
+// Limit the display just like the replay inventory; never quote arguments.
+fn retain_unknown_tool_outcomes(source: &[ResponseItem], retained: &mut Vec<ResponseItem>) {
+    use codex_protocol::models::ContentItem;
+    let pairs = crate::tool_occurrence::pairs(source);
+    let mut operations = Vec::new();
+    let mut count = 0usize;
+    for (index, item) in source.iter().enumerate() {
+        let Some((_, call, id)) = crate::tool_occurrence::history_identity(item) else {
+            continue;
+        };
+        if matches!(item, ResponseItem::ToolSearchCall { execution, .. }
+            | ResponseItem::ToolSearchOutput { execution, .. } if execution == "server")
+        {
+            continue;
+        }
+        let unknown = pairs[index].is_none() || crate::tool_occurrence::is_missing_result(item);
+        if !unknown {
+            continue;
+        }
+        count += 1;
+        if operations.len() < 8 {
+            operations.push(serde_json::json!({
+                "call_id": id.chars().take(240).collect::<String>(),
+                "source": if call { "unpaired_call" } else if pairs[index].is_none() {
+                    "unpaired_output"
+                } else { "missing_response" },
+            }));
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    let text = serde_json::json!({
+        "kind": "compaction_unsettled_tools",
+        "outcome_unknown": true,
+        "retry_safe": false,
+        "unresolved_count": count,
+        "omitted_count": count - operations.len(),
+        "operations": operations,
+        "instruction": "Missing or ambiguous results do not establish execution, success or rollback. Check retained evidence and actual state before considering retry.",
+    }).to_string();
+    retained.push(ResponseItem::Message {
+        id: Some(codex_protocol::ResponseItemId::new("msg_sctx_unsettled_tools")),
+        role: "developer".into(),
+        content: vec![ContentItem::InputText { text }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    });
 }
 
 pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<ResponseItem>> {
@@ -158,6 +211,7 @@ pub(crate) async fn bound_compaction_tool_outputs(
         Some((tokens, index))
     }).collect::<Vec<_>>();
     let mut total = outputs.iter().fold(0usize, |sum, (tokens, _)| sum.saturating_add(*tokens));
+    let mut pinned = 0usize;
     outputs.sort_unstable_by(|left, right| right.cmp(left));
     for (tokens, index) in outputs {
         if total <= INLINE_OUTPUT_TOKENS {
@@ -174,11 +228,13 @@ pub(crate) async fn bound_compaction_tool_outputs(
             "kind": "compaction_unread_tool_output",
             "unresolved": true,
             "effects_state": "unknown",
+            "outcome_unknown": true,
             "retry_safe": false,
             "instruction": "Unread tool result, NOT a summary or proof of success. The exact original response item is at /items/0. Recover only decision-relevant fields or text ranges before relying on an outcome or considering a retry; do not retrieve the whole item unless needed. Recovery success is not producer success. Cancellation is not rollback; preserve live-operation and effect uncertainty from the original result. Do not rerun its producer.",
             "recovery": serde_json::from_str::<serde_json::Value>(&recovery)
                 .map_err(|error| CodexErr::Fatal(format!("invalid compaction recovery reference: {error}")))?,
         }).to_string();
+        pinned += 1;
         total = total.saturating_sub(tokens).saturating_add(approx_token_count(&pin));
         match &mut items[index] {
             ResponseItem::FunctionCallOutput { output, .. }
@@ -205,6 +261,10 @@ pub(crate) async fn bound_compaction_tool_outputs(
             }
             _ => unreachable!("selected a textual tool output"),
         }
+    }
+    if pinned > 0 {
+        tracing::info!(target: "codex_core::compact", pinned_tool_outputs = pinned,
+            remaining_text_tokens = total, "retained tool results outside checkpoint");
     }
     Ok(())
 }

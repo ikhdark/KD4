@@ -26,7 +26,7 @@ use crate::tools::sandboxing::ToolRuntime;
 use crate::tools::sandboxing::with_cached_approval;
 use crate::unified_exec::ObservedSpawnLifecycle;
 use crate::unified_exec::PendingSpawnRegistration;
-use crate::unified_exec::UnifiedExecProcess;
+use crate::unified_exec::LaunchedProcess;
 use crate::unified_exec::UnifiedExecProcessManager;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::protocol::ReviewDecision;
@@ -242,13 +242,13 @@ impl Approvable<UnifiedExecRequest> for UnifiedExecRuntime<'_> {
     }
 }
 
-impl<'a> ToolRuntime<UnifiedExecRequest, Arc<UnifiedExecProcess>> for UnifiedExecRuntime<'a> {
+impl<'a> ToolRuntime<UnifiedExecRequest, LaunchedProcess> for UnifiedExecRuntime<'a> {
     async fn run(
         &mut self,
         req: &UnifiedExecRequest,
         attempt: &SandboxAttempt<'_>,
         ctx: &ToolCtx,
-    ) -> Result<Arc<UnifiedExecProcess>, ToolError> {
+    ) -> Result<LaunchedProcess, ToolError> {
         let pending_spawns = self.pending_spawns.clone();
         let setup_timing = ctx
             .turn
@@ -386,7 +386,8 @@ impl<'a> ToolRuntime<UnifiedExecRequest, Arc<UnifiedExecProcess>> for UnifiedExe
                     )),
                     Some(req.raw_output_artifact.clone()),
                     &pending_spawns,
-                    (!req.shell_wrapper_is_owned).then_some(ctx.turn.as_ref()),
+                    (!req.shell_wrapper_is_owned)
+                        .then_some((ctx.turn.as_ref(), req.command_for_approval.as_slice())),
                 ),
             )
             .await;

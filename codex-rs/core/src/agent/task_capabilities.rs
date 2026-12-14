@@ -59,9 +59,9 @@ pub(crate) enum CapabilityPolicyError {
     RepositoryMismatch { expected: String, actual: String },
     #[error("assignment workspace {expected} does not match active workspace {actual}")]
     WorkspaceMismatch { expected: String, actual: String },
-    #[error("assignment role {role:?} requires capability profile {expected:?}, got {actual:?}")]
-    RoleProfileMismatch {
-        role: codex_agent_task_store::AgentRole,
+    #[error("assignment kind {assignment_kind:?} requires capability profile {expected:?}, got {actual:?}")]
+    KindProfileMismatch {
+        assignment_kind: codex_agent_task_store::AssignmentKind,
         expected: CapabilityProfile,
         actual: CapabilityProfile,
     },
@@ -211,10 +211,10 @@ fn verify_assignment_authority(
     assignment: &Assignment,
     repo_root: &Path,
 ) -> Result<(), CapabilityPolicyError> {
-    let expected = assignment.role.capability_profile();
+    let expected = assignment.assignment_kind.capability_profile();
     if assignment.capability_profile != expected {
-        return Err(CapabilityPolicyError::RoleProfileMismatch {
-            role: assignment.role,
+        return Err(CapabilityPolicyError::KindProfileMismatch {
+            assignment_kind: assignment.assignment_kind,
             expected,
             actual: assignment.capability_profile,
         });

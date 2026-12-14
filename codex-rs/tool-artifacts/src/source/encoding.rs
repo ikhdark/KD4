@@ -14,6 +14,22 @@ pub async fn decode(
     bytes: Vec<u8>,
     max_bytes: usize,
 ) -> Result<DecodedFile, FunctionCallError> {
+    let mut decoded = decode_for_selection(bytes, max_bytes).await?;
+    if let DecodedFile::Unsupported(_, snapshot) = &mut decoded
+        && snapshot.as_ref().is_some_and(|bytes| bytes.len() > SMALL_BINARY_SNAPSHOT_BYTES)
+    {
+        *snapshot = None;
+    }
+    Ok(decoded)
+}
+
+/// Allow the selected-read handler to inspect the original UTF-8 buffer
+/// after a display refusal, without copying or scanning accepted text again.
+/// Unlike decode(), the returned bytes are not for artifact retention.
+pub async fn decode_for_selection(
+    bytes: Vec<u8>,
+    max_bytes: usize,
+) -> Result<DecodedFile, FunctionCallError> {
     let source_encoding = bom_encoding(&bytes);
     if !matches!(source_encoding, Some("utf-16le" | "utf-16be")) {
         return Ok(decode_source(bytes, source_encoding, max_bytes));
@@ -172,7 +188,8 @@ fn decoded_text(
     if let Some(mut classification) = control_classification(text.as_bytes()) {
         classification.encoding = Some(source.as_ref().map_or("utf-8", |source| source.encoding));
         let original_bytes = original_bytes.unwrap_or_else(|| text.into_bytes());
-        let snapshot = (original_bytes.len() <= SMALL_BINARY_SNAPSHOT_BYTES).then_some(original_bytes);
+        let snapshot = (source.is_none() || original_bytes.len() <= SMALL_BINARY_SNAPSHOT_BYTES)
+            .then_some(original_bytes);
         DecodedFile::Unsupported(classification, snapshot)
     } else {
         DecodedFile::Text(text, source)

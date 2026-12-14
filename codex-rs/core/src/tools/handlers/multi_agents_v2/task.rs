@@ -5,7 +5,7 @@ use crate::agent::task_capabilities::build_cold_review_context;
 use codex_agent_task_store::AcceptanceCriterion;
 use codex_agent_task_store::AgentGate;
 use codex_agent_task_store::AgentReceipt;
-use codex_agent_task_store::AgentRole;
+use codex_agent_task_store::AssignmentKind;
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::ArchitectureContractV1;
@@ -477,30 +477,30 @@ async fn build_evaluation_context(
     cwd: &Path,
     task: &AgentTask,
 ) -> Result<(Option<ColdReviewContext>, Vec<TaskReceiptHandoff>), FunctionCallError> {
-    let (role_name, relation_kind) = match task.assignment.role {
-        AgentRole::Reviewer => ("reviewer", RelationKind::Review),
-        AgentRole::Verifier => ("verifier", RelationKind::Verification),
-        AgentRole::Integrator => ("integrator", RelationKind::Integration),
+    let (kind_name, relation_kind) = match task.assignment.assignment_kind {
+        AssignmentKind::Review => ("review", RelationKind::Review),
+        AssignmentKind::Verification => ("verification", RelationKind::Verification),
+        AssignmentKind::Integration => ("integration", RelationKind::Integration),
         _ => return Ok((None, Vec::new())),
     };
     let relation = task.assignment.relation.as_ref().ok_or_else(|| {
         FunctionCallError::RespondToModel(format!(
-            "{GET_AGENT_TASK_TOOL}: {role_name} assignment is missing its evaluation target"
+            "{GET_AGENT_TASK_TOOL}: {kind_name} assignment is missing its evaluation target"
         ))
     })?;
     if relation.kind != relation_kind
         || relation.target_assignment_ids.is_empty()
-        || (task.assignment.role != AgentRole::Integrator
+        || (task.assignment.assignment_kind != AssignmentKind::Integration
             && relation.target_assignment_ids.len() != 1)
         || relation.target_assignment_ids.iter().any(|target| {
             !task.assignment.dependencies.contains(target)
         })
     {
         return Err(FunctionCallError::RespondToModel(format!(
-            "{GET_AGENT_TASK_TOOL}: {role_name} assignment has an invalid evaluation relation"
+            "{GET_AGENT_TASK_TOOL}: {kind_name} assignment has an invalid evaluation relation"
         )));
     }
-    if task.assignment.role == AgentRole::Integrator {
+    if task.assignment.assignment_kind == AssignmentKind::Integration {
         let mut handoffs = Vec::with_capacity(task.assignment.dependencies.len());
         for dependency in &task.assignment.dependencies {
             let target = load_receipt_handoff_target(session, task, *dependency).await?;
@@ -662,7 +662,7 @@ fn build_receipt_handoff(
         .cloned();
     Ok(TaskReceiptHandoff {
         assignment_id: target.assignment.assignment_id,
-        role: target.assignment.role,
+        assignment_kind: target.assignment.assignment_kind,
         workspace_id: target.assignment.workspace_id.clone(),
         current_attempt: target.current_attempt.clone(),
         effective_contract: target.assignment.effective_contract(target.current_attempt.amendment.as_ref()),
@@ -1273,7 +1273,7 @@ struct GetAgentTaskResult {
 #[derive(Debug, Serialize)]
 struct TaskReceiptHandoff {
     assignment_id: AssignmentId,
-    role: AgentRole,
+    assignment_kind: AssignmentKind,
     workspace_id: String,
     current_attempt: Attempt,
     effective_contract: codex_agent_task_store::EffectiveTaskContract,
@@ -1300,7 +1300,7 @@ impl Serialize for GetAgentTaskResult {
         let mut value = serializer.serialize_struct(
             "GetAgentTaskResult",
             1 + usize::from(self.cold_review_context.is_some())
-                + usize::from(self.task.assignment.role == AgentRole::Integrator
+                + usize::from(self.task.assignment.assignment_kind == AssignmentKind::Integration
                     && !self.receipt_handoffs.is_empty())
                 + usize::from(self.bootstrap_recovery.is_some()),
         )?;
@@ -1314,7 +1314,7 @@ impl Serialize for GetAgentTaskResult {
                 target_receipt_handoff: self.receipt_handoffs.first(),
             })?;
         }
-        if self.task.assignment.role == AgentRole::Integrator && !self.receipt_handoffs.is_empty() {
+        if self.task.assignment.assignment_kind == AssignmentKind::Integration && !self.receipt_handoffs.is_empty() {
             value.serialize_field("dependency_receipt_handoffs", &self.receipt_handoffs)?;
         }
         value.end()
@@ -1572,7 +1572,7 @@ fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
             ]),
             "recovery_json_pointer": if result.cold_review_context.is_some() {
                 Some("/cold_review_context/target_receipt_handoff")
-            } else if task.assignment.role == AgentRole::Integrator && !result.receipt_handoffs.is_empty() {
+            } else if task.assignment.assignment_kind == AssignmentKind::Integration && !result.receipt_handoffs.is_empty() {
                 Some("/dependency_receipt_handoffs")
             } else {
                 None
@@ -1582,7 +1582,7 @@ fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
         "attempt_id": task.current_attempt.attempt_id,
         "contract_recovery_json_pointers": ["/task/assignment", "/task/current_attempt/amendment"],
         "bootstrap_recovery": result.bootstrap_recovery,
-        "role": task.assignment.role,
+        "assignment_kind": task.assignment.assignment_kind,
         "attempt_state": task.current_attempt.state,
         "dependency_provenance": {
             "policy": "pin_at_admission; current durable authority checked separately; not a filesystem-freshness claim",
@@ -1773,7 +1773,7 @@ fn task_projection_json_pointers(
             "/cold_review_context/target_receipt_handoff",
         );
     }
-    if task.assignment.role == AgentRole::Integrator && !result.receipt_handoffs.is_empty() {
+    if task.assignment.assignment_kind == AssignmentKind::Integration && !result.receipt_handoffs.is_empty() {
         push_predetermined_json_pointer(
             &mut selectors,
             "task:dependency-receipt-handoffs",
@@ -2152,7 +2152,7 @@ fn get_agent_task_spec() -> ToolSpec {
         GET_AGENT_TASK_TOOL,
         "Read a durable task. In the full result, use result.task.current_attempt.state, result.task.receipt, and result.task for gates, evidence and recent observations. \
          With attempt_id, recover that exact result.attempt and its sealed result.receipt at the top level, even after a follow-up; this historical result is not acceptance or current gate state. \
-         Bound Reviewers, Verifiers and Integrators use their OWN assignment_id for compact \
+         Workers with review, verification or integration relations use their OWN assignment_id for compact \
          target/dependency handoffs. Recover only needed contract, receipt or evidence fields \
          with read_tool_output using canonical_recovery.artifact_id and the supplied JSON pointers. \
          A typed worker reading its own task may get the original launch capsule separately: use \

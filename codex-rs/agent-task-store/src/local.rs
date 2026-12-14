@@ -60,7 +60,6 @@ use crate::AdmissionOverlapSummary;
 use crate::AdmittedAssignment;
 use crate::AgentGate;
 use crate::AgentReceipt;
-use crate::AgentRole;
 use crate::AgentStatusClaim;
 use crate::AgentTask;
 use crate::AgentTaskAuthorization;
@@ -70,6 +69,7 @@ use crate::ArchitectureContractV1;
 use crate::Assignment;
 use crate::AssignmentDraft;
 use crate::AssignmentId;
+use crate::AssignmentKind;
 use crate::Attempt;
 use crate::AttemptAmendment;
 use crate::AttemptId;
@@ -1617,13 +1617,13 @@ LIMIT 1
             // Publishing an already observed native receipt grants no execution authority.
             if !completed_native_observation
                 && !matches!(
-                    assignment.role,
-                    AgentRole::Worker | AgentRole::Verifier | AgentRole::Integrator
+                    assignment.assignment_kind,
+                    AssignmentKind::ScopedWrite | AssignmentKind::Verification | AssignmentKind::Integration
                 )
             {
                 return Err(StoreError::InvalidAssignment(format!(
                     "{:?} assignments are not authorized to run validation",
-                    assignment.role
+                    assignment.assignment_kind
                 )));
             }
             if !assignment
@@ -1978,7 +1978,7 @@ LIMIT 1
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         actor.require_root_for(&assignment.root_session_id)?;
         amendment.preserve_assignment_contract(&assignment)?;
-        if assignment.role != AgentRole::Worker {
+        if assignment.assignment_kind != AssignmentKind::ScopedWrite {
             return Err(StoreError::WorkerCorrectionRequired(assignment_id));
         }
         let current = load_current_attempt_tx(&mut transaction, assignment_id).await?;
@@ -3963,7 +3963,8 @@ impl LocalAgentTaskStore {
         let context = validation_context(&self.pool, attempt_id).await?;
         if context.assignment.root_session_id != root_session_id
             || (worker_thread_id.is_some() && !matches!(
-                context.assignment.role, AgentRole::Worker | AgentRole::Verifier | AgentRole::Integrator
+                context.assignment.assignment_kind,
+                AssignmentKind::ScopedWrite | AssignmentKind::Verification | AssignmentKind::Integration
             ))
         {
             return Ok(None);
@@ -4952,7 +4953,7 @@ async fn validate_capsule_contract_tx(
     // Corrections keep the original immutable capsule, not the current attempt.
     if capsule.schema_version != 1 || capsule.assignment_id != assignment.assignment_id
         || attempt.assignment_id != assignment.assignment_id || attempt.ordinal != 0
-        || capsule.role != assignment.role
+        || capsule.assignment_kind != assignment.assignment_kind
         || capsule.capability_profile != assignment.capability_profile
         || capsule.objective != assignment.objective
         || capsule.requirements != assignment.acceptance_criteria
@@ -5285,9 +5286,9 @@ fn compare_dependency_admissions(
 
 fn judged_dependency_targets(assignment: &Assignment) -> &[AssignmentId] {
     assignment.relation.as_ref().filter(|relation| matches!(
-        (assignment.role, relation.kind),
-        (AgentRole::Reviewer, RelationKind::Review)
-            | (AgentRole::Verifier, RelationKind::Verification)
+        (assignment.assignment_kind, relation.kind),
+        (AssignmentKind::Review, RelationKind::Review)
+            | (AssignmentKind::Verification, RelationKind::Verification)
     )).map(|relation| relation.target_assignment_ids.as_slice()).unwrap_or_default()
 }
 
@@ -5595,10 +5596,10 @@ async fn seal_architecture_contract_for_receipt_tx(
     status: AgentStatusClaim,
     contract: Option<ArchitectureContractV1>,
 ) -> StoreResult<Option<SealedArchitectureContractV1>> {
-    if assignment.role != AgentRole::Architect {
+    if assignment.assignment_kind != AssignmentKind::ArchitectureContract {
         if contract.is_some() {
             return Err(StoreError::InvalidAssignment(
-                "only an Architect receipt may seal ArchitectureContractV1".to_string(),
+                "only an architecture contract receipt may seal ArchitectureContractV1".to_string(),
             ));
         }
         return Ok(None);
@@ -5606,7 +5607,7 @@ async fn seal_architecture_contract_for_receipt_tx(
     if !status.is_success() {
         if contract.is_some() {
             return Err(StoreError::InvalidAssignment(
-                "an unsuccessful Architect receipt cannot seal an architecture contract"
+                "an unsuccessful receipt cannot seal an architecture contract"
                     .to_string(),
             ));
         }
@@ -5614,7 +5615,7 @@ async fn seal_architecture_contract_for_receipt_tx(
     }
     let contract = contract.ok_or_else(|| {
         StoreError::InvalidAssignment(
-            "a successful Architect receipt requires ArchitectureContractV1".to_string(),
+            "a successful architecture contract receipt requires ArchitectureContractV1".to_string(),
         )
     })?;
     let canonical_root = sqlx::query_scalar::<_, String>(
@@ -5637,22 +5638,22 @@ async fn validate_architecture_contract_reference_tx(
     worker: &Assignment,
     repo_root: &Path,
 ) -> StoreResult<()> {
-    // Evaluation dependencies inspect the Architect's output; only Workers consume
-    // its exact implementation contract (the draft validator rejects refs on other roles).
-    if worker.role != AgentRole::Worker {
+    // Evaluations can inspect the contract. Only scoped writes consume its
+    // exact implementation requirements, as enforced by the draft validator.
+    if worker.assignment_kind != AssignmentKind::ScopedWrite {
         return Ok(());
     }
     let mut architect_dependency_ids = Vec::new();
     for dependency_id in &worker.dependencies {
         let dependency = load_assignment_tx(transaction, *dependency_id).await?;
-        if dependency.role == AgentRole::Architect {
+        if dependency.assignment_kind == AssignmentKind::ArchitectureContract {
             architect_dependency_ids.push(dependency.assignment_id);
         }
     }
     let Some(reference) = worker.architecture_contract_ref.as_ref() else {
         if !architect_dependency_ids.is_empty() {
             return Err(StoreError::InvalidAssignment(
-                "architect-dependent assignment is missing its architecture contract reference"
+                "a scoped write depending on an architecture contract must reference it"
                     .to_string(),
             ));
         }
@@ -5660,13 +5661,13 @@ async fn validate_architecture_contract_reference_tx(
     };
     if !architect_dependency_ids.contains(&reference.architect_assignment_id) {
         return Err(StoreError::InvalidAssignment(
-            "architecture contract reference must name a declared Architect dependency".to_string(),
+            "architecture contract reference must name a declared architecture contract dependency".to_string(),
         ));
     }
     let architect = load_assignment_tx(transaction, reference.architect_assignment_id).await?;
-    if architect.role != AgentRole::Architect {
+    if architect.assignment_kind != AssignmentKind::ArchitectureContract {
         return Err(StoreError::InvalidAssignment(
-            "architecture contract reference does not name an Architect assignment".to_string(),
+            "architecture contract reference does not name an architecture contract assignment".to_string(),
         ));
     }
     let current_attempt = load_current_attempt_tx(transaction, architect.assignment_id).await?;
@@ -5684,7 +5685,7 @@ async fn validate_architecture_contract_reference_tx(
     .await?
     .ok_or_else(|| {
         StoreError::InvalidAssignment(
-            "architecture contract reference has no sealed Architect receipt".to_string(),
+            "architecture contract reference has no sealed contract receipt".to_string(),
         )
     })?;
     let receipt: AgentReceipt = decode(&receipt_json)?;
@@ -5698,7 +5699,7 @@ async fn validate_architecture_contract_reference_tx(
     }
     let sealed = receipt.architecture_contract.ok_or_else(|| {
         StoreError::InvalidAssignment(
-            "successful Architect receipt is missing its sealed architecture contract".to_string(),
+            "successful receipt is missing its sealed architecture contract".to_string(),
         )
     })?;
     if reference.contract_version != ARCHITECTURE_CONTRACT_V1_SCHEMA_VERSION
@@ -5822,7 +5823,7 @@ fn canonicalize_architecture_contract(
             }))
         {
             return Err(StoreError::InvalidAssignment(
-                "architecture contract must project to a writable Worker's scope and evidence policies".into(),
+                "architecture contract must project to a scoped write's scope and evidence policies".into(),
             ));
         }
     }
@@ -5885,8 +5886,8 @@ async fn require_gate_actor_tx(
     }
     let actor_assignment = load_assignment_tx(transaction, actor_attempt.assignment_id).await?;
     let expected_relation = match kind {
-        GateKind::Review if actor_assignment.role == AgentRole::Reviewer => RelationKind::Review,
-        GateKind::Verification if actor_assignment.role == AgentRole::Verifier => {
+        GateKind::Review if actor_assignment.assignment_kind == AssignmentKind::Review => RelationKind::Review,
+        GateKind::Verification if actor_assignment.assignment_kind == AssignmentKind::Verification => {
             RelationKind::Verification
         }
         _ => {
@@ -6513,6 +6514,25 @@ fn is_canonical_persisted_task_capsule(
     payload: &str,
 ) -> StoreResult<bool> {
     let canonical = serde_json::to_string(capsule)?;
+    if canonical == payload {
+        return Ok(true);
+    }
+
+    // Only the old role-based format predates integration_plan and
+    // workspace_strategy retirement. Reconstruct its exact serialization
+    // without rewriting the stored bytes or accepting mixed wire formats.
+    let Some((role, _)) = AssignmentKind::LEGACY_ROLES
+        .iter()
+        .find(|(_, kind)| *kind == capsule.assignment_kind)
+    else {
+        return Ok(false);
+    };
+    let kind = serde_json::to_string(&capsule.assignment_kind)?;
+    let canonical = canonical.replacen(
+        &format!(",\"assignment_kind\":{kind}"),
+        &format!(",\"role\":\"{role}\""),
+        1,
+    );
     if matches_canonical_or_planless(capsule, &canonical, payload) {
         return Ok(true);
     }

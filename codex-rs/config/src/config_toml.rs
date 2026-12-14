@@ -495,38 +495,20 @@ pub struct AgentsToml {
     /// Defaults to true.
     pub interrupt_message: Option<bool>,
 
-    /// User-defined role declarations keyed by role name.
-    ///
-    /// Example:
-    /// ```toml
-    /// [agents.researcher]
-    /// description = "Research-focused role."
-    /// config_file = "./agents/researcher.toml"
-    /// nickname_candidates = ["Herodotus", "Ibn Battuta"]
-    /// ```
+    // Round-trip old [agents.<name>] tables without advertising or applying them.
+    // Keep typed fields so strict configuration still diagnoses invalid entries.
     #[serde(default, flatten)]
-    pub roles: BTreeMap<String, AgentRoleToml>,
+    #[schemars(skip)]
+    legacy_roles: BTreeMap<String, LegacyAgentRoleToml>,
 }
 
-pub const DEFAULT_AGENT_ROLE_NAME: &str = "default";
-pub const DEFAULT_AGENT_ROLE_DESCRIPTION: &str = "Default agent.";
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct AgentRoleToml {
-    /// Human-facing role documentation.
-    /// A new custom role must supply a non-blank description inline or in its
-    /// referenced role file. Overrides may inherit it from a lower-precedence
-    /// declaration or from the built-in default role.
-    pub description: Option<String>,
-
-    /// Path to a role-specific config layer.
-    /// Relative paths are resolved relative to the `config.toml` that defines them.
-    pub config_file: Option<AbsolutePathBuf>,
-
-    /// Candidate nicknames for agents spawned with this role.
-    pub nickname_candidates: Option<Vec<String>>,
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LegacyAgentRoleToml {
+    description: Option<String>,
+    config_file: Option<AbsolutePathBuf>,
+    nickname_candidates: Option<Vec<String>>,
 }
+
 impl ConfigToml {
     /// Resolves the cwd to an existing project, or returns None if ConfigToml
     /// does not contain a project corresponding to cwd or the resolved git repo

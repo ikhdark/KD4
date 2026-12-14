@@ -273,7 +273,11 @@ fn environment_state(
 ) -> EnvironmentsState {
     use codex_conversation::context::environment_context::FileSystemContext;
 
-    let local_environment = if let Some(environment) = snapshot.primary() {
+    let primary = snapshot.primary();
+    let relative_cwd = primary.is_some_and(|env| {
+        env.native_cwd() == &turn_context.config.cwd && turn_context.config.isolated_exec_inputs()
+    });
+    let local_environment = if let Some(environment) = primary {
         let filesystem = turn_context.model_filesystem_context.get_or_init(|| {
             Arc::from(
                 FileSystemContext::from_permission_profile(
@@ -281,7 +285,7 @@ fn environment_state(
                     turn_context.effective_workspace_roots(),
                 )
                 .without_session_visualizations(&turn_context.config.codex_home)
-                .render(),
+                .render_with_cwd(relative_cwd.then_some(environment.native_cwd().as_path())),
             )
         });
         EnvironmentState::Available {
@@ -299,5 +303,10 @@ fn environment_state(
             None => EnvironmentState::Unavailable,
         }
     };
-    EnvironmentsState::new(local_environment)
+    let state = EnvironmentsState::new(local_environment);
+    if relative_cwd {
+        state.with_relative_cwd()
+    } else {
+        state
+    }
 }

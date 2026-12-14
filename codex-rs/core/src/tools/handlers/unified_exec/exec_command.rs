@@ -978,6 +978,7 @@ impl ExecCommandHandler {
                 }
                 let original_token_count = approx_token_count(&output_text);
                 let mut response = ExecCommandToolOutput {
+                    search_scope: None,
                     stream_chunks: None,
                     stream_ranges: None,
                     environment_receipt: codex_utils_pty::process_observation::ProcessObservationContext::current()

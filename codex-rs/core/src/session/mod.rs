@@ -6108,14 +6108,14 @@ impl Session {
         // publication even if the requesting future is dropped.
         tokio::spawn(async move {
             let _in_flight = in_flight;
-            let _commit_permit = session
+            let commit_permit = session
                 .durable_history_commit_gate
                 .acquire()
                 .await
                 .map_err(|_| {
                     CodexErr::Fatal("durable history commit gate is closed".to_string())
                 })?;
-            let _tool_history_io_permit = if turn_context.config.completed_tool_history_projection {
+            let tool_history_io_permit = if turn_context.config.completed_tool_history_projection {
                 Some(session.acquire_tool_history_io_permit().await?)
             } else {
                 None
@@ -6149,6 +6149,29 @@ impl Session {
             let insertion_index = items.len().saturating_sub(1);
             items.splice(insertion_index..insertion_index, application_context);
             let mut items = Self::assign_missing_response_item_ids(Cow::Owned(items)).into_owned();
+            let source_state = serde_json::to_value(&session.state.lock().await.additional_context)
+                .map_err(|error| {
+                    CodexErr::Fatal(format!("failed to encode additional context: {error}"))
+                })?;
+            let repository_sources = world_state_baseline
+                .as_ref()
+                .and_then(|snapshot| snapshot.section("agents_md"))
+                .cloned();
+            let context_record = RolloutItem::AdditionalContextState {
+                version: 1,
+                turn_id: turn_context.sub_id.clone(),
+                state: source_state,
+                repository_sources,
+            };
+            // The durable records can land in different JSONL writes. Bind
+            // the companion to this exact operation before rendering provenance.
+            let mut operation = operation;
+            let request = operation.request.as_object_mut().ok_or_else(|| {
+                CodexErr::Fatal("compaction operation must be an object".into())
+            })?;
+            request.insert("checkpoint_pair".into(), codex_rollout::RolloutRecorder::checkpoint_pair(
+                &window_ids.window_id.to_string(), source_history.history_version(), &context_record,
+            ).map_err(|error| CodexErr::Fatal(format!("cannot bind checkpoint context: {error}")))?);
             let provenance = compact::provenance::install(
                 source_history.raw_items(),
                 &mut items,
@@ -6207,37 +6230,22 @@ impl Session {
                 ),
                 _ => None,
             };
-            let source_state = serde_json::to_value(&session.state.lock().await.additional_context)
-                .map_err(|error| {
-                    CodexErr::Fatal(format!("failed to encode additional context: {error}"))
-                })?;
-            let repository_sources = world_state_baseline
-                .as_ref()
-                .and_then(|snapshot| snapshot.section("agents_md"))
-                .cloned();
             // Cancellation can stop preparation, but cannot race a durable commit.
             if cancellation_token.is_cancelled() {
                 return Err(CodexErr::TurnAborted);
             }
             session
-                .persist_rollout_items_ordered(&[
+                .live_thread()
+                .append_compaction_checkpoint_durable(&[
                     RolloutItem::Compacted(compacted_item),
-                    RolloutItem::AdditionalContextState {
-                        version: 1,
-                        turn_id: turn_context.sub_id.clone(),
-                        state: source_state,
-                        repository_sources,
-                    },
+                    context_record,
                 ])
                 .await
                 .map_err(|error| {
-                    CodexErr::Fatal(format!("failed to append compacted history: {error}"))
+                    CodexErr::Fatal(format!(
+                        "compaction durability could not be confirmed; live history was not replaced, and the checkpoint may be present on disk: {error}"
+                    ))
                 })?;
-            session.live_thread().flush_durable().await.map_err(|error| {
-                CodexErr::Fatal(format!(
-                    "compaction durability could not be confirmed; live history was not replaced, and the checkpoint may be present on disk: {error}"
-                ))
-            })?;
             {
                 let mut state = session.state.lock().await;
                 state.replace_history(items, None);
@@ -6253,17 +6261,36 @@ impl Session {
                         bound_sampling_request_id: None,
                         bound_physical_attempt_id: None,
                     });
-                } else {
-                    state.clear_pending_context_baseline();
                 }
                 session.services.advance_planning_generation(&mut state);
                 state.queue_pending_session_start_source(codex_hooks::SessionStartSource::Compact);
             }
-            if let Some(reservation) = snapshot_reservation {
-                reservation.commit();
-            }
+            snapshot_reservation
+                .into_iter()
+                .for_each(session::ToolHistorySnapshotReservation::commit);
             // A failed later prune remains a dirty queue obligation. The old
             // persisted superset and protection markers still cover this commit.
+            drop(persistence_writer);
+            drop(tool_history_io_permit);
+            // The waiter may already be gone. Settle the replacement estimate and
+            // prefill under the same ordered owner before a later append can win.
+            let token_count = session.recompute_token_usage_state(&turn_context).await;
+            drop(commit_permit);
+            tracing::info!(
+                target: "codex_core::compact",
+                {
+                    event.name = "codex.compaction.checkpoint_installed",
+                    thread_id = %session.thread_id,
+                    turn_id = %turn_context.sub_id,
+                    window_number,
+                    estimate_available = token_count.is_some(),
+                    cancelled = cancellation_token.is_cancelled(),
+                },
+                "installed durable checkpoint"
+            );
+            if let Some(event) = token_count {
+                session.send_token_count(&turn_context, event).await;
+            }
             Ok(())
         })
         .await
@@ -9465,6 +9492,10 @@ async fn build_hooks_for_config(
     environment: Option<&TurnEnvironment>,
     session_source: &SessionSource,
 ) -> std::result::Result<Hooks, tokio::task::JoinError> {
+    // Hooks can launch commands independently of the tool registry.
+    if codex_sandboxing::retrieval_fixture().is_some() {
+        return Ok(Hooks::new(HooksConfig::default()));
+    }
     // Opaque command/MCP hooks cannot enforce a worker's source-write contract.
     // Apply at construction AND refresh, including unbound/CSV subagents.
     if matches!(session_source, SessionSource::SubAgent(_)) {

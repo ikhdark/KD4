@@ -400,7 +400,7 @@ enum V2AgentLoadFlight {
     Follower(watch::Receiver<V2AgentLoadCompletion>),
 }
 
-fn default_agent_nickname_list() -> Vec<&'static str> {
+pub(super) fn default_agent_nickname_list() -> Vec<&'static str> {
     AGENT_NAMES
         .lines()
         .map(str::trim)
@@ -408,23 +408,11 @@ fn default_agent_nickname_list() -> Vec<&'static str> {
         .collect()
 }
 
-pub(super) fn agent_nickname_candidates<'a>(config: &'a Config, role_name: Option<&str>) -> Vec<&'a str> {
-    let role_name = role_name.unwrap_or(DEFAULT_ROLE_NAME);
-    if let Some(candidates) =
-        resolve_role_config(config, role_name).and_then(|role| role.nickname_candidates.as_ref())
-    {
-        return candidates.iter().map(String::as_str).collect();
-    }
-
-    default_agent_nickname_list()
-}
-
 impl AgentControl {
     /// Reserves all bounded logical capacity needed by a typed spawn before any durable
     /// assignment is created.
     pub(crate) async fn prepare_typed_spawn(
         &self,
-        config: &Config,
         session_source: SessionSource,
         parent_thread_id: Option<ThreadId>,
     ) -> CodexResult<PreparedTypedSpawn> {
@@ -440,16 +428,10 @@ impl AgentControl {
                 "typed assignments require a thread-spawn session source".to_string(),
             ));
         };
-        let role_name = agent_role.as_deref().ok_or_else(|| {
-            CodexErr::InvalidRequest("typed assignments require an explicit role".to_string())
-        })?;
-        if !matches!(
-            role_name,
-            "architect" | "explorer" | "worker" | "reviewer" | "verifier" | "integrator"
-        ) {
-            return Err(CodexErr::InvalidRequest(format!(
-                "unknown persisted task role {role_name:?}"
-            )));
+        if agent_role.is_some() {
+            return Err(CodexErr::InvalidRequest(
+                "new typed assignments do not accept an agent role".to_string(),
+            ));
         }
         if parent_thread_id != Some(source_parent_thread_id) {
             return Err(CodexErr::InvalidRequest(
@@ -461,7 +443,7 @@ impl AgentControl {
             depth,
             agent_path,
             agent_nickname: None,
-            agent_role,
+            agent_role: None,
         });
         let state = self.upgrade()?;
         let cleanup_admission = PendingSpawnCleanupAdmission::try_reserve()?;
@@ -474,15 +456,12 @@ impl AgentControl {
                 parent_thread_id,
                 depth,
                 agent_path,
-                agent_role,
                 ..
             }) => self.prepare_thread_spawn(
                 &mut reservation,
-                config,
                 parent_thread_id,
                 depth,
                 agent_path,
-                agent_role,
                 /*preferred_agent_nickname*/ None,
             )?,
             _ => unreachable!("requested source was validated above"),

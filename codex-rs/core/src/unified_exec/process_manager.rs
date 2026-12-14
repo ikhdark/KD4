@@ -42,7 +42,10 @@ use crate::tools::tool_dispatch_trace::mark_exec_process_spawned;
 use crate::tools::tool_dispatch_trace::scope_tool_dispatch_timing;
 use crate::turn_timing::TurnLocalPhase;
 use crate::unified_exec::ExecCommandRequest;
+use crate::unified_exec::LaunchedProcess;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
+use crate::tools::context::BoundSearch;
+use codex_command_analysis::command_search::rg_record_scope;
 use crate::unified_exec::MAX_YIELD_TIME_MS;
 use crate::unified_exec::MIN_YIELD_TIME_MS;
 use crate::unified_exec::PendingSpawnRegistration;
@@ -255,6 +258,7 @@ fn build_unified_exec_environment(
 
 /// Borrowed process state prepared for a `write_stdin` or poll operation.
 struct PreparedProcessHandles {
+    search_scope: Option<Arc<BoundSearch>>,
     process: Arc<UnifiedExecProcess>,
     output_buffer: OutputBuffer,
     output_notify: Arc<Notify>,
@@ -1418,6 +1422,7 @@ impl UnifiedExecProcessManager {
             process_exited,
             search_no_match: false,
             original_token_count: None,
+            search_scope: None,
             hook_command: Some(metadata.hook_command),
             tool_cwd: metadata.hook_cwd,
             raw_output_artifact,
@@ -1692,7 +1697,7 @@ impl UnifiedExecProcessManager {
             .open_session_with_sandbox(request, cwd.clone(), context, registration.pending_spawns())
             .await;
 
-        let process = launch?;
+        let (process, search_scope) = launch?;
         process.set_stdin_enabled(request.tty || request.pipe_stdin);
         process.set_validation(request.validation.clone());
         let _ = process.environment.set(request.turn_environment.clone());
@@ -1787,6 +1792,7 @@ impl UnifiedExecProcessManager {
                     Arc::clone(&process),
                     context,
                     &request.command_for_safety,
+                    search_scope.clone(),
                     request.hook_command.clone(),
                     hook_cwd.clone(),
                     cwd.clone(),
@@ -1980,6 +1986,7 @@ impl UnifiedExecProcessManager {
                         &request.hook_command,
                     )),
             original_token_count: Some(original_token_count),
+            search_scope,
             hook_command: Some(request.hook_command.clone()),
             tool_cwd: hook_cwd,
             raw_output_artifact: if let Some((_, artifact)) = nested_direct_output {
@@ -2422,6 +2429,7 @@ impl UnifiedExecProcessManager {
             hook_command,
             hook_cwd,
             process_id,
+            search_scope,
             search_exit_one_is_no_match,
             tty,
             validation_launch,
@@ -2547,6 +2555,7 @@ impl UnifiedExecProcessManager {
             process_exited,
             search_no_match: search_exit_one_is_no_match && exit_code == Some(1),
             original_token_count: Some(original_token_count),
+            search_scope,
             hook_command: Some(hook_command),
             tool_cwd: hook_cwd,
             raw_output_artifact: tokio::time::timeout_at(
@@ -2712,6 +2721,7 @@ impl UnifiedExecProcessManager {
             quiet_on_success: false,
             process_id: None, session_capabilities: process.shutdown_status().map(|_| process.session_capabilities(entry.tty)), exit_code, process_exited: true,
             search_no_match: entry.search_exit_one_is_no_match && exit_code == Some(1),
+            search_scope: entry.search_scope.clone(),
             hook_command: None, tool_cwd: None, raw_output_artifact: artifact, repair_notice: None,
             validation_receipt_id: None,
             criterion_evidence: None,
@@ -2844,6 +2854,7 @@ impl UnifiedExecProcessManager {
             process_exited,
             search_no_match: handles.search_exit_one_is_no_match && exit_code == Some(1),
             original_token_count: Some(0),
+            search_scope: None,
             hook_command: Some(handles.hook_command.clone()),
             tool_cwd: handles.hook_cwd.clone(),
             raw_output_artifact: handles.process.try_raw_output_artifact(),
@@ -2889,6 +2900,7 @@ impl UnifiedExecProcessManager {
             cancellation_token,
             pause_state,
             call_id: entry.call_id.clone(),
+            search_scope: entry.search_scope.clone(),
             hook_command: entry.hook_command.clone(),
             hook_cwd: entry.hook_cwd.clone(),
             process_id: entry.process_id,
@@ -2905,6 +2917,7 @@ impl UnifiedExecProcessManager {
         process: Arc<UnifiedExecProcess>,
         context: &UnifiedExecContext,
         command: &[String],
+        search_scope: Option<Arc<BoundSearch>>,
         hook_command: String,
         hook_cwd: Option<PathUri>,
         cwd: PathUri,
@@ -2932,6 +2945,7 @@ impl UnifiedExecProcessManager {
             .map(|timing| timing.execution_id().clone())
             .unwrap_or_default();
         let entry = ProcessEntry {
+            search_scope,
             process: Arc::clone(&process),
             command_execution_id,
             parent_tool_execution_id: parent_tool_execution_id.clone(),
@@ -2970,6 +2984,7 @@ impl UnifiedExecProcessManager {
                 attempt_key,
                 raw_output_artifact.clone(),
                 process.session_capabilities(tty).incarnation,
+                entry.search_scope.clone(),
             )
             .await
         {
@@ -3029,14 +3044,26 @@ impl UnifiedExecProcessManager {
         spawn_lifecycle: SpawnLifecycleHandle,
         raw_output_artifact: Option<crate::tools::command_output_artifact::RawOutputArtifact>,
         pending_spawns: &PendingSpawnRegistration,
-        reconciliation_turn: Option<&crate::session::turn_context::TurnContext>,
-    ) -> Result<Arc<UnifiedExecProcess>, ToolError> {
+        direct_launch: Option<(&TurnContext, &[String])>,
+    ) -> Result<LaunchedProcess, ToolError> {
         let setup_phase = crate::tools::tool_dispatch_trace::begin_tool_phase("sandbox_setup");
         let setup_timing = active_tool_dispatch_timing()
             .and_then(|timing| timing.turn_timing_state())
             .map(|timing| timing.begin_local_phase(TurnLocalPhase::ExecutorReadinessWait));
         let request = attempt.env_for(command, options).await.map_err(ToolError::Codex)?;
-        let cargo_probe = if let Some(turn) = reconciliation_turn
+        // Only direct launches carry this turn. Use the final argv and
+        // prepared environment, including any executable pinning or config.
+        let search_scope = if cfg!(windows) && !tty && request.arg0.is_none()
+            && direct_launch.is_some_and(|(_, argv)| argv.get(1..) == request.command.get(1..))
+        {
+            let configured = codex_utils_pty::environment_receipt::prepared_environment_value(
+                &request.env, "RIPGREP_CONFIG_PATH",
+            ).is_some_and(|value| !value.is_empty());
+            rg_record_scope(&request.command, configured)
+        } else {
+            None
+        };
+        let cargo_probe = if let Some((turn, _)) = direct_launch
             && !tty && !pipe_stdin && request.arg0.is_none()
             && let Ok(cwd) = request.cwd.to_abs_path()
         {
@@ -3059,6 +3086,12 @@ impl UnifiedExecProcessManager {
         )
         .await
         .inspect(|process| process.attach_cargo_reconciliation_probe(cargo_probe))
+        .map(|process| {
+            let bound = search_scope.and_then(|scope| {
+                BoundSearch::bind(scope, &process.environment_receipt()?).map(Arc::new)
+            });
+            (process, bound)
+        })
         .map_err(|err| ToolError::Codex(CodexErr::Io(std::io::Error::other(err))))
     }
 
@@ -3195,7 +3228,7 @@ impl UnifiedExecProcessManager {
         cwd: PathUri,
         context: &UnifiedExecContext,
         pending_spawns: PendingSpawnRegistration,
-    ) -> Result<Arc<UnifiedExecProcess>, UnifiedExecError> {
+    ) -> Result<LaunchedProcess, UnifiedExecError> {
         let env = build_unified_exec_environment(context);
         let mut orchestrator = ToolOrchestrator::new();
         let mut runtime = UnifiedExecRuntime::new_with_pending_spawns(self, pending_spawns);

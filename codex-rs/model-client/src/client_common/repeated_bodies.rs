@@ -1,6 +1,9 @@
 //! Request-local sharing. Only content still included in this projection may
 //! own a reference; canonical history and native tool values are never edited.
 
+#[path = "exec_layout.rs"]
+mod exec_layout;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -53,6 +56,10 @@ struct IncludedContent<'a> {
     user_inputs: HashMap<&'a str, Option<&'a [ContentItem]>>,
     exact: HashMap<[u8; 32], Vec<IncludedBody<'a>>>,
     literal_exec_outputs: VecDeque<(&'a str, Value)>,
+    layouts: exec_layout::Layouts<'a>,
+    // Field owners first recorded while examining the current result. If
+    // its entire display changes, those hidden fields are no longer owners.
+    new_field_owners: Vec<[u8; 32]>,
     packed_evidence: HashMap<String, Value>,
     requirements: HashMap<String, Vec<IncludedBody<'a>>>,
     sources: HashMap<String, SourceOwners<'a>>,
@@ -75,6 +82,9 @@ pub(super) fn deduplicate(source: &[ResponseItem]) -> BTreeMap<usize, Arc<Respon
     let mut included = IncludedContent::default();
     let mut result = BTreeMap::new();
     for (item_index, item) in source.iter().enumerate() {
+        if matches!(item, ResponseItem::Message { role, .. } if role == "user") {
+            included.layouts.new_turn();
+        }
         let (call_id, output) = match item {
             ResponseItem::CustomToolCall { name, namespace, call_id, .. }
                 if name == codex_code_mode_protocol::PUBLIC_TOOL_NAME
@@ -150,6 +160,7 @@ pub(super) fn deduplicate(source: &[ResponseItem]) -> BTreeMap<usize, Arc<Respon
                     &location,
                     is_direct_plan,
                     is_successful_exec || is_successful_exec_wait,
+                    is_exec_evidence.then_some(call_id.as_str()),
                 ))
             else {
                 continue;
@@ -359,6 +370,7 @@ impl<'a> IncludedContent<'a> {
             // cannot pay for its wrapper.
             return project(reference);
         }
+        self.new_field_owners.push(digest);
         self.exact.entry(digest).or_default().push(IncludedBody {
             text: capture(),
             location: location.clone(),
@@ -393,7 +405,7 @@ impl<'a> IncludedContent<'a> {
     // Code Mode can print a bare source selection with text(row.text), so there
     // is no source frame to match. Share only complete line excerpts whose
     // bytes are still literal in an earlier successful exec output.
-    fn project_exec_excerpt(&mut self, text: &'a str, location: &Value) -> Option<String> {
+    fn project_exec_excerpt(&self, text: &str) -> Option<String> {
         if !(MIN_EXEC_EXCERPT_BYTES..=MAX_EXEC_EXCERPT_OWNER_BYTES).contains(&text.len())
             || !text.contains('\n')
         {
@@ -426,10 +438,6 @@ impl<'a> IncludedContent<'a> {
                 }
             }
         }
-        if self.literal_exec_outputs.len() == RECENT_EXEC_EXCERPT_OWNERS {
-            self.literal_exec_outputs.pop_front();
-        }
-        self.literal_exec_outputs.push_back((text, location.clone()));
         None
     }
 
@@ -439,7 +447,9 @@ impl<'a> IncludedContent<'a> {
         location: &Value,
         is_plan: bool,
         is_code_mode_result: bool,
+        layout_call: Option<&'a str>,
     ) -> Option<String> {
+        self.new_field_owners.clear();
         if text.len() < MIN_BODY_BYTES {
             return None;
         }
@@ -545,8 +555,42 @@ impl<'a> IncludedContent<'a> {
         // references must not form chains to content that was removed above.
         // Ordinary exec and completed wait results often use content items,
         // not a single text body. Both can carry a literal earlier excerpt.
-        if is_code_mode_result && let Some(excerpt) = self.project_exec_excerpt(text, location) {
+        if is_code_mode_result && let Some(excerpt) = self.project_exec_excerpt(text) {
             return Some(excerpt);
+        }
+        if let Some(id) = layout_call
+            && let Some(display) = self.layouts.project(id, text)
+        {
+            for hash in self.new_field_owners.drain(..).rev() {
+                if let Some(owners) = self.exact.get_mut(&hash) {
+                    owners.pop();
+                    if owners.is_empty() {
+                        self.exact.remove(&hash);
+                    }
+                }
+            }
+            // Reuse the visible, self-contained representation on exact
+            // repeats, never the hidden original or an indirect reference.
+            if !display.starts_with("Layout 8\n") && !display.starts_with("Layout 9\n") {
+                if let Some(owner) = self.packed_evidence.get(&display) {
+                    let repeated = json!({"already_in_context":reference(owner, &display)}).to_string();
+                    if saves_tokens(&display, &repeated) {
+                        return Some(repeated);
+                    }
+                } else {
+                    self.packed_evidence.insert(display.clone(), location.clone());
+                }
+            }
+            return Some(display);
+        }
+        if is_code_mode_result
+            && (MIN_EXEC_EXCERPT_BYTES..=MAX_EXEC_EXCERPT_OWNER_BYTES).contains(&text.len())
+            && text.contains('\n')
+        {
+            if self.literal_exec_outputs.len() == RECENT_EXEC_EXCERPT_OWNERS {
+                self.literal_exec_outputs.pop_front();
+            }
+            self.literal_exec_outputs.push_back((text, location.clone()));
         }
         let owners = self.exact.entry(digest).or_default();
         if !owners.iter().any(|owner| owner.text == text) {

@@ -27,6 +27,27 @@ pub fn history_identity(item: &ResponseItem) -> Option<(u8, bool, &str)> {
     identity(item)
 }
 
+/// A synthetic pair repairs wire ordering, not the missing execution receipt.
+/// Recognize older normalized history that predates the outcome_unknown flag.
+pub fn is_missing_result(item: &ResponseItem) -> bool {
+    match item {
+        ResponseItem::FunctionCallOutput { call_id, output, .. }
+        | ResponseItem::CustomToolCallOutput { call_id, output, .. } => {
+            matches!(&output.body, codex_protocol::models::FunctionCallOutputBody::Text(text)
+                if text.contains("\"response_missing\"")
+                    && serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| {
+                        let details = &value["tool_failure"]["details"];
+                        details["response_missing"] == true
+                            && details["call_id"].as_str() == Some(call_id.as_str())
+                    }))
+        }
+        ResponseItem::ToolSearchOutput { execution, status, .. } => {
+            execution == "client" && status == "incomplete"
+        }
+        _ => false,
+    }
+}
+
 pub fn set_call_id(item: &mut ResponseItem, value: String) {
     match item {
         ResponseItem::FunctionCall { call_id, .. }

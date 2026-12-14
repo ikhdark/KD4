@@ -51,7 +51,7 @@ pub fn require_write_contract(assignment: &Assignment, amendment: Option<&Attemp
     }
     let invalid = |reason: &str| StoreError::InvalidAssignment(reason.into());
     if assignment.write_scope.is_empty() {
-        return Err(invalid("writable assignment has an empty write_scope (typed role defaults to worker); declare the intended write_scope, or select role explorer for read-only work"));
+        return Err(invalid("writable assignments require a non-empty write_scope; omit writes for read-only work"));
     }
     let criteria = assignment.effective_criteria(amendment);
     for criterion in criteria.iter() {

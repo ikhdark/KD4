@@ -2433,7 +2433,7 @@ pub fn multi_agent_usage_hint_sections(text: Option<&str>) -> Vec<String> {
     stable_identity_sections(
         text.map(|text| {
             format!(
-                "{text}\n\nTool availability does not authorize spawning agents. The scope-based delegation policy and applicable task restrictions govern whether delegation is allowed."
+                "{text}\n\nTool availability does not authorize spawning agents. The delegation policy and applicable task restrictions govern whether delegation is allowed."
             )
         })
         .as_deref(),

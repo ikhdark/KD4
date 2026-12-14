@@ -1955,8 +1955,12 @@ impl ExecOutputEncoding {
     }
 }
 
+mod mixed_search;
+pub(crate) use mixed_search::BoundSearch;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecCommandToolOutput {
+    pub(crate) search_scope: Option<Arc<BoundSearch>>,
     pub(crate) environment_receipt: Option<codex_utils_pty::process_observation::ProcessStartSnapshot>,
     /// Bounded process-owned streams, separate from the display projection.
     pub(crate) process_output: Option<Arc<crate::unified_exec::ProcessOutputSnapshot>>,
@@ -2286,6 +2290,8 @@ impl ToolOutput for ExecCommandToolOutput {
             output_drained: Option<bool>,
             #[serde(skip_serializing_if = "Option::is_none")]
             search_no_match: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mixed_search: Option<JsonValue>,
             output_complete: bool,
             output_reduced: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -2511,6 +2517,8 @@ impl ToolOutput for ExecCommandToolOutput {
             process_exited: self.process_exited,
             output_drained: self.output_drained(),
             search_no_match: self.search_no_match_is_success().then_some(true),
+            mixed_search: streams.filter(|_| streams_complete == Some(true))
+                .and_then(|[stdout, stderr]| self.mixed_search(stdout, stderr)),
             output_complete: self.process_exited
                 && self.process_id.is_none()
                 && self
@@ -3492,6 +3500,9 @@ impl ExecCommandToolOutput {
                 "raw_output_artifact_retention_limit_hit": raw_output_artifact_retention_limit_hit,
                 "raw_output_artifact_retention_limit_reason": raw_output_artifact_retention_limit_reason,
                 });
+                if let Some(search) = self.mixed_search_summary() {
+                    metadata["mixed_search"] = search;
+                }
                 if quiet_success {
                     metadata["quiet_success"] = true.into();
                     metadata["success"] = true.into();
@@ -3878,6 +3889,9 @@ impl ExecCommandToolOutput {
                     }),
                 );
             }
+        }
+        if let Some(search) = self.mixed_search_summary() {
+            fields.insert("mixed_search".into(), search);
         }
         let mut text = projected.text;
         if self.process_exited && self.exit_code.is_none() {

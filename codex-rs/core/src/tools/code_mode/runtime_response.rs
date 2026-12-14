@@ -405,6 +405,18 @@ pub(super) async fn handle_runtime_response(
                     error.as_str().map(|error| codex_utils_string::truncate_middle_chars(error, 1_024))
                 );
             }
+            // A script may emit only the combined display text, without
+            // the exact per-pipe evidence collected by the command owner.
+            if let Some(diagnostic) = state.get("mixed_search") {
+                let mut summary = diagnostic.clone();
+                if let Some(fields) = summary.as_object_mut() {
+                    fields.remove("stdout_ref");
+                }
+                failure["mixed_search"] = summary;
+                if let Some(id) = state.get("raw_output_artifact_id").filter(|id| id.is_string()) {
+                    failure["raw_output_artifact_id"] = id.clone();
+                }
+            }
             post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
                 text: serde_json::json!({"nested_command_failure": failure}).to_string(),
             });

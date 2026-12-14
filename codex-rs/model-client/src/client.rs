@@ -307,6 +307,7 @@ struct ModelAttemptOffsets {
     provider_observations: Option<ProviderObservations>,
     prompt_cache_comparison_response_id: Option<Option<String>>,
     request_model: Option<String>,
+    request_reasoning_effort: Option<ReasoningEffortConfig>,
     request_dialect: Option<&'static str>,
     selected_service_tier: Option<Option<String>>,
     requested_service_tier: Option<String>,
@@ -353,6 +354,12 @@ impl ModelAttemptClock {
     ) {
         let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         offsets.request_model = Some(request.model.clone());
+        // Observe the bounded effort on the outgoing payload, not the
+        // configured preference. Custom provider strings are not telemetry.
+        offsets.request_reasoning_effort = request.reasoning.as_ref()
+            .and_then(|reasoning| reasoning.effort.as_ref())
+            .filter(|effort| !matches!(effort, ReasoningEffortConfig::Custom(_)))
+            .cloned();
         offsets.selected_service_tier = match selected_service_tier {
             None => Some(None),
             Some(tier) if is_service_tier_label(tier) => Some(Some(tier.to_owned())),
@@ -816,6 +823,8 @@ struct ModelStreamDelivery {
     #[serde(skip_serializing_if = "Option::is_none")]
     request_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    request_reasoning_effort: Option<ReasoningEffortConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     request_dialect: Option<&'static str>,
     /// Selection at the transport entry, before projecting it onto the request body.
     /// Null means no selection; omission means the selection was not recorded.
@@ -1042,6 +1051,7 @@ impl ModelStreamDeliveryObserver {
         self.summary.request_dialect = offsets.request_dialect;
         self.summary.selected_service_tier = offsets.selected_service_tier.clone();
         if offsets.dispatch_ready_us.is_some() {
+            self.summary.request_reasoning_effort = offsets.request_reasoning_effort.clone();
             self.summary.requested_service_tier = offsets.requested_service_tier.clone();
             self.summary.request_service_tier_status = offsets.request_service_tier_status;
         }

@@ -323,6 +323,9 @@ impl SessionState {
     ) {
         self.additional_context.reconcile_history(&items);
         self.history.replace(items);
+        // A staged receipt describes the discarded history. Compaction may
+        // stage a fresh one below the same lock; rollback must not inherit it.
+        self.clear_pending_context_baseline();
         self.reasoning_effort_pin = None;
         self.history
             .set_reference_context_item(reference_context_item);

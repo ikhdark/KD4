@@ -14,21 +14,15 @@
 
 
 "C:\Users\kuh\Desktop\Codex-Fork" is KD4's frontend.
+"C:\Users\kuh\Desktop\KDR" is an optional tool for offline rollout metrics and matched A/B benchmarks only. The harness never calls KDR, and KDR never gates work.
 
 
-## Mandatory Benchmark Acceptance Criteria
+## KDR scope
 
-Every proposed optimization MUST demonstrate measurable improvement against the baseline in at least one of the following areas while never regressing the others. No exceptions.
-
-- Prompt-cache stability and cache invalidation prevention.
-- Redundant reasoning elimination without restricting reasoning depth.
-- Unnecessary narration, progress commentary, and repeated explanation suppression.
-- First-attempt correctness and execution efficiency.
-- Unnecessary code generation, file rewrites, and repeated edit reduction.
-- Context preservation and redundant reconstruction prevention.
-- Repository retrieval accuracy and speculative exploration reduction.
-- Related operation consolidation and redundant inference cycle reduction.
-- Weighted subscription consumption per successfully completed task.
+- KDR is not required for implementation, verification, or benchmarking. Use checks appropriate to the change. Benchmark requirements below apply regardless of the tool used.
+- When using KDR for matched A/B benchmarks, use its shared system and representative workloads, not one-off workflows or task-specific metric sets.
+- If a measurement needed for a KDR benchmark is missing, extend KDR's shared metrics and reporting with the required authorization. Do not add a private or opt-in metric.
+- Every KDR benchmark report must automatically show every shared metric, including all future additions, whether or not the workload needs it. Mark missing measurements as unavailable with the reason; never omit them or count them as zero.
 
 ## Non-Negotiable Constraints
 
@@ -39,13 +33,3 @@ Every proposed optimization MUST demonstrate measurable improvement against the 
 - Remove contradictory, redundant, ambiguous, or obsolete instructions.
 - Never trim effective instructions solely to reduce token count.
 - Preserve stable prompt prefixes; avoid dynamic rewrites that invalidate caches.
-
-## Benchmark Enforcement
-
-- Declare expected improvements and measurement criteria before benchmarking.
-- Compare equivalent workloads under controlled model, effort, and service-tier conditions.
-- Use calibrated subscription accounting rather than API pricing.
-- Verify every claimed improvement through measured evidence.
-- Never conceal regressions through aggregate scores or selective reporting.
-- Unchanged, unmeasured, inconclusive, or regressed required metrics constitute failure.
-- Reject any change that fails any mandatory acceptance criterion. No exceptions.

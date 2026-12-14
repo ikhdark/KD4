@@ -184,6 +184,7 @@ impl<T: std::borrow::Borrow<ResponseItem>> PendingToolRecovery<T> {
             // Only a unique unmatched preceding invocation can own a result.
             self.unmatched.entry(key).and_modify(|prior| *prior = None).or_insert(Some(index));
         } else if let Some(Some(source)) = self.unmatched.remove(&key)
+            && !crate::tool_occurrence::is_missing_result(response)
             && !output.and_then(|output| output.body.to_text()).is_some_and(|text|
                 text == "Tool execution completed, but its full result could not be preserved for model delivery.")
         {
@@ -253,6 +254,8 @@ fn recovery_entry<T: std::borrow::Borrow<ResponseItem>>(
         "target": field(&["path", "target"]).map(redacted_path),
         "invocation_sha256": hex::encode(argument_digest),
         "status": "result_not_durably_available_effects_unknown",
+        "outcome_unknown": true,
+        "retry_safe": false,
     })
 }
 

@@ -723,6 +723,10 @@ impl LocalThreadProjectionEntry {
         self.state.lock().await.append_pending(items);
     }
 
+    pub(super) async fn mark_incomplete(&self) {
+        self.state.lock().await.source_partial = true;
+    }
+
     pub(super) async fn commit_pending(&self) -> ThreadStoreResult<()> {
         let mut state = Arc::clone(&self.state).lock_owned().await;
         if state.pending_items.is_empty() {

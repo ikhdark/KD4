@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::DiagnosticOrigins;
@@ -34,6 +36,13 @@ use crate::thread_metadata_sync::PendingThreadMetadataPatch;
 use crate::thread_metadata_sync::ThreadMetadataSync;
 use crate::types::ThreadGitInfoOrigin;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppendBarrier {
+    Ordered,
+    Flush,
+    Compaction,
+}
+
 /// Handle for an active thread's persistence lifecycle.
 ///
 /// `LiveThread` keeps lifecycle decisions with the caller while delegating storage details to
@@ -44,6 +53,9 @@ pub struct LiveThread {
     thread_store: Arc<LocalThreadStore>,
     metadata_sync: Arc<Mutex<ThreadMetadataSync>>,
     writer_retired: Arc<std::sync::atomic::AtomicBool>,
+    // Shared by all clones. Only a fresh resume may reconcile an uncertain
+    // replacement against the canonical prefix, never a later flush alone.
+    compaction_uncertain: Arc<AtomicBool>,
     terminal_events: Arc<StdMutex<TerminalEventIndex>>,
     persistence_telemetry: RolloutPersistenceTelemetry,
 }
@@ -316,6 +328,7 @@ impl LiveThread {
             thread_store,
             metadata_sync: Arc::new(Mutex::new(metadata_sync)),
             writer_retired: Default::default(),
+            compaction_uncertain: Default::default(),
             terminal_events: Arc::new(StdMutex::new(TerminalEventIndex::new(
                 TerminalEventData::trusted_empty(),
             ))),
@@ -372,6 +385,7 @@ impl LiveThread {
             thread_store,
             metadata_sync: Arc::new(Mutex::new(metadata_sync)),
             writer_retired: Default::default(),
+            compaction_uncertain: Default::default(),
             terminal_events: Arc::new(StdMutex::new(TerminalEventIndex::new(
                 TerminalEventData::trusted_empty(),
             ))),
@@ -401,14 +415,30 @@ impl LiveThread {
     /// Append history and apply its metadata. A metadata failure can occur after history
     /// was accepted; retry pending metadata with a barrier instead of replaying the batch.
     pub async fn append_items(&self, raw_items: &[RolloutItem]) -> ThreadStoreResult<()> {
-        self.append_items_with_durability(raw_items, true, None)
+        self.append_items_with_durability(raw_items, AppendBarrier::Flush, None)
             .await
     }
 
     /// Queue items in canonical order and defer rollout plus metadata durability to the next
     /// persist/flush/shutdown barrier.
     pub async fn append_items_ordered(&self, raw_items: &[RolloutItem]) -> ThreadStoreResult<()> {
-        self.append_items_with_durability(raw_items, false, None)
+        self.append_items_with_durability(raw_items, AppendBarrier::Ordered, None)
+            .await
+    }
+
+    /// Keep checkpoint admission and its durability decision under one append
+    /// lock. If the writer may own the checkpoint but cannot confirm it, never
+    /// append history derived from the old live window behind that checkpoint.
+    pub async fn append_compaction_checkpoint_durable(
+        &self,
+        items: &[RolloutItem],
+    ) -> ThreadStoreResult<()> {
+        if !matches!(items, [RolloutItem::Compacted(_), RolloutItem::AdditionalContextState { .. }]) {
+            return Err(ThreadStoreError::InvalidRequest {
+                message: "expected a compaction and its source checkpoint".to_string(),
+            });
+        }
+        self.append_items_with_durability(items, AppendBarrier::Compaction, None)
             .await
     }
 
@@ -421,7 +451,7 @@ impl LiveThread {
     ) -> ThreadStoreResult<()> {
         self.append_items_with_durability(
             raw_items,
-            false,
+            AppendBarrier::Ordered,
             Some(DiagnosticOriginSource::Copied(diagnostic_origins)),
         )
         .await
@@ -435,7 +465,7 @@ impl LiveThread {
     ) -> ThreadStoreResult<()> {
         self.append_items_with_durability(
             &[RolloutItem::EventMsg(event.clone())],
-            false,
+            AppendBarrier::Ordered,
             Some(DiagnosticOriginSource::Captured(origin)),
         )
         .await
@@ -448,8 +478,12 @@ impl LiveThread {
         items: &[RolloutItem],
         origin: codex_protocol::protocol::DiagnosticOrigin,
     ) -> ThreadStoreResult<()> {
-        self.append_items_with_durability(items, false, Some(DiagnosticOriginSource::Sampled(origin)))
-            .await
+        self.append_items_with_durability(
+            items,
+            AppendBarrier::Ordered,
+            Some(DiagnosticOriginSource::Sampled(origin)),
+        )
+        .await
     }
 
     pub fn should_persist_event(&self, event: &EventMsg) -> bool {
@@ -463,7 +497,7 @@ impl LiveThread {
     async fn append_items_with_durability(
         &self,
         raw_items: &[RolloutItem],
-        durable: bool,
+        barrier: AppendBarrier,
         origins: Option<DiagnosticOriginSource>,
     ) -> ThreadStoreResult<()> {
         // Empty appends are intentionally ignored rather than represented as zero-sized batches.
@@ -508,6 +542,14 @@ impl LiveThread {
         // Keep canonical submission, observation and metadata acknowledgement in one
         // per-thread critical section, shared with explicit updates and barriers.
         let mut metadata_sync = self.metadata_sync.lock().await;
+        if self.compaction_uncertain.load(Ordering::Acquire) {
+            return Err(ThreadStoreError::Conflict {
+                message: format!(
+                    "resume thread {} before appending after an uncertain compaction",
+                    self.thread_id
+                ),
+            });
+        }
         let observation_was_uncertain = metadata_sync.history_observation_uncertain;
         if metadata_sync.append_ordering_uncertain {
             // Settle any previously admitted write before submitting a successor,
@@ -555,9 +597,15 @@ impl LiveThread {
         // uncertain batch or acknowledge metadata derived from a partial prefix.
         metadata_sync.history_observation_uncertain = true;
         metadata_sync.append_ordering_uncertain = true;
-        self.thread_store
-            .append_persisted_items_ordered_with_origins(self.thread_id, items.as_slice(), origins)
-            .await?;
+        if barrier == AppendBarrier::Compaction {
+            self.thread_store.commit_checkpoint(
+                self.thread_id, items.to_vec(), &origins, &self.compaction_uncertain,
+            ).await?;
+        } else {
+            self.thread_store
+                .append_persisted_items_ordered_with_origins(self.thread_id, items.as_slice(), origins)
+                .await?;
+        }
         metadata_sync.append_ordering_uncertain = false;
         // Commit measurements in canonical acceptance order, not arrival order.
         // A later durability failure does not undo an accepted append.
@@ -571,7 +619,21 @@ impl LiveThread {
             metadata_sync.observe_appended_items(items.as_slice(), git_origin);
             metadata_sync.history_observation_uncertain = false;
         }
-        if durable {
+        if barrier == AppendBarrier::Compaction {
+            // The checkpoint is now canonical. A metadata failure must not leave
+            // the live owner on the previous window. Retain settlement for retry.
+            let settlement = async {
+                self.settle_uncertain_history_after_barrier(&mut metadata_sync)
+                    .await?;
+                let update = metadata_sync.take_due_pending_update_for_existing_history();
+                self.apply_pending_metadata_update(&mut metadata_sync, update).await
+            }
+            .await;
+            if let Err(error) = settlement {
+                warn!(%error, thread_id = %self.thread_id, "compaction durable; metadata settlement pending");
+            }
+            self.compaction_uncertain.store(false, Ordering::Release);
+        } else if barrier == AppendBarrier::Flush {
             // Acceptance and durability are separate: a failed barrier retains
             // observations for recovery without resubmitting the batch.
             self.thread_store.flush_thread(self.thread_id).await?;

@@ -178,7 +178,7 @@ impl LocalAgentTaskStore {
                             && dependency_authority_blockers_tx(&mut tx, &assignment, &admitted)
                                 .await?.is_empty()
                         {
-                            seal = Some((assignment.role, receipt.criterion_results.len()));
+                            seal = Some((assignment.assignment_kind, receipt.criterion_results.len()));
                         }
                     }
                     *entry.insert(seal)
@@ -186,8 +186,8 @@ impl LocalAgentTaskStore {
             };
             let message_id: String = row.try_get("message_id")?;
             let consumed_turn_id: String = row.try_get("consumed_turn_id")?;
-            let evidence = seal.map(|(role, criterion_count)| format!(
-                "{role:?} assignment {assignment_id} attempt {attempt_id} durably consumed follow-up {message_id} in receiver turn {consumed_turn_id} before sealing a completed receipt with all {criterion_count} criteria passed.",
+            let evidence = seal.map(|(assignment_kind, criterion_count)| format!(
+                "{assignment_kind:?} assignment {assignment_id} attempt {attempt_id} durably consumed follow-up {message_id} in receiver turn {consumed_turn_id} before sealing a completed receipt with all {criterion_count} criteria passed.",
             ));
             results.push(FollowupSettlement {
                 turn_id: row.try_get("turn_id")?,

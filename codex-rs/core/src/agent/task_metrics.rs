@@ -6,10 +6,10 @@
 //! supplied by this module, not a claim about the complete export envelope: `SessionTelemetry`
 //! may attach its standard session metadata.
 
-use codex_agent_task_store::AgentRole;
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::Assignment;
+use codex_agent_task_store::AssignmentKind;
 use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::AttemptState;
 use codex_agent_task_store::CONCURRENT_DRIFT_REASON;
@@ -49,44 +49,19 @@ const TASK_VIOLATION_METRIC: &str = "codex.multi_agent.task.violation";
 const TASK_OUTCOME_METRIC: &str = "codex.multi_agent.task.outcome";
 const TASK_TERMINAL_STATE_METRIC: &str = "codex.multi_agent.task.terminal_state";
 
-const ROLE_TAG: &str = "role";
+const ASSIGNMENT_KIND_TAG: &str = "assignment_kind";
 const CAPABILITY_TAG: &str = "capability";
 const OUTCOME_TAG: &str = "outcome";
 const PHASE_TAG: &str = "phase";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum RoleLabel {
-    Architect,
-    Explorer,
-    Worker,
-    Reviewer,
-    Verifier,
-    Integrator,
-}
-
-impl RoleLabel {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Architect => "architect",
-            Self::Explorer => "explorer",
-            Self::Worker => "worker",
-            Self::Reviewer => "reviewer",
-            Self::Verifier => "verifier",
-            Self::Integrator => "integrator",
-        }
-    }
-}
-
-impl From<AgentRole> for RoleLabel {
-    fn from(role: AgentRole) -> Self {
-        match role {
-            AgentRole::Architect => Self::Architect,
-            AgentRole::Explorer => Self::Explorer,
-            AgentRole::Worker => Self::Worker,
-            AgentRole::Reviewer => Self::Reviewer,
-            AgentRole::Verifier => Self::Verifier,
-            AgentRole::Integrator => Self::Integrator,
-        }
+pub(crate) const fn assignment_kind_label(kind: AssignmentKind) -> &'static str {
+    match kind {
+        AssignmentKind::ArchitectureContract => "architecture_contract",
+        AssignmentKind::ReadOnly => "read_only",
+        AssignmentKind::ScopedWrite => "scoped_write",
+        AssignmentKind::Review => "review",
+        AssignmentKind::Verification => "verification",
+        AssignmentKind::Integration => "integration",
     }
 }
 
@@ -124,14 +99,14 @@ impl From<CapabilityProfile> for CapabilityLabel {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct RoleCapability {
-    pub role: RoleLabel,
+pub(crate) struct KindCapability {
+    pub assignment_kind: AssignmentKind,
     pub capability: CapabilityLabel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RoleUsage {
-    pub role: RoleLabel,
+pub(crate) struct KindUsage {
+    pub assignment_kind: AssignmentKind,
     pub capability: CapabilityLabel,
     pub tokens: TokenClassTotals,
     pub calls: u64,
@@ -274,7 +249,7 @@ pub(crate) struct TaskMetricInput {
     pub duration: Duration,
     /// Time with no active assignments anywhere in this coordinator, within this task's lifetime.
     pub coordinator_zero_active_time: Duration,
-    pub role_usage: Vec<RoleUsage>,
+    pub kind_usage: Vec<KindUsage>,
     pub acceptance_total: u32,
     pub acceptance_first_pass_closed: Option<u32>,
     pub acceptance_final_closed: u32,
@@ -294,7 +269,7 @@ pub(crate) struct TaskMetrics {
     /// Coordinator occupancy only; this does not measure this task's required dependency path.
     pub coordinator_zero_active_time: Duration,
     pub coordinator_zero_active_basis_points: u16,
-    pub usage_by_role: BTreeMap<RoleCapability, UsageTotals>,
+    pub usage_by_kind: BTreeMap<KindCapability, UsageTotals>,
     pub concurrency_utilization_basis_points: u16,
     pub first_pass_acceptance_basis_points: Option<u16>,
     pub final_acceptance_basis_points: u16,
@@ -341,7 +316,7 @@ impl TaskMetrics {
         active_time: Duration,
         capacity_time: Duration,
     ) -> Result<Self, MetricsError> {
-        if input.role_usage.len() > MAX_METRIC_ROWS {
+        if input.kind_usage.len() > MAX_METRIC_ROWS {
             return Err(MetricsError::TooManyRows);
         }
         if input.coordinator_zero_active_time > input.duration {
@@ -356,11 +331,11 @@ impl TaskMetrics {
         }
 
         let mut total_usage = UsageTotals::default();
-        let mut usage_by_role = BTreeMap::<RoleCapability, UsageTotals>::new();
-        for usage in input.role_usage {
-            let totals = usage_by_role
-                .entry(RoleCapability {
-                    role: usage.role,
+        let mut usage_by_kind = BTreeMap::<KindCapability, UsageTotals>::new();
+        for usage in input.kind_usage {
+            let totals = usage_by_kind
+                .entry(KindCapability {
+                    assignment_kind: usage.assignment_kind,
                     capability: usage.capability,
                 })
                 .or_default();
@@ -375,7 +350,7 @@ impl TaskMetrics {
                 input.coordinator_zero_active_time.as_nanos(),
                 input.duration.as_nanos(),
             ),
-            usage_by_role,
+            usage_by_kind,
             concurrency_utilization_basis_points: ratio(
                 active_time.as_nanos(),
                 capacity_time.as_nanos(),
@@ -456,10 +431,10 @@ impl TaskMetrics {
         );
         // A lost delta invalidates the task usage subtotal, not the unrelated
         // timing or outcome series.
-        for (role_capability, usage) in self.usage_by_role.iter().filter(|_| !usage_recording_gap) {
+        for (kind_capability, usage) in self.usage_by_kind.iter().filter(|_| !usage_recording_gap) {
             let tags = [
-                (ROLE_TAG, role_capability.role.as_str()),
-                (CAPABILITY_TAG, role_capability.capability.as_str()),
+                (ASSIGNMENT_KIND_TAG, assignment_kind_label(kind_capability.assignment_kind)),
+                (CAPABILITY_TAG, kind_capability.capability.as_str()),
             ];
             // Report the provider-reported total and each class separately. A single
             // collapsed scalar cannot distinguish a child that re-read the repository
@@ -478,8 +453,8 @@ impl TaskMetrics {
                     token_usage_metric,
                     saturating_metric_value(value),
                     &[
-                        (ROLE_TAG, role_capability.role.as_str()),
-                        (CAPABILITY_TAG, role_capability.capability.as_str()),
+                        (ASSIGNMENT_KIND_TAG, assignment_kind_label(kind_capability.assignment_kind)),
+                        (CAPABILITY_TAG, kind_capability.capability.as_str()),
                         (TOKEN_CLASS_TAG, token_class),
                     ],
                 );
@@ -537,7 +512,7 @@ pub(crate) struct TaskMetricRecorder {
     weighted_active_time: Duration,
     weighted_capacity_time: Duration,
     coordinator_zero_active_time: Duration,
-    usage_by_role: BTreeMap<RoleCapability, UsageTotals>,
+    usage_by_kind: BTreeMap<KindCapability, UsageTotals>,
     finished: bool,
 }
 
@@ -554,39 +529,39 @@ impl TaskMetricRecorder {
             weighted_active_time: Duration::ZERO,
             weighted_capacity_time: Duration::ZERO,
             coordinator_zero_active_time: Duration::ZERO,
-            usage_by_role: BTreeMap::new(),
+            usage_by_kind: BTreeMap::new(),
             finished: false,
         })
     }
 
 
 
-    pub(crate) fn record_role_usage(
+    pub(crate) fn record_kind_usage(
         &mut self,
-        role: RoleLabel,
+        assignment_kind: AssignmentKind,
         capability: CapabilityLabel,
         tokens: TokenClassTotals,
         calls: u64,
     ) -> Result<(), MetricsError> {
         self.ensure_recordable()?;
-        let key = RoleCapability { role, capability };
-        if !self.usage_by_role.contains_key(&key) && self.usage_by_role.len() >= MAX_METRIC_ROWS {
+        let key = KindCapability { assignment_kind, capability };
+        if !self.usage_by_kind.contains_key(&key) && self.usage_by_kind.len() >= MAX_METRIC_ROWS {
             return Err(MetricsError::TooManyRows);
         }
-        let mut next = self.usage_by_role.get(&key).copied().unwrap_or_default();
+        let mut next = self.usage_by_kind.get(&key).copied().unwrap_or_default();
         add_usage(&mut next, tokens, calls)?;
-        self.usage_by_role.insert(key, next);
+        self.usage_by_kind.insert(key, next);
         Ok(())
     }
 
-    pub(crate) fn record_store_role_usage(
+    pub(crate) fn record_store_kind_usage(
         &mut self,
-        role: AgentRole,
+        assignment_kind: AssignmentKind,
         capability: CapabilityProfile,
         tokens: TokenClassTotals,
         calls: u64,
     ) -> Result<(), MetricsError> {
-        self.record_role_usage(role.into(), capability.into(), tokens, calls)
+        self.record_kind_usage(assignment_kind, capability.into(), tokens, calls)
     }
 
     pub(crate) fn transition_concurrency(
@@ -619,11 +594,11 @@ impl TaskMetricRecorder {
         }
         let (weighted_active_time, weighted_capacity_time, coordinator_zero_active_time) =
             self.integrated_until(elapsed)?;
-        let role_usage = self
-            .usage_by_role
+        let kind_usage = self
+            .usage_by_kind
             .iter()
-            .map(|(key, totals)| RoleUsage {
-                role: key.role,
+            .map(|(key, totals)| KindUsage {
+                assignment_kind: key.assignment_kind,
                 capability: key.capability,
                 tokens: totals.tokens,
                 calls: totals.calls,
@@ -633,7 +608,7 @@ impl TaskMetricRecorder {
             TaskMetricInput {
                 duration: elapsed,
                 coordinator_zero_active_time,
-                role_usage,
+                kind_usage,
                 acceptance_total: terminal.acceptance_total,
                 acceptance_first_pass_closed: terminal.acceptance_first_pass_closed,
                 acceptance_final_closed: terminal.acceptance_final_closed,
@@ -703,7 +678,7 @@ pub(crate) struct TaskMetricRuntime {
     pub(super) usage_history_partial: bool,
     usage_recording_gap: bool,
     started_at: Instant,
-    role: AgentRole,
+    assignment_kind: AssignmentKind,
     capability: CapabilityProfile,
     recorder: TaskMetricRecorder,
 }
@@ -721,7 +696,7 @@ impl TaskMetricRuntime {
             usage_history_partial: false,
             usage_recording_gap: false,
             started_at: Instant::now(),
-            role: assignment.role,
+            assignment_kind: assignment.assignment_kind,
             capability: assignment.capability_profile,
             recorder: TaskMetricRecorder::new(
                 active_turns,
@@ -746,7 +721,7 @@ impl TaskMetricRuntime {
     ) -> Result<(), MetricsError> {
         let result = self
             .recorder
-            .record_store_role_usage(self.role, self.capability, tokens, calls);
+            .record_store_kind_usage(self.assignment_kind, self.capability, tokens, calls);
         if result.is_err() {
             self.mark_usage_recording_gap();
         }

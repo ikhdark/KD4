@@ -484,6 +484,11 @@ fn unified_exec_output_schema() -> Value {
                 "additionalProperties": true
             },
             "search_no_match": { "type": "boolean" },
+            "mixed_search": {
+                "type": "object",
+                "description": "Incomplete direct rg search (exit 2). first_positive_record identifies the reported path, source line if numbered, and 1-based stdout line. This is output-shape attribution, not executable verification. missing_operands binds Windows errors to zero-based effective args indexes and 1-based stderr lines. Output is partial evidence only, not success or absence.",
+                "additionalProperties": true
+            },
             "quiet_success": {
                 "type": "boolean",
                 "description": "True only when explicitly requested quiet-on-success presentation was applied; terminal success and complete retained output are established."
@@ -725,7 +730,7 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
     });
     // Share the authoritative lifecycle field schemas, not the full result union.
     let full = unified_exec_output_schema();
-    for field in ["execution_state", "process_exited", "error", "output_drained", "delivered_view_bytes", "produced_stdout_bytes", "validation_receipt_id", "compilation_evidence_reused", "original_evidence"] {
+    for field in ["execution_state", "process_exited", "error", "output_drained", "mixed_search", "delivered_view_bytes", "produced_stdout_bytes", "validation_receipt_id", "compilation_evidence_reused", "original_evidence"] {
         schema["$defs"]["ExecCommandResult"]["properties"][field] =
             full["properties"][field].clone();
     }

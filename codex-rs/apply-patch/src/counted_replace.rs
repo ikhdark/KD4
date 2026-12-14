@@ -107,6 +107,171 @@ fn parse_descriptor(chunk: &UpdateFileChunk) -> Result<(usize, SourceHashRef), S
     Ok((count, hash))
 }
 
+fn is_literal_pair(chunk: &UpdateFileChunk) -> bool {
+    !chunk.is_end_of_file
+        && chunk.old_lines.len() == 1
+        && chunk.new_lines.len() == 1
+        && (chunk.line_kinds.is_empty()
+            || chunk.line_kinds == [UpdateLineKind::Remove, UpdateLineKind::Add])
+}
+
+#[derive(Default)]
+pub(crate) struct StaleLocations {
+    rows: String,
+    limited: bool,
+}
+
+impl StaleLocations {
+    pub(crate) fn append_to(self, report: &mut String) {
+        const LIMITED: &str = "\n[stale literal evidence limited by work or output budget]";
+        let available = crate::MAX_CONFLICT_BYTES.saturating_sub(report.len());
+        if !self.limited && self.rows.len() <= available {
+            report.push_str(&self.rows);
+        } else if available >= LIMITED.len() {
+            // Preserve all original conflicts; append only complete ASCII rows.
+            let limit = available - LIMITED.len();
+            let end = if self.rows.len() <= limit {
+                self.rows.len()
+            } else {
+                self.rows[..limit].rfind('\n').unwrap_or_default()
+            };
+            report.push_str(&self.rows[..end]);
+            report.push_str(LIMITED);
+        }
+    }
+}
+
+// Guard failures are coalesced, but locations belong to individual literals.
+// Run once on disk chunks after the independent checks, so diagnostic work
+// cannot suppress an existing conflict or change the matching budget.
+pub(crate) fn stale_sites(
+    source: &str,
+    current: &str,
+    hunk: usize,
+    chunks: &[UpdateFileChunk],
+    work: &mut SearchWork<'_>,
+    detail: &mut StaleLocations,
+) -> Result<(), ApplyPatchError> {
+    const MAX_BYTES: usize = 8 * 1024;
+    if work.reported_guards.is_empty() {
+        return Ok(());
+    }
+    // Even a very large source (which can raise the edit budget) may spend
+    // at most the base allowance on stale diagnostics. No additional reads.
+    work.remaining_bytes = work.remaining_bytes.min(BASE_SEARCH_BYTES);
+    if detail.rows.len() >= MAX_BYTES {
+        detail.limited = true;
+        return Ok(());
+    }
+    let mut first = true;
+    for (index, chunk) in chunks.iter().take(MAX_OPERATIONS).enumerate() {
+        work.check_cancelled()?;
+        if !work.try_spend(chunk.change_context.as_ref().map_or(0, String::len)) {
+            detail.limited = true;
+            break;
+        }
+        let Ok((expected, hash)) = parse_descriptor(chunk) else {
+            continue;
+        };
+        if hash.matches(current) || expected == 0 || !is_literal_pair(chunk) {
+            continue;
+        }
+        let removed = &chunk.old_lines[0];
+        let added = &chunk.new_lines[0];
+        // JSON escapes can consume six bytes per decoded ASCII byte.
+        if removed.len().max(added.len()) > MAX_DETAIL_NEEDLE_BYTES * 6 + 2
+            || !work.try_spend(removed.len() + added.len())
+        {
+            detail.limited = true;
+            continue;
+        }
+        let (Ok(old), Ok(new)) = (
+            serde_json::from_str::<String>(removed),
+            serde_json::from_str::<String>(added),
+        ) else {
+            continue;
+        };
+        if old.is_empty() || old == new || old.len() > MAX_DETAIL_NEEDLE_BYTES {
+            continue;
+        }
+        if !work.try_spend(source.len()) {
+            detail.limited = true;
+            break;
+        }
+        let mut matches = source.match_indices(old.as_str()).peekable();
+        let postimage = matches.peek().is_none();
+        if postimage {
+            if new.len() > MAX_DETAIL_NEEDLE_BYTES || new.trim().len() < 32 {
+                continue;
+            }
+            work.check_cancelled()?;
+            if !work.try_spend(source.len()) {
+                detail.limited = true;
+                break;
+            }
+            matches = source.match_indices(new.as_str()).peekable();
+        }
+        // Charge a further pass for line numbers. Do not let matches in the
+        // existing header excerpt crowd later sites out of the sample.
+        if !work.try_spend(source.len()) {
+            detail.limited = true;
+            break;
+        }
+        let mut observed = 0usize;
+        let (mut line, mut cursor) = (1, 0);
+        let mut sites = Vec::new();
+        for (start, matched) in matches {
+            observed += 1;
+            if observed > expected {
+                break;
+            }
+            if observed.is_multiple_of(4096) {
+                work.check_cancelled()?;
+            }
+            if sites.len() == DETAIL_SITES {
+                continue;
+            }
+            line += source[cursor..start].matches('\n').count();
+            cursor = start;
+            if postimage
+                || line > crate::PATCH_MISMATCH_MAX_LINES
+                || start >= crate::PATCH_MISMATCH_MAX_BYTES + crate::PATCH_MISMATCH_MAX_LINES
+            {
+                let end = start + matched.len();
+                sites.push(format!("L{line}:{start}..{end}"));
+            }
+        }
+        if observed != expected || sites.is_empty() {
+            continue;
+        }
+        let kind = if postimage {
+            "old absent; requested text observed (author, intent and commit unknown)"
+        } else {
+            "preimage count matches only"
+        };
+        let mut row = String::new();
+        if detail.rows.is_empty() {
+            row.push_str("\nStale guard; exact non-overlapping sites (1-based line:0-based bytes, end exclusive); no retry:");
+        }
+        if first {
+            row.push_str(&format!("\nHunk {hunk} observed_sha256:{current}"));
+        }
+        row.push_str(&format!(
+            "\nChunk {} guard:{hash}: {kind}; {}/{expected} sites: {}",
+            index + 1,
+            sites.len(),
+            sites.join(", ")
+        ));
+        if detail.rows.len() + row.len() > MAX_BYTES {
+            detail.limited = true;
+            break;
+        }
+        detail.rows.push_str(&row);
+        first = false;
+    }
+    work.check_cancelled()
+}
+
 fn excerpt(text: &str) -> &str {
     &text[..text.floor_char_boundary(DETAIL_EXCERPT_BYTES.min(text.len()))]
 }
@@ -265,12 +430,7 @@ pub(crate) fn edit(
                 path.inferred_native_path_string()
             )));
         }
-        if chunk.is_end_of_file
-            || chunk.old_lines.len() != 1
-            || chunk.new_lines.len() != 1
-            || (!chunk.line_kinds.is_empty()
-                && chunk.line_kinds != [UpdateLineKind::Remove, UpdateLineKind::Add])
-        {
+        if !is_literal_pair(chunk) {
             return Err(invalid(
                 "expected one -JSON-string followed by one +JSON-string, without context or End of File markers",
             ));

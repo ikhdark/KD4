@@ -19,7 +19,7 @@ pub(crate) const READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES: usize = 1024 * 1024;
 pub(crate) const READ_TOOL_OUTPUT_MAX_SELECTORS: usize = 64;
 
 /// Eager prompt projection of the recovery contract; resolve_tool keeps the complete text.
-pub(crate) const EAGER_READ_TOOL_OUTPUT_DESCRIPTION: &str = "Read a saved tool-output snapshot without rerunning the tool: `await tools.read_tool_output({artifact_id, selectors:[{kind:\"lines\",start:1978,end:1978},{kind:\"search\",query:\"x\"}]})`, with artifact_id from recovery.arguments, raw_output_artifact_id or output_reference. For known records select them directly and batch the selections; recovery.arguments, when present, is a bounded recipe, not necessarily all omitted ranges. Check omitted_selectors for file snapshots. Use complete:true with status:\"ok\" on each results[] row; it echoes its selector and holds exact text or data_base64, so a line keeps its terminator (often CRLF on Windows; trim it when the line itself is the value), or for search value.hydrated_ranges; a complete search page can still have more matches. Command logs take bytes, lines, tail, search and structured selectors, not section or json_pointer; wait for command capture to finalize using the existing live handle. A line that cannot fit returns an exact byte continuation in this artifact; use it rather than read_file. For needed gaps, keep successful siblings and continue in-cell: follow command-log row continuations or snapshot remaining_selectors while continuation_stop.resumable holds. Report non-resumable gaps; page completion need not exhaust a search or structured result. Print only needed evidence, and never rerun the producer merely to recover output. Use `resolve_tool(\"read_tool_output\").section(\"selection_receipt\")` for delivery fields, `section(\"structured\")` for structured selectors, and `section(\"arguments\")` for source_thread_id, audit_only and exact limits.";
+pub(crate) const EAGER_READ_TOOL_OUTPUT_DESCRIPTION: &str = "Read a saved tool-output snapshot without rerunning the tool: `await tools.read_tool_output({artifact_id, selectors:[{kind:\"lines\",start:1978,end:1978},{kind:\"search\",query:\"x\"}]})`, with artifact_id from recovery.arguments, raw_output_artifact_id or output_reference. For known records select them directly and batch the selections; recovery.arguments, when present, is a bounded recipe, not necessarily all omitted ranges. Check omitted_selectors for file snapshots. Use complete:true with status:\"ok\" on each results[] row; it echoes its selector and holds exact text or data_base64, so a line keeps its terminator (often CRLF on Windows; trim it when the line itself is the value), or for search value.hydrated_ranges. For either reader, optional value.utf16_slices.in_match_order gives [result index, hydration index (null for top-level text), JS slice start, end] per hit; a complete search page can still have more matches. Command logs take bytes, lines, tail, search and structured selectors, not section or json_pointer; wait for command capture to finalize using the existing live handle. A line that cannot fit returns an exact byte continuation in this artifact; use it rather than read_file. For needed gaps, keep successful siblings and continue in-cell: follow command-log row continuations or snapshot remaining_selectors while continuation_stop.resumable holds. Report non-resumable gaps; page completion need not exhaust a search or structured result. Print only needed evidence, and never rerun the producer merely to recover output. Use `resolve_tool(\"read_tool_output\").section(\"selection_receipt\")` for delivery fields, `section(\"structured\")` for structured selectors, and `section(\"arguments\")` for source_thread_id, audit_only and exact limits.";
 
 pub(crate) fn tool_output_selector_schema() -> JsonSchema {
     let mut schema = selector_schema();
@@ -432,6 +432,16 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                             "required": ["line", "end_line", "start_byte", "end_byte"],
                             "additionalProperties": false
                         }
+                    },
+                    "utf16_slices": {
+                        "type": "object",
+                        "description": "Code Mode only. Optional when hits share context or UTF-8 and UTF-16 differ. Each match maps to [result_index, hydrated_range_index or null, start_utf16, end_utf16] on this response. Use results[i].value.hydrated_ranges[j].text.slice(start,end), or results[i].text when j is null. Byte offsets remain canonical.",
+                        "properties": {
+                            "columns": {"type": "array", "items": {"type":"string"}},
+                            "in_match_order": {"type":"array", "items":{"type":"array","minItems":4,"maxItems":4,"items":{"type":["integer","null"],"minimum":0}}}
+                        },
+                        "required": ["columns", "in_match_order"],
+                        "additionalProperties": false
                     },
                     "hydrated_ranges": {
                         "type": "array",

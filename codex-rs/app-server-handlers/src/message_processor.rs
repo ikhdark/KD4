@@ -581,17 +581,20 @@ impl MessageProcessor {
         thread_queue_processor.start_shared_revision_observer();
         thread_processor.thread_queue_processor = Some(thread_queue_processor.clone());
         if matches!(plugin_startup_tasks, crate::PluginStartupTasks::Start) {
-            // Keep plugin startup warmups aligned at app-server startup.
-            let on_effective_plugins_changed =
-                plugin_processor.effective_plugins_changed_callback();
-            thread_manager
-                .plugins_manager()
-                .maybe_start_plugin_startup_tasks_for_config(
-                    &config.plugins_config_input(),
+            let plugins = thread_manager.plugins_manager();
+            let input = config.plugins_config_input();
+            if config.isolated_exec_inputs() {
+                // Project already committed bundles for this account, but don't
+                // race local skill discovery with downloads or auto-upgrades.
+                plugins.arm_remote_installed_plugins_seed(&input, auth_manager.auth_cached().as_ref());
+            } else {
+                plugins.maybe_start_plugin_startup_tasks_for_config(
+                    &input,
                     auth_manager,
                     config_manager.plugin_config_reload_for_cwd(config.cwd.clone()),
-                    Some(on_effective_plugins_changed),
+                    Some(plugin_processor.effective_plugins_changed_callback()),
                 );
+            }
         }
         let config_processor = ConfigRequestProcessor::new(
             outgoing.clone(),

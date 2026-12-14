@@ -648,7 +648,7 @@ pub(super) async fn rollout_path(
         .to_path_buf())
 }
 
-async fn sync_materialized_rollout_path(
+pub(super) async fn sync_materialized_rollout_path(
     store: &LocalThreadStore,
     thread_id: ThreadId,
     recorder: &RolloutRecorder,

@@ -37,7 +37,7 @@ type SaveRootResolver = dyn Fn(&Config) -> Option<AbsolutePathBuf> + Send + Sync
 
 #[derive(Clone, PartialEq)]
 struct ImageGenerationSettings {
-    workflow_assets: Option<AbsolutePathBuf>,
+    workflow_assets: Option<std::path::PathBuf>,
     save_root: Option<AbsolutePathBuf>,
     http_client_factory: HttpClientFactory,
 }
@@ -57,9 +57,16 @@ impl ImageGenerationSettings {
             && self.save_root == resolve_save_root(config)
     }
 
-    fn workflow_assets(config: &Config) -> Option<AbsolutePathBuf> {
-        (config.include_skill_instructions && config.bundled_skills_enabled())
-            .then(|| config.codex_home.join("skills").join(".system").join("imagegen"))
+    fn workflow_assets(config: &Config) -> Option<std::path::PathBuf> {
+        (config.include_skill_instructions && config.bundled_skills_enabled()).then(|| {
+            // This is a prompt locator, not the native image save root.
+            let home = if config.isolated_exec_inputs() {
+                std::path::PathBuf::from("..").join("home")
+            } else {
+                config.codex_home.to_path_buf()
+            };
+            home.join("skills").join(".system").join("imagegen")
+        })
     }
 
 }

@@ -1322,7 +1322,7 @@ impl PluginsManager {
 
     /// Arms the startup seed for the account that plugin startup observes, unless
     /// an observation is already cached or a seed is armed.
-    fn arm_remote_installed_plugins_seed(
+    pub fn arm_remote_installed_plugins_seed(
         &self,
         config: &PluginsConfigInput,
         auth: Option<&CodexAuth>,

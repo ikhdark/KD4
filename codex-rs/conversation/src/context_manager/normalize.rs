@@ -16,7 +16,7 @@ fn missing_tool_result(call_id: &str) -> FunctionCallOutputPayload {
         codex_protocol::tool_failure::ToolFailureCode::UncertainEffects,
         MISSING_TOOL_RESULT,
     );
-    failure.details = Some(serde_json::json!({"call_id": call_id, "response_missing": true}));
+    failure.details = Some(serde_json::json!({"call_id": call_id, "response_missing": true, "outcome_unknown": true}));
     FunctionCallOutputPayload::from_text(failure.model_message())
 }
 

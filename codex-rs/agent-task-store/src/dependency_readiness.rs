@@ -119,9 +119,9 @@ impl LocalAgentTaskStore {
                 requested: assignment.root_session_id,
             });
         }
-        if assignment.role != AgentRole::Worker {
+        if assignment.assignment_kind != AssignmentKind::ScopedWrite {
             return Err(StoreError::InvalidAssignment(
-                "plan worker proof requires a Worker assignment".into(),
+                "plan worker proof requires a scoped write assignment".into(),
             ));
         }
         let root = sqlx::query_scalar::<_, String>(

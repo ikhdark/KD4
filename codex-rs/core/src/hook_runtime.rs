@@ -1227,9 +1227,8 @@ fn thread_spawn_subagent_hook_context(
 fn subagent_hook_context(sess: &Arc<Session>, agent_role: &Option<String>) -> SubagentHookContext {
     SubagentHookContext {
         agent_id: sess.thread_id().to_string(),
-        agent_type: agent_role
-            .clone()
-            .unwrap_or_else(|| crate::agent::role::DEFAULT_ROLE_NAME.to_string()),
+        // Preserve the hook wire value for untyped agents and historical metadata on resume.
+        agent_type: agent_role.clone().unwrap_or_else(|| "default".to_string()),
     }
 }
 

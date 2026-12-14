@@ -483,9 +483,12 @@ fn add_focused_contracts(
                 let suffix = focused_root_notice(&fields, "output_schema", needs_output_root);
                 sections.push(("output_custody", format!("{fields}{suffix}")));
             }
-            if let Some(fields) = selected_properties(properties, &[
+            if let Some(mut fields) = selected_properties(properties, &[
                 "streams_complete", "stream_chunks_complete", "stream_ranges", "stdout", "stderr",
             ]) {
+                if let Some(mixed) = properties.get("mixed_search") {
+                    fields["mixed_search"] = mixed.clone();
+                }
                 let suffix = focused_root_notice(&fields, "output_schema", needs_output_root);
                 sections.push(("separate_streams", format!("{fields}{suffix}")));
             }

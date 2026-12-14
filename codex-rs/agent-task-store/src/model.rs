@@ -27,15 +27,15 @@ pub const MAX_VALIDATION_CALLS_PER_TASK: usize = 100;
 pub const DEFAULT_WORKSPACE_LEASE_SECONDS: i64 = 120;
 pub const MAX_VALIDATION_LEASE_SECONDS: i64 = 120;
 pub const NONPRODUCTIVE_RECOVERY_POLICY_VERSION: u32 = 1;
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AgentRole {
-    Architect,
-    Explorer,
-    Worker,
-    Reviewer,
-    Verifier,
-    Integrator,
+pub enum AssignmentKind {
+    ArchitectureContract,
+    ReadOnly,
+    ScopedWrite,
+    Review,
+    Verification,
+    Integration,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -48,14 +48,36 @@ pub enum CapabilityProfile {
     IntegratorSourceWrite,
 }
 
-impl AgentRole {
+// Only stored assignments and immutable capsules predate operation-specific
+// kinds. New drafts and AssignmentKind itself accept only current wire names.
+fn deserialize_persisted_kind<'de, D>(deserializer: D) -> Result<AssignmentKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let name = String::deserialize(deserializer)?;
+    if let Some((_, kind)) = AssignmentKind::LEGACY_ROLES.iter().find(|(old, _)| *old == name) {
+        return Ok(*kind);
+    }
+    AssignmentKind::deserialize(serde::de::value::StringDeserializer::new(name))
+}
+
+impl AssignmentKind {
+    pub(crate) const LEGACY_ROLES: &'static [(&'static str, Self)] = &[
+        ("architect", Self::ArchitectureContract),
+        ("explorer", Self::ReadOnly),
+        ("worker", Self::ScopedWrite),
+        ("reviewer", Self::Review),
+        ("verifier", Self::Verification),
+        ("integrator", Self::Integration),
+    ];
+
     pub fn capability_profile(self) -> CapabilityProfile {
         match self {
-            Self::Architect | Self::Explorer => CapabilityProfile::ReadSearch,
-            Self::Worker => CapabilityProfile::ScopedSourceWrite,
-            Self::Reviewer => CapabilityProfile::ReadSearchDiff,
-            Self::Verifier => CapabilityProfile::ReadSearchShell,
-            Self::Integrator => CapabilityProfile::IntegratorSourceWrite,
+            Self::ArchitectureContract | Self::ReadOnly => CapabilityProfile::ReadSearch,
+            Self::ScopedWrite => CapabilityProfile::ScopedSourceWrite,
+            Self::Review => CapabilityProfile::ReadSearchDiff,
+            Self::Verification => CapabilityProfile::ReadSearchShell,
+            Self::Integration => CapabilityProfile::IntegratorSourceWrite,
         }
     }
 }
@@ -320,7 +342,7 @@ pub struct AssignmentRelation {
 
 pub const ARCHITECTURE_CONTRACT_V1_SCHEMA_VERSION: u32 = 1;
 
-/// The worker contract authored by a distinct read-only Architect. The sealed
+/// The implementation contract authored by a distinct read-only assignment. The sealed
 /// receipt is the single source of truth; assignment fields are projections
 /// checked against its canonical normalized representation at admission.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -364,7 +386,7 @@ pub struct AssignmentDraft {
     /// Advisory task intent; does not grant permissions or imply acceptance.
     #[serde(default)]
     pub independent_verification: bool,
-    pub role: AgentRole,
+    pub assignment_kind: AssignmentKind,
     pub capability_profile: CapabilityProfile,
     pub objective: String,
     pub acceptance_criteria: Vec<AcceptanceCriterion>,
@@ -471,11 +493,11 @@ impl AssignmentDraft {
         validate_nonempty("root_session_id", &self.root_session_id)?;
         validate_nonempty("objective", &self.objective)?;
         validate_nonempty("stop_condition", &self.stop_condition)?;
-        if self.capability_profile != self.role.capability_profile() {
+        if self.capability_profile != self.assignment_kind.capability_profile() {
             return Err(StoreError::InvalidAssignment(format!(
-                "role {:?} requires capability profile {:?}",
-                self.role,
-                self.role.capability_profile()
+                "assignment_kind {:?} requires capability profile {:?}",
+                self.assignment_kind,
+                self.assignment_kind.capability_profile()
             )));
         }
         if self.acceptance_criteria.is_empty() {
@@ -504,9 +526,9 @@ impl AssignmentDraft {
             }
         }
         if let Some(contract_ref) = self.architecture_contract_ref.as_ref() {
-            if self.role != AgentRole::Worker {
+            if self.assignment_kind != AssignmentKind::ScopedWrite {
                 return Err(StoreError::InvalidAssignment(
-                    "only workers may reference a sealed architecture contract".to_string(),
+                    "only scoped writes may reference a sealed architecture contract".to_string(),
                 ));
             }
             if !dependency_ids.contains(&contract_ref.architect_assignment_id) {
@@ -535,8 +557,8 @@ impl AssignmentDraft {
 
         let read_scope = normalize_repo_scopes(repo_root, &self.read_scope)?;
         let write_scope = normalize_repo_scopes(repo_root, &self.write_scope)?;
-        validate_role_relation(
-            self.role,
+        validate_kind_relation(
+            self.assignment_kind,
             &write_scope,
             self.relation.as_ref(),
             &dependency_ids,
@@ -547,7 +569,7 @@ impl AssignmentDraft {
             root_session_id: self.root_session_id,
             independent_verification: self.independent_verification,
             repository_id: repository_identity(repo_root)?.id,
-            role: self.role,
+            assignment_kind: self.assignment_kind,
             capability_profile: self.capability_profile,
             objective: self.objective,
             acceptance_criteria: self.acceptance_criteria,
@@ -569,7 +591,7 @@ impl AssignmentDraft {
             task_capsule: None,
             created_at: Utc::now(),
         };
-        assignment.validate_role_contract()?;
+        assignment.validate_kind_contract()?;
         crate::require_write_contract(&assignment, None)?;
         Ok(assignment)
     }
@@ -589,7 +611,8 @@ pub struct Assignment {
     /// Stable identity of the selected checkout.
     #[serde(default)]
     pub workspace_id: String,
-    pub role: AgentRole,
+    #[serde(alias = "role", deserialize_with = "deserialize_persisted_kind")]
+    pub assignment_kind: AssignmentKind,
     pub capability_profile: CapabilityProfile,
     pub objective: String,
     pub acceptance_criteria: Vec<AcceptanceCriterion>,
@@ -622,25 +645,25 @@ pub struct Assignment {
 }
 
 impl Assignment {
-    fn validate_role_contract(&self) -> StoreResult<()> {
+    fn validate_kind_contract(&self) -> StoreResult<()> {
         let invalid = |detail: &str| Err(StoreError::InvalidAssignment(detail.to_string()));
-        match self.role {
-            AgentRole::Architect => {
+        match self.assignment_kind {
+            AssignmentKind::ArchitectureContract => {
                 if self.read_scope.is_empty() {
-                    return invalid("architects require a non-empty read_scope");
+                    return invalid("architecture contract assignments require a non-empty read_scope");
                 }
             }
-            AgentRole::Explorer => {
+            AssignmentKind::ReadOnly => {
                 if self.read_scope.is_empty() {
-                    return invalid("explorers require a non-empty read_scope");
+                    return invalid("read-only assignments require a non-empty read_scope");
                 }
             }
-            AgentRole::Worker => {
+            AssignmentKind::ScopedWrite => {
                 if self.write_scope.is_empty() {
-                    return invalid("workers require a non-empty write_scope");
+                    return invalid("scoped writes require a non-empty write_scope");
                 }
             }
-            AgentRole::Reviewer | AgentRole::Verifier | AgentRole::Integrator => {}
+            AssignmentKind::Review | AssignmentKind::Verification | AssignmentKind::Integration => {}
         }
         Ok(())
     }
@@ -684,7 +707,8 @@ pub struct TaskCapsuleV1 {
     pub schema_version: u8,
     pub assignment_id: AssignmentId,
     pub attempt_id: AttemptId,
-    pub role: AgentRole,
+    #[serde(alias = "role", deserialize_with = "deserialize_persisted_kind")]
+    pub assignment_kind: AssignmentKind,
     pub capability_profile: CapabilityProfile,
     pub requirements: Vec<AcceptanceCriterion>,
     pub objective: String,
@@ -1619,8 +1643,8 @@ fn validate_nonempty(field: &str, value: &str) -> StoreResult<()> {
     Ok(())
 }
 
-fn validate_role_relation(
-    role: AgentRole,
+fn validate_kind_relation(
+    assignment_kind: AssignmentKind,
     write_scope: &[RepoScope],
     relation: Option<&AssignmentRelation>,
     dependencies: &HashSet<AssignmentId>,
@@ -1631,43 +1655,43 @@ fn validate_role_relation(
             .iter()
             .all(|target| dependencies.contains(target))
     };
-    match role {
-        AgentRole::Architect => {
+    match assignment_kind {
+        AssignmentKind::ArchitectureContract => {
             if !write_scope.is_empty() || relation.is_some() {
                 return Err(StoreError::InvalidAssignment(
-                    "architects must be read-only and cannot declare a relation".to_string(),
+                    "architecture contract assignments must be read-only and cannot declare a relation".to_string(),
                 ));
             }
         }
-        AgentRole::Explorer => {
+        AssignmentKind::ReadOnly => {
             if !write_scope.is_empty() || relation.is_some() {
                 return Err(StoreError::InvalidAssignment(
-                    "explorers must be read-only and cannot declare a relation".to_string(),
+                    "read-only assignments cannot declare a write scope or relation".to_string(),
                 ));
             }
         }
-        AgentRole::Worker => {
+        AssignmentKind::ScopedWrite => {
             if relation.is_some() {
                 return Err(StoreError::InvalidAssignment(
-                    "workers cannot declare review, verification, or integration relations"
+                    "scoped writes cannot declare review, verification, or integration relations"
                         .to_string(),
                 ));
             }
         }
-        AgentRole::Reviewer | AgentRole::Verifier => {
+        AssignmentKind::Review | AssignmentKind::Verification => {
             if !write_scope.is_empty() {
                 return Err(StoreError::InvalidAssignment(
-                    "reviewers and verifiers require an empty write scope".to_string(),
+                    "review and verification assignments require an empty write scope".to_string(),
                 ));
             }
-            let expected_kind = if role == AgentRole::Reviewer {
+            let expected_kind = if assignment_kind == AssignmentKind::Review {
                 RelationKind::Review
             } else {
                 RelationKind::Verification
             };
             let Some(relation) = relation else {
                 return Err(StoreError::InvalidAssignment(format!(
-                    "{role:?} requires exactly one {expected_kind:?} target"
+                    "{assignment_kind:?} requires exactly one {expected_kind:?} target"
                 )));
             };
             if relation.kind != expected_kind
@@ -1675,19 +1699,19 @@ fn validate_role_relation(
                 || !relation_targets_are_dependencies(relation)
             {
                 return Err(StoreError::InvalidAssignment(format!(
-                    "{role:?} requires exactly one {expected_kind:?} target that is also a dependency"
+                    "{assignment_kind:?} requires exactly one {expected_kind:?} target that is also a dependency"
                 )));
             }
         }
-        AgentRole::Integrator => {
+        AssignmentKind::Integration => {
             if write_scope.is_empty() {
                 return Err(StoreError::InvalidAssignment(
-                    "integrators must declare their complete non-empty write scope".to_string(),
+                    "integration assignments must declare their complete non-empty write scope".to_string(),
                 ));
             }
             let Some(relation) = relation else {
                 return Err(StoreError::InvalidAssignment(
-                    "integrators require an integration relation".to_string(),
+                    "integration assignments require an integration relation".to_string(),
                 ));
             };
             let unique_targets: HashSet<_> = relation.target_assignment_ids.iter().collect();
@@ -1697,7 +1721,7 @@ fn validate_role_relation(
                 || !relation_targets_are_dependencies(relation)
             {
                 return Err(StoreError::InvalidAssignment(
-                    "integrator targets must be non-empty successful dependencies".to_string(),
+                    "integration targets must be non-empty successful dependencies".to_string(),
                 ));
             }
         }

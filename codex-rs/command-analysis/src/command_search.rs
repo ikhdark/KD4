@@ -194,6 +194,46 @@ pub fn rg_search_path_operands(commands: &[Vec<String>]) -> Option<Vec<String>> 
     saw_search.then_some(operands)
 }
 
+/// Output formats for which a successful record can be bound to a search root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RgRecordKind {
+    NumberedHit,
+    MatchingPath,
+    ListedPath,
+}
+
+/// Keep only argv provenance, not patterns or the whole command, across polls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RgRecordScope {
+    pub kind: RgRecordKind,
+    /// Original path spelling and unique zero-based index excluding the program.
+    pub operands: Vec<(String, Option<usize>)>,
+}
+
+pub fn rg_record_scope(argv: &[String], configured: bool) -> Option<RgRecordScope> {
+    let program = Path::new(argv.first()?).file_name()?.to_str()?;
+    if !program.eq_ignore_ascii_case("rg") && !program.eq_ignore_ascii_case("rg.exe") {
+        return None;
+    }
+    let roles = RgArgumentRoles::parse(argv);
+    if !roles.searches || roles.uses_stdin || roles.unmodeled_output
+        || (configured && !roles.no_config) || !(2..=64).contains(&roles.path_indices.len())
+    {
+        return None;
+    }
+    let kind = match (roles.files_mode, roles.matching_paths, roles.numbered) {
+        (true, false, _) => RgRecordKind::ListedPath,
+        (false, true, _) => RgRecordKind::MatchingPath,
+        (false, false, true) => RgRecordKind::NumberedHit,
+        _ => return None,
+    };
+    let operands = roles.path_indices.into_iter().map(|i| {
+        let unique = !argv.iter().enumerate().skip(1).any(|(j, arg)| j != i && arg == &argv[i]);
+        (argv[i].clone(), unique.then_some(i - 1))
+    }).collect();
+    Some(RgRecordScope { kind, operands })
+}
+
 pub fn rg_search_path_indices(argv: &[String]) -> Option<Vec<usize>> {
     let roles = RgArgumentRoles::parse(argv);
     roles.searches.then_some(roles.path_indices)
@@ -632,6 +672,9 @@ struct RgArgumentRoles<'a> {
     type_list: bool,
     explicit_pattern: bool,
     uses_stdin: bool,
+    numbered: bool,
+    matching_paths: bool,
+    unmodeled_output: bool,
     /// The `--` that ended option parsing; a later `--` is an operand.
     separator_index: Option<usize>,
 }
@@ -657,6 +700,30 @@ impl<'a> RgArgumentRoles<'a> {
     }
 
     fn option(&mut self, flag: &str, value: Option<&'a str>) {
+        // Classify only options seen by the argument parser, never option
+        // values, patterns or paths after --. Unknown formats fail closed for
+        // mixed-result diagnostics without changing any other search policy.
+        // In particular, context rows can contain ":number:" in arbitrary
+        // nonmatching text, so exclude -A/-B/-C and their long forms.
+        match flag {
+            "-n" | "--line-number" => self.numbered = true,
+            "-N" | "--no-line-number" => self.numbered = false,
+            "-l" | "--files-with-matches" => self.matching_paths = true,
+            "--color" if value == Some("never") => {}
+            "--files" | "--no-config" | "-e" | "--regexp" | "-g" | "--glob" | "--iglob"
+            | "-i" | "--ignore-case" | "-s" | "--case-sensitive" | "-S" | "--smart-case"
+            | "-F" | "--fixed-strings" | "-w" | "--word-regexp" | "-x" | "--line-regexp"
+            | "-H" | "--with-filename" | "--no-heading" | "--hidden" | "-." | "--no-hidden"
+            | "-u" | "--unrestricted" | "--no-ignore" | "--no-ignore-vcs" | "--no-ignore-parent"
+            | "--no-ignore-global" | "--no-ignore-dot" | "--no-ignore-exclude" | "--no-require-git"
+            | "-t" | "--type" | "-T" | "--type-not" | "-d" | "--max-depth" | "--maxdepth"
+            | "-m" | "--max-count" | "-j" | "--threads" | "--max-filesize" | "--sort" | "--sortr"
+            | "-M" | "--max-columns" | "--max-columns-preview"
+            | "-P" | "--pcre2" | "--engine" | "-L" | "--follow" | "--no-follow" | "--no-stats"
+            | "-v" | "--invert-match" | "-o" | "--only-matching" | "--column" | "--no-column"
+            | "-a" | "--text" | "--no-messages" | "--no-unicode" | "--crlf" => {}
+            _ => self.unmodeled_output = true,
+        }
         match flag {
             // `-.` is rg's short spelling of --hidden.
             "--hidden" | "-." => self.hidden = true,
@@ -744,6 +811,9 @@ impl<'a> RgArgumentRoles<'a> {
             type_list: false,
             explicit_pattern: false,
             uses_stdin: false,
+            numbered: false,
+            matching_paths: false,
+            unmodeled_output: false,
             separator_index: None,
         };
         let mut options_finished = false;

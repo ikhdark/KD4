@@ -11,17 +11,11 @@ use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::openai_models::ReasoningEffort;
-use codex_protocol::openai_models::ReasoningEffortPreset;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_tools::DEFAULT_READ_ONLY_AGENT_MODEL;
-use codex_tools::DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT;
 use codex_tools::ToolOutputProjectionMetadata;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
-
-pub(crate) use codex_tools::DEFAULT_SPAWN_AGENT_MODEL;
-pub(crate) use codex_tools::DEFAULT_SPAWN_AGENT_REASONING_EFFORT;
 
 pub(crate) fn function_arguments(payload: ToolPayload) -> Result<String, FunctionCallError> {
     match payload {
@@ -125,7 +119,6 @@ pub(crate) fn thread_spawn_source(
     parent_thread_id: ThreadId,
     parent_session_source: &SessionSource,
     depth: i32,
-    agent_role: Option<&str>,
     task_name: Option<String>,
 ) -> Result<SessionSource, FunctionCallError> {
     let agent_path = task_name
@@ -143,7 +136,7 @@ pub(crate) fn thread_spawn_source(
         depth,
         agent_path,
         agent_nickname: None,
-        agent_role: agent_role.map(str::to_string),
+        agent_role: None,
     }))
 }
 
@@ -152,20 +145,30 @@ pub(crate) fn thread_spawn_source(
 ///
 /// The returned config starts from the parent's effective config and then refreshes the
 /// runtime-owned fields carried on `turn`, including the active base prompt, model selection,
-/// reasoning settings, approval policy, sandbox, and cwd. Per-spawn model overrides are applied
-/// after this step; cloning stale config state directly can send the child agent out with
-/// the wrong provider or runtime policy.
+/// reasoning settings, approval policy, sandbox, and cwd. Cloning stale config state directly
+/// can send the child agent out with the wrong provider or runtime policy.
 pub(crate) fn build_agent_spawn_config(turn: &TurnContext) -> Result<Config, FunctionCallError> {
     let mut config = build_agent_shared_config(turn)?;
+    // Keep the admitting turn's settings if the provider lacks the preferred pair.
+    if let Some(astra) = turn.available_models.iter().find(|model| {
+        model.model == "gpt-6.3-astra"
+            && model
+                .supported_reasoning_efforts
+                .iter()
+                .any(|level| level.effort == ReasoningEffort::Medium)
+    }) {
+        config.model = Some(astra.model.clone());
+        config.model_reasoning_effort = Some(ReasoningEffort::Medium);
+    }
     config.base_instructions = (!turn.model_info.uses_default_base_instructions)
         .then(|| turn.base_instructions.text.clone());
-    // Resolve the child's own tier after selecting its model. Leave the base
-    // unset rather than freezing the parent's effective tier into the child.
+    // Read-only work defaults to Standard. Otherwise leave the tier unset to
+    // follow the live root tier unless an explicit tier was requested.
     config.service_tier = None;
     Ok(config)
 }
 
-/// New work uses the admitting step's cwd before model configuration is resolved.
+/// New work uses the admitting step's cwd before worker preflight.
 /// Resume intentionally continues to use its separate stored-child configuration path.
 pub(crate) fn build_agent_spawn_config_for_step(
     step: &crate::session::step_context::StepContext,
@@ -289,92 +292,6 @@ pub(crate) async fn worker_startup_preflight(
     ).await
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SpawnAgentDefaults {
-    ReadOnly,
-    General,
-}
-
-/// Resolves explicit per-spawn model settings and built-in defaults.
-///
-/// Explicit model overrides require an exact advertised model name. Omitted settings use
-/// the effective model catalog and supported effort.
-pub(crate) async fn apply_spawn_agent_model_defaults_and_overrides(
-    session: &Session,
-    config: &mut Config,
-    defaults: SpawnAgentDefaults,
-    requested_model: Option<&str>,
-    requested_reasoning_effort: Option<ReasoningEffort>,
-) -> Result<(), FunctionCallError> {
-    let models_manager = &session.services.models_manager;
-    let available_models = models_manager
-        .list_models_shared(config.http_client_factory())
-        .await
-        .map_err(|error| {
-            // Leading text matched by multi_agents_v2/spawn.rs pre_effect_settings_refusal.
-            FunctionCallError::RespondToModel(format!(
-                "could not resolve the child model catalog: {error}"
-            ))
-        })?;
-    let selected_model_name = match requested_model {
-        Some(requested_model) => {
-            find_spawn_agent_model_name(&available_models, requested_model)?
-        }
-        None => {
-            find_default_spawn_agent_model_name(
-                &available_models,
-                config.model.as_deref(),
-                defaults,
-            )?
-        }
-    };
-
-    config.model = Some(selected_model_name.clone());
-    let selected_model_info = models_manager
-        .get_model_info(
-            &selected_model_name,
-            &config.to_models_manager_config(),
-            config.http_client_factory(),
-        )
-        .await
-        .map_err(|error| FunctionCallError::RespondToModel(format!(
-            "could not resolve the child model catalog: {error}"
-        )))?;
-    // Resolved catalog limits are not configuration overrides. Bounded forks
-    // resolve their admission budget from the selected model at admission.
-    let reasoning_effort = requested_reasoning_effort.or_else(|| {
-        // The preferred read-only effort belongs to the selected read-only model,
-        // not an explicitly chosen different model or a different catalog default.
-        let preferred = if defaults == SpawnAgentDefaults::ReadOnly
-            && selected_model_name == DEFAULT_READ_ONLY_AGENT_MODEL
-        {
-            DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT
-        } else {
-            DEFAULT_SPAWN_AGENT_REASONING_EFFORT
-        };
-        default_spawn_reasoning_effort(
-            preferred,
-            &selected_model_info.supported_reasoning_levels,
-            selected_model_info.default_reasoning_level.clone(),
-        )
-    });
-
-    if let Some(reasoning_effort) = reasoning_effort.as_ref() {
-        let wire_effort = crate::client::request_effort_for_model(
-            &selected_model_info,
-            Some(reasoning_effort.clone()),
-        );
-        crate::client::validate_request_effort_for_model(
-            &selected_model_info,
-            wire_effort.as_ref(),
-        )
-        .map_err(FunctionCallError::RespondToModel)?;
-    }
-    config.model_reasoning_effort = reasoning_effort;
-
-    Ok(())
-}
-
 /// An explicit `default` is a valid choice for every model: it selects the
 /// default tier rather than inheriting one.
 fn spawn_service_tier_is_supported(
@@ -387,26 +304,17 @@ fn spawn_service_tier_is_supported(
 pub(crate) async fn apply_spawn_agent_service_tier(
     session: &Session,
     config: &mut Config,
-    defaults: SpawnAgentDefaults,
+    read_only: bool,
     requested_service_tier: Option<&str>,
 ) -> Result<(), FunctionCallError> {
     // `None` follows the root's live tier. Pin Standard for read-only workers
     // so a root tier change cannot switch these workers to priority or Flex.
-    let default_service_tier = match defaults {
-        SpawnAgentDefaults::ReadOnly => Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string()),
-        SpawnAgentDefaults::General => None,
-    };
-    let candidate_service_tiers = [
-        requested_service_tier.map(str::to_string),
-        config.service_tier.clone(),
-    ];
-    if candidate_service_tiers.iter().all(Option::is_none) {
-        config.service_tier = default_service_tier;
+    let Some(requested_service_tier) = requested_service_tier else {
+        config.service_tier = read_only.then(|| SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string());
         return Ok(());
-    }
+    };
 
     let model = config.model.clone().ok_or_else(|| {
-        // Leading text matched by multi_agents_v2/spawn.rs pre_effect_settings_refusal.
         FunctionCallError::RespondToModel(
             "spawn_agent could not resolve the child model for service tier validation".to_string(),
         )
@@ -423,9 +331,7 @@ pub(crate) async fn apply_spawn_agent_service_tier(
             "spawn_agent could not resolve the child model for service tier validation: {error}"
         )))?;
 
-    if let Some(requested_service_tier) = requested_service_tier
-        && !spawn_service_tier_is_supported(&model_info, requested_service_tier)
-    {
+    if !spawn_service_tier_is_supported(&model_info, requested_service_tier) {
         let supported_service_tiers = if model_info.service_tiers.is_empty() {
             "none".to_string()
         } else {
@@ -442,134 +348,6 @@ pub(crate) async fn apply_spawn_agent_service_tier(
         )));
     }
 
-    config.service_tier =
-        candidate_service_tiers
-            .into_iter()
-            .flatten()
-            .find(|candidate_service_tier| {
-                spawn_service_tier_is_supported(&model_info, candidate_service_tier.as_str())
-            })
-            .or(default_service_tier);
+    config.service_tier = Some(requested_service_tier.to_string());
     Ok(())
 }
-
-
-fn find_spawn_agent_model_name(
-    available_models: &[codex_protocol::openai_models::ModelPreset],
-    requested_model: &str,
-) -> Result<String, FunctionCallError> {
-    available_models
-        .iter()
-        .find(|model| model.model == requested_model)
-        .map(|model| model.model.clone())
-        .ok_or_else(|| {
-            const MAX_SUGGESTIONS: usize = 6;
-            const MAX_MODEL_NAME_BYTES: usize = 96;
-
-            let requested_preview = &requested_model[..requested_model
-                .floor_char_boundary(requested_model.len().min(MAX_MODEL_NAME_BYTES))];
-            let requested_suffix = if requested_preview.len() < requested_model.len() {
-                "…"
-            } else {
-                ""
-            };
-            let mut suggestions = Vec::with_capacity(MAX_SUGGESTIONS);
-            for model in available_models {
-                let name = model.model.as_str();
-                // Don't print truncated names as if they were valid exact overrides.
-                if name.len() > MAX_MODEL_NAME_BYTES || name.chars().any(char::is_control) {
-                    continue;
-                }
-                let shared_prefix = name
-                    .bytes()
-                    .zip(requested_preview.bytes())
-                    .take_while(|(left, right)| left.eq_ignore_ascii_case(right))
-                    .count();
-                let score = (shared_prefix, model.is_default);
-                let index = suggestions.partition_point(|(current, _)| *current >= score);
-                if index < MAX_SUGGESTIONS {
-                    if suggestions.len() == MAX_SUGGESTIONS {
-                        suggestions.pop();
-                    }
-                    suggestions.insert(index, (score, name));
-                }
-            }
-            let catalog_size = available_models.len();
-            let catalog_hint = if suggestions.len() < catalog_size {
-                " For the full catalog, page app-server model/list with includeHidden: true and the same provider configuration."
-            } else {
-                ""
-            };
-            let suggestions = if suggestions.is_empty() {
-                "none shown".to_string()
-            } else {
-                suggestions
-                    .into_iter()
-                    .map(|(_, name)| name)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            // Leading text matched by multi_agents_v2/spawn.rs pre_effect_settings_refusal.
-            FunctionCallError::RespondToModel(format!(
-                "Unknown model `{requested_preview}{requested_suffix}` for agent_control/spawn. Available models ({catalog_size} total): {suggestions}.{catalog_hint}"
-            ))
-        })
-}
-
-fn find_default_spawn_agent_model_name(
-    available_models: &[codex_protocol::openai_models::ModelPreset],
-    effective_model: Option<&str>,
-    defaults: SpawnAgentDefaults,
-) -> Result<String, FunctionCallError> {
-    let preferred = |slug: &str| {
-        available_models
-            .iter()
-            .find(|model| model.model == slug)
-    };
-    let read_only_model = match defaults {
-        SpawnAgentDefaults::ReadOnly => preferred(DEFAULT_READ_ONLY_AGENT_MODEL),
-        SpawnAgentDefaults::General => None,
-    };
-    read_only_model
-        .or_else(|| preferred(DEFAULT_SPAWN_AGENT_MODEL))
-        .or_else(|| {
-            available_models
-                .iter()
-                .find(|model| Some(model.model.as_str()) == effective_model)
-        })
-        .or_else(|| available_models.iter().find(|model| model.is_default))
-        .or_else(|| available_models.first())
-        .map(|model| {
-            if defaults == SpawnAgentDefaults::ReadOnly && read_only_model.is_none() {
-                // A different model can bill at a different rate; keep the
-                // substitution in the default log, not only at debug level.
-                tracing::warn!(
-                    preferred = DEFAULT_READ_ONLY_AGENT_MODEL,
-                    selected = %model.model,
-                    "preferred read-only model was unavailable in the effective catalog",
-                );
-            }
-            model.model.clone()
-        })
-        .ok_or_else(|| {
-            // Leading text matched by multi_agents_v2/spawn.rs pre_effect_settings_refusal.
-            FunctionCallError::RespondToModel(
-                "spawn_agent has no models in the effective provider catalog".to_string(),
-            )
-        })
-}
-
-
-fn default_spawn_reasoning_effort(
-    preferred: ReasoningEffort,
-    supported: &[ReasoningEffortPreset],
-    default: Option<ReasoningEffort>,
-) -> Option<ReasoningEffort> {
-    [Some(preferred), default]
-        .into_iter()
-        .flatten()
-        .find(|effort| supported.iter().any(|preset| &preset.effort == effort))
-        .or_else(|| supported.first().map(|preset| preset.effort.clone()))
-}
-
-

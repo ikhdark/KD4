@@ -652,8 +652,10 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
         revision_guard_mismatch: true,
         ..
     } = error {
+        // Preflight already bounds the entire report. A second middle cut
+        // can split a site row or lose which original hunk and hash own it.
         failure.details.get_or_insert_with(|| serde_json::json!({}))["revision_guard_diagnostic"] =
-            serde_json::Value::String(codex_utils_string::truncate_middle_chars(report, 2_048));
+            serde_json::Value::String(report.clone());
     }
     if let ApplyPatchError::ComputeReplacements(diagnostic) = error {
         failure.details = Some(serde_json::json!({"owner_diagnostic": diagnostic}));

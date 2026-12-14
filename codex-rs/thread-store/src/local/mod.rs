@@ -478,6 +478,44 @@ impl LocalThreadStore {
         .await
     }
 
+    /// Compaction cannot treat a projection or SQLite failure after sync as
+    /// failure of the history write. Keep the writer generation and publication
+    /// order pinned across both operations. The detached session commit owns
+    /// this future even if the original waiter drops.
+    pub(crate) async fn commit_checkpoint(
+        &self,
+        thread_id: ThreadId,
+        items: Vec<RolloutItem>,
+        origins: &DiagnosticOriginSource,
+        uncertain: &std::sync::atomic::AtomicBool,
+    ) -> ThreadStoreResult<()> {
+        use std::sync::atomic::Ordering;
+        let (expected, projection, _operation) = projection::live_entry(self, thread_id).await?;
+        let _order = self.lock_rollout_publication(thread_id).await;
+        let recorder = live_writer::recorder_before_rollout_write(self, thread_id, Some(&expected)).await?;
+        uncertain.store(true, Ordering::Release);
+        let accepted = recorder.record_owned_canonical_items_ordered(items, origins).await
+            .map_err(|error| {
+                // Only a split batch with an admitted prefix can own records
+                // on error. Pre-admission rejection must not poison the session.
+                if !error.get_ref().is_some_and(|cause| cause.is::<codex_rollout::RolloutBatchAdmissionError>()) {
+                    uncertain.store(false, Ordering::Release);
+                }
+                crate::error::thread_store_io_error(error)
+            })?;
+        projection.append_pending(accepted).await;
+        recorder.flush_durable().await.map_err(crate::error::thread_store_io_error)?;
+        if let Err(error) = live_writer::sync_materialized_rollout_path(self, thread_id, &recorder).await {
+            tracing::warn!(%error, %thread_id, "checkpoint durable; rollout path sync pending");
+        }
+        drop(_order);
+        if let Err(error) = projection.commit_pending().await {
+            projection.mark_incomplete().await;
+            tracing::warn!(%error, %thread_id, "checkpoint durable; pagination projection unavailable");
+        }
+        Ok(())
+    }
+
     async fn flush_thread_with_durability(
         &self,
         thread_id: ThreadId,

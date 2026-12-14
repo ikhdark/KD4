@@ -288,10 +288,15 @@ impl<'a> Inputs<'a> {
 }
 
 fn attempt_endpoint(value: &Value) -> Option<u64> {
-    // MeasurementCapture emits these as millisecond offsets divided by 1000.
+    // MeasurementCapture serializes integer nanoseconds as seconds. Recover
+    // that precision before truncating, as public_ms does for the same clock
+    // sample. Rounding to milliseconds can put an attempt past its owner.
     let seconds = value.as_f64().filter(|seconds| *seconds >= 0.0)?;
-    let ms = (seconds * 1000.0).round();
-    (0.0..=(u64::MAX / 1_000_000) as f64).contains(&ms).then(|| ms as u64 * 1_000_000)
+    let nanos = (seconds * 1e9).round();
+    if nanos >= u64::MAX as f64 {
+        return None;
+    }
+    Some(nanos as u64 / NS_PER_MS * NS_PER_MS)
 }
 
 struct ParentJoin<'a> {

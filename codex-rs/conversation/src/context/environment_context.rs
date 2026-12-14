@@ -105,11 +105,22 @@ impl FileSystemContext {
 
     /// Render the escaped, model-visible filesystem facts.
     pub fn render(&self) -> String {
+        self.render_with_cwd(None)
+    }
+
+    /// Only an exact workspace-root alias is safe here. Leave explicit entries
+    /// (especially denies), nonmatching roots and native encodings untouched.
+    pub fn render_with_cwd(&self, relative_cwd: Option<&Path>) -> String {
         let mut rendered = "<filesystem>".to_string();
         if !self.workspace_roots.is_empty() {
             rendered.push_str("<workspace_roots>");
             for root in &self.workspace_roots {
-                push_path_element(&mut rendered, "root", root.as_path());
+                let path = if relative_cwd == Some(root.as_path()) {
+                    Path::new(".")
+                } else {
+                    root.as_path()
+                };
+                push_path_element(&mut rendered, "root", path);
             }
             rendered.push_str("</workspace_roots>");
         }

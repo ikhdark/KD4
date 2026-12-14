@@ -105,7 +105,6 @@ use toml::Value as TomlValue;
 use toml_edit::DocumentMut;
 
 mod agent_execution_guidance;
-pub(crate) mod agent_roles;
 pub mod edit;
 mod managed_features;
 mod otel;
@@ -140,7 +139,7 @@ pub use resolved_permission_profile::PermissionProfileState;
 /// instructions before allocating remaining capacity to broader scopes.
 pub const AGENTS_MD_MAX_BYTES: usize = DEFAULT_PROJECT_DOC_MAX_BYTES; // 32 KiB
 
-// Role guidance is composed here. Shared base policy is owned by
+// Agent execution guidance is composed here. Shared base policy is owned by
 // codex_protocol::models::BASE_INSTRUCTIONS_DEFAULT; tool contracts live in
 // codex-rs/tools/src/builtin_specs/multi_agents_spec.rs, and dispatch,
 // authorization and delivery in core's multi_agents_v2 handlers.
@@ -310,6 +309,11 @@ impl Permissions {
     /// workspace-root materialization have been applied.
     pub fn effective_permission_profile(&self) -> PermissionProfile {
         self.materialized_permission_profile()
+    }
+
+    /// True only in a process bound to a verified retrieval corpus.
+    pub fn is_retrieval_fixture(&self) -> bool {
+        codex_sandboxing::retrieval_fixture().is_some()
     }
 
     /// Named profile selected by config, if the current profile has one.
@@ -527,11 +531,6 @@ pub struct Config {
 
     /// Whether to record a model-visible message when an agent turn is interrupted.
     pub agent_interrupt_message_enabled: bool,
-
-    /// Maximum nesting depth allowed for spawned agent threads.
-
-    /// User-defined role declarations keyed by role name.
-    pub agent_roles: BTreeMap<String, AgentRoleConfig>,
 
     /// Directory containing all Codex state (defaults to `~/.codex` but can be
     /// overridden by the `CODEX_HOME` environment variable).
@@ -927,7 +926,41 @@ impl ConfigBuilder {
 
 }
 
+// A fresh JSON exec owns its process. Thread configuration is reloaded by the
+// embedded server, so bind the launch paths once, not from project settings.
+static ISOLATED_EXEC_PATHS: std::sync::OnceLock<(AbsolutePathBuf, AbsolutePathBuf)> =
+    std::sync::OnceLock::new();
+
 impl Config {
+    /// Only an isolated output capture can establish this presentation scope.
+    /// An explicit home or a workspace called "work" alone is not sufficient.
+    pub fn bind_isolated_exec_inputs(&self, output: &Path) {
+        let cwd = self.cwd.as_path();
+        let home = self.codex_home.as_path();
+        if output.parent() != cwd.parent()
+            || self.sqlite_home != home.join("sqlite")
+            || self.effective_workspace_roots() != [self.cwd.clone()]
+            || !codex_sandboxing::is_isolated_exec_layout(cwd, home).unwrap_or(false)
+            || dunce::canonicalize(cwd).as_deref().ok() != Some(cwd)
+            || dunce::canonicalize(home).as_deref().ok() != Some(home)
+        {
+            return;
+        }
+        let _ = ISOLATED_EXEC_PATHS.set((self.cwd.clone(), self.codex_home.clone()));
+    }
+
+    /// Recheck the effective scope on every config snapshot. A different
+    /// worktree, home, SQLite override or additional root keeps its native paths.
+    pub fn isolated_exec_inputs(&self) -> bool {
+        ISOLATED_EXEC_PATHS.get().is_some_and(|(cwd, home)| {
+            &self.cwd == cwd
+                && &self.codex_home == home
+                && self.sqlite_home == home.as_path().join("sqlite")
+                && self.workspace_roots.as_slice() == std::slice::from_ref(cwd)
+                && self.permissions.profile_workspace_roots().iter().all(|root| root == cwd)
+        })
+    }
+
     pub fn effective_workspace_roots(&self) -> Vec<AbsolutePathBuf> {
         let mut workspace_roots = self.workspace_roots.clone();
         workspace_roots.extend(self.permissions.profile_workspace_roots().iter().cloned());
@@ -1573,17 +1606,6 @@ pub fn set_project_trust_level(
         .apply_blocking()
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AgentRoleConfig {
-    /// Human-facing role documentation used in spawn tool guidance.
-    /// Required for loaded user-defined roles after deprecated/new metadata precedence resolves.
-    pub description: Option<String>,
-    /// Path to a role-specific config layer.
-    pub config_file: Option<PathBuf>,
-    /// Candidate nicknames for agents spawned with this role.
-    pub nickname_candidates: Option<Vec<String>>,
-}
-
 fn resolve_tool_suggest_config(
     config_toml: &ConfigToml,
     config_layer_stack: &ConfigLayerStack,
@@ -2061,6 +2083,18 @@ impl Config {
                 }
                 let (permission_profile, mut profile_workspace_roots) = compiled?;
                 dedupe_absolute_paths(&mut profile_workspace_roots);
+                if codex_sandboxing::is_retrieval_profile(profile_id) {
+                    if workspace_roots.as_slice() != std::slice::from_ref(&resolved_cwd)
+                        || profile_workspace_roots.as_slice() != std::slice::from_ref(&resolved_cwd)
+                    {
+                        return Err(std::io::Error::new(
+                            ErrorKind::PermissionDenied, "retrieval requires exactly the fixture workspace",
+                        ));
+                    }
+                    codex_sandboxing::bind_retrieval_fixture(
+                        profile_id, &permission_profile, resolved_cwd.as_path(), codex_home.as_path(),
+                    )?;
+                }
                 let trusts_project = selected_profile_id.is_some()
                     && default_permissions_override
                         .as_deref()
@@ -2181,25 +2215,16 @@ impl Config {
         }
         validate_multi_agent_v2_tool_namespace(multi_agent_v2.tool_namespace.as_deref())?;
 
-        // These reads share no inputs beyond the already resolved configuration.
-        // Inspect their results in a fixed order, regardless of I/O completion order.
-        let (agent_roles, base_instructions) = tokio::join!(
-            agent_roles::load_agent_roles(fs, &cfg, &config_layer_stack, &mut startup_warnings),
-            async {
-                match base_instructions {
-                    Some(instructions) => Ok(Some(instructions)),
-                    None => Self::try_read_non_empty_file(
-                        fs,
-                        cfg.model_instructions_file.as_ref(),
-                        "model instructions file",
-                    )
-                    .await
-                    .map(|instructions| instructions.or_else(|| cfg.instructions.clone())),
-                }
-            },
-        );
-        let agent_roles = agent_roles?;
-        let base_instructions = base_instructions?;
+        let base_instructions = match base_instructions {
+            Some(instructions) => Some(instructions),
+            None => Self::try_read_non_empty_file(
+                fs,
+                cfg.model_instructions_file.as_ref(),
+                "model instructions file",
+            )
+            .await?
+            .or_else(|| cfg.instructions.clone()),
+        };
 
         let shell_environment_policy = cfg.shell_environment_policy.into();
         let allow_login_shell = cfg.allow_login_shell.unwrap_or(true);
@@ -2268,6 +2293,17 @@ impl Config {
             .map(AbsolutePathBuf::to_path_buf)
             .or_else(|| resolve_sqlite_home_env(&resolved_cwd))
             .unwrap_or_else(|| codex_home.to_path_buf());
+        if let Some(fixture) = codex_sandboxing::retrieval_fixture()
+            && (fixture.root() != resolved_cwd.as_path()
+                || workspace_roots.as_slice() != std::slice::from_ref(&resolved_cwd)
+                || sqlite_home != codex_home.as_path().join("sqlite")
+                || fixture.root().parent() != codex_home.as_path().parent()
+                || codex_home.as_path().file_name() != Some("home".as_ref()))
+        {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied, "retrieval workspace or private home changed",
+            ));
+        }
         apply_requirement_constrained_value(
             "approval_policy",
             approval_policy,
@@ -2324,7 +2360,6 @@ impl Config {
             validation_mode: cfg.validation_mode.unwrap_or_default(),
             completed_tool_history_projection: true,
             pressure_reasoning_retirement: true,
-            agent_roles,
             agent_interrupt_message_enabled,
             codex_home,
             sqlite_home,
@@ -2581,6 +2616,9 @@ fn resolve_default_permissions<'a>(
         let Err(denial) = check_id(configured) else {
             return Ok(Some(configured));
         };
+        if codex_sandboxing::is_retrieval_profile(configured) {
+            return Err(denial.into());
+        }
         let fallback = managed_default.unwrap_or(BUILT_IN_DANGER_FULL_ACCESS_PROFILE);
         check_id(fallback).map_err(|_| denial)?;
         startup_warnings.push(format!(
@@ -2617,6 +2655,17 @@ fn ensure_backend_supports_profile(
     profile: &PermissionProfile,
     profile_id: Option<&str>,
 ) -> ConstraintResult<()> {
+    // A dedicated retrieval process has no general-purpose execution tools.
+    // Its immutable scope cannot be expanded by a subsequent config update.
+    if let Some(fixture) = codex_sandboxing::retrieval_fixture() {
+        return if fixture.honors(profile) {
+            Ok(())
+        } else {
+            Err(ConstraintError::UpdateRejected {
+                reason: "permission profile differs from the bound retrieval fixture".to_string(),
+            })
+        };
+    }
     if !codex_sandboxing::supports_permission_profile(profile) {
         let id = profile_id.unwrap_or("<unnamed>");
         return Err(ConstraintError::UpdateRejected {

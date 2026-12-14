@@ -1712,6 +1712,24 @@ impl RolloutRecorder {
         ).await
     }
 
+    /// V1 pair witness for new checkpoints. Legacy records may be standalone.
+    pub fn checkpoint_pair(
+        commit_id: &str,
+        source_version: u64,
+        context: &RolloutItem,
+    ) -> std::io::Result<Value> {
+        let mut record = serde_json::to_value((commit_id, source_version, context))
+            .map_err(IoError::other)?;
+        record.sort_all_objects();
+        let bytes = serde_json::to_vec(&record).map_err(IoError::other)?;
+        Ok(serde_json::json!({
+            "version": 1,
+            "commit_id": commit_id,
+            "expected_source_history_version": source_version,
+            "context_sha256": hex::encode(Sha256::digest(bytes)),
+        }))
+    }
+
     async fn try_visit_rollout_with_origins<F, Fut>(
         path: &Path,
         enroll_dependencies: bool,
@@ -1748,6 +1766,11 @@ impl RolloutRecorder {
         }
         use crate::payload_artifact::HydratedRecord;
         let measure_decode = timing.is_some();
+        // Never expose a tagged checkpoint to a streaming consumer before
+        // its adjacent source state is decoded and verified.
+        let mut checkpoint: Option<(RolloutItem, usize, Option<DiagnosticOrigin>)> = None;
+        let invalid_pair = || IoError::new(ErrorKind::InvalidData,
+            "incomplete or inconsistent compaction checkpoint/context pair; cannot resume");
         while let Some(record) = reader
             .next_record(enroll_dependencies, timing.as_mut().map(|t| &mut t.payload))
             .await?
@@ -1811,8 +1834,35 @@ impl RolloutRecorder {
                 result
             };
             if let Some(item) = decoded? {
+                if let Some((prior, position, origin)) = checkpoint.take() {
+                    let RolloutItem::Compacted(compacted) = &prior else {
+                        return Err(invalid_pair());
+                    };
+                    let provenance = compacted.provenance.as_ref().ok_or_else(invalid_pair)?;
+                    let witness = &provenance.operation.request["checkpoint_pair"];
+                    let version = witness["expected_source_history_version"].as_u64().ok_or_else(invalid_pair)?;
+                    if position + 1 != decoder.record_number || !terminated
+                        || compacted.window_id.as_ref() != Some(&provenance.operation_id)
+                        || !matches!(&item, RolloutItem::AdditionalContextState { version: 1, turn_id, .. }
+                            if turn_id == &provenance.turn_id)
+                        || Self::checkpoint_pair(&provenance.operation_id, version, &item)? != *witness
+                    {
+                        return Err(invalid_pair());
+                    }
+                    visit(prior, position, origin).await?;
+                }
+                if matches!(&item, RolloutItem::Compacted(compacted)
+                    if compacted.provenance.as_ref().is_some_and(|p|
+                        p.operation.request.get("checkpoint_pair").is_some()))
+                {
+                    checkpoint = Some((item, decoder.record_number, decoder.diagnostic_origin.take()));
+                    continue;
+                }
                 visit(item, decoder.record_number, decoder.diagnostic_origin.take()).await?;
             }
+        }
+        if checkpoint.is_some() {
+            return Err(invalid_pair());
         }
         let thread_id = decoder.finish(path)?;
         if let Some(revision) = reader.source_revision() {

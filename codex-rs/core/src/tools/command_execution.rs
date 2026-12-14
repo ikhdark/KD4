@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 
 use crate::digest_writer::DigestWriter;
 use crate::tools::command_output_artifact::RawOutputArtifact;
+use crate::tools::context::BoundSearch;
 
 const MAX_TRACKED_COMMANDS: usize = 128;
 const MAX_RETAINED_STREAM_BYTES: usize = 4 * crate::unified_exec::UNIFIED_EXEC_OUTPUT_MAX_BYTES;
@@ -174,6 +175,7 @@ pub(crate) struct RunningCommand {
     completed_exit_code: Option<i32>,
     exit_observed: bool,
     terminal_facts: Option<CommandTerminalFacts>,
+    search_scope: Option<Arc<BoundSearch>>,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +205,7 @@ struct CommandCompletionReceipt {
     local_cwd: Option<PathBuf>,
     artifact: RawOutputArtifact,
     terminal_facts: Option<CommandTerminalFacts>,
+    search_scope: Option<Arc<BoundSearch>>,
 }
 
 #[derive(Default)]
@@ -473,6 +476,7 @@ impl CommandExecutionLedger {
         key: CommandAttemptKey,
         artifact: RawOutputArtifact,
         incarnation: uuid::Uuid,
+        search_scope: Option<Arc<BoundSearch>>,
     ) -> Result<(), String> {
         let mut state = self.state.lock().await;
         debug_assert_command_execution_invariants(&state);
@@ -508,6 +512,7 @@ impl CommandExecutionLedger {
                 completed_exit_code: None,
                 exit_observed: false,
                 terminal_facts: None,
+                search_scope,
             },
         );
         debug_assert_command_execution_invariants(&state);
@@ -585,7 +590,7 @@ impl CommandExecutionLedger {
         if state.process.running.get(&process_id).is_some_and(|command| command.incarnation == incarnation) {
             return None;
         }
-        let (execution_id, parent, exit_code, exit_observed, artifact, facts) = if let Some(pending) = state
+        let (execution_id, parent, exit_code, exit_observed, artifact, facts, search_scope) = if let Some(pending) = state
             .process
             .pending_by_execution_id
             .values()
@@ -598,6 +603,7 @@ impl CommandExecutionLedger {
                 pending.command.exit_observed,
                 &pending.command.artifact,
                 pending.command.terminal_facts.as_ref(),
+                pending.command.search_scope.clone(),
             )
         } else {
             let receipt = state
@@ -615,6 +621,7 @@ impl CommandExecutionLedger {
                 receipt.exit_observed,
                 &receipt.artifact,
                 receipt.terminal_facts.as_ref(),
+                receipt.search_scope.clone(),
             )
         };
         let process_exited = exit_observed || facts.is_some_and(|facts| facts.process_exited);
@@ -681,6 +688,13 @@ impl CommandExecutionLedger {
             result["stream_ranges"] = serde_json::json!([0..stdout.len(), 0..stderr.len()]);
             result["stream_chunks_complete"] = true.into();
             result["streams_complete"] = true.into();
+            if exit_code == Some(2) && result["success"] == false && result["error"].is_null()
+                && result.get("tool_failure").is_none()
+                && let Some(scope) = search_scope
+                && let Some(diagnostic) = scope.diagnostic(stdout, stderr)
+            {
+                result["mixed_search"] = diagnostic;
+            }
         }
         Some(result)
     }
@@ -973,6 +987,7 @@ fn insert_completion_receipt(
             exit_observed: command.exit_observed,
             artifact: command.artifact,
             terminal_facts: command.terminal_facts,
+            search_scope: command.search_scope,
         },
     );
     state

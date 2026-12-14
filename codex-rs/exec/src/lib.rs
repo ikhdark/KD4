@@ -443,6 +443,18 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             .build()
     };
     let config = build_config(overrides).await?;
+    if config.permissions.is_retrieval_fixture() {
+        if command.is_some() {
+            anyhow::bail!("a retrieval fixture requires a fresh exec session");
+        }
+        // Give the offline study a positive admission receipt before any model call.
+        #[allow(clippy::print_stderr)]
+        if let Some(active) = config.permissions.active_permission_profile() {
+            eprintln!("Bound immutable retrieval corpus: {}", active.id);
+        } else {
+            anyhow::bail!("retrieval fixture has no active permission profile");
+        }
+    }
 
     #[allow(clippy::print_stderr)]
     match check_execpolicy_for_warnings(&config.config_layer_stack).await {
@@ -702,6 +714,14 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
             })
         })
         .transpose()?;
+
+    if command.is_none()
+        && json_mode
+        && skip_git_repo_check
+        && let Some(output) = last_message_file.as_deref()
+    {
+        config.bind_isolated_exec_inputs(output);
+    }
 
     let local_runtime_paths =
         ExecServerRuntimePaths::from_optional_path(arg0_paths.codex_self_exe.clone())?;

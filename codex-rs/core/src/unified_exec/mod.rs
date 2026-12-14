@@ -48,6 +48,7 @@ use crate::session::turn_context::TurnEnvironment;
 use crate::tools::command_execution::CommandAttemptKey;
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::context::SharedTurnDiffTracker;
+use crate::tools::context::BoundSearch;
 use crate::tools::context::ToolCallSource;
 
 mod async_watcher;
@@ -408,6 +409,7 @@ impl ProcessStore {
         // Replays retain the terminal facts and immutable snapshot, not any
         // consumed ranges or payload, and must not run PostToolUse again.
         let response = crate::tools::context::ExecCommandToolOutput {
+            search_scope: response.search_scope.clone(),
             environment_receipt: response.environment_receipt.clone(),
             process_output: response.process_output.clone(),
             sandbox_denied: response.sandbox_denied,
@@ -543,8 +545,11 @@ pub(crate) struct ManagedBuildWaitKey {
     pub fingerprint: String,
 }
 
+pub(crate) type LaunchedProcess = (Arc<UnifiedExecProcess>, Option<Arc<BoundSearch>>);
+
 #[derive(Clone)]
 struct ProcessEntry {
+    search_scope: Option<Arc<BoundSearch>>,
     process: Arc<UnifiedExecProcess>,
     command_execution_id: crate::tools::command_execution::CommandExecutionId,
     parent_tool_execution_id: codex_protocol::protocol::ToolExecutionId,

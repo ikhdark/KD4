@@ -16,6 +16,7 @@ mod packet_observation;
 mod response_adapter;
 mod response_projection;
 mod runtime_response;
+mod search_slices;
 mod service;
 mod wait_handler;
 pub(crate) mod wait_spec;
@@ -1152,10 +1153,20 @@ async fn call_nested_tool(
             }
         }
     }
-    // Registry history is not part of the producer's canonical artifact.
-    // Compare the delivered producer value before adding this wrapper.
-    let producer_result =
-        (operation_history.is_some() && result_value.is_object()).then(|| result_value.clone());
+    // Neither registry history nor JS-relative indexes are evidence of a
+    // different producer result. Bind only the final, response-local rows.
+    let mut slices = if tool_name.namespace.is_none()
+        && matches!(tool_name.name.as_str(), "read_file" | "read_tool_output")
+    {
+        search_slices::mappings(&result_value)
+    } else {
+        Vec::new()
+    };
+    let producer_result = ((operation_history.is_some() || !slices.is_empty()) && result_value.is_object())
+        .then(|| result_value.clone());
+    for (index, mapping) in &mut slices {
+        result_value["results"][*index]["value"]["utf16_slices"] = mapping.take();
+    }
     if let Some(history) = operation_history
         && let Some(fields) = result_value.as_object_mut()
     {
@@ -1175,11 +1186,25 @@ async fn call_nested_tool(
         outcome_context.outcome,
         ToolOutputOutcome::Success | ToolOutputOutcome::Yielded
     );
-    let (retained_output, output_truncated, result_bytes) = if nested_failed {
-        bounded_failed_nested_json(&result_value)
+    let bounded_result = |value: &JsonValue| if nested_failed {
+        bounded_failed_nested_json(value)
     } else {
-        bounded_serialized_json(&result_value)
+        bounded_serialized_json(value)
     };
+    let mut packet = bounded_result(&result_value);
+    // The read owner already fitted the exact page. Optional JavaScript
+    // coordinates must not force narrower selectors or spill the page.
+    if !slices.is_empty()
+        && packet.2 > crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES
+    {
+        for (index, _) in slices {
+            if let Some(value) = result_value["results"][index]["value"].as_object_mut() {
+                value.shift_remove("utf16_slices");
+            }
+        }
+        packet = bounded_result(&result_value);
+    }
+    let (retained_output, output_truncated, result_bytes) = packet;
     // The raw value is still the programmatic packet and its byte count is
     // still used for transport and custody. A fallback delivered to the
     // model must not expose a prefix of the raw MCP resource body.
@@ -1586,6 +1611,7 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
         "session_capabilities",
         "process_exited",
         "search_no_match",
+        "mixed_search",
         "quiet_success",
         "success",
         "pending_deferred_completions",

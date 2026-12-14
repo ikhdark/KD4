@@ -1,8 +1,8 @@
 //! Strict config validation built on top of serde's ignored-field tracking.
 
-use crate::config_toml::AgentRoleToml;
 use crate::config_toml::AgentsToml;
 use crate::config_toml::ConfigToml;
+use crate::config_toml::LegacyAgentRoleToml;
 use crate::diagnostics::ConfigDiagnosticSource;
 use crate::diagnostics::ConfigError;
 use crate::diagnostics::config_error_from_toml_for_source;
@@ -147,7 +147,7 @@ fn unknown_flattened_toml_value_path<T>(value: &TomlValue) -> Option<Vec<String>
     if owner == std::any::type_name::<AgentsToml>() {
         return value
             .as_table()
-            .and_then(|agents| unknown_agent_role_field(agents, &[], &|_| true));
+            .and_then(|agents| unknown_legacy_agent_role_field(agents, &[], &|_| true));
     }
     let prefix: &[&str] = if owner == std::any::type_name::<crate::types::AppsConfigToml>() { &["apps"] }
         else if owner == std::any::type_name::<crate::types::AppConfig>() { &["apps", "_strict"] }
@@ -188,7 +188,7 @@ fn unknown_flattened_config_path(
         }
     }
     if let Some(agents) = value.get("agents").and_then(TomlValue::as_table)
-        && let Some(path) = unknown_agent_role_field(agents, &["agents".to_string()], matches)
+        && let Some(path) = unknown_legacy_agent_role_field(agents, &["agents".to_string()], matches)
     {
         return Some(path);
     }
@@ -218,7 +218,7 @@ fn ignored_under<T: DeserializeOwned>(
         .map(|path| qualify(&path))
 }
 
-fn unknown_agent_role_field(
+fn unknown_legacy_agent_role_field(
     agents: &toml::map::Map<String, TomlValue>,
     prefix: &[String],
     matches: &impl Fn(&[String]) -> bool,
@@ -230,7 +230,7 @@ fn unknown_agent_role_field(
         .filter(|(_, role)| role.is_table())
         .find_map(|(name, role)| {
             let prefix = [prefix, std::slice::from_ref(name)].concat();
-            ignored_under::<AgentRoleToml>(role, &prefix, matches)
+            ignored_under::<LegacyAgentRoleToml>(role, &prefix, matches)
         })
 }
 

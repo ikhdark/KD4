@@ -1,26 +1,26 @@
 use super::*;
 use crate::agent::control::SpawnAgentOptions;
 use crate::agent::next_thread_spawn_depth;
-use crate::agent::role::DEFAULT_ROLE_NAME;
+use crate::agent::task_metrics::assignment_kind_label;
 use crate::context::ContextualUserFragment;
 use crate::context::TaskCapsuleFragment;
-use crate::tools::handlers::multi_agents_common::SpawnAgentDefaults;
 use crate::tools::handlers::multi_agents_spec::SpawnAgentToolOptions;
 use crate::tools::handlers::multi_agents_spec::create_spawn_agent_tool_v2;
 use codex_agent_task_store::AcceptanceCriterion;
 use codex_agent_task_store::AdmissionRejectionReason;
-use codex_agent_task_store::AgentRole;
 use codex_agent_task_store::AgentTaskBindingDraft;
 use codex_agent_task_store::ArchitectureContractRef;
 use codex_agent_task_store::Assignment;
 use codex_agent_task_store::AssignmentDraft;
 use codex_agent_task_store::AssignmentId;
+use codex_agent_task_store::AssignmentKind;
 use codex_agent_task_store::AssignmentRelation;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptState;
 use codex_agent_task_store::IntegrationPlan;
 use codex_agent_task_store::DependencyAdmission;
 use codex_agent_task_store::LocalAgentTaskStore;
+use codex_agent_task_store::RelationKind;
 use codex_agent_task_store::RelevantHandle;
 use codex_agent_task_store::RepoScope;
 use codex_agent_task_store::StoreError;
@@ -270,10 +270,11 @@ async fn spawn_agent_with_coverage(
             "agent_control/spawn: only the root actor may admit a new worker",
         ));
     }
-    // The role selects a store contract, not a runtime configuration profile.
-    let typed_role = args.assignment.role.unwrap_or(AgentRole::Worker);
+    // The operation follows from the deliverable, scope and relation. Both
+    // admission stages validate the same derived contract against the store.
+    let assignment_kind = args.assignment.kind();
     let independent_verification = args.independent_verification
-        || matches!(typed_role, AgentRole::Reviewer | AgentRole::Verifier);
+        || matches!(assignment_kind, AssignmentKind::Review | AssignmentKind::Verification);
     let session_source = turn.session_source.clone();
     let child_depth = next_thread_spawn_depth(&session_source);
     let mut config = build_agent_spawn_config_for_step(&step_context)?;
@@ -334,7 +335,7 @@ async fn spawn_agent_with_coverage(
         let cwd = admission_cwd.to_path_buf();
         let draft = args.assignment
             .clone()
-            .into_draft(session.thread_id.to_string(), typed_role);
+            .into_draft(session.thread_id.to_string(), assignment_kind);
         let stop = cancellation_token.clone();
         let refusal = await_spawn_read_only(&session, &cancellation_token, move || {
             let repo_root = get_git_repo_root(&cwd).unwrap_or(cwd);
@@ -365,35 +366,18 @@ async fn spawn_agent_with_coverage(
             return Err(pre_effect_refusal(kind, format!("agent_control/spawn: {error}")));
         }
     }
-    if let Some(service_tier) = args.service_tier.as_ref() {
-        config.service_tier = Some(service_tier.clone());
-    }
-    // Generic subagents inherit runtime authority; configured role profiles cannot
-    // replace their model, effort, instructions, or permissions.
-    let defaults = if args.assignment.write_scope.is_empty() {
-        SpawnAgentDefaults::ReadOnly
-    } else {
-        SpawnAgentDefaults::General
-    };
-    apply_spawn_agent_model_defaults_and_overrides(
-        &session,
-        &mut config,
-        defaults,
-        args.model.as_deref(),
-        args.reasoning_effort.clone(),
-    )
-    .await
-    .map_err(|error| pre_effect_settings_refusal(error, &args))?;
     apply_spawn_agent_service_tier(
         &session,
         &mut config,
-        defaults,
+        args.assignment.write_scope.is_empty(),
         args.service_tier.as_deref(),
     )
     .await
-    .map_err(|error| pre_effect_settings_refusal(error, &args))?;
+    .map_err(pre_effect_settings_refusal)?;
     config.cwd = admission_cwd.clone();
-    worker_startup_preflight(&session, &turn, &config, &primary, &cancellation_token).await?;
+    worker_startup_preflight(&session, &turn, &config, &primary, &cancellation_token)
+        .await
+        .map_err(pre_effect_settings_refusal)?;
 
     if !turn.session_source.is_non_root_agent()
         && let [dependency] = args.assignment.dependencies.as_slice()
@@ -401,12 +385,10 @@ async fn spawn_agent_with_coverage(
         wait_for_live_spawn_dependency(&session, &admission_cwd, *dependency, &cancellation_token).await?;
     }
 
-    let durable_role_name = agent_role_metric_label(typed_role);
     let spawn_source = thread_spawn_source(
         session.thread_id,
         &turn.session_source,
         child_depth,
-        Some(durable_role_name),
         Some(args.task_name.clone()),
     )?;
     let new_agent_path = spawn_source.get_agent_path().ok_or_else(|| {
@@ -428,18 +410,18 @@ async fn spawn_agent_with_coverage(
     // Reject known execution saturation, then reserve registry identity and V2
     // residency before durable assignment preparation. Acquire the execution
     // permit only when the prepared runtime is about to receive initial input.
-    let typed_role_metric = agent_role_metric_label(typed_role);
+    let kind_label = assignment_kind_label(assignment_kind);
     turn.session_telemetry.counter(
         "codex.multi_agent.typed_spawn_lifecycle",
         1,
-        &[("outcome", "attempted"), ("role", typed_role_metric)],
+        &[("outcome", "attempted"), ("assignment_kind", kind_label)],
     );
     let reservation = {
         let mut observation = SpawnReservationObservation::new(&turn, &call_id);
         let result = session
             .services
             .agent_control
-            .prepare_typed_spawn(&config, spawn_source.clone(), Some(session.thread_id))
+            .prepare_typed_spawn(spawn_source.clone(), Some(session.thread_id))
             .await;
         observation.outcome = if result.is_ok() { "reserved" } else { "rejected" };
         result
@@ -449,7 +431,7 @@ async fn spawn_agent_with_coverage(
             turn.session_telemetry.counter(
                 "codex.multi_agent.typed_spawn_lifecycle",
                 1,
-                &[("outcome", "reserved"), ("role", typed_role_metric)],
+                &[("outcome", "reserved"), ("assignment_kind", kind_label)],
             );
             prepared
         }
@@ -459,7 +441,7 @@ async fn spawn_agent_with_coverage(
                 1,
                 &[
                     ("outcome", "reservation_rejected"),
-                    ("role", typed_role_metric),
+                    ("assignment_kind", kind_label),
                 ],
             );
             let capacity_refused = matches!(&error, CodexErr::AgentLimitReached { .. });
@@ -483,7 +465,7 @@ async fn spawn_agent_with_coverage(
     };
     let mut typed_reservation_metric = TypedSpawnReservationMetric::new(
         turn.session_telemetry.clone(),
-        typed_role_metric,
+        kind_label,
     );
     let consumed_typed_spawn;
     let mut admitted_launch_guard;
@@ -520,7 +502,7 @@ async fn spawn_agent_with_coverage(
             ))
         })?;
         let relevant_handles = args.assignment.relevant_handles.clone();
-        let mut draft = args.assignment.into_draft(root_session_id, typed_role);
+        let mut draft = args.assignment.into_draft(root_session_id, assignment_kind);
         draft.independent_verification = independent_verification;
         if cancellation_token.is_cancelled() {
             return Err(FunctionCallError::RespondToModel(
@@ -815,11 +797,10 @@ async fn spawn_agent_with_coverage(
         },
     )
     .await;
-    let role_tag = DEFAULT_ROLE_NAME;
     turn.session_telemetry.counter(
         "codex.multi_agent.spawn",
         /*inc*/ 1,
-        &[("role", role_tag), ("version", "v2")],
+        &[("assignment_kind", kind_label), ("version", "v2")],
     );
     let task_name = String::from(new_agent_path);
     let assignment_id = typed_task.0.assignment_id.to_string();
@@ -858,7 +839,7 @@ async fn spawn_agent_with_coverage(
 
 struct TypedSpawnReservationMetric {
     session_telemetry: SessionTelemetry,
-    role: &'static str,
+    kind_label: &'static str,
     retained: bool,
 }
 
@@ -895,10 +876,10 @@ impl Drop for SpawnReservationObservation<'_> {
 }
 
 impl TypedSpawnReservationMetric {
-    fn new(session_telemetry: SessionTelemetry, role: &'static str) -> Self {
+    fn new(session_telemetry: SessionTelemetry, kind_label: &'static str) -> Self {
         Self {
             session_telemetry,
-            role,
+            kind_label,
             retained: false,
         }
     }
@@ -908,7 +889,7 @@ impl TypedSpawnReservationMetric {
         self.session_telemetry.counter(
             "codex.multi_agent.typed_spawn_lifecycle",
             1,
-            &[("outcome", "retained"), ("role", self.role)],
+            &[("outcome", "retained"), ("assignment_kind", self.kind_label)],
         );
     }
 }
@@ -919,20 +900,9 @@ impl Drop for TypedSpawnReservationMetric {
             self.session_telemetry.counter(
                 "codex.multi_agent.typed_spawn_lifecycle",
                 1,
-                &[("outcome", "reservation_released"), ("role", self.role)],
+                &[("outcome", "reservation_released"), ("assignment_kind", self.kind_label)],
             );
         }
-    }
-}
-
-const fn agent_role_metric_label(role: AgentRole) -> &'static str {
-    match role {
-        AgentRole::Architect => "architect",
-        AgentRole::Explorer => "explorer",
-        AgentRole::Worker => "worker",
-        AgentRole::Reviewer => "reviewer",
-        AgentRole::Verifier => "verifier",
-        AgentRole::Integrator => "integrator",
     }
 }
 
@@ -1037,8 +1007,6 @@ struct SpawnAgentArgs {
     cwd: Option<String>,
     #[serde(default)]
     independent_verification: bool,
-    model: Option<String>,
-    reasoning_effort: Option<ReasoningEffort>,
     service_tier: Option<String>,
 }
 
@@ -1055,7 +1023,8 @@ impl SpawnAgentArgs {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TypedAssignmentArgs {
-    role: Option<AgentRole>,
+    #[serde(default)]
+    produces_architecture_contract: bool,
     objective: String,
     acceptance_criteria: Vec<AcceptanceCriterion>,
     read_scope: Vec<RepoScope>,
@@ -1079,12 +1048,26 @@ struct TypedAssignmentArgs {
 }
 
 impl TypedAssignmentArgs {
-    fn into_draft(self, root_session_id: String, role: AgentRole) -> AssignmentDraft {
+    fn kind(&self) -> AssignmentKind {
+        if self.produces_architecture_contract {
+            // The store rejects writes and relations for this deliverable.
+            return AssignmentKind::ArchitectureContract;
+        }
+        match self.relation.as_ref().map(|relation| relation.kind) {
+            Some(RelationKind::Review) => AssignmentKind::Review,
+            Some(RelationKind::Verification) => AssignmentKind::Verification,
+            Some(RelationKind::Integration) => AssignmentKind::Integration,
+            None if self.write_scope.is_empty() => AssignmentKind::ReadOnly,
+            None => AssignmentKind::ScopedWrite,
+        }
+    }
+
+    fn into_draft(self, root_session_id: String, assignment_kind: AssignmentKind) -> AssignmentDraft {
         AssignmentDraft {
             root_session_id,
             independent_verification: false,
-            role,
-            capability_profile: role.capability_profile(),
+            assignment_kind,
+            capability_profile: assignment_kind.capability_profile(),
             objective: self.objective,
             acceptance_criteria: self.acceptance_criteria,
             read_scope: self.read_scope,
@@ -1145,7 +1128,7 @@ async fn construct_and_attach_task_capsule(
         schema_version: 1,
         assignment_id: assignment.assignment_id,
         attempt_id: attempt.attempt_id,
-        role: assignment.role,
+        assignment_kind: assignment.assignment_kind,
         capability_profile: assignment.capability_profile,
         requirements: assignment.acceptance_criteria.clone(),
         objective: assignment.objective.clone(),
@@ -1368,7 +1351,7 @@ fn typed_receipt_arguments(assignment: &Assignment, attempt: &Attempt) -> String
         "declared_changes": [{"path": "<repository-relative path>", "summary": "<change>"}],
     });
     format!(
-        "\n\nBase agent_task/submit_receipt arguments for the contract admitted at spawn; call it with these directly, without printing its description first (replace each placeholder; a correction may add criterion IDs but never removes the original IDs; declared_changes is [] when nothing changed; add blockers, risks or next_action only when they exist; normally omit evidence_ref and validation_call_ids for auto-citation; explicitly cite criterion_results[].evidence_ref for historical execution or when automatic citation cannot identify the evidence; include architecture_contract only for a completed Architect receipt, where it is required):\n{arguments}"
+        "\n\nBase agent_task/submit_receipt arguments for the contract admitted at spawn; call it with these directly, without printing its description first (replace each placeholder; a correction may add criterion IDs but never removes the original IDs; declared_changes is [] when nothing changed; add blockers, risks or next_action only when they exist; normally omit evidence_ref and validation_call_ids for auto-citation; explicitly cite criterion_results[].evidence_ref for historical execution or when automatic citation cannot identify the evidence; include architecture_contract exactly when completing an assignment with assignment_kind=architecture_contract):\n{arguments}"
     )
 }
 
@@ -1385,7 +1368,7 @@ fn pre_effect_refusal(kind: &str, message: impl Into<String>) -> FunctionCallErr
     ))
 }
 
-/// A session, role or environment capability refusal raised before the first
+/// A session or environment capability refusal raised before the first
 /// spawn effect. Different arguments cannot make the spawn available.
 fn pre_effect_capability_refusal(message: impl Into<String>) -> FunctionCallError {
     FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::no_effects(
@@ -1394,33 +1377,13 @@ fn pre_effect_capability_refusal(message: impl Into<String>) -> FunctionCallErro
     ))
 }
 
-/// Child model, effort and service-tier resolution runs before the first spawn
-/// effect. A refusal of the setting the caller supplied is correctable input; a
-/// catalog, inherited-setting or child-model resolution failure still started
-/// nothing but is not an argument error.
-///
-/// The shared helpers in multi_agents_common.rs return untyped `RespondToModel`
-/// text, so the failed setting is identified by the fixed leading text of each
-/// refusal; those sites carry a comment pinning the text matched here.
-fn pre_effect_settings_refusal(error: FunctionCallError, args: &SpawnAgentArgs) -> FunctionCallError {
+/// Only the tier is caller-selectable. Inherited settings and preflight
+/// failures are not argument errors. Nothing has been admitted yet.
+fn pre_effect_settings_refusal(error: FunctionCallError) -> FunctionCallError {
     let FunctionCallError::RespondToModel(message) = error else {
         return error;
     };
-    let caller_supplied = if message.starts_with("Unknown model `") {
-        args.model.is_some()
-    } else if message.starts_with("Service tier `") {
-        args.service_tier.is_some()
-    } else if message.starts_with("could not resolve the child model catalog")
-        || message.starts_with("spawn_agent has no models in the effective provider catalog")
-        || message.starts_with("spawn_agent could not resolve the child model for service tier validation")
-    {
-        false
-    } else {
-        // The remaining model-settings refusal is reasoning-effort validation
-        // (codex_model_client::validate_request_effort_for_model).
-        args.reasoning_effort.is_some()
-    };
-    if caller_supplied {
+    if message.starts_with("Service tier `") {
         return pre_effect_refusal("spawn_agent_settings", message);
     }
     FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::no_effects(

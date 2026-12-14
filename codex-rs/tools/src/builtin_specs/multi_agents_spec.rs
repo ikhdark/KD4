@@ -8,12 +8,6 @@ use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-use crate::DEFAULT_READ_ONLY_AGENT_MODEL;
-use crate::DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT;
-use crate::DEFAULT_SPAWN_AGENT_MODEL;
-use crate::DEFAULT_SPAWN_AGENT_REASONING_EFFORT;
-
-
 const SPAWN_AGENT_SERVICE_TIER_OVERRIDE_DESCRIPTION: &str =
     "Optional worker service tier: omit for Standard on read-only workers or to inherit the root's live tier on writable workers when supported. `default` selects Standard; `priority` selects Fast. Set only when requested; an explicit override remains local to this worker.";
 // JSON Schema patterns use ECMAScript syntax; these are the Unicode White_Space
@@ -24,12 +18,6 @@ const TRIM_WHITESPACE: &str =
 pub struct SpawnAgentToolOptions {
     pub hide_agent_metadata: bool,
     pub usage_hint_text: Option<String>,
-}
-
-fn spawn_agent_default_guidance() -> String {
-    format!(
-        "All subagents are generic. Explicit `model` and `reasoning_effort` override their respective automatic defaults independently. Read-only assignments (empty `write_scope`) prefer `{DEFAULT_READ_ONLY_AGENT_MODEL}` with `{DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT}` reasoning. Other assignments prefer `{DEFAULT_SPAWN_AGENT_MODEL}` with `{DEFAULT_SPAWN_AGENT_REASONING_EFFORT}` reasoning. If the read-only model is unavailable, use the general default; if that model is also unavailable, use the effective model or provider fallback with supported reasoning effort. Optional `assignment.role` selects a typed contract, never a model or permission override."
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -726,20 +714,12 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
     BTreeMap::from([
         ("assignment".into(), typed_assignment_schema()),
         (
-            "model".into(),
-            JsonSchema::string(Some("Optional exact model name from the effective provider catalog. Omit to use the task's built-in default model, with a fallback if unavailable. This override is local to the new worker.".into())),
-        ),
-        (
-            "reasoning_effort".into(),
-            JsonSchema::string(Some("Optional reasoning effort supported by the selected model (for example `low`, `medium`, `high`, or `xhigh`). Omit to use the built-in preference for the selected model and task, with a supported fallback. Independent of the model override.".into())),
-        ),
-        (
             "cwd".into(),
             JsonSchema::string(Some("Optional absolute local repository directory for this child. Use it when the parent is projectless or targets another already-authorized repository. Assignment scopes remain repository-relative. Omit to inherit the selected environment's cwd. This does not add workspace roots or broaden inherited permissions.".into())),
         ),
         (
             "independent_verification".to_string(),
-            JsonSchema::boolean(Some("Marks the assignment as independent verification. Defaults to false for ordinary workers; reviewers and verifiers are always marked independent. This does not change the capsule, permissions, or acceptance.".into())),
+            JsonSchema::boolean(Some("Marks the assignment as independent verification. Defaults to false; review and verification relations are always independent. This does not change the capsule, permissions, or acceptance.".into())),
         ),
         (
             "service_tier".to_string(),
@@ -773,25 +753,24 @@ fn nonblank_text_schema() -> JsonSchema {
     }
 }
 
-fn assignment_role_constraints() -> Vec<JsonSchema> {
+fn assignment_scope_constraints() -> Vec<JsonSchema> {
     [
-        ("worker", true, None),
-        ("architect", false, None),
-        ("explorer", false, None),
-        ("reviewer", false, Some("review")),
-        ("verifier", false, Some("verification")),
-        ("integrator", true, Some("integration")),
+        (true, None),
+        (false, None),
+        (false, Some("review")),
+        (false, Some("verification")),
+        (true, Some("integration")),
     ]
     .into_iter()
-    .map(|(role, writable, relation_kind)| {
-        let mut properties = BTreeMap::from([
-            ("role".into(), JsonSchema::string_enum(vec![json!(role)], None)),
-            ("write_scope".into(), JsonSchema {
+    .map(|(writable, relation_kind)| {
+        let mut properties = BTreeMap::from([(
+            "write_scope".into(),
+            JsonSchema {
                 min_items: writable.then_some(1),
                 max_items: (!writable).then_some(0),
                 ..JsonSchema::default()
-            }),
-        ]);
+            },
+        )]);
         let mut required = Vec::new();
         if writable {
             // The owned source criterion must bind at least one declared entry.
@@ -800,10 +779,19 @@ fn assignment_role_constraints() -> Vec<JsonSchema> {
                 ..JsonSchema::default()
             });
         }
-        // Omission selects the worker. Only workers can reference an architecture contract.
-        if role != "worker" {
-            required.push("role".into());
+        if !writable || relation_kind.is_some() {
             properties.insert("architecture_contract_ref".into(), JsonSchema::null(None));
+        }
+        if writable || relation_kind.is_some() {
+            properties.insert("produces_architecture_contract".into(), JsonSchema {
+                enum_values: Some(vec![json!(false)]),
+                ..JsonSchema::boolean(None)
+            });
+        } else {
+            properties.insert("read_scope".into(), JsonSchema {
+                min_items: Some(1),
+                ..JsonSchema::default()
+            });
         }
         let relation = if let Some(kind) = relation_kind {
             required.push("relation".into());
@@ -892,19 +880,16 @@ fn typed_assignment_schema() -> JsonSchema {
         ("contract_sha256".into(), JsonSchema::string(None)),
     ]), Some(vec!["architect_assignment_id".into(), "architect_attempt_id".into(), "contract_version".into(), "contract_sha256".into()]), Some(false.into()));
     JsonSchema {
-        one_of: Some(assignment_role_constraints()),
-        description: Some("Required typed contract for every spawn. Declare the outcome, read and write scopes, nonempty assignment-specific criteria with evidence policies, required evidence, and stop condition. Writable roles must declare owned source inspection and can specify typed path/create/delete/move prohibitions. Writable launch requires a valid bounded source manifest; the observed delta is checked at handoff. Read-only manifests cover supplied handles only and may be incomplete. Opaque commands, external IO and nested delegation cannot enforce this footprint. Workers can run permitted builds, benchmarks and verification within their assignment; collect other results with report_only criteria. Native input-bound validation criteria are additive to owned source inspection. Root owns integration and acceptance. Historical evidence is never promoted to current correctness.".into()),
+        one_of: Some(assignment_scope_constraints()),
+        description: Some("Required typed contract for every spawn. Declare the outcome, read and write scopes, nonempty assignment-specific criteria with evidence policies, required evidence, and stop condition. Writable assignments must declare owned source inspection and can specify typed path/create/delete/move prohibitions. Writable launch requires a valid bounded source manifest; the observed delta is checked at handoff. Read-only manifests cover supplied handles only and may be incomplete. Opaque commands and external IO cannot enforce this footprint. Only the root can delegate. Workers can run permitted builds, benchmarks and verification within their assignment; collect other results with report_only criteria. Native input-bound validation criteria are additive to owned source inspection. Root owns integration and acceptance. Historical evidence is never promoted to current correctness.".into()),
         ..JsonSchema::object(BTreeMap::from([
-            ("role".into(), JsonSchema::string_enum(
-                vec![json!("worker"), json!("explorer"), json!("architect"), json!("reviewer"), json!("verifier"), json!("integrator")],
-                Some("Default worker. Architect, explorer, reviewer and verifier require empty write_scope. Worker and integrator require nonempty write_scope. Does not replace runtime configuration or expand permissions.".into())
-            )),
+            ("produces_architecture_contract".into(), JsonSchema::boolean(Some("True only when the required deliverable is a sealed ArchitectureContractV1 for a dependent write. Requires empty write_scope and no relation. Otherwise omit.".into()))),
             ("relation".into(), JsonSchema {
-                description: Some("Required for reviewer (review) and verifier (verification) with exactly one same-root target whose current receipt is sealed, even if not accepted; integrator (integration) requires one or more distinct accepted targets. Every target must be a declared dependency. Omit for other roles.".into()),
+                description: Some("For read-only review or verification, name exactly one same-root target whose current receipt is sealed, even if not accepted. For writable integration, name one or more distinct accepted targets. Every target must be a declared dependency. Otherwise omit.".into()),
                 ..relation
             }),
             ("architecture_contract_ref".into(), JsonSchema {
-                description: Some("Worker only. Exact sealed contract reference from a declared architect dependency. The worker assignment must match the normalized contract.".into()),
+                description: Some("For a scoped write depending on a sealed architecture contract, supply the exact reference and match the normalized contract. Not for integration.".into()),
                 ..architecture_contract_ref
             }),
             ("objective".into(), nonblank_text_schema()),
@@ -916,7 +901,7 @@ fn typed_assignment_schema() -> JsonSchema {
                 description: Some("Primary inputs and overlap identity for this assignment. Not a read restriction: the worker may read and search any other relevant, permitted file; only write_scope and prohibitions limit changes.".into()),
                 ..scopes.clone()
             }),
-            ("write_scope".into(), JsonSchema { description: Some("Required array. Empty for read-only roles; worker and integrator require explicit nonempty write scope. Role-specific authorization is enforced at admission.".into()), ..scopes }),
+            ("write_scope".into(), JsonSchema { description: Some("Required array. Empty means read-only. Declare the entire authorized write scope for edits, including integration. Scope, deliverable and relation determine the contract; they cannot expand permissions.".into()), ..scopes }),
             ("stop_condition".into(), nonblank_text_schema()),
             ("required_evidence".into(), JsonSchema::array(JsonSchema::one_of(vec![inspection, validation_command], None), Some("Writable assignments must include owned source inspection. Each entry must bind an exact source_inspection or current validation_execution criterion; report_only does not bind entries.".into()))),
             ("prohibited_changes".into(), JsonSchema::array(JsonSchema::one_of(vec![paths, operations], None), Some("Typed prohibitions only, e.g. [{\"kind\":\"delete\"},{\"kind\":\"move\"}]; omit or use [] when no extra prohibition is needed. Free-text strings are not valid write contracts.".into()))),
@@ -941,29 +926,25 @@ fn typed_assignment_schema() -> JsonSchema {
 
 
 // Keep tool/assignment mechanics here; audit policy belongs to the base instructions,
-// and role guidance belongs to runtime-config/src/config/mod.rs.
+// and assignment guidance belongs to runtime-config/src/config/agent_execution_guidance.rs.
 fn spawn_agent_tool_description_v2(
     usage_hint_text: Option<String>,
 ) -> String {
-    let default_model_guidance = spawn_agent_default_guidance();
-
-    let tool_description = format!(
-        r#"
+    let tool_description = r#"
         Root only: agent_control/spawn with task_name "task_3" creates `/root/task_3`. The root can use either name; peers use the full path.
 Registered leaf names take precedence over compact UUIDs; use a hyphenated UUID to select a concrete thread unambiguously.
 Every new worker receives a durable task binding and a typed task capsule as its sole structured bootstrap. No parent conversation or conversation-derived capability selection is inherited. Include relevant facts and restrictions in the assignment, bind evidence in the criteria, and use `relevant_handles` for scoped file or symbol references.
-Complete accepted worker call; replace the values and add optional fields only when needed: {{"operation":"spawn","arguments":{{"task_name":"fix_parser","assignment":{{"role":"worker","objective":"<outcome>","read_scope":[{{"path":"src/parser.rs","recursive":false}}],"write_scope":[{{"path":"src/parser.rs","recursive":false}}],"acceptance_criteria":[{{"id":"edit","text":"<observable result>","evidence_policy":{{"kind":"source_inspection","required_evidence":"inspect:src/parser.rs"}}}}],"required_evidence":["inspect:src/parser.rs"],"stop_condition":"<when to stop>"}}}}}}
-Complete accepted read-only call: {{"operation":"spawn","arguments":{{"task_name":"inspect_parser","assignment":{{"role":"explorer","objective":"Identify which parser path consumes the input","read_scope":[{{"path":"src/parser.rs","recursive":false}}],"write_scope":[],"acceptance_criteria":[{{"id":"path","text":"Report the consumer and its source location","evidence_policy":{{"kind":"report_only"}}}}],"required_evidence":[],"stop_condition":"Stop when the caller-to-consumer path is identified"}}}}}}
-{default_model_guidance}
-Only call this tool for a concrete, bounded subtask that can run independently alongside useful local work; otherwise continue locally.
+Complete accepted worker call; replace the values and add optional fields only when needed: {"operation":"spawn","arguments":{"task_name":"fix_parser","assignment":{"objective":"<outcome>","read_scope":[{"path":"src/parser.rs","recursive":false}],"write_scope":[{"path":"src/parser.rs","recursive":false}],"acceptance_criteria":[{"id":"edit","text":"<observable result>","evidence_policy":{"kind":"source_inspection","required_evidence":"inspect:src/parser.rs"}}],"required_evidence":["inspect:src/parser.rs"],"stop_condition":"<when to stop>"}}}
+Complete accepted read-only call: {"operation":"spawn","arguments":{"task_name":"inspect_parser","assignment":{"objective":"Identify which parser path consumes the input","read_scope":[{"path":"src/parser.rs","recursive":false}],"write_scope":[],"acceptance_criteria":[{"id":"path","text":"Report the consumer and its source location","evidence_policy":{"kind":"report_only"}}],"required_evidence":[],"stop_condition":"Stop when the caller-to-consumer path is identified"}}}
+Workers default to `gpt-6.3-astra` with `medium` reasoning effort, falling back to the admitting turn's settings if unavailable. Do not specify a role, model or effort.
+Delegate only a concrete, independently owned outcome under the delegation policy. Task complexity is not a qualification.
 Apply the base instructions for audit/review scope, verification, validation, and completion, and applicable assignment restrictions.
 Fit assignments to actual worker context, reserving reasoning/evidence/reporting space; partition by cohesive subsystems and execution paths, not just file size.
-Every task requires a typed `assignment`. Include the task type, scope, exclusions, detection criteria, user restrictions, evidence, and stop condition in the contract. For a general read-only task, use `role: "explorer"` and `write_scope: []`; use criterion-specific evidence policies, including `report_only` for narrative findings. Writable work requires explicit write scopes and owned source-inspection evidence policies. Never infer write authority from natural-language instructions. Assign permitted worker-run builds, benchmarks and verification as additional `report_only` criteria when not covered by native input-bound evidence; ask for raw evidence and exact inputs. Native source acquisition is not semantic acceptance; root owns integration and acceptance.
+Every task requires a typed `assignment`. Include the task type, scope, exclusions, detection criteria, user restrictions, evidence, and stop condition in the contract. For a general read-only task, use a nonempty `read_scope` and `write_scope: []`; use criterion-specific evidence policies, including `report_only` for narrative findings. Writable work requires explicit write scopes and owned source-inspection evidence policies. Never infer write authority from natural-language instructions. Assign permitted worker-run builds, benchmarks and verification as additional `report_only` criteria when not covered by native input-bound evidence; ask for raw evidence and exact inputs. Native source acquisition is not semantic acceptance; root owns integration and acceptance.
 Launch authorized independent assignments in the same batch, not a serial spawn loop. Use direct agent_control calls, never Code Mode; retain every success and failure; failed siblings do not justify respawning successes.
 Sequence only real dependencies or shared-resource conflicts. Integrate completions with the next substantive step/final, not an acknowledgment-only model round.
-It can message its children and peers, but cannot message ancestors. Its final answer and terminal outcome are delivered to its parent automatically when it finishes.
-Supply `task_name` and a valid typed `assignment`; invalid contracts are rejected before execution. Workers can run commands and manage their own processes under inherited permissions, approval and validation policy. Commands are not OS-confined to assignment scopes. Read-only roles must remain read-only. Writable workers use the scope-checked patch owner, submit native assignment-specific evidence and an exact scoped change declaration; root independently reviews acceptance. The returned assignment_id and attempt_id identify the initial attempt; overlap warnings are advisory, never redundancy or completion proof."#
-    );
+Workers may message peers but cannot spawn children or message ancestors. Each worker’s final answer and terminal outcome are delivered automatically to the root.
+Supply `task_name` and a valid typed `assignment`; invalid contracts are rejected before execution. Workers can run commands and manage their own processes under inherited permissions, approval and validation policy. Commands are not OS-confined to assignment scopes. Read-only assignments must remain read-only. Writable workers use the scope-checked patch owner, submit native assignment-specific evidence and an exact scoped change declaration; root independently reviews acceptance. The returned assignment_id and attempt_id identify the initial attempt; overlap warnings are advisory, never redundancy or completion proof."#;
 
     if let Some(usage_hint_text) = usage_hint_text {
         return format!(
@@ -972,7 +953,7 @@ Supply `task_name` and a valid typed `assignment`; invalid contracts are rejecte
 {usage_hint_text}"#
         );
     }
-    tool_description
+    tool_description.to_owned()
 }
 
 

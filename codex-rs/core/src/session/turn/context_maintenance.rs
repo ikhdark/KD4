@@ -136,6 +136,9 @@ pub(super) async fn run_pending_input_pre_sampling_compact(
             turn_id = %turn_context.sub_id,
             thread_id = %sess.thread_id,
             maintenance_event = "pending_low_yield_compaction_deferred",
+            branch = "deferred",
+            soft_basis = ?turn_context.config.model_auto_compact_token_limit_scope,
+            completed_tool_history_projection = turn_context.config.completed_tool_history_projection,
             projected_tokens = projected_prompt_pressure.total_tokens,
             tail_tokens,
             "pending-turn maintenance observation"
@@ -1301,6 +1304,9 @@ pub(super) fn run_auto_compact<'a>(
             serde_json::json!({
                 "turn_id": turn_context.sub_id,
                 "relief": relief,
+                "branch": if relief == "retirement" { "routine_retirement" } else { "inline_remote" },
+                "soft_basis": turn_context.config.model_auto_compact_token_limit_scope,
+                "completed_tool_history_projection": turn_context.config.completed_tool_history_projection,
                 "reason": reason,
                 "phase": phase,
                 "elapsed_ms": u64::try_from(relief_started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -1366,6 +1372,15 @@ pub(super) fn run_auto_compact<'a>(
                 turn_context.as_ref(),
             )
             .await;
+            tracing::info!(target: "codex_core::compact",
+                turn_id = %turn_context.sub_id,
+                branch = "inline_remote",
+                fit_after_save = !token_status.token_limit_reached,
+                physical_limit_reached = token_status.full_context_window_limit_reached,
+                soft_basis = ?turn_context.config.model_auto_compact_token_limit_scope,
+                completed_tool_history_projection = turn_context.config.completed_tool_history_projection,
+                "checked context fit after checkpoint"
+            );
             if token_status.token_limit_reached {
                 return Err(CodexErr::Fatal(
                     "The remote checkpoint was saved, but continuation would exceed the configured token limit. Stopped to avoid repeated compaction; reduce context or start a new task.".to_string(),

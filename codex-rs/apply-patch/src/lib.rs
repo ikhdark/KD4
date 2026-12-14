@@ -1435,6 +1435,7 @@ pub(crate) struct PreflightConflicts {
     // Index the first occurrence, not a second copy of every rendered message.
     first_by_fingerprint: HashMap<u64, usize>,
     report: ConflictReport,
+    stale_locations: counted_replace::StaleLocations,
 }
 
 impl PreflightConflicts {
@@ -1714,6 +1715,18 @@ async fn preflight_hunks_interruptible(
                                         failures.push(error, true);
                                     }
                                 }
+                                // Do not label an in-memory predecessor as an observed file.
+                                // Spend only remaining diagnostic work after all normal checks.
+                                if previous_update.is_none() && let Some(hash) = source.hash.get() {
+                                    counted_replace::stale_sites(
+                                        &original_contents,
+                                        hash,
+                                        ordinal + 1,
+                                        chunks,
+                                        &mut source.counted_work.borrow_mut(),
+                                        &mut failures.stale_locations,
+                                    )?;
+                                }
                                 prepared.push(None);
                             }
                         }
@@ -1770,7 +1783,7 @@ async fn preflight_hunks_interruptible(
 
 fn finish_preflight(mut failures: PreflightConflicts) -> Result<(), ApplyPatchError> {
     let rejected = failures.rejected;
-    let error = match failures.errors.len() {
+    let mut error = match failures.errors.len() {
         0 => return Ok(()),
         1 => match failures.errors.remove(0) {
             ApplyPatchError::ComputeReplacements(message) if message.len() > MAX_CONFLICT_BYTES => {
@@ -1809,6 +1822,13 @@ fn finish_preflight(mut failures: PreflightConflicts) -> Result<(), ApplyPatchEr
             }
         }
     };
+    match &mut error {
+        ApplyPatchError::RevisionGuardMismatch(report)
+        | ApplyPatchError::MultiplePatchConflicts { report, revision_guard_mismatch: true, .. } => {
+            failures.stale_locations.append_to(report);
+        }
+        _ => {}
+    }
     if rejected.is_empty() {
         Err(error)
     } else {

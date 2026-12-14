@@ -1,8 +1,6 @@
 use crate::agent::AgentStatus;
 use crate::agent::registry::AgentMetadata;
 use crate::agent::registry::AgentRegistry;
-use crate::agent::role::DEFAULT_ROLE_NAME;
-use crate::agent::role::resolve_role_config;
 use crate::agent::status::cold_agent_status_from_task;
 use crate::agent::task_coordinator::ActiveTypedFollowup;
 use crate::agent::task_coordinator::AgentTaskCoordinator;
@@ -1816,15 +1814,12 @@ impl AgentControl {
         Ok((agents, task_snapshots))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prepare_thread_spawn(
         &self,
         reservation: &mut crate::agent::registry::SpawnReservation,
-        config: &Config,
         parent_thread_id: ThreadId,
         depth: i32,
         agent_path: Option<AgentPath>,
-        agent_role: Option<String>,
         preferred_agent_nickname: Option<String>,
     ) -> CodexResult<(SessionSource, AgentMetadata)> {
         if depth == 1 {
@@ -1837,7 +1832,7 @@ impl AgentControl {
         let candidate_names = if preferred_agent_nickname.is_some() {
             Vec::new()
         } else {
-            spawn::agent_nickname_candidates(config, agent_role.as_deref())
+            spawn::default_agent_nickname_list()
         };
         let agent_nickname = Some(reservation.reserve_agent_nickname_with_preference(
             &candidate_names,
@@ -1848,13 +1843,13 @@ impl AgentControl {
             depth,
             agent_path: agent_path.clone(),
             agent_nickname: agent_nickname.clone(),
-            agent_role: agent_role.clone(),
+            agent_role: None,
         });
         let agent_metadata = AgentMetadata {
             agent_id: None,
             agent_path,
             agent_nickname,
-            agent_role,
+            agent_role: None,
             last_task_message: None,
         };
         Ok((session_source, agent_metadata))
