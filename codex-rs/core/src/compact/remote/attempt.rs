@@ -16,7 +16,7 @@ use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn::build_projected_prompt;
 use crate::session::turn::built_tools;
-use crate::session::turn::prepare_sampling_prompt_with_workspace_identity;
+use crate::session::turn::prepare_sampling_prompt_for_client;
 use crate::session::turn::prompt_token_estimates;
 use crate::session::turn::validation_mode_base_instructions;
 use codex_analytics::SkillInvocation;
@@ -91,12 +91,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
     };
     let (mut prompt, estimated_deleted_tokens) = {
         let project = |history| {
-            let prepared = prepare_sampling_prompt_with_workspace_identity(
-                history,
-                turn_context,
-                None,
-                sess.services.git_workspace.as_ref(),
-            );
+            let prepared = prepare_sampling_prompt_for_client(history, turn_context);
             build_prompt(&prepared)
         };
         let mut prompt = project(history.clone());

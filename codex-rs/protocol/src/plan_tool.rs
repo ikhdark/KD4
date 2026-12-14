@@ -64,9 +64,6 @@ impl<'de> Deserialize<'de> for UpdatePlanArgs {
             #[serde(default)]
             explanation: Option<String>,
             plan: Vec<PlanItemArg>,
-            // Discard the removed field when replaying old session checklists.
-            #[serde(default, rename = "investigation")]
-            _removed: serde::de::IgnoredAny,
         }
 
         let raw = RawUpdatePlanArgs::deserialize(deserializer)?;

@@ -56,12 +56,9 @@ const PHASE_TAG: &str = "phase";
 
 pub(crate) const fn assignment_kind_label(kind: AssignmentKind) -> &'static str {
     match kind {
-        AssignmentKind::ArchitectureContract => "architecture_contract",
         AssignmentKind::ReadOnly => "read_only",
         AssignmentKind::ScopedWrite => "scoped_write",
         AssignmentKind::Review => "review",
-        AssignmentKind::Verification => "verification",
-        AssignmentKind::Integration => "integration",
     }
 }
 
@@ -69,9 +66,7 @@ pub(crate) const fn assignment_kind_label(kind: AssignmentKind) -> &'static str 
 pub(crate) enum CapabilityLabel {
     ReadSearch,
     ReadSearchDiff,
-    ReadSearchShell,
     ScopedWrite,
-    CrossOwnerWrite,
 }
 
 impl CapabilityLabel {
@@ -79,9 +74,7 @@ impl CapabilityLabel {
         match self {
             Self::ReadSearch => "read_search",
             Self::ReadSearchDiff => "read_search_diff",
-            Self::ReadSearchShell => "read_search_shell",
             Self::ScopedWrite => "scoped_write",
-            Self::CrossOwnerWrite => "cross_owner_write",
         }
     }
 }
@@ -91,9 +84,7 @@ impl From<CapabilityProfile> for CapabilityLabel {
         match capability {
             CapabilityProfile::ReadSearch => Self::ReadSearch,
             CapabilityProfile::ReadSearchDiff => Self::ReadSearchDiff,
-            CapabilityProfile::ReadSearchShell => Self::ReadSearchShell,
             CapabilityProfile::ScopedSourceWrite => Self::ScopedWrite,
-            CapabilityProfile::IntegratorSourceWrite => Self::CrossOwnerWrite,
         }
     }
 }

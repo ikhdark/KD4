@@ -130,7 +130,6 @@ pub fn rollout_item_affects_thread_metadata(item: &RolloutItem) -> bool {
         RolloutItem::SessionMeta(_) | RolloutItem::TurnContext(_) => true,
         RolloutItem::EventMsg(
             EventMsg::TokenCount(_)
-            | EventMsg::ThreadGoalUpdated(_)
             | EventMsg::ThreadSettingsApplied(_)
             | EventMsg::TurnStarted(_),
         ) => true,
@@ -221,12 +220,6 @@ fn apply_event_msg(metadata: &mut ThreadMetadata, event: &EventMsg) {
                     || metadata.title.is_empty())
             {
                 apply_user_message(metadata, user);
-            }
-        }
-        EventMsg::ThreadGoalUpdated(event) => {
-            let objective = event.goal.objective.trim();
-            if !objective.is_empty() {
-                set_preview_if_empty(metadata, Some(objective.to_string()));
             }
         }
         EventMsg::TurnStarted(event) => {

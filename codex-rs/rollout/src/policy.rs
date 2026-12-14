@@ -79,7 +79,6 @@ pub fn should_persist_event_msg(ev: &EventMsg) -> bool {
         ),
         EventMsg::TokenCount(_)
         | EventMsg::PlanUpdate(_)
-        | EventMsg::ThreadGoalUpdated(_)
         | EventMsg::ThreadRolledBack(_)
         | EventMsg::TurnAborted(_)
         | EventMsg::TurnStarted(_)

@@ -992,7 +992,6 @@ impl Handler {
                     "reason": event.reason,
                     "summary": event.summary,
                     "created_at": event.created_at,
-                    "epoch": task.workspace_status.epoch,
                     "gates": task.gates,
                     "receipt": durable_receipt_pointer(
                         event.assignment_id.to_string(),
@@ -2221,7 +2220,6 @@ struct AuthoritativeWaitState {
     assignment_id: String,
     attempt_id: String,
     state: AttemptState,
-    epoch: u64,
     next_required_action: Option<String>,
     receipt_available: bool,
     has_pending_gates: bool,
@@ -2252,7 +2250,6 @@ fn authoritative_wait_state(task: &AgentTask, task_revision: String) -> Authorit
         assignment_id: task.assignment.assignment_id.to_string(),
         attempt_id: task.current_attempt.attempt_id.to_string(),
         state: task.current_attempt.state,
-        epoch: task.workspace_status.epoch,
         next_required_action: task.workspace_status.next_required_action.clone(),
         receipt_available: task.receipt.is_some(),
         has_pending_gates: has_pending_required_gates(task),
@@ -2311,7 +2308,6 @@ fn authoritative_wait_signal(
                     json!({
                         "assignment_id": state.assignment_id,
                         "attempt_id": state.attempt_id,
-                        "epoch": state.epoch,
                         "receipt_available": state.receipt_available,
                     })
                 })

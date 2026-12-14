@@ -1252,13 +1252,6 @@ class TmpdirFileSystemSpecialPath(BaseModel):
     kind: Literal["tmpdir"]
 
 
-class SlashTmpFileSystemSpecialPath(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    kind: Literal["slash_tmp"]
-
-
 class FileSystemSpecialPath1(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -1274,7 +1267,6 @@ class FileSystemSpecialPath(
         | MinimalFileSystemSpecialPath
         | KindFileSystemSpecialPath
         | TmpdirFileSystemSpecialPath
-        | SlashTmpFileSystemSpecialPath
         | FileSystemSpecialPath1
     ]
 ):
@@ -1283,7 +1275,6 @@ class FileSystemSpecialPath(
         | MinimalFileSystemSpecialPath
         | KindFileSystemSpecialPath
         | TmpdirFileSystemSpecialPath
-        | SlashTmpFileSystemSpecialPath
         | FileSystemSpecialPath1
     )
 
@@ -4063,7 +4054,6 @@ class SubAgentActivityKind(Enum):
 class SubAgentSourceValue(Enum):
     review = "review"
     compact = "compact"
-    memory_consolidation = "memory_consolidation"
 
 
 class OtherSubAgentSource(BaseModel):

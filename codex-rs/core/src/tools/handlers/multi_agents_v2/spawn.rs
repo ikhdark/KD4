@@ -7,9 +7,7 @@ use crate::context::TaskCapsuleFragment;
 use crate::tools::handlers::multi_agents_spec::SpawnAgentToolOptions;
 use crate::tools::handlers::multi_agents_spec::create_spawn_agent_tool_v2;
 use codex_agent_task_store::AcceptanceCriterion;
-use codex_agent_task_store::AdmissionRejectionReason;
 use codex_agent_task_store::AgentTaskBindingDraft;
-use codex_agent_task_store::ArchitectureContractRef;
 use codex_agent_task_store::Assignment;
 use codex_agent_task_store::AssignmentDraft;
 use codex_agent_task_store::AssignmentId;
@@ -273,8 +271,7 @@ async fn spawn_agent_with_coverage(
     // The operation follows from the deliverable, scope and relation. Both
     // admission stages validate the same derived contract against the store.
     let assignment_kind = args.assignment.kind();
-    let independent_verification = args.independent_verification
-        || matches!(assignment_kind, AssignmentKind::Review | AssignmentKind::Verification);
+    let independent_review = args.independent_review || assignment_kind == AssignmentKind::Review;
     let session_source = turn.session_source.clone();
     let child_depth = next_thread_spawn_depth(&session_source);
     let mut config = build_agent_spawn_config_for_step(&step_context)?;
@@ -335,7 +332,7 @@ async fn spawn_agent_with_coverage(
         let cwd = admission_cwd.to_path_buf();
         let draft = args.assignment
             .clone()
-            .into_draft(session.thread_id.to_string(), assignment_kind);
+            .into_draft(session.thread_id.to_string(), assignment_kind, independent_review);
         let stop = cancellation_token.clone();
         let refusal = await_spawn_read_only(&session, &cancellation_token, move || {
             let repo_root = get_git_repo_root(&cwd).unwrap_or(cwd);
@@ -357,7 +354,7 @@ async fn spawn_agent_with_coverage(
         if let Some(error) = refusal {
             // Keep the admission rejection count the staged path recorded for
             // this refusal; no reservation was attempted, so no lifecycle count.
-            emit_admission_rejection_metric(&turn.session_telemetry, &error);
+            emit_admission_rejection_metric(&turn.session_telemetry);
             let kind = if matches!(error, StoreError::InvalidScope(_)) {
                 "spawn_agent_scope"
             } else {
@@ -502,8 +499,7 @@ async fn spawn_agent_with_coverage(
             ))
         })?;
         let relevant_handles = args.assignment.relevant_handles.clone();
-        let mut draft = args.assignment.into_draft(root_session_id, assignment_kind);
-        draft.independent_verification = independent_verification;
+        let draft = args.assignment.into_draft(root_session_id, assignment_kind, independent_review);
         if cancellation_token.is_cancelled() {
             return Err(FunctionCallError::RespondToModel(
                 "spawn_agent cancelled".to_string(),
@@ -534,7 +530,7 @@ async fn spawn_agent_with_coverage(
         {
             Ok(task) => task,
             Err(error) => {
-                emit_admission_rejection_metric(&turn.session_telemetry, &error);
+                emit_admission_rejection_metric(&turn.session_telemetry);
                 if matches!(&error, StoreError::DependencyBlocked { .. }) {
                     let mut failure = codex_protocol::tool_failure::ToolFailure::new(
                         codex_protocol::tool_failure::ToolFailureCode::Failed,
@@ -638,14 +634,21 @@ async fn spawn_agent_with_coverage(
     if !instructions.is_empty() {
         instructions.push_str("\n\n");
     }
+    let assignment = &typed_task.0;
     instructions.push_str(TYPED_RECEIPT_LIFECYCLE);
-    instructions.push_str(&typed_receipt_arguments(&typed_task.0, &typed_task.1));
-    if !typed_task.0.write_scope.is_empty() {
+    instructions.push_str(typed_assignment_guidance(assignment));
+    if assignment.write_scope.is_empty() {
+        instructions.push_str(TYPED_READ_ONLY);
+    } else {
         instructions.push_str(TYPED_WRITABLE_VALIDATION);
     }
-    if !typed_task.0.dependencies.is_empty() {
+    if assignment.relation.is_some() {
+        instructions.push_str(TYPED_RELATION_HANDOFF);
+    }
+    if !assignment.dependencies.is_empty() {
         instructions.push_str(TYPED_DEPENDENCY_RECEIPTS);
     }
+    instructions.push_str(&typed_receipt_arguments(assignment, &typed_task.1));
     let options = SpawnAgentOptions {
         parent_turn_id: Some(turn.sub_id.clone()),
         captured_environments: Some(step_context.environments.clone()),
@@ -920,36 +923,12 @@ fn emit_admission_overlap_metrics(
     }
 }
 
-fn emit_admission_rejection_metric(session_telemetry: &SessionTelemetry, error: &StoreError) {
-    let (reason, overlap_kind, overlap_count) = match error {
-        StoreError::AdmissionRejected { reason, .. } => match reason {
-            AdmissionRejectionReason::DuplicateExplorerInvestigation => (
-                "duplicate_explorer_investigation",
-                Some("duplicated_primary_investigation"),
-                1,
-            ),
-            // Counted as duplicated discovery too: the work was avoided because a
-            // finished result over identical read-scope bytes already answers it.
-            AdmissionRejectionReason::ReusableSealedInvestigation => (
-                "reusable_sealed_investigation",
-                Some("reusable_sealed_investigation"),
-                1,
-            ),
-        },
-        _ => ("other", None, 0),
-    };
+fn emit_admission_rejection_metric(session_telemetry: &SessionTelemetry) {
     session_telemetry.counter(
         "codex.multi_agent.admission",
         1,
-        &[("outcome", "rejected"), ("reason", reason)],
+        &[("outcome", "rejected"), ("reason", "other")],
     );
-    if let Some(kind) = overlap_kind {
-        session_telemetry.counter(
-            "codex.multi_agent.admission_overlap",
-            overlap_count,
-            &[("kind", kind), ("outcome", "rejected")],
-        );
-    }
 }
 
 
@@ -1006,7 +985,7 @@ struct SpawnAgentArgs {
     task_name: String,
     cwd: Option<String>,
     #[serde(default)]
-    independent_verification: bool,
+    independent_review: bool,
     service_tier: Option<String>,
 }
 
@@ -1014,6 +993,12 @@ impl SpawnAgentArgs {
     fn validate_generic(&self) -> Result<(), FunctionCallError> {
         if self.cwd.as_deref().is_some_and(|cwd| !Path::new(cwd).is_absolute()) {
             return Err(pre_effect_refusal("spawn_agent_cwd", "agent_control/spawn: cwd must be an absolute local directory; assignment scopes remain repository-relative"));
+        }
+        if self.independent_review && !self.assignment.write_scope.is_empty() {
+            return Err(pre_effect_refusal(
+                "spawn_agent_assignment",
+                "agent_control/spawn: independent review requires an empty write_scope",
+            ));
         }
         Ok(())
     }
@@ -1023,8 +1008,6 @@ impl SpawnAgentArgs {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TypedAssignmentArgs {
-    #[serde(default)]
-    produces_architecture_contract: bool,
     objective: String,
     acceptance_criteria: Vec<AcceptanceCriterion>,
     read_scope: Vec<RepoScope>,
@@ -1043,29 +1026,26 @@ struct TypedAssignmentArgs {
     #[serde(default)]
     relevant_handles: Vec<RelevantHandle>,
     relation: Option<AssignmentRelation>,
-    #[serde(default)]
-    architecture_contract_ref: Option<ArchitectureContractRef>,
 }
 
 impl TypedAssignmentArgs {
     fn kind(&self) -> AssignmentKind {
-        if self.produces_architecture_contract {
-            // The store rejects writes and relations for this deliverable.
-            return AssignmentKind::ArchitectureContract;
-        }
         match self.relation.as_ref().map(|relation| relation.kind) {
             Some(RelationKind::Review) => AssignmentKind::Review,
-            Some(RelationKind::Verification) => AssignmentKind::Verification,
-            Some(RelationKind::Integration) => AssignmentKind::Integration,
             None if self.write_scope.is_empty() => AssignmentKind::ReadOnly,
             None => AssignmentKind::ScopedWrite,
         }
     }
 
-    fn into_draft(self, root_session_id: String, assignment_kind: AssignmentKind) -> AssignmentDraft {
+    fn into_draft(
+        self,
+        root_session_id: String,
+        assignment_kind: AssignmentKind,
+        independent_review: bool,
+    ) -> AssignmentDraft {
         AssignmentDraft {
             root_session_id,
-            independent_verification: false,
+            independent_review,
             assignment_kind,
             capability_profile: assignment_kind.capability_profile(),
             objective: self.objective,
@@ -1079,7 +1059,6 @@ impl TypedAssignmentArgs {
             prohibited_changes: self.prohibited_changes,
             contract_claims: self.contract_claims,
             relation: self.relation,
-            architecture_contract_ref: self.architecture_contract_ref,
         }
     }
 }
@@ -1139,7 +1118,6 @@ async fn construct_and_attach_task_capsule(
         risk_hints: assignment.risk_hints.clone(),
         contract_claims: assignment.contract_claims.clone(),
         relation: assignment.relation.clone(),
-        architecture_contract_ref: assignment.architecture_contract_ref.clone(),
         integration_plan: assignment.integration_plan,
         relevant_handles: normalized_handles,
         workspace_epoch: assignment.start_epoch,
@@ -1325,9 +1303,27 @@ async fn normalize_relevant_handles(
     Ok(normalized_handles)
 }
 
-const TYPED_RECEIPT_LIFECYCLE: &str = "This is an explicit typed assignment. Before acting on a follow-up, use agent_task/get with your own assignment_id to recover the current attempt and effective contract; the immutable bootstrap may describe an earlier attempt. Otherwise use agent_task/get only when effective contract details are missing or you need to disambiguate recorded evidence. The receipt automatically cites unambiguous eligible recorded evidence for passing criteria. Before your final response, call agent_task/submit_receipt with the actual outcome and available evidence; report missing validation honestly. A final response alone does not seal this typed assignment. Your read_scope names primary inputs and overlap identity, not a read restriction: read and search any other relevant, permitted file; write_scope and prohibited_changes limit changes.";
-const TYPED_DEPENDENCY_RECEIPTS: &str = "\n\nUse dependency_receipt_pins to fetch the admitted prerequisite receipts by assignment_id and attempt_id. If the pins are absent or you are resuming, use agent_task/get with your own assignment_id and read task.dependency_admissions (for compact results, use dependency_provenance.recovery_json_pointer with canonical_recovery.artifact_id via read_tool_output); do not substitute a prerequisite's latest attempt. These pins are historical, not current authorization.";
-const TYPED_WRITABLE_VALIDATION: &str = "\n\nUse permitted native tools to verify your work. Run permitted checks assigned by the contract, including explicitly assigned builds or benchmarks, or one direct check of your changed files. The parent coordinates shared runs and owns remaining verification; report exact inputs and gaps. Do not search for fixtures, retained evidence, prior results or workloads the contract does not name; report that verification as not run. For report_only criteria, put the actual outcome, input identity and raw result or locator in criterion_results.evidence. Report failures and unperformed work honestly. Reports do not replace native source evidence or root acceptance.";
+// Select from the admitted contract, never the task name or objective text.
+// Independent review can also cover root-owned work without a sealed target.
+fn typed_assignment_guidance(assignment: &Assignment) -> &'static str {
+    match assignment.assignment_kind {
+        AssignmentKind::ReadOnly if !assignment.independent_review => {
+            "\n\nInvestigator: Trace the question from the triggering input through the owner to the affected consumer. Distinguish observed facts from hypotheses, check competing explanations and cite the decisive locations. Report remaining uncertainty and the smallest useful next step."
+        }
+        AssignmentKind::ScopedWrite => {
+            "\n\nImplementer: Trace the requested behavior to its owner, honor the assigned contract and preserve valid callers and user changes. Make the smallest complete scoped change. Inspect the final diff and verify both the affected behavior and what must stay unchanged. Report required changes beyond your scope to root."
+        }
+        AssignmentKind::ReadOnly | AssignmentKind::Review => {
+            "\n\nReviewer: Independently compare the specified change with its baseline and requirements. Trace affected callers, failure paths and preserved behavior. For each confirmed defect give severity, location, trigger, observed or inferred impact and supporting evidence; distinguish pre-existing issues. Lead the receipt summary with the reviewed revision or attempt and your recommendation: changes needed, no defects found within stated coverage, or insufficient evidence. Identify material gaps. Completion describes your review, not target acceptance. Do not edit or set gates."
+        }
+    }
+}
+
+const TYPED_READ_ONLY: &str = "\n\nRead-only: Commands are not sandboxed to this assignment. Use native reads or known non-mutating commands. Do not create report files, logs, caches or build outputs, even in scratch, or change shared state. If required evidence would need such effects, report the exact gap to root.";
+const TYPED_RELATION_HANDOFF: &str = "\n\nGet the review target handoff with agent_task/get on your OWN assignment_id without attempt_id. Match the target's admitted attempt to its current sealed receipt before relying on it. Recover only needed fields via canonical_recovery and the supplied pointers. Reuse matching evidence from this read. Report missing or superseded targets to root; never silently judge a replacement attempt. Recheck relevant live source for drift.";
+const TYPED_RECEIPT_LIFECYCLE: &str = "This is an explicit typed assignment. Before acting on a follow-up, use agent_task/get with your own assignment_id to recover the current attempt and effective contract; the immutable bootstrap may describe an earlier attempt. Otherwise use agent_task/get only for required handoffs, missing contract details or ambiguous evidence. The receipt automatically cites unambiguous eligible recorded evidence for passing criteria. Before your final response, call agent_task/submit_receipt with the actual outcome and available evidence; report missing validation honestly. A final response alone does not seal this typed assignment. Your read_scope names primary inputs and overlap identity, not a read restriction: read and search any other relevant, permitted file; write_scope and prohibited_changes limit changes.";
+const TYPED_DEPENDENCY_RECEIPTS: &str = "\n\nUse dependency_receipt_pins to identify the admitted prerequisite receipts. Fetch any not already supplied by exact assignment_id and attempt_id. If the pins are absent or you are resuming, use agent_task/get with your own assignment_id and read task.dependency_admissions (for compact results, use dependency_provenance.recovery_json_pointer with canonical_recovery.artifact_id via read_tool_output); do not substitute a prerequisite's latest attempt. These pins are historical, not current authorization.";
+const TYPED_WRITABLE_VALIDATION: &str = "\n\nCommands are not sandboxed to your write scope. Use guarded apply_patch in the bound repository for edits, never shell writes. Check indirect effects before running commands; keep generated output and process effects within authorized limits. Use permitted native tools to verify your work. Run permitted checks assigned by the contract, including explicitly assigned builds or benchmarks, or one direct check of your changed files. The parent coordinates shared runs and owns remaining verification; report exact inputs and gaps. Do not search for fixtures, retained evidence, prior results or workloads the contract does not name; report that verification as not run. For report_only criteria, put the actual outcome, input identity and raw result or locator in criterion_results.evidence. Report failures and unperformed work honestly. Reports do not replace native source evidence or root acceptance.";
 
 /// The one mandatory call's argument shape with this assignment's criterion
 /// IDs. Every typed worker submits a receipt, so stating the shape once in
@@ -1344,14 +1340,19 @@ fn typed_receipt_arguments(assignment: &Assignment, attempt: &Attempt) -> String
             })
         })
         .collect::<Vec<_>>();
+    let declared_changes = if assignment.write_scope.is_empty() {
+        serde_json::json!([])
+    } else {
+        serde_json::json!([{"path": "<repository-relative path>", "summary": "<change>"}])
+    };
     let arguments = serde_json::json!({
         "status": "completed|needs_main|blocked|failed",
         "summary": "<outcome>",
         "criterion_results": results,
-        "declared_changes": [{"path": "<repository-relative path>", "summary": "<change>"}],
+        "declared_changes": declared_changes,
     });
     format!(
-        "\n\nBase agent_task/submit_receipt arguments for the contract admitted at spawn; call it with these directly, without printing its description first (replace each placeholder; a correction may add criterion IDs but never removes the original IDs; declared_changes is [] when nothing changed; add blockers, risks or next_action only when they exist; normally omit evidence_ref and validation_call_ids for auto-citation; explicitly cite criterion_results[].evidence_ref for historical execution or when automatic citation cannot identify the evidence; include architecture_contract exactly when completing an assignment with assignment_kind=architecture_contract):\n{arguments}"
+        "\n\nBase agent_task/submit_receipt arguments for the contract admitted at spawn; call it with these directly, without printing its description first (replace each placeholder; a correction may add criterion IDs but never removes the original IDs; declared_changes is [] when nothing changed; add blockers, risks or next_action only when they exist; normally omit evidence_ref and validation_call_ids for auto-citation; explicitly cite criterion_results[].evidence_ref for historical execution or when automatic citation cannot identify the evidence):\n{arguments}"
     )
 }
 

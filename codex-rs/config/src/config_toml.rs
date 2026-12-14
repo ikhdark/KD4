@@ -395,10 +395,6 @@ pub struct ConfigToml {
     #[serde(default)]
     pub project_root_markers: Option<Vec<String>>,
 
-    /// Startup update preference retained for compatibility (default `true`).
-    /// KD4 CLI does not check at startup; doctor probes independently.
-    pub check_for_update_on_startup: Option<bool>,
-
     /// When true, disables burst-paste detection for typed input entirely.
     /// All characters are inserted as they are received, and no buffering
     /// or placeholder replacement will occur for fast keypress bursts.

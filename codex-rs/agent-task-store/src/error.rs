@@ -1,4 +1,3 @@
-use crate::AdmissionRejectionReason;
 use crate::AssignmentId;
 use crate::AttemptId;
 use crate::DependencyBlocker;
@@ -13,12 +12,6 @@ pub enum StoreError {
     InvalidScope(String),
     #[error("invalid assignment: {0}")]
     InvalidAssignment(String),
-    #[error("typed assignment admission rejected: {reason}")]
-    AdmissionRejected {
-        reason: AdmissionRejectionReason,
-        /// Existing assignment whose active work or sealed result satisfies this request.
-        reusable_assignment_id: Option<AssignmentId>,
-    },
     #[error("assignment {0} does not exist")]
     AssignmentNotFound(AssignmentId),
     #[error("attempt {0} does not exist")]

@@ -30,12 +30,9 @@ pub const NONPRODUCTIVE_RECOVERY_POLICY_VERSION: u32 = 1;
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssignmentKind {
-    ArchitectureContract,
     ReadOnly,
     ScopedWrite,
     Review,
-    Verification,
-    Integration,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -43,9 +40,7 @@ pub enum AssignmentKind {
 pub enum CapabilityProfile {
     ReadSearch,
     ReadSearchDiff,
-    ReadSearchShell,
     ScopedSourceWrite,
-    IntegratorSourceWrite,
 }
 
 // Only stored assignments and immutable capsules predate operation-specific
@@ -63,21 +58,16 @@ where
 
 impl AssignmentKind {
     pub(crate) const LEGACY_ROLES: &'static [(&'static str, Self)] = &[
-        ("architect", Self::ArchitectureContract),
         ("explorer", Self::ReadOnly),
         ("worker", Self::ScopedWrite),
         ("reviewer", Self::Review),
-        ("verifier", Self::Verification),
-        ("integrator", Self::Integration),
     ];
 
     pub fn capability_profile(self) -> CapabilityProfile {
         match self {
-            Self::ArchitectureContract | Self::ReadOnly => CapabilityProfile::ReadSearch,
+            Self::ReadOnly => CapabilityProfile::ReadSearch,
             Self::ScopedWrite => CapabilityProfile::ScopedSourceWrite,
             Self::Review => CapabilityProfile::ReadSearchDiff,
-            Self::Verification => CapabilityProfile::ReadSearchShell,
-            Self::Integration => CapabilityProfile::IntegratorSourceWrite,
         }
     }
 }
@@ -330,8 +320,6 @@ impl AcceptanceCriterion {
 #[serde(rename_all = "snake_case")]
 pub enum RelationKind {
     Review,
-    Verification,
-    Integration,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -340,52 +328,13 @@ pub struct AssignmentRelation {
     pub target_assignment_ids: Vec<AssignmentId>,
 }
 
-pub const ARCHITECTURE_CONTRACT_V1_SCHEMA_VERSION: u32 = 1;
-
-/// The implementation contract authored by a distinct read-only assignment. The sealed
-/// receipt is the single source of truth; assignment fields are projections
-/// checked against its canonical normalized representation at admission.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ArchitectureContractV1 {
-    pub schema_version: u32,
-    pub objective: String,
-    pub acceptance_criteria: Vec<AcceptanceCriterion>,
-    #[serde(default)]
-    pub read_scope: Vec<RepoScope>,
-    #[serde(default)]
-    pub write_scope: Vec<RepoScope>,
-    pub stop_condition: String,
-    #[serde(default)]
-    pub risk_hints: Vec<String>,
-    #[serde(default)]
-    pub required_evidence: Vec<String>,
-    #[serde(default)]
-    pub prohibited_changes: Vec<crate::WriteProhibition>,
-    #[serde(default)]
-    pub contract_claims: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct SealedArchitectureContractV1 {
-    pub contract: ArchitectureContractV1,
-    pub contract_sha256: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ArchitectureContractRef {
-    pub architect_assignment_id: AssignmentId,
-    pub architect_attempt_id: AttemptId,
-    pub contract_version: u32,
-    pub contract_sha256: String,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssignmentDraft {
     pub root_session_id: String,
     /// Advisory task intent; does not grant permissions or imply acceptance.
     #[serde(default)]
-    pub independent_verification: bool,
+    pub independent_review: bool,
     pub assignment_kind: AssignmentKind,
     pub capability_profile: CapabilityProfile,
     pub objective: String,
@@ -406,8 +355,6 @@ pub struct AssignmentDraft {
     #[serde(default)]
     pub contract_claims: Vec<String>,
     pub relation: Option<AssignmentRelation>,
-    #[serde(default)]
-    pub architecture_contract_ref: Option<ArchitectureContractRef>,
 }
 
 #[doc(hidden)]
@@ -444,32 +391,12 @@ pub enum TaskOverlapKind {
 }
 
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AdmissionRejectionReason {
-    DuplicateExplorerInvestigation,
-    /// Retained for compatibility; admission no longer emits this reason.
-    /// Seal-time fingerprints cannot certify the inputs a producer observed.
-    ReusableSealedInvestigation,
-}
-
-impl std::fmt::Display for AdmissionRejectionReason {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let value = match self {
-            Self::DuplicateExplorerInvestigation => "duplicate_explorer_investigation",
-            Self::ReusableSealedInvestigation => "reusable_sealed_investigation",
-        };
-        formatter.write_str(value)
-    }
-}
-
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntegrationPlan {
     #[default]
     SingleWriter,
     RootOwned,
-    TypedIntegratorRequired,
 }
 
 #[doc(hidden)]
@@ -525,26 +452,6 @@ impl AssignmentDraft {
                 )));
             }
         }
-        if let Some(contract_ref) = self.architecture_contract_ref.as_ref() {
-            if self.assignment_kind != AssignmentKind::ScopedWrite {
-                return Err(StoreError::InvalidAssignment(
-                    "only scoped writes may reference a sealed architecture contract".to_string(),
-                ));
-            }
-            if !dependency_ids.contains(&contract_ref.architect_assignment_id) {
-                return Err(StoreError::InvalidAssignment(
-                    "architecture contract assignment must be an explicit dependency".to_string(),
-                ));
-            }
-            if contract_ref.contract_version != ARCHITECTURE_CONTRACT_V1_SCHEMA_VERSION
-                || contract_ref.contract_sha256.trim().is_empty()
-            {
-                return Err(StoreError::InvalidAssignment(
-                    "architecture contract reference has an unsupported version or empty hash"
-                        .to_string(),
-                ));
-            }
-        }
         let mut contract_claims = HashSet::new();
         for contract in &self.contract_claims {
             validate_nonempty("contract claim", contract)?;
@@ -564,10 +471,16 @@ impl AssignmentDraft {
             &dependency_ids,
         )?;
 
+        let independent_review = self.independent_review || self.assignment_kind == AssignmentKind::Review;
+        if independent_review && !write_scope.is_empty() {
+            return Err(StoreError::InvalidAssignment(
+                "independent review requires an empty write scope".into(),
+            ));
+        }
         let assignment = Assignment {
             assignment_id: AssignmentId::new(),
             root_session_id: self.root_session_id,
-            independent_verification: self.independent_verification,
+            independent_review,
             repository_id: repository_identity(repo_root)?.id,
             assignment_kind: self.assignment_kind,
             capability_profile: self.capability_profile,
@@ -584,7 +497,6 @@ impl AssignmentDraft {
             workspace_id: String::new(),
             start_epoch: 0,
             relation: self.relation,
-            architecture_contract_ref: self.architecture_contract_ref,
             integration_plan: IntegrationPlan::SingleWriter,
             // Set by selective admission, which is the only place overlap is computed.
             benign_read_overlap_count: 0,
@@ -602,8 +514,8 @@ impl AssignmentDraft {
 pub struct Assignment {
     pub assignment_id: AssignmentId,
     pub root_session_id: String,
-    #[serde(default)]
-    pub independent_verification: bool,
+    #[serde(default, alias = "independent_verification")]
+    pub independent_review: bool,
     /// Stable hash of the Git repository lineage (or canonical root outside Git). The private
     /// absolute worktree root is stored separately and never included in task-facing JSON.
     #[serde(default)]
@@ -628,8 +540,6 @@ pub struct Assignment {
     #[serde(default)]
     pub start_epoch: u64,
     pub relation: Option<AssignmentRelation>,
-    #[serde(default)]
-    pub architecture_contract_ref: Option<ArchitectureContractRef>,
     /// Durable integration ownership selected by admission and enforced by the spawn bootstrap.
     #[serde(default)]
     pub integration_plan: IntegrationPlan,
@@ -648,11 +558,6 @@ impl Assignment {
     fn validate_kind_contract(&self) -> StoreResult<()> {
         let invalid = |detail: &str| Err(StoreError::InvalidAssignment(detail.to_string()));
         match self.assignment_kind {
-            AssignmentKind::ArchitectureContract => {
-                if self.read_scope.is_empty() {
-                    return invalid("architecture contract assignments require a non-empty read_scope");
-                }
-            }
             AssignmentKind::ReadOnly => {
                 if self.read_scope.is_empty() {
                     return invalid("read-only assignments require a non-empty read_scope");
@@ -663,7 +568,7 @@ impl Assignment {
                     return invalid("scoped writes require a non-empty write_scope");
                 }
             }
-            AssignmentKind::Review | AssignmentKind::Verification | AssignmentKind::Integration => {}
+            AssignmentKind::Review => {}
         }
         Ok(())
     }
@@ -724,8 +629,6 @@ pub struct TaskCapsuleV1 {
     pub contract_claims: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relation: Option<AssignmentRelation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub architecture_contract_ref: Option<ArchitectureContractRef>,
     #[serde(default)]
     pub integration_plan: IntegrationPlan,
     pub relevant_handles: Vec<TaskCapsuleHandle>,
@@ -926,36 +829,12 @@ pub struct WorkspaceManifestEntry {
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WorkspaceTaskStatus {
-    pub epoch: u64,
     pub last_progress_at: Option<DateTime<Utc>>,
     pub lease_state: Option<LeaseState>,
     pub pending_gates: Vec<GateKind>,
     pub stale_reason: Option<String>,
     pub next_required_action: Option<String>,
     pub nudge_sent_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IsolationHandoffState {
-    Ready,
-    Claimed,
-    Integrated,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct IsolationHandoff {
-    pub assignment_id: AssignmentId,
-    pub source_workspace_id: String,
-    #[serde(default)]
-    pub source_repository_root: Option<String>,
-    pub source_epoch: u64,
-    pub source_manifest_hash: String,
-    pub covered_manifest: Vec<WorkspaceManifestEntry>,
-    pub state: IsolationHandoffState,
-    pub integrator_assignment_id: Option<AssignmentId>,
-    pub created_at: DateTime<Utc>,
-    pub integrated_at: Option<DateTime<Utc>>,
 }
 
 impl TaskActor {
@@ -1213,8 +1092,6 @@ pub struct ReceiptDraft {
     pub blockers: Vec<String>,
     pub risks: Vec<String>,
     pub next_action: Option<String>,
-    #[serde(default)]
-    pub architecture_contract: Option<ArchitectureContractV1>,
     /// Host ledger, never model input: repository paths this attempt's own
     /// patches wrote. `None` when the host cannot vouch for a complete ledger.
     #[serde(skip)]
@@ -1238,14 +1115,7 @@ pub struct AgentReceipt {
     pub risks: Vec<String>,
     pub next_action: Option<String>,
     #[serde(default)]
-    pub architecture_contract: Option<SealedArchitectureContractV1>,
-    #[serde(default)]
     pub evidence_epoch: u64,
-    /// Legacy seal-time fingerprint, retained for persisted receipt compatibility.
-    /// It does not bind producer-observed inputs and is never trusted for reuse.
-    /// New receipts leave this unset.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub read_scope_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_manifest_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1362,34 +1232,6 @@ pub struct AgentGate {
     pub evidence_epoch: u64,
     pub updated_at: DateTime<Utc>,
     pub sealed_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttributionConfidence {
-    Definitive,
-    DetectionOnly,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct MutationEvidence {
-    pub assignment_id: AssignmentId,
-    pub attempt_id: AttemptId,
-    pub path: String,
-    pub pre_write_hash: Option<String>,
-    pub pre_write_existed: bool,
-    pub final_hash: Option<String>,
-    #[serde(default)]
-    pub final_write_existed: Option<bool>,
-    pub mutation_event_ids: Vec<MutationEventId>,
-    pub attribution_confidence: AttributionConfidence,
-    pub snapshot_retained: bool,
-    pub first_observed_at: DateTime<Utc>,
-    pub finalized_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub start_epoch: u64,
-    #[serde(default)]
-    pub end_epoch: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1537,10 +1379,6 @@ pub struct AgentTask {
     pub criterion_assessments: Vec<CriterionAssessment>,
     #[serde(default)]
     pub workspace_status: WorkspaceTaskStatus,
-    #[serde(default)]
-    pub isolation_handoff: Option<IsolationHandoff>,
-    #[serde(default)]
-    pub integration_handoffs: Vec<IsolationHandoff>,
     pub observations: Vec<RuntimeObservation>,
 }
 
@@ -1649,79 +1487,27 @@ fn validate_kind_relation(
     relation: Option<&AssignmentRelation>,
     dependencies: &HashSet<AssignmentId>,
 ) -> StoreResult<()> {
-    let relation_targets_are_dependencies = |relation: &AssignmentRelation| {
-        relation
-            .target_assignment_ids
-            .iter()
-            .all(|target| dependencies.contains(target))
-    };
     match assignment_kind {
-        AssignmentKind::ArchitectureContract => {
-            if !write_scope.is_empty() || relation.is_some() {
-                return Err(StoreError::InvalidAssignment(
-                    "architecture contract assignments must be read-only and cannot declare a relation".to_string(),
-                ));
-            }
-        }
-        AssignmentKind::ReadOnly => {
-            if !write_scope.is_empty() || relation.is_some() {
-                return Err(StoreError::InvalidAssignment(
-                    "read-only assignments cannot declare a write scope or relation".to_string(),
-                ));
-            }
-        }
-        AssignmentKind::ScopedWrite => {
+        AssignmentKind::ReadOnly | AssignmentKind::ScopedWrite => {
             if relation.is_some() {
                 return Err(StoreError::InvalidAssignment(
-                    "scoped writes cannot declare review, verification, or integration relations"
-                        .to_string(),
+                    "only review assignments may declare a relation".to_string(),
                 ));
             }
         }
-        AssignmentKind::Review | AssignmentKind::Verification => {
+        AssignmentKind::Review => {
             if !write_scope.is_empty() {
                 return Err(StoreError::InvalidAssignment(
-                    "review and verification assignments require an empty write scope".to_string(),
+                    "review assignments require an empty write scope".to_string(),
                 ));
             }
-            let expected_kind = if assignment_kind == AssignmentKind::Review {
-                RelationKind::Review
-            } else {
-                RelationKind::Verification
-            };
-            let Some(relation) = relation else {
-                return Err(StoreError::InvalidAssignment(format!(
-                    "{assignment_kind:?} requires exactly one {expected_kind:?} target"
-                )));
-            };
-            if relation.kind != expected_kind
-                || relation.target_assignment_ids.len() != 1
-                || !relation_targets_are_dependencies(relation)
-            {
-                return Err(StoreError::InvalidAssignment(format!(
-                    "{assignment_kind:?} requires exactly one {expected_kind:?} target that is also a dependency"
-                )));
-            }
-        }
-        AssignmentKind::Integration => {
-            if write_scope.is_empty() {
+            if !relation.is_some_and(|relation| {
+                relation.kind == RelationKind::Review
+                    && relation.target_assignment_ids.len() == 1
+                    && dependencies.contains(&relation.target_assignment_ids[0])
+            }) {
                 return Err(StoreError::InvalidAssignment(
-                    "integration assignments must declare their complete non-empty write scope".to_string(),
-                ));
-            }
-            let Some(relation) = relation else {
-                return Err(StoreError::InvalidAssignment(
-                    "integration assignments require an integration relation".to_string(),
-                ));
-            };
-            let unique_targets: HashSet<_> = relation.target_assignment_ids.iter().collect();
-            if relation.kind != RelationKind::Integration
-                || relation.target_assignment_ids.is_empty()
-                || unique_targets.len() != relation.target_assignment_ids.len()
-                || !relation_targets_are_dependencies(relation)
-            {
-                return Err(StoreError::InvalidAssignment(
-                    "integration targets must be non-empty successful dependencies".to_string(),
+                    "review requires exactly one review target that is also a dependency".to_string(),
                 ));
             }
         }

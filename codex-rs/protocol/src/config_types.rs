@@ -208,9 +208,6 @@ pub struct ShellEnvironmentPolicy {
 
     /// Environment variable names to retain in the environment.
     pub include_only: Vec<EnvironmentVariablePattern>,
-
-    /// Legacy field retained for compatibility; the execution backend ignores it.
-    pub use_profile: bool,
 }
 
 impl Default for ShellEnvironmentPolicy {
@@ -221,7 +218,6 @@ impl Default for ShellEnvironmentPolicy {
             exclude: Vec::new(),
             r#set: HashMap::new(),
             include_only: Vec::new(),
-            use_profile: false,
         }
     }
 }

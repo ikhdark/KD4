@@ -911,7 +911,7 @@ pub fn filter_unchanged_stable_context_items(
     history: &[ResponseItem],
     candidates: Vec<ResponseItem>,
 ) -> Vec<ResponseItem> {
-    filter_unchanged_sections(history, candidates, false, |slot| !slot.is_volatile())
+    filter_unchanged_sections(history, candidates, |slot| !slot.is_volatile())
 }
 
 /// A user-role replacement cannot revoke a source's earlier developer policy.
@@ -957,69 +957,9 @@ pub fn turn_contribution_authority_retractions(
 pub(crate) fn filter_unchanged_sampling_context_items(
     items: Vec<ResponseItem>,
 ) -> Vec<ResponseItem> {
-    filter_unchanged_sections(&[], items, true, |slot| {
+    filter_unchanged_sections(&[], items, |slot| {
         !slot.is_volatile() || slot.keeps_only_latest_value()
     })
-}
-
-const VERIFICATION_LEDGER_OPEN: &str = "<verification_ledger>";
-const VERIFICATION_LEDGER_CLOSE: &str = "</verification_ledger>";
-
-/// Ledger delivery receipts live in world state, not a latest-wins slot.
-/// Deduplicate trusted standalone parts in place without retiring old revisions.
-fn verification_ledger_updates(item: &ResponseItem) -> impl Iterator<Item = (usize, Option<&str>)> {
-    let content = match item {
-        ResponseItem::Message { role, content, .. }
-            if role == "developer" && is_trusted_stable_context_item(item) =>
-        {
-            content.as_slice()
-        }
-        _ => &[],
-    };
-    let mut following_payload = false;
-    content.iter().enumerate().filter_map(move |(index, part)| {
-        if std::mem::take(&mut following_payload) {
-            return None;
-        }
-        let ContentItem::InputText { text } = part else {
-            return None;
-        };
-        if matches!(
-            text.trim(),
-            DEVELOPER_INSTRUCTIONS_PRESENT_MARKER | MULTI_AGENT_USAGE_HINT_PRESENT_MARKER
-        ) {
-            // A quoted ledger in another producer's payload is not a notice.
-            following_payload = true;
-            return None;
-        }
-        if text.starts_with(VERIFICATION_LEDGER_OPEN) {
-            return Some((
-                index,
-                text.ends_with(VERIFICATION_LEDGER_CLOSE).then_some(text.as_str()),
-            ));
-        }
-        let removal = text
-            .strip_prefix("<world_state_removal>")?
-            .strip_suffix("</world_state_removal>")?
-            .trim_end();
-        let (_, receipt) = removal.rsplit_once('\n')?;
-        let receipt: serde_json::Value = serde_json::from_str(receipt).ok()?;
-        (receipt["section_id"] == "verification_ledger").then_some((index, None))
-    })
-}
-
-fn equivalent_verification_ledger_notices(previous: &str, candidate: &str) -> bool {
-    fn normalize(notice: &str) -> Option<(&str, serde_json::Value)> {
-        let (guidance, queue) = notice
-            .strip_suffix(VERIFICATION_LEDGER_CLOSE)?
-            .rsplit_once('\n')?;
-        let mut queue: serde_json::Value = serde_json::from_str(queue).ok()?;
-        for repository in queue.get_mut("repositories")?.as_array_mut()? {
-            repository.as_object_mut()?.remove("recorded_at_ns");
-        }
-        Some((guidance, queue))
-    }
-    normalize(previous).is_some_and(|previous| normalize(candidate) == Some(previous))
 }
 
 fn has_trusted_repository_diff(item: &ResponseItem) -> bool {
@@ -1032,30 +972,20 @@ fn has_trusted_repository_diff(item: &ResponseItem) -> bool {
 fn filter_unchanged_sections(
     history: &[ResponseItem],
     candidates: Vec<ResponseItem>,
-    sampling: bool,
     filterable: impl Fn(StableContextSlot) -> bool,
 ) -> Vec<ResponseItem> {
     let mut pending_slots = HashSet::new();
-    let mut wants_ledger = false;
     for item in &candidates {
         if let StableItemState::Parsed(signature) = classify_stable_item(item) {
             pending_slots.extend(signature.into_iter()
                 .map(|section| section.entry.slot)
                 .filter(|slot| filterable(*slot)));
         }
-        wants_ledger |= verification_ledger_updates(item).next().is_some();
     }
     let mut latest = HashMap::<StableContextSlot, StableItemSignatureEntry>::new();
-    let mut latest_ledger = None;
     for item in history.iter().rev() {
-        if pending_slots.is_empty() && !wants_ledger {
+        if pending_slots.is_empty() {
             break;
-        }
-        if wants_ledger
-            && let Some((_, notice)) = verification_ledger_updates(item).last()
-        {
-            latest_ledger = notice;
-            wants_ledger = false;
         }
         if has_trusted_repository_diff(item) {
             pending_slots.remove(&StableContextSlot::Repository);
@@ -1097,19 +1027,6 @@ fn filter_unchanged_sections(
             if has_repository_diff {
                 latest.remove(&StableContextSlot::Repository);
             }
-            for (index, notice) in verification_ledger_updates(item) {
-                let duplicate = latest_ledger.zip(notice).is_some_and(|(previous, current)| {
-                    // Persist timestamp changes verbatim: world state verifies
-                    // retained delivery receipts against exact recorded text.
-                    previous == current
-                        || (sampling && equivalent_verification_ledger_notices(previous, current))
-                });
-                if duplicate {
-                    removed.push(index..index + 1);
-                } else {
-                    latest_ledger = notice;
-                }
-            }
             removed
         })
         .collect::<Vec<_>>();
@@ -1123,7 +1040,7 @@ fn filter_unchanged_sections(
             let ResponseItem::Message { content, .. } = &mut item else {
                 return Some(item);
             };
-            // Section and ledger ranges may arrive out of order or overlap.
+            // Section ranges may arrive out of order or overlap.
             // Mark their union before visiting content in order.
             let mut removed_parts = vec![false; content.len()];
             for range in removed {

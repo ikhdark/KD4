@@ -69,14 +69,6 @@ impl Session {
                 None
             };
         let mut world_state = WorldState::default();
-        // Withdraw a ledger notice restored from an older session.
-        const RETIRED_LEDGER: &str = "verification_ledger";
-        if let Some(rendering) = previous_world_state
-            .as_ref()
-            .and_then(|previous| previous.rendered_extension(RETIRED_LEDGER))
-        {
-            world_state.add_removed_extension_section(RETIRED_LEDGER, rendering);
-        }
         world_state.add_section(
             agents_md_state(
                 step_context.loaded_agents_md.as_deref(),

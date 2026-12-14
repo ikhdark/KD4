@@ -107,7 +107,6 @@ impl BuiltInPermissionProfileDescriptor {
             BuiltInPermissionProfileId::Workspace => FileSystemSandboxPolicy::workspace_write(
                 &[],
                 /*exclude_tmpdir_env_var*/ false,
-                /*exclude_slash_tmp*/ false,
             ),
             BuiltInPermissionProfileId::DangerFullAccess => return None,
         };
@@ -229,12 +228,6 @@ fn insert_special_filesystem_permission_toml(
         FileSystemSpecialPath::Tmpdir => {
             entries.insert(
                 ":tmpdir".to_string(),
-                FilesystemPermissionToml::Access(access),
-            );
-        }
-        FileSystemSpecialPath::SlashTmp => {
-            entries.insert(
-                ":slash_tmp".to_string(),
                 FilesystemPermissionToml::Access(access),
             );
         }
@@ -643,7 +636,6 @@ fn parse_special_path(path: &str) -> Option<FileSystemSpecialPath> {
         ":minimal" => Some(FileSystemSpecialPath::Minimal),
         ":workspace_roots" => Some(FileSystemSpecialPath::project_roots(/*subpath*/ None)),
         ":tmpdir" => Some(FileSystemSpecialPath::Tmpdir),
-        ":slash_tmp" => Some(FileSystemSpecialPath::SlashTmp),
         _ if path.starts_with(':') => {
             Some(FileSystemSpecialPath::unknown(path, /*subpath*/ None))
         }

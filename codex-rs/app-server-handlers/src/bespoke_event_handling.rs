@@ -1143,8 +1143,6 @@ pub(crate) async fn apply_bespoke_event_handling(
                 outgoing.send_response(request_id, response).await;
             }
         }
-        // Historical rollouts may contain goal events; the removed feature has no live API.
-        EventMsg::ThreadGoalUpdated(_) => {}
         EventMsg::ThreadSettingsApplied(thread_settings_event) => {
             let thread_settings =
                 thread_settings_from_core_snapshot(thread_settings_event.thread_settings);

@@ -18,10 +18,7 @@ pub(super) fn usage_hint_text<'a>(
 ) -> Option<Cow<'a, str>> {
     let config = &turn_context.config.multi_agent_v2;
     let text = configured_usage_hint_text_for_source(config, session_source)?;
-    let root = !matches!(
-        session_source,
-        SessionSource::SubAgent(_) | SessionSource::Internal(_)
-    );
+    let root = !matches!(session_source, SessionSource::SubAgent(_));
     if root {
         return Some(Cow::Borrowed(DEFERRED_ROOT_USAGE_HINT_TEXT));
     }
@@ -57,7 +54,7 @@ fn configured_usage_hint_text_for_source<'a>(
         | SessionSource::Mcp
         | SessionSource::Custom(_)
         | SessionSource::Unknown => multi_agent_v2.root_agent_usage_hint_text.as_deref(),
-        SessionSource::Internal(_) | SessionSource::SubAgent(_) => None,
+        SessionSource::SubAgent(_) => None,
     }
 }
 
@@ -73,6 +70,6 @@ pub(super) fn policy_instructions(
         | SessionSource::Mcp
         | SessionSource::Custom(_)
         | SessionSource::Unknown => Some(MultiAgentModeInstructions),
-        SessionSource::Internal(_) | SessionSource::SubAgent(_) => None,
+        SessionSource::SubAgent(_) => None,
     }
 }

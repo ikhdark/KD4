@@ -79,6 +79,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
     concat!(
         "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys) => {\n",
         include_str!("search_pagination.js"), "\n",
+        include_str!("batch_workflows.js"), "\n",
         include_str!("orchestration.js"), "\n",
         include_str!("source_retrieval.js"), "\n",
         include_str!("file_workflows.js"), "\n",

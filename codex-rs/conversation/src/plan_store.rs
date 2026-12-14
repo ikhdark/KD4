@@ -62,8 +62,6 @@ pub struct PlanLineage {
     step_requirements: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     step_identities: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    workflow: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     resolved_requirements: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -773,7 +771,6 @@ impl PlanLineage {
         self.requirements.is_empty()
             && self.step_requirements.is_empty()
             && self.step_identities.is_empty()
-            && self.workflow.is_empty()
             && self.resolved_requirements.is_empty()
             && self.step_revisions.is_empty()
             && self.accepted_supersessions.is_empty()
@@ -784,7 +781,6 @@ impl PlanLineage {
     pub fn checklist_metadata(&self) -> Self {
         Self {
             step_identities: self.step_identities.clone(),
-            workflow: self.workflow.clone(),
             step_revisions: self.step_revisions.clone(),
 
 
@@ -883,9 +879,6 @@ impl PlanLineage {
             ids.dedup();
             self.step_requirements.insert(step_id, ids);
         }
-        // Executable workflow infrastructure remains retired; only scope and
-        // checklist identities are restored here.
-        self.workflow.clear();
         self.step_revisions
             .retain(|step_id, _| self.step_requirements.contains_key(step_id));
         // Carrying an unresolved legacy proposal forward resumes that work.
@@ -898,7 +891,6 @@ impl PlanLineage {
     }
 
     fn update_statuses(&mut self, plan: &UpdatePlanArgs) {
-        self.workflow.clear();
         // Aggregate actual edges once, rather than scanning every step for
         // every historical requirement (including no-longer-active history).
         let mut states = HashMap::<String, (bool, bool, bool, bool)>::new();
@@ -962,9 +954,6 @@ impl PlanLineage {
         lineage
     }
 
-    /// d49's acceptance ledger was separate from checklist lineage. Preserve
-    /// each original criterion (including the historical evidence contract)
-    /// instead of confusing retired execution machinery with retired work.
     /// Reconcile restored lineage with the owning checklist, retaining
     /// original obligations even when they are no longer mapped to a step.
     /// A partial lineage must not make a pending checklist appear resolved.
@@ -1844,7 +1833,6 @@ plan_lineage_maps! {
     requirements: PlanRequirement,
     step_requirements: Vec<String>,
     step_identities: String,
-    workflow: serde_json::Value,
     step_revisions: u64,
     accepted_supersessions: serde_json::Value,
 }

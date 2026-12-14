@@ -2386,7 +2386,7 @@ fn grouped_findings_without_repeated_evidence(tool: &ToolName, raw: &Value) -> O
 /// amended or otherwise differing value stays in both. The capsule's identity,
 /// handles, manifest and every other field remain, and scripts keep the raw string.
 fn task_without_repeated_capsule_values(raw: &Value) -> Option<Value> {
-    const SHARED: [(&str, &str); 13] = [
+    const SHARED: [(&str, &str); 12] = [
         ("objective", "objective"),
         ("requirements", "acceptance_criteria"),
         ("read_scope", "read_scope"),
@@ -2396,7 +2396,6 @@ fn task_without_repeated_capsule_values(raw: &Value) -> Option<Value> {
         ("risk_hints", "risk_hints"),
         ("contract_claims", "contract_claims"),
         ("relation", "relation"),
-        ("architecture_contract_ref", "architecture_contract_ref"),
         ("integration_plan", "integration_plan"),
         ("prohibited_changes", "prohibited_changes"),
         ("required_evidence", "required_evidence"),

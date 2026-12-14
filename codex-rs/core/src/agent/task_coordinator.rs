@@ -1916,7 +1916,6 @@ impl AgentTaskCoordinator {
             next_action: Some(
                 format!("Inspect assignment {} attempt {} and the linked validation calls; check evidence freshness and supply the missing criterion report before accepting the result.", binding.assignment_id, binding.attempt_id),
             ),
-            architecture_contract: None,
             host_written_paths: None,
         };
         let result = if let Some(publication) = host_completion {

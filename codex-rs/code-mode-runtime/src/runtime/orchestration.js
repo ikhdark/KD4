@@ -828,8 +828,7 @@
   // Select and filter at the native producer, then follow only its advancing
   // row cursor on the same snapshot. Parser failures remain distinct from no
   // matching rows. The result keeps the underlying receipts for recovery.
-  Object.defineProperty(globalThis, "read_structured_rows", {
-    value: async function read_structured_rows(path, selector, { max_pages = 32 } = {}) {
+  const walkStructured = async (path, selector, { max_pages = 32 } = {}, consume) => {
       if (typeof path !== "string" || !path || selector?.kind !== "structured")
         throw new TypeError("expected a file path and a structured selector");
       integer(max_pages, 1, 64, "max_pages");
@@ -841,6 +840,7 @@
         malformed_rows: 0, rows_exhausted: false, diagnosis_complete: false };
       const reject = message => fail("read_structured_rows: " + message, evidence);
       let page = initial;
+      let pageCount = 1;
       let start;
       let request;
       for (;;) {
@@ -860,7 +860,14 @@
         request ??= echoed;
         evidence.rows_scanned += value.rows_scanned;
         evidence.malformed_rows += value.malformed_rows;
-        for (const row of value.rows) arrayPush(evidence.rows, row);
+        if (consume) {
+          try { consume(value.rows); }
+          catch (cause) {
+            throw Object.assign(new Error(cause.message, { cause }), { evidence: { initial, page } });
+          }
+        } else {
+          for (const row of value.rows) arrayPush(evidence.rows, row);
+        }
         for (const error of value.errors) arrayPush(evidence.errors, error);
         if (value.rows_exhausted === true && continuation == null) {
           evidence.rows_exhausted = true;
@@ -878,7 +885,7 @@
             !/^[a-f0-9]{64}$/.test(canonical_sha256) || !Number.isSafeInteger(canonical_bytes) ||
             canonical_bytes < 0)
           reject("continuation has no authenticated retained snapshot");
-        if (evidence.pages.length + 1 >= max_pages) reject("structured page limit reached");
+        if (pageCount >= max_pages) reject("structured page limit reached");
         try {
           page = await capability("read_tool_output")({
             artifact_id, selectors: [{ ...request, start_row: start }], max_bytes: 1024 * 1024,
@@ -887,14 +894,20 @@
           evidence.cause = cause;
           reject("retained continuation failed");
         }
-        arrayPush(evidence.pages, page);
+        ++pageCount;
+        if (!consume) arrayPush(evidence.pages, page);
         if (page.artifact_id !== artifact_id || page.canonical_sha256 !== canonical_sha256 ||
             page.canonical_bytes !== canonical_bytes || page.historical_authenticity !== "authenticated" ||
             page.retained_artifact_complete !== true || page.delivered_selection_complete !== true)
           reject("retained page identity or coverage changed");
       }
+    };
+  Object.defineProperty(globalThis, "read_structured_rows", {
+    value: async function read_structured_rows(path, selector, options = {}) {
+      return walkStructured(path, selector, options);
     },
   });
+  installBatchWorkflows(walkStructured);
 
   Object.defineProperty(globalThis, "read_files", {
     value: (() => {
@@ -1407,6 +1420,227 @@
             (initial.canonical_sha256 ?? hash) === hash)))
         fail("full_read_bytes requires a whole original UTF-8 readback", row);
       return new TextEncoder().encode(full_read_text(row));
+    },
+  });
+
+  // An index over existing receipts, never a replacement for their authority.
+  // No cell-global cache: a new batch cannot inherit another read's coverage.
+  Object.defineProperty(globalThis, "source_batch", {
+    value: function source_batch(rows) {
+      const check = (ok, message, evidence = rows) => {
+        if (!ok) fail("source_batch: " + message, evidence);
+      };
+      check(Array.isArray(rows) && rows.length <= 32, "expected up to 32 read_files rows");
+      const entries = new Map();
+      for (const row of rows) {
+        const path = row?.path;
+        check(typeof path === "string" && path.trim() && !entries.has(path) &&
+          (row.status === "fulfilled" || row.status === "rejected"), "expected distinct read_files paths");
+        const value = row.value;
+        const initial = value?.initial;
+        if (row.status === "rejected") {
+          entries.set(path, { row, info: { path, state: "rejected",
+            reason: String(row.reason?.message ?? row.reason) } });
+          continue;
+        }
+        const { environment_id, path: resolved, source_sha256, git_source } = initial ?? {};
+        check(typeof environment_id === "string" && environment_id && typeof resolved === "string" && resolved && typeof source_sha256 === "string" &&
+          /^[a-f0-9]{64}$/.test(source_sha256), "missing source identity: " + path);
+        const state = value.unchanged === true ? "unchanged" :
+          value.selection_complete === false ? "clipped" :
+          row.file_complete && value.file_complete ? "full" : "partial";
+        const info = { path, state, environment_id, resolved, source_sha256,
+          ...(git_source && { commit: git_source.commit_oid }) };
+        entries.set(path, { row, info });
+      }
+      const manifest = () => Array.from(entries.values(), ({ info }) => ({ ...info }));
+      const delta = prior => {
+        check(Array.isArray(prior) && prior.length <= 32, "expected a prior manifest");
+        const before = new Map(prior.map(info => [info.path, info]));
+        check(before.size === prior.length, "duplicate prior paths");
+        const changes = [];
+        for (const [path, { info }] of entries) {
+          const old = before.get(path);
+          before.delete(path);
+          const status = info.state === "rejected" ? "unavailable" : !old ? "new_scope" :
+            old.state === "rejected" || !/^[a-f0-9]{64}$/.test(old.source_sha256) ? "unknown" :
+            old.environment_id !== info.environment_id || old.resolved !== info.resolved ||
+            old.commit !== info.commit ? "different_source" :
+            old.source_sha256 === info.source_sha256 ? "same_hash" : "changed";
+          changes.push({ path, status });
+        }
+        for (const path of before.keys()) changes.push({ path, status: "outside_scope" });
+        return changes;
+      };
+      const file = path => {
+        const entry = entries.get(path);
+        check(entry && entry.info.state !== "rejected", "unavailable path: " + path);
+        const { row, info } = entry;
+        const initial = row.value.initial;
+        check(initial.source_sha256 === info.source_sha256 && initial.path === info.resolved &&
+          initial.environment_id === info.environment_id && row.path === path, "receipt changed: " + path);
+        if (entry.text === undefined) entry.text = full_read_text(row);
+        return entry;
+      };
+      const lines = path => {
+        const entry = file(path);
+        if (!entry.offsets) {
+          const { text } = entry;
+          const end = entry.row.value.initial.total_lines;
+          check(end <= 250000, "narrow the selection for a large line index: " + path);
+          const span = exactLineSpan({ text, selector: { kind: "lines", start: 1, end } });
+          check(span || (end === 0 && text === ""), "inconsistent line count: " + path);
+          entry.offsets = span?.offsets ?? [0];
+        }
+        return entry;
+      };
+      const group = (requests, width, project) => {
+        check(Array.isArray(requests) && requests.length > 0 && requests.length <= 64,
+          "expected 1–64 requests");
+        return Array.from(requests, tuple => {
+          check(Array.isArray(tuple) && tuple.length === width, "invalid request tuple");
+          return project(...tuple);
+        });
+      };
+      const window = (path, start, end) => {
+        const { text, offsets, info } = lines(path);
+        check(isLineWindow("lines", start, end) && end < offsets.length, "range outside source: " + path);
+        return { path, source_sha256: info.source_sha256, start, end,
+          text: text.slice(offsets[start - 1], offsets[end]) };
+      };
+      const unique = (path, needle) => {
+        const { text } = file(path);
+        check(typeof needle === "string" && needle.length, "expected a nonempty literal");
+        const at = text.indexOf(needle);
+        check(at >= 0 && text.indexOf(needle, at + 1) < 0, "missing or ambiguous literal: " + path);
+        return at;
+      };
+      const draft = (requests, width, build) => {
+        const seen = new Set();
+        return group(requests, width, (path, ...args) => {
+          const { info, row } = file(path);
+          const initial = row.value.initial;
+          check(!seen.has(path) && !initial.git_source && !info.commit &&
+            (initial.readback_sha256 === info.source_sha256 || (initial.snapshot_original_utf8 === true &&
+              (initial.canonical_sha256 ?? info.source_sha256) === info.source_sha256)),
+            "draft needs one live original UTF-8 snapshot per path: " + path);
+          seen.add(path);
+          return [path, info.source_sha256, ...build(path, ...args)];
+        });
+      };
+
+      return {
+        rows, manifest, delta,
+        async refresh() {
+          const hashes = [];
+          for (const [path, { info }] of entries) {
+            check(info.state === "full" && !info.commit, "refresh requires full live sources: " + path);
+            file(path);
+            hashes.push([path, info.source_sha256]);
+          }
+          const fresh = await read_files([...entries.keys()], {
+            full: true, refresh_hashes: Object.fromEntries(hashes),
+          });
+          return { rows: fresh, delta: source_batch(fresh).delta(manifest()) };
+        },
+        windows(requests) {
+          let remaining = 8 * 1024 * 1024;
+          return group(requests, 3, (...args) => {
+            const result = window(...args);
+            remaining -= bytes(result.text);
+            check(remaining >= 0, "requested windows exceed 8 MiB");
+            return result;
+          });
+        },
+        numbered() {
+          let remaining = 50000;
+          return Array.from(entries, ([path, { row, info }]) => {
+            check(Array.isArray(row.value?.line_windows), "expected line_ranges results: " + path);
+            return { ...info, windows: row.value.line_windows.map(({ text, ...range }) => {
+              remaining -= range.end - range.start + 1;
+              check(remaining >= 0, "numbered output exceeds 50000 lines");
+              const span = exactLineSpan({ text, selector: { kind: "lines", ...range } });
+              check(span, "inconsistent window: " + path);
+              const numbered = [];
+              for (let i = 0; i < span.offsets.length - 1; ++i)
+                numbered.push([range.start + i, text.slice(span.offsets[i], span.offsets[i + 1])]);
+              return { ...range, lines: numbered };
+            }) };
+          });
+        },
+        find(literal, context = 0) {
+          check(typeof literal === "string" && literal && !/[\r\n]/.test(literal) &&
+            Number.isInteger(context) && context >= 0 && context <= 20, "expected a line literal and 0–20 context lines");
+          let remaining = 50000;
+          return Array.from(entries.keys(), path => {
+            const { text, offsets, info } = lines(path);
+            const ranges = [];
+            for (let n = 1; n < offsets.length; ++n) {
+              if (!text.slice(offsets[n - 1], offsets[n]).includes(literal)) continue;
+              check(--remaining >= 0, "more than 50000 matching lines; narrow the query");
+              const start = Math.max(1, n - context);
+              const end = Math.min(offsets.length - 1, n + context);
+              const last = ranges.at(-1);
+              if (last && start <= last.end + 1) {
+                last.end = end;
+                last.hits.push(n);
+              } else ranges.push({ start, end, hits: [n] });
+            }
+            return { ...info, matches: ranges.map(range => ({ ...range,
+              text: text.slice(offsets[range.start - 1], offsets[range.end]) })) };
+          });
+        },
+        locate(requests) {
+          return group(requests, 2, (path, offset) => {
+            const { text, offsets, info } = lines(path);
+            check(Number.isSafeInteger(offset) && offset >= 0 && offset < text.length,
+              "expected an in-source UTF-16 offset: " + path);
+            let lo = 0, hi = offsets.length - 1;
+            while (hi - lo > 1) {
+              const mid = Math.floor((hi + lo) / 2);
+              if (offsets[mid] <= offset) lo = mid;
+              else hi = mid;
+            }
+            return { path, source_sha256: info.source_sha256, offset, line: lo + 1, column: offset - offsets[lo] + 1 };
+          });
+        },
+        between(requests) {
+          let remaining = 8 * 1024 * 1024;
+          return group(requests, 3, (path, left, right) => {
+            const { info, text } = file(path);
+            const start = unique(path, left) + left.length, end = unique(path, right);
+            check(start <= end, "overlapping or reversed anchors: " + path);
+            const body = text.slice(start, end);
+            remaining -= bytes(body);
+            check(remaining >= 0, "requested spans exceed 8 MiB");
+            return { path, source_sha256: info.source_sha256, start, end, text: body };
+          });
+        },
+        replace(requests) {
+          return { replace: draft(requests, 3, (path, from, to) => {
+            unique(path, from);
+            check(typeof to === "string" && from !== to, "expected a changed literal");
+            return [from, to, 1];
+          }) };
+        },
+        ranges(requests) {
+          const before = [];
+          const update = draft(requests, 4, (path, start, end, replacement) => {
+            before.push(window(path, start, end));
+            check(Array.isArray(replacement) && replacement.length, "expected replacement lines");
+            return [start, end, Array.from(replacement, line => {
+              check(typeof line === "string" && !/[\r\n\0]/.test(line), "invalid replacement line");
+              return line;
+            })];
+          });
+          return { before, plan: { update } };
+        },
+      };
+    },
+  });
+  Object.defineProperty(globalThis, "read_sources", {
+    value: async function read_sources(paths, options) {
+      return source_batch(await read_files(paths, options));
     },
   });
 

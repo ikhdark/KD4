@@ -641,7 +641,6 @@ fn event_record_needs_parse(rest: &[u8]) -> bool {
     };
     match event {
         b"token_count"
-        | b"thread_goal_updated"
         | b"thread_settings_applied"
         | b"task_started" => true,
         b"item_completed" => completed_item_needs_parse(rest),

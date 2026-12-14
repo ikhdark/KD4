@@ -136,11 +136,18 @@ def _lease_has_live_custody(api, row):
             return bool(api.job_active(job))
     if not (row.get("quarantined") or row.get("cleanupPending")):
         return False
-    # A vanished Job handle does not establish cleanup. An independently
-    # observed reboot can settle older rows; unknown/same-boot stay reserved.
+    # The exclusive lease lock and a missing Job alone do not prove cleanup.
+    # Retain explicit quarantine, unknown boot identity and preservation cases.
     before, now = row.get("bootId"), _boot_id()
-    return not (isinstance(before, str) and re.fullmatch(r"(?!0{32})[0-9a-f]{32}", before)
-                and now is not None and before != now)
+    if not (isinstance(before, str) and re.fullmatch(r"(?!0{32})[0-9a-f]{32}", before) and now):
+        return True
+    if before != now:
+        return False
+    if (row.get("quarantined", False) is not False or row.get("cleanupPending") is not True
+            or row.get("preserveDescendants", False) is not False):
+        return True
+    pid = row.get("pid")
+    return not (type(pid) is int and 0 < pid <= 0xFFFFFFFF and api.build_tree_absent(pid))
 
 
 class ResourceStateError(ValueError):
@@ -176,6 +183,16 @@ class _PdhValue(ctypes.Structure):
     _fields_ = [("status", w.DWORD), ("value", ctypes.c_double)]
 
 
+class _ProcessEntry(ctypes.Structure):
+    """PROCESSENTRY32W, including the pointer-sized default heap ID."""
+    _fields_ = [
+        ("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD),
+        ("heap", ctypes.c_size_t), ("module", w.DWORD), ("threads", w.DWORD),
+        ("parent", w.DWORD), ("priority", w.LONG), ("flags", w.DWORD),
+        ("image", w.WCHAR * 260),
+    ]
+
+
 class WindowsResources:
     def __init__(self):
         if os.name != "nt":
@@ -184,6 +201,9 @@ class WindowsResources:
         signatures = {
             "CreateFileW": ([w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE], w.HANDLE),
             "CloseHandle": ([w.HANDLE], w.BOOL),
+            "CreateToolhelp32Snapshot": ([w.DWORD, w.DWORD], w.HANDLE),
+            "Process32FirstW": ([w.HANDLE, ctypes.POINTER(_ProcessEntry)], w.BOOL),
+            "Process32NextW": ([w.HANDLE, ctypes.POINTER(_ProcessEntry)], w.BOOL),
             "OpenJobObjectW": ([w.DWORD, w.BOOL, w.LPCWSTR], w.HANDLE),
             "QueryInformationJobObject": ([w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, w.LPVOID], w.BOOL),
             "SetInformationJobObject": ([w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD], w.BOOL),
@@ -249,6 +269,38 @@ class WindowsResources:
         finally:
             if handle:
                 self.api.CloseHandle(handle)
+
+    def build_tree_absent(self, owner_pid):
+        # Called only after _active fences the row and observes no named Job.
+        # Owned builds are assigned suspended to a kill-on-close Job before
+        # resume. Also cover the pre-assignment window (direct child), PID
+        # reuse and build processes still draining after the last handle closes.
+        snapshot = self.api.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+            return False
+        try:
+            entry = _ProcessEntry()
+            entry.size = ctypes.sizeof(entry)
+            if not self.api.Process32FirstW(snapshot, ctypes.byref(entry)):
+                return False
+            saw_self = False
+            while True:
+                if entry.size < ctypes.sizeof(entry):
+                    return False
+                if owner_pid in (entry.pid, entry.parent):
+                    return False
+                saw_self |= entry.pid == os.getpid()
+                image = entry.image.lower().removesuffix(".exe")
+                if (image in {"cargo", "rustc", "rustdoc", "rustup", "clippy-driver",
+                              "link", "lld-link", "rust-lld"}
+                        or image.startswith(("cargo-", "build-script-"))):
+                    return False
+                entry.size = ctypes.sizeof(entry)
+                ctypes.set_last_error(0)
+                if not self.api.Process32NextW(snapshot, ctypes.byref(entry)):
+                    return saw_self and ctypes.get_last_error() == 18  # ERROR_NO_MORE_FILES
+        finally:
+            self.api.CloseHandle(snapshot)
 
     def job_memory(self, handle):
         value = (ctypes.c_uint64 * 2)()
@@ -2161,6 +2213,11 @@ def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lea
             if before_resume is not None:
                 before_resume()
 
+        if kwargs.get("preserve_descendants_on_success"):
+            # This mode can disable kill-on-close. Fence it before spawning.
+            with lease.api.coordination(lease.root):
+                lease.row["preserveDescendants"] = True
+                write_json_atomic(lease.path, lease.row)
         result = run_owned(lease.command, env=env, job_name=lease.job_name,
                            on_job_ready=prepare_cargo_child, on_job_stopped=lease.stopped,
                            on_poll=lease.poll if observe_output is None else poll, **kwargs)

@@ -697,11 +697,8 @@ impl WorldState {
                 .or_else(|| section.retained_rendering());
             let previously_observed = !matches!(&previous, PreviousSectionState::Absent)
                 || accepted_rendering.is_some();
-            // The verification ledger already has its own source marker.
-            // Preserve its standalone parser and bounded payload unchanged.
             let labeled = section.labels_extension_delivery() && !delivery.is_empty();
-            let annotation = (labeled && *id != "verification_ledger")
-                .then(|| extension_source_annotation(id));
+            let annotation = labeled.then(|| extension_source_annotation(id));
             let mut fallback_snapshot = None;
             let mut required = section.required();
             let mut rendered = Vec::with_capacity(delivery.len());

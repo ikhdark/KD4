@@ -445,9 +445,7 @@ pub(super) fn run_sampling_request<'a>(
                 let retry_input = prepare_sampling_prompt_for_client(
                     sess.clone_history().await,
                     turn_context.as_ref(),
-                    sess.services.git_workspace.as_ref(),
-                )
-                .await;
+                );
                 request_scaffold = sess
                     .request_scaffold_cache
                     .lock()

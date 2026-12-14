@@ -549,7 +549,6 @@ impl PermissionProfile {
             &[],
             NetworkSandboxPolicy::Restricted,
             /*exclude_tmpdir_env_var*/ false,
-            /*exclude_slash_tmp*/ false,
         )
     }
 
@@ -562,12 +561,10 @@ impl PermissionProfile {
         writable_roots: &[AbsolutePathBuf],
         network: NetworkSandboxPolicy,
         exclude_tmpdir_env_var: bool,
-        exclude_slash_tmp: bool,
     ) -> Self {
         let file_system = FileSystemSandboxPolicy::workspace_write(
             writable_roots,
             exclude_tmpdir_env_var,
-            exclude_slash_tmp,
         );
         Self::Managed {
             file_system: ManagedFileSystemPermissions::from_sandbox_policy(&file_system),

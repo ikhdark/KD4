@@ -139,7 +139,6 @@ pub enum LegacySandboxPolicy {
         writable_roots: Vec<AbsolutePathBuf>,
         network_access: bool,
         exclude_tmpdir_env_var: bool,
-        exclude_slash_tmp: bool,
     },
 }
 
@@ -157,12 +156,10 @@ impl LegacySandboxPolicy {
                 writable_roots,
                 network_access,
                 exclude_tmpdir_env_var,
-                exclude_slash_tmp,
             }) => Self::WorkspaceWrite {
                 writable_roots,
                 network_access,
                 exclude_tmpdir_env_var,
-                exclude_slash_tmp,
             },
             // A custom profile may have no exact legacy representation.
             Err(_) => Self::ReadOnly { network_access: false },

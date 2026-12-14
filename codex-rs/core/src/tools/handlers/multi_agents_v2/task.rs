@@ -8,7 +8,6 @@ use codex_agent_task_store::AgentReceipt;
 use codex_agent_task_store::AssignmentKind;
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTask;
-use codex_agent_task_store::ArchitectureContractV1;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptAmendment;
@@ -477,36 +476,23 @@ async fn build_evaluation_context(
     cwd: &Path,
     task: &AgentTask,
 ) -> Result<(Option<ColdReviewContext>, Vec<TaskReceiptHandoff>), FunctionCallError> {
-    let (kind_name, relation_kind) = match task.assignment.assignment_kind {
-        AssignmentKind::Review => ("review", RelationKind::Review),
-        AssignmentKind::Verification => ("verification", RelationKind::Verification),
-        AssignmentKind::Integration => ("integration", RelationKind::Integration),
-        _ => return Ok((None, Vec::new())),
-    };
+    if task.assignment.assignment_kind != AssignmentKind::Review {
+        return Ok((None, Vec::new()));
+    }
     let relation = task.assignment.relation.as_ref().ok_or_else(|| {
         FunctionCallError::RespondToModel(format!(
-            "{GET_AGENT_TASK_TOOL}: {kind_name} assignment is missing its evaluation target"
+            "{GET_AGENT_TASK_TOOL}: review assignment is missing its evaluation target"
         ))
     })?;
-    if relation.kind != relation_kind
-        || relation.target_assignment_ids.is_empty()
-        || (task.assignment.assignment_kind != AssignmentKind::Integration
-            && relation.target_assignment_ids.len() != 1)
+    if relation.kind != RelationKind::Review
+        || relation.target_assignment_ids.len() != 1
         || relation.target_assignment_ids.iter().any(|target| {
             !task.assignment.dependencies.contains(target)
         })
     {
         return Err(FunctionCallError::RespondToModel(format!(
-            "{GET_AGENT_TASK_TOOL}: {kind_name} assignment has an invalid evaluation relation"
+            "{GET_AGENT_TASK_TOOL}: review assignment has an invalid evaluation relation"
         )));
-    }
-    if task.assignment.assignment_kind == AssignmentKind::Integration {
-        let mut handoffs = Vec::with_capacity(task.assignment.dependencies.len());
-        for dependency in &task.assignment.dependencies {
-            let target = load_receipt_handoff_target(session, task, *dependency).await?;
-            handoffs.push(build_receipt_handoff(task, &target)?);
-        }
-        return Ok((None, handoffs));
     }
     let target = load_receipt_handoff_target(
         session,
@@ -535,18 +521,7 @@ async fn build_evaluation_context(
         })
         .into_iter()
         .collect();
-    let mut relevant_contracts = parse_risk_hint_contracts(&target.assignment.risk_hints);
-    if let Some(contract) = target
-        .receipt
-        .as_ref()
-        .and_then(|receipt| receipt.architecture_contract.as_ref())
-    {
-        relevant_contracts.push(serde_json::to_string(contract).map_err(|error| {
-            FunctionCallError::RespondToModel(format!(
-                "{GET_AGENT_TASK_TOOL}: invalid sealed architecture contract: {error}"
-            ))
-        })?);
-    }
+    let relevant_contracts = parse_risk_hint_contracts(&target.assignment.risk_hints);
     let nearest_tests = target
         .assignment
         .required_evidence
@@ -991,8 +966,6 @@ struct SubmitAgentReceiptArgs {
     #[serde(default)]
     risks: Vec<String>,
     next_action: Option<String>,
-    #[serde(default)]
-    architecture_contract: Option<ArchitectureContractV1>,
 }
 
 impl SubmitAgentReceiptArgs {
@@ -1079,7 +1052,6 @@ impl SubmitAgentReceiptArgs {
             blockers: self.blockers,
             risks: self.risks,
             next_action: self.next_action,
-            architecture_contract: self.architecture_contract,
             host_written_paths: None,
         })
     }
@@ -1300,8 +1272,6 @@ impl Serialize for GetAgentTaskResult {
         let mut value = serializer.serialize_struct(
             "GetAgentTaskResult",
             1 + usize::from(self.cold_review_context.is_some())
-                + usize::from(self.task.assignment.assignment_kind == AssignmentKind::Integration
-                    && !self.receipt_handoffs.is_empty())
                 + usize::from(self.bootstrap_recovery.is_some()),
         )?;
         value.serialize_field("task", &self.task)?;
@@ -1313,9 +1283,6 @@ impl Serialize for GetAgentTaskResult {
                 context,
                 target_receipt_handoff: self.receipt_handoffs.first(),
             })?;
-        }
-        if self.task.assignment.assignment_kind == AssignmentKind::Integration && !self.receipt_handoffs.is_empty() {
-            value.serialize_field("dependency_receipt_handoffs", &self.receipt_handoffs)?;
         }
         value.end()
     }
@@ -1524,14 +1491,9 @@ fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
             })
         })
     });
-    let handoffs = result.receipt_handoffs.iter().enumerate()
-        .take(MAX_PROJECTED_OBLIGATIONS_PER_KIND)
-        .map(|(index, handoff)| {
-            let pointer = if result.cold_review_context.is_some() {
-                "/cold_review_context/target_receipt_handoff".to_string()
-            } else {
-                format!("/dependency_receipt_handoffs/{index}")
-            };
+    let handoffs = result.receipt_handoffs.iter()
+        .map(|handoff| {
+            let pointer = "/cold_review_context/target_receipt_handoff";
             json!({
                 "assignment_id": handoff.assignment_id,
                 "attempt_id": handoff.current_attempt.attempt_id,
@@ -1560,7 +1522,7 @@ fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
         "target_receipt_scope": target_scope,
         "receipt_handoffs": {
             "count": result.receipt_handoffs.len(),
-            "policy": "Assigned target/dependency summaries, not verified proof. A null receipt means unavailable. Recover only the contract, receipt fields or captured evidence needed for the decision with read_tool_output JSON pointers. Same-team task reads remain available; workspace freshness is unverified.",
+            "policy": "Review target summaries, not verified proof. A null receipt means unavailable. Recover only the contract, receipt fields or captured evidence needed for the decision with read_tool_output JSON pointers. Same-team task reads remain available; workspace freshness is unverified.",
             "summaries": handoffs,
             "omitted_summaries": result.receipt_handoffs.len().saturating_sub(handoffs.len()),
             "context_recovery_json_pointers": result.cold_review_context.as_ref().map(|_| [
@@ -1570,13 +1532,8 @@ fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
                 "/cold_review_context/relevant_contracts",
                 "/cold_review_context/nearest_tests",
             ]),
-            "recovery_json_pointer": if result.cold_review_context.is_some() {
-                Some("/cold_review_context/target_receipt_handoff")
-            } else if task.assignment.assignment_kind == AssignmentKind::Integration && !result.receipt_handoffs.is_empty() {
-                Some("/dependency_receipt_handoffs")
-            } else {
-                None
-            },
+            "recovery_json_pointer": result.cold_review_context.as_ref()
+                .map(|_| "/cold_review_context/target_receipt_handoff"),
         },
         "assignment_id": task.assignment.assignment_id,
         "attempt_id": task.current_attempt.attempt_id,
@@ -1732,13 +1689,6 @@ fn append_receipt_projection_json_pointers(
             );
         }
     }
-    if selectors.len() < MAX_PREDETERMINED_JSON_POINTERS && receipt.architecture_contract.is_some() {
-        push_predetermined_json_pointer(
-            selectors,
-            format!("{id_prefix}:architecture-contract"),
-            format!("{pointer_prefix}/architecture_contract"),
-        );
-    }
 }
 
 fn receipt_projection_json_pointers(
@@ -1771,13 +1721,6 @@ fn task_projection_json_pointers(
             &mut selectors,
             "task:target-receipt-handoff",
             "/cold_review_context/target_receipt_handoff",
-        );
-    }
-    if task.assignment.assignment_kind == AssignmentKind::Integration && !result.receipt_handoffs.is_empty() {
-        push_predetermined_json_pointer(
-            &mut selectors,
-            "task:dependency-receipt-handoffs",
-            "/dependency_receipt_handoffs",
         );
     }
     for index in 0..task.dependency_admissions.len() {
@@ -1903,13 +1846,6 @@ fn task_projection_json_pointers(
             &mut selectors,
             "task:relationship",
             "/task/assignment/relation",
-        );
-    }
-    if task.assignment.architecture_contract_ref.is_some() {
-        push_predetermined_json_pointer(
-            &mut selectors,
-            "task:architecture-contract-reference",
-            "/task/assignment/architecture_contract_ref",
         );
     }
     if result.cold_review_context.is_some() {
@@ -2152,8 +2088,8 @@ fn get_agent_task_spec() -> ToolSpec {
         GET_AGENT_TASK_TOOL,
         "Read a durable task. In the full result, use result.task.current_attempt.state, result.task.receipt, and result.task for gates, evidence and recent observations. \
          With attempt_id, recover that exact result.attempt and its sealed result.receipt at the top level, even after a follow-up; this historical result is not acceptance or current gate state. \
-         Workers with review, verification or integration relations use their OWN assignment_id for compact \
-         target/dependency handoffs. Recover only needed contract, receipt or evidence fields \
+         Workers with a review relation use their OWN assignment_id for the compact \
+         target handoff. Recover only needed contract, receipt or evidence fields \
          with read_tool_output using canonical_recovery.artifact_id and the supplied JSON pointers. \
          A typed worker reading its own task may get the original launch capsule separately: use \
          read_tool_output with bootstrap_recovery.artifact_id and its json_pointer to read it exactly. \
@@ -2190,127 +2126,6 @@ fn get_agent_task_spec() -> ToolSpec {
 }
 
 fn submit_agent_receipt_spec() -> ToolSpec {
-    let architecture_criterion = object_schema(
-        [
-            (
-                "evidence_policy",
-                crate::tools::handlers::multi_agents_spec::criterion_evidence_policy_schema(),
-            ),
-            (
-                "id",
-                JsonSchema::string(Some("Stable acceptance-criterion id.".to_string())),
-            ),
-            (
-                "text",
-                JsonSchema::string(Some("Required observable outcome.".to_string())),
-            ),
-        ],
-        &["id", "text", "evidence_policy"],
-    );
-    let architecture_scope = object_schema(
-        [
-            (
-                "path",
-                JsonSchema::string(Some("Repository-relative path.".to_string())),
-            ),
-            (
-                "recursive",
-                JsonSchema::boolean(Some(
-                    "Whether this scope includes descendants of path.".to_string(),
-                )),
-            ),
-        ],
-        &["path", "recursive"],
-    );
-    let architecture_contract = object_schema(
-        [
-            (
-                "schema_version",
-                JsonSchema::integer(Some(
-                    "ArchitectureContractV1 version; currently 1.".to_string(),
-                )),
-            ),
-            (
-                "objective",
-                JsonSchema::string(Some("Authoritative worker objective.".to_string())),
-            ),
-            (
-                "acceptance_criteria",
-                JsonSchema::array(
-                    architecture_criterion,
-                    Some("Authoritative worker acceptance criteria.".to_string()),
-                ),
-            ),
-            (
-                "read_scope",
-                JsonSchema::array(
-                    architecture_scope.clone(),
-                    Some("Canonical worker read scope: primary inputs and overlap identity, not a read restriction.".to_string()),
-                ),
-            ),
-            (
-                "write_scope",
-                JsonSchema::array(
-                    architecture_scope.clone(),
-                    Some("Canonical worker write scope.".to_string()),
-                ),
-            ),
-            (
-                "stop_condition",
-                JsonSchema::string(Some("Authoritative worker stop condition.".to_string())),
-            ),
-            (
-                "risk_hints",
-                string_array_schema("Canonical worker risk hints."),
-            ),
-            (
-                "required_evidence",
-                string_array_schema(
-                    "Canonical worker evidence requirements. inspect:<normalized repository-relative file> requests a complete native read_file source_inspection receipt, not a test or semantic correctness claim.",
-                ),
-            ),
-            (
-                "prohibited_changes",
-                // The worker assignment must equal this sealed list, and a
-                // writable worker accepts typed prohibitions only.
-                JsonSchema::array(
-                    JsonSchema::one_of(
-                        vec![
-                            object_schema(
-                                [
-                                    ("kind", enum_schema(["paths"], "Prohibits changes under the listed scopes.")),
-                                    ("scopes", JsonSchema::array(architecture_scope, None)),
-                                ],
-                                &["kind", "scopes"],
-                            ),
-                            object_schema(
-                                [("kind", enum_schema(["create", "delete", "move"], "Prohibits this operation."))],
-                                &["kind"],
-                            ),
-                        ],
-                        None,
-                    ),
-                    Some("Canonical worker prohibitions. Typed entries only, e.g. [{\"kind\":\"delete\"}]; use [] for none. Free-text strings cannot authorize a writable worker.".to_string()),
-                ),
-            ),
-            (
-                "contract_claims",
-                string_array_schema("Canonical worker contract claims."),
-            ),
-        ],
-        &[
-            "schema_version",
-            "objective",
-            "acceptance_criteria",
-            "read_scope",
-            "write_scope",
-            "stop_condition",
-            "risk_hints",
-            "required_evidence",
-            "prohibited_changes",
-            "contract_claims",
-        ],
-    );
     let criterion_result = object_schema(
         [
             (
@@ -2422,7 +2237,6 @@ fn submit_agent_receipt_spec() -> ToolSpec {
                             .to_string(),
                     )).allow_null(),
                 ),
-                ("architecture_contract", architecture_contract.allow_null()),
             ],
             &["status", "summary", "criterion_results", "declared_changes"],
         ),

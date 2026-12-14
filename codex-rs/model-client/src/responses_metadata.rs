@@ -5,7 +5,6 @@ use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
 use codex_analytics::CompactionTrigger;
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::InternalSessionSource;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSource;
@@ -312,13 +311,9 @@ pub fn subagent_header_value(session_source: &SessionSource) -> Option<String> {
         SessionSource::SubAgent(subagent_source) => match subagent_source {
             SubAgentSource::Review => Some("review".to_string()),
             SubAgentSource::Compact => Some("compact".to_string()),
-            SubAgentSource::MemoryConsolidation => Some("memory_consolidation".to_string()),
             SubAgentSource::ThreadSpawn { .. } => Some("collab_spawn".to_string()),
             SubAgentSource::Other(label) => Some(label.clone()),
         },
-        SessionSource::Internal(InternalSessionSource::MemoryConsolidation) => {
-            Some("memory_consolidation".to_string())
-        }
         SessionSource::Cli
         | SessionSource::VSCode
         | SessionSource::Exec
@@ -336,7 +331,6 @@ pub fn subagent_metadata_kind(session_source: &SessionSource) -> Option<String> 
         | SessionSource::Exec
         | SessionSource::Mcp
         | SessionSource::Custom(_)
-        | SessionSource::Internal(_)
         | SessionSource::Unknown => None,
     }
 }

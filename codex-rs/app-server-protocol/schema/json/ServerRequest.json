@@ -1462,22 +1462,6 @@
           "properties": {
             "kind": {
               "enum": [
-                "slash_tmp"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "SlashTmpV2FileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "enum": [
                 "unknown"
               ],
               "type": "string"

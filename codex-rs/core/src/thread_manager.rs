@@ -806,7 +806,7 @@ impl ThreadManager {
                 )));
             }
             let actual_thread_id = thread.session_configured().thread_id;
-            if thread.session_source.is_internal() || actual_thread_id != thread_id {
+            if actual_thread_id != thread_id {
                 return Err(CodexErr::InvalidRequest(format!(
                     "thread {thread_id} does not match MCP refresh target {actual_thread_id}"
                 )));
@@ -1561,12 +1561,9 @@ impl ThreadManagerState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         threads
-            .iter()
-            .filter_map(|(thread_id, thread)| {
-                (!thread.session_source.is_internal()
-                    && removing.get(thread_id) != Some(&ThreadRemovalPhase::Committed))
-                .then_some(*thread_id)
-            })
+            .keys()
+            .filter(|thread_id| removing.get(*thread_id) != Some(&ThreadRemovalPhase::Committed))
+            .copied()
             .collect()
     }
 
@@ -1659,8 +1656,7 @@ impl ThreadManagerState {
             });
         }
         for (child, thread) in threads.iter() {
-            if !thread.session_source.is_internal()
-                && let SessionSource::SubAgent(SubAgentSource::ThreadSpawn { parent_thread_id, .. }) =
+            if let SessionSource::SubAgent(SubAgentSource::ThreadSpawn { parent_thread_id, .. }) =
                     &thread.session_source
             {
                 // Loaded source takes precedence over retained registry entries.
@@ -1766,9 +1762,6 @@ impl ThreadManagerState {
             .await
             .iter()
             .filter_map(|(thread_id, thread)| {
-                if thread.session_source.is_internal() {
-                    return None;
-                }
                 match &thread.session_source {
                     SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                         parent_thread_id,
@@ -1784,8 +1777,7 @@ impl ThreadManagerState {
     pub(crate) async fn get_thread(&self, thread_id: ThreadId) -> CodexResult<Arc<CodexThread>> {
         let threads = self.threads.read().await;
         match threads.get(&thread_id) {
-            Some(thread) if !thread.session_source.is_internal()
-                && !self.removal_is_committed(thread_id) => Ok(thread.clone()),
+            Some(thread) if !self.removal_is_committed(thread_id) => Ok(thread.clone()),
             Some(_) | None => Err(CodexErr::ThreadNotFound(thread_id)),
         }
     }

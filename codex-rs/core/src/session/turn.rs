@@ -155,7 +155,6 @@ use crate::session::turn_execution::SamplingRequestBaselines;
 use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session::turn_execution::TurnExecutionControl;
 use crate::session_startup_prewarm::SessionStartupPrewarmResolution;
-use crate::stable_context::StableContextTarget;
 use crate::state::SamplingAdmission;
 use crate::state::TerminalWakeResult;
 use crate::stream_events_utils::FinalizedAssistantOutput;
@@ -197,35 +196,11 @@ fn ordinary_continuation_cause(
     }
 }
 
-pub(crate) async fn prepare_sampling_prompt_for_client(
+pub(crate) fn prepare_sampling_prompt_for_client(
     history: ContextManager,
     turn_context: &TurnContext,
-    git_workspace: &crate::git_workspace::GitWorkspaceCache,
 ) -> PreparedPromptInput {
-    prepare_sampling_prompt_with_workspace_identity(history, turn_context, None, git_workspace)
-}
-
-pub(crate) fn prepare_sampling_prompt_with_workspace_identity(
-    history: ContextManager,
-    turn_context: &TurnContext,
-    workspace_identity: Option<&crate::git_workspace::WorkspaceEvidenceIdentity>,
-    git_workspace: &crate::git_workspace::GitWorkspaceCache,
-) -> PreparedPromptInput {
-    if turn_context.config.completed_tool_history_projection {
-        history.prepare_for_sampling_prompt_with_completed_tool_projection(
-            &turn_context.model_info.input_modalities,
-            StableContextTarget::Sampling,
-            workspace_identity,
-            git_workspace,
-        )
-    } else {
-        history.prepare_for_sampling_prompt_with_workspace_freshness(
-            &turn_context.model_info.input_modalities,
-            StableContextTarget::Sampling,
-            workspace_identity,
-            git_workspace,
-        )
-    }
+    history.prepare_for_sampling_prompt(&turn_context.model_info.input_modalities)
 }
 
 pub(super) struct OpenedRemoteProject;
@@ -946,12 +921,7 @@ pub(crate) fn run_turn<'a>(
                     let normalization_guard = turn_context
                         .turn_timing_state
                         .begin_local_phase(TurnLocalPhase::Normalization);
-                    let prepared = prepare_sampling_prompt_for_client(
-                        history,
-                        turn_context.as_ref(),
-                        sess.services.git_workspace.as_ref(),
-                    )
-                    .await;
+                    let prepared = prepare_sampling_prompt_for_client(history, turn_context.as_ref());
                     drop(normalization_guard);
                     Ok::<_, CodexErr>(prepared)
                 })
@@ -1693,7 +1663,6 @@ pub(crate) fn run_turn<'a>(
                         // hooks. Missing prose must not trigger an effectful hook.
                         if candidate.is_none()
                             && !output_state.has_answer()
-                            && !matches!(turn_context.session_source, SessionSource::Internal(_))
                             && !generation_budget_error_reported
                         {
                             if !output_state.missing_answer_repair_attempted
@@ -1968,7 +1937,6 @@ pub(crate) fn run_turn<'a>(
                         output_state.reconcile_revision(&completion_output_revision);
                         if candidate.is_none()
                             && !output_state.has_answer()
-                            && !matches!(turn_context.session_source, SessionSource::Internal(_))
                             && !generation_budget_error_reported
                         {
                             emit_status_affecting_turn_error(
@@ -3866,24 +3834,6 @@ fn try_run_sampling_request<'a>(
         let bound_context_attempts = Arc::new(Mutex::new(HashSet::new()));
         let boundary_bound_context_attempts = Arc::clone(&bound_context_attempts);
         let boundary_pending_tool_manifest = Arc::clone(&pending_tool_manifest);
-        let boundary_workspace_freshness_notices = prompt
-            .input
-            .iter()
-            .flat_map(|item| match item {
-                ResponseItem::Message { role, content, .. } if role == "developer" => content
-                    .iter()
-                    .filter_map(|item| match item {
-                        ContentItem::InputText { text }
-                            if text.starts_with("<workspace_evidence_invalidation>\n") =>
-                        {
-                            Some(text.clone())
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            })
-            .collect::<Vec<_>>();
         let attempt_prepared: AttemptPreparedCallback = Arc::new(move |identity| {
             let sess = Arc::clone(&boundary_session);
             // Retain the request's own coordinator after detach or successor install.
@@ -3897,7 +3847,6 @@ fn try_run_sampling_request<'a>(
             let harness_build = boundary_harness_build.clone();
             let bound_context_attempts = Arc::clone(&boundary_bound_context_attempts);
             let pending_tool_manifest = Arc::clone(&boundary_pending_tool_manifest);
-            let workspace_freshness_notices = boundary_workspace_freshness_notices.clone();
             Box::pin(async move {
                 turn_timing_state
                     .record_next_sample_block_reason_async(NextSampleBlockReason::WaitingForGate).await;
@@ -3986,41 +3935,12 @@ fn try_run_sampling_request<'a>(
                         &identity.physical_attempt_id,
                     )
                     .await;
-                // Notices accumulate in the prompt, so persisting every text at every
-                // boundary grows the rollout quadratically. Persist each text once
-                // per rollout; later boundaries keep its position as a digest reference.
-                let notice_digests = workspace_freshness_notices
-                    .iter()
-                    .map(|notice| {
-                        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(notice.as_bytes()))
-                    })
-                    .collect::<Vec<_>>();
-                let workspace_freshness_notices = {
-                    let persisted = sess
-                        .persisted_freshness_notice_digests
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    workspace_freshness_notices
-                        .into_iter()
-                        .zip(&notice_digests)
-                        .map(|(notice, digest)| {
-                            if persisted.contains(digest) {
-                                format!(
-                                    "<workspace_evidence_invalidation_ref sha256=\"{digest}\"/>"
-                                )
-                            } else {
-                                notice
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                };
                 persist_sampling_prefix_before_dispatch(
                     sess.as_ref(),
                     manifest,
                     SamplingBoundaryItem {
                         sampling_request_id: identity.sampling_request_id.clone(),
                         physical_attempt_id: identity.physical_attempt_id.clone(),
-                        workspace_freshness_notices,
                         turn_id: Some(turn_id),
                         unresolved_context,
                         timing_checkpoint: Some(timing_checkpoint),
@@ -4032,10 +3952,6 @@ fn try_run_sampling_request<'a>(
                 // Their all-commits barrier belongs to terminalization; requiring
                 // quiescence here can starve sampling while background tools poll.
                 sess.flush_rollout().await?;
-                sess.persisted_freshness_notice_digests
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .extend(notice_digests);
                 drop(persistence_guard);
                 if turn_context.session_source.is_non_root_agent() {
                     // Recheck each physical attempt after transport preparation,

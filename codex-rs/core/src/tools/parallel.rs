@@ -1507,8 +1507,7 @@ impl ToolCallRuntime {
         // writer can change files without a terminal mutation revision, and a
         // completed process can return bytes produced before admission. Never
         // refresh or batch-reassociate these bytes with a post-call identity.
-        // History authenticates the output independently and appends an unknown
-        // freshness notice; it does not suppress the process result or handle.
+        // History records unknown freshness without suppressing the result or handle.
         Self::register_workspace_evidence_observation(
             session,
             turn,

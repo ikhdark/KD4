@@ -370,6 +370,118 @@
         parts.some(part => !part || part === "." || part === "..")) return undefined;
     return drive ? normalized[0].toUpperCase() + normalized.slice(1) : normalized;
   };
+
+  Object.defineProperty(globalThis, "hash_files", {
+    value: async function hash_files(paths) {
+      const requested = Array.isArray(paths) && Array.from(paths);
+      if (!requested || !requested.length || requested.length > 64 || !requested.every(patchPath))
+        throw new TypeError("expected 1–64 file paths");
+      const sources = await acquirePatchSources([...new Set(requested)]);
+      return requested.map(path => ({ path, receipt: sources.get(path) }));
+    },
+  });
+
+  Object.defineProperty(globalThis, "compare_files", {
+    value: async function compare_files(pairs) {
+      if (!Array.isArray(pairs) || !pairs.length || pairs.length > 32)
+        throw new TypeError("expected 1–32 file pairs");
+      const paths = Array.from(pairs, pair => {
+        if (!Array.isArray(pair) || pair.length !== 2) throw new TypeError("expected two paths");
+        return [pair[0], pair[1]];
+      });
+      const files = await hash_files(paths.flat());
+      return paths.map((_, i) => {
+        const left = files[2 * i], right = files[2 * i + 1];
+        return { left, right, same_bytes: left.receipt.sha256 === right.receipt.sha256 &&
+          left.receipt.bytes_hashed === right.receipt.bytes_hashed };
+      });
+    },
+  });
+
+  // Match the native counted-replacement model: every site is located on
+  // the same original image, even when a replacement contains another term.
+  const previewReplacements = (before, edits) => {
+    if (!Array.isArray(before) || !before.length || before.length > 32 ||
+        !Array.isArray(edits) || !edits.length || edits.length > patchLimit)
+      throw new TypeError("expected 1–32 originals and 1–64 replacements");
+    const files = new Map(), endpoints = new Set();
+    for (const row of before) {
+      const { path } = row;
+      const original = full_read_text(row);
+      const r = row.value.initial;
+      const key = publishedPathKey(r.path);
+      if (!key || !patchPath(path) || files.has(path) || endpoints.has(key) || r.git_source ||
+          !patchHash(r.source_sha256) || !(r.readback_sha256 === r.source_sha256 ||
+            (r.snapshot_original_utf8 === true && (r.canonical_sha256 ?? r.source_sha256) === r.source_sha256)))
+        throw new TypeError("expected distinct live original UTF-8 files");
+      endpoints.add(key);
+      files.set(path, { original, key, hash: r.source_sha256, sites: [] });
+    }
+    let remainingSites = 100000, remainingChars = 8 * 1024 * 1024;
+    const replace = Array.from(edits, item => {
+      if (!Array.isArray(item) || (item.length !== 3 && item.length !== 4))
+        throw new TypeError("expected [path,from,to,count=1]");
+      const [path, from, to, count = 1] = item;
+      const file = files.get(path);
+      if (!file || typeof from !== "string" || !from || !from.isWellFormed() ||
+          typeof to !== "string" || !to.isWellFormed() || from === to ||
+          !Number.isSafeInteger(count) || count < 1)
+        throw new TypeError("expected an original path, distinct literals and positive count");
+      const { original, sites } = file;
+      let found = 0;
+      for (let at = original.indexOf(from); at >= 0; at = original.indexOf(from, at + from.length)) {
+        if (--remainingSites < 0) throw new RangeError("too many replacement sites");
+        sites.push({ at, end: at + from.length, to });
+        ++found;
+      }
+      if (found !== count) throw new Error("literal count mismatch in " + path + ": expected " + count + ", found " + found);
+      return [path, file.hash, from, to, count];
+    });
+    const expected = Array.from(files, ([path, { original, hash, key, sites }]) => {
+      const parts = [];
+      let offset = 0;
+      for (const { at, end, to } of sites.sort((a, b) => a.at - b.at)) {
+        if (at < offset) throw new Error("overlapping replacements: " + path);
+        remainingChars -= at - offset + to.length;
+        if (remainingChars < 0) throw new RangeError("preview exceeds 8 Mi UTF-16 units");
+        parts.push(original.slice(offset, at), to);
+        offset = end;
+      }
+      remainingChars -= original.length - offset;
+      if (remainingChars < 0) throw new RangeError("preview exceeds 8 Mi UTF-16 units");
+      parts.push(original.slice(offset));
+      const text = parts.join("");
+      if (text === original) throw new Error("unused or unchanged original: " + path);
+      return { path, key, source_sha256: hash, text };
+    });
+    return { plan: { replace }, expected };
+  };
+  Object.defineProperty(globalThis, "preview_replacements", { value: previewReplacements });
+
+  Object.defineProperty(globalThis, "review_replacements", {
+    value: async function review_replacements(patch, before, edits) {
+      // Regenerate the expected bytes, never trust a caller-edited preview.
+      let review;
+      try {
+        const { expected } = previewReplacements(before, edits);
+        review = await review_patch(patch, before);
+        const targets = new Map(expected.map(file => [file.key, file]));
+        if (review.readbacks.length !== targets.size) throw new Error("incomplete change inventory");
+        for (const row of review.readbacks) {
+          const key = publishedPathKey(row.value.initial.path);
+          const target = targets.get(key);
+          if (!target || full_read_text(row) !== target.text)
+            throw new Error("unexpected postimage: " + row.path);
+          targets.delete(key);
+        }
+        return { review, exact_postimages: true };
+      } catch (cause) {
+        throw Object.assign(new Error("replacement review unverified; do not replay the write: " + cause.message,
+          { cause }), { evidence: { patch, before, review, failure: cause.evidence } });
+      }
+    },
+  });
+
   Object.defineProperty(globalThis, "diff_turn_changes", {
     value: async function diff_turn_changes(paths) {
       if (paths !== undefined && (!Array.isArray(paths) || !paths.length || !paths.every(patchPath)))

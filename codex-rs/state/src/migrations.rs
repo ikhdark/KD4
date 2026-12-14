@@ -37,8 +37,8 @@ pub(crate) fn runtime_state_migrator() -> Migrator {
     runtime_migrator(&STATE_MIGRATOR)
 }
 
-/// Keep the deployed DROP and the compatibility restoration invisible until
-/// both have committed. SQLx's inner migration transactions become savepoints.
+/// Keep historical data transfers atomic with the corresponding schema drops.
+/// SQLx's inner migration transactions become savepoints.
 pub(crate) async fn run_state_migrations(
     pool: &SqlitePool,
     migrator: &Migrator,
@@ -101,7 +101,42 @@ pub(crate) async fn run_state_migrations(
                 }
             }
         }
+        // On a direct upgrade from 18..46, migration 47 drops the original
+        // values and 51 recreates only defaults. Stage them under the same
+        // writer lock so 73 can archive them without changing shipped SQL.
+        let preserve_modes = migrator.version_exists(73)
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 18)
+                    AND NOT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 47)",
+            )
+            .fetch_one(&mut *transaction).await?;
+        if preserve_modes {
+            sqlx::query(
+                "CREATE TEMP TABLE migration_47_modes AS
+                 SELECT id, memory_mode FROM threads WHERE memory_mode <> 'enabled'",
+            )
+            .execute(&mut *transaction).await?;
+        }
         migrator.run_direct(None, &mut *transaction, false).await?;
+        if preserve_modes {
+            sqlx::query(
+                "INSERT INTO migration_73_data (source, thread_id, payload)
+                 SELECT 'threads', id, json_object('memory_mode', memory_mode)
+                 FROM temp.migration_47_modes",
+            )
+            .execute(&mut *transaction).await?;
+            sqlx::query("DROP TABLE temp.migration_47_modes").execute(&mut *transaction).await?;
+        }
+        if migrator.version_exists(73)
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'migration_73_data')",
+            )
+            .fetch_one(&mut *transaction).await?
+            && !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM migration_73_data)")
+                .fetch_one(&mut *transaction).await?
+        {
+            sqlx::query("DROP TABLE migration_73_data").execute(&mut *transaction).await?;
+        }
         transaction.commit().await?;
     }
     Ok(())

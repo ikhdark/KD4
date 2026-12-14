@@ -227,7 +227,6 @@ fn render_special_path(rendered: &mut String, value: &FileSystemSpecialPath) {
         FileSystemSpecialPath::Minimal => (":minimal", None),
         FileSystemSpecialPath::ProjectRoots { subpath } => (":workspace_roots", subpath.as_deref()),
         FileSystemSpecialPath::Tmpdir => (":tmpdir", None),
-        FileSystemSpecialPath::SlashTmp => (":slash_tmp", None),
         FileSystemSpecialPath::Unknown { path, subpath } => (path.as_str(), subpath.as_deref()),
     };
     match subpath {

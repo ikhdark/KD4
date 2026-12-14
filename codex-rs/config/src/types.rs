@@ -765,7 +765,6 @@ impl From<ShellEnvironmentPolicyToml> for ShellEnvironmentPolicy {
             exclude,
             r#set,
             include_only,
-            use_profile: false,
         }
     }
 }

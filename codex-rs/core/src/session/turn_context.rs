@@ -888,7 +888,6 @@ impl Session {
     fn supports_effort_updates(turn: &TurnContext) -> bool {
         turn.model_info.supports_reasoning_effort_updates
             && !turn.session_source.is_non_root_agent()
-            && !matches!(turn.session_source, SessionSource::Internal(_))
     }
 
     /// A settings update that lands while a turn has not yet prepared a model

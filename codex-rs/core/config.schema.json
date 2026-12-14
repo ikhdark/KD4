@@ -2824,10 +2824,6 @@
       "description": "Base URL for ChatGPT backend services other than model inference.",
       "type": "string"
     },
-    "check_for_update_on_startup": {
-      "description": "Startup update preference retained for compatibility (default `true`). KD4 CLI does not check at startup; doctor probes independently.",
-      "type": "boolean"
-    },
     "config_version": {
       "default": 1,
       "description": "Version of the persisted configuration shape. An absent value is the current version; any other value is rejected.",

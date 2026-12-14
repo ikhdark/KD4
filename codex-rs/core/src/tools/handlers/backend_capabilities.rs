@@ -113,7 +113,6 @@ pub(crate) fn shell_environment_policy_identity(
         "exclude": policy.exclude.iter().map(|pattern| (pattern.to_string(), pattern.is_case_insensitive())).collect::<Vec<_>>(),
         "set": policy.r#set.iter().collect::<BTreeMap<_, _>>(),
         "include_only": policy.include_only.iter().map(|pattern| (pattern.to_string(), pattern.is_case_insensitive())).collect::<Vec<_>>(),
-        "use_profile": policy.use_profile,
     }))
 }
 

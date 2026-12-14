@@ -231,7 +231,6 @@ pub enum FileSystemSpecialPath {
         subpath: Option<PathBuf>,
     },
     Tmpdir,
-    SlashTmp,
     /// WARNING: `:special_path` tokens are part of config compatibility.
     /// Do not make older runtimes reject newly introduced tokens.
     /// New parser support should be additive, while unknown values must stay
@@ -922,7 +921,7 @@ impl FileSystemSandboxPolicy {
                 return true;
             }
 
-            let (writes, writes_root, writes_slash_tmp) = write_targets.get_or_init(|| {
+            let (writes, writes_root) = write_targets.get_or_init(|| {
                 let writes: HashSet<_> = self.entries.iter()
                     .filter(|entry| entry.access.can_write())
                     .map(|entry| &entry.path)
@@ -930,21 +929,11 @@ impl FileSystemSandboxPolicy {
                 let writes_root = writes.contains(&FileSystemPath::Special {
                     value: FileSystemSpecialPath::Root,
                 });
-                let writes_slash_tmp = writes.iter().any(|path| {
-                    matches!(path, FileSystemPath::Path { path } if path.as_path() == Path::new("/tmp"))
-                        || matches!(path, FileSystemPath::Special { value: FileSystemSpecialPath::SlashTmp })
-                });
-                (writes, writes_root, writes_slash_tmp)
+                (writes, writes_root)
             });
             !writes.contains(&entry.path)
-                && !match &entry.path {
-                    FileSystemPath::Path { path } => {
-                        (*writes_root && path.as_path().parent().is_none())
-                            || (*writes_slash_tmp && path.as_path() == Path::new("/tmp"))
-                    }
-                    FileSystemPath::Special { value: FileSystemSpecialPath::SlashTmp } => *writes_slash_tmp,
-                    _ => false,
-                }
+                && !matches!(&entry.path, FileSystemPath::Path { path }
+                    if *writes_root && path.as_path().parent().is_none())
         })
     }
 
@@ -953,12 +942,10 @@ impl FileSystemSandboxPolicy {
     pub fn workspace_write(
         writable_roots: &[AbsolutePathBuf],
         exclude_tmpdir_env_var: bool,
-        exclude_slash_tmp: bool,
     ) -> Self {
         Self::workspace_write_with_gitdirs(
             writable_roots,
             exclude_tmpdir_env_var,
-            exclude_slash_tmp,
             &mut GitdirCache::default(),
         )
     }
@@ -966,7 +953,6 @@ impl FileSystemSandboxPolicy {
     fn workspace_write_with_gitdirs(
         writable_roots: &[AbsolutePathBuf],
         exclude_tmpdir_env_var: bool,
-        exclude_slash_tmp: bool,
         gitdirs: &mut GitdirCache,
     ) -> Self {
         let mut entries = vec![FileSystemSandboxEntry {
@@ -982,9 +968,6 @@ impl FileSystemSandboxPolicy {
             },
             access: FileSystemAccessMode::Write,
         });
-        // Retain the legacy field in persisted and wire representations, but
-        // `/tmp` has no Windows runtime meaning and must never grant access.
-        let _ = exclude_slash_tmp;
         if !exclude_tmpdir_env_var {
             entries.push(FileSystemSandboxEntry {
                 path: FileSystemPath::Special {
@@ -1028,7 +1011,6 @@ impl FileSystemSandboxPolicy {
         let SandboxPolicy::WorkspaceWrite {
             writable_roots,
             exclude_tmpdir_env_var,
-            exclude_slash_tmp,
             ..
         } = sandbox_policy
         else {
@@ -1038,7 +1020,6 @@ impl FileSystemSandboxPolicy {
         let mut file_system_policy = Self::workspace_write_with_gitdirs(
             writable_roots,
             *exclude_tmpdir_env_var,
-            *exclude_slash_tmp,
             &mut gitdirs,
         );
         // workspace_write already expands the explicit roots. Only the cwd
@@ -1539,7 +1520,6 @@ impl FileSystemSandboxPolicy {
                 let mut workspace_root_writable = false;
                 let mut writable_roots = Vec::new();
                 let mut tmpdir_writable = false;
-                let mut slash_tmp_writable = false;
                 let mut unbridgeable_root_write = false;
 
                 for entry in &self.entries {
@@ -1578,11 +1558,6 @@ impl FileSystemSandboxPolicy {
                                     tmpdir_writable = true;
                                 }
                             }
-                            FileSystemSpecialPath::SlashTmp => {
-                                if entry.access.can_write() {
-                                    slash_tmp_writable = true;
-                                }
-                            }
                             FileSystemSpecialPath::Unknown { .. } => {}
                         },
                     }
@@ -1606,12 +1581,10 @@ impl FileSystemSandboxPolicy {
                         ),
                         network_access: network_policy.is_enabled(),
                         exclude_tmpdir_env_var: !tmpdir_writable,
-                        exclude_slash_tmp: !slash_tmp_writable,
                     }
                 } else if unbridgeable_root_write
                     || !writable_roots.is_empty()
                     || tmpdir_writable
-                    || slash_tmp_writable
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -1707,12 +1680,10 @@ impl From<&SandboxPolicy> for FileSystemSandboxPolicy {
             SandboxPolicy::WorkspaceWrite {
                 writable_roots,
                 exclude_tmpdir_env_var,
-                exclude_slash_tmp,
                 ..
             } => FileSystemSandboxPolicy::workspace_write(
                 writable_roots,
                 *exclude_tmpdir_env_var,
-                *exclude_slash_tmp,
             ),
         }
     }
@@ -1800,8 +1771,7 @@ fn special_paths_share_target(left: &FileSystemSpecialPath, right: &FileSystemSp
     match (left, right) {
         (FileSystemSpecialPath::Root, FileSystemSpecialPath::Root)
         | (FileSystemSpecialPath::Minimal, FileSystemSpecialPath::Minimal)
-        | (FileSystemSpecialPath::Tmpdir, FileSystemSpecialPath::Tmpdir)
-        | (FileSystemSpecialPath::SlashTmp, FileSystemSpecialPath::SlashTmp) => true,
+        | (FileSystemSpecialPath::Tmpdir, FileSystemSpecialPath::Tmpdir) => true,
         (
             FileSystemSpecialPath::ProjectRoots { subpath: left },
             FileSystemSpecialPath::ProjectRoots { subpath: right },
@@ -1822,16 +1792,12 @@ fn special_paths_share_target(left: &FileSystemSpecialPath, right: &FileSystemSp
 
 /// Matches cwd-independent special paths against absolute `Path` entries when
 /// they name the same location.
-///
-/// We intentionally only fold the special paths whose concrete meaning is
-/// stable without a cwd, such as `/` and `/tmp`.
 fn special_path_matches_absolute_path(
     value: &FileSystemSpecialPath,
     path: &AbsolutePathBuf,
 ) -> bool {
     match value {
         FileSystemSpecialPath::Root => path.as_path().parent().is_none(),
-        FileSystemSpecialPath::SlashTmp => path.as_path() == Path::new("/tmp"),
         _ => false,
     }
 }
@@ -1949,7 +1915,6 @@ fn resolve_file_system_special_path(
                 Some(tmpdir)
             }
         }
-        FileSystemSpecialPath::SlashTmp => None,
     }
 }
 
@@ -2126,7 +2091,6 @@ fn legacy_runtime_file_system_policy_for_cwd(
     let SandboxPolicy::WorkspaceWrite {
         writable_roots,
         exclude_tmpdir_env_var,
-        exclude_slash_tmp,
         ..
     } = sandbox_policy
     else {
@@ -2148,8 +2112,6 @@ fn legacy_runtime_file_system_policy_for_cwd(
         },
     ];
 
-    // Compatibility-only on Windows; do not materialize a POSIX `/tmp` root.
-    let _ = exclude_slash_tmp;
     if !*exclude_tmpdir_env_var {
         entries.push(FileSystemSandboxEntry {
             path: FileSystemPath::Special {

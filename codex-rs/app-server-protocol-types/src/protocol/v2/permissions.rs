@@ -361,7 +361,6 @@ pub enum FileSystemSpecialPath {
         subpath: Option<PathBuf>,
     },
     Tmpdir,
-    SlashTmp,
     Unknown {
         path: String,
         subpath: Option<PathBuf>,
@@ -382,7 +381,6 @@ enum FileSystemSpecialPathInput {
         subpath: Option<PathBuf>,
     },
     Tmpdir {},
-    SlashTmp {},
     Unknown {
         path: String,
         subpath: Option<PathBuf>,
@@ -405,7 +403,6 @@ impl<'de> Deserialize<'de> for FileSystemSpecialPath {
                 Self::ProjectRoots { subpath }
             }
             FileSystemSpecialPathInput::Tmpdir {} => Self::Tmpdir,
-            FileSystemSpecialPathInput::SlashTmp {} => Self::SlashTmp,
             FileSystemSpecialPathInput::Unknown { path, subpath } => Self::Unknown { path, subpath },
         })
     }
@@ -432,7 +429,6 @@ impl From<CoreFileSystemSpecialPath> for FileSystemSpecialPath {
             CoreFileSystemSpecialPath::Minimal => Self::Minimal,
             CoreFileSystemSpecialPath::ProjectRoots { subpath } => Self::ProjectRoots { subpath },
             CoreFileSystemSpecialPath::Tmpdir => Self::Tmpdir,
-            CoreFileSystemSpecialPath::SlashTmp => Self::SlashTmp,
             CoreFileSystemSpecialPath::Unknown { path, subpath } => Self::Unknown { path, subpath },
         }
     }
@@ -445,7 +441,6 @@ impl From<FileSystemSpecialPath> for CoreFileSystemSpecialPath {
             FileSystemSpecialPath::Minimal => Self::Minimal,
             FileSystemSpecialPath::ProjectRoots { subpath } => Self::ProjectRoots { subpath },
             FileSystemSpecialPath::Tmpdir => Self::Tmpdir,
-            FileSystemSpecialPath::SlashTmp => Self::SlashTmp,
             FileSystemSpecialPath::Unknown { path, subpath } => Self::Unknown { path, subpath },
         }
     }

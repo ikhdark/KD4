@@ -29,7 +29,6 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::digest_writer::DigestWriter;
-use crate::workspace::SourcePathChangeObservation;
 use crate::workspace::WorkspaceEvidenceIdentity;
 use codex_tool_artifacts::remint_tool_history_artifact_for_thread;
 
@@ -882,7 +881,7 @@ pub struct ToolHistorySubstitution {
 /// The projection sent in the previous sampling request, keyed by the prepared
 /// (pre-projection) items it was computed from. Later requests, including a new
 /// user turn's, extend it instead of recomputing it; see
-/// [`ToolHistoryState::project_continuation_with_workspace_cache`].
+/// [`ToolHistoryState::project_continuation`].
 #[derive(Clone, Debug)]
 pub struct SamplingProjectionAnchor {
     pub prepared_items: Arc<[ResponseItem]>,
@@ -1025,11 +1024,6 @@ pub struct ToolHistoryState {
     recovered_artifacts: BTreeMap<String, RecoveredArtifactCoverage>,
     #[serde(default)]
     workspace_evidence: BTreeMap<String, WorkspaceEvidenceObservation>,
-    /// Current runtimes record completed code-mode carriers that authoritatively
-    /// contained no workspace-observing nested calls. Absence remains unknown
-    /// for legacy ledgers and therefore fails closed.
-    #[serde(default)]
-    non_workspace_code_mode_calls: BTreeSet<String>,
     /// Exact, bounded nested results can survive invalidation of their carrier.
     /// Legacy ledgers have no such provenance and continue to fail closed.
     #[serde(default)]
@@ -1061,8 +1055,6 @@ pub struct WorkspaceEvidenceObservation {
     revision: Option<WorkspaceEvidenceIdentity>,
     #[serde(default)]
     source_dependencies: BTreeSet<SourceDependencyV1>,
-    #[serde(default)]
-    source_path_observations: Vec<SourcePathChangeObservation>,
     // Recorded paths are attribution, not necessarily an exhaustive input set.
     #[serde(default)]
     source_scope_complete: bool,
@@ -1100,7 +1092,6 @@ impl WorkspaceEvidenceObservation {
             successful: response_item_output_success(item) != Some(false),
             revision,
             source_dependencies,
-            source_path_observations: Vec::new(),
             source_scope_complete: false,
             source_scope_version: 2,
             source_dependencies_current,
@@ -1110,14 +1101,6 @@ impl WorkspaceEvidenceObservation {
     pub fn with_source_scope_complete(mut self, complete: bool) -> Self {
         self.source_scope_complete = complete;
         self.source_scope_version = 2;
-        self
-    }
-
-    pub fn with_source_path_observations(
-        mut self,
-        source_path_observations: Vec<SourcePathChangeObservation>,
-    ) -> Self {
-        self.source_path_observations = source_path_observations;
         self
     }
 }
@@ -2416,7 +2399,6 @@ impl ToolHistoryState {
             && self.untracked_consumption.is_empty()
             && self.internal_artifact_origins.is_empty()
             && self.workspace_evidence.is_empty()
-            && self.non_workspace_code_mode_calls.is_empty()
             && self.code_mode_nested_evidence.is_empty()
             && self.exposed_representations.is_empty()
             && self.retired_failure_pins.is_empty()
@@ -2676,13 +2658,8 @@ impl ToolHistoryState {
         changed
     }
 
-    pub fn register_non_workspace_code_mode_call(&mut self, call_id: String) {
-        self.register_non_workspace_code_mode_call_if_changed(call_id);
-    }
-
     fn register_non_workspace_code_mode_call_if_changed(&mut self, call_id: String) -> bool {
-        let removed = self.workspace_evidence.remove(&call_id).is_some();
-        self.non_workspace_code_mode_calls.insert(call_id) || removed
+        self.workspace_evidence.remove(&call_id).is_some()
     }
 
     /// Records exposure-ledger entries that were created or lowered in rank by
@@ -2876,33 +2853,11 @@ impl ToolHistoryState {
         changed
     }
 
-    /// Returns the items unchanged. Freshness is carried by receipt and pin
-    /// metadata (`source_dependencies_current`), not by appended notices, so
-    /// nearby comments about freshness notices describe a retired mechanism;
-    /// the workspace arguments are kept for the callers' shared signature.
-    pub fn project_workspace_freshness_with_cache(
-        &self,
-        items: Arc<[ResponseItem]>,
-        _workspace_identity: Option<&WorkspaceEvidenceIdentity>,
-        _git_workspace: &impl Sync,
-    ) -> ToolHistoryProjection {
-        ToolHistoryProjection {
-            items: Arc::clone(&items),
-            unreplaced_items: items,
-            substitutions: Arc::from([]),
-        }
-    }
-
     /// Sampling retains the working set across user turns. A final answer is
     /// not a checkpoint: a follow-up may make the same evidence actionable.
     /// Phase checkpoints (explicit or context-pressure) and budgeted
     /// compaction remain retirement owners.
-    pub fn project_sampling_with_workspace_cache(
-        &self,
-        items: Arc<[ResponseItem]>,
-        _workspace_identity: Option<&WorkspaceEvidenceIdentity>,
-        _git_workspace: &impl Sync,
-    ) -> ToolHistoryProjection {
+    pub fn project_sampling(&self, items: Arc<[ResponseItem]>) -> ToolHistoryProjection {
         let checkpointed = self.apply_checkpoint_pins(&items);
         ToolHistoryProjection {
             items: Arc::clone(&checkpointed),
@@ -3012,17 +2967,12 @@ impl ToolHistoryState {
     /// Each rewrite moved the provider's prompt-prefix cache boundary back to
     /// that item, and evicting evidence the model had just read made it re-read
     /// the same files. Earlier items, across user turns too, therefore keep
-    /// exactly the representation they were sent with. Freshness invalidations
-    /// are appended after new history, preserving the complete earlier request
-    /// prefix. Returns `None` when the anchor no longer prefixes the prepared
-    /// items or a phase checkpoint follows it, in which case the caller runs the
-    /// full projection.
-    pub fn project_continuation_with_workspace_cache(
+    /// exactly the representation they were sent with. Recompute the full
+    /// projection only if the anchor no longer matches or a checkpoint follows.
+    pub fn project_continuation(
         &self,
         anchor: &SamplingProjectionAnchor,
         prepared_items: Arc<[ResponseItem]>,
-        _workspace_identity: Option<&WorkspaceEvidenceIdentity>,
-        _git_workspace: &impl Sync,
     ) -> Option<ToolHistoryProjection> {
         let anchored_len = anchor.prepared_items.len();
         if !Arc::ptr_eq(&prepared_items, &anchor.prepared_items)
@@ -3034,18 +2984,12 @@ impl ToolHistoryState {
         let tail = &prepared_items[anchored_len..];
         // Agent messages and real user requests both continue the earlier
         // layout, so the provider's cached prefix survives a new user turn.
-        // Only a phase checkpoint (or compaction) re-lays out the prompt and
-        // retires evidence and accumulated freshness notices. Consolidating
-        // notices at a user turn re-sent everything after the first of them
-        // uncached, which cost far more than the mostly cached notices reclaimed.
         if Self::has_phase_checkpoint(tail) {
             return None;
         }
         let extend = |base: &Arc<[ResponseItem]>| -> Arc<[ResponseItem]> {
             if Arc::ptr_eq(base, &anchor.prepared_items) {
-                // No earlier projection changed the prefix (including by
-                // appending freshness notices). The transport-ready input is
-                // already base + tail; do not deep-copy it a second time.
+                // The prepared input already contains the unchanged prefix and tail.
                 Arc::clone(&prepared_items)
             } else if tail.is_empty() {
                 Arc::clone(base)
@@ -3065,150 +3009,12 @@ impl ToolHistoryState {
         } else {
             extend(&anchor.projection.unreplaced_items)
         };
-        // This path only appends items and freshness notices. The anchored
-        // receipts and their indices are unchanged, so retain their proven hashes.
+        // The anchored receipts and their indices are unchanged.
         Some(ToolHistoryProjection {
             items,
             unreplaced_items,
             substitutions: Arc::clone(&anchor.projection.substitutions),
         })
-    }
-
-    pub fn requires_workspace_evidence_validation(&self, _items: &[ResponseItem]) -> bool {
-        // Historical outputs are not assertions about the current checkout.
-        false
-    }
-
-    pub fn can_use_root_only_workspace_identity(&self, items: &[ResponseItem]) -> bool {
-        // is_current ignores Git digests when an observation has path watches.
-        // Keep legacy, missing and partially scoped evidence on the full-capture
-        // path, including nested results and recovered artifact origins.
-        let requirements = self.workspace_evidence_requirements(items);
-        let covered = |observation: &WorkspaceEvidenceObservation| {
-            // An explicitly unavailable, unscoped observation stays unknown
-            // for every current identity. Scanning cannot improve its proof;
-            // retain normal projection/invalidation without requiring digests.
-            if observation.source_dependencies.is_empty()
-                && observation
-                    .revision
-                    .as_ref()
-                    .is_some_and(|identity| identity.unavailable)
-            {
-                return true;
-            }
-            observation.has_complete_source_scope()
-                && observation.revision.as_ref().is_some_and(|identity| {
-                    !identity.unavailable && identity.repository_root.is_some()
-                })
-                && !observation.source_dependencies.is_empty()
-                && observation.source_path_observations.len()
-                    == observation.source_dependencies.len()
-                && observation
-                    .source_path_observations
-                    .iter()
-                    .map(SourcePathChangeObservation::source_dependency)
-                    .collect::<BTreeSet<_>>()
-                    == observation.source_dependencies
-        };
-        !requirements.is_empty()
-            && requirements.iter().all(|(call_id, origin)| {
-                self.workspace_evidence.get(origin).is_some_and(covered)
-                    && self
-                        .code_mode_nested_evidence
-                        .get(call_id)
-                        .is_none_or(|nested| {
-                            nested.values().all(|result| covered(&result.observation))
-                        })
-            })
-    }
-
-
-
-    fn workspace_evidence_requirements(&self, items: &[ResponseItem]) -> BTreeMap<String, String> {
-        // A missing observation in an older ledger does not prove that an
-        // artifact was independent of workspace contents. Retained original
-        // arguments can still prove the current known-writer/history cases.
-        let calls = items
-            .iter()
-            .filter_map(|item| match item {
-                ResponseItem::FunctionCall {
-                    name,
-                    arguments,
-                    call_id,
-                    ..
-                }
-                | ResponseItem::CustomToolCall {
-                    name,
-                    input: arguments,
-                    call_id,
-                    ..
-                } => Some((
-                    name,
-                    arguments,
-                    call_id,
-                    self.workspace_evidence.contains_key(call_id)
-                        || tool_call_observes_workspace_parts(name, arguments),
-                )),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let non_workspace_command_origins = calls
-            .iter()
-            .filter(|(name, _, _, observes)| tool_observes_workspace(name) && !observes)
-            .map(|(_, _, call_id, _)| call_id.as_str())
-            .collect::<BTreeSet<_>>();
-        let mut requirements = BTreeMap::<String, String>::new();
-        for &(name, arguments, call_id, observes_workspace) in &calls {
-            // Code-mode's `functions.exec` carrier can contain repository
-            // reads even though the carrier itself is not a host executable.
-            // Explicitly registered evidence is authoritative for any other
-            // tool whose current classifier no longer exposes that detail.
-            let code_mode_workspace_state_unknown = name == "functions.exec"
-                && !self.non_workspace_code_mode_calls.contains(call_id)
-                && !self.workspace_evidence.contains_key(call_id);
-            let call_observes_workspace = code_mode_workspace_state_unknown || observes_workspace;
-            if call_observes_workspace || self.workspace_evidence.contains_key(call_id) {
-                requirements.insert(call_id.clone(), call_id.clone());
-                continue;
-            }
-            if name != "read_tool_output" {
-                continue;
-            }
-            let Some(artifact_id) = read_tool_output_artifact_id(arguments) else {
-                continue;
-            };
-            let origin = self
-                .artifact_call_ids
-                .get(&artifact_id)
-                .and_then(|call_id| self.candidates.get(call_id));
-            match origin {
-                Some(candidate)
-                    if (candidate.tool_identity == "functions.exec"
-                        && !self
-                            .non_workspace_code_mode_calls
-                            .contains(&candidate.call_id))
-                        || self.workspace_evidence.contains_key(&candidate.call_id)
-                        || (tool_observes_workspace(&candidate.tool_identity)
-                            && !non_workspace_command_origins
-                                .contains(candidate.call_id.as_str())) =>
-                {
-                    requirements.insert(call_id.clone(), candidate.call_id.clone());
-                }
-                Some(_) => {}
-                None => {
-                    // Legacy or missing provenance cannot safely establish that recovered
-                    // output was independent of the workspace revision.
-                    requirements.insert(
-                        call_id.clone(),
-                        self.artifact_call_ids
-                            .get(&artifact_id)
-                            .cloned()
-                            .unwrap_or_else(|| call_id.clone()),
-                    );
-                }
-            };
-        }
-        requirements
     }
 
     /// Match literal substrings, including overlapping or arbitrary legacy handles.
@@ -3418,8 +3224,6 @@ impl ToolHistoryState {
             .retain(|call_id, _| live.contains(call_id));
         self.workspace_evidence
             .retain(|call_id, _| live.contains(call_id));
-        self.non_workspace_code_mode_calls
-            .retain(|call_id| live.contains(call_id));
         self.code_mode_nested_evidence.retain(|parent, results| {
             if !live.contains(parent) {
                 let count = results.len();
@@ -4367,7 +4171,6 @@ pub async fn remint_tool_history_state_for_fork(
         codex_home, source_thread_id, target_thread_id, state,
     ).await?;
     let workspace_evidence = state.workspace_evidence;
-    let non_workspace_code_mode_calls = state.non_workspace_code_mode_calls;
     let mut code_mode_nested_evidence = state.code_mode_nested_evidence;
     let mut reminted_identities = BTreeSet::<(String, u64, String)>::new();
     let mut reminted_candidates = BTreeMap::new();
@@ -4448,7 +4251,6 @@ pub async fn remint_tool_history_state_for_fork(
         recovered_ranges: state.recovered_ranges,
         recovered_artifacts,
         workspace_evidence,
-        non_workspace_code_mode_calls,
         code_mode_nested_evidence,
         internal_artifact_origins,
         artifact_directory_members: state.artifact_directory_members,
@@ -4884,14 +4686,6 @@ fn classify_workspace_tool_call_from_arguments(
         source_dependencies,
         source_scope_complete,
     }
-}
-
-fn tool_call_observes_workspace_parts(tool_identity: &str, arguments: &str) -> bool {
-    if !tool_observes_workspace(tool_identity) {
-        return false;
-    }
-    let arguments = serde_json::from_str(arguments).ok();
-    workspace_call_observes_from_arguments(tool_identity, arguments.as_ref())
 }
 
 /// Blocking-lane admission wrapper with the same authority contract as

@@ -41,9 +41,7 @@ pub fn normalize_write_prohibitions(root: &Path, values: &[WriteProhibition])
 pub fn require_write_contract(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
     -> StoreResult<()>
 {
-    if !matches!(assignment.capability_profile,
-        CapabilityProfile::ScopedSourceWrite | CapabilityProfile::IntegratorSourceWrite)
-    {
+    if assignment.capability_profile != CapabilityProfile::ScopedSourceWrite {
         if !assignment.write_scope.is_empty() {
             return Err(StoreError::InvalidAssignment("read-only assignments cannot declare write scopes".into()));
         }
@@ -114,8 +112,7 @@ impl<'a> SourceWriteAuthorizer<'a> {
     pub(crate) fn authorize(&mut self, path: &str, operation: SourceWriteOperation) -> StoreResult<()> {
         crate::scope::require_normalized_write_path(path)?;
         let assignment = self.assignment;
-        if !matches!(assignment.capability_profile,
-            CapabilityProfile::ScopedSourceWrite | CapabilityProfile::IntegratorSourceWrite)
+        if assignment.capability_profile != CapabilityProfile::ScopedSourceWrite
             || path.split('/').any(|part| part.eq_ignore_ascii_case(".git"))
             || !assignment.write_scope.iter().any(|scope| self.paths.covers(scope, path, false))
         {

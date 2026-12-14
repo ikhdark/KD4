@@ -817,10 +817,6 @@ pub(crate) struct Session {
     /// Last tool-surface definition queued for this rollout. Repeated requests persist a compact
     /// reference while the terminal barrier remains the durability owner.
     pub(super) queued_tool_manifest_hash: std::sync::Mutex<Option<String>>,
-    /// SHA-256 digests of freshness notices whose text a sampling boundary in this
-    /// rollout already persisted. Later boundaries reference them by digest.
-    pub(super) persisted_freshness_notice_digests:
-        std::sync::Mutex<std::collections::HashSet<String>>,
     /// Owns terminal coordinators so request cancellation cannot strand a claimed turn.
     pub(crate) terminal_tasks: tokio_util::task::TaskTracker,
     /// Writer retirement can outlive the loop's bounded shutdown observation.
@@ -1921,7 +1917,6 @@ impl Session {
                 request_scaffold_cache: Default::default(),
                 turn_config_cache: Default::default(),
                 queued_tool_manifest_hash: Default::default(),
-                persisted_freshness_notice_digests: Default::default(),
                 terminal_tasks: tokio_util::task::TaskTracker::new(),
                 persistence_tasks: tokio_util::task::TaskTracker::new(),
                 request_capture_tasks: tokio_util::task::TaskTracker::new(),

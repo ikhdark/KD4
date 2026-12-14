@@ -7,7 +7,6 @@ use crate::context_manager::normalize;
 use crate::event_mapping::has_non_contextual_dev_message_content;
 use crate::event_mapping::is_contextual_dev_message_content;
 use crate::event_mapping::is_contextual_user_message;
-use crate::workspace::WorkspaceEvidenceIdentity;
 use crate::stable_context::StableContextManifest;
 use crate::stable_context::StableContextTarget;
 use crate::stable_context::project_stable_context;
@@ -954,78 +953,24 @@ impl ContextManager {
         prepared
     }
 
-    pub fn prepare_for_sampling_prompt_with_completed_tool_projection(
+    pub fn prepare_for_sampling_prompt(
         self,
         input_modalities: &[InputModality],
-        target: StableContextTarget,
-        workspace_identity: Option<&WorkspaceEvidenceIdentity>,
-        git_workspace: &impl Sync,
     ) -> PreparedPromptInput {
-        debug_assert_eq!(target, StableContextTarget::Sampling);
-        self.prepare_for_prompt_with_completed_tool_projection_target(
-            input_modalities,
-            target,
-            workspace_identity,
-            git_workspace,
-            true,
-        )
-    }
-
-    pub fn requires_workspace_evidence_validation(&self) -> bool {
-        self.tool_history
-            .requires_workspace_evidence_validation(self.items.as_slice())
-    }
-
-    pub fn can_use_root_only_workspace_identity(&self) -> bool {
-        self.tool_history
-            .can_use_root_only_workspace_identity(self.items.as_slice())
-    }
-
-    pub fn prepare_for_sampling_prompt_with_workspace_freshness(
-        self,
-        input_modalities: &[InputModality],
-        target: StableContextTarget,
-        workspace_identity: Option<&WorkspaceEvidenceIdentity>,
-        git_workspace: &impl Sync,
-    ) -> PreparedPromptInput {
-        debug_assert_eq!(target, StableContextTarget::Sampling);
-        self.prepare_for_prompt_with_completed_tool_projection_target(
-            input_modalities,
-            target,
-            workspace_identity,
-            git_workspace,
-            false,
-        )
-    }
-
-    fn prepare_for_prompt_with_completed_tool_projection_target(
-        self,
-        input_modalities: &[InputModality],
-        target: StableContextTarget,
-        workspace_identity: Option<&WorkspaceEvidenceIdentity>,
-        git_workspace: &impl Sync,
-        completed_tool_projection: bool,
-    ) -> PreparedPromptInput {
+        let target = StableContextTarget::Sampling;
         let tool_history = Arc::clone(&self.tool_history);
-        // Only sampling requests anchor on the previous request's projection.
-        let anchor_slot = (target == StableContextTarget::Sampling)
-            .then(|| Arc::clone(&self.sampling_projection_anchor));
+        let anchor_slot = Arc::clone(&self.sampling_projection_anchor);
         let prepared = self.prepare_for_prompt_target(input_modalities, target);
         let items = prepared.shared_items();
         let fallback_items = prepared.shared_fallback_items();
         let shares_input = Arc::ptr_eq(&items, &fallback_items);
-        if let (Some(anchor_slot), true) = (anchor_slot.as_ref(), shares_input) {
+        if shares_input {
             let anchor = anchor_slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(projection) = anchor.as_ref().and_then(|anchor| {
-                tool_history.project_continuation_with_workspace_cache(
-                    &anchor.anchor,
-                    Arc::clone(&items),
-                    workspace_identity,
-                    git_workspace,
-                )
+                tool_history.project_continuation(&anchor.anchor, Arc::clone(&items))
             }) {
                 tracing::debug!(target: "codex_core::context_manager::history",
                     tool_history_projection_policy = "stable_sampling_continuation",
@@ -1050,43 +995,22 @@ impl ContextManager {
                 return prepared;
             }
         }
-        let project = |items: Arc<[ResponseItem]>| {
-            if completed_tool_projection || ToolHistoryState::has_phase_checkpoint(&items) {
-                tracing::debug!(target: "codex_core::context_manager::history",
-                    tool_history_projection_policy = "sampling_checkpoints_and_freshness",
-                    "selected provider-bound tool history projection"
-                );
-                tool_history.project_sampling_with_workspace_cache(
-                    items,
-                    workspace_identity,
-                    git_workspace,
-                )
-            } else {
-                tracing::debug!(target: "codex_core::context_manager::history",
-                    tool_history_projection_policy = "workspace_freshness_only",
-                    "selected provider-bound tool history projection"
-                );
-                tool_history.project_workspace_freshness_with_cache(
-                    items,
-                    workspace_identity,
-                    git_workspace,
-                )
-            }
-        };
-        let projection = project(Arc::clone(&items));
+        tracing::debug!(target: "codex_core::context_manager::history",
+            tool_history_projection_policy = "sampling_checkpoints",
+            "selected provider-bound tool history projection"
+        );
+        let projection = tool_history.project_sampling(Arc::clone(&items));
         // Most prompts have identical sampling and fallback input. Reuse this
         // request's projection, including its substitutions;
         // a distinct fallback must still be projected independently.
         let fallback_projection = if shares_input {
             projection.clone()
         } else {
-            project(fallback_items)
+            tool_history.project_sampling(fallback_items)
         };
         let prepared =
             apply_tool_history_projection(prepared, projection.clone(), fallback_projection, None);
-        if let Some(anchor_slot) = anchor_slot
-            && shares_input
-        {
+        if shares_input {
             *anchor_slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -1388,7 +1312,7 @@ impl ContextManager {
                 )
             });
         // A checkpoint after the anchor makes sampling re-project (see
-        // project_continuation_with_workspace_cache); estimate that prompt,
+        // project_continuation); estimate that prompt,
         // or the pins that relieve pressure would not count against it.
         if let Some((prepared, projected)) = anchor
             && (Arc::ptr_eq(items, &prepared) || items.starts_with(&prepared))
@@ -2480,7 +2404,7 @@ fn apply_tool_history_projection(
     mut input: PreparedPromptInput,
     projection: ToolHistoryProjection,
     fallback_projection: ToolHistoryProjection,
-    // Only supplied after project_continuation_with_workspace_cache has proven
+    // Only supplied after project_continuation has proven
     // that this projection extends the anchor. Do not compare that prefix again.
     continuation: Option<&SamplingProjectionCacheEntry>,
 ) -> PreparedPromptInput {

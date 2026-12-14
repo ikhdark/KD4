@@ -16,7 +16,6 @@ use codex_protocol::permissions::escape_glob_literal_path;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::canonicalize_preserving_symlinks;
-use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -365,12 +364,6 @@ fn resolve_uri_permission_path(path: &FileSystemPath<PathUri>, cwd: &PathUri) ->
                 Some(subpath) => subpath.to_str().and_then(|subpath| cwd.join(subpath).ok()),
                 None => Some(cwd.clone()),
             },
-            FileSystemSpecialPath::SlashTmp
-                if cwd.infer_path_convention() == Some(PathConvention::Posix) =>
-            {
-                cwd.join("/tmp").ok()
-            }
-            FileSystemSpecialPath::SlashTmp => None,
             FileSystemSpecialPath::Tmpdir
             | FileSystemSpecialPath::Minimal
             | FileSystemSpecialPath::Unknown { .. } => None,
@@ -659,9 +652,6 @@ fn resolve_permission_path(path: &FileSystemPath, cwd: &Path) -> Option<Absolute
                     AbsolutePathBuf::from_absolute_path(PathBuf::from(tmpdir)).ok()
                 }
             }
-            FileSystemSpecialPath::SlashTmp => AbsolutePathBuf::from_absolute_path("/tmp")
-                .ok()
-                .filter(|path| path.as_path().is_dir()),
             FileSystemSpecialPath::Minimal | FileSystemSpecialPath::Unknown { .. } => None,
         },
     }

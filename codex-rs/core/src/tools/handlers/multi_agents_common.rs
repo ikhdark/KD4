@@ -10,7 +10,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::ResponseInputItem;
-use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_tools::ToolOutputProjectionMetadata;
@@ -149,17 +148,6 @@ pub(crate) fn thread_spawn_source(
 /// can send the child agent out with the wrong provider or runtime policy.
 pub(crate) fn build_agent_spawn_config(turn: &TurnContext) -> Result<Config, FunctionCallError> {
     let mut config = build_agent_shared_config(turn)?;
-    // Keep the admitting turn's settings if the provider lacks the preferred pair.
-    if let Some(astra) = turn.available_models.iter().find(|model| {
-        model.model == "gpt-6.3-astra"
-            && model
-                .supported_reasoning_efforts
-                .iter()
-                .any(|level| level.effort == ReasoningEffort::Medium)
-    }) {
-        config.model = Some(astra.model.clone());
-        config.model_reasoning_effort = Some(ReasoningEffort::Medium);
-    }
     config.base_instructions = (!turn.model_info.uses_default_base_instructions)
         .then(|| turn.base_instructions.text.clone());
     // Read-only work defaults to Standard. Otherwise leave the tier unset to

@@ -727,11 +727,6 @@ pub enum SandboxPolicy {
         /// `false`.
         #[serde(default)]
         exclude_tmpdir_env_var: bool,
-
-        /// Legacy persisted-data field for the retired `/tmp` writable root.
-        /// It is accepted but has no effect on Windows. Defaults to `false`.
-        #[serde(default)]
-        exclude_slash_tmp: bool,
     },
 }
 
@@ -842,7 +837,6 @@ impl SandboxPolicy {
             writable_roots: vec![],
             network_access: false,
             exclude_tmpdir_env_var: false,
-            exclude_slash_tmp: false,
         }
     }
 
@@ -887,14 +881,12 @@ impl SandboxPolicy {
             SandboxPolicy::WorkspaceWrite {
                 writable_roots,
                 exclude_tmpdir_env_var,
-                exclude_slash_tmp,
                 network_access: _,
             } => {
                 // Start from explicitly configured writable roots.
                 let mut roots: Vec<AbsolutePathBuf> = writable_roots.clone();
 
-                // Always include the Windows working directory. The legacy
-                // exclusion fields remain readable for persisted policy data.
+                // Always include the Windows working directory.
                 // TODO(mbolin): cwd param should be AbsolutePathBuf.
                 let cwd_absolute = AbsolutePathBuf::from_absolute_path(cwd);
                 match cwd_absolute {
@@ -908,8 +900,6 @@ impl SandboxPolicy {
                         );
                     }
                 }
-
-                let _ = exclude_slash_tmp;
 
                 // Include the configured temporary directory unless explicitly excluded.
                 // TMPDIR is not guaranteed to be defined on Windows, but
@@ -1020,9 +1010,6 @@ pub enum EventMsg {
 
     /// Ack the client's configure message.
     SessionConfigured(SessionConfiguredEvent),
-
-    /// Legacy goal metadata, retained only to decode existing rollouts.
-    ThreadGoalUpdated(ThreadGoalUpdatedEvent),
 
     /// Incremental MCP startup progress updates.
     McpStartupUpdate(McpStartupUpdateEvent),
@@ -4582,7 +4569,6 @@ pub enum SessionSource {
     Exec,
     Mcp,
     Custom(String),
-    Internal(InternalSessionSource),
     SubAgent(SubAgentSource),
     #[serde(other)]
     Unknown,
@@ -4653,14 +4639,6 @@ impl FromStr for ThreadSource {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case")]
-pub enum InternalSessionSource {
-    // Legacy rollout origin only; no memory worker is registered.
-    MemoryConsolidation,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
 pub enum SubAgentSource {
     Review,
     Compact,
@@ -4674,8 +4652,6 @@ pub enum SubAgentSource {
         #[serde(default)]
         agent_role: Option<String>,
     },
-    // Legacy rollout origin only; no memory worker is registered.
-    MemoryConsolidation,
     Other(String),
 }
 
@@ -4687,7 +4663,6 @@ impl fmt::Display for SessionSource {
             SessionSource::Exec => f.write_str("exec"),
             SessionSource::Mcp => f.write_str("mcp"),
             SessionSource::Custom(source) => f.write_str(source),
-            SessionSource::Internal(source) => write!(f, "internal_{source}"),
             SessionSource::SubAgent(sub_source) => write!(f, "subagent_{sub_source}"),
             SessionSource::Unknown => f.write_str("unknown"),
         }
@@ -4717,15 +4692,8 @@ impl SessionSource {
         })
     }
 
-    pub fn is_internal(&self) -> bool {
-        matches!(self, SessionSource::Internal(_))
-    }
-
     pub fn is_non_root_agent(&self) -> bool {
-        matches!(
-            self,
-            SessionSource::Internal(_) | SessionSource::SubAgent(_)
-        )
+        matches!(self, SessionSource::SubAgent(_))
     }
 
     pub fn get_nickname(&self) -> Option<String> {
@@ -4763,7 +4731,7 @@ impl SessionSource {
             | SessionSource::Exec
             | SessionSource::Mcp
             | SessionSource::Unknown => Some(Product::Codex),
-            SessionSource::Internal(_) | SessionSource::SubAgent(_) => None,
+            SessionSource::SubAgent(_) => None,
         }
     }
 
@@ -4782,7 +4750,6 @@ impl SessionSource {
             | SessionSource::Exec
             | SessionSource::Mcp
             | SessionSource::Custom(_)
-            | SessionSource::Internal(_)
             | SessionSource::Unknown => None,
         }
     }
@@ -4793,7 +4760,6 @@ impl fmt::Display for SubAgentSource {
         match self {
             SubAgentSource::Review => f.write_str("review"),
             SubAgentSource::Compact => f.write_str("compact"),
-            SubAgentSource::MemoryConsolidation => f.write_str("memory_consolidation"),
             SubAgentSource::ThreadSpawn {
                 parent_thread_id,
                 depth,
@@ -4812,7 +4778,6 @@ impl SubAgentSource {
             SubAgentSource::Review => "review",
             SubAgentSource::Compact => "compact",
             SubAgentSource::ThreadSpawn { .. } => "thread_spawn",
-            SubAgentSource::MemoryConsolidation => "memory_consolidation",
             SubAgentSource::Other(other) => other,
         }
     }
@@ -4824,16 +4789,7 @@ impl SubAgentSource {
             } => Some(*parent_thread_id),
             SubAgentSource::Review
             | SubAgentSource::Compact
-            | SubAgentSource::MemoryConsolidation
             | SubAgentSource::Other(_) => None,
-        }
-    }
-}
-
-impl fmt::Display for InternalSessionSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            InternalSessionSource::MemoryConsolidation => f.write_str("memory_consolidation"),
         }
     }
 }
@@ -4927,6 +4883,7 @@ pub struct SessionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<SessionContextWindow>,
 }
+
 
 impl Default for SessionMeta {
     fn default() -> Self {
@@ -5034,10 +4991,6 @@ pub struct SessionDiagnosticsItem {
 pub struct SamplingBoundaryItem {
     pub sampling_request_id: String,
     pub physical_attempt_id: String,
-    /// Exact developer freshness notices in the prepared sampling prompt.
-    /// Audit-only: never replay these as canonical conversation history.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub workspace_freshness_notices: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     #[serde(default)]
@@ -6030,49 +5983,6 @@ impl<'de> Deserialize<'de> for SessionConfiguredEvent {
             rollout_path: wire.rollout_path,
         })
     }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "protocol/")]
-pub enum ThreadGoalStatus {
-    Active,
-    Paused,
-    Blocked,
-    UsageLimited,
-    BudgetLimited,
-    Complete,
-}
-
-
-
-
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "protocol/")]
-pub struct ThreadGoal {
-    pub thread_id: ThreadId,
-    pub objective: String,
-    pub status: ThreadGoalStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub token_budget: Option<i64>,
-    pub tokens_used: i64,
-    pub time_used_seconds: i64,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "protocol/")]
-pub struct ThreadGoalUpdatedEvent {
-    pub thread_id: ThreadId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub turn_id: Option<String>,
-    pub goal: ThreadGoal,
 }
 
 /// User's decision in response to an ExecApprovalRequest.

@@ -1185,8 +1185,23 @@ function Invoke-CodexPublishProbe {
     finally {
         foreach ($path in @($stdoutPath, $stderrPath)) {
             if ($path) {
-                try { [IO.File]::Delete($path) }
-                catch { Write-Warning "Could not remove probe output $path : $($_.Exception.Message)" }
+                # Windows can still be releasing inherited output handles after job exit.
+                # Retry only sharing/lock violations, without masking the probe result.
+                for ($attempt = 0; ; $attempt++) {
+                    try {
+                        [IO.File]::Delete($path)
+                        break
+                    }
+                    catch {
+                        $cause = $_.Exception.GetBaseException()
+                        if ($attempt -ge 10 -or $cause -isnot [IO.IOException] -or
+                            ($cause.HResult -band 0xffff) -notin @(32, 33)) {
+                            Write-Warning "Could not remove probe output $path : $($cause.Message)"
+                            break
+                        }
+                        Start-Sleep -Milliseconds 100
+                    }
+                }
             }
         }
     }
@@ -3190,7 +3205,7 @@ function Restart-CodexDesktop {
         [string]$LocalCodexHome,
         [string]$LocalCodexSqliteHome,
         [ValidateRange(1, 120)]
-        [int]$ActivationTimeoutSeconds = 15
+        [int]$ActivationTimeoutSeconds = 60
     )
 
     $desktopPath = Get-CodexDesktopExecutableProof
@@ -3263,7 +3278,25 @@ function Restart-CodexDesktop {
         -LocalCodexHome $LocalCodexHome `
         -LocalCodexSqliteHome $LocalCodexSqliteHome
 
-    $activationDeadline = [DateTime]::UtcNow.AddSeconds($ActivationTimeoutSeconds)
+    Wait-CodexDesktopRuntimeProof -DesktopPath $desktopPath -LocalCliPath $LocalCliPath `
+        -LocalCodexHome $LocalCodexHome -RuntimeReceiptPath $runtimeReceiptPath `
+        -ActivationTimeoutSeconds $ActivationTimeoutSeconds
+    Write-ProofLine "desktopRestart" "restarted"
+}
+
+function Wait-CodexDesktopRuntimeProof {
+    param(
+        [string]$desktopPath,
+        [string]$LocalCliPath,
+        [string]$LocalCodexHome,
+        [string]$RuntimeReceiptPath,
+        [int]$ActivationTimeoutSeconds
+    )
+
+    # Cold GUI startup can precede app-server initialization by tens of seconds.
+    # Share one monotonic deadline across discovery, receipt and live proof.
+    $activation = [Diagnostics.Stopwatch]::StartNew()
+    $budgetMilliseconds = $ActivationTimeoutSeconds * 1000
     $liveDesktopProcesses = @()
     do {
         $liveDesktopProcesses = @(
@@ -3273,41 +3306,54 @@ function Restart-CodexDesktop {
             break
         }
         Start-Sleep -Milliseconds 100
-    } while ([DateTime]::UtcNow -lt $activationDeadline)
+    } while ($activation.ElapsedMilliseconds -lt $budgetMilliseconds)
     if ($liveDesktopProcesses.Count -eq 0) {
         throw "Codex Desktop did not start before the bounded deadline."
     }
 
-    $runtimeProofMatched = $false
+    # The old receipt was cleared before launch. Doctor requires a new one,
+    # but only its live peer and build checks can establish activation.
     $runtimeProofUnavailable = $false
-    $runtimeProofFailure = "Desktop runtime proof did not complete."
-    do {
-        $remainingMilliseconds = [Math]::Max(
-            1,
-            [int][Math]::Ceiling(($activationDeadline - [DateTime]::UtcNow).TotalMilliseconds)
-        )
+    $runtimeProofFailure = $null
+    while ($activation.ElapsedMilliseconds -lt $budgetMilliseconds) {
+        if (-not (Test-Path -LiteralPath $RuntimeReceiptPath -PathType Leaf)) {
+            Start-Sleep -Milliseconds 100
+            continue
+        }
+        $remainingMilliseconds = $budgetMilliseconds - $activation.ElapsedMilliseconds
+        if ($remainingMilliseconds -le 0) { break }
+        $probeFailure = $null
         if (
             (Test-DesktopRuntimeProof `
                 -TargetPath $LocalCliPath `
                 -LocalCodexHome $LocalCodexHome `
-                -TimeoutMilliseconds $remainingMilliseconds -WaitForConnection `
-                -FailureReason ([ref]$runtimeProofFailure) `
+                -TimeoutMilliseconds ([Math]::Min(15000, [int]$remainingMilliseconds)) -WaitForConnection `
+                -FailureReason ([ref]$probeFailure) `
                 -ProofUnavailable ([ref]$runtimeProofUnavailable)) -and
             @(Get-CodexDesktopProcessesForPath -DesktopPath $desktopPath).Count -gt 0
         ) {
-            $runtimeProofMatched = $true
-            break
+            return
+        }
+        if (-not $probeFailure) {
+            $runtimeProofFailure = "Desktop exited after runtime verification."
+        }
+        elseif ($runtimeProofFailure -and $probeFailure -like 'Codex publisher probe exceeded *' -and $remainingMilliseconds -lt 15000) {
+            # A short final attempt must not hide the last completed diagnostic.
+            $runtimeProofFailure = "$runtimeProofFailure Final probe: $probeFailure"
+        }
+        else {
+            $runtimeProofFailure = $probeFailure
         }
         if ($runtimeProofUnavailable) {
             # Repeating a probe cannot create the missing GUI/transport binding.
             break
         }
         Start-Sleep -Milliseconds 100
-    } while ([DateTime]::UtcNow -lt $activationDeadline)
-    if (-not $runtimeProofMatched) {
-        throw "Codex Desktop started, but its runtime could not be verified: $runtimeProofFailure"
     }
-    Write-ProofLine "desktopRestart" "restarted"
+    if (-not $runtimeProofFailure) {
+        $runtimeProofFailure = "No new app-server runtime receipt was observed in time at $RuntimeReceiptPath."
+    }
+    throw "Codex Desktop started, but its runtime could not be verified within ${ActivationTimeoutSeconds}s: $runtimeProofFailure"
 }
 
 # Build environment, rusty_v8, and cargo invocation helpers.

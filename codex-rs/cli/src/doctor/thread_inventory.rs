@@ -4,7 +4,6 @@ use super::CheckStatus;
 use super::Config;
 use super::DoctorCheck;
 use super::DoctorIssue;
-use codex_protocol::protocol::InternalSessionSource;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_rollout::RolloutRecorder;
@@ -734,15 +733,9 @@ fn source_category(source: &str) -> &'static str {
         SessionSource::Exec => "exec",
         SessionSource::Mcp => "mcp",
         SessionSource::Custom(_) => "custom",
-        SessionSource::Internal(InternalSessionSource::MemoryConsolidation) => {
-            "internal:memory_consolidation"
-        }
         SessionSource::SubAgent(SubAgentSource::Review) => "subagent:review",
         SessionSource::SubAgent(SubAgentSource::Compact) => "subagent:compact",
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => "subagent:thread_spawn",
-        SessionSource::SubAgent(SubAgentSource::MemoryConsolidation) => {
-            "subagent:memory_consolidation"
-        }
         SessionSource::SubAgent(SubAgentSource::Other(_)) => "subagent:other",
         SessionSource::Unknown => "unknown",
     }

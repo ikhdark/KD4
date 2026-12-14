@@ -65,12 +65,7 @@ pub(super) async fn run(pool: &SqlitePool, database_path: &Path, timeout: Durati
             .build()?
             .block_on(async move {
                 let mut connection = pool.acquire().await?;
-                let result: StoreResult<()> = async {
-                    restore_legacy_attempt_triggers(&mut connection).await?;
-                    MIGRATOR.run_direct(None, &mut *connection, false).await?;
-                    Ok(())
-                }
-                .await;
+                let result = migrate_locked(&mut connection).await;
                 if result.is_err() {
                     // In particular, a failed no-transaction migration can
                     // leave SQLx's connection inside a raw SQLite transaction.
@@ -99,21 +94,43 @@ fn shipped_ddl<'a>(migration: &'a str, start: &str, end: &str) -> StoreResult<&'
         .ok_or_else(|| StoreError::CorruptData("missing embedded legacy task-store DDL".into()))
 }
 
-async fn restore_legacy_attempt_triggers(connection: &mut SqliteConnection) -> StoreResult<()> {
+async fn migrate_locked(connection: &mut SqliteConnection) -> StoreResult<()> {
     let has_ledger = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_sqlx_migrations')",
     )
     .fetch_one(&mut *connection)
     .await?;
-    if !has_ledger {
-        return Ok(());
-    }
-    let latest = sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(version) FROM _sqlx_migrations")
-        .fetch_one(&mut *connection)
-        .await?;
-    let Some(latest @ 26..=34) = latest else {
-        return Ok(());
+    let latest = if has_ledger {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&mut *connection)
+            .await?
+    } else {
+        None
     };
+    if let Some(version @ 26..=34) = latest {
+        restore_legacy_attempt_triggers(connection, version).await?;
+    }
+    if latest.is_none_or(|version| version < 44) {
+        // Earlier versions include non-transactional scripts. Only wrap the
+        // data transfer, schema removal and version 44 ledger entry together.
+        MIGRATOR.run_direct(Some(43), &mut *connection, false).await?;
+        let mut tx = sqlx::Connection::begin_with(&mut *connection, "BEGIN IMMEDIATE").await?;
+        MIGRATOR.run_direct(Some(44), &mut *tx, false).await?;
+        if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM migration_44_data)")
+            .fetch_one(&mut *tx).await?
+        {
+            sqlx::query("DROP TABLE migration_44_data").execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+    }
+    MIGRATOR.run_direct(None, connection, false).await?;
+    Ok(())
+}
+
+async fn restore_legacy_attempt_triggers(
+    connection: &mut SqliteConnection,
+    latest: i64,
+) -> StoreResult<()> {
 
     // The legacy migration 19 table rebuild removes all three 26 attempt
     // triggers in one transaction. After 32, external validation-call triggers

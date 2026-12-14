@@ -55,7 +55,6 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tokio::sync::watch;
 
-use crate::ARCHITECTURE_CONTRACT_V1_SCHEMA_VERSION;
 use crate::AdmissionOverlapSummary;
 use crate::AdmittedAssignment;
 use crate::AgentGate;
@@ -65,7 +64,6 @@ use crate::AgentTask;
 use crate::AgentTaskAuthorization;
 use crate::AgentTaskBinding;
 use crate::AgentTaskBindingDraft;
-use crate::ArchitectureContractV1;
 use crate::Assignment;
 use crate::AssignmentDraft;
 use crate::AssignmentId;
@@ -90,9 +88,7 @@ use crate::ObservationKind;
 use crate::ProductivitySummary;
 use crate::ReceiptDraft;
 use crate::RelationKind;
-use crate::RepoScope;
 use crate::RuntimeObservation;
-use crate::SealedArchitectureContractV1;
 use crate::StoreError;
 use crate::StoreResult;
 use crate::TaskActor;
@@ -107,7 +103,6 @@ use crate::WorkspaceTaskStatus;
 use crate::scope::CandidateScopeCase;
 use crate::scope::RepositoryIdentity;
 use crate::scope::normalize_repo_path_async;
-use crate::scope::normalize_repo_scopes;
 use crate::scope::repository_identity;
 use crate::scope::repository_identity_async;
 use crate::scope::scopes_overlap_observed;
@@ -560,8 +555,7 @@ impl LocalAgentTaskStore {
             created_at: Utc::now(),
             sealed_at: None,
         };
-        let source_sensitive = !assignment.dependencies.is_empty()
-            || assignment.architecture_contract_ref.is_some();
+        let source_sensitive = !assignment.dependencies.is_empty();
         source_sensitive_write(|eager| {
             Box::pin(self.publish_assignment(
                 &repository, assignment.clone(), &attempt, &scope_case,
@@ -617,12 +611,6 @@ impl LocalAgentTaskStore {
                 return Err(error);
             }
         };
-        validate_architecture_contract_reference_tx(
-            &mut transaction,
-            &assignment,
-            Path::new(&repository.canonical_path),
-        )
-        .await?;
         if !eager {
             ensure_task_workspace_tx(&mut transaction, repository).await
                 .map_err(source_promotion_error)?;
@@ -703,8 +691,8 @@ impl LocalAgentTaskStore {
         sqlx::query(
             "INSERT INTO workspace_actors (
                 workspace_id, actor_id, root_session_id, kind, assignment_id, attempt_id,
-                strategy, state, last_progress_at, lease_expires_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+                state, last_progress_at, lease_expires_at
+             ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)",
         )
         .bind(&repository.workspace_id)
         .bind(format!("attempt:{}", attempt.attempt_id))
@@ -712,9 +700,6 @@ impl LocalAgentTaskStore {
         .bind(encode(&crate::WorkspaceActorKind::Typed)?)
         .bind(assignment.assignment_id.to_string())
         .bind(attempt.attempt_id.to_string())
-        // Keep the existing storage column readable by older databases; launches
-        // no longer select or create a workspace strategy.
-        .bind(encode(&"shared")?)
         .bind(encode(&attempt.created_at)?)
         .bind(encode(
             &(attempt.created_at
@@ -1015,7 +1000,6 @@ impl LocalAgentTaskStore {
                 observations.push(delivery);
             }
         }
-        let epoch = 0; // Legacy field; workspace freshness is no longer tracked.
         let actor_row = sqlx::query(
             "SELECT state, last_progress_at, lease_expires_at, nudge_sent_at FROM workspace_actors
              WHERE workspace_id = ? AND attempt_id = ?",
@@ -1058,9 +1042,6 @@ impl LocalAgentTaskStore {
             .iter()
             .any(|kind| !kind.is_waivable())
             .then(|| "resolve pending gates before completion".to_string());
-        if assignment.integration_plan == IntegrationPlan::TypedIntegratorRequired {
-            next_required_action = Some("required destination-bound integration evidence is unavailable; isolated completion is not integration".into());
-        }
         let dependency_admissions = load_dependency_admissions_tx(&mut transaction, assignment_id).await?;
         let dependency_blockers = dependency_authority_blockers_tx(
             &mut transaction, &assignment, &dependency_admissions,
@@ -1104,7 +1085,6 @@ impl LocalAgentTaskStore {
             validation_calls,
             criterion_assessments,
             workspace_status: WorkspaceTaskStatus {
-                epoch,
                 last_progress_at,
                 lease_state,
                 pending_gates,
@@ -1112,8 +1092,6 @@ impl LocalAgentTaskStore {
                 next_required_action,
                 nudge_sent_at,
             },
-            isolation_handoff: None,
-            integration_handoffs: Vec::new(),
             observations,
         })
     }
@@ -1615,12 +1593,7 @@ LIMIT 1
             }
             let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;
             // Publishing an already observed native receipt grants no execution authority.
-            if !completed_native_observation
-                && !matches!(
-                    assignment.assignment_kind,
-                    AssignmentKind::ScopedWrite | AssignmentKind::Verification | AssignmentKind::Integration
-                )
-            {
+            if !completed_native_observation && assignment.assignment_kind != AssignmentKind::ScopedWrite {
                 return Err(StoreError::InvalidAssignment(format!(
                     "{:?} assignments are not authorized to run validation",
                     assignment.assignment_kind
@@ -1858,13 +1831,6 @@ LIMIT 1
             Some(crate::dispatch_manifest(&assignment, attempt.amendment.as_ref())?.sha256)
         } else { None };
         let evidence_epoch = 0;
-        let architecture_contract = seal_architecture_contract_for_receipt_tx(
-            &mut transaction,
-            &assignment,
-            draft.status,
-            draft.architecture_contract.take(),
-        )
-        .await?;
         if !eager {
             lock_attempt_tx(&mut transaction, attempt_id).await.map_err(source_promotion_error)?;
         }
@@ -1880,10 +1846,7 @@ LIMIT 1
             blockers: draft.blockers,
             risks: draft.risks,
             next_action: draft.next_action,
-            architecture_contract,
             evidence_epoch,
-            // Seal-time bytes do not identify the inputs the producer observed.
-            read_scope_fingerprint: None,
             dispatch_manifest_sha256,
             handoff_source_manifest,
             sealed_at: Utc::now(),
@@ -2160,11 +2123,7 @@ LIMIT 1
             blockers: Vec::new(),
             risks: Vec::new(),
             next_action: None,
-            architecture_contract: None,
             evidence_epoch: 0,
-            // A recovery receipt records an abandoned attempt, never a result
-            // whose inputs were observed, so it is never reusable.
-            read_scope_fingerprint: None,
             dispatch_manifest_sha256: None,
             handoff_source_manifest: None,
             sealed_at: Utc::now(),
@@ -2223,33 +2182,13 @@ LIMIT 1
                 gate: kind.to_string(),
             });
         }
-        source_sensitive_write(|eager| {
-            Box::pin(self.publish_agent_gate(
-                &actor, assignment_id, expected_attempt_id, kind, status, reason.as_str(),
-                eager || !matches!(actor, TaskActor::Attempt(_)),
-            ))
-        }).await
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "retry carries the original target and gate authority")]
-    async fn publish_agent_gate(
-        &self,
-        actor: &TaskActor,
-        assignment_id: AssignmentId,
-        expected_attempt_id: AttemptId,
-        kind: GateKind,
-        status: GateStatus,
-        reason: &str,
-        eager: bool,
-    ) -> StoreResult<AgentGate> {
-        let mut transaction = self.pool.begin_with(
-            if eager { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" }
-        ).await?;
-        if eager {
-            lock_assignment_tx(&mut transaction, assignment_id).await?;
-        }
+        // A review relation pins evidence for the reviewer, not authority to
+        // decide the target's gates. Only the root can publish a verdict.
+        actor.require_root()?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        lock_assignment_tx(&mut transaction, assignment_id).await?;
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
-        require_gate_actor_tx(&mut transaction, actor.clone(), &assignment, kind).await?;
+        actor.require_root_for(&assignment.root_session_id)?;
         let attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
         if attempt.attempt_id != expected_attempt_id {
             return Err(StoreError::AttemptNotActive(expected_attempt_id));
@@ -2275,23 +2214,6 @@ LIMIT 1
                 // An authorized current verdict can replace a historical gate,
                 // but immutable current-attempt history cannot be rewritten.
             }
-        }
-        if kind == GateKind::Verification && status == GateStatus::Passed
-            && let TaskActor::Attempt(actor_attempt_id) = &actor
-        {
-            let actor_attempt = load_attempt_tx(&mut transaction, *actor_attempt_id).await?;
-            let actor_assignment = load_assignment_tx(&mut transaction, actor_attempt.assignment_id).await?;
-            let actor_receipt = load_receipt_tx(&mut transaction, &actor_attempt).await?.map(|(receipt, _)| receipt);
-            let assessments = source_inspection::assess_tx(
-                &mut transaction, &actor_assignment, &actor_attempt,
-                actor_receipt.as_ref().map_or(&[], |receipt| receipt.criterion_results.as_slice()),
-                actor_receipt.as_ref().map_or(&[], |receipt| receipt.validation_call_ids.as_slice()),
-                actor_receipt.is_none(),
-            ).await?;
-            source_inspection::require_passed(&assessments, &[], AgentStatusClaim::Completed)?;
-        }
-        if !eager {
-            lock_assignment_tx(&mut transaction, assignment_id).await.map_err(source_promotion_error)?;
         }
         let now = Utc::now();
         let evidence_epoch = 0;
@@ -2868,10 +2790,7 @@ LIMIT 1
                 crate::NONPRODUCTIVE_RECOVERY_POLICY_VERSION
             )],
             next_action: None,
-            architecture_contract: None,
             evidence_epoch: current_epoch,
-            // An abandoned assignment produced no observed result to reuse.
-            read_scope_fingerprint: None,
             dispatch_manifest_sha256: None,
             handoff_source_manifest: None,
             sealed_at: now,
@@ -3962,10 +3881,7 @@ impl LocalAgentTaskStore {
     ) -> StoreResult<Option<crate::CriterionEvidenceRef>> {
         let context = validation_context(&self.pool, attempt_id).await?;
         if context.assignment.root_session_id != root_session_id
-            || (worker_thread_id.is_some() && !matches!(
-                context.assignment.assignment_kind,
-                AssignmentKind::ScopedWrite | AssignmentKind::Verification | AssignmentKind::Integration
-            ))
+            || (worker_thread_id.is_some() && context.assignment.assignment_kind != AssignmentKind::ScopedWrite)
         {
             return Ok(None);
         }
@@ -4830,8 +4746,8 @@ async fn ensure_task_workspace_tx(
     }
     sqlx::query(
         "INSERT INTO workspace_repositories (
-            workspace_id, repository_id, canonical_root, epoch, updated_at
-         ) VALUES (?, ?, ?, 0, ?)
+            workspace_id, repository_id, canonical_root, updated_at
+         ) VALUES (?, ?, ?, ?)
          ON CONFLICT(workspace_id) DO NOTHING",
     )
     .bind(&repository.workspace_id)
@@ -4962,7 +4878,6 @@ async fn validate_capsule_contract_tx(
         || capsule.dependencies != assignment.dependencies || capsule.risk_hints != assignment.risk_hints
         || capsule.contract_claims != assignment.contract_claims
         || capsule.relation != assignment.relation
-        || capsule.architecture_contract_ref != assignment.architecture_contract_ref
         || capsule.integration_plan != assignment.integration_plan
         || capsule.prohibited_changes != assignment.prohibited_changes
         || capsule.required_evidence != assignment.required_evidence
@@ -5288,7 +5203,6 @@ fn judged_dependency_targets(assignment: &Assignment) -> &[AssignmentId] {
     assignment.relation.as_ref().filter(|relation| matches!(
         (assignment.assignment_kind, relation.kind),
         (AssignmentKind::Review, RelationKind::Review)
-            | (AssignmentKind::Verification, RelationKind::Verification)
     )).map(|relation| relation.target_assignment_ids.as_slice()).unwrap_or_default()
 }
 
@@ -5320,7 +5234,7 @@ async fn observe_dependency_authority_observed_tx(
     observes_live_source: &mut bool,
     observation: &mut DependencyObservation,
 ) -> StoreResult<Vec<DependencyBlocker>> {
-    // A review/verification target is an immutable object being judged, not
+    // A review target is an immutable object being judged, not
     // an accepted input. Its own negative verdict must not prevent the judge
     // from sealing a report. A new target attempt still invalidates that pin.
     let judged_targets = judged_dependency_targets(assignment);
@@ -5345,7 +5259,7 @@ async fn observe_dependency_authority_observed_tx(
                     blockers.push(DependencyBlocker {
                         assignment_id: *target_id,
                         state: DependencyState::Incomplete,
-                        detail: "review/verification target has no current sealed receipt".into(),
+                        detail: "review target has no current sealed receipt".into(),
                     });
                 }
             }
@@ -5589,339 +5503,6 @@ async fn load_dependency_gates_tx(
     }
     Ok((accepted_gates, blocking_gates))
 }
-
-async fn seal_architecture_contract_for_receipt_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    assignment: &Assignment,
-    status: AgentStatusClaim,
-    contract: Option<ArchitectureContractV1>,
-) -> StoreResult<Option<SealedArchitectureContractV1>> {
-    if assignment.assignment_kind != AssignmentKind::ArchitectureContract {
-        if contract.is_some() {
-            return Err(StoreError::InvalidAssignment(
-                "only an architecture contract receipt may seal ArchitectureContractV1".to_string(),
-            ));
-        }
-        return Ok(None);
-    }
-    if !status.is_success() {
-        if contract.is_some() {
-            return Err(StoreError::InvalidAssignment(
-                "an unsuccessful receipt cannot seal an architecture contract"
-                    .to_string(),
-            ));
-        }
-        return Ok(None);
-    }
-    let contract = contract.ok_or_else(|| {
-        StoreError::InvalidAssignment(
-            "a successful architecture contract receipt requires ArchitectureContractV1".to_string(),
-        )
-    })?;
-    let canonical_root = sqlx::query_scalar::<_, String>(
-        "SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?",
-    )
-    .bind(assignment.assignment_id.to_string())
-    .fetch_one(&mut **transaction)
-    .await?;
-    let contract =
-        canonicalize_architecture_contract_async(Path::new(&canonical_root), contract).await?;
-    let contract_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&contract)?));
-    Ok(Some(SealedArchitectureContractV1 {
-        contract,
-        contract_sha256,
-    }))
-}
-
-async fn validate_architecture_contract_reference_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    worker: &Assignment,
-    repo_root: &Path,
-) -> StoreResult<()> {
-    // Evaluations can inspect the contract. Only scoped writes consume its
-    // exact implementation requirements, as enforced by the draft validator.
-    if worker.assignment_kind != AssignmentKind::ScopedWrite {
-        return Ok(());
-    }
-    let mut architect_dependency_ids = Vec::new();
-    for dependency_id in &worker.dependencies {
-        let dependency = load_assignment_tx(transaction, *dependency_id).await?;
-        if dependency.assignment_kind == AssignmentKind::ArchitectureContract {
-            architect_dependency_ids.push(dependency.assignment_id);
-        }
-    }
-    let Some(reference) = worker.architecture_contract_ref.as_ref() else {
-        if !architect_dependency_ids.is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "a scoped write depending on an architecture contract must reference it"
-                    .to_string(),
-            ));
-        }
-        return Ok(());
-    };
-    if !architect_dependency_ids.contains(&reference.architect_assignment_id) {
-        return Err(StoreError::InvalidAssignment(
-            "architecture contract reference must name a declared architecture contract dependency".to_string(),
-        ));
-    }
-    let architect = load_assignment_tx(transaction, reference.architect_assignment_id).await?;
-    if architect.assignment_kind != AssignmentKind::ArchitectureContract {
-        return Err(StoreError::InvalidAssignment(
-            "architecture contract reference does not name an architecture contract assignment".to_string(),
-        ));
-    }
-    let current_attempt = load_current_attempt_tx(transaction, architect.assignment_id).await?;
-    if current_attempt.attempt_id != reference.architect_attempt_id {
-        return Err(StoreError::InvalidAssignment(
-            "architecture contract reference is stale".to_string(),
-        ));
-    }
-    let receipt_json = sqlx::query_scalar::<_, String>(
-        "SELECT body_json FROM receipts WHERE assignment_id = ? AND attempt_id = ?",
-    )
-    .bind(architect.assignment_id.to_string())
-    .bind(reference.architect_attempt_id.to_string())
-    .fetch_optional(&mut **transaction)
-    .await?
-    .ok_or_else(|| {
-        StoreError::InvalidAssignment(
-            "architecture contract reference has no sealed contract receipt".to_string(),
-        )
-    })?;
-    let receipt: AgentReceipt = decode(&receipt_json)?;
-    if !receipt.status.is_success()
-        || receipt.assignment_id != architect.assignment_id
-        || receipt.attempt_id != reference.architect_attempt_id
-    {
-        return Err(StoreError::InvalidAssignment(
-            "architecture contract reference does not resolve to a successful receipt".to_string(),
-        ));
-    }
-    let sealed = receipt.architecture_contract.ok_or_else(|| {
-        StoreError::InvalidAssignment(
-            "successful receipt is missing its sealed architecture contract".to_string(),
-        )
-    })?;
-    if reference.contract_version != ARCHITECTURE_CONTRACT_V1_SCHEMA_VERSION
-        || sealed.contract.schema_version != reference.contract_version
-        || sealed.contract_sha256 != reference.contract_sha256
-    {
-        return Err(StoreError::InvalidAssignment(
-            "architecture contract version or hash does not match the sealed receipt".to_string(),
-        ));
-    }
-    let sealed_contract =
-        canonicalize_architecture_contract_async(repo_root, sealed.contract).await?;
-    let sealed_hash = hex::encode(Sha256::digest(serde_json::to_vec(&sealed_contract)?));
-    if sealed_hash != reference.contract_sha256 {
-        return Err(StoreError::InvalidAssignment(
-            "sealed architecture contract is not canonical for the worker repository".to_string(),
-        ));
-    }
-    let worker_projection = canonicalize_architecture_contract_async(
-        repo_root,
-        ArchitectureContractV1 {
-            schema_version: ARCHITECTURE_CONTRACT_V1_SCHEMA_VERSION,
-            objective: worker.objective.clone(),
-            acceptance_criteria: worker.acceptance_criteria.clone(),
-            read_scope: worker.read_scope.clone(),
-            write_scope: worker.write_scope.clone(),
-            stop_condition: worker.stop_condition.clone(),
-            risk_hints: worker.risk_hints.clone(),
-            required_evidence: worker.required_evidence.clone(),
-            prohibited_changes: worker.prohibited_changes.clone(),
-            contract_claims: worker.contract_claims.clone(),
-        },
-    )
-    .await?;
-    if worker_projection != sealed_contract {
-        return Err(StoreError::InvalidAssignment(
-            "worker scope or claims are incompatible with the authoritative architecture contract"
-                .to_string(),
-        ));
-    }
-    Ok(())
-}
-
-async fn canonicalize_architecture_contract_async(
-    repo_root: &Path,
-    contract: ArchitectureContractV1,
-) -> StoreResult<ArchitectureContractV1> {
-    let repo_root = repo_root.to_path_buf();
-    tokio::task::spawn_blocking(move || canonicalize_architecture_contract(&repo_root, contract))
-        .await
-        .map_err(|error| {
-            StoreError::CorruptData(format!("contract normalization task failed: {error}"))
-        })?
-}
-
-fn canonicalize_architecture_contract(
-    repo_root: &Path,
-    mut contract: ArchitectureContractV1,
-) -> StoreResult<ArchitectureContractV1> {
-    if contract.schema_version != ARCHITECTURE_CONTRACT_V1_SCHEMA_VERSION {
-        return Err(StoreError::InvalidAssignment(format!(
-            "unsupported ArchitectureContractV1 version {}",
-            contract.schema_version
-        )));
-    }
-    contract.objective = normalized_required_text("architecture objective", contract.objective)?;
-    contract.stop_condition =
-        normalized_required_text("architecture stop condition", contract.stop_condition)?;
-    if contract.acceptance_criteria.is_empty() {
-        return Err(StoreError::InvalidAssignment(
-            "architecture contract requires at least one acceptance criterion".to_string(),
-        ));
-    }
-    for criterion in &mut contract.acceptance_criteria {
-        criterion.id = normalized_required_text("architecture criterion id", criterion.id.clone())?;
-        criterion.text =
-            normalized_required_text("architecture criterion text", criterion.text.clone())?;
-    }
-    contract.acceptance_criteria.sort_by(|left, right| {
-        left.id
-            .cmp(&right.id)
-            .then_with(|| left.text.cmp(&right.text))
-    });
-    if contract
-        .acceptance_criteria
-        .windows(2)
-        .any(|pair| pair[0].id == pair[1].id)
-    {
-        return Err(StoreError::InvalidAssignment(
-            "architecture contract contains duplicate acceptance criterion ids".to_string(),
-        ));
-    }
-    contract.read_scope = normalize_repo_scopes(repo_root, &contract.read_scope)?;
-    contract.write_scope = normalize_repo_scopes(repo_root, &contract.write_scope)?;
-    canonicalize_scopes(&mut contract.read_scope);
-    canonicalize_scopes(&mut contract.write_scope);
-    canonicalize_text_set("architecture risk hint", &mut contract.risk_hints)?;
-    canonicalize_text_set(
-        "architecture required evidence",
-        &mut contract.required_evidence,
-    )?;
-    for criterion in &contract.acceptance_criteria {
-        criterion.validate_evidence_binding(&contract.required_evidence)?;
-    }
-    {
-        use crate::CriterionEvidenceRequirement as Kind;
-        let allowed = |policy: &crate::CriterionEvidencePolicy| {
-            policy.kind == Kind::SourceInspection
-                || policy.kind == Kind::ValidationExecution && policy.freshness == crate::EvidenceFreshness::Current
-        };
-        let criteria = &contract.acceptance_criteria;
-        if contract.write_scope.is_empty()
-            || !criteria.iter().any(|criterion| criterion.evidence_policy.kind == Kind::SourceInspection)
-            || criteria.iter().any(|criterion| {
-                let policy = &criterion.evidence_policy;
-                !(allowed(policy) || policy.kind == Kind::ReportOnly)
-            })
-            || contract.required_evidence.iter().any(|required| !criteria.iter().any(|criterion| {
-                let policy = &criterion.evidence_policy;
-                allowed(policy) && policy.required_evidence.as_ref() == Some(required)
-            }))
-        {
-            return Err(StoreError::InvalidAssignment(
-                "architecture contract must project to a scoped write's scope and evidence policies".into(),
-            ));
-        }
-    }
-    contract.prohibited_changes = crate::normalize_write_prohibitions(repo_root, &contract.prohibited_changes)?;
-    contract.prohibited_changes.sort_by_key(|value| serde_json::to_string(value).unwrap_or_default());
-    contract.prohibited_changes.dedup();
-    canonicalize_text_set("architecture contract claim", &mut contract.contract_claims)?;
-    Ok(contract)
-}
-
-fn canonicalize_scopes(scopes: &mut Vec<RepoScope>) {
-    scopes.sort_by(|left, right| {
-        left.path
-            .cmp(&right.path)
-            .then_with(|| left.recursive.cmp(&right.recursive))
-    });
-    scopes.dedup();
-}
-
-fn canonicalize_text_set(field: &str, values: &mut Vec<String>) -> StoreResult<()> {
-    for value in values.iter_mut() {
-        *value = normalized_required_text(field, std::mem::take(value))?;
-    }
-    values.sort();
-    values.dedup();
-    Ok(())
-}
-
-fn normalized_required_text(field: &str, value: String) -> StoreResult<String> {
-    let normalized = value.trim().to_string();
-    if normalized.is_empty() {
-        return Err(StoreError::InvalidAssignment(format!(
-            "{field} cannot be empty"
-        )));
-    }
-    Ok(normalized)
-}
-
-async fn require_gate_actor_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    actor: TaskActor,
-    target: &Assignment,
-    kind: GateKind,
-) -> StoreResult<()> {
-    let actor_attempt_id = match actor {
-        TaskActor::Root => return Ok(()),
-        TaskActor::RootSession(_) => return actor.require_root_for(&target.root_session_id),
-        TaskActor::Attempt(actor_attempt_id) => actor_attempt_id,
-    };
-    let actor_attempt = load_attempt_tx(transaction, actor_attempt_id).await?;
-    let current_actor_attempt =
-        load_current_attempt_tx(transaction, actor_attempt.assignment_id).await?;
-    if current_actor_attempt.attempt_id != actor_attempt_id
-        || current_actor_attempt.state != AttemptState::Active
-        || current_actor_attempt.sealed_at.is_some()
-    {
-        return Err(StoreError::GateAuthorityRequired {
-            gate: kind.to_string(),
-        });
-    }
-    let actor_assignment = load_assignment_tx(transaction, actor_attempt.assignment_id).await?;
-    let expected_relation = match kind {
-        GateKind::Review if actor_assignment.assignment_kind == AssignmentKind::Review => RelationKind::Review,
-        GateKind::Verification if actor_assignment.assignment_kind == AssignmentKind::Verification => {
-            RelationKind::Verification
-        }
-        _ => {
-            return Err(StoreError::GateAuthorityRequired {
-                gate: kind.to_string(),
-            });
-        }
-    };
-    let authorized = actor_assignment.root_session_id == target.root_session_id
-        && actor_assignment.repository_id == target.repository_id
-        && actor_assignment.relation.as_ref().is_some_and(|relation| {
-            relation.kind == expected_relation
-                && relation
-                    .target_assignment_ids
-                    .contains(&target.assignment_id)
-        });
-    if !authorized {
-        return Err(StoreError::GateAuthorityRequired {
-            gate: kind.to_string(),
-        });
-    }
-    // A judge's relation identifies the assignment, but its admission pins the
-    // exact attempt and receipt it may judge. Reuse completion's target-aware
-    // check so a negative verdict does not invalidate its own authority.
-    let admissions =
-        load_dependency_admissions_tx(transaction, actor_assignment.assignment_id).await?;
-    let blockers =
-        dependency_authority_blockers_tx(transaction, &actor_assignment, &admissions).await?;
-    if !blockers.is_empty() {
-        return Err(StoreError::DependencyBlocked { blockers });
-    }
-    Ok(())
-}
-
 
 async fn record_gate_verdict_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -6518,9 +6099,7 @@ fn is_canonical_persisted_task_capsule(
         return Ok(true);
     }
 
-    // Only the old role-based format predates integration_plan and
-    // workspace_strategy retirement. Reconstruct its exact serialization
-    // without rewriting the stored bytes or accepting mixed wire formats.
+    // Compare the immutable role-based wire form without rewriting its bytes.
     let Some((role, _)) = AssignmentKind::LEGACY_ROLES
         .iter()
         .find(|(_, kind)| *kind == capsule.assignment_kind)
@@ -6533,36 +6112,7 @@ fn is_canonical_persisted_task_capsule(
         &format!(",\"role\":\"{role}\""),
         1,
     );
-    if matches_canonical_or_planless(capsule, &canonical, payload) {
-        return Ok(true);
-    }
-
-    // Capsules committed before workspace_strategy was removed (5cabc244e6)
-    // are immutable too. That serializer wrote the field, when set, directly
-    // before relation, architecture_contract_ref or integration_plan. Accept
-    // exactly one such top-level field at that position with an otherwise
-    // canonical remainder: an unescaped `,"` cannot occur inside a JSON
-    // string, and no nested capsule type carried this key.
-    const LEGACY_STRATEGY_FIELD: &str = ",\"workspace_strategy\":\"";
-    let Some((before, rest)) = payload.split_once(LEGACY_STRATEGY_FIELD) else {
-        return Ok(false);
-    };
-    if rest.contains(LEGACY_STRATEGY_FIELD) {
-        return Ok(false);
-    }
-    let Some(after) = ["auto\"", "shared\"", "isolated\""]
-        .into_iter()
-        .find_map(|value| rest.strip_prefix(value))
-    else {
-        return Ok(false);
-    };
-    if ![",\"relation\":", ",\"architecture_contract_ref\":", ",\"integration_plan\":"]
-        .into_iter()
-        .any(|key| after.starts_with(key))
-    {
-        return Ok(false);
-    }
-    Ok(matches_canonical_or_planless(capsule, &canonical, &format!("{before}{after}")))
+    Ok(matches_canonical_or_planless(capsule, &canonical, payload))
 }
 
 fn matches_canonical_or_planless(capsule: &TaskCapsuleV1, canonical: &str, payload: &str) -> bool {
@@ -6919,9 +6469,14 @@ fn decode_assignment(body: &str) -> StoreResult<Assignment> {
         assignment: serde_json::Map<String, serde_json::Value>,
     }
 
-    let stored: AssignmentRecord = decode(body)?;
+    let mut stored: AssignmentRecord = decode(body)?;
     if stored.assignment_record_version != ASSIGNMENT_RECORD_VERSION {
         return Err(StoreError::CorruptData("unsupported assignment record version".into()));
+    }
+    // Older records emitted this null slot even for ordinary workers. Never
+    // discard a non-null constraint or relax strict decoding of other fields.
+    if stored.assignment.get("architecture_contract_ref").is_some_and(serde_json::Value::is_null) {
+        stored.assignment.remove("architecture_contract_ref");
     }
     Ok(serde_json::from_value(serde_json::Value::Object(stored.assignment))?)
 }

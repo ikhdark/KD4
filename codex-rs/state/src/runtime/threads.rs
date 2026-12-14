@@ -2226,13 +2226,6 @@ SELECT EXISTS (
         }
 
         sqlx::query(
-            "DELETE FROM thread_dynamic_tools WHERE thread_id IN (SELECT value FROM json_each(?))",
-        )
-        .bind(&thread_ids_json)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
             r#"
 DELETE FROM thread_spawn_edges
 WHERE parent_thread_id IN (SELECT value FROM json_each(?))

@@ -70,13 +70,7 @@ fn updates_check_from_inputs(
     let update_action = UpdateAction::from_install_context(install_context)
         .map(UpdateAction::command_str)
         .unwrap_or_else(|| "manual or unknown".to_string());
-    let mut details = vec![
-        format!(
-            "check for update on startup: {}",
-            config.check_for_update_on_startup
-        ),
-        format!("update action: {update_action}"),
-    ];
+    let mut details = vec![format!("update action: {update_action}")];
     let version_file = config.codex_home.join(VERSION_FILE_NAME);
     push_cached_version_details(&mut details, &version_file);
 

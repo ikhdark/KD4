@@ -443,15 +443,6 @@ impl ThreadMetadataSync {
                         update.token_usage = Some(info.total_token_usage.clone());
                     }
                 }
-                RolloutItem::EventMsg(EventMsg::ThreadGoalUpdated(event)) => {
-                    if !self.preview_seen {
-                        let objective = event.goal.objective.trim();
-                        if !objective.is_empty() {
-                            self.preview_seen = true;
-                            update.preview = Some(objective.to_string());
-                        }
-                    }
-                }
                 RolloutItem::SessionMeta(_)
                 | RolloutItem::ToolManifest(_)
                 | RolloutItem::ContextReplay { .. }
