@@ -264,8 +264,8 @@ fn declaration_changes(
                 for change in changes {
                     let action = if change.removed { "removed" } else { "changed" };
                     impact.diagnostics.push(format!(
-                        "{path}: Rust interface {} {action}; affected consumers are not validated",
-                        change.identity,
+                        "{path}: Rust interface {} {action}; affected consumers are not validated{}",
+                        change.identity, change.macro_hint.as_deref().unwrap_or_default(),
                     ));
                 }
             }

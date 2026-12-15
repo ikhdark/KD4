@@ -99,7 +99,7 @@
       }
 
       const initial = await tool("read_file")({
-        path, selectors: detail === "defer" ? [{ kind: "bytes", start: 0, end: 1 }] : selectors,
+        path, intent: "exact", selectors: detail === "defer" ? [{ kind: "bytes", start: 0, end: 1 }] : selectors,
         ...(prior && { if_source_hash: prior.source_sha256 }),
       });
       if (initial?.unchanged === true) {

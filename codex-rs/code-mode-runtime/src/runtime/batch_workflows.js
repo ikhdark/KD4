@@ -233,7 +233,7 @@ function installBatchWorkflows(walkStructured) {
   define("snapshot_search", async function snapshot_search(path, selector) {
     check(string(path) && selector?.kind === "search", "expected one native search selector");
     const requested = { ...selector };
-    const first = await tools.read_file({ path, selectors: [requested] });
+    const first = await tools.read_file({ path, intent: "exact", selectors: [requested] });
     const { artifact_id, canonical_sha256, canonical_bytes } = first;
     const pages = [first], matches = [], hydrated_ranges = [];
     let page = first, start = requested.start_byte ?? 0;

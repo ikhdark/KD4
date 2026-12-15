@@ -1065,9 +1065,9 @@ pub async fn read_command_log_cancellable(
                 continue;
             }
             if selector.is_search() {
-                let limit = if matches!(selector, ToolOutputSelector::Search { regex: true, .. }) {
-                    super::ARTIFACT_REGEX_MAX_SEARCH_BYTES
-                } else { super::MAX_RAW_OUTPUT_ARTIFACT_BYTES };
+                // The shared selector enforces the smaller regex verification
+                // budget after literal candidate discovery on the retained bytes.
+                let limit = super::MAX_RAW_OUTPUT_ARTIFACT_BYTES;
                 let selected = if metadata.len() > limit as u64 {
                     super::invalid_selector_result(selector.clone(), match &ceiling {
                         // The ceiling hint owns what a narrower rerun may do.

@@ -1143,6 +1143,8 @@ pub struct PlanToolArgs {
     pub scope_inputs: Option<PlanScopeInputs>,
     #[serde(skip)]
     pub anchor_work_input: bool,
+    #[serde(skip)]
+    pub checked_delivery: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2153,7 +2155,7 @@ impl PlanStore {
 
     pub async fn tool_needs_scope_inputs(&self, args: &PlanToolArgs) -> bool {
         if args.set.is_some() {
-            return false;
+            return args.checked_delivery;
         }
         let current = self.current.lock().await;
         args.needs_scope_inputs(&current)
@@ -2501,6 +2503,8 @@ impl PlanStore {
         args.validate_operation()?;
         let resolve_only = args.primary_action_count() == 0;
         let guard = self.current.lock().await;
+        let checked_delivery = args.checked_delivery && args.expected_revision.as_deref() == Some(guard.revision())
+            && args.resolve.is_empty() && args.set.is_some() && args.expected_step_revisions.is_none();
         // A revision is an opaque 64-hex identity the caller copies by hand.
         // A 16-character exact prefix still names one revision this owner
         // issued; do not refuse a truncated or mistyped tail as stale.
@@ -2540,9 +2544,10 @@ impl PlanStore {
             scope_change_instructions,
             scope_change_refs,
             scope_change_reviewed_revision,
-            resolve,
+            mut resolve,
             scope_inputs,
             anchor_work_input: _,
+            checked_delivery: _,
         } = args;
         // A reviewed input revision authorizes nothing by itself: only pin
         // sources and structural retirement read it. Like a structural
@@ -2654,7 +2659,7 @@ impl PlanStore {
         } else {
             None
         };
-        if plan.is_none() && resolve.is_empty()
+        if !checked_delivery && plan.is_none() && resolve.is_empty()
             && status_next
                 .as_ref()
                 .is_some_and(|next| guard.plan.as_ref() == Some(next))
@@ -2782,6 +2787,30 @@ impl PlanStore {
             }
             next
         };
+        // A checked final status can certify the checklist's own input in
+        // this CAS. Never infer closure for summaries, extra pins, approved
+        // plans, replaced steps, inventory, or a different turn's request.
+        if checked_delivery && !next.plan.is_empty() && !lineage.lineage_gap
+            && lineage.requirements.len() == next.plan.len() + 1
+            && next.plan.iter().all(|step| {
+                let id = lineage.step_id(&step.step);
+                step.status == StepStatus::Completed
+                    && lineage.step_requirements.get(&id).is_some_and(|ids| ids.as_slice() == [id.as_str()])
+                    && lineage.requirements.get(&id).is_some_and(|row|
+                        row.text == step.step && row.source.is_none() && row.inventory.is_none()
+                            && row.superseded_reason.is_none())
+            })
+            && let Some(inputs) = &scope_inputs
+            && let [input] = inputs.initial_pins.as_slice()
+            && let Some(source) = input.source.as_ref()
+            && inputs.latest_source().as_ref() == Some(source)
+            && let Ok(id) = PlanLineage::input_id(&input.text, source)
+            && lineage.requirements.get(&id).is_some_and(|row|
+                row.source.as_ref() == Some(source) && row.text == input.text
+                    && row.inventory.is_none() && row.superseded_reason.is_none())
+        {
+            resolve.push(id);
+        }
         if !resolve.is_empty() {
             let lineage = Arc::make_mut(&mut lineage);
             let mut descendants_completed = HashMap::<&str, bool>::new();

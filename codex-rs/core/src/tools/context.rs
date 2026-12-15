@@ -1289,6 +1289,9 @@ impl ApplyPatchToolOutput {
             (&std::path::Path, &str, &str, Option<similar::TextDiff<'_, '_, str>>),
         >::new();
         let mut remaining_diff_bytes = 32 * 1024usize;
+        // Independent cap: exact change coordinates never displace the existing
+        // context-bearing headers or count as a full diff when truncated.
+        let mut remaining_changed_bytes = 8 * 1024usize;
         let changes = delta
             .changes()
             .iter()
@@ -1361,9 +1364,19 @@ impl ApplyPatchToolOutput {
                 let limit = remaining_diff_bytes.min(8 * 1024);
                 let mut rendered = PatchDiffDisplay::new(limit);
                 use std::fmt::Write as _;
+                let mut changed = PatchDiffDisplay::new(remaining_changed_bytes);
                 if headers_only {
                     for hunk in unified.iter_hunks() {
                         let _ = writeln!(rendered, "{}", hunk.header());
+                        // Use the same LF-framed ops as the published diff. Equal
+                        // lines separate independent changes within a single hunk.
+                        if changed.bytes <= changed.limit {
+                            for block in hunk.ops().split(|op| matches!(op, similar::DiffOp::Equal { .. })) {
+                                if !block.is_empty() {
+                                    let _ = writeln!(changed, "{}", similar::udiff::UnifiedHunkHeader::new(block));
+                                }
+                            }
+                        }
                     }
                 } else {
                     // Count the canonical text even beyond the display budget,
@@ -1381,6 +1394,10 @@ impl ApplyPatchToolOutput {
                 });
                 if headers_only {
                     change["diff_format"] = "hunk_headers".into();
+                    if changed.bytes == changed.prefix.len() && changed.bytes != 0 {
+                        remaining_changed_bytes -= changed.bytes;
+                        change["changed_headers"] = changed.prefix.into();
+                    }
                 }
                 if let AppliedPatchFileChange::Update {
                     move_path: Some(_),
@@ -1540,7 +1557,7 @@ impl ApplyPatchToolOutput {
             match diagnostic["kind"].as_str() {
                 Some(
                     kind @ ("trailing_whitespace" | "space_before_tab" | "conflict_marker"
-                    | "syntax_regression" | "syntax_check_skipped"),
+                    | "syntax_regression" | "syntax_check_skipped" | "javascript_fragment_syntax"),
                 ) => {
                     *counts.entry(kind).or_default() += 1;
                     if sample.len() < 8 && sample_bytes < 2048 {

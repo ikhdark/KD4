@@ -81,6 +81,7 @@ pub(crate) struct LoadedPlugins {
 enum PluginLoadScope {
     WithSkills {
         all_capabilities: bool,
+        configured_remote_skills_only: bool,
         restriction_product: Option<Product>,
         skill_config_rules: SkillConfigRules,
         plugin_skill_snapshots: Option<PluginSkillSnapshots>,
@@ -139,6 +140,7 @@ pub(crate) async fn load_plugins_from_layer_stack(
     plugin_skill_snapshots: Option<&PluginSkillSnapshots>,
     restriction_product: Option<Product>,
     remote_global_catalog_active: bool,
+    configured_remote_skills_only: bool,
 ) -> Result<LoadedPlugins, String> {
     load_plugins_from_layer_stack_with_scope(
         config_layer_stack,
@@ -147,6 +149,7 @@ pub(crate) async fn load_plugins_from_layer_stack(
         remote_global_catalog_active,
         PluginLoadScope::WithSkills {
             all_capabilities: true,
+            configured_remote_skills_only,
             restriction_product,
             skill_config_rules: skill_config_rules_from_stack(config_layer_stack),
             plugin_skill_snapshots: plugin_skill_snapshots.cloned(),
@@ -163,6 +166,7 @@ pub(crate) async fn load_plugin_skill_roots_from_layer_stack(
     plugin_skill_snapshots: Option<&PluginSkillSnapshots>,
     restriction_product: Option<Product>,
     remote_global_catalog_active: bool,
+    configured_remote_skills_only: bool,
 ) -> Result<LoadedPlugins, String> {
     load_plugins_from_layer_stack_with_scope(
         config_layer_stack,
@@ -171,6 +175,7 @@ pub(crate) async fn load_plugin_skill_roots_from_layer_stack(
         remote_global_catalog_active,
         PluginLoadScope::WithSkills {
             all_capabilities: false,
+            configured_remote_skills_only,
             restriction_product,
             skill_config_rules: skill_config_rules_from_stack(config_layer_stack),
             plugin_skill_snapshots: plugin_skill_snapshots.cloned(),
@@ -211,13 +216,28 @@ async fn load_plugins_from_layer_stack_with_scope(
 ) -> Result<LoadedPlugins, String> {
     let stack_for_config = config_layer_stack.clone();
     let store_for_config = store.clone();
-    let (configured_plugins, marketplace_sources) = tokio::task::spawn_blocking(move || {
+    let configured_only = matches!(&scope, PluginLoadScope::WithSkills {
+        configured_remote_skills_only: true, ..
+    });
+    let (configured_plugins, marketplace_sources, implicit_skills) = tokio::task::spawn_blocking(move || {
         let marketplace_config = stack_for_config.effective_config();
+        let configured = configured_plugins_from_stack(&stack_for_config, store_for_config.codex_home().as_path());
+        // Preserve MCP, apps and hooks; filter only auto-added remote skill
+        // roots, before inventory parsing and before cache publication.
+        let mut implicit_skills = HashSet::new();
+        if configured_only {
+            for key in extra_plugins.keys() {
+                if let Ok(id) = PluginId::parse(key)
+                    && id.marketplace_name() == REMOTE_GLOBAL_MARKETPLACE_NAME
+                    && !configured.contains_key(key)
+                    && !configured.contains_key(&format!("{}@{}", id.plugin_name(), crate::OPENAI_CURATED_MARKETPLACE_NAME))
+                {
+                    implicit_skills.insert(key.clone());
+                }
+            }
+        }
         let configured_plugins = merge_configured_plugins_with_remote_installed(
-            configured_plugins_from_stack(
-                &stack_for_config,
-                store_for_config.codex_home().as_path(),
-            ),
+            configured,
             extra_plugins,
             &store_for_config,
             remote_global_catalog_active,
@@ -241,7 +261,7 @@ async fn load_plugins_from_layer_stack_with_scope(
                 });
             }
         }
-        (configured_plugins, marketplace_sources)
+        (configured_plugins, marketplace_sources, implicit_skills)
     })
     .await
     .map_err(|err| format!("failed to resolve configured plugins: {err}"))?;
@@ -263,9 +283,10 @@ async fn load_plugins_from_layer_stack_with_scope(
                 .and_then(|id| marketplace_sources.get(id.marketplace_name()).cloned());
             let store = store.clone();
             let scope = Arc::clone(&scope);
+            let skip_skills = implicit_skills.contains(&configured_name);
             in_flight.spawn(async move {
                 let (plugin, retryable_failure) =
-                    load_plugin(configured_name, &plugin, &store, &scope, expected_source).await;
+                    load_plugin(configured_name, &plugin, &store, &scope, expected_source, skip_skills).await;
                 (index, plugin, retryable_failure)
             });
         }
@@ -1220,6 +1241,7 @@ async fn load_plugin(
     store: &PluginStore,
     scope: &PluginLoadScope,
     expected_source: Option<Result<String, String>>,
+    skip_skills: bool,
 ) -> (LoadedPlugin<McpServerConfig>, bool) {
     let plugin_id = PluginId::parse(&config_name);
     let installation_retryable = plugin_id.is_ok();
@@ -1318,7 +1340,7 @@ async fn load_plugin(
     }
 
     let root_for_manifest = plugin_root.clone();
-    let load_skill_roots = matches!(scope, PluginLoadScope::WithSkills { .. });
+    let load_skill_roots = !skip_skills && matches!(scope, PluginLoadScope::WithSkills { .. });
     let manifest = tokio::task::spawn_blocking(move || {
         if !root_for_manifest.as_path().is_dir() {
             return Err("path does not exist or is not a directory".to_string());

@@ -514,6 +514,7 @@ pub struct PluginsManager {
     analytics_events_client: RwLock<Option<AnalyticsEventsClient>>,
     plugin_telemetry_tail: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     plugin_install_source: PluginInstallSource,
+    configured_remote_skills_only: bool,
 }
 
 struct LoadedPluginsCacheEntry {
@@ -671,7 +672,15 @@ impl PluginsManager {
             analytics_events_client: RwLock::new(None),
             plugin_telemetry_tail: std::sync::Mutex::new(None),
             plugin_install_source: PluginInstallSource::Manual,
+            configured_remote_skills_only: false,
         }
+    }
+
+    /// Exec owns its manager and caches. Account-wide remote installations
+    /// alone do not select a skill for a noninteractive CLI workspace.
+    pub fn for_session_source(mut self, source: &codex_protocol::protocol::SessionSource) -> Self {
+        self.configured_remote_skills_only = matches!(source, codex_protocol::protocol::SessionSource::Exec);
+        self
     }
 
     pub fn with_plugin_install_source(mut self, source: PluginInstallSource) -> Self {
@@ -787,6 +796,7 @@ impl PluginsManager {
             Some(&plugin_skill_snapshots),
             self.restriction_product,
             remote_global_catalog_active,
+            self.configured_remote_skills_only,
         )
         .await;
         let loaded = match plugins {
@@ -922,6 +932,7 @@ impl PluginsManager {
             plugin_skill_snapshots,
             self.restriction_product,
             self.remote_global_catalog_active(),
+            self.configured_remote_skills_only,
         )
         .await;
         match plugins {
@@ -956,6 +967,7 @@ impl PluginsManager {
             /*plugin_skill_snapshots*/ None,
             self.restriction_product,
             self.remote_global_catalog_active(),
+            self.configured_remote_skills_only,
         ).await;
         match loaded {
             Ok(loaded) => self.resolve_loaded_plugins_for_auth(loaded.plugins).effective_plugin_skill_roots(),
@@ -1000,6 +1012,7 @@ impl PluginsManager {
             Some(&snapshots),
             self.restriction_product,
             remote_global_catalog_active,
+            self.configured_remote_skills_only,
         ).await {
             Ok(loaded) => loaded,
             Err(_) => return (Vec::new(), Some(snapshots)),

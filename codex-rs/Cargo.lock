@@ -1386,6 +1386,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "tree-sitter",
+ "tree-sitter-rust",
 ]
 
 [[package]]
@@ -2501,6 +2503,7 @@ dependencies = [
 name = "codex-tool-artifacts"
 version = "0.0.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.23.1",
  "bigdecimal",
  "codex-command-analysis",
@@ -2519,6 +2522,7 @@ dependencies = [
  "memchr",
  "pulldown-cmark",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "sha2",

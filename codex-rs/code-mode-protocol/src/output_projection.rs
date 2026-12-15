@@ -1819,6 +1819,9 @@ impl RoutineSuccess {
                         if change.get("outcome").is_some_and(|outcome| outcome == "committed") {
                             change.shift_remove("outcome");
                         }
+                        // The paired change-only coordinates are for review_patch;
+                        // keep the existing contextual headers in ordinary displays.
+                        change.shift_remove("changed_headers");
                         if change.get("diff_complete") == Some(&Value::Bool(true)) {
                             remove(change, &["diff_complete", "diff_bytes"]);
                             // Completeness of a header list does not mean it includes diff bodies.

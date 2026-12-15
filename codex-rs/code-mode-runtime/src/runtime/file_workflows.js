@@ -187,9 +187,9 @@
       };
       for (const row of update) {
         const [path, hash, start, end, lines] = tuple(row, 5);
-        if (!patchHash(hash) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
-            start < 1 || end < start)
-          throw new TypeError("expected a full source hash and an inclusive one-based range");
+        if (!patchHash(hash) || !Number.isSafeInteger(end) ||
+            (start === "after" ? end < 0 : !Number.isSafeInteger(start) || start < 1 || end < start))
+          throw new TypeError("expected a full source hash and an inclusive range or 'after' position");
         const saved = [];
         draft.update.push([path, hash, start, end, saved]);
         appendChunk(path, hash, "@@ codex-range " + start + ":" + end + " sha256:" + hash + "\n" +
@@ -410,7 +410,7 @@
       const original = full_read_text(row);
       const r = row.value.initial;
       const key = publishedPathKey(r.path);
-      if (!key || !patchPath(path) || files.has(path) || endpoints.has(key) || r.git_source ||
+      if (!key || !patchPath(path) || files.has(path) || endpoints.has(key) || r.git_source || r.module_resolution ||
           !patchHash(r.source_sha256) || !(r.readback_sha256 === r.source_sha256 ||
             (r.snapshot_original_utf8 === true && (r.canonical_sha256 ?? r.source_sha256) === r.source_sha256)))
         throw new TypeError("expected distinct live original UTF-8 files");
@@ -482,6 +482,88 @@
     },
   });
 
+  const reviewBudget = () => ({sections:128, remaining:32768});
+  const hunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@$/;
+  const sectionList = budget => {
+    const sections = [];
+    let omitted = 0;
+    const append = (before, after) => {
+      if (!budget.sections) { omitted++; return; }
+      budget.sections--;
+      const size = before.text.length + after.text.length;
+      const include = size <= budget.remaining;
+      if (include) budget.remaining -= size;
+      const side = ({start, count, text}) => ({start, count, ...(include && {text})});
+      sections.push({before:side(before), after:side(after), text_included:include});
+    };
+    return {
+      append,
+      finish: () => ({complete:!omitted && sections.every(s => s.text_included), omitted, sections}),
+    };
+  };
+
+  // KDA CurrentHunk, paired for both sides of KD4's tracked, LF-framed diff.
+  // Consume records by header counts: "+++ " inside a hunk is still an addition.
+  const changedSections = diff => {
+    const result = sectionList(reviewBudget());
+    const incomplete = () => ({complete:false, reason:"invalid or incomplete tracked diff", sections:[]});
+    if (!diff.endsWith("\n")) return incomplete();
+    let left, right, last;
+    const flush = () => {
+      if (left.count || right.count) result.append(left, right);
+      left = {start:left.start + left.count, count:0, text:"", remaining:left.remaining};
+      right = {start:right.start + right.count, count:0, text:"", remaining:right.remaining};
+      last = undefined;
+    };
+    const side = (start, count = "1") => ({
+      start:Number(start) + (count === "0" ? 1 : 0), remaining:Number(count), count:0, text:"",
+    });
+    for (const [line] of diff.matchAll(/[^\n]*\n/g)) {
+      if (line === "\\ No newline at end of file\n") {
+        if (!last) return incomplete();
+        if (last !== "context") last.text = last.text.slice(0,-1);
+        last = undefined;
+        continue;
+      }
+      if (left && (left.remaining || right.remaining)) {
+        if (line[0] === " ") {
+          if (!left.remaining || !right.remaining) return incomplete();
+          flush();
+          left.remaining--; right.remaining--;
+          left.start++; right.start++;
+          last = "context";
+        } else {
+          if (line[0] !== "-" && line[0] !== "+") return incomplete();
+          if (line[0] === "-" && right.count) flush();
+          last = line[0] === "-" ? left : right;
+          if (!last.remaining) return incomplete();
+          last.remaining--;
+          last.count++;
+          last.text += line.slice(1);
+        }
+        continue;
+      }
+      if (line.startsWith("@@ ")) {
+        const match = hunkHeader.exec(line.slice(0,-1));
+        if (!match) return incomplete();
+        if (left) flush();
+        left = side(match[1], match[2]);
+        right = side(match[3], match[4]);
+        if (!left.start || !right.start || !left.remaining && !right.remaining ||
+            !Number.isSafeInteger(left.start + left.remaining) ||
+            !Number.isSafeInteger(right.start + right.remaining)) return incomplete();
+      } else if (left || line.startsWith("@@")) return incomplete();
+    }
+    if (left) {
+      if (left.remaining || right.remaining) return incomplete();
+      flush();
+    }
+    // A rename without content changes or an empty file can have no hunks.
+    if (!left && !diff.includes("\nsimilarity index 100%\n") &&
+        !/\n(?:new|deleted) file mode /.test(diff)) return incomplete();
+    return result.finish();
+  };
+
   Object.defineProperty(globalThis, "diff_turn_changes", {
     value: async function diff_turn_changes(paths) {
       if (paths !== undefined && (!Array.isArray(paths) || !paths.length || !paths.every(patchPath)))
@@ -505,6 +587,7 @@
         missing.delete(before);
         missing.delete(after);
         const file = {path:after, before, after, diff};
+        Object.defineProperty(file, "changed", {get: () => changedSections(diff)});
         all_files.push(file);
         if (files.length >= 128) { omitted++; continue; }
         if (diff.length <= remaining) {
@@ -514,7 +597,9 @@
           // Bound serialization, not access. Keep even a single oversized hunk
           // available in this cell without another read at a different revision.
           omitted_bodies++;
-          files.push(Object.defineProperty({path:after, before, after, diff_omitted:true}, "diff", {value:diff}));
+          files.push(Object.defineProperties({path:after, before, after, diff_omitted:true}, {
+            diff:{value:diff}, changed:{get: () => file.changed},
+          }));
         }
       }
       const complete = !missing.size && !omitted && !omitted_bodies;
@@ -553,18 +638,11 @@
   };
   const reviewSections = (change, original, current, budget) => {
     const left = reviewCursor(original), right = reviewCursor(current);
-    const sections = [];
-    let omitted = 0;
+    const result = sectionList(budget);
     const append = (before, after) => {
       if (before.gap !== after.gap || before.text === after.text)
         throw new Error("native patch coordinates do not cover the observed changes");
-      if (!budget.sections) { omitted++; return; }
-      budget.sections--;
-      const size = before.text.length + after.text.length;
-      const include = size <= budget.remaining;
-      if (include) budget.remaining -= size;
-      const side = ({start, count, text}) => ({start, count, ...(include && {text})});
-      sections.push({before:side(before), after:side(after), text_included:include});
+      result.append(before, after);
     };
     if (change.kind === "add") {
       if (current) {
@@ -575,16 +653,16 @@
     } else {
       if (change.diff_format !== "hunk_headers" || change.diff_complete !== true ||
           !change.unified_diff?.endsWith("\n"))
-        return {complete:false, reason:"missing or truncated native hunk headers", sections};
+        return {complete:false, reason:"missing or truncated native hunk headers", sections:[]};
       for (const header of change.unified_diff.slice(0, -1).split("\n")) {
-        const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@$/.exec(header);
+        const match = hunkHeader.exec(header);
         if (!match) throw new Error("invalid native patch coordinates");
         append(left.take(Number(match[1]), Number(match[2] ?? 1)),
           right.take(Number(match[3]), Number(match[4] ?? 1)));
       }
       if (left.rest() !== right.rest()) throw new Error("uncovered change after native patch sections");
     }
-    return {complete:!omitted && sections.every(s => s.text_included), omitted, sections};
+    return result.finish();
   };
 
   Object.defineProperty(globalThis, "review_patch", {
@@ -612,7 +690,7 @@
           native(initial, "read_file", "source_sha256");
           for (const page of captured.value.pages) native(page, "read_tool_output", "artifact_id");
           const key = publishedPathKey(initial.path);
-          if (!key || prior.has(key) || initial.environment_id !== patch.environment_id)
+          if (initial.module_resolution || !key || prior.has(key) || initial.environment_id !== patch.environment_id)
             throw new Error("invalid, duplicate or cross-environment before snapshot");
           prior.set(key, {initial:{...initial}, content:full_read_text(captured)});
         }
@@ -643,7 +721,7 @@
         const {operation_id, outcome, environment_id:environment} = patch;
         const readbacks = evidence.readbacks = targets.length
           ? await read_files(targets.map(t => t.path), {full:true}) : [];
-        const budget = {sections:128, remaining:32768};
+        const budget = reviewBudget(), changedBudget = reviewBudget();
         const files = targets.map((change, index) => {
           const row = readbacks[index];
           const current = full_read_text(row);
@@ -662,8 +740,13 @@
               !(source ? matches(source.initial, entry.before) : entry.before?.state === "absent"))
             throw new Error("before or current source differs from the native receipt: " + change.path);
           endpoints.delete(initial.canonical_uri);
-          return {path:change.path, kind:change.kind, before_sha256:source?.initial.source_sha256 ?? null,
-            readback_sha256:initial.source_sha256, ...reviewSections(change, source?.content ?? "", current, budget)};
+          const original = source?.content ?? "";
+          const file = {path:change.path, kind:change.kind, before_sha256:source?.initial.source_sha256 ?? null,
+            readback_sha256:initial.source_sha256, ...reviewSections(change, original, current, budget)};
+          const changed = reviewSections(change.kind === "add" ? change : {
+            ...change, unified_diff:change.changed_headers, diff_complete:!!change.changed_headers,
+          }, original, current, changedBudget);
+          return Object.defineProperty(file, "changed", {value:changed});
         });
         // Keep complete, reusable rows available without echoing entire files.
         return Object.defineProperty({operation_id, outcome, environment_id:environment,

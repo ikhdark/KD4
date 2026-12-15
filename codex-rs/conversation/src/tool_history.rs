@@ -4928,6 +4928,32 @@ fn source_dependencies_from_arguments(
             .and_then(|cwd| cwd.join(path).ok())
             .and_then(|path| path.to_abs_path().ok())
             .map(|path| {
+                // A missing exploratory Rust path may consult declarations
+                // and a sibling crate. Reserve their scope before dispatch;
+                // ordinary reads keep their single-file dependency.
+                if tool_identity == "read_file"
+                    && path.as_path().extension().is_some_and(|ext| ext == "rs")
+                    && path.as_path().starts_with(cwd)
+                    && arguments.get("intent").and_then(|v| v.as_str()) != Some("exact")
+                    && arguments.get("force_fresh").and_then(|v| v.as_bool()) != Some(true)
+                    && ["if_source_hash", "if_file_revision", "revision", "encoding"].iter()
+                        .all(|key| arguments.get(*key).is_none_or(|v| v.is_null()))
+                    && match arguments.get("selectors").and_then(|v| v.as_array()) {
+                        None => arguments.get("intent").and_then(|v| v.as_str()) == Some("browse"),
+                        Some(items) => !items.is_empty() && items.iter().all(|item| {
+                            match item.get("kind").and_then(|kind| kind.as_str()) {
+                                Some("symbol" | "outline") => true,
+                                Some("section") => item["id"] == "outline",
+                                Some("search") => item.get("start_byte").is_none_or(|v| v == 0),
+                                _ => false,
+                            }
+                        }),
+                    }
+                    && std::fs::symlink_metadata(path.as_path())
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return BTreeSet::from([SourceDependencyV1::new(cwd, true)]);
+                }
                 BTreeSet::from([SourceDependencyV1::new(
                     path.as_path(),
                     tool_identity == "list_files",

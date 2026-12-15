@@ -33,19 +33,35 @@ pub(super) mod line_ranges {
     // Consecutive source coordinates: keep a literal block and an inclusive range.
     // Do not manufacture intervening lines across gaps or changed separators.
     const MARK: &str = "@@ consecutive lines ";
-    fn split(s: &str) -> Option<(usize, &str, &str)> {
+
+    fn split(s: &str, keep_space: bool) -> Option<(usize, &str, &str)> {
         let cut = s.find(|c: char| !c.is_ascii_digit())?;
         if cut == 0 || cut > 9 || s.starts_with('0') {
             return None;
         }
         let n = s[..cut].parse().ok()?;
         let tail = &s[cut..];
+        // With a bare colon gutter, a following space is source indentation.
+        // Retain the original colon-space interpretation as a competing layout.
+        if keep_space
+            && let Some(body) = tail.strip_prefix(':')
+        {
+            return Some((n, ":", body));
+        }
         let sep = [": ", ":", " ", "\t", "|"]
             .into_iter()
             .find(|p| tail.starts_with(p))?;
         Some((n, sep, &tail[sep.len()..]))
     }
-    pub fn project(s: &str) -> Option<String> {
+    pub fn project(s: &str, mut offer: impl FnMut(Option<String>)) {
+        let mut mixed = false;
+        offer(packet(s, false, &mut mixed));
+        if mixed {
+            offer(packet(s, true, &mut mixed));
+        }
+    }
+
+    fn packet(s: &str, keep_space: bool, mixed: &mut bool) -> Option<String> {
         if s.contains(MARK) {
             return None;
         }
@@ -53,13 +69,17 @@ pub(super) mod line_ranges {
         let mut out = String::new();
         let mut changed = false;
         while let Some(l) = lines.next() {
-            let Some((start, sep, body)) = split(l) else {
+            let Some((start, sep, body)) = split(l, keep_space) else {
                 out.push_str(l);
                 continue;
             };
             let mut block = vec![body];
-            while let Some((n, p, b)) = lines.peek().and_then(|l| split(l)) {
-                if b.is_empty() || p != sep || n != start + block.len() {
+            while let Some((n, p, b)) = lines.peek().and_then(|l| split(l, keep_space)) {
+                if b.is_empty() || n != start + block.len() {
+                    break;
+                }
+                if p != sep {
+                    *mixed |= matches!((sep, p), (":", ": ") | (": ", ":"));
                     break;
                 }
                 block.push(b);

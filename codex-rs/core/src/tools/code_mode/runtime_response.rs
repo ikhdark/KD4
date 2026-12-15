@@ -190,11 +190,49 @@ pub(super) async fn handle_runtime_response(
                 entry["outcome"]["result"] = presentation;
             }
         }
+        // A clean, silent plan cell needs a status receipt, not a failed-cell
+        // recovery dump of the request and checklist. Keep the original packet
+        // for every error, interruption, inventory and non-inline result.
+        if matches!(&response, RuntimeResponse::Result { error_text: None, output_loss: None, .. })
+            && !observation_failed && packet.omitted_nested_result_count == 0
+        {
+            for result in &packet.nested_results {
+                if result.failed || !result.output_truncated || result.tool_name != "update_plan" {
+                    continue;
+                }
+                let Some(raw) = packet.nested_recovery.get(&result.ordinal)
+                    .and_then(|entry| entry.pointer("/outcome/result")) else { continue };
+                if !raw["revision"].is_string() || !raw["unresolved"].is_array()
+                    || raw.get("inventory").is_some() || raw.get("remaining_requirements").is_some()
+                    || raw.get("step_revisions").is_some() || raw.get("tool_failure").is_some()
+                {
+                    continue;
+                }
+                let mut summary = serde_json::json!({"view":"plan_status"});
+                for key in ["revision", "effect", "changed", "step_ids", "unresolved", "completion_authority"] {
+                    if let Some(value) = raw.get(key) {
+                        summary[key] = value.clone();
+                    }
+                }
+                if let Some(pending) = raw.get("pending").and_then(JsonValue::as_object) {
+                    for (id, row) in pending {
+                        summary["pending"][id] = serde_json::json!({
+                            "kind":row["kind"], "next_operation":row["next_operation"]
+                        });
+                    }
+                }
+                let (text, truncated, _) = bounded_serialized_json(&summary);
+                if !truncated {
+                    nested_presentations.insert(result.ordinal, (text, false));
+                }
+            }
+        }
         if packet.omitted_nested_result_count > 0
             || packet
                 .nested_results
                 .iter()
-                .any(|result| result.output_truncated)
+                .any(|result| result.output_truncated
+                    && !(result.tool_name == "update_plan" && nested_presentations.contains_key(&result.ordinal)))
         {
             let emitted = emitted_text.join("\n");
             let script_failed = matches!(

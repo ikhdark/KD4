@@ -2,7 +2,8 @@
 //!
 //! The scope is ordinary checkout text files with the extensions/names in
 //! `eligible` below, including untracked files, minus the explicitly pruned
-//! dependency/build/cache/history trees. This is not a language resolver:
+//! dependency/build/cache/history trees. Rust name-only diagnostics can be
+//! scoped to the common Cargo owner. This is not a language resolver:
 //! an unproven spelling is reported, not rewritten. Exact readback describes
 //! the observed scope, not a filesystem snapshot or future concurrency guarantee.
 
@@ -61,7 +62,8 @@ pub(super) struct Scan {
     original: BTreeMap<String, Hash>,
     deleted: BTreeSet<String>,
     complete: bool,
-    full_inventory: bool,
+    // None: projected endpoints only. Empty prefix: checkout-wide census.
+    inventory_prefix: Option<String>,
 }
 
 impl Scan {
@@ -96,8 +98,8 @@ impl Scan {
                 "pre-patch reference scope was incomplete; readback cannot prove coverage".into(),
             );
         }
-        let actual = if self.full_inventory {
-            inventory(root, &mut notes).files
+        let actual = if let Some(prefix) = &self.inventory_prefix {
+            inventory(root, prefix, &mut notes).files
         } else {
             self.expected.keys().cloned().collect()
         };
@@ -474,10 +476,10 @@ struct Inventory {
     ignored: BTreeSet<String>,
 }
 
-fn inventory(root: &Path, notes: &mut Notes) -> Inventory {
+fn inventory(root: &Path, prefix: &str, notes: &mut Notes) -> Inventory {
     let case = CaseKeys::new(root);
     let mut census = Inventory::default();
-    let mut dirs = vec![String::new()];
+    let mut dirs = vec![prefix.to_owned()];
     let mut entries = 0;
     let mut keys = BTreeSet::new();
     while let Some(dir) = dirs.pop() {
@@ -752,6 +754,45 @@ impl RelativeTargets<'_> {
     }
 }
 
+// Name-only transitions never authorize edits. Limit their lexical search
+// to the package (or enclosing Cargo workspace), not unrelated checkouts
+// embedded in the same Git tree. Keep all paths checkout-relative so guards,
+// leases and post-write verification share the original endpoint identity.
+fn rust_symbol_prefix(
+    root: &Path,
+    projected: &BTreeMap<String, Option<String>>,
+) -> Option<String> {
+    let mut owner = None;
+    for (path, body) in projected {
+        if body.is_none() || !valid_path(path) || !path.ends_with(".rs") {
+            return None;
+        }
+        let project = super::rust_cargo_proof::project_root(root, path)?;
+        if project == root || !root.join(path).starts_with(&project)
+            || owner.as_ref().is_some_and(|prior| prior != &project)
+        {
+            return None;
+        }
+        owner = Some(project);
+    }
+    let owner = owner?;
+    let prefix = owner.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
+    if !valid_path(&prefix) || prefix.split('/').count() >= DEPTH_LIMIT
+        || prefix.match_indices('/').any(|(i, _)| pruned(&key(&prefix[..i])))
+        || pruned(&key(&prefix))
+    {
+        return None;
+    }
+    // project_root conservatively retains unclassifiable manifest owners
+    // for Cargo proof. They cannot justify narrowing a reference census.
+    let manifest = diagnostic_read(root, &format!("{prefix}/Cargo.toml"), 32 * 1024)?;
+    let manifest = toml::from_str::<toml::Value>(std::str::from_utf8(&manifest).ok()?).ok()?;
+    (manifest.get("workspace").is_some_and(toml::Value::is_table)
+        || manifest.get("package").is_some_and(|package| {
+            package.get("name").is_some_and(toml::Value::is_str) && package.get("workspace").is_none()
+        })).then_some(prefix)
+}
+
 pub(super) fn scan(
     root: &Path,
     transitions: &[Transition],
@@ -772,7 +813,17 @@ pub(super) fn scan(
         root, case: &case, projection: projected.iter().map(|(path, text)| (case.path(path), text)).collect(),
         checked: BTreeMap::new(),
     };
-    let census = inventory(root, &mut notes);
+    let prefix = if proven_directories.is_empty()
+        && transitions.iter().all(|change| change.kind == Kind::Symbol && change.new.is_none())
+    {
+        rust_symbol_prefix(root, projected).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if !prefix.is_empty() {
+        notes.at(&prefix, "Rust name search limited to this Cargo owner; other packages not certified");
+    }
+    let census = inventory(root, &prefix, &mut notes);
     let paths = directory_transitions(&census, transitions, projected, !notes.incomplete, &case);
     let declared_count = transitions.len();
     let transitions: Vec<_> = transitions
@@ -954,7 +1005,7 @@ pub(super) fn scan(
         original,
         deleted,
         complete,
-        full_inventory: true,
+        inventory_prefix: Some(prefix),
         unrelated: unrelated.finish(),
         proven_directories: paths.proven,
     }
@@ -1913,7 +1964,7 @@ fn projected_only(projected: &BTreeMap<String, Option<String>>, case: &CaseKeys<
         expected,
         original: BTreeMap::new(),
         deleted,
-        full_inventory: false,
+        inventory_prefix: None,
         unrelated: Vec::new(),
         proven_directories: Vec::new(),
     }

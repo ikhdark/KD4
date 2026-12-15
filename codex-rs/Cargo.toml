@@ -217,6 +217,7 @@ codex-utils-string = { path = "utils/string" }
 codex-utils-template = { path = "utils/template" }
 
 # External
+aho-corasick = "1.1.5"
 anyhow = "1.0.104"
 arc-swap = "1.9.3"
 async-channel = "2.5.0"
@@ -294,6 +295,7 @@ quick-xml = "0.42.0"
 rand = "0.10.3"
 regex = "1.13.1"
 regex-lite = "0.1.9"
+regex-syntax = "0.8.12"
 reqwest = { version = "0.13.5", default-features = false }
 rmcp = { version = "3.12.1", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = [

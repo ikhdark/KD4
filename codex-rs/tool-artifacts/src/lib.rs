@@ -2,6 +2,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 pub mod exact_reuse;
 mod generated_images;
+mod regex_candidates;
 pub use generated_images::image_generation_artifact_path;
 pub mod recovery;
 pub mod source;
@@ -8014,11 +8015,17 @@ fn search_logical_artifact(
     // Bound both compilation and repeated leftmost searches. Stop after one
     // lookahead match rather than counting an arbitrarily dense regex subject.
     // find_at uses the original bytes so anchors and boundaries survive paging.
+    let mut candidates = None;
     let compiled = if regex {
         if snapshot.len() > ARTIFACT_REGEX_MAX_SEARCH_BYTES {
-            return invalid_selector_result(selector, format!(
-                "regex search is limited to {ARTIFACT_REGEX_MAX_SEARCH_BYTES} retained bytes; use exact byte/line selections of this artifact, never rerun its producer"
-            ));
+            if snapshot.len() <= MAX_RAW_OUTPUT_ARTIFACT_BYTES {
+                candidates = regex_candidates::Candidates::new(&query, case_insensitive);
+            }
+            if candidates.is_none() {
+                return invalid_selector_result(selector, format!(
+                    "regex search above {ARTIFACT_REGEX_MAX_SEARCH_BYTES} retained bytes requires a bounded literal prefilter on at most {MAX_RAW_OUTPUT_ARTIFACT_BYTES} bytes; use literal search or exact byte/line selections of this artifact, never rerun its producer"
+                ));
+            }
         }
         match regex::bytes::RegexBuilder::new(&query)
             .unicode(false)
@@ -8088,8 +8095,15 @@ fn search_logical_artifact(
             return invalid_selector_result(selector, RECOVERY_SELECTION_CANCELLED);
         }
         let found = if let Some(compiled) = &compiled {
-            compiled.find_at(snapshot, search_offset + cursor)
-                .map(|found| (found.start() - search_offset, found.end() - search_offset))
+            let hit = if let Some(filter) = &mut candidates {
+                match filter.find(compiled, snapshot, search_offset + cursor, cancellation) {
+                    Ok(hit) => hit,
+                    Err(message) => return invalid_selector_result(selector, message),
+                }
+            } else {
+                compiled.find_at(snapshot, search_offset + cursor).map(|m| (m.start(), m.end()))
+            };
+            hit.map(|(start, end)| (start - search_offset, end - search_offset))
         } else {
             let found = find_literal_search_match(
                 &search_bytes[cursor..], query_bytes, case_insensitive, cancellation,

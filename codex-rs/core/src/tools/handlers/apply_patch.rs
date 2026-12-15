@@ -1241,6 +1241,57 @@ fn orchestrate_patch<'a>(
     )
 }
 
+// Counted edits can target a few bytes inside multi-megabyte bundles. Inspect
+// the verified literals, not a truncated display diff or a later filesystem read.
+fn javascript_literal_note(
+    action: &ApplyPatchAction,
+    delta: &codex_apply_patch::AppliedPatchDelta,
+) -> Option<serde_json::Value> {
+    let [change] = delta.changes() else {
+        return None;
+    };
+    let extension = change.path.extension()?.to_str()?;
+    if !delta.is_exact()
+        || change.write_receipt.is_none()
+        || !["js", "mjs", "cjs"]
+            .iter()
+            .any(|ext| extension.eq_ignore_ascii_case(ext))
+    {
+        return None;
+    }
+    let chunks = action.single_site_literals(change.path_uri())?;
+    let (chunk, offset) = review_literals(chunks)?;
+    Some(serde_json::json!({
+        "kind": "javascript_fragment_syntax", "advisory": true,
+        "path": change.path, "chunk": chunk, "replacement_byte": offset,
+        "message": format!("Check a possible extra closing delimiter in codex-replace chunk {chunk} at UTF-8 byte {offset} (zero-based). Only the isolated replacement was parsed as a JavaScript expression, not the file."),
+    }))
+}
+
+fn review_literals<'a>(
+    chunks: impl Iterator<Item = (usize, &'a str, &'a str)>,
+) -> Option<(usize, usize)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(8);
+    let mut budget = 65536usize;
+    for (index, removed, added) in chunks.take(64) {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        budget = budget.checked_sub(removed.len() + added.len())?;
+        if removed.len().max(added.len()) > 8192 {
+            continue;
+        }
+        let old: String = serde_json::from_str(removed).ok()?;
+        let new: String = serde_json::from_str(added).ok()?;
+        if let Some(pos) = codex_tool_artifacts::source::code_sections::javascript_extra_closer(
+            &old, &new, deadline,
+        ) {
+            return Some((index, pos));
+        }
+    }
+    None
+}
+
 // An admitted patch owns its filesystem operations, mutation evidence and diff
 // publication until they settle, even if the dispatch waiter is force-aborted.
 async fn run_owned_patch(
@@ -1405,13 +1456,21 @@ async fn run_owned_patch(
             &unattempted
         } else { runtime.committed_delta() };
         let result = match result {
-            Ok(text) => Ok(ApplyPatchToolOutput::from_delta(
-                text,
-                true,
-                receipt_delta,
-                tool_ctx.call_id.clone(),
-                Some(req.turn_environment.environment_id.clone()),
-            )),
+            Ok(text) => {
+                let mut output = ApplyPatchToolOutput::from_delta(
+                    text,
+                    true,
+                    receipt_delta,
+                    tool_ctx.call_id.clone(),
+                    Some(req.turn_environment.environment_id.clone()),
+                );
+                if !req.cancellation_token.is_cancelled()
+                    && let Some(note) = javascript_literal_note(&req.action, receipt_delta)
+                {
+                    output.diagnostics.push(note);
+                }
+                Ok(output)
+            }
             Err(FunctionCallError::RespondToModel(text)) => {
                 let exact_anchor = parsed.as_ref().is_none_or(|args|
                     args.hunks.iter().any(codex_apply_patch::Hunk::has_exact_anchor));

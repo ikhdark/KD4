@@ -115,6 +115,40 @@ fn is_literal_pair(chunk: &UpdateFileChunk) -> bool {
             || chunk.line_kinds == [UpdateLineKind::Remove, UpdateLineKind::Add])
 }
 
+impl crate::ApplyPatchAction {
+    /// Single-occurrence literal pairs from one verified in-place update.
+    /// Returns the 1-based chunk number and JSON strings, without re-searching
+    /// the file. Only the mutation receipt establishes that the edit committed.
+    pub fn single_site_literals(
+        &self,
+        path: &PathUri,
+    ) -> Option<impl Iterator<Item = (usize, &str, &str)>> {
+        let [
+            hunk @ crate::Hunk::UpdateFile {
+                move_path: None,
+                chunks,
+                ..
+            },
+        ] = self.prepared_hunks.as_slice()
+        else {
+            return None;
+        };
+        if hunk.resolve_path(&self.cwd).ok().as_ref() != Some(path) {
+            return None;
+        }
+        Some(chunks.iter().enumerate().filter_map(|(index, chunk)| {
+            if !is_literal_pair(chunk) || parse_descriptor(chunk).ok()?.0 != 1 {
+                return None;
+            }
+            Some((
+                index + 1,
+                chunk.old_lines[0].as_str(),
+                chunk.new_lines[0].as_str(),
+            ))
+        }))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct StaleLocations {
     rows: String,

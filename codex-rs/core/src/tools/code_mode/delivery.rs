@@ -124,6 +124,22 @@ impl CodeModeService {
         }
     }
 
+    // Called while the plan update itself is the only unsettled nested call.
+    // This only permits requesting reconciliation; publication still runs the
+    // ordinary revision, input, validation and delivery checks.
+    pub(in crate::tools) fn checked_plan_delivery(&self, cell_id: &str, turn: &TurnContext) -> bool {
+        let admission = self.packet_admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cell) = admission.cells.get(cell_id) else { return false };
+        cell.delivery_intent.as_ref().is_some_and(|intent| {
+            intent.turn_id == turn.sub_id
+                && intent.schema == turn.final_output_json_schema
+                && !intent.input_activity.has_changed().unwrap_or(true)
+        }) && !cell.delivery_retired && !cell.delivery_blocked
+            && cell.pending_delivery_observations.is_empty()
+            && cell.first_required_terminal.is_none()
+            && cell.pending_recovery_metadata.len() == 1
+    }
+
     pub(super) fn delivery_for_response(
         &self,
         cell_id: &CellId,

@@ -2945,7 +2945,7 @@ where
     }
 }
 
-fn precomputed_projection_source_dependencies()
+pub(crate) fn precomputed_projection_source_dependencies()
 -> Option<std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>> {
     PRECOMPUTED_PROJECTION_SOURCE_DEPENDENCIES
         .try_with(Clone::clone)

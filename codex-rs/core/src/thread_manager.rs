@@ -672,7 +672,7 @@ impl ThreadManager {
             codex_home.to_path_buf(),
             restriction_product,
             auth_manager.auth_mode(),
-        ));
+        ).for_session_source(&session_source));
         let mcp_manager = Arc::new(McpManager::new_with_extensions(
             Arc::clone(&plugins_manager),
             Arc::clone(&extensions),

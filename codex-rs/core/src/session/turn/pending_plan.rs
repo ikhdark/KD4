@@ -507,24 +507,16 @@ pub(super) fn stabilize_pending_turn_plan<'a>(
                 ));
             }
 
-            // A worker's request is held at dispatch until its environment is ready,
-            // so wait for that same startup before the step is captured. A worker
-            // given another working directory starts its own environment, and a
-            // step captured while that was starting advertised a tool list without
-            // the environment's tools; its second request then rewrote the list
-            // that precedes the conversation. A failed or cancelled start is
-            // reported by the existing paths below.
-            if turn_context.session_source.is_non_root_agent() {
-                let environments = sess.services.turn_environments.snapshot().await;
-                if environments.starting().is_some() {
-                    let _ = time_planning_step("environment_readiness", || {
-                        crate::tools::handlers::wait_for_tool_environment(
-                            &environments,
-                            cancellation_token,
-                        )
-                    })
-                    .await;
-                }
+            // Capture guidance and the tool catalog on the same ready local
+            // environment for roots and workers. Join startup; never start a
+            // second environment or substitute another cwd on failure.
+            let environments = sess.services.turn_environments.snapshot().await;
+            if let Some(starting) = environments.starting() {
+                // Failure is a settled startup observation, not a reason to
+                // abort a turn that can still answer without local tools.
+                let _ = time_planning_step("environment_readiness", || {
+                    starting.wait_until_ready().or_cancel(cancellation_token)
+                }).await?;
             }
 
             let planning_generation = sess.services.planning_generation();
@@ -537,6 +529,14 @@ pub(super) fn stabilize_pending_turn_plan<'a>(
                 sess.capture_step_context(Arc::clone(turn_context))
             })
             .await?;
+            if step_context
+                .environments
+                .starting()
+                .is_some_and(|start| !start.has_failed())
+            {
+                last_retry_reason = "local environment changed during step capture";
+                continue;
+            }
             // A capture that published a runtime already made this plan stale;
             // do not build a router only to discover that below.
             if sess.services.planning_generation() != planning_generation {

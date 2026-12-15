@@ -283,7 +283,7 @@ impl PlanHandler {
         let receipt = arguments.as_object_mut().and_then(|obj| obj.remove("receipt"));
         let (status_v1, full_v1) = match receipt.as_ref().map(JsonValue::as_str) {
             None => (false, false),
-            Some(Some("status_v1")) => (true, false),
+            Some(Some("status_v1" | "checked_status_v1")) => (true, false),
             Some(Some("full_v1")) => (false, true),
             _ => return Err(no_effects("unknown plan receipt format".into())),
         };
@@ -312,6 +312,11 @@ impl PlanHandler {
             })?;
         requested_args.sampling_revision = step_context.plan_sampling_revision.clone();
         requested_args.anchor_work_input = true;
+        requested_args.checked_delivery = receipt.as_ref().and_then(JsonValue::as_str) == Some("checked_status_v1")
+            && measurements.is_none()
+            && !turn.session_source.is_non_root_agent()
+            && matches!(&source, ToolCallSource::CodeMode { cell_id, .. }
+                if session.services.code_mode_service.checked_plan_delivery(cell_id, &turn));
         requested_args.validate_operation().map_err(no_effects)?;
         if requested_args.inventory.as_ref().is_some_and(|inventory| inventory.has_worker_evidence())
             && turn.session_source.get_agent_path().is_some_and(|path| !path.is_root())

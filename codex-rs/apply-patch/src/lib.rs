@@ -2952,13 +2952,12 @@ impl<'a> ChunkMatcher<'a, '_> {
         let malformed = || {
             invalid(
                 PatchContextMismatchKind::MalformedRange,
-                &format!("Malformed codex-range handle; expected START:END {}", SourceHashRef::FORM),
+                &format!("Malformed codex-range handle; expected START:END or additions-only after:N followed by {}", SourceHashRef::FORM),
                 None,
             )
         };
         let (range, hash) = handle.split_once(" sha256:").ok_or_else(malformed)?;
         let (start, end) = range.split_once(':').ok_or_else(malformed)?;
-        let start = start.parse::<usize>().map_err(|_| malformed())?;
         let end = end.parse::<usize>().map_err(|_| malformed())?;
         let hash = SourceHashRef::parse(hash).map_err(|error| {
             invalid(
@@ -2967,14 +2966,26 @@ impl<'a> ChunkMatcher<'a, '_> {
                 None,
             )
         })?;
-        if start == 0 || end < start {
-            return Err(invalid(
-                PatchContextMismatchKind::RangeOutOfBounds,
-                "codex-range bounds must name an inclusive region within the current source",
-                None,
-            ));
-        }
-        let excerpt = || bounded_source_excerpt(original_lines, start - 1, end);
+        // Original coordinates are half-open internally. An insertion is a
+        // gap, not a replacement of an adjacent line. Stable cursor ordering
+        // keeps repeated inserts before a replacement at the same position.
+        let start = if start == "after" {
+            if !chunk.old_lines.is_empty() || chunk.new_lines.is_empty() {
+                return Err(malformed());
+            }
+            end
+        } else {
+            let first = start.parse::<usize>().map_err(|_| malformed())?;
+            if first == 0 || end < first {
+                return Err(invalid(
+                    PatchContextMismatchKind::RangeOutOfBounds,
+                    "codex-range bounds must name an inclusive region within the current source",
+                    None,
+                ));
+            }
+            first - 1
+        };
+        let excerpt = || bounded_source_excerpt(original_lines, start, end);
         if !hash.matches(self.source_hash()) {
             return Err(invalid(
                 PatchContextMismatchKind::StaleRange,
@@ -2996,14 +3007,14 @@ impl<'a> ChunkMatcher<'a, '_> {
                 excerpt(),
             ));
         }
-        if start - 1 < cursor.line_index {
+        if start < cursor.line_index {
             return Err(invalid(
                 PatchContextMismatchKind::RangeOrderMismatch,
                 "codex-range overlaps or precedes an earlier chunk; ranges must be ordered and nonoverlapping",
                 excerpt(),
             ));
         }
-        if !chunk.old_lines.is_empty() && chunk.old_lines != original_lines[start - 1..end] {
+        if !chunk.old_lines.is_empty() && chunk.old_lines != original_lines[start..end] {
             return Err(invalid(
                 PatchContextMismatchKind::RangeOldLinesMismatch,
                 "codex-range old lines do not match the requested region; no relocation was attempted",
@@ -3023,17 +3034,17 @@ impl<'a> ChunkMatcher<'a, '_> {
             for operation in chunk_edit_operations(chunk, &chunk.old_lines)? {
                 let old_range = operation.old_range();
                 cursor.push(
-                    start - 1 + old_range.start,
+                    start + old_range.start,
                     old_range.len(),
                     chunk.new_lines[operation.new_range()].to_vec(),
-                    start - 1,
+                    start,
                 );
             }
         } else {
-            cursor.push(start - 1, end - start + 1, chunk.new_lines.clone(), start - 1);
+            cursor.push(start, end - start, chunk.new_lines.clone(), start);
         }
         cursor.claimed.push(ClaimedSpan {
-            start: start - 1,
+            start,
             end,
             chunk_ordinal: chunk_index + 1,
         });

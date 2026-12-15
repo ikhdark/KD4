@@ -11,6 +11,10 @@ use super::command_preflight::is_rg_program;
 use super::command_preflight::rg_argv_commands;
 use super::command_preflight::rg_option_consumes_next;
 
+mod reexports;
+pub use reexports::RustModuleResolution;
+pub use reexports::resolve_rust_module;
+
 /// Classify an attributable search exit without filesystem probes or result reuse.
 pub fn rg_search_no_match_eligible(command: &[String], shell_wrapper_is_owned: bool) -> bool {
     // Explicit shell argv keeps the shell's exit status. Only an actual rg
@@ -39,6 +43,11 @@ struct SearchDiagnosticBudget {
 impl SearchDiagnosticBudget {
     fn has_capacity(&self) -> bool {
         self.remaining > 0 && !self.cancellation.is_cancelled() && Instant::now() < self.deadline
+    }
+
+    fn metadata(&mut self, path: &Path) -> Option<std::fs::Metadata> {
+        self.check().ok()?;
+        std::fs::symlink_metadata(path).ok()
     }
 
     fn check(&mut self) -> io::Result<()> {
@@ -473,6 +482,101 @@ fn suggestion_budget(cancellation: CancellationToken) -> SearchDiagnosticBudget 
     }
 }
 
+/// Treat `foo.rs` and `foo/mod.rs` as the same conventional Rust module.
+/// This is a locator for hints, not resolution of `#[path]`, cfg or re-exports.
+fn rust_module_path(path: &Path) -> Option<PathBuf> {
+    if path.extension()? != "rs" {
+        return None;
+    }
+    let module = if path.file_name()? == "mod.rs" {
+        path.parent()?.to_owned()
+    } else {
+        path.with_extension("")
+    };
+    if !module.file_name()?.to_str()?.chars().all(|c| c == '_' || c.is_alphanumeric()) {
+        return None;
+    }
+    Some(module)
+}
+
+fn add_module_files(module: &Path, files: &mut Vec<PathBuf>, budget: &mut SearchDiagnosticBudget) {
+    let flat = module.with_extension("rs");
+    if budget.metadata(&flat).is_some_and(|m| m.is_file()) {
+        files.push(flat);
+    }
+    let nested = module.join("mod.rs");
+    if budget.metadata(module).is_some_and(|m| m.is_dir())
+        && budget.metadata(&nested).is_some_and(|m| m.is_file())
+    {
+        files.push(nested);
+    }
+}
+
+/// A split crate can retain the same src-relative module path. Only consider
+/// related sibling names when the missing subtree starts immediately under
+/// src, so the siblings' parent lies within the normal two-climb limit.
+fn sibling_module_files(
+    src: &Path,
+    cwd: &Path,
+    module: &Path,
+    budget: &mut SearchDiagnosticBudget,
+) -> Option<Vec<PathBuf>> {
+    let package = src.parent()?;
+    let siblings = package.parent()?;
+    if src.file_name()? != "src" || (src.starts_with(cwd) && !siblings.starts_with(cwd)) {
+        return None;
+    }
+    let relative = module.strip_prefix(src).ok()?;
+    if relative.components().count() >= MAX_SUGGESTION_DEPTH
+        || !relative.iter().all(|part| part.to_str().is_some_and(|name| {
+            !matches!(name, "target" | "node_modules")
+                && name.chars().all(|c| c == '_' || c.is_alphanumeric())
+        }))
+    {
+        return None;
+    }
+    let owner = package.file_name()?.to_str()?;
+    let leaf = relative.file_name()?.to_str()?;
+    if !budget.metadata(&package.join("Cargo.toml"))?.is_file() {
+        return None;
+    }
+    let mut files = Vec::new();
+    budget.check().ok()?;
+    let mut entries = std::fs::read_dir(siblings).ok()?;
+    // Leave room for the normal fallback walk in large workspaces.
+    for _ in 0..MAX_SUGGESTION_ENTRIES / 8 {
+        if budget.check().is_err() {
+            break;
+        }
+        let Some(entry) = entries.next() else { break };
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == owner
+            || matches!(name, ".git" | "target" | "node_modules")
+            || (suggestion_score(name, true, owner, owner).is_none()
+                && suggestion_score(name, true, leaf, leaf).is_none())
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let mut directory = entry.path();
+        if !budget.metadata(&directory.join("Cargo.toml")).is_some_and(|m| m.is_file()) {
+            continue;
+        }
+        let mut parents = Path::new("src").iter().chain(relative.parent()?.iter());
+        if !parents.all(|part| {
+            directory.push(part);
+            budget.metadata(&directory).is_some_and(|m| m.is_dir())
+        }) {
+            continue;
+        }
+        let module = directory.join(leaf);
+        add_module_files(&module, &mut files, budget);
+    }
+    Some(files)
+}
+
 fn nearest_existing_paths_with_budget(
     missing: &Path,
     cwd: &Path,
@@ -497,6 +601,7 @@ fn nearest_existing_paths_with_budget(
         }
         base = directory.parent();
     }
+    let module = rust_module_path(missing);
     let within_cwd = missing.starts_with(cwd);
     let mut climbs = 0;
     let mut completed_subtrees = [None; MAX_SUGGESTION_CLIMBS];
@@ -507,7 +612,42 @@ fn nearest_existing_paths_with_budget(
         let SuggestionScan {
             mut candidates,
             complete,
-        } = suggestion_candidates(directory, &name, &stem, &completed_subtrees, budget);
+        } = suggestion_candidates(
+            directory, &name, &stem, module.as_deref(), &completed_subtrees, budget,
+        );
+        // An explicit export can beat same-named files in unrelated
+        // submodules. Keep a local module and the existing fallback hints.
+        if climbs == 0
+            && directory.file_name().is_some_and(|part| part == "src")
+            && !candidates.iter().any(|(score, ..)| score.0 == 6)
+            && let Some(request) = module
+                .as_deref()
+                .or_else(|| missing.extension().is_none().then_some(missing))
+            && request.parent() == Some(directory)
+            && let Some(wanted) = request.file_name().and_then(|name| name.to_str())
+            && let Some(target) = reexports::module(directory, cwd, wanted, budget)
+        {
+            let mut files = Vec::new();
+            add_module_files(&target, &mut files, budget);
+            candidates.extend(files.into_iter().map(|file| (std::cmp::Reverse(5), 0, 0, file)));
+        }
+        if climbs == 0
+            && let Some(module) = module.as_deref()
+        {
+            // An existing foo/ can contain children even when foo.rs owns it.
+            // The initial walk inside foo/ cannot see its sibling foo.rs.
+            if directory == module && directory != cwd {
+                let flat = module.with_extension("rs");
+                if budget.metadata(&flat).is_some_and(|m| m.is_file()) {
+                    candidates.push((std::cmp::Reverse(6), 0, 0, flat));
+                }
+            } else if missing.parent() != Some(directory)
+                && !candidates.iter().any(|(score, ..)| score.0 >= 4)
+                && let Some(files) = sibling_module_files(directory, cwd, module, budget)
+            {
+                candidates.extend(files.into_iter().map(|file| (std::cmp::Reverse(5), 0, 0, file)));
+            }
+        }
         if !candidates.is_empty() {
             candidates.sort();
             return candidates
@@ -541,6 +681,7 @@ fn suggestion_candidates(
     base: &Path,
     name: &str,
     stem: &str,
+    module: Option<&Path>,
     completed_subtrees: &[Option<&Path>],
     budget: &mut SearchDiagnosticBudget,
 ) -> SuggestionScan {
@@ -578,14 +719,24 @@ fn suggestion_candidates(
             let Some(entry_name) = entry.file_name().to_str().map(str::to_ascii_lowercase) else {
                 continue;
             };
-            let is_dir = match entry.file_type() {
-                Ok(kind) => kind.is_dir(),
-                Err(_) => {
-                    complete = false;
-                    false
+            let kind = entry.file_type().ok();
+            complete &= kind.is_some();
+            let is_dir = kind.is_some_and(|kind| kind.is_dir());
+            // A bare mod.rs is a weak match. Rank the logical module name
+            // ahead of unrelated modules and same-stem directories.
+            let module_score = module.and_then(|wanted| {
+                if !entry_name.ends_with(".rs") || !kind.is_some_and(|kind| kind.is_file()) {
+                    return None;
                 }
-            };
-            if let Some(score) = suggestion_score(&entry_name, is_dir, name, stem) {
+                let candidate = rust_module_path(&entry.path())?;
+                if candidate == wanted {
+                    Some(6)
+                } else {
+                    (candidate.file_name() == wanted.file_name()).then_some(4)
+                }
+            });
+            if let Some(score) = module_score.or_else(|| suggestion_score(&entry_name, is_dir, name, stem))
+            {
                 candidates.push((
                     std::cmp::Reverse(score),
                     depth,

@@ -32,6 +32,7 @@ pub(super) struct Change {
     /// No declaration with this qualified lexical identity remains. This is
     /// not a claim about the same spelling elsewhere or about name binding.
     pub removed: bool,
+    pub macro_hint: Option<String>,
 }
 
 pub(super) fn changed(old: &str, new: &str, operation_deadline: Instant) -> Scan<Vec<Change>> {
@@ -62,8 +63,8 @@ fn compare(
         bytes: 0,
         track_imports: restore,
     };
-    let before = collect(old, &mut budget)?;
-    let after = collect(new, &mut budget)?;
+    let before = collect(old, &mut budget, false)?;
+    let after = collect(new, &mut budget, !before.members.fields.is_empty())?;
     if restore && before.items.keys().ne(after.items.keys()) {
         return Err("the Rust declaration set changed");
     }
@@ -100,6 +101,7 @@ fn compare(
                 (!matches!(*kind, "impl" | "extern")).then(|| name.clone())
             }),
             removed: !after.items.contains_key(key),
+            macro_hint: removed_field_hint(key, &before, &after),
         })
         .collect();
     budget.check_time()?;
@@ -159,13 +161,129 @@ impl Budget {
     }
 }
 
+// A removed field may still be read by generated code. Limit the member-impact
+// hint to same-scope item macros with a record-like list and a surviving peer
+// from the same struct. Identifiers in comments, strings and nested token trees
+// are not keys. This never proves expansion or creates a repair obligation.
 #[derive(Default)]
-struct Surface {
+struct MemberIndex<'a> {
+    fields: BTreeMap<Key, BTreeSet<&'a str>>,
+    inputs: BTreeMap<Key, Vec<MacroInput<'a>>>,
+}
+
+struct MacroInput<'a> {
+    name: &'a str,
+    keys: BTreeMap<&'a str, usize>,
+}
+
+fn identifier<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let name = source.get(node.byte_range())?;
+    Some(name.strip_prefix("r#").unwrap_or(name))
+}
+
+impl<'a> MemberIndex<'a> {
+    fn record_fields(&mut self, key: &Key, body: Node<'_>, source: &'a str) {
+        if body.kind() != "field_declaration_list" || body.named_child_count() > 512 {
+            return;
+        }
+        let mut cursor = body.walk();
+        let names = body
+            .named_children(&mut cursor)
+            .filter(|child| child.kind() == "field_declaration")
+            .filter_map(|field| identifier(field.child_by_field_name("name")?, source))
+            .collect();
+        self.fields.insert(key.clone(), names);
+    }
+
+    fn record_input(&mut self, key: &Key, node: Node<'_>, source: &'a str) {
+        if self.inputs.get(key).is_some_and(|items| items.len() >= 32) {
+            return;
+        }
+        let Some(path) = node.child_by_field_name("macro") else {
+            return;
+        };
+        let Some(name) = source
+            .get(path.byte_range())
+            .filter(|s| s.len() <= 120 && !s.contains(char::is_whitespace))
+        else {
+            return;
+        };
+        let mut cursor = node.walk();
+        let Some(input) = node
+            .named_children(&mut cursor)
+            .find(|n| n.kind() == "token_tree")
+        else {
+            return;
+        };
+        if input.child_count() > 1024 {
+            return;
+        }
+        let mut cursor = input.walk();
+        let mut tokens = input
+            .children(&mut cursor)
+            .filter(|n| !n.is_extra())
+            .peekable();
+        let mut start = false;
+        let mut keys = BTreeMap::new();
+        while let Some(token) = tokens.next() {
+            if start
+                && token.kind() == "identifier"
+                && tokens.peek().is_some_and(|next| next.kind() == ":")
+                && let Some(field) = identifier(token, source)
+            {
+                keys.entry(field).or_insert(token.start_position().row + 1);
+            }
+            start = matches!(token.kind(), "{" | "(" | "[" | ",");
+        }
+        if keys.len() >= 2 {
+            self.inputs
+                .entry(key.clone())
+                .or_default()
+                .push(MacroInput { name, keys });
+        }
+    }
+}
+
+fn removed_field_hint(key: &Key, before: &Surface<'_>, after: &Surface<'_>) -> Option<String> {
+    let (_, scope) = key.split_last()?;
+    let inputs = after.members.inputs.get(scope)?;
+    let old = before.members.fields.get(key)?;
+    let current = after.members.fields.get(key)?;
+    if before.items.get(key)?.len() != 1 || after.items.get(key)?.len() != 1 {
+        return None;
+    }
+    if old.is_subset(current) {
+        return None;
+    }
+    for input in inputs {
+        if !input
+            .keys
+            .keys()
+            .any(|k| old.contains(k) && current.contains(k))
+        {
+            continue;
+        }
+        for (field, line) in &input.keys {
+            if field.len() <= 120 && old.contains(field) && !current.contains(field) {
+                return Some(format!(
+                    "; removed field `{field}` still occurs in {}! input at post-edit line {line}; check generated uses (lexical match only)",
+                    input.name
+                ));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct Surface<'a> {
+    members: MemberIndex<'a>,
+    index_inputs: bool,
     items: BTreeMap<Key, Vec<String>>,
     opaque: BTreeMap<Key, Vec<String>>,
 }
 
-fn collect(source: &str, budget: &mut Budget) -> Scan<Surface> {
+fn collect<'a>(source: &'a str, budget: &mut Budget, index_inputs: bool) -> Scan<Surface<'a>> {
     budget.check_time()?;
     let mut parser = Parser::new();
     parser
@@ -190,7 +308,10 @@ fn collect(source: &str, budget: &mut Budget) -> Scan<Surface> {
     if root.has_error() {
         return Err("Rust declaration syntax contains parse errors or unsupported syntax");
     }
-    let mut surface = Surface::default();
+    let mut surface = Surface {
+        index_inputs,
+        ..Surface::default()
+    };
     scope(root, source, &mut Vec::new(), &mut surface, budget, 0)?;
     for signatures in surface.items.values_mut() {
         signatures.sort_unstable();
@@ -198,11 +319,11 @@ fn collect(source: &str, budget: &mut Budget) -> Scan<Surface> {
     Ok(surface)
 }
 
-fn scope(
+fn scope<'a>(
     node: Node<'_>,
-    source: &str,
+    source: &'a str,
     key: &mut Key,
-    surface: &mut Surface,
+    surface: &mut Surface<'a>,
     budget: &mut Budget,
     depth: usize,
 ) -> Scan<()> {
@@ -235,6 +356,9 @@ fn scope(
             item_tokens(child, owner, source, &mut signature, budget, depth + 1)?;
             budget.record(key, &signature)?;
             surface.items.entry(key.clone()).or_default().push(signature);
+            if !budget.track_imports && kind == "struct" && let Some(body) = body {
+                surface.members.record_fields(key, body, source);
+            }
             if owner && let Some(body) = body {
                 scope(body, source, key, surface, budget, depth + 1)?;
             }
@@ -246,6 +370,9 @@ fn scope(
             if !signature.is_empty() {
                 budget.record(key, &signature)?;
                 surface.opaque.entry(key.clone()).or_default().push(signature);
+                if surface.index_inputs && child.kind() == "macro_invocation" {
+                    surface.members.record_input(key, child, source);
+                }
             }
         }
     }

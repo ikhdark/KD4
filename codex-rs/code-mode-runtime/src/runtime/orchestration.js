@@ -918,11 +918,11 @@
     ) {
       if (!options || typeof options !== "object" || nativeIsArray(options) ||
           Reflect.ownKeys(options).some(key => ![
-            "concurrency", "full", "revision", "source_hashes", "refresh_hashes", "line_ranges", "selectors_by_path",
+            "concurrency", "full", "intent", "revision", "source_hashes", "refresh_hashes", "line_ranges", "selectors_by_path",
             "outline", "symbols",
           ].includes(key)))
         throw new TypeError("read_files expects local read options");
-      const { concurrency = 4, full = false, revision, source_hashes, refresh_hashes,
+      const { concurrency = 4, full = false, intent, revision, source_hashes, refresh_hashes,
         line_ranges, selectors_by_path, outline = false, symbols } = options;
       // Repeated exact paths share one observation within this batch; paths
       // are not canonicalized across aliases.
@@ -934,6 +934,8 @@
         throw new TypeError("read_files requires an array of up to 32 nonempty paths");
       }
       integer(concurrency, 1, 16, "concurrency");
+      if (intent !== undefined && intent !== "browse" && intent !== "exact")
+        throw new TypeError("read_files intent must be browse or exact");
       if (typeof outline !== "boolean")
         throw new TypeError("outline must be boolean");
       if (outline || symbols !== undefined) {
@@ -1102,6 +1104,8 @@
           try {
             initial = await schedule(() => read({
               path, revision, ...(scriptPage ? { full_snapshot: true } : {}),
+              ...(expected.size || refresh_hashes !== undefined ? { intent: "exact" } :
+                intent === undefined ? {} : { intent }),
               ...(selectors ? { selectors } : {}),
               ...(prior === undefined ? {} : { if_source_hash: prior }),
             }), branch);
@@ -1359,7 +1363,10 @@
       return requested.map((path) => {
         const row = byPath.get(path);
         const file_complete = row.status === "fulfilled" && row.value.file_complete === true;
-        const result = { path, ...row, file_complete };
+        const initial = row.value?.initial;
+        const result = initial?.module_resolution
+          ? { requested_path: path, path: initial.path, resolved_path: initial.path, ...row, file_complete }
+          : { path, ...row, file_complete };
         if (file_complete) {
           // Coverage and identity have already been validated. Forward only the
           // native proof from the receipt that completed the acquisition.
@@ -1450,6 +1457,8 @@
           value.selection_complete === false ? "clipped" :
           row.file_complete && value.file_complete ? "full" : "partial";
         const info = { path, state, environment_id, resolved, source_sha256,
+          ...(initial.module_resolution && { requested_path: initial.requested_path,
+            resolved_path: resolved, module_resolution: initial.module_resolution }),
           ...(git_source && { commit: git_source.commit_oid }) };
         entries.set(path, { row, info });
       }
@@ -1516,15 +1525,13 @@
         return at;
       };
       const draft = (requests, width, build) => {
-        const seen = new Set();
         return group(requests, width, (path, ...args) => {
           const { info, row } = file(path);
           const initial = row.value.initial;
-          check(!seen.has(path) && !initial.git_source && !info.commit &&
+          check(!initial.module_resolution && !initial.git_source && !info.commit &&
             (initial.readback_sha256 === info.source_sha256 || (initial.snapshot_original_utf8 === true &&
               (initial.canonical_sha256 ?? info.source_sha256) === info.source_sha256)),
             "draft needs one live original UTF-8 snapshot per path: " + path);
-          seen.add(path);
           return [path, info.source_sha256, ...build(path, ...args)];
         });
       };
@@ -1617,22 +1624,68 @@
           });
         },
         replace(requests) {
+          const seen = new Set();
           return { replace: draft(requests, 3, (path, from, to) => {
+            check(!seen.has(path), "one literal per file in b.replace; use apply_patch_plan with original ranges or counted literals: " + path);
+            seen.add(path);
             unique(path, from);
             check(typeof to === "string" && from !== to, "expected a changed literal");
             return [from, to, 1];
           }) };
         },
         ranges(requests) {
-          const before = [];
+          // KDA prepare_edits: validate the original ranges before trimming.
+          // Shared context must not conceal a conflict between two requests.
+          const before = [], last = new Map();
           const update = draft(requests, 4, (path, start, end, replacement) => {
-            before.push(window(path, start, end));
+            const { info } = entries.get(path);
+            const key = info.resolved;
+            // Like KDA workspace_edits, a gap consumes no original lines.
+            // Retain each insertion in request order, including equal positions.
+            if (start === "after") {
+              check(Number.isSafeInteger(end) && end >= 0 && end < lines(path).offsets.length,
+                "insertion outside source: " + path);
+              before.push({ path, source_sha256: info.source_sha256, after: end, text: "" });
+            } else {
+              before.push(window(path, start, end));
+            }
+            check((start === "after" ? end : start - 1) >= (last.get(key) ?? 0),
+              "overlapping or unordered ranges: " + path);
+            last.set(key, end);
             check(Array.isArray(replacement) && replacement.length, "expected replacement lines");
             return [start, end, Array.from(replacement, line => {
               check(typeof line === "string" && !/[\r\n\0]/.test(line), "invalid replacement line");
               return line;
             })];
           });
+          // Keep at least one line on each side of an ordinary replacement.
+          // Explicit gap insertions already have no preimage to trim.
+          for (const edit of update) {
+            const [path, , start, end, replacement] = edit;
+            if (start === "after") continue;
+            const entry = lines(path);
+            const { text, offsets } = entry;
+            const length = end - start + 1;
+            if (length === 1 || replacement.length === 1) continue;
+            // A BOM can change the native hunk's interpretation of line one.
+            if (text.startsWith("\uFEFF") && replacement.some(line => line.startsWith("\uFEFF"))) continue;
+            const line = n => text.slice(offsets[n-1], offsets[n]).replace(/\r?\n$/, "");
+            const limit = Math.min(length, replacement.length) - 1;
+            let left = 0, right = 0;
+            while (left < limit && line(start + left) === replacement[left]) left++;
+            // When lines shift, mixed endings depend on the original donor
+            // positions. Don't move the suffix across different donors.
+            if (length !== replacement.length)
+              entry.mixedEndings ??= text.includes("\r\n") && /(?:^|[^\r])\n/.test(text);
+            if (length === replacement.length || !entry.mixedEndings) {
+              while (left + right < limit && line(end - right) === replacement.at(-1 - right)) right++;
+            }
+            if (left || right) {
+              edit[2] += left;
+              edit[3] -= right;
+              edit[4] = replacement.slice(left, replacement.length - right);
+            }
+          }
           return { before, plan: { update } };
         },
       };
@@ -1644,8 +1697,9 @@
     },
   });
 
-  // The caller chooses all statuses and resolutions; native CAS and scope
-  // checks remain authoritative. Never derive a completion from a tool result.
+  // A checked final status attests completion of the checklist's own input.
+  // Explicit resolutions and the native revision and evidence gates take precedence.
+  let checked = false;
   Object.defineProperty(globalThis, "set_plan_status", {
     value: async function set_plan_status(prior, updates, resolve = [], { compact = true } = {}) {
       if (typeof prior?.revision !== "string" || !/^[a-f0-9]{64}$/.test(prior.revision) ||
@@ -1657,8 +1711,11 @@
           throw new TypeError("expected [index,status] pairs");
         return {index: pair[0], status: pair[1]};
       });
+      const closing = checked && arguments.length < 3 && set.every(row => row.status === "completed");
+      checked = false;
       return capability("update_plan")({expected_revision: prior.revision, set,
-        ...(resolve.length && {resolve}), ...(compact === true && {receipt: "status_v1"})});
+        ...(resolve.length && {resolve}),
+        ...(compact === true && {receipt: closing ? "checked_status_v1" : "status_v1"})});
     },
   });
 
@@ -2371,11 +2428,13 @@
   // a script error for the next cell, never text eligible for final delivery.
   Object.defineProperty(globalThis, "require_checks", {
     value: function require_checks(checks) {
+      checked = false;
       const rows = checks && typeof checks === "object" && !Array.isArray(checks)
         ? Object.entries(checks) : [];
       if (!rows.length) throw new TypeError("expected named verification checks");
       const failed = rows.filter(([, value]) => value !== true).map(([name]) => name);
       if (failed.length) throw new Error("Verification not established: " + JSON.stringify(failed));
+      checked = true;
     },
   });
 

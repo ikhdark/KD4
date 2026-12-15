@@ -157,7 +157,7 @@ fn select(text: &str, owners: &[Owner<'_>]) -> Option<String> {
     };
     let paths = text.contains(['/', '\\']);
     if text.contains('\n') {
-        offer(1, line_ranges::project(text));
+        line_ranges::project(text, |packet| offer(1, packet));
         if paths && text.contains(':') {
             offer(2, hit_sections::project(text))
         }

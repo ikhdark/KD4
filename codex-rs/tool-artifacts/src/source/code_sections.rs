@@ -244,6 +244,56 @@ fn recovery_error_count(tree: &tree_sitter::Tree, deadline: Instant) -> Option<u
     }
 }
 
+/// Compare *isolated* JavaScript expressions in a counted replacement. The
+/// surrounding file can be a dialect, a template or a minified bundle. Never
+/// infer a whole-file syntax verdict from a fragment's recovery count.
+pub fn javascript_extra_closer(before: &str, after: &str, deadline: Instant) -> Option<usize> {
+    fn expression(tree: &tree_sitter::Tree) -> bool {
+        let root = tree.root_node();
+        !root.has_error()
+            && root.named_child_count() == 1
+            && root
+                .named_child(0)
+                .is_some_and(|n| n.kind() == "expression_statement")
+    }
+
+    if before.is_empty()
+        || after.is_empty()
+        || before == after
+        || before.len().max(after.len()) > 8192
+        || !after.contains([')', ']', '}'])
+    {
+        return None;
+    }
+    let new = parse_source("fragment.js", after, deadline)?;
+    let mut node = new.root_node();
+    if !node.has_error() {
+        return None;
+    }
+    // Follow the first error branch only. A recovery spanning several
+    // tokens, a missing token or a fragment boundary is not precise enough.
+    while !node.is_error() {
+        let mut cursor = node.walk();
+        node = node.children(&mut cursor).find(|n| n.has_error())?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+    }
+    let span = node.byte_range();
+    if !matches!(after.get(span.clone())?, ")" | "]" | "}")
+        || after[..span.start].trim().is_empty()
+        || after[span.end..].trim().is_empty()
+        || !expression(&parse_source("fragment.js", before, deadline)?)
+    {
+        return None;
+    }
+    // Localize the evidence: the one token must explain all recovery.
+    // This is a parser probe only, never a suggested or automatic write.
+    let mut without = after.to_owned();
+    without.replace_range(span.clone(), "");
+    expression(&parse_source("fragment.js", &without, deadline)?).then_some(span.start)
+}
+
 /// Deliberately conservative: only an increased recovery count is advisory
 /// evidence of a possible regression. Equal/decreased counts may hide new errors,
 /// but must not blame moved or differently recovered pre-existing errors.
@@ -263,7 +313,7 @@ pub fn syntax_regression(
         return None;
     }
     let (language, _) = source_language(path)?;
-    // JavaScript is indexed for structure selection only. Files named .js
+    // No whole-file JavaScript syntax verdict. Files named .js
     // routinely carry dialect syntax this grammar recovers from, so a larger
     // recovery count there is not evidence that the edit broke anything.
     if language == JAVASCRIPT {
