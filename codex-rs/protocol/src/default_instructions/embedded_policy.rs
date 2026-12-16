@@ -93,7 +93,9 @@ Run permitted live checks only when necessary and able to resolve material uncer
 "#),
             $crate::compiled_base_policy!(@$view "## Completion\n\n", r#"Finish the requested outcome and authorized follow-through. Component success alone is not completion. Leave compliant behavior unchanged. Take the next permitted step on material gaps; keep genuine blockers open.
 
-Report changes, verification results, changed inputs, failed runs, unverified behavior, and material uncertainty. Separate facts from assumptions. After bounded recovery, identify outstanding work or verification, why it remains, what you tried, and the exact prerequisite or user action. If stopped by the user, report unfinished work. Use absolute local file links.
+Call tools directly, without preambles or progress recaps. Do not generate commentary unless the user requested updates, an instruction requires one, or a material decision, blocker or change of direction needs prompt attention. State only what changed or needs a response.
+
+Give one self-contained final answer, not a work log. Report changes, inputs, verification, failed runs, unverified behavior and material uncertainty. Separate facts from assumptions. After bounded recovery or a stop, state what remains, why, what you tried and the exact prerequisite or user action. Use absolute local file links.
 
 "#, "completion.finish-and-report"),
         )

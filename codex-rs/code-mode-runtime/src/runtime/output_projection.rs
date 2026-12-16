@@ -127,6 +127,23 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
       exitCode: descriptor(value, 'exit_code')?.value,
     });
   };
+  // A diff preview deliberately hides oversized bodies from text(). Keep just
+  // those bytes as optional, quota-charged history, never as source evidence.
+  const histories = new WeakMap();
+  const historyOf = histories.get.bind(histories);
+  const keepHistory = histories.set.bind(histories);
+  const historyRows = new WeakSet();
+  const isHistoryRow = historyRows.has.bind(historyRows);
+  const markRow = historyRows.add.bind(historyRows);
+  let restoreHistory;
+  registerCommandEvidence.installHistory = restore => {
+    restoreHistory = restore;
+    return (value, omitted) => {
+      if (!attributionRealmIntact()) return;
+      for (const file of value.files) markRow(file);
+      keepHistory(value, {baseline: stringify(value), omitted});
+    };
+  };
   // A command helper owns a private data copy of its launch receipt. Let that
   // copy print like the receipt. Only the display recipe is shared: no source,
   // trusted-frame or extraction identity, and get()/same() still compare the
@@ -596,6 +613,10 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
         descriptor(objectPrototype, 'toJSON') || descriptor(arrayPrototype, 'toJSON')) return false;
     for (const name of keys(value)) {
       const field = descriptor(value, name);
+      // Derived views are non-enumerable and never part of stored JSON.
+      if (allowCommandOutput && field && !field.enumerable &&
+          ((name === 'changed' && isHistoryRow(value)) ||
+           ((name === 'snapshot' || name === 'all_files') && historyOf(value)))) continue;
       if (allowCommandOutput && name === 'output' && isCommandOutput(value, field)) continue;
       if (!field || !('value' in field) || !inert(field.value, seen, depth + 1, allowCommandOutput)) return false;
     }
@@ -1424,6 +1445,16 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
       };
       const visit = (item, path, depth) => {
         if (!item || typeof item !== 'object' || depth >= 128) return;
+        const history = historyOf(item);
+        if (history && attributionRealmIntact()) {
+          // Only compare after the inert traversal above. A caller may
+          // replace plain fields (including with BigInts) before storing.
+          try {
+            if (stringify(item) === history.baseline)
+              records.push({path, diffHistory: history.omitted});
+          } catch { /* optional history cannot prevent storing the preview */ }
+          return;
+        }
         const command = commandEvidenceOf(item);
         if (command && isCommandOutput(item, descriptor(item, 'output'))) {
           const observations = descriptor(item, 'observations');
@@ -1473,6 +1504,10 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
         if (!target || typeof target !== 'object') continue;
         if (hasOwn(record, 'searchContext')) {
           searches.push([target, record.searchContext]);
+          continue;
+        }
+        if (hasOwn(record, 'diffHistory')) {
+          if (restoreHistory && attributionRealmIntact()) restoreHistory(target, record.diffHistory);
           continue;
         }
         if (record.commandOutput) {

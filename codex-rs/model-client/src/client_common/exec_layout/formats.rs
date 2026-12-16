@@ -34,7 +34,7 @@ pub(super) mod line_ranges {
     // Do not manufacture intervening lines across gaps or changed separators.
     const MARK: &str = "@@ consecutive lines ";
 
-    fn split(s: &str, keep_space: bool) -> Option<(usize, &str, &str)> {
+    pub(super) fn split(s: &str, keep_space: bool) -> Option<(usize, &str, &str)> {
         let cut = s.find(|c: char| !c.is_ascii_digit())?;
         if cut == 0 || cut > 9 || s.starts_with('0') {
             return None;
@@ -69,12 +69,13 @@ pub(super) mod line_ranges {
         let mut out = String::new();
         let mut changed = false;
         while let Some(l) = lines.next() {
-            let Some((start, sep, body)) = split(l, keep_space) else {
+            let prefix = if l.starts_with('#') { "#" } else { "" };
+            let Some((start, sep, body)) = split(&l[prefix.len()..], keep_space) else {
                 out.push_str(l);
                 continue;
             };
             let mut block = vec![body];
-            while let Some((n, p, b)) = lines.peek().and_then(|l| split(l, keep_space)) {
+            while let Some((n, p, b)) = lines.peek().and_then(|l| split(l.strip_prefix(prefix)?, keep_space)) {
                 if b.is_empty() || n != start + block.len() {
                     break;
                 }
@@ -88,13 +89,13 @@ pub(super) mod line_ranges {
             if block.len() >= 12 {
                 changed = true;
                 out.push_str(&format!(
-                    "{MARK}{start}..{}; prefix = number + {sep:?}\n",
+                    "{MARK}{start}..{}; prefix = {prefix}number + {sep:?}\n",
                     start + block.len() - 1
                 ));
                 out.extend(block);
             } else {
                 for (i, b) in block.iter().enumerate() {
-                    out.push_str(&format!("{}{sep}{b}", start + i))
+                    out.push_str(&format!("{prefix}{}{sep}{b}", start + i))
                 }
             }
         }
@@ -108,11 +109,15 @@ pub(super) mod line_ranges {
                 out.push_str(l);
                 continue;
             };
-            let (range, quote) = meta.split_once("; prefix = number + ")?;
+            let (range, rest) = meta.split_once("; prefix = ")?;
+            let (prefix, quote) = rest.split_once("number + ")?;
+            if !matches!(prefix, "" | "#") {
+                return None;
+            }
             let (a, b) = range.split_once("..")?;
             let sep: String = serde_json::from_str(quote).ok()?;
             for n in a.parse::<usize>().ok()?..=b.parse().ok()? {
-                out.push_str(&format!("{n}{sep}{}", lines.next()?))
+                out.push_str(&format!("{prefix}{n}{sep}{}", lines.next()?))
             }
         }
         Some(out)
@@ -760,45 +765,35 @@ pub(super) mod window_bridge {
     const OPEN: &str = "⟦renumber ";
     #[derive(Clone, Copy)]
     struct Line<'a> {
+        prefix: &'a str,
         n: usize,
         sep: &'a str,
         body: &'a str,
     }
-    fn row(l: &str) -> Line<'_> {
-        if let Some(c) = l.find(|c: char| !c.is_ascii_digit())
-            && (1..=9).contains(&c)
-            && !l.starts_with('0')
-            && let Ok(n) = l[..c].parse()
-            && let Some(sep) = [": ", ":", " ", "\t", "|"]
-                .into_iter()
-                .find(|p| l[c..].starts_with(p))
-        {
-            return Line {
-                n,
-                sep,
-                body: &l[c + sep.len()..],
-            };
+    fn row(l: &str, keep_space: bool) -> Line<'_> {
+        let prefix = if l.starts_with('#') { "#" } else { "" };
+        // A colon-only gutter keeps indentation literal even when the next
+        // source line is unindented. The complete packet must round-trip.
+        if let Some((n, sep, body)) = super::line_ranges::split(&l[prefix.len()..], keep_space) {
+            return Line { prefix, n, sep, body };
         }
-        Line {
-            n: 0,
-            sep: "",
-            body: l,
-        }
+        Line { prefix: "", n: 0, sep: "", body: l }
     }
     fn seq(a: Line<'_>, b: Line<'_>, offset: usize) -> bool {
-        a.sep == b.sep && (a.n == 0 || b.n == a.n + offset)
+        a.prefix == b.prefix && a.sep == b.sep && (a.n == 0 || b.n == a.n + offset)
     }
-    fn window(s: &str, owners: &[Owner<'_>], quoted: bool) -> Option<String> {
+    fn window(s: &str, owners: &[Owner<'_>], quoted: bool, keep_space: bool) -> Option<String> {
         if owners.is_empty() || s.contains(OPEN) {
             return None;
         }
         if s.len() < 256 || !s.contains('\n') {
             return None;
         }
-        let rows: Vec<_> = s.split_inclusive('\n').map(row).collect();
+        let parse = |line| row(line, keep_space);
+        let rows: Vec<_> = s.split_inclusive('\n').map(parse).collect();
         let src: Vec<Vec<_>> = owners
             .iter()
-            .map(|(_, t)| t.split_inclusive('\n').map(row).collect())
+            .map(|(_, t)| t.split_inclusive('\n').map(parse).collect())
             .collect();
         let mut by_body = HashMap::<&str, Vec<(usize, usize)>>::new();
         for (o, lines) in src.iter().enumerate() {
@@ -819,6 +814,7 @@ pub(super) mod window_bridge {
                     let first = src[o][j];
                     if !quoted
                         && !owners[o].0.contains('#')
+                        && first.prefix == current.prefix
                         && first.sep == current.sep
                         && first.n == current.n
                     {
@@ -843,12 +839,14 @@ pub(super) mod window_bridge {
             let (size, n, o, j) = best;
             if size >= 256 && n >= 3 {
                 let first = src[o][j];
-                out.push_str(&format!("{OPEN}{} output rows {}..{} inclusive, replace consecutive [first,separator] {} with {} (0=none)⟧\n",
-                owners[o].0,j+1,j+n,serde_json::json!([first.n,first.sep]),serde_json::json!([current.n,current.sep])));
+                out.push_str(&format!("{OPEN}{} output rows {}..{} inclusive, replace consecutive [prefix,first,separator] {} with {} (0=none)⟧\n",
+                    owners[o].0, j + 1, j + n, serde_json::json!([first.prefix, first.n, first.sep]),
+                    serde_json::json!([current.prefix, current.n, current.sep])));
                 i += n;
                 changed = true;
             } else {
                 if current.n > 0 {
+                    out.push_str(current.prefix);
                     out.push_str(&current.n.to_string());
                     out.push_str(current.sep)
                 }
@@ -867,11 +865,11 @@ pub(super) mod window_bridge {
             let (id, detail) = meta.split_once(" output rows ")?;
             let (_, text) = owners.iter().find(|(k, _)| *k == id)?;
             let (range, gutters) =
-                detail.split_once(" inclusive, replace consecutive [first,separator] ")?;
+                detail.split_once(" inclusive, replace consecutive [prefix,first,separator] ")?;
             let (a, b) = range.split_once("..")?;
             let (old, new) = gutters.split_once(" with ")?;
-            let (old, from): (usize, String) = serde_json::from_str(old).ok()?;
-            let (new, to): (usize, String) = serde_json::from_str(new).ok()?;
+            let (before, old, from): (String, usize, String) = serde_json::from_str(old).ok()?;
+            let (after_prefix, new, to): (String, usize, String) = serde_json::from_str(new).ok()?;
             let rows: Vec<_> = text.split_inclusive('\n').collect();
             for (offset, l) in rows
                 .get(a.parse::<usize>().ok()?.checked_sub(1)?..b.parse::<usize>().ok()?)?
@@ -879,12 +877,12 @@ pub(super) mod window_bridge {
                 .enumerate()
             {
                 let body = if old > 0 {
-                    l.strip_prefix(&format!("{}{from}", old + offset))?
+                    l.strip_prefix(&format!("{before}{}{from}", old + offset))?
                 } else {
                     l
                 };
                 if new > 0 {
-                    out.push_str(&format!("{}{to}", new + offset))
+                    out.push_str(&format!("{after_prefix}{}{to}", new + offset))
                 }
                 out.push_str(body);
             }
@@ -946,6 +944,17 @@ pub(super) mod window_bridge {
     const QUOTE: &str = "⟦JSON quote after expansion⟧";
     const END: &str = "⟦end quote⟧";
     pub fn project(s: &str, owners: &[Owner<'_>]) -> Option<String> {
+        // Preserve the usual colon-space interpretation. Retry with literal
+        // indentation only if it didn't locate a window.
+        packet(s, owners, false).or_else(|| {
+            if s.contains(": ") || owners.iter().any(|(_, t)| t.contains(": ")) {
+                packet(s, owners, true)
+            } else {
+                None
+            }
+        })
+    }
+    fn packet(s: &str, owners: &[Owner<'_>], keep_space: bool) -> Option<String> {
         if owners.is_empty() || s.contains(['⟦', '⟧']) {
             return None;
         }
@@ -963,7 +972,7 @@ pub(super) mod window_bridge {
         for l in s.split_inclusive('\n') {
             let vals = fields(l);
             if !vals.is_empty() {
-                if let Some(new) = window(&s[start..cursor], &idx, false) {
+                if let Some(new) = window(&s[start..cursor], &idx, false, keep_space) {
                     out.push_str(&new);
                     changed = true
                 } else {
@@ -981,7 +990,7 @@ pub(super) mod window_bridge {
                     let raw = serde_json::to_string(&decoded).ok()?;
                     let (before, after) = rest.split_once(&raw)?;
                     out.push_str(before);
-                    if let Some(new) = window(&decoded, &idx, true)
+                    if let Some(new) = window(&decoded, &idx, true, keep_space)
                         && new.len() + QUOTE.len() + END.len() < raw.len()
                     {
                         out.push_str(QUOTE);
@@ -998,7 +1007,7 @@ pub(super) mod window_bridge {
             }
             cursor += l.len();
         }
-        if let Some(new) = window(&s[start..], &idx, false) {
+        if let Some(new) = window(&s[start..], &idx, false, keep_space) {
             out.push_str(&new);
             changed = true
         } else {

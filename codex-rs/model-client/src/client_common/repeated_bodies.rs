@@ -150,6 +150,13 @@ pub(super) fn deduplicate(source: &[ResponseItem]) -> BTreeMap<usize, Arc<Respon
             && matches!(item, ResponseItem::FunctionCallOutput { .. });
         let is_exec_evidence = is_successful_exec
             && matches!(&output.body, FunctionCallOutputBody::Text(_));
+        // A sole text item has the same unambiguous output coordinates as
+        // a text body. Do not collapse mixed items or image boundaries.
+        let plain_output = (is_successful_exec || is_successful_exec_wait)
+            && match &output.body {
+                FunctionCallOutputBody::Text(_) => true,
+                FunctionCallOutputBody::ContentItems(items) => items.len() == 1 && texts.len() == 1,
+            };
         for (content_index, text) in texts {
             let location = json!({"call_id":call_id,"content_index":content_index});
             let Some(replacement) = is_exec_evidence
@@ -160,7 +167,7 @@ pub(super) fn deduplicate(source: &[ResponseItem]) -> BTreeMap<usize, Arc<Respon
                     &location,
                     is_direct_plan,
                     is_successful_exec || is_successful_exec_wait,
-                    is_exec_evidence.then_some(call_id.as_str()),
+                    plain_output.then_some(call_id.as_str()),
                 ))
             else {
                 continue;
@@ -580,6 +587,11 @@ impl<'a> IncludedContent<'a> {
                 } else {
                     self.packed_evidence.insert(display.clone(), location.clone());
                 }
+            }
+            // Only the actual literal rows in the delivered packet can be
+            // reused. An exact repeat returned above is not a new owner.
+            if display.starts_with("Layout 1\n") {
+                self.layouts.remember_visible(id, &display);
             }
             return Some(display);
         }

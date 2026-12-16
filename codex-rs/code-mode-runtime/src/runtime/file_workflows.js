@@ -564,6 +564,32 @@
     return result.finish();
   };
 
+  // Restore only derived history views. No snapshot row, native receipt,
+  // freshness or proof survives through this optional presentation recipe.
+  const rememberHistory = registerCommandEvidence.installHistory((result, hidden) => {
+    const all = [];
+    let index = 0;
+    const attach = file => {
+      const diff = file.diff;
+      Object.defineProperty(file, "changed", {get: () => changedSections(diff)});
+      all.push(file);
+    };
+    for (const file of result.files) {
+      if (!file.diff_omitted) attach(file);
+      else {
+        const diff = hidden[index++];
+        const full = {path:file.path, before:file.before, after:file.after, diff};
+        attach(full);
+        Object.defineProperties(file, {diff:{value:diff}, changed:{get: () => full.changed}});
+      }
+    }
+    for (; index < hidden.length; index++) {
+      const [before, after, diff] = hidden[index];
+      attach({path:after, before, after, diff});
+    }
+    Object.defineProperty(result, "all_files", {value:all});
+    rememberHistory(result, hidden);
+  });
   Object.defineProperty(globalThis, "diff_turn_changes", {
     value: async function diff_turn_changes(paths) {
       if (paths !== undefined && (!Array.isArray(paths) || !paths.length || !paths.every(patchPath)))
@@ -605,8 +631,16 @@
       const complete = !missing.size && !omitted && !omitted_bodies;
       const result = {...snapshot, files, complete, omitted, omitted_bodies, unmatched:[...missing]};
       if (omitted || omitted_bodies)
-        result.recovery = "Use result.all_files in this cell for all matched bodies; history only.";
-      return Object.defineProperties(result, {snapshot:{value:row}, all_files:{value:all_files}});
+        result.recovery = "Use result.all_files for all matched bodies; history only. Check availability after load.";
+      Object.defineProperties(result, {snapshot:{value:row}, all_files:{value:all_files}});
+      const hidden = [];
+      for (let i = 0; i < all_files.length; i++) {
+        const {before, after, diff} = all_files[i];
+        if (i >= files.length) hidden.push([before, after, diff]);
+        else if (files[i].diff_omitted) hidden.push(diff);
+      }
+      rememberHistory(result, hidden);
+      return result;
     },
   });
 

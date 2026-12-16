@@ -16,7 +16,7 @@ const MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(super) struct Layouts<'a> {
-    literals: Vec<Owner<'a>>,
+    literals: Vec<(&'a str, std::borrow::Cow<'a, str>)>,
 }
 
 impl<'a> Layouts<'a> {
@@ -25,7 +25,7 @@ impl<'a> Layouts<'a> {
     }
 
     /// Called only after existing frame, exact-body, and excerpt sharing have
-    /// declined. A rewritten packet must never become a literal owner.
+    /// declined. Never index hidden original rows or references to other owners.
     pub(super) fn project(&mut self, id: &'a str, text: &'a str) -> Option<String> {
         if !(super::MIN_BODY_BYTES..=MAX_BYTES).contains(&text.len())
             || !(1..=128).contains(&id.len())
@@ -37,14 +37,27 @@ impl<'a> Layouts<'a> {
         {
             return None;
         }
-        if let Some(packet) = select(text, &self.literals) {
+        let owners: Vec<Owner<'_>> = self.literals.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+        if let Some(packet) = select(text, &owners) {
             return Some(packet);
         }
+        self.remember(id, text.into());
+        None
+    }
+
+    pub(super) fn remember_visible(&mut self, id: &'a str, packet: &str) {
+        // Layout 1 only strips consecutive gutters. Row coordinates refer to
+        // the displayed packet, counting its header, not to the source file.
+        if packet.starts_with("Layout 1\n") && !packet.contains(['⟦', '⟧']) {
+            self.remember(id, packet.to_owned().into());
+        }
+    }
+
+    fn remember(&mut self, id: &'a str, text: std::borrow::Cow<'a, str>) {
         if self.literals.len() == MAX_OWNERS {
             self.literals.remove(0);
         }
         self.literals.push((id, text));
-        None
     }
 }
 
