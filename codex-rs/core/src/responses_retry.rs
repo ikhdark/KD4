@@ -731,6 +731,7 @@ pub(crate) fn response_stream_failure(err: CodexErr, may_have_dispatched: bool) 
                 | CodexErr::ResponseDispatchOutcomeUnknown { .. }
                 | CodexErr::WebsocketRejected { .. }
         )
+        || matches!(&err, CodexErr::UnexpectedStatus(error) if error.refused_before_acceptance)
     {
         return err;
     }

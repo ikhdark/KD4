@@ -107,6 +107,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                 request_id: None,
                 identity_authorization_error: None,
                 identity_error_code: None,
+                refused_before_acceptance: false,
             })
         }
         ApiError::InvalidRequest { message } => CodexErr::InvalidRequest(message),
@@ -233,6 +234,8 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                             X_OPENAI_AUTHORIZATION_ERROR_HEADER,
                         ),
                         identity_error_code: extract_x_error_json_code(headers.as_ref()),
+                        // Only the stream owner knows whether a response began.
+                        refused_before_acceptance: false,
                     })
                 }
             }

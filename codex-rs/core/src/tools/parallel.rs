@@ -3742,6 +3742,17 @@ async fn supervise_cancelled_dispatch_cleanup(
         effects.safe_next_actions =
             vec!["Nothing was launched; reissue the command if its result is still needed.".into()];
     }
+    // The settlement below carries this exact value. Point to it, as `details`
+    // does, instead of delivering a second copy of the whole result.
+    let settled_result = match &settlement {
+        CancelledHandlerSettlement::SettledSuccess { result, .. } => Some(result),
+        CancelledHandlerSettlement::SettledFailure { result, .. } => result.as_ref(),
+        CancelledHandlerSettlement::Unresolved { .. } => None,
+    };
+    if settled_result.is_some() && effects.observed_result.as_ref() == settled_result {
+        effects.observed_result =
+            Some(serde_json::json!({"result_pointer": "/handler_settlement/result"}));
+    }
     Some(serde_json::json!({
         "kind": "cancellation_recovery",
         "output_reference": output_reference,

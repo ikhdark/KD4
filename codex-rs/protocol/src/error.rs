@@ -504,6 +504,9 @@ pub struct UnexpectedResponseError {
     pub request_id: Option<String>,
     pub identity_authorization_error: Option<String>,
     pub identity_error_code: Option<String>,
+    /// The provider sent this status before accepting any response on the
+    /// stream, so the request was refused rather than left with an unknown outcome.
+    pub refused_before_acceptance: bool,
 }
 
 const UNEXPECTED_RESPONSE_BODY_MAX_BYTES: usize = 1000;

@@ -157,6 +157,7 @@ fn replay_discovery_error(error: &CodexErr) -> Option<CodexErr> {
         request_id: error.request_id.clone(),
         identity_authorization_error: error.identity_authorization_error.clone(),
         identity_error_code: error.identity_error_code.clone(),
+        refused_before_acceptance: error.refused_before_acceptance,
     };
     Some(match error {
         CodexErr::InvalidRequest(message) => CodexErr::InvalidRequest(message.clone()),

@@ -697,10 +697,13 @@ impl TurnDiffTracker {
             if left.environment_id != environment || right.environment_id != environment {
                 return Err("Tracked diff spans another execution environment.".into());
             }
-            let relative = |path| self.relative_workspace_path(path)
+            // This reports patches already applied, so name a file outside the
+            // workspace by its absolute path. Replay exports still refuse it.
+            let name = |path| self.relative_workspace_path(path)
+                .or_else(|| self.absolute_review_path(path))
                 .ok_or_else(|| "Tracked diff includes an endpoint outside the workspace.".to_owned());
-            let before = relative(left)?;
-            let after = relative(right)?;
+            let before = name(left)?;
+            let after = name(right)?;
             remaining = remaining.checked_sub(diff.len()).and_then(|n| n.checked_sub(before.len()))
                 .and_then(|n| n.checked_sub(after.len())).and_then(|n| n.checked_sub(32))
                 .ok_or_else(too_large)?;
@@ -1246,6 +1249,18 @@ impl TurnDiffTracker {
         } else {
             display
         }
+    }
+
+    /// Review display only; never a replay target. None when no exact absolute
+    /// text form is known.
+    fn absolute_review_path(&self, path: &TrackedPath) -> Option<String> {
+        let native = match self.native_patch_paths.get(path) {
+            Some(native) => native.as_ref()?.as_path(),
+            None if path.path.is_absolute() => path.path.as_path(),
+            None => return None,
+        };
+        let text = native.to_str()?;
+        Some(if cfg!(windows) { text.replace('\\', "/") } else { text.to_string() })
     }
 
     fn relative_workspace_path(&self, path: &TrackedPath) -> Option<String> {

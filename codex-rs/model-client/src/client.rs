@@ -6327,6 +6327,7 @@ where
             let mut first_model_output_recorded = false;
             let mut first_actionable_output_recorded = false;
             let mut first_visible_output_recorded = false;
+            let mut response_accepted = false;
             let mut api_stream = api_stream;
             let upstream_request_id = upstream_request_id.as_deref();
             if let Some(upstream_request_id) = upstream_request_id {
@@ -6343,6 +6344,9 @@ where
                     break;
                 };
                 let mut event: codex_api::response_event_channel::ChargedResponseEvent<ApiError> = event.into();
+                response_accepted |= event.event().as_ref().is_ok_and(|event| {
+                    event.advances_model_response() || matches!(event, ResponseEvent::Created)
+                });
                 if let Ok(ResponseEvent::OutputItemAdded(item)) = event.event()
                     && let ResponseItem::FunctionCall { call_id, .. }
                         | ResponseItem::CustomToolCall { call_id, .. } = item
@@ -6553,7 +6557,15 @@ where
                         if let Some(upstream_request_id) = upstream_request_id {
                             feedback_tags!(last_model_request_id = upstream_request_id);
                         }
-                        let mapped = map_api_error(err);
+                        let mut mapped = map_api_error(err);
+                        // A throttling frame before any response began refuses the
+                        // request. After acceptance the generation's outcome is unknown.
+                        if !response_accepted
+                            && let CodexErr::UnexpectedStatus(error) = &mut mapped
+                            && error.status == http::StatusCode::TOO_MANY_REQUESTS
+                        {
+                            error.refused_before_acceptance = true;
+                        }
                         if let Some(attempt) = attempt.as_mut() {
                             attempt.finish_essential(
                                 ModelAttemptOutcome::Failed,

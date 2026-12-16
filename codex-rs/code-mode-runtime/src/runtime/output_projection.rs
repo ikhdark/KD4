@@ -117,8 +117,8 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
     };
     defineProperty(value, 'output', {get: output, configurable: true});
     setCommandEvidence(value, {
-      // Only fresh, normally collected results can use the display
-      // terminal/last-observation alias. Loading never confers completion.
+      // Only fresh, settled collections (returned or rejected) can use the
+      // display terminal/last-observation alias. Loading never confers it.
       terminal: completed ? value.terminal : undefined,
       observations: completed ? observations : undefined,
       count: completed ? observations.length : 0,
@@ -126,6 +126,15 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
       output,
       exitCode: descriptor(value, 'exit_code')?.value,
     });
+  };
+  // A command helper owns a private data copy of its launch receipt. Let that
+  // copy print like the receipt. Only the display recipe is shared: no source,
+  // trusted-frame or extraction identity, and get()/same() still compare the
+  // copy with the native original, so any edit to it prints in full.
+  registerCommandEvidence.copyDisplay = (copy, packet) => {
+    const entry = packet !== null && typeof packet === 'object' ? lookup(packet) : undefined;
+    if (!entry || entry.disabled || entry.root || entry.fragment || entry.sourceFragments) return;
+    set(copy, {recipeRoot: entry.recipeRoot ?? entry, path: entry.path ?? []});
   };
   const isCommandOutput = (value, field) => typeof field?.get === 'function' &&
     field.get === commandEvidenceOf(value)?.output && !field.set && !field.enumerable;
@@ -402,6 +411,63 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
       names.every((name, index) => name === registered.names[index]) &&
       same(failure, registered.snapshot);
   }
+  // One command receipt reaches a helper's evidence as terminal, as the last
+  // observation and often as a whole stream. Shared by ordinary printing and by
+  // caught errors; undefined means print the value as it is.
+  function commandDisplay(item) {
+    const command = commandEvidenceOf(item);
+    if (command?.terminal && descriptor(item, 'terminal')?.value === command.terminal &&
+        descriptor(item, 'observations')?.value === command.observations &&
+        descriptor(item, 'observations').enumerable && descriptor(item, 'terminal').enumerable &&
+        command.count > 0 && command.observations.length === command.count &&
+        descriptor(command.observations, command.observations.length - 1)?.value === command.terminal &&
+        prototype(item) === objectPrototype && !descriptor(item, 'toJSON') &&
+        !descriptor(objectPrototype, 'toJSON') && inert(command.observations, new Set()) &&
+        keys(item).every(key => {
+          const field = descriptor(item, key);
+          return !field.enumerable || key === 'observations' || key === 'terminal' ||
+            // The collector's own plain-data stream coverage, printed as is.
+            (key === 'stream_ranges' && 'value' in field && isArray(field.value) && inert(field.value, new Set())) ||
+            ('value' in field && (field.value === null || ['boolean','string','number'].includes(typeof field.value)));
+        })) {
+      // Same object in the same displayed array, not a reconstructed or
+      // cross-request reference. The terminal keeps its native projection.
+      // Keep terminal controls first even if the display is cut short.
+      const observations = [];
+      for (let i = 0; i < command.observations.length - 1; i++) {
+        const field = descriptor(command.observations, i);
+        if (!field || !('value' in field)) return undefined;
+        observations.push(field.value);
+      }
+      observations.push({same_as: 'terminal'});
+      const display = {...item, observations};
+      // A polled command can also deliver all exact stdout at settlement.
+      // Alias only when the literal terminal display is that entire stream;
+      // split stdout, stderr, hidden fields and lossy displays keep their independent data.
+      const terminalOutput = descriptor(command.terminal, 'output');
+      if (display.streams_complete === true &&
+          typeof display.stdout === 'string' && display.stdout.length >= 64 &&
+          display.stderr === '' &&
+          terminalOutput?.enumerable && terminalOutput.value === display.stdout &&
+          get(command.terminal)?.projected?.output === display.stdout) {
+        display.stdout = {same_as: 'terminal.output'};
+      } else if (display.streams_complete === true && terminalOutput?.enumerable &&
+          typeof terminalOutput.value === 'string' &&
+          get(command.terminal)?.projected?.output === terminalOutput.value) {
+        // Same rule for a failure that wrote only stderr, and for pipes that
+        // differ from the terminal text solely by Windows line endings.
+        const name = display.stderr === '' ? 'stdout' : display.stdout === '' ? 'stderr' : undefined;
+        const stream = name && display[name];
+        if (typeof stream === 'string' && stream.length >= 64) {
+          if (stream === terminalOutput.value) display[name] = {same_as: 'terminal.output'};
+          else if (stringReplaceAll(stream, '\r\n', '\n') === terminalOutput.value)
+            display[name] = {same_as: 'terminal.output', line_endings: 'crlf'};
+        }
+      }
+      return display;
+    }
+    return undefined;
+  }
   // Display-only: retain native errors in scripts, but never print opaque {}.
   function errorProjection(error, remaining = 16384, controlsFirst = true) {
     const seen = new Set();
@@ -431,10 +497,11 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
       if (isProxy(value)) return '[error evidence unavailable]';
       if (seen.has(value)) return "[circular error evidence]";
       seen.add(value);
+      const nativeError = isNativeError(value);
+      if (!nativeError) value = commandDisplay(value) ?? value;
       const array = Array.isArray(value);
       const result = Object.create(null);
       const fields = array ? (result.entries = Object.create(null)) : result;
-      const nativeError = isNativeError(value);
       let names;
       try {
         if (array) result.original_length = descriptor(value, 'length')?.value;
@@ -552,6 +619,7 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
   const stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
   const stringSlice = Function.prototype.call.bind(String.prototype.slice);
   const stringCodePointAt = Function.prototype.call.bind(String.prototype.codePointAt);
+  const stringReplaceAll = Function.prototype.call.bind(String.prototype.replaceAll);
   const lineCount = text => {
     let count = 1, offset = -1;
     while ((offset = stringIndexOf(text, '\n', offset + 1)) !== -1) ++count;
@@ -1634,45 +1702,22 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
     const rendered = render(value, (_key, item) => {
       if (typeof item === 'bigint') return displayReplacer(_key, item);
       if (isNativeError(item)) return errorProjection(item);
-      const command = commandEvidenceOf(item);
-      if (command?.terminal && descriptor(item, 'terminal')?.value === command.terminal &&
-          descriptor(item, 'observations')?.value === command.observations &&
-          descriptor(item, 'observations').enumerable && descriptor(item, 'terminal').enumerable &&
-          command.count > 0 && command.observations.length === command.count &&
-          descriptor(command.observations, command.observations.length - 1)?.value === command.terminal &&
-          prototype(item) === objectPrototype && !descriptor(item, 'toJSON') &&
-          !descriptor(objectPrototype, 'toJSON') && inert(command.observations, new Set()) &&
-          keys(item).every(key => {
-            const field = descriptor(item, key);
-            return !field.enumerable || key === 'observations' || key === 'terminal' ||
-              ('value' in field && (field.value === null || ['boolean','string','number'].includes(typeof field.value)));
-          })) {
-        // Same object in the same displayed array, not a reconstructed or
-        // cross-request reference. The terminal keeps its native projection.
-        // Keep terminal controls first even if the display is cut short.
-        const observations = [];
-        for (let i = 0; i < command.observations.length - 1; i++) {
-          const field = descriptor(command.observations, i);
-          if (!field || !('value' in field)) return item;
-          observations.push(field.value);
-        }
-        observations.push({same_as: 'terminal'});
-        const display = {...item, observations};
-        // A polled command can also deliver all exact stdout at settlement.
-        // Alias only when the literal terminal display is that entire stream;
-        // split stdout, stderr, hidden fields and lossy displays keep their independent data.
-        const terminalOutput = descriptor(command.terminal, 'output');
-        if (display.streams_complete === true &&
-            typeof display.stdout === 'string' && display.stdout.length >= 64 &&
-            display.stderr === '' &&
-            terminalOutput?.enumerable && terminalOutput.value === display.stdout &&
-            get(command.terminal)?.projected?.output === display.stdout) {
-          display.stdout = {same_as: 'terminal.output'};
-        }
-        return display;
-      }
+      const command = commandDisplay(item);
+      if (command) return command;
       const entry = item !== null && typeof item === 'object' ? get(item) : undefined;
-      if (!entry) return item;
+      if (!entry) {
+        // read_files repeats its receipt's hash beside that receipt for scripts.
+        // Print it once, in the receipt. Only inert batches: no getter can run.
+        const hash = roots && item !== null && typeof item === 'object'
+          ? descriptor(item, 'source_sha256')?.value : undefined;
+        if (typeof hash !== 'string') return item;
+        const initial = descriptor(item, 'initial')?.value;
+        if (initial === null || typeof initial !== 'object' ||
+            descriptor(initial, 'source_sha256')?.value !== hash ||
+            get(initial)?.projected?.source_sha256 !== hash) return item;
+        const {source_sha256, ...shown} = item;
+        return shown;
+      }
       // With custom callbacks in this traversal, even a later sibling can
       // expose cached recipes to replaced prototype methods.
       if (!roots) attributionQuarantined = true;

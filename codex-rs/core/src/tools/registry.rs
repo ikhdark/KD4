@@ -738,7 +738,23 @@ impl AnyToolResult {
             metadata.essential_inline.get("cancelled_nested_calls").cloned()
         });
         match children {
-            Some(children) => {
+            Some(mut children) => {
+                // The cell text can already hold a nested result whole. Keep
+                // every row and disposition, but not a second exact copy.
+                if let Some(text) = result.as_str()
+                    && let Some(calls) = children.get_mut("calls").and_then(Value::as_array_mut)
+                {
+                    for call in calls {
+                        if let Some(settled) = call.pointer_mut("/outcome/result") {
+                            let exact = settled.to_string();
+                            if exact.len() >= 512 && text.contains(&exact) {
+                                *settled = serde_json::json!({
+                                    "see": "result text: outcome.result for this call_id"
+                                });
+                            }
+                        }
+                    }
+                }
                 serde_json::json!({"result":result,"cancelled_nested_calls":children})
             }
             None => result,

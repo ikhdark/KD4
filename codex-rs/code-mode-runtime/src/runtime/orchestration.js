@@ -10,6 +10,9 @@
     if (!Number.isInteger(n) || n < low || n > high)
       throw new TypeError(`invalid ${name}: expected an integer from ${low} through ${high}`);
   };
+  // A ceiling above the hard limit can only mean "as much as allowed", so use
+  // the limit. Every other value is left for integer() to judge.
+  const capped = (n, high) => Number.isSafeInteger(n) && n > high ? high : n;
   const nonAscii = RegExp.prototype.exec.bind(/[^\x00-\x7f]/);
   const charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
   const bytes = (text) => {
@@ -124,7 +127,11 @@
       setDelete(active, value);
       return copy;
     }
-    return visit(packet);
+    const copy = visit(packet);
+    // A printed copy should read like the receipt it was taken from. This
+    // carries display only; a copy never gains extraction provenance.
+    registerCommandEvidence.copyDisplay(copy, packet);
+    return copy;
   }
 
   // The same path goes to native read and into the patch's unquoted, trimmed
@@ -200,6 +207,7 @@
   Object.defineProperty(globalThis, "recover_output", {
     value: async function recover_output(initial, { max_calls = 64, max_bytes = 8 * 1024 * 1024 } = {}) {
       integer(max_calls, 1, 64, "max_calls");
+      max_bytes = capped(max_bytes, 8 * 1024 * 1024);
       integer(max_bytes, 1, 8 * 1024 * 1024, "max_bytes");
       const evidence = { initial, pages: [], selection_complete: false };
       const reject = (message) => fail(`recover_output: ${message}`, evidence);
@@ -695,6 +703,7 @@
           (expected_bytes !== undefined && !isSize(expected_bytes)))
         throw new TypeError("select_output: invalid expected artifact identity");
       if (max_calls !== undefined) integer(max_calls, 1, 64, "max_calls");
+      max_bytes = capped(max_bytes, 8 * 1024 * 1024);
       if (max_bytes !== undefined) integer(max_bytes, 1, 8 * 1024 * 1024, "max_bytes");
 
       if (typeof preserve_line_windows !== "boolean")
@@ -1364,6 +1373,11 @@
         const row = byPath.get(path);
         const file_complete = row.status === "fulfilled" && row.value.file_complete === true;
         const initial = row.value?.initial;
+        // The same hash, also beside the row's other facts. Scripts look for it
+        // here, and reading undefined costs a repeated acquisition. Enumerable
+        // so it survives store/load; it adds no freshness or coverage.
+        if (typeof initial?.source_sha256 === "string")
+          row.value.source_sha256 = initial.source_sha256;
         const result = initial?.module_resolution
           ? { requested_path: path, path: initial.path, resolved_path: initial.path, ...row, file_complete }
           : { path, ...row, file_complete };
@@ -2484,6 +2498,7 @@
       try {
         integer(max_observations, 1, 1024, "max_observations");
         integer(max_wait_ms, 5_000, 300_000, "max_wait_ms");
+        max_bytes = capped(max_bytes, 4 * 1024 * 1024);
         integer(max_bytes, 1, 4 * 1024 * 1024, "max_bytes");
         if (typeof recover_streams !== "boolean")
           throw new TypeError("recover_streams must be a boolean");
@@ -2521,7 +2536,9 @@
         // Collection failed, not necessarily the process. Keep the handle and
         // terminal facts but never admit this wrapper as a successful dependency.
         evidence.success = false;
-        registerCommandEvidence(evidence);
+        // A collected terminal is this list's last observation; print it once.
+        // This aliases display only: success stays false, the evidence whole.
+        registerCommandEvidence(evidence, true);
         error.evidence = evidence;
         const inherited = cause?.tool_failure ?? current?.tool_failure;
         const handles = [...(inherited?.live_operations ?? [])];
