@@ -1435,6 +1435,27 @@ async fn run_owned_patch(
             output.aggregated_output.text.push('\n');
             output.aggregated_output.text.push_str(&note);
         }
+        let local_ledger = req.turn_environment.environment_id == "local"
+            && tool_ctx.turn.file_system_sandbox_policy().has_full_disk_read_access()
+            && tool_ctx.turn.file_system_sandbox_policy().has_full_disk_write_access()
+            && codex_sandboxing::retrieval_fixture().is_none();
+        let home = tool_ctx.turn.config.codex_home.as_path();
+        let owner = tool_ctx.session.thread_id.to_string();
+        if local_ledger {
+            let parent = tool_ctx.turn.session_source.parent_thread_id().map(|id| id.to_string())
+                .or_else(|| {
+                    std::env::var("CODEX_THREAD_ID").ok()
+                        .and_then(|value| codex_protocol::ThreadId::from_string(&value).ok())
+                        .map(|id| id.to_string())
+                        .filter(|id| id != &owner)
+                });
+            match super::workspace::record(home, &owner, parent, &tool_ctx.turn.sub_id, runtime.committed_delta()).await {
+                Ok(bridges) => if let Some(tracker) = &tracker {
+                    tracker.lock().await.workspace_bridges = bridges;
+                },
+                Err(error) => tracing::warn!(%error, "workspace journal unavailable; no ownership inferred"),
+            }
+        }
         let mut result = emitter.finish(event_ctx, out, delta.as_ref()).await;
         if let Err(FunctionCallError::RespondToModel(text)) = &mut result
             && let Some(note) = reconciliation_note
@@ -1500,6 +1521,15 @@ async fn run_owned_patch(
                         codex_protocol::tool_failure::ToolFailureCode::Failed,
                         "Patch failed; inspect the retained diagnostic and committed receipt.",
                     ));
+                let mut text = text;
+                if local_ledger {
+                    for path in file_paths_for_action(&req.action).iter().take(8) {
+                        if let Ok(path) = path.to_abs_path()
+                            && let Some(activity) = super::workspace::read_activity(home,path.as_path(),&owner).await {
+                            text.push_str(&format!("\nworkspace_activity {}: {activity}",path.as_path().display()));
+                        }
+                    }
+                }
                 Ok(ApplyPatchToolOutput::from_delta(
                     text,
                     false,

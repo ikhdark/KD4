@@ -382,6 +382,27 @@ impl Prompt {
         // owner from a different prompt or fallback that may not reach the model.
         let mut overrides = repeated_bodies::deduplicate(source);
         for (index, item) in source.iter().enumerate() {
+            // Keep the original retirement record (including every proof)
+            // in rollout and replay history. Admission, billing estimates and
+            // dispatch share this lean model-only projection.
+            if let ResponseItem::Message { role, content, .. } = item
+                && role == "developer"
+                && let [ContentItem::InputText { text }] = content.as_slice()
+                && codex_conversation::tool_history::is_pressure_retirement_checkpoint_text(text)
+                && let Some(body) = text.strip_prefix("<completed_phase_checkpoint>\n")
+                    .and_then(|s| s.strip_suffix("\n</completed_phase_checkpoint>"))
+                && let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(body)
+                && payload.as_object_mut().and_then(|p|p.remove("lifecycle")).is_some()
+            {
+                let mut lean = item.clone();
+                if let ResponseItem::Message { content, .. } = &mut lean {
+                    content[0] = ContentItem::InputText {
+                        text: format!("<completed_phase_checkpoint>\n{payload}\n</completed_phase_checkpoint>"),
+                    };
+                }
+                overrides.insert(index, Arc::new(lean));
+                continue;
+            }
             if matches!(item, ResponseItem::Message { id: Some(id), role, .. }
                 if role == "user" && is_hook_prompt_message_id(id))
             {

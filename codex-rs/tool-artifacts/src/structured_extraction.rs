@@ -86,7 +86,7 @@ pub(crate) const fn default_max_rows() -> usize {
     100
 }
 
-fn valid_pointer(pointer: &str) -> bool {
+pub(crate) fn valid_pointer(pointer: &str) -> bool {
     (pointer.is_empty() || pointer.starts_with('/'))
         && !pointer
             .split('~')
@@ -130,7 +130,7 @@ fn compare(left: &Value, right: &Value) -> Result<Option<std::cmp::Ordering>, St
     })
 }
 
-fn matches(row: &Value, filter: &Filter) -> Result<bool, String> {
+pub(crate) fn matches(row: &Value, filter: &Filter) -> Result<bool, String> {
     let field = row.pointer(&filter.pointer);
     Ok(match filter.op {
         Operator::Exists => field.is_some(),

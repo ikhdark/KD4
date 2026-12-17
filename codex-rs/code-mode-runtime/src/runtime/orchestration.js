@@ -1389,6 +1389,7 @@
           const ref = (pages[pages.length - 1] ?? initial).criterion_evidence;
           if (ref !== undefined)
             Object.defineProperty(result, "criterion_evidence", { value: ref, enumerable: false });
+          if (full && revision === undefined) registerCommandEvidence.rememberOriginal(result);
         }
         return result;
       });
@@ -1551,7 +1552,7 @@
         });
       };
 
-      return {
+      const batch = {
         rows, manifest, delta,
         async refresh() {
           const hashes = [];
@@ -1711,7 +1712,59 @@
           }
           return { before, plan: { update } };
         },
+        // For uniformly terminated files the native line donors all
+        // agree. Never guess the postimage of an ambiguous line ending.
+        previewRanges(requests) {
+          const result = batch.ranges(requests);
+          const files = new Map();
+          let remaining = 8 * 1024 * 1024;
+          for (const [path, hash, start, end, replacement] of result.plan.update) {
+            const {text, offsets} = lines(path);
+            let file = files.get(path);
+            if (!file) {
+              const newline = text.includes("\r\n") ? "\r\n" : "\n";
+              check(text.endsWith("\n") && !/\r(?!\n)/.test(text) &&
+                (newline === "\n" || !/(?:^|[^\r])\n/.test(text)),
+                "preview needs uniform LF or CRLF and a final newline: " + path);
+              const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
+              file = {path, hash, newline, parts:[bom], cursor:bom.length};
+              files.set(path, file);
+              remaining -= bom.length;
+            }
+            const at = offsets[start === "after" ? end : start - 1];
+            const kept = text.slice(file.cursor, at);
+            file.parts.push(kept);
+            remaining -= kept.length;
+            for (const line of replacement) {
+              check(!line.startsWith("\uFEFF") && line.isWellFormed(), "ambiguous signature or malformed line: " + path);
+              remaining -= line.length + file.newline.length;
+              check(remaining >= 0, "preview exceeds 8 Mi UTF-16 units");
+              file.parts.push(line, file.newline);
+            }
+            file.cursor = Math.max(file.cursor, offsets[end]);
+          }
+          const expected = Array.from(files.values(), ({path, hash, parts, cursor}) => {
+            const original = file(path).text;
+            remaining -= original.length - cursor;
+            check(remaining >= 0, "preview exceeds 8 Mi UTF-16 units");
+            parts.push(original.slice(cursor));
+            const text = parts.join("");
+            check(text !== original, "unchanged postimage: " + path);
+            return {path, source_sha256:hash, text};
+          });
+          return {...result, expected};
+        },
+        move(path, start, end, after) {
+          const block = window(path, start, end);
+          check(Number.isSafeInteger(after) && (after < start - 1 || after > end),
+            "move destination must be outside the block and change its position: " + path);
+          const body = start === 1 ? block.text.replace(/^\uFEFF/, "") : block.text;
+          const insert = [path, "after", after, body.replace(/\r?\n$/, "").split(/\r?\n/)];
+          const remove = [path, start, end, []];
+          return batch.previewRanges(after < start ? [insert, remove] : [remove, insert]);
+        },
       };
+      return batch;
     },
   });
   Object.defineProperty(globalThis, "read_sources", {
@@ -2498,15 +2551,20 @@
     },
   });
 
+  // Keep native observations short enough to renew before the cell idle
+  // handoff. Only an unattended collector owns the longer wall-clock budget.
+  const commandWindowMs = 300_000;
+  const unattendedCollectionMs = 60 * 60 * 1000;
   async function collectCommand(
       initial,
-      { max_observations = 256, max_wait_ms = 300_000, max_bytes = 4 * 1024 * 1024,
+      { max_observations = 256, max_wait_ms, max_bytes = 4 * 1024 * 1024,
         on_progress, expected_exit_code, recover_streams = false } = {},
       prior = [],
     ) {
       try {
         integer(max_observations, 1, 1024, "max_observations");
-        integer(max_wait_ms, 5_000, 300_000, "max_wait_ms");
+        if (max_wait_ms !== undefined)
+          integer(max_wait_ms, 5_000, commandWindowMs, "max_wait_ms");
         max_bytes = capped(max_bytes, 4 * 1024 * 1024);
         integer(max_bytes, 1, 4 * 1024 * 1024, "max_bytes");
         if (typeof recover_streams !== "boolean")
@@ -2527,7 +2585,10 @@
       // Capture the host's steady clock for this observation chain. Wall-clock
       // corrections must not lengthen the budget or invalidate a live handle.
       const now = globalThis.__codex_monotonic_now;
-      const deadline = now() + max_wait_ms;
+      const started = now();
+      const deadline = started + (max_wait_ms ?? commandWindowMs);
+      const unattendedDeadline = started + unattendedCollectionMs;
+      let unattended = max_wait_ms === undefined;
       const observations = [];
       const streamParts = [[], []], streamEnds = [0, 0];
       let streamsExact = true, streamsObserved = false;
@@ -2724,6 +2785,9 @@
                 reject("exact separate command streams are unavailable from the closed owner; retain these observations, do not restart the command", evidence);
               if (retainedBytes > max_bytes)
                 reject("command settled but its completed evidence exceeded the byte limit; retain these observations, do not restart the command", evidence);
+              // Collection can accept a search miss or an explicitly expected
+              // failure. Mirror only a known terminal outcome, never infer one.
+              if (typeof current.success === "boolean") evidence.success = current.success;
               registerCommandEvidence(evidence, true);
               return evidence;
             }
@@ -2751,6 +2815,17 @@
         }
         if (retainedBytes >= max_bytes)
           reject("command evidence byte limit reached; retain these observations and resume only the retained handle", evidence);
+        // A writable pipe, TTY, ambiguous capability or shutdown is not an
+        // unattended wait. Never extend a short or explicit collection later,
+        // even if a subsequent receipt reports closed input.
+        const caps = current.session_capabilities;
+        if (!exited && (current.tool_failure != null || caps.shutdown === "shutdown_uncertain"))
+          reject("command needs a decision", evidence);
+        // Preserve the original bounded shutdown path. An exited owner may
+        // still have unread bytes, including a nonzero exit's final output.
+        if (!exited)
+          unattended = unattended && caps.stdin === false && caps.close_stdin === true &&
+            caps.shutdown == null && caps.observation?.termination_requested !== true;
         session = current.session_id;
         incarnation = current.session_capabilities.incarnation;
         // Stop with the exact observations and live handle before consuming
@@ -2773,7 +2848,10 @@
           }
           if (on_progress && (await on_progress(copyCommandPacket(current))) !== true)
             reject("command progress needs review", evidence);
-          const remaining = Math.floor(deadline - now());
+          // Renew only the observation window. The monotonic deadline, byte
+          // and observation limits, owner, and exact stream cursors span them all.
+          const remaining = Math.min(commandWindowMs,
+            Math.floor((unattended ? unattendedDeadline : deadline) - now()));
           if (remaining <= 0) {
             // Record the expired collection budget with the native owner.
             // This acknowledgement does not poll, drain, or touch the process.
@@ -2799,8 +2877,10 @@
             );
           }
           // The nested deadline caps observation even when the native interact operation
-          // floors the requested yield at five seconds. Its NESTED_POLL_MARGIN
-          // (2 seconds) is reserved for returning the receipt, not polling.
+          // floors the requested yield at five seconds. Reserve both the
+          // manager's OUTPUT_FINALIZATION_RESERVE and NESTED_POLL_MARGIN;
+          // otherwise the final 250 ms repeatedly issue zero-duration polls.
+          const returnMarginMs = 250 + 2_000;
           // Keep the owner attached; a passive wait or a race could lose it.
           current = await processInteraction()({
             session_id: session,
@@ -2808,7 +2888,7 @@
             wait_for_output: false,
             yield_time_ms: remaining,
             ...(recover_streams ? { recover_streams: true } : {}),
-          }, { timeout_ms: remaining + 2_000 });
+          }, { timeout_ms: remaining + returnMarginMs });
         } catch (cause) {
           if (cause?.evidence === evidence) throw cause;
           evidence.cause = cause;

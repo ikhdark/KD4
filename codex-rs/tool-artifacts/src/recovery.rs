@@ -1272,7 +1272,16 @@ async fn drain_recovery_snapshot_with_source_budget(
         }
         let delivered = state.output.represented_source_bytes().saturating_add(projected_bytes);
         let remaining = (max_bytes as u64).saturating_sub(delivered);
-        if remaining == 0 {
+        // Keep the reserved overflow/stop metadata space once a large byte
+        // page has filled the script payload. Do not subdivide the suffix
+        // again against the residual metadata allowance.
+        let byte_page_full = token_ceiling > crate::RECOVERY_AGGREGATE_TOKEN_CEILING
+            && max_bytes >= codex_utils_string::approx_bytes_for_tokens(token_ceiling)
+            && state.initial_result_count == 1
+            && matches!(state.output.results[0].selector, ToolOutputSelector::Bytes { .. })
+            && state.projected_size(None).tokens()
+                >= token_ceiling - crate::RECOVERY_FRAGMENT_TOKEN_CEILING;
+        if remaining == 0 || byte_page_full {
             state.record_stop(ContinuationStopReason::Budget, Some(selector));
             break;
         }

@@ -138,8 +138,10 @@
     },
   });
 
-  Object.defineProperty(globalThis, "apply_patch_plan", {
-    value: async function apply_patch_plan(options) {
+  // One builder for staging and publication. Staging resolves fresh literals
+  // once. Publishing the resulting tuples never refreshes their guards.
+  const planBuilder = {
+    async prepare(options) {
       const { update = [], replace = [], add = [], remove = [], guard = [] } =
         fileOptions("apply_patch_plan", options, ["update", "replace", "add", "remove", "guard"]);
       if (![update, replace, add, remove, guard].every(Array.isArray) ||
@@ -153,7 +155,7 @@
       };
       // Capture the actual primitive values used to build the patch, not live
       // caller objects that may change during checksum acquisition or preflight.
-      const draft = update.length || replace.length ? {guard: [], update: [], replace: [], add: [], remove: []} : null;
+      const draft = {guard: [], update: [], replace: [], add: [], remove: []};
       const plus = (lines, allowEmpty, saved) => {
         if (!Array.isArray(lines) || (!allowEmpty && !lines.length))
           throw new TypeError("expected replacement lines");
@@ -262,6 +264,9 @@
             throw new Error("incomplete deletion preimage: " + row.path);
           for (const [j, {start, end, parts, position}] of ranges.entries()) {
             const old = row.value.line_windows[j].text.replace(/\r?\n$/, "").split(/\r?\n/);
+            // Generated deletion lines are logical preimages, not an
+            // explicit request to remove the file's UTF-8 signature.
+            if (start === 1) old[0] = old[0].replace(/^\uFEFF/, "");
             if (old.length !== end - start + 1 || old.some(line => /[\r\0]/.test(line)))
               throw new Error("invalid deletion preimage: " + row.path);
             parts[position] += old.map(line => "-" + line + "\n").join("");
@@ -282,18 +287,92 @@
           "\n-" + JSON.stringify(from) + "\n+" + JSON.stringify(to) + "\n");
       }
       const body = [...guards, ...updates.map(parts => parts.join("")), ...additions, ...removals].join("");
+      return {body, draft};
+    },
+  };
+
+  Object.defineProperty(globalThis, "stage_patch_plan", {
+    value: async function stage_patch_plan(key, options, priorKey) {
+      if (typeof key !== "string" || !key || load(key) !== undefined)
+        throw new TypeError("expected a new draft key");
+      const {draft} = await planBuilder.prepare(options);
+      let plan = draft;
+      if (priorKey !== undefined) {
+        const prior = fileOptions("prior draft", load(priorKey), Object.keys(draft));
+        const combined = {};
+        for (const [kind, rows] of Object.entries(draft)) {
+          if (!Array.isArray(prior[kind]) || prior[kind].some(row => !Array.isArray(row)))
+            throw new TypeError("expected a complete guarded prior draft");
+          combined[kind] = prior[kind].concat(rows);
+        }
+        plan = (await planBuilder.prepare(combined)).draft;
+      }
+      if (load(key) !== undefined) throw new Error("draft key already taken");
+      store(key, plan);
+      const claims = Object.create(null);
+      for (const kind of ["update","replace","add","remove"]) {
+        for (const [path,hash,start,end] of plan[kind])
+          (claims[path] ??= []).push({kind, base:kind==="add"?null:hash,
+            range:kind==="update"?[start,end]:null});
+      }
+      let notice = {};
+      if (resolve_tool("workspace_ledger")) {
+        try {
+          const advisory = await tools.workspace_ledger({claims});
+          if (advisory.workspace_activity) notice.workspace_activity = advisory.workspace_activity;
+        } catch { notice.claim_unavailable = true; }
+      }
+      return {draft_key:key, published:false, ...notice,
+        rows:Object.fromEntries(Object.entries(plan).map(([kind, rows]) => [kind, rows.length]))};
+    },
+  });
+
+  // No extra reads on rejection. A diagnostic can identify one conflicting
+  // revision, not certify other paths or grant permission to publish them.
+  const draftConflicts = (patch, draft) => {
+    const conflicts = [], unknown = [];
+    const paths = new Map();
+    for (const kind of ["guard", "update", "replace", "remove"]) {
+      for (const [index, [path, expected]] of draft[kind].entries()) {
+        const rows = paths.get(path) ?? [];
+        rows.push({kind, index, expected});
+        paths.set(path, rows);
+      }
+    }
+    for (const [path, rows] of paths) {
+      const uris = new Set();
+      for (const item of originals.values()) {
+        if (item.env === patch.environment_id && (item.request === path || item.path === path) &&
+            rows.some(r => r.expected === item.sha)) uris.add(item.uri);
+      }
+      const conflict = uris.size === 1 && patch.diagnostics?.find(d =>
+        d.edits_result_of_hunk == null && uris.has(d.canonical_path) &&
+        patchHash(d.current_content_sha256));
+      if (!conflict) { unknown.push(path); continue; }
+      const changed = rows.filter(r => r.expected !== conflict.current_content_sha256);
+      if (changed.length) conflicts.push({path, rows:changed.map(r => [r.kind, r.index]),
+        observed:conflict.current_content_sha256});
+      else unknown.push(path);
+    }
+    return {conflicts, unknown, adds_unverified:draft.add.length};
+  };
+
+  Object.defineProperty(globalThis, "apply_patch_plan", {
+    value: async function apply_patch_plan(options) {
+      const {body, draft} = await planBuilder.prepare(options);
       const patch = await apply(body);
       // Publish a recoverable draft only on a confirmed no-effect refusal.
       // Never reacquire a fresh guard or replay an operation on the caller's behalf.
-      if (!draft || patch.success !== false || patch.outcome !== "failed" ||
+      if (patch.success !== false || patch.outcome !== "failed" ||
           patch.changes_exact !== true || !Array.isArray(patch.changes) || patch.changes.length ||
           patch.tool_failure?.effects !== "none") return patch;
       try {
         const key = "patch_plan:" + patch.operation_id;
         if (!patch.operation_id || load(key) !== undefined)
           return {...patch, draft_error: "missing or reused operation key; no draft stored"};
+        const reconciliation = draftConflicts(patch, draft);
         store(key, draft);
-        return {...patch, draft_key: key};
+        return {...patch, draft_key: key, reconciliation};
       } catch (error) {
         return {...patch, draft_error: error?.message ?? String(error)};
       }
@@ -710,15 +789,71 @@
       rest: () => content.slice(offset),
     };
   };
-  const reviewSections = (change, original, current, budget) => {
+  // Index exact LF-framed windows in both whole snapshots, including unchanged
+  // regions. Repeated windows cannot establish a unique relocation.
+  const preservationMap = (original, current, sections) => {
+    const width = 8;
+    if (!sections.some(s => s.before.count >= width) ||
+        !sections.some(s => s.after.count >= width)) return;
+    if (original.length + current.length > 1024 * 1024)
+      return {unavailable:"snapshot size; review both sides"};
+    const unique = content => {
+      const lines = content.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+      const windows = new Map();
+      if (lines.length > 50000) return;
+      for (let i = 0; i + width <= lines.length; ++i) {
+        const key = lines.slice(i, i + width).join("");
+        windows.set(key, windows.has(key) ? 0 : i + 1);
+      }
+      return windows;
+    };
+    const left = unique(original), right = unique(current);
+    if (!left || !right) return {unavailable:"line limit; review both sides"};
+    const added = new Set(), removed = new Set();
+    for (const {after} of sections)
+      for (let i = after.start; i + width <= after.start + after.count; i++) added.add(i);
+    for (const {before} of sections)
+      for (let i = before.start; i + width <= before.start + before.count; i++)
+        removed.add(i);
+    const blocks = [];
+    for (const [key, after] of right) {
+      const before = left.get(key);
+      if (!added.has(after) || !removed.has(before) || before === after) continue;
+      const last = blocks.at(-1);
+      if (last && last.after + last.lines >= after &&
+          last.before - last.after === before - after) {
+        last.lines = after - last.after + width;
+      } else {
+        if (blocks.length >= 128) return {unavailable:"block limit; review both sides"};
+        blocks.push({before, after, lines:width});
+      }
+    }
+    const relocated = blocks;
+    if (relocated.length)
+      return {relocated, review:"Identical lines only; check scope, ordering and behavior."};
+  };
+  const reviewSections = (change, original, current, budget, edits = false) => {
     const left = reviewCursor(original), right = reviewCursor(current);
     const result = sectionList(budget);
+    // Retain changes excluded by the shared display budget. This is snapshot
+    // evidence only; never promote a partial preview to a complete one.
+    const captured = [];
     const append = (before, after) => {
       if (before.gap !== after.gap || before.text === after.text)
         throw new Error("native patch coordinates do not cover the observed changes");
+      if (edits) captured.push({before, after,
+        visible:budget.sections > 0 && before.text.length + after.text.length <= budget.remaining});
       result.append(before, after);
     };
-    if (change.kind === "add") {
+    if (change.kind === "delete") {
+      if (original) {
+        let count = original.endsWith("\n") ? 0 : 1;
+        for (const _ of original.matchAll(/\n/g)) count++;
+        append(left.take(1, count), right.take(0, 0));
+      }
+    } else if (change.move_path && original === current) {
+      // A pure rename has no content hunks.
+    } else if (change.kind === "add") {
       if (current) {
         let count = current.endsWith("\n") ? 0 : 1;
         for (const _ of current.matchAll(/\n/g)) count++;
@@ -736,7 +871,53 @@
       }
       if (left.rest() !== right.rest()) throw new Error("uncovered change after native patch sections");
     }
-    return result.finish();
+    const view = result.finish();
+    if (edits) {
+      const side = ({start, count, text}) => ({start, count, text});
+      if (!view.complete) {
+        view.remaining = captured.filter(s => !s.visible)
+          .map(({before, after}) => ({before:side(before), after:side(after)}));
+        registerCommandEvidence.boundReviewDisplay(view);
+      }
+      if (change.kind === "update") {
+        const preservation = preservationMap(original, current, captured);
+        if (preservation) view.preservation = preservation;
+      }
+    }
+    return view;
+  };
+
+  registerCommandEvidence.installReviewDisplay((file, changed) => {
+    // A complete changed view covers every edit even when context was
+    // clipped. Keep both original views and their independent limits.
+    if (!changed.complete) return;
+    const {sections, ...summary} = file;
+    const missing = sections.filter(s => !s.text_included)
+      .map(({before, after}) => [before.start, before.count, after.start, after.count]);
+    return {...summary, changed_complete:true, changed_sections:changed.sections,
+      ...(missing.length && {missing_ranges:"[before start,count,after start,count]", missing_context:missing})};
+  });
+
+  // Keep bounded references, not extra copies of the caller's source text.
+  // Manifest URI, environment, digest and native provenance must all agree.
+  const originals = new Map();
+  const revisionKey = (env, uri, sha) => JSON.stringify([env, uri, sha]);
+  let originalBytes = 0;
+  registerCommandEvidence.rememberOriginal = row => {
+    const s = row.value.initial;
+    if (s.git_source || s.module_resolution || !s.canonical_uri || !patchHash(s.source_sha256) ||
+        !Number.isSafeInteger(s.canonical_bytes) || s.canonical_bytes < 0 || s.canonical_bytes > 8388608) return;
+    const key = revisionKey(s.environment_id, s.canonical_uri, s.source_sha256);
+    const forget = k => {
+      originalBytes -= originals.get(k).bytes;
+      originals.delete(k);
+    };
+    if (originals.has(key)) forget(key);
+    while (originals.size >= 32 || originalBytes + s.canonical_bytes > 8388608)
+      forget(originals.keys().next().value);
+    originals.set(key, {bytes:s.canonical_bytes, row, request:row.path, path:s.path,
+      uri:s.canonical_uri, env:s.environment_id, sha:s.source_sha256});
+    originalBytes += s.canonical_bytes;
   };
 
   Object.defineProperty(globalThis, "review_patch", {
@@ -758,7 +939,18 @@
             !Array.isArray(patch.manifest) || !Array.isArray(before) || before.length > 32)
           throw new Error("expected an exact successful patch and up to 32 before rows");
         const prior = new Map();
-        for (const row of before) {
+        const sources = Array.from(before);
+        if (arguments.length === 1) {
+          for (const entry of patch.manifest) {
+            if (entry.outcome !== "committed" || entry.before?.state !== "present") continue;
+            const id = revisionKey(patch.environment_id, entry.path, entry.before.sha256);
+            const found = originals.get(id);
+            if (!found || sources.length >= 32)
+              throw new Error("missing original; supply full before rows for " + entry.path);
+            sources.push(found.row);
+          }
+        }
+        for (const row of sources) {
           const {initial, pages, file_complete} = row.value;
           const captured = {status:row.status, value:{initial, pages:Array.from(pages), file_complete}};
           native(initial, "read_file", "source_sha256");
@@ -771,21 +963,31 @@
         const endpoints = new Map();
         for (const entry of patch.manifest) {
           if (entry.outcome === "unchanged") continue;
-          if (entry.outcome !== "committed" || entry.rolled_back !== false || entry.role != null ||
+          if (entry.outcome !== "committed" || entry.rolled_back !== false ||
               entry.hunk_ordinals?.length !== 1 || endpoints.has(entry.path))
             throw new Error("expected distinct single-publication endpoints");
-          endpoints.set(entry.path, {operation:entry.operation, before:{...entry.before}, after:{...entry.after}});
+          endpoints.set(entry.path, {operation:entry.operation, role:entry.role,
+            before:{...entry.before}, after:{...entry.after}});
         }
-        const changes = new Map();
+        const changes = new Map(), destinations = new Set(), absent = [];
         for (const change of patch.changes) {
           const key = publishedPathKey(change.path);
-          if (!key || changes.has(key) || change.move_path !== null || change.outcome !== "committed" ||
-              !["add", "update"].includes(change.kind) || !patchHash(change.write_receipt?.sha256) ||
-              (change.kind === "update") !== prior.has(key))
-            throw new Error("expected one before snapshot per update and distinct native adds or updates");
+          const moving = change.move_path !== null;
+          const deleting = change.kind === "delete";
+          const dest = moving ? publishedPathKey(change.move_path) : key;
+          if (!key || !dest || changes.has(key) || destinations.has(dest) ||
+              change.outcome !== "committed" || !["add", "update", "delete"].includes(change.kind) ||
+              (!deleting && !patchHash(change.write_receipt?.sha256)) ||
+              (change.kind !== "add") !== prior.has(key) ||
+              (moving && (change.kind !== "update" || change.destination_replaced !== false ||
+                key === dest || prior.has(dest))))
+            throw new Error("expected distinct endpoints, vacant move targets and original snapshots");
+          if (moving || deleting) absent.push(change.path);
+          if (moving) destinations.add(dest);
           changes.set(key, change);
         }
-        if (changes.size !== endpoints.size) throw new Error("incomplete native change inventory");
+        if (changes.size + destinations.size !== endpoints.size || (absent.length && patch.environment_id !== "local"))
+          throw new Error("incomplete or unsupported native change inventory");
 
         // Capture expectations before yielding. Never read a proposed path or
         // use a predicted postimage as evidence of what is on disk.
@@ -793,38 +995,64 @@
           key, ...change, write_receipt:{...change.write_receipt},
         }));
         const {operation_id, outcome, environment_id:environment} = patch;
-        const readbacks = evidence.readbacks = targets.length
-          ? await read_files(targets.map(t => t.path), {full:true}) : [];
+        const live = targets.filter(t => t.kind !== "delete");
+        const [reads, removals] = await Promise.allSettled([
+          live.length ? read_files(live.map(t => t.move_path ?? t.path), {full:true}) : [],
+          absent.length ? verify_paths_absent(absent) : [],
+        ]);
+        evidence.observations = {reads, removals};
+        if (reads.status !== "fulfilled") throw reads.reason;
+        if (removals.status !== "fulfilled") throw removals.reason;
+        let index = 0;
+        const readbacks = evidence.readbacks = targets.map(t =>
+          t.kind === "delete" ? null : reads.value[index++]);
         const budget = reviewBudget(), changedBudget = reviewBudget();
         const files = targets.map((change, index) => {
           const row = readbacks[index];
-          const current = full_read_text(row);
-          const initial = row.value.initial;
-          const entry = endpoints.get(initial.canonical_uri);
+          const current = row ? full_read_text(row) : "";
+          const initial = row?.value.initial;
           const source = prior.get(change.key);
-          const matches = (snapshot, identity) => identity?.state === "present" &&
-            snapshot.environment_id === environment && publishedPathKey(snapshot.path) === change.key &&
-            snapshot.canonical_uri === initial.canonical_uri && snapshot.source_sha256 === identity.sha256 &&
+          const moving = change.move_path !== null;
+          const uri = source?.initial.canonical_uri ?? initial.canonical_uri;
+          const entry = endpoints.get(uri);
+          const destination = moving ? endpoints.get(initial.canonical_uri) : entry;
+          const matches = (snapshot, identity, key) => identity?.state === "present" &&
+            snapshot.environment_id === environment && publishedPathKey(snapshot.path) === key &&
+            snapshot.source_sha256 === identity.sha256 &&
             snapshot.canonical_bytes === identity.bytes && (snapshot.readback_sha256 === identity.sha256 ||
               (snapshot.snapshot_original_utf8 === true &&
                 (snapshot.canonical_sha256 ?? snapshot.source_sha256) === identity.sha256));
-          if (entry?.operation !== change.kind || !matches(initial, entry.after) ||
-              change.write_receipt.sha256 !== initial.source_sha256 ||
-              change.write_receipt.bytes !== initial.canonical_bytes ||
-              !(source ? matches(source.initial, entry.before) : entry.before?.state === "absent"))
+          if (entry?.operation !== (moving ? "move" : change.kind) ||
+              (entry.role ?? null) !== (moving ? "source" : null) ||
+              !(source ? matches(source.initial, entry.before, change.key) : entry.before?.state === "absent") ||
+              ((moving || !row) && entry.after?.state !== "absent") ||
+              (moving && (destination?.operation !== "move" || destination.role !== "destination" ||
+                destination.before?.state !== "absent")) ||
+              (row && ((!moving && initial.canonical_uri !== uri) ||
+                !matches(initial, destination.after, publishedPathKey(change.move_path ?? change.path)) ||
+                change.write_receipt.sha256 !== initial.source_sha256 ||
+                change.write_receipt.bytes !== initial.canonical_bytes)))
             throw new Error("before or current source differs from the native receipt: " + change.path);
-          endpoints.delete(initial.canonical_uri);
+          endpoints.delete(uri);
+          if (moving) endpoints.delete(initial.canonical_uri);
           const original = source?.content ?? "";
-          const file = {path:change.path, kind:change.kind, before_sha256:source?.initial.source_sha256 ?? null,
-            readback_sha256:initial.source_sha256, ...reviewSections(change, original, current, budget)};
-          const changed = reviewSections(change.kind === "add" ? change : {
+          const file = {path:change.path, kind:moving ? "move" : change.kind,
+            ...(moving && {move_path:change.move_path}),
+            before_sha256:source?.initial.source_sha256 ?? null,
+            readback_sha256:initial?.source_sha256 ?? null, ...reviewSections(change, original, current, budget)};
+          const changed = reviewSections(change.kind !== "update" ? change : {
             ...change, unified_diff:change.changed_headers, diff_complete:!!change.changed_headers,
-          }, original, current, changedBudget);
-          return registerCommandEvidence.reviewView(file, "changed", changed);
+          }, original, current, changedBudget, true);
+          if (changed.remaining) file.remaining_changes = changed.remaining.length;
+          if (changed.preservation) file.preservation = changed.preservation;
+          return registerCommandEvidence.reviewView(file, "changed", changed, change.kind === "update" && changed.complete);
         });
+        if (endpoints.size) throw new Error("unmatched publication endpoints");
         // Keep complete, reusable rows available without echoing entire files.
         return registerCommandEvidence.reviewView({operation_id, outcome, environment_id:environment,
-          complete:files.every(file => file.complete), files}, "readbacks", readbacks);
+          ...(absent.length && {absences:removals.value}),
+          complete:files.every(file => file.complete),
+          changes_complete:files.every(file => file.changed.complete), files}, "readbacks", readbacks);
       } catch (cause) {
         throw Object.assign(new Error("patch review unverified; do not replay the write: " + (cause?.message ?? String(cause)),
           {cause}), {evidence});

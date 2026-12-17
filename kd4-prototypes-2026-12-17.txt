@@ -1,0 +1,659 @@
+================================================================================
+KD4 HARNESS CAPABILITY AUDIT — 3 NEW PROTOTYPES BEYOND CURRENT SOURCE
+================================================================================
+Date:           2026-12-17
+Primary corpus: 1. C:\Users\kuh\Desktop\LOCAL-KD\sessions\2026\12\17\
+                   rollout-2026-12-17T05-14-51-01a2826c-b27b-75d4-a986-916cb8fa1e82.jsonl
+                   (8,868,217 B | 2,321 lines | 5 turns | 131 metered reqs |
+                    125 `exec` cells | 19.51M in / 262.5K unc / 46.9K out |
+                    1,459,211.6 Weighted Units [WU])
+                2. C:\Users\kuh\Desktop\LOCAL-KD\sessions\2026\12\17\
+                   rollout-2026-12-17T05-37-58-01a28281-daec-733b-855e-aea1f87a1a8b.jsonl
+                   (14,113,393 B | 3,854 lines | 8 turns | 226 metered reqs |
+                    218 `exec` cells | 40.97M in / 697.2K unc / 67.5K out |
+                    3,048,222.5 WU)
+Corroboration:  All 9 sibling `2026-12-17` `LOCAL-KD\sessions` rollouts
+                (`04-50-20`, `04-52-51`, `05-08-17`, `05-10-50`, `05-14-31`,
+                `05-14-44`, `09-02-52`, `18-42-57`) + 17 Astra High suites
+Codebase state: C:\Users\kuh\Desktop\kd4\codex-rs at commit `e73f4353a` plus
+                active uncommitted working-tree changes on 2026-12-17.
+                No KD4 or KDR source files were modified; no tests were run.
+Cost formula:   Weighted Units (WU) = uncached_input + cached_input/20 + 5*output
+
+
+--------------------------------------------------------------------------------
+BASELINE BOUNDARY: CAPABILITIES ALREADY IN KD4 WORKING TREE (EXCLUDED)
+--------------------------------------------------------------------------------
+To ensure zero overlap with capabilities that already exist or landed earlier on
+2026-12-17, the following 5 items were verified in `codex-rs` and excluded:
+  1. Preservation-Aware Incremental Verification (`file_workflows.js`) —
+     relocation detection and omitted-diff section recovery (landed in 05-37-58).
+  2. Revision-Aware Edit Workspace (`file_workflows.js`, `orchestration.js`) —
+     single-session multi-cell staged edits and guards (landed in 05-37-58).
+  3. Execution Continuity Graph (`resume_inventory.rs`, `turn_aborted.rs`) —
+     single-session historical patch continuity and post-restart external edit
+     detection (landed in 05-37-58).
+  4. Native Long-Running Workflow Collection (`orchestration.js`, `processes.rs`)
+     — 1-hour unattended noninteractive command collection (landed in 05-37-58).
+  5. Sub-8-MiB Recovery Page Sizing (`tool-artifacts/src/{lib,recovery}.rs`) —
+     sizing continuation pages against script payload budget (landed in 09-02-52).
+
+None of those five give KD4 any of the three capabilities proposed below.
+
+
+--------------------------------------------------------------------------------
+EXECUTIVE SUMMARY OF THE 3 PROTOTYPES
+--------------------------------------------------------------------------------
+#  Prototype                         What KD4 Cannot Do Today        Observed Cost in Attached Rollouts
+-  --------------------------------  ------------------------------  ------------------------------------------
+1  Cross-Session Workspace Ledger,   Coordinate concurrent KD4       - 5-session edit collision on `exec_prompt`
+   Session-Scoped Hunk Inversion &   sessions in one repo; invert      forcing manual halt (`05-14-51` L1132)
+   Source-Sealed Build Artifacts     only one session's hunks out    - 21 `Win32_Process` `cargo.exe` polls +
+                                     of a shared dirty tree; bind      mid-compile source race (`05-14-51` L933)
+                                     compiled binaries to an exact   - 15 reqs / 222,675 WU (15.3% of session)
+                                     pre/post-compile input source     + 2 cell crashes manually inverting own
+                                     manifest.                         hunks (`05-14-51` L2060-L2318)
+                                                                     - False `patch_preimage_discontinuity` &
+                                                                       uncertain attribution (`05-37-58` L1820)
+
+2  Native Multi-File Streaming       Query/aggregate JSONL/CSV/JSON  - Both attached rollouts (8.87 MB & 14.11
+   Structured Corpus Query &         corpora >8 MiB or across N        MB) exceed KD4's 8 MiB full-read & V8
+   Aggregation Engine                files with Rust field pruning,    `store()` caps (`orchestration.js:1055`)
+                                     derived scalars, keyed record   - `05-14-51` Turn 1: 11 cells, ~95K+ WU,
+                                     correlation (`call_id` join),     3 cell failures + truncation parsing 3
+                                     and streaming `group_by` /        rollouts via spawned `pwsh.exe`
+                                     quantiles without spawning      - `05-37-58`: 38+ JSONL-scraping cells;
+                                     PowerShell or filling V8 heap.    Turn 6 burned 14 reqs (~210K+ WU), filled
+                                                                       76.3% of V8 `store()`, and hit 4 native/
+                                                                       PowerShell failures (`L2341-L2398`)
+
+3  Effect-Classified Mid-Stream      Recover or reconcile mid-stream - `05-37-58` L768: WebSocket `code 1012`
+   Generation Reconciliation &       disconnects (`1012` restart,      killed Turn 1 -> 65m 25s stall, 2 lost
+   Prefix-Invariant Transport        `10054` reset) before the first   usage receipts (`L770`), and `110,138`
+   Recovery                          completed tool item; keep wire-   uncached tokens (`+104,631 WU`, `L796`)
+                                     identical prefix caching across - `05-14-51` L878-L894: mid-turn socket
+                                     socket resets; retire context     reset dropped `52,347` cached tokens in
+                                     without injecting 71.7 KB of      14s (`20.3%` of session uncached tokens)
+                                     raw lifecycle JSON into prompt. - `05-37-58` L3397: `73,898`-byte retirement
+                                                                       notice injected `71,689` B of audit JSON
+                                                                       (`~18.5K` tok/req = `+45K+ WU` in Turn 8)
+
+
+================================================================================
+PROTOTYPE 1: CROSS-SESSION WORKSPACE COORDINATION LEDGER, SESSION-SCOPED HUNK
+             INVERSION & SOURCE-SEALED BUILD ARTIFACTS
+================================================================================
+
+1. WHAT KD4 CURRENTLY CANNOT DO
+-------------------------------
+Every KD4 session tracks file mutations strictly inside its own process memory
+and per-thread rollout (`codex-rs/core/src/turn_diff_tracker.rs`,
+`codex-rs/core/src/tools/handlers/apply_patch_operations.rs`, and
+`codex-rs/core/src/session/resume_inventory.rs`). Even with the new single-
+session `Revision-Aware Edit Workspace` and `Execution Continuity Graph`:
+  - KD4 sessions sharing a repository (`C:\Users\kuh\Desktop\kd4`) are completely
+    blind to sibling KD4 sessions' active staging claims and committed hunks.
+  - When a sibling or child KD4 process modifies a file, `TurnDiffTracker`
+    (`turn_diff_tracker.rs:348-356`) can only classify the mismatch as an opaque
+    `patch_preimage_discontinuity` and mark `unattributed_paths`, emitting
+    `File-content before/after attribution is uncertain`.
+  - KD4 has no native operation to invert/revert *only one session's (or turn
+    range's) edits* out of a dirty working tree shared with concurrent sessions.
+    `git checkout` / `git restore` cannot be used because Git sees one flat
+    uncommitted working tree mixing all concurrent sessions' edits.
+  - Cargo target lanes (`scripts/build/rust_build_status.py`) isolate target
+    directories when invoked via wrapper scripts, but KD4 itself
+    (`codex-rs/core/src/validation_resources.rs:1`) does not seal a compiled
+    binary pair (`codex.exe` + `codex-code-mode-host.exe`) against an input
+    source-tree SHA-256 manifest across compile start -> compile end. If any
+    session edits a source file while `cargo build` is running, the resulting
+    binaries silently mix pre-edit and post-edit crates.
+
+2. FORENSIC EVIDENCE IN THE ATTACHED ROLLOUTS
+---------------------------------------------
+  A. Five-way concurrent edit collision (`05-14-51` + 4 sibling sessions):
+     Between 05:08 and 05:36 UTC on 2026-12-17, five concurrent KD4 root
+     sessions (`05-08-17`, `05-10-50`, `05-14-31`, `05-14-44`, `05-14-51`) all
+     edited `exec_prompt.rs`, `file_workflows.js`, `orchestration.js`, and
+     `output_projection.rs` simultaneously without seeing each other's staging
+     or commits. The user had to halt work manually (`05-14-51` L1132:
+     "wait. too many of you are changing exec prompt.") and manually broadcast
+     "exec prompt has been split into multiple files. adjust accourdingly" to
+     all four sibling sessions (`05-08-17` L1105, `05-10-50` L905, `05-14-31`
+     L969, `05-14-44` L901).
+
+  B. Mid-compile source race and 21 manual `cargo.exe` polling cells:
+     In `05-14-51` L933, concurrent edits raced an in-flight build:
+     "The running build produced its host before the prototype edits landed."
+     Across `05-14-51`, **21 of 125 `exec` cells (16.8%)** ran ad-hoc PowerShell
+     `Get-CimInstance Win32_Process -Filter "Name='cargo.exe'"` or `Get-Process`
+     probes (`L905, L919, L1254, L1790, L1826, L1879, L1908, L1972, L2050,
+     L2126, L2152`, etc.) trying to infer build ownership and source freshness.
+     In `05-37-58`, the model manually executed **9 separate PowerShell binary-
+     copy + `Get-FileHash` staging rituals** (`v1`, `v2`, `v3`, `recoveryBuild`,
+     `longBuild`, `baseline2`, `finalCollect`, `prior`, `tuned`) to snapshot
+     binaries into `.local/scratch/` before further edits could clobber them.
+
+  C. 15-request / 222,675-WU manual surgical-revert ordeal (`05-14-51` Turn 5):
+     At `05-14-51` L2061 ("revert yoru prototype"), the agent had to undo its
+     Incremental Verification Engine edits across `file_workflows.js`,
+     `orchestration.js`, `output_projection.rs`, and `exec_prompt/edits.rs`
+     while preserving BOTH its own `exec_prompt` 7-module split AND concurrent
+     edits from 4 sibling agents. With no session-attributed hunk ledger:
+       - Turn 5 consumed **15 inference requests, 14 `exec` cells, and 222,675
+         WU** (15.3% of total session consumption).
+       - Cell 118 (`L2165-L2171`) crashed with `Error: file differs from its
+         declared source identity` (`7,352` chars output) because a sibling
+         session mutated `exec_prompt/edits.rs` mid-revert.
+       - Cell 120 (`L2195-L2199`) crashed with `Error: ambiguous` inside a
+         model-authored O(N^2) JavaScript diff/merge script (`eval(load("dfu"))`).
+
+  D. False unattributed-diff advisories on child KD4 runs (`05-37-58` Turn 4):
+     When `05-37-58` ran a child KD4 binary against `.local/scratch/
+     kd4-continuity-live-0248/work/handoff.md`, `TurnDiffTracker` fired
+     `patch_preimage_discontinuity` (`L1820` warning + `L1827` `1,250`-char
+     developer notice) and `Completion advisory: File-content before/after
+     attribution is uncertain` (`L1920`).
+
+3. PROTOTYPE ARCHITECTURE & MECHANICS
+-------------------------------------
+```text
+  Session A (`thread_id=A`)                     Session B / Child (`thread_id=B`)
+  read_files / stage / apply_patch              read_files / stage / apply_patch
+               │                                             │
+               └──────────────────┬──────────────────────────┘
+                                  ▼
+         Repo-Scoped WAL Workspace Ledger (`codex-state` SQLite WAL)
+         Keyed by canonical repo root (`.local/kd4-ledger/workspace.db`)
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ 1. `active_claims`: (path_key, session_id, parent_id, stage_kind,       │
+  │                     base_sha256, line_ranges, heartbeat_unix_ms)        │
+  │ 2. `mutation_log`:  (seq, path_key, session_id, parent_id, turn_id,     │
+  │                     phase_tag, pre_sha256, post_sha256, structured_hunks│
+  │                     with exact pre/post lines & context anchors)        │
+  │ 3. `sealed_builds`: (build_id, session_id, target_lane, pre_manifest,   │
+  │                     post_manifest, drift_paths, artifact_hashes, paths) │
+  └─────────────────────────────────────────────────────────────────────────┘
+          │                               │                         │
+          ▼                               ▼                         ▼
+  Automatic Contention Metadata   `revert_owned_changes()`   `build_sealed_binaries()`
+  on `read_files` / `apply_patch` 3-way hunk inverse over    Pre/post input-manifest
+  (distinguishes own, child,      session/turn hunks while   verification + atomic
+  sibling, and external writes)   preserving sibling hunks   hardlink sealing
+```
+
+  Core Capabilities (Automatic, Zero Extra Model Calls):
+  1. **Automatic Mutation & Staging Registration:**
+     - Staging edits in `Revision-Aware Edit Workspace` writes a short-TTL
+       advisory claim `(path, session_id, line_ranges, base_sha256)` to the
+       repo-scoped SQLite WAL database (`codex-rs/state`).
+     - Every committed `apply_patch` appends an immutable `mutation_log` row
+       containing `session_id`, optional `parent_session_id` (propagated via env
+       to spawned child KD4 processes), `turn_id`, `pre_sha256`, `post_sha256`,
+       and exact reversible hunks.
+  2. **Contention & Lineage Projection on Existing File Reads/Patches:**
+     - `read_files`, `nested_guidance`, and `apply_patch` failure diagnostics
+       automatically include compact `workspace_activity` metadata *only when
+       another live session has an active claim or intervening commit on that
+       file* (zero extra bytes in single-session steady state).
+     - `TurnDiffTracker` reconciles intervening `mutation_log` entries whose
+       `pre_sha256 -> post_sha256` chain bridges the discontinuity: child-KD4
+       and sibling-KD4 writes are attributed accurately instead of triggering
+       false `patch_preimage_discontinuity` advisories.
+  3. **Deterministic 3-Way Session Hunk Inversion (`revert_owned_changes`):**
+     - Code Mode helper `await revert_owned_changes({ turns?, paths?, dry_run? })`
+       backed by Rust 3-way hunk patching in `codex-rs/apply-patch`:
+       loads the calling session's recorded `mutation_log` hunks for the target
+       turns/paths, shifts line offsets cleanly across non-overlapping sibling
+       hunks committed later, verifies current `source_sha256` guards, applies
+       the exact inverse patch atomically, and returns a structured conflict
+       report (without writing) only when a sibling modified overlapping lines.
+  4. **Source-Manifest-Sealed Build Helper (`seal_workspace_build`):**
+     - Native build wrapper in `codex-rs/core` + Code Mode that snapshots
+       `(git_head, dirty_tracked_and_untracked_rust_js_manifest_sha256)` before
+       spawning `cargo build` in a session-leased target lane, re-verifies the
+       exact input manifest upon compiler exit (failing fast with `drift_paths`
+       if any session edited an input file mid-compile), and atomically hardlinks
+       the verified output binaries into an immutable content-addressed staging
+       directory with a signed provenance receipt.
+
+4. OWNING KD4 MODULES
+---------------------
+  - `codex-rs/state/src/runtime.rs` (new `workspace_ledger` WAL tables)
+  - `codex-rs/apply-patch/src/lib.rs` (3-way session-hunk commutator & inverter)
+  - `codex-rs/core/src/tools/handlers/apply_patch_operations.rs` &
+    `codex-rs/core/src/turn_diff_tracker.rs` (ledger append & chain attribution)
+  - `codex-rs/core/src/validation_resources.rs` (manifest-sealed lane build)
+  - `codex-rs/code-mode-runtime/src/runtime/file_workflows.js` &
+    `codex-rs/code-mode-protocol/src/description/exec_prompt/edits.rs`
+
+5. NON-NEGOTIABLE SAFEGUARDS
+----------------------------
+  - Advisory visibility, never deadlocking locks: sibling claims warn and expose
+    exact active line ranges; hash-guarded `apply_patch` remains the sole write
+    gate so a crashed session can never wedge a repository.
+  - Never auto-resolve overlapping semantic conflicts: if a sibling session
+    modified lines inside or adjacent to an inverted hunk, `revert_owned_changes`
+    aborts writes and returns both hunks for explicit model judgment.
+  - Zero prompt-prefix churn: static `exec` prompt contract is fixed; per-file
+    sibling activity appears only in tool outputs when contention actually exists.
+
+6. BENCHMARK & VERIFICATION PLAN
+--------------------------------
+  - Disposable multi-session replay workload in `.local/scratch/`:
+    (a) 3 concurrent KD4 sessions editing disjoint + overlapping regions of one
+        crate while one session builds binaries and another reverts its first
+        turn's edits;
+    (b) Astra High 5-task regression comparison (`-ComparePrevious`) verifying
+        zero single-session overhead when no sibling contention is present.
+  - Primary metrics: revert requests/WU (`15 reqs / 222.7K WU` -> `1-2 reqs`),
+    `Win32_Process` poll commands (`21` -> `0`), mid-compile binary-mismatch
+    escapes (`0`), false `unattributed_paths` warnings (`0`), and calibrated WU.
+
+
+================================================================================
+PROTOTYPE 2: NATIVE MULTI-FILE STREAMING STRUCTURED CORPUS QUERY & AGGREGATION
+             ENGINE
+================================================================================
+
+1. WHAT KD4 CURRENTLY CANNOT DO
+-------------------------------
+KD4's daily self-improvement, benchmark auditing, rollout forensics, and data
+inspection workloads routinely analyze multi-megabyte JSONL files (8-20 MB per
+session rollout; 50-150 MB across a 10-to-30-run benchmark directory). Today,
+KD4 hits a hard architectural wall on these workloads:
+  - **8 MiB Full-Read & V8 Heap Ceilings:**
+    `read_files(..., {full: true})` enforces `fullReadBudget = 8 * 1024 * 1024`
+    (`codex-rs/code-mode-runtime/src/runtime/orchestration.js:1055`), V8 callback
+    payloads cap at `MAX_PAYLOAD_BYTES = 8 * 1024 * 1024` (`value.rs:50`), and
+    the entire session's V8 `store()` caps at `MAX_SESSION_STORED_VALUE_BYTES =
+    8 * 1024 * 1024` (`runtime/mod.rs:1135`). Both rollouts attached to this
+    report (`8,868,217` B and `14,113,393` B) exceed 8 MiB and **cannot** be
+    loaded via `read_files(..., {full: true})` even after `09-02-52`'s page fix.
+  - **Single-File, Unprojected Row Paging in `structured_extraction.rs`:**
+    `codex-rs/tool-artifacts/src/structured_extraction.rs:24-26, 313-374`
+    streams a *single* JSONL file with basic flat pointer filters (`Eq..Missing`),
+    but returns **entire unprojected JSON row objects** (`MAX_ROWS = 1,000`,
+    `default = 100`). Because individual rollout rows embed 20-105 KB blobs
+    (`context_replay`, `custom_tool_call_output`, `<completed_phase_checkpoint>`),
+    a single unprojected row exhausts page budgets.
+  - **No Multi-File Scan, Projection Pushdown, Key Correlation, or Aggregation:**
+    KD4 cannot project scalar fields (`SELECT`), compute string/byte lengths in
+    Rust before IPC, join/correlate events by `call_id` / `turn_id`, or compute
+    `group_by` counts, sums, and quantiles across 1..N structured files. The
+    model is forced to spawn `pwsh.exe` scripts running `[IO.File]::ReadLines` +
+    `ConvertFrom-Json -Depth 100` in every session that touches logs or rollouts.
+
+2. FORENSIC EVIDENCE IN THE ATTACHED ROLLOUTS
+---------------------------------------------
+  A. `05-14-51` Turn 1 (`L30-L215`): 11 `exec` cells & ~95,000+ WU just to read
+     3 attached JSONL rollouts:
+     - Cell 4 (`L74-L145`): attempted `read_files` + `JSON.parse` over 3 rollouts;
+       output hit the 10,000-token packet cap (`23,598` chars,
+       `visible_output_truncated: true`) and consumed `578,774` B of V8 `store()`.
+     - Forced into 3 spawned `pwsh.exe` `ConvertFrom-Json` passes (`L46, L59,
+       L151`) plus 3 failed/recovery JS slicing cells (`L181`: `14,093` chars;
+       `L191`: `TypeError: Cannot read properties of undefined (reading '0')`,
+       `24,276` chars; `L203`: `8,014` chars) before writing its proposal.
+
+  B. `05-37-58` Turn 6 (`L2245-L2500`) & Full-Session Suite Scraping:
+     - When asked "Review this sessions rollout" (`L2245`, file then `8,076,003`
+       bytes; now `14,113,393` bytes), the model tried native retrieval first:
+         * `L2272->L2341`: `read_files([selfFile], {full: true})` failed with
+           `recovery call limit reached` while stuffing `6,401,449 / 8,388,608`
+           bytes (**76.3% of the entire session's V8 `store()` budget**) into
+           memory (`L2355`).
+         * `L2364->L2369` & `L2378->L2382`: `read_tool_output` byte-range loops
+           failed twice with `selector_too_large` (`4,826` chars error recovery).
+         * `L2392->L2398`: fell back to raw PowerShell `[IO.File]::Open` +
+           `ConvertFrom-Json`, crashing at line 245 with PowerShell
+           `ParentContainsErrorRecordException`.
+         * Turn 6 required **14 inference requests (~210,000+ WU)** just to
+           build a basic index of one JSONL file (`selfIndex`, `337,521` B).
+     - Across the full `05-37-58` session, **38 of 218 `exec` cells (17.4%)**
+       executed custom PowerShell/JS JSONL parsers across benchmark rollouts
+       (`r1/*/*/home/sessions/*.jsonl`), hitting another parse crash at `L3192`
+       (`SyntaxError: "undefined" is not valid JSON`, `5,941` chars).
+
+3. PROTOTYPE ARCHITECTURE & MECHANICS
+-------------------------------------
+```text
+  `inspect_files({ operation: "query_structured", ... })` / `query_structured()`
+                                       │
+                                       ▼
+     Rust Parallel Streaming Reader (`codex-rs/tool-artifacts/src/structured_query.rs`)
+     - Opens 1..N files (`FILE_SHARE_READ | WRITE | DELETE`) or `artifact_id`s
+     - Pins each file to last complete `\n` byte offset + streaming `prefix_sha256`
+     - Constant O(row) memory; zero 8 MiB file-size cap; zero `pwsh.exe` spawn
+                                       │
+        ┌──────────────────────────────┼──────────────────────────────┐
+        ▼                              ▼                              ▼
+  1. Predicate Pushdown         2. Projection & Scalars       3. Keyed Window &
+     (`all`/`any`/`not`,           Extract pointers ONLY:        Single-Pass Reducers
+      `eq..ge`, `in`,              `/type`, `/payload/type`,     - `correlate_by` key
+      bounded `regex`)             plus `byte_len(ptr)`,           (e.g. `/payload/call_id`
+      Evaluated while              `line_count(ptr)`,              or lag-1 delta on
+      skipping non-matching        `sub(ptrA, ptrB)`,              `token_count`)
+      payload subtrees             `slice(ptr, 0, 160)`          - `group_by` + `count`,
+                                   (50 KB blobs dropped!)          `sum`, `min`, `max`,
+                                                                   `p50/p90`, `top_k`
+        └──────────────────────────────┼──────────────────────────────┘
+                                       ▼
+     Compact Typed Result (<2-8 KB) + Exact Byte-Range Hydration Locators
+     `{ files_scanned, prefix_digests, aggregates, rows, locators: [{path, sha256,
+        line, byte_start, byte_end}] }` -> feed straight to `read_file` byte ranges!
+```
+
+  Core Capabilities (Automatic, Zero Extra Model Calls):
+  1. **Lock-Free Live-File Snapshot Pinning on Windows:**
+     - Opens JSONL/NDJSON/CSV/TSV/JSON sources with `FILE_SHARE_READ |
+       FILE_SHARE_WRITE | FILE_SHARE_DELETE` (safe even on the currently active
+       session's own live `.jsonl` rollout!), clamps the scan boundary to the
+       last complete newline at open time, and computes `prefix_sha256` +
+       `pinned_bytes` in the same single streaming pass.
+  2. **Projection & Derived-Scalar Pushdown Before V8 Serialization:**
+     - Instead of materializing full `serde_json::Value` rows containing 50 KB
+       nested strings, projects only requested JSON Pointers and cheap scalar
+       summaries (`byte_len`, `char_len`, `line_count`, `sha256`, `prefix(n)`,
+       `num_sub`, `coalesce`). Output stays compact (<4-16 KB) even when scanning
+       100+ MB across 30 benchmark rollouts.
+  3. **Bounded Key Correlation & Streaming Aggregations:**
+     - `correlate_by` joins paired event streams (e.g. `custom_tool_call` ->
+       `custom_tool_call_output` by `/payload/call_id`, or consecutive
+       `token_count` deltas) in a bounded Rust hash/lag table.
+     - `group_by` + reducers (`count`, `sum`, `min`, `max`, exact/sketch
+       `p50`/`p90`/`p99`, and `top_k` outlier rows) execute in one native pass.
+  4. **Exact Byte-Offset Provenance for Surgical Hydration:**
+     - Every matched or `top_k` outlier record returns `(path, prefix_sha256,
+       line_number, byte_start, byte_end)`. The model hydrates full raw bodies
+       *only* for the 3-10 specific outliers that require semantic reading, via
+       existing `tools.read_file({ selectors: [{ kind: "bytes", start, end }] })`.
+
+4. OWNING KD4 MODULES
+---------------------
+  - `codex-rs/tool-artifacts/src/structured_extraction.rs` & new
+    `codex-rs/tool-artifacts/src/structured_query.rs`
+  - `codex-rs/core/src/tools/handlers/inspect_files.rs` (add `query_structured`)
+  - `codex-rs/code-mode-runtime/src/runtime/file_workflows.js` (`query_structured`
+    helper returning projected rows, aggregates, and ready-to-use byte selectors)
+  - `codex-rs/code-mode-protocol/src/description/exec_prompt/sources.rs`
+
+5. NON-NEGOTIABLE SAFEGUARDS
+----------------------------
+  - Strictly bounded CPU & memory: streaming row-by-row execution with explicit
+    per-call scan byte ceiling (e.g. `512 MiB` corpus cap, cancellable via
+    `CancellationToken` between rows), bounded correlation map memory (`16 MiB`),
+    and linear-time `regex` DFA limits (`ARTIFACT_REGEX_MAX_SEARCH_BYTES`).
+  - Provenance honesty: projected/aggregated views are explicitly tagged as
+    derived projections pinned to `(path, pinned_bytes, prefix_sha256)` — never
+    treated as full-file edit preimage guards (`apply_patch` guards remain
+    strictly full-file `source_sha256`).
+  - Malformed-row transparency: preserves `MalformedRows::{Error, Skip, Report}`
+    with exact line/byte offsets so truncated tail lines or corrupt logs are
+    never silently counted as valid zero records.
+
+6. BENCHMARK & VERIFICATION PLAN
+--------------------------------
+  - Matched A/B workload on two representative multi-rollout analysis tasks
+    (3-rollout failure audit from `05-14-51` Turn 1; 10-rollout + 14 MB self-
+    rollout audit from `05-37-58` Turns 6 & 8) across >=5 paired runs:
+      * Measure inference requests (`11-14` -> `1-3`), spawned `pwsh.exe` JSONL
+        commands (`3-12` -> `0`), V8 `store()` peak bytes (`6.4 MB` -> `<256 KB`),
+        cell failures (`3-4` -> `0`), wall time, and calibrated WU.
+
+
+================================================================================
+PROTOTYPE 3: EFFECT-CLASSIFIED MID-STREAM GENERATION RECONCILIATION &
+             PREFIX-INVARIANT TRANSPORT RECOVERY
+================================================================================
+
+1. WHAT KD4 CURRENTLY CANNOT DO
+-------------------------------
+Across long multi-turn coding and benchmarking sessions, 94.7% of wall-clock
+time is spent inside active `responses_websocket` model streams (prefill,
+hidden reasoning, and token decode). Source audit of `codex-rs` exposes three
+coupled transport/context limitations that KD4 currently cannot handle:
+
+  A. Zero Mid-Stream Recovery Before the First Completed Tool Item:
+     - `codex-rs/codex-api/src/responses_stream.rs:1334` parses `response.created`
+       into `ResponseEvent::Created {}`, **discarding the upstream `response.id`**,
+       and `codex-rs/core/src/session/turn.rs:4235` ignores it (`Created => {}`).
+     - `codex-rs/codex-api/src/endpoint/responses_websocket.rs:2071-2088` maps a
+       server `CloseFrame` (`code 1012` Service Restart, `1001` Going Away,
+       `1013` Try Again Later) to `ApiError::WebsocketClosed { code, message }`
+       *without* `ApiError::reconnectable_close` (`codex-api/src/error.rs:66`).
+     - `codex-rs/core/src/session/turn.rs:4162-4165, 4702-4731` recovers an
+       interrupted stream (`reconcile_interruption`) **only when
+       `tool_result_continuation == true`** (after at least one complete
+       `OutputItemDone` tool call has already arrived).
+     - Whenever a socket drops during prefill, reasoning, or mid-item streaming
+       (`tool_result_continuation == false`), `turn.rs` hands the error to
+       `codex-rs/core/src/responses_retry.rs:191, 723-739`, which checks only
+       `client_session.request_may_have_been_dispatched()`, wraps the error in
+       non-retryable `CodexErr::ResponseDispatchOutcomeUnknown`, aborts the turn,
+       and records `unreported_model_usage` — **even when 100% of admitted tools
+       are client-executed (`exec`) so zero external side effects could possibly
+       have occurred before `OutputItemDone`!**
+
+  B. 52K-Token Prefix-Cache Divergence When WebSocket Resets Force Full Replay:
+     - While one WebSocket connection stays open (`previous_response_id_present
+       == true`), `codex-rs/model-client/src/client.rs:5425-5491` uses stateful
+       delta continuation (`ExactPrefixInherited`).
+     - When that WebSocket resets mid-session (`connection_released`), KD4 falls
+       back to `FreshFullReplay` (`previous_response_id = None`) and re-renders
+       historical items via `completed_tool_history_projection` / `exec_layout`
+       (`client.rs:5440-5459`), diverging from the wire representation cached on
+       earlier turns and invalidating tens of thousands of cached suffix tokens.
+
+  C. 71.7 KB of Internal Diagnostic JSON Injected Into Live Retirement Prompts:
+     - When context pressure triggers routine retirement
+       (`codex-rs/core/src/session/turn/context_maintenance.rs:1318-1334`),
+       `pressure_retirement_checkpoint` (`codex-rs/conversation/src/
+       tool_history.rs:1416-1448`) embeds `"lifecycle": lifecycle` directly into
+       the model-visible `role = "developer"` `<completed_phase_checkpoint>`
+       message — injecting tens of kilobytes of raw per-call SHA-256 / artifact
+       decision tables (`lifecycle.outputs` + `lifecycle.retired_reasoning`) into
+       the live LLM prompt on every subsequent request.
+
+2. FORENSIC EVIDENCE IN THE ATTACHED ROLLOUTS (& BENCHMARK CORPUS)
+------------------------------------------------------------------
+  A. `05-37-58` L768-L796 (`req#48 -> req#49`): Fatal `code 1012` Turn Abort,
+     65m 25s Stall, Lost Usage Receipts, and +104,631 Wasted WU:
+     - At `06:13:37` (`L768`, 33 minutes and 48 requests into Turn 1), the
+       provider closed the WebSocket with RFC 6455 `code 1012` (Service Restart)
+       before `response.completed`. Only client-side `exec` tools were active;
+       zero side effects had occurred in `req#48`.
+     - Because KD4 halted replay (`Automatic replay was stopped`), the session
+       sat dead for **65 minutes 25 seconds** (`06:13:37 -> 07:19:02`) until the
+       user manually typed `Continue` (`L776`).
+     - `L770` logged `unreported_model_usage`, leaving session accounting
+       permanently incomplete (`133/135` receipts reported at `L2500`).
+     - Because the 65-minute stall outlived provider KV-cache TTL, `req#49`
+       (`L796`) paid `in = 110,138, cached = 0` (**110,138 uncached tokens =
+       +104,631 wasted WU** compared to an immediate warm-cache reconnect).
+     - Corroboration: **2 of 17 (11.8%)** Astra High benchmark suites
+       (`kd4bb-90bb4207` WebSocket close; `kd4bb-ed01d61d` Windows `os error
+       10054` after Cell #5) failed as unsettled runs from the exact same gap.
+
+  B. `05-14-51` L878-L894 (`req#50 -> req#51`): 52,347-Token Mid-Turn Cache Drop
+     14 Seconds After Previous Request:
+     - At `05:21:37.883Z` (`L867`), `req#50` had `in = 135,035, cached = 134,194`
+       (99.38% cache hit).
+     - At `05:21:44.820Z` (`L878`), `session_diagnostics` logged
+       `connection_released` (`reason: "connection_reset"`).
+     - Just **14.5 seconds** after `req#50` (`05:21:52.397Z`, `L894`), `req#51`
+       sent `in = 136,050` via `FreshFullReplay` and got `cached = 82,688` —
+       a **52,347-token prefix-cache drop** (`53,362` uncached tokens = **20.3%
+       of all uncached tokens in the entire 131-request session** in one request).
+
+  C. `05-37-58` L3397-L3415 (`req#199..226`): 73,898-Byte Retirement Checkpoint:
+     - At `L3397`, routine retirement emitted a **73,898-byte** (`~18,500`-token)
+       `<completed_phase_checkpoint>` developer message to relieve `41,236`
+       excess tokens. Byte breakdown of `L3397`:
+         * `lifecycle.outputs`           : `61,907` B (83.8% — internal audit array)
+         * `lifecycle.retired_reasoning` :  `9,323` B (12.6% — internal hash pairs)
+         * `receipts` + `recovery_lookup`:  `2,028` B ( 2.7% — actual model keys!)
+         * wrapper & metadata            :    `640` B ( 0.9%)
+     - **97.0% (`71,689` B / ~18,000 tokens)** of the developer message was
+       non-model diagnostic telemetry, eating back ~36% of retired tokens and
+       costing **~43,000+ extra WU** across `req#199..226`.
+
+3. PROTOTYPE ARCHITECTURE & MECHANICS
+-------------------------------------
+```text
+  Sampling Attempt Prepared (`model-client` + `turn.rs`)
+  ├── Classify `AttemptEffectEnvelope`:
+  │     • `ClientExecutedOnly` (all admitted tools execute locally post-item)
+  │     • `ProviderSideEffectCapable` (hosted MCP / server-mutating tools active)
+  └── Pin canonical wire bytes per committed history item (`wire_item_digest`)
+                    │
+                    ▼
+  Mid-Stream WebSocket Close (`1000/1001/1012/1013`) or Reset (`10054`/EOF)
+                    │
+        ┌───────────┴───────────────────────────────────────────────┐
+        ▼                                                           ▼
+  `response.created` `response_id` captured?               No `response_id` yet
+  └── Bounded provider status/usage probe (when endpoint            │
+      supports lookup): harvest terminal output OR exact            │
+      partial `token_usage` receipt (no lost usage!)                │
+        │                                                           │
+        └───────────┬───────────────────────────────────────────────┘
+                    ▼
+  Decision Gate (`turn.rs` + `responses_retry.rs`):
+  1. `tool_result_continuation == true`  ──► Existing settled-tool continuation
+  2. `ClientExecutedOnly` && `accepted_output == false` (ZERO external effects!)
+       ──► Roll back unfinalized `active_item` & staged `context_baseline`;
+           replace dead socket; replay cleanly within `ResponsesStreamRetryState`
+           (500 ms backoff) while KV cache (`~109K` tokens) is still hot!
+  3. `ProviderSideEffectCapable` && outcome unverified
+       ──► Preserve strict `ResponseDispatchOutcomeUnknown` stop (never duplicate!)
+```
+
+  Core Capabilities (Automatic, Zero Extra Model Calls):
+  1. **Effect-Classified Pre-Tool Stream Recovery & Usage Reconciliation:**
+     - Retain `response_id` on `ResponseEvent::Created { response_id }`.
+     - Compute `AttemptEffectEnvelope` from the turn's admitted tool specs
+       (`ClientExecutedOnly` whenever no hosted server-executed side-effecting
+       tool is active in the request).
+     - Classify server close codes `1000/1001/1012/1013` and `WSAECONNRESET`
+       (`10054`) as recoverable stream interruptions. When `accepted_output ==
+       false` and the envelope is `ClientExecutedOnly`, discard unfinalized
+       partial reasoning/draft deltas, unstage uncommitted `context_baseline`
+       binds, record any partial `token_usage` receipt, and transparently replay
+       on a fresh WebSocket inside the existing 120s / `max_retries` budget.
+  2. **Wire-Pinned History Canonicalization Across Socket Resets:**
+     - Once a `ResponseItem` (including `exec_layout` projected tool outputs) is
+       transmitted on the wire at index `k`, freeze its exact wire serialization
+       until an explicit context-retirement boundary rewrites it. A mid-turn
+       `connection_reset` switching from `ExactPrefixInherited` to
+       `FreshFullReplay` emits the exact same token prefix byte-for-byte,
+       preserving ~99%+ prefix cache hits across WebSocket reconnects.
+  3. **Lean Model Checkpoint + Sidecar Retirement Telemetry:**
+     - Move `lifecycle.outputs` and `lifecycle.retired_reasoning` out of the
+       model-visible `<completed_phase_checkpoint>` `developer` message into a
+       dedicated `RolloutItem` / `TurnHistoryMetadata` sidecar record (updating
+       `pressure_reasoning_receipts` in `tool_history.rs:1458` to read the
+       sidecar). `<completed_phase_checkpoint>` shrinks from `73.9 KB` (~18.5K
+       tokens) to `<2.2 KB` (~500 tokens) while retaining every `call_id`
+       recovery pointer in `receipts`.
+
+4. OWNING KD4 MODULES
+---------------------
+  - `codex-rs/codex-api/src/{common.rs, responses_stream.rs}` (`Created` ID)
+  - `codex-rs/codex-api/src/endpoint/responses_websocket.rs` (`1001/1012/1013`
+    reconnectable close classification)
+  - `codex-rs/core/src/responses_retry.rs` & `codex-rs/core/src/session/turn.rs`
+    (`AttemptEffectEnvelope` gate + pre-`OutputItemDone` clean rollback/replay)
+  - `codex-rs/model-client/src/client.rs` (wire-pinned `FreshFullReplay` items)
+  - `codex-rs/conversation/src/tool_history.rs` (sidecar retirement `lifecycle`)
+
+5. NON-NEGOTIABLE SAFEGUARDS
+----------------------------
+  - Never replay uncertain external side effects: if any server-executed tool
+    with external effects (remote MCP, hosted mutation connector) is admitted on
+    the request, or if any `OutputItemDone` was already accepted into local
+    execution without settlement, replay remains strictly forbidden.
+  - Bounded retry budget: pre-tool stream replays consume the existing finite
+    `ResponsesStreamRetryState` generation/connection counters and 120-second
+    interactive deadline — never an unbounded retry loop.
+  - Exact audit preservation: 100% of `lifecycle.outputs` and
+    `lifecycle.retired_reasoning` proofs remain durably persisted in the rollout
+    file for KDR and replay verification — simply not re-billed in LLM prompts.
+
+6. BENCHMARK & VERIFICATION PLAN
+--------------------------------
+  - Disposable local WebSocket proxy fault-injection check in `.local/scratch/`
+    injecting deterministic:(1) `CloseFrame(1012)` during reasoning (`accepted_
+    output == false`), (2) `WSAECONNRESET (10054)` mid-decode, (3) mid-turn idle
+    socket reset forcing `FreshFullReplay`, and (4) hosted-tool request verifying
+    replay is *refused* when `ProviderSideEffectCapable`.
+  - Long-session retirement A/B check triggering `context_limit` retirement and
+    verifying `<completed_phase_checkpoint>` prompt tokens drop by >95% (`~18.5K`
+    -> `~500` tokens) with 100% `context:resume-state` lookup fidelity, followed
+    by a matched Astra High binary benchmark (`-ComparePrevious`).
+
+
+================================================================================
+SECONDARY CANDIDATE EVALUATED (NOT IN TOP 3) & QUALIFICATION LIMITS
+================================================================================
+
+Secondary Candidate Checked — Intent-Epoch Plan & Obligation Supersedure:
+  - Both rollouts exhibited friction in `codex-rs/conversation/src/plan_store.rs`
+    and `codex-rs/core/src/session/turn_execution/obligations.rs` when the user
+    paused, redirected, reverted, or asked a mid-turn read-only review question
+    (`05-14-51` hit 4 `stale plan revision` errors including cell crash `L1211`,
+    spent cell `L2299` searching for a non-interactive way to retire reverted
+    prototype obligations under `approval_policy = "never"`, and emitted 3 false
+    `Declared plan requirement ... is unresolved` warnings at `L1144, L1506,
+    L2317`; `05-37-58` pinned `"Review this sessions rollout"` alongside an
+    interrupted feature request and fired `unresolved` warnings at `L2503`).
+  - While native intent-epoch supersedure (allowing explicit user cancellation /
+    revert turns and read-only side-turns to supersede or scope-isolate prior
+    `pin-*` obligations without requiring interactive `request_user_input`) is a
+    worthwhile follow-up improvement, its total cost impact (~2-4 extra cells per
+    session) is an order of magnitude smaller than Prototypes 1, 2, and 3.
+
+Qualification Limits:
+  - All token, byte, request, and Weighted Unit figures above are exact measurements
+    from the two supplied `2026-12-17` rollouts and corroborated `LOCAL-KD` /
+    Astra High logs; projected savings require matched live A/B benchmark runs
+    with sufficient repetitions to separate treatment effects from run variance.
+  - Line numbers in `codex-rs` correspond to commit `e73f4353a` plus the active
+    working-tree edits present at 12:55 local time on 2026-12-17.
+  - No KD4 or KDR files were modified, and no tests or builds were executed.
+================================================================================
+
+1. Persistent Workflow Engine
+Problem: 158 of the first 190 Code Mode inputs contained eval(load(...)). The model repeatedly reconstructed reusable functions from stored JavaScript strings.
+KD4 currently supports stored values, command templates and cell-local dependency graphs, but not persistent executable workflows.
+Prototype:
+- Register reusable, parameterized workflows with typed inputs and outputs.
+- Automatically retain dependency relationships and execution receipts.
+- Resume interrupted workflows from the first unresolved operation.
+- Revalidate permissions and inputs before execution.
+- Never automatically replay uncertain side effects.
+Expected benefit: Less repetitive code generation, fewer scripting mistakes and fewer unnecessary inference cycles.
+2. Native Streaming Evidence Query Engine
+Problem: The model encountered both recovery-call and pagination limits while analyzing its own rollout, then resorted to custom PowerShell extraction scripts.
+KD4 supports structured extraction but lacks native cross-record analytical queries over large, growing files.
+Prototype:
+- Stream JSONL files without loading entire documents into context.
+- Join related commands, outputs, model requests and execution receipts by identity.
+- Support grouping, aggregation, filtering and chronological reconstruction.
+- Incrementally process newly appended records.
+- Return compact results with exact source references and explicit coverage gaps.
+Expected benefit: Faster investigation of large repositories, logs, rollouts and diagnostic artifacts without repeatedly generating extraction code.
+3. Feature-Level Execution Verification
+Problem: Thirty benchmark invocations completed successfully, yet the staging and interruption-recovery capabilities were not exercised. A subsequent targeted workload exposed a real, subsequently fixed defect.
+KD4 can verify compilation and operation receipts, but cannot automatically establish that a newly implemented behavior was exercised through its downstream consumer.
+Prototype:
+- Connect changed functionality to its runtime triggers.
+- Record whether the relevant branch actually executed.
+- Trace the resulting state through its downstream consumer.
+- Automatically distinguish:
+  - Not exercised
+  - Exercised but unverified
+  - Verified
+  - Regressed
+- Identify missing behavioral evidence before declaring an implementation verified.
+Expected benefit: Stronger first-attempt correctness, fewer false-positive completions and earlier regression detection.

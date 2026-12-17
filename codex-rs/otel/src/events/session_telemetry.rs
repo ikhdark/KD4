@@ -1939,7 +1939,7 @@ impl SessionTelemetry {
 
     fn responses_type(event: &ResponseEvent) -> Cow<'static, str> {
         match event {
-            ResponseEvent::Created => "created".into(),
+            ResponseEvent::Created { .. } => "created".into(),
             ResponseEvent::OutputItemDone(item) | ResponseEvent::OutputItemAdded(item) => {
                 SessionTelemetry::responses_item_type(item)
             }

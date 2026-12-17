@@ -2476,10 +2476,19 @@ impl ToolOutput for ExecCommandToolOutput {
             environment_receipt: self.environment_receipt.clone(),
             tool_failure: self.tool_failure(),
             quiet_success: self.quiet_success_applied().then_some(true),
+            // Report the owner's outcome for ordinary and quiet commands alike.
+            // A live handle, unknown exit or shutdown is not a completed check.
             success: if self.sandbox_denied {
                 Some(false)
+            } else if self.process_exited
+                && self.process_id.is_none()
+                && self.output_drained() == Some(true)
+                && self.session_capabilities.and_then(|caps| caps.shutdown).is_none()
+                && (self.exit_code.is_some() || self.error.is_some())
+            {
+                Some(self.success_for_logging())
             } else {
-                self.quiet_success_applied().then_some(true)
+                None
             },
             current_chunk_display_complete: !output_reduced,
             rendered_view_bytes: output.len(),

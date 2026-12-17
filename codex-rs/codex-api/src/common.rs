@@ -25,7 +25,7 @@ pub const WS_REQUEST_HEADER_TRACESTATE_CLIENT_METADATA_KEY: &str = "ws_request_h
 
 #[derive(Debug)]
 pub enum ResponseEvent {
-    Created,
+    Created { response_id: Option<String> },
     SafetyBuffering(SafetyBuffering),
     OutputItemDone(ResponseItem),
     OutputItemAdded(ResponseItem),

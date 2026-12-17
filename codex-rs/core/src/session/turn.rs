@@ -4161,8 +4161,10 @@ fn try_run_sampling_request<'a>(
                     // distinction between a provider terminal and a connection loss.
                     reconcile_interruption = allow_interruption_continuation
                         && interruption_tool_identities_known
+                        && !attempt_progress.provider_action_possible
                         && client_session.request_may_have_been_dispatched()
-                        && err.is_response_connection_interrupted();
+                        && err.is_response_connection_interrupted()
+                        && client_session.client_executed_tools_only();
                     stream_failure_source = stream_retry_source.take();
                     break Err(err.into_response_error());
                 }
@@ -4231,9 +4233,22 @@ fn try_run_sampling_request<'a>(
                 }
             }
 
+            // A done item need not be preceded by an added item. Neither a
+            // local checkpoint nor missing final usage settles a remote effect.
+            if let ResponseEvent::OutputItemAdded(item) | ResponseEvent::OutputItemDone(item) = &event
+                && !matches!(item, ResponseItem::Reasoning { .. } | ResponseItem::Message { .. }
+                    | ResponseItem::AgentMessage { .. } | ResponseItem::FunctionCall { .. }
+                    | ResponseItem::CustomToolCall { .. })
+                && !matches!(item, ResponseItem::ToolSearchCall { execution, .. } if execution == "client")
+            {
+                attempt_progress.provider_action_possible = true;
+            }
             match event {
-                ResponseEvent::Created => {}
+                ResponseEvent::Created { response_id } => {
+                    attempt_progress.response_id = response_id;
+                }
                 ResponseEvent::OutputItemDone(mut item) => {
+                    attempt_progress.accepted_output = true;
                     // A call ID alone is not replay evidence: a new provider
                     // response can reuse it, and the recorder remaps collisions.
                     let provider_item_id = item.id().filter(|id| !id.is_empty());
@@ -4252,7 +4267,6 @@ fn try_run_sampling_request<'a>(
                             _ => false,
                         })
                         .map(|id| (id.clone(), item.clone()));
-                    attempt_progress.accepted_output = true;
                     assign_missing_streamed_response_item_id(&mut item, active_item.as_ref());
                     let previously_active_item = active_item.take();
                     let previously_streamed_item = if active_item_is_streaming_to_client {

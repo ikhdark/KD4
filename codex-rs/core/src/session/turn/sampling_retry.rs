@@ -58,6 +58,8 @@ pub(super) struct StreamInterruptionRecovery {
 #[derive(Default)]
 pub(super) struct SamplingAttemptProgress {
     pub(super) accepted_output: bool,
+    pub(super) response_id: Option<String>,
+    pub(super) provider_action_possible: bool,
     pub(super) continued_after_interruption: bool,
     pub(super) retry_source: Option<codex_model_client::client_common::ResponseAttemptIdentity>,
 }
@@ -378,6 +380,19 @@ pub(super) fn run_sampling_request<'a>(
                     return Err(err);
                 }
 
+                // Keep the interrupted attempt attributable, but never infer
+                // non-dispatch from an empty output stream or a client-only catalog.
+                if err.is_response_connection_interrupted()
+                    && !attempt_progress.accepted_output
+                    && !attempt_progress.provider_action_possible
+                    && client_session.request_may_have_been_dispatched()
+                    && client_session.client_executed_tools_only()
+                {
+                    sess.record_diagnostic("client_only_stream_interrupted", serde_json::json!({
+                        "turn_id":turn_context.sub_id, "response_id":attempt_progress.response_id,
+                        "attempt":outer_attempt_ordinal, "usage":"unconfirmed"
+                    })).await;
+                }
                 let retry_result = handle_retryable_response_stream_error(
                     &mut retry_state,
                     max_retries,

@@ -685,7 +685,7 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
                 "properties": {
                     "incarnation": {"type":"string"},
                     "output_reference": {"type":"object", "additionalProperties":true, "description":"Owned log: artifact_id, capture_complete, retained_bytes, missing_bytes, retrieval_availability. Exact field contract: resolve_tool(\"exec_command\").section(\"output_custody\")."},
-                    "success": {"type":["boolean","null"], "description":"Retained terminal outcome; null remains unknown."},
+                    "success": {"type":["boolean","null"], "description":"Terminal command outcome when known; absent or null is unknown. A confirmed search miss can succeed with exit 1. Require exit_code 0 for a passing build."},
                     "session_capabilities": {
                         "type": "object",
                         "description": "Live handle capabilities: stdin, polling, close_stdin, interrupt, cancellation, incarnation, shutdown.",

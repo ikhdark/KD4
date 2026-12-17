@@ -370,8 +370,8 @@ impl ResponseEvent {
                 .map(String::len)
                 .chain(value.faster_model.iter().map(String::len))
                 .fold(0_usize, usize::saturating_add),
-            Self::Created
-            | Self::ServerReasoningIncluded(_)
+            Self::Created { response_id } => response_id.as_ref().map_or(0, String::len),
+            Self::ServerReasoningIncluded(_)
             | Self::ReasoningSummaryPartAdded { .. } => 0,
         }
     }

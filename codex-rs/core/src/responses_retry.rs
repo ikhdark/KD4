@@ -188,6 +188,8 @@ pub(crate) async fn handle_retryable_response_stream_error(
         return Err(CodexErr::TurnAborted);
     }
     let preconnect_failed = client_session.take_preconnect_failure_credit();
+    // Local tool custody cannot establish whether a dispatched generation
+    // ran or was billed. Only the transport/provider can clear that uncertainty.
     let err = response_stream_failure(err, client_session.request_may_have_been_dispatched());
     if matches!(err, CodexErr::ResponseDispatchOutcomeUnknown { .. }) {
         warn!(

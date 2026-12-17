@@ -354,7 +354,8 @@ pub(crate) fn canonical_read_file_arguments(arguments: &str) -> Option<serde_jso
     let args = parse_arguments::<ReadFileArgs>(arguments).ok()?;
     // Mutable revisions must resolve again; workspace replay guards cannot
     // establish Git ref/object identity (nor may they credit current source).
-    if args.path == crate::turn_diff_tracker::TURN_DIFF_LOCATOR || args.revision.is_some() || args.if_file_revision.is_some() || args.encoding.is_some() {
+    if args.path == crate::session::resume_inventory::LOCATOR
+        || args.path == crate::turn_diff_tracker::TURN_DIFF_LOCATOR || args.revision.is_some() || args.if_file_revision.is_some() || args.encoding.is_some() {
         return None;
     }
     let mut identity = json!({
@@ -485,6 +486,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             "required":["tool","arguments"], "additionalProperties":false,
             "description":"Read current, revision-guarded byte pages via read_file, NOT read_tool_output; a change refuses the page. No snapshot was retained."});
         output["properties"]["source_sha256"] = json!({"type": "string", "description": "SHA-256 of the complete original file bytes, including the UTF-16 BOM and bytes outside this page. For decoded UTF-16, canonical_sha256 hashes the distinct retained UTF-8 snapshot. Default attached UTF-8 HTML can still be rendered text: use explicit selectors for the original hash/bytes. A UTF-16 raw hash does not make decoded ranges suitable for codex-range patches."});
+        output["properties"]["workspace_activity"] = json!({"type":"array", "description":"Advisory claims and recent intervening local session revisions. Never write authority."});
         output["properties"]["unchanged"] = json!({"const":true, "description":"The freshly read source representation matches if_source_hash and the requested selection resolved completely. No content, snapshot, recovery handle or acquisition evidence is delivered; complete and file_complete are false. This compares source identity, not prior selection coverage."});
         output["properties"]["selection_status"]["enum"] = json!(["complete", "partial", "failed", "unchanged"]);
         output["properties"]["artifact_id"] = json!({"type": ["string", "null"], "description": "Immutable snapshot identity when retained; omitted or null for ordinary complete inline reads or unavailable storage. An active typed inspect:path obligation retains its acquisition identity even for a complete inline selection."});
@@ -623,7 +625,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
-                ("path".to_string(), JsonSchema::string(Some("File path, relative to the environment cwd or absolute, `skill:<name>` or a catalog `skill:` locator, `skill:catalog` for enabled skill metadata, `context:desktop` for Desktop guidance, `context:workflow-evidence` for diagnostic/evidence-role and metric-attribution guidance, `context:exec-reference` for the Code Mode helper and native-contract index, `context:resume-state` for a read-only durable-operation/process/artifact inventory, or the `context:unsettled-tools/<offset>` recovery_path from a resume notice. Resume inventory supports conjunctive resume_filter selection by parent_cell_id, call_id, artifact_id, numeric session_id or unresolved_only; selected terminal metadata remains visible. It defaults to a bounded /outstanding summary; its full immutable inventory stays in this read's retained artifact. Recover exact JSON pointers or structured pages through read_tool_output, not another inventory call. Counts include omitted history; this grants no live control authority.".to_string()))),
+                ("path".to_string(), JsonSchema::string(Some("File path, relative to the environment cwd or absolute, `skill:<name>` or a catalog `skill:` locator, `skill:catalog` for enabled skill metadata, `context:desktop` for Desktop guidance, `context:imagegen` for the configured raster workflow, `context:workflow-evidence` for diagnostic/evidence-role and metric-attribution guidance, `context:exec-reference` for the Code Mode helper and native-contract index, `context:resume-state` for a read-only durable-operation/process/artifact inventory, or the `context:unsettled-tools/<offset>` recovery_path from a resume notice. Unfiltered full-access recovery includes /work_graph: recent historical endpoint digests, discontinuities, open plan IDs and validation status. Resume inventory supports conjunctive resume_filter selection by parent_cell_id, call_id, artifact_id, numeric session_id or unresolved_only; selected terminal metadata remains visible. It defaults to a bounded /outstanding summary; its full immutable inventory stays in this read's retained artifact. Recover exact JSON pointers or structured pages through read_tool_output, not another inventory call. Counts include omitted history; this grants no live control authority.".to_string()))),
                 ("intent".to_string(), JsonSchema { enum_values: Some(vec!["browse".into(), "exact".into()]), ..JsonSchema::string(Some(MODULE_BROWSE_HELP.into())) }),
                 ("encoding".to_string(), JsonSchema { enum_values: Some(vec!["hex".into(), "base64".into()]), ..JsonSchema::string(Some("Explicit raw-byte output for filesystem bytes-only selectors at any file size. hex returns lowercase data_hex; base64 returns standard padded data_base64. No text decoding or execution. Uses bounded live ranges, not whole-file snapshots; cannot combine with revision or if_source_hash.".into())) }.allow_null()),
                 ("revision".to_string(), JsonSchema::string(Some("Read an exact Git blob at this commit revision instead of the workspace. Path is repository-root-relative (repository selected by environment cwd). Resolves once to immutable commit_oid/blob_oid in git_source; reuse returned commit_oid as revision to pin later selectors, or recover the retained snapshot. All source selectors and the 8 MiB UTF-8 limit apply. Local environments with full disk read access only; no fetching, filters, text conversion or replacement objects. Historical path/URI are distinct from workspace evidence. Omit for current contents.".into())).allow_null()),
@@ -791,7 +793,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     )]);
                 }
                 let contents = invocation.session.read_resume_inventory(
-                    turn.config.codex_home.as_path(), &turn.sub_id, args.resume_filter.as_ref(),
+                    turn, args.resume_filter.as_ref(),
                 ).await.map_err(FunctionCallError::RespondToModel)?;
                 (contents, args.path.clone(), "host-context".to_string(), args.path.clone())
             } else if let Some(offset) = args.path.strip_prefix("context:unsettled-tools/") {
@@ -837,6 +839,18 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     } else {
                         format!("{contents}\n\n{missing}")
                     },
+                    args.path.clone(),
+                    "host-context".to_string(),
+                    args.path.clone(),
+                )
+            } else if args.path == codex_conversation::context::IMAGE_WORKFLOW_LOCATOR {
+                let assets = turn.config.image_workflow_assets().ok_or_else(|| {
+                    FunctionCallError::RespondToModel(
+                        "no bundled image workflow is configured for this turn".to_string(),
+                    )
+                })?;
+                (
+                    codex_conversation::context::image_generation_workflow(&assets),
                     args.path.clone(),
                     "host-context".to_string(),
                     args.path.clone(),
@@ -1029,6 +1043,11 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             })?
             .map_err(|err| FunctionCallError::RespondToModel(err.for_model()))?;
             let canonical = Arc::new(canonical);
+            let workspace_activity = if environment_id == "local" && args.revision.is_none()
+                && turn.file_system_sandbox_policy().has_full_disk_read_access() {
+                super::workspace::read_activity(turn.config.codex_home.as_path(),
+                    std::path::Path::new(&resolved_path), &invocation.session.thread_id.to_string()).await
+            } else { None };
             // Validate/resolve the original selectors before suppressing content:
             // matching bytes must not hide an invalid symbol, missing pointer,
             // mixed failure or budget-limited selection. No retained snapshot or
@@ -1056,6 +1075,9 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     "retained_artifact_complete": false,
                     "results": [],
                 });
+                if let Some(activity) = workspace_activity {
+                    output["workspace_activity"] = activity;
+                }
                 encoding::annotate(&mut output, decoded_source.as_ref());
                 if let Some(source) = &git_source { output["git_source"] = source.clone(); }
                 let projected = codex_code_mode::model_visible_tool_result(
@@ -1191,6 +1213,9 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             output["artifact_id"] = json!(artifact_id);
             output["retained_artifact_complete"] = json!(artifact_id.is_some());
             output["path"] = json!(resolved_path);
+            if let Some(activity) = workspace_activity {
+                output["workspace_activity"] = activity;
+            }
             output["environment_id"] = json!(environment_id);
             output["canonical_uri"] = json!(canonical_uri);
             if let Some(ref route) = module_resolution {
@@ -1414,6 +1439,10 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 })) {
                     complete_obligation_read = ordinary_snapshot && successful
                         && invocation.step_context.environments.primary().is_some_and(|primary| primary.environment_id == environment_id)
+                        // Search hydration is measurable, not an exact whole-file read obligation.
+                        && delivered["results"].as_array().is_some_and(|rows| {
+                            rows.iter().all(|row| row["selector"]["kind"] != "search")
+                        })
                         && delivered["file_complete"] == true
                         && receipt["ranges"] == json!([[0, receipt["contentBytes"]]]);
                     signal["native_read"] = receipt;
@@ -1464,7 +1493,29 @@ pub(super) fn native_read_measurement(packet: &serde_json::Value, scope: &serde_
     if results.len() > 2048 { return None; }
     let mut ranges = Vec::new();
     for result in results {
-        if result["status"] != "ok" || result["complete"] != true
+        if result["status"] != "ok" || result["complete"] != true {
+            return None;
+        }
+        if result["selector"]["kind"] == "search" {
+            // Count the actual delivered source bodies, not match coordinates,
+            // missing context, or aliases of earlier windows in this packet.
+            let parts = result["value"]["hydrated_ranges"].as_array()?;
+            if parts.is_empty() { return None; }
+            for part in parts {
+                if part["shared"] == true { continue; }
+                let start = part["canonical_range"]["start"].as_u64()?;
+                let end = part["canonical_range"]["end"].as_u64()?;
+                let len = part["exact_bytes"].as_u64()?;
+                if ranges.len() >= 2048 || end > bytes || end.checked_sub(start)? != len
+                    || part["text"].as_str()?.len() as u64 != len
+                {
+                    return None;
+                }
+                ranges.push((start, end));
+            }
+            continue;
+        }
+        if ranges.len() >= 2048
             || !(result["text"].is_string() || result["data_base64"].is_string() || result["data_hex"].is_string()) {
             return None;
         }
@@ -1473,6 +1524,7 @@ pub(super) fn native_read_measurement(packet: &serde_json::Value, scope: &serde_
         if start > end || end > bytes { return None; }
         ranges.push((start, end));
     }
+    if ranges.is_empty() { return None; }
     ranges.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::new();
     for (start, end) in ranges {

@@ -4365,8 +4365,23 @@ impl ModelClientSession {
             payload.input = fallback_request.input.clone();
             logical_request_override = Some(fallback_request);
         }
-        let effective_request = logical_request_override.as_ref().unwrap_or(request);
         let last_response = self.get_last_response();
+        // A socket reset loses provider ancestry, not the proven wire prefix.
+        // Prefer the admitted bounded-output representation only if it restores
+        // the entire prior prefix. Never transplant bytes across retirement,
+        // source changes or incompatible projections.
+        if last_response.is_none() && logical_request_override.is_none()
+            && let Some(seed) = self.websocket_session.history_seed.as_ref()
+            && !seed.proves_prefix_of(request)
+            && let Some(build) = build_tool_history_fail_open_request.take()
+        {
+            let fallback = build.await?;
+            if seed.proves_prefix_of(&fallback) {
+                payload.input = fallback.input.clone();
+                logical_request_override = Some(fallback);
+            }
+        }
+        let effective_request = logical_request_override.as_ref().unwrap_or(request);
         let Some(last_response) = last_response else {
             return Ok((
                 ResponsesWsRequest::ResponseCreate(payload),
@@ -6145,6 +6160,26 @@ impl ModelClientSession {
         self.effective_input.as_ref().map(|input| input.as_ref())
     }
 
+    /// Fail closed on any new catalog kind, including tools dynamically
+    /// introduced through search. Inspect wire input, not local registrations.
+    pub fn client_executed_tools_only(&self) -> bool {
+        fn local(tool: &serde_json::Value) -> bool {
+            match tool["type"].as_str() {
+                Some("function" | "custom") => true,
+                Some("tool_search") => tool["execution"] == "client",
+                Some("namespace") => tool["tools"].as_array()
+                    .is_some_and(|members| members.iter().all(local)),
+                _ => false,
+            }
+        }
+        self.effective_input.as_ref().is_some_and(|input| input.iter().all(|item| match item {
+            ResponseItem::AdditionalTools { tools, .. } => tools.iter().all(local),
+            ResponseItem::ToolSearchOutput { tools, execution, .. } =>
+                execution == "client" && tools.iter().all(local),
+            _ => true,
+        }))
+    }
+
     pub fn effective_input_shared(&self) -> Option<Arc<[ResponseItem]>> {
         self.effective_input.as_deref().cloned()
     }
@@ -6342,7 +6377,7 @@ where
                 };
                 let mut event: codex_api::response_event_channel::ChargedResponseEvent<ApiError> = event.into();
                 response_accepted |= event.event().as_ref().is_ok_and(|event| {
-                    event.advances_model_response() || matches!(event, ResponseEvent::Created)
+                    event.advances_model_response() || matches!(event, ResponseEvent::Created { .. })
                 });
                 if let Ok(ResponseEvent::OutputItemAdded(item)) = event.event()
                     && let ResponseItem::FunctionCall { call_id, .. }

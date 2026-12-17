@@ -2035,7 +2035,7 @@ async fn run_websocket_response_stream(
                         telemetry.on_response_event();
                     }
                     let advances = event.advances_model_response();
-                    response_accepted |= advances || matches!(event, ResponseEvent::Created);
+                    response_accepted |= advances || matches!(event, ResponseEvent::Created { .. });
                     let is_completed = matches!(event, ResponseEvent::Completed { .. });
                     let delivery_start = Instant::now();
                     tx_event.send(Ok(event)).await?;

@@ -1,0 +1,29 @@
+//! Output limits, retained evidence, and projections.
+
+pub(super) const LIMITS: &str = r#"- Output defaults to 10000 tokens; first-line // @exec: {"max_output_tokens": 40000} raises it (public cap 40000; configured limits may be lower). Request artifact_only_on_success:true only to receive a retained receipt instead of consuming inline streams. For a settled command's complete, hashed retained log, use `r.output_reference.artifact_id` and `select_output({artifact_id,selectors})` in the same cell for known lines or matches. For readable partial or unhashed logs use native `read_tool_output` without inferring complete capture. For a single command-log line or byte window, `select_output` follows exact continuation pages in the same cell. Use recovered `command_log_text` when present (otherwise use the exact native pages); this is combined log text, not separate stdout. Use `r.recovery.arguments` when present for advertised ranges (a preview or fallback may overlap prior output or omit other gaps); take only what the task needs and never rerun the producer. An oversized cell reports result_retained:true and outcome.recovery. For bulk JSON/metrics, print selected fields; never stringify an entire corpus to count or slice it."#;
+
+pub(super) const RECOVERY: &str = r#"- `await select_output({artifact_id, selectors, source_thread_id?, max_bytes?}, options?)`: select and consume retained output in the same cell. Returns complete native selections directly; routes eligible authenticated snapshot byte remainders through `recover_output`. Missing or mismatched identity stops the operation. Results remain in `initial.results` and `pages[].results`; for ordered line windows from one authenticated artifact, pass `{preserve_line_windows:true, expected_sha256, expected_bytes}` as the second argument with canonical hash and size.
+- `await recover_output(initial, {max_calls?, max_bytes?})`: explicitly finish an already-retained native snapshot byte-selection receipt; returns {initial,pages,selection_complete}. Preserves the earlier acquisition checkpoint; follows only exact budget/page-limit remainders, never producers or arbitrary next actions. Defaults: 64 follow-up reads and 8 MiB of serialized receipts, including the initial receipt. Failures retain `.evidence`; no replay or permission grant."#;
+
+pub(super) fn retained_output() -> serde_json::Value {
+    serde_json::json!({
+        "helpers": ["select_output", "recover_output", "save_selected_text"],
+        "native": {"read_tool_output": ["arguments", "structured", "selection_receipt"]},
+        "boundary": "Use the original retained artifact and intended selectors, not a producer replay. Recover exact resumable pages only; preserve source identity and failures."
+    })
+}
+
+pub(super) fn projections() -> serde_json::Value {
+    serde_json::json!({
+        "helpers": ["extract_result", "emit_file_report", "format_tool_result"],
+        "object": "output_projections",
+        "boundary": "Projections do not replace original receipts or grant coverage. In a cell, Object.keys(output_projections) lists available methods."
+    })
+}
+
+pub(super) fn engineering() -> serde_json::Value {
+    serde_json::json!({
+        "helpers": ["engineering_diff", "schema_fixture", "minimize_diagnostic"],
+        "boundary": "Supply explicit resolved values, a bounded schema, or a bounded probe; these helpers do not infer changes or grant authority."
+    })
+}

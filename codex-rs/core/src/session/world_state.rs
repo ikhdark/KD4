@@ -287,8 +287,7 @@ fn environment_state(
             )
             .into_iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("CARGO_TARGET_DIR"))
-            .map(|(_, value)| value)
-            .filter(|value| !value.is_empty()),
+            .map(|(_, value)| value),
             filesystem: Arc::clone(filesystem),
         }
     } else {

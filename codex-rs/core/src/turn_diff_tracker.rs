@@ -90,6 +90,7 @@ struct OwnedPatchOperation {
 /// Tracks the net text diff for the current turn from committed apply_patch
 /// mutations. Unattributed changes recheck only these tracked paths.
 pub struct TurnDiffTracker {
+    pub(crate) workspace_bridges: Vec<crate::tools::handlers::workspace::Bridge>,
     valid: bool,
     invalidation_reported: bool,
     /// The latest reported invalidation warning, held for the next model request:
@@ -136,6 +137,7 @@ pub struct TurnDiffTracker {
 impl Default for TurnDiffTracker {
     fn default() -> Self {
         Self {
+            workspace_bridges: Vec::new(),
             valid: true,
             invalidation_reported: false,
             pending_model_warning: None,
@@ -254,6 +256,7 @@ impl TurnDiffTracker {
                 self.observed_patch_paths.insert(path.clone());
             }
         }
+        let workspace_bridges = std::mem::take(&mut self.workspace_bridges);
         self.retain_owned_operation(environment_id, delta, call_id, agent_id);
         if !delta.is_empty() {
             self.observed_patch_mutation = true;
@@ -289,6 +292,16 @@ impl TurnDiffTracker {
             // Check against previously observed endpoints before registering
             // this operation, including known absence after add/delete cycles.
             let continuous = self.patch_preimages_match(environment_id, &change);
+            // A proven sibling bridge explains the gap, but never makes those
+            // bytes ours. Exclude the path from the owned diff as before.
+            let bridge = if !continuous && environment_id == "local" {
+                let proof = self.patch_preimage_fingerprints(environment_id, &change);
+                workspace_bridges.iter().find(|(path,pre,post,_)|
+                    path == &change.path && proof.as_array().is_some_and(|a|a.len()==1)
+                    && proof[0]["expected_sha256"].as_str()==Some(pre.as_str())
+                    && proof[0]["observed_sha256"].as_str()==Some(post.as_str()))
+                    .map(|(_,_,_,owners)|owners.clone())
+            } else { None };
             self.native_patch_paths
                 .insert(endpoint.clone(), change.path_uri().to_abs_path().ok());
             if let AppliedPatchFileChange::Update {
@@ -345,7 +358,12 @@ impl TurnDiffTracker {
                     .any(|path| self.unavailable_paths.contains(path))
             {
                 self.unavailable_paths.extend(partners);
-                if !continuous && !already_unavailable {
+                if let Some(owners) = bridge {
+                    self.record_invalidation_cause(serde_json::json!({
+                        "tool":"apply_patch","mutation_class":"workspace_ledger_bridge",
+                        "call_id":call_id,"sessions_newest_first":owners,"path":change.path,
+                    }));
+                } else if !continuous && !already_unavailable {
                     self.unattributed_paths.extend(paths.iter().cloned());
                     self.record_invalidation_cause(serde_json::json!({
                         "tool": "apply_patch", "mutation_class": "patch_preimage_discontinuity",

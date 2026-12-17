@@ -2528,6 +2528,19 @@ impl Config {
         true
     }
 
+    /// Shared by the image extension and the host-owned workflow reader.
+    pub fn image_workflow_assets(&self) -> Option<PathBuf> {
+        (self.include_skill_instructions && self.bundled_skills_enabled()).then(|| {
+            // This is a prompt locator, not the native image save root.
+            let home = if self.isolated_exec_inputs() {
+                PathBuf::from("..").join("home")
+            } else {
+                self.codex_home.to_path_buf()
+            };
+            home.join("skills").join(".system").join("imagegen")
+        })
+    }
+
     /// Returns whether effective requirements allow selecting a concrete profile.
     pub fn is_permission_profile_allowed(
         &self,

@@ -1,0 +1,41 @@
+//! Command dispatch, collection, and the separate wait tool.
+
+pub(super) fn guidance(has_nested_exec_command: bool) -> (&'static str, &'static str) {
+    if has_nested_exec_command {
+        (
+            r#"Nested tools: const r = await tools.exec_command({program:"rg",args:["-n","pattern","src"]}); text(r); console.log aliases text. Use `program`/`args` for a known executable and literal arguments; use `cmd` when shell syntax or shell builtins are needed."#,
+            r#"- If only an authorized compile check and a short answer remain, use this pattern with the actual arguments and all required checks:
+// @exec: {"deliver": true}
+const done = await run_command({program:"cargo", args:["check"]});
+require_checks({compiled: done.exit_code === 0 && done.terminal?.output_drained === true && done.success !== false});
+text("Compilation passed.");
+- exec_command waits for the command, so one await and text(r) normally finish it: r.output is display text and r.exit_code its status. Do not require success === true: the field is optional. An explicit false is not success. Nonzero exits return receipts; the host reports failures even when unprinted. Dispatch or deadline errors can reject. Keep independent reads separate from success gates; require a successful terminal receipt before dependent work. If r.session_id is present, including after process exit while output remains unread, collect it before treating the result as terminal. If admitted, for a single manual observation use `await tools.manage_process({operation:"interact", arguments:{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, chars:""}})`; for a complete collection, prefer `await_command(r)`. To accept parsed output as a successful result, require exit_code === 0 and complete expected records; streams_complete authenticates neither. Use stdout/stderr when streams_complete is true; a display string is not exact data. retained_output, when present, is the whole transcript, not another delta. Readiness, status and grouped waits do not collect output.
+"#,
+        )
+    } else {
+        (
+            "No nested `exec_command` is registered. `console.log` aliases `text`.",
+            "",
+        )
+    }
+}
+
+pub(super) const COLLECTION: &str = r#"- `await await_command(r, {max_wait_ms?, max_bytes?, expected_exit_code?, recover_streams?})`: pass the complete receipt from `exec_command` or `manage_process` (`interact`) as r, not a reconstruction; for a new noninteractive command use `await run_command(args)` to launch once and collect in the same cell under the same limits. If a retained result has `compilation_evidence_reused`, `await_command` returns it unchanged without polling unless an exit code or exact streams were requested. It proves no new execution; use earlier evidence only if it still covers the current compilation inputs. A finished command returns at once. After closing stdin, use the final `.terminal` receipt from collecting that close result, not an earlier live receipt. For a command that ran, collects into {terminal,observations,exit_code,success?,output} (limits: unattended non-TTY closed-input commands automatically continue across silence and 300-second windows for up to 1 hour total; other commands 300 seconds. Explicit max_wait_ms (5000–300000) sets a single total budget. 256 observations by default (maximum 1024), 4 MiB; max_bytes is not a display budget), where output joins observed display text, falling back to a complete retained transcript if empty; use `done.stdout` and `done.stderr` only if `done.streams_complete === true`. `run_command` and `await_command` reject unexpected nonzero exits and collection failures; inspect caught `.evidence` rather than checking a return value after rejection. When the failure itself is the result to read, as with a build or check, use `exec_command` or catch. Collection can also settle a native no-match search or confirmed shutdown; use the terminal outcome to establish task success. For exact streams after owner retirement use retained recovery, not live polling; see `/workflows/processes` in `context:exec-reference`. For a deliberately nonzero exit, pass `expected_exit_code` to collect a matching, drained terminal receipt; the native exit code and failure status are unchanged. A collection limit is not process failure; resume only a live retained handle, never restart completed work."#;
+
+pub(super) const WAIT: &str = r#"- Wait only after `exec` reports a live `Script running with cell ID ...`, for example after `yield_control()` or an input interruption. `exec` buffers output while an awaited continuation runs; a completed cell needs no wait.
+- `wait` buffers output until an explicit yield, input activity, final completion or termination, or 10 minutes without output, nested-call completion or notification completion. An idle handoff leaves the cell running; inspect before waiting again.
+- New user steering, internal completions, or agent messages with `trigger_turn: true` interrupt a held wait without terminating a still-valid cell.
+- A pending explicit yield may precede a finished cell's retained terminal result. Follow the live cell ID until `wait` returns the terminal result and closes it."#;
+
+pub(super) fn processes() -> serde_json::Value {
+    serde_json::json!({
+        "helpers": ["command_scope", "exec_glob", "run_command", "await_command", "finish_stdin",
+            "save_command_streams"],
+        "native": {"exec_command": ["arguments", "piped_input", "separate_streams", "output_custody"],
+            "manage_process": ["stdin_acknowledgement", "pipe_eof", "event_filter", "event_result",
+                "status_only", "status_result", "shutdown", "separate_streams"],
+            "inspect_files": ["list"]},
+        "native_operations": {"manage_process": ["interact", "wait"], "inspect_files": ["list"]},
+        "boundary": "For long noninteractive work await_command retains the same live handle and accumulated observations across wait windows; no custom poll loop. Explicit max_wait_ms is a total, not per poll. Resume the owned handle; readiness, exit observation and compilation reuse are not freshly collected success. Separate streams require complete coverage. To recover both exact UTF-8 streams after a bounded stop, resume the same owner with await_command(error.evidence.terminal, {recover_streams:true}). A retired owner may return exact streams from its command ledger without a fresh execution; durable-history-only receipts and combined logs do not provide separate streams."
+    })
+}

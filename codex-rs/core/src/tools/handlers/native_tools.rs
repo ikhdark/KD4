@@ -44,6 +44,7 @@ const GROUPS: &[Group] = &[
             ("wait", "wait_for_file"),
             ("paths", "canonical_paths"),
             ("checksum", "checksum_file"),
+            ("query_structured", "query_structured"),
             ("line_endings", "line_ending_diagnostics"),
             ("freshness", "check_snapshot_freshness"),
             ("read_history", "read_status"),

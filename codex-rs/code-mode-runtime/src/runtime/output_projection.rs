@@ -149,9 +149,34 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
   const reviewViews = new WeakMap();
   const reviewField = reviewViews.get.bind(reviewViews);
   const markReview = reviewViews.set.bind(reviewViews);
-  registerCommandEvidence.reviewView = (target, name, value) => {
+  // A compact review is presentation only. Guard both the contextual
+  // sections and the non-enumerable change-only evidence across store/load.
+  let hasReviewDisplays = false;
+  const reviewDisplays = new WeakMap();
+  const lookupReview = reviewDisplays.get.bind(reviewDisplays);
+  const keepReview = reviewDisplays.set.bind(reviewDisplays);
+  const reviewDisplay = target => {
+    const entry = lookupReview(target);
+    return entry && same(target, entry.original) ? entry.display : undefined;
+  };
+  // Save only a recipe marker, never a second copy of the review bodies.
+  let compactReview;
+  registerCommandEvidence.installReviewDisplay = render => { compactReview = render; };
+  registerCommandEvidence.reviewView = (target, name, value, compactable) => {
     defineProperty(target, name, {value});
     markReview(target, name);
+    if (compactable && compactReview && attributionRealmIntact() && inert(target, new Set())) {
+      const display = compactReview(target, value);
+      if (!display) return target;
+      const raw = stringify(target);
+      const compact = stringify(display);
+      if (compact.length < raw.length) {
+        const original = parse(raw);
+        defineProperty(original, name, {value:parse(stringify(value))});
+        hasReviewDisplays = true;
+        keepReview(target, {original, display:parse(compact)});
+      }
+    }
     return target;
   };
   // A command helper owns a private data copy of its launch receipt. Let that
@@ -169,6 +194,17 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
     parseExact(source.baseline?.serialized ?? source.serialized);
   const lookup = projections.get.bind(projections);
   const set = projections.set.bind(projections);
+  // The edit-only fallback contains the exact bodies omitted by the
+  // shared review budget. Keep them addressable (and storable) without
+  // silently appending them all to text(file.changed).
+  registerCommandEvidence.boundReviewDisplay = view => {
+    if (!attributionRealmIntact() || !inert(view, new Set())) return;
+    const original = parse(stringify(view));
+    const {remaining, ...summary} = original;
+    if (remaining.length) set(view, {original, projected: {
+      ...summary, remaining_changes: remaining.length, bodies: 'file.changed.remaining',
+    }});
+  };
   const preserveFragmentReceipts = entry => {
     if (entry.fragment && !entry.fragmentReceiptsRestored) {
       // Whole-envelope printing may abbreviate success and source bounds. A
@@ -1460,7 +1496,9 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
         if (review) {
           const hidden = descriptor(item, review).value;
           required = true;
-          records.push({path, review, hidden});
+          const record = {path, review, hidden};
+          if (hasReviewDisplays && reviewDisplay(item)) record.compactReview = true;
+          records.push(record);
           visit(hidden, [...path, review], depth + 1);
         }
         const history = historyOf(item);
@@ -1527,7 +1565,7 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
         if (hasOwn(record, 'review')) {
           if ((record.review === 'readbacks' || record.review === 'changed') &&
               !hasOwn(target, record.review))
-            registerCommandEvidence.reviewView(target, record.review, record.hidden);
+            registerCommandEvidence.reviewView(target, record.review, record.hidden, record.compactReview);
           continue;
         }
         if (hasOwn(record, 'diffHistory')) {
@@ -1763,6 +1801,10 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
       if (isNativeError(item)) return errorProjection(item);
       const command = commandDisplay(item);
       if (command) return command;
+      if (hasReviewDisplays && roots && reviewField(item) === 'changed' && attributionRealmIntact()) {
+        const compact = reviewDisplay(item);
+        if (compact) return compact;
+      }
       const entry = item !== null && typeof item === 'object' ? get(item) : undefined;
       if (!entry) {
         // read_files repeats its receipt's hash beside that receipt for scripts.

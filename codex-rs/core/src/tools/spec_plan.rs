@@ -1171,6 +1171,11 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
             TypedToolClass::ReadSearch,
         );
         planned_tools.add_with_exposure_and_authorization_class(
+            crate::tools::handlers::StructuredQueryHandler,
+            if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+            TypedToolClass::ReadSearch,
+        );
+        planned_tools.add_with_exposure_and_authorization_class(
             ChecksumFileHandler,
             if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
             TypedToolClass::ReadSearch,
@@ -1312,6 +1317,11 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
     if local_ready {
         planned_tools.add_with_authorization_class(
             ApplyPatchHandler,
+            TypedToolClass::StructuredEdit,
+        );
+        planned_tools.add_with_exposure_and_authorization_class(
+            crate::tools::handlers::workspace::WorkspaceHandler,
+            if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
             TypedToolClass::StructuredEdit,
         );
     }

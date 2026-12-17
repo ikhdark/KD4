@@ -455,7 +455,7 @@ fn omit_repeated_powershell_reason(failure: &mut Value) -> bool {
 /// Retry memory exists to surface earlier outcomes for identical input. A
 /// first attempt has none, so its advisory repeats only this call's identity
 /// and fixed policy text. Scripts and harness fingerprints keep the native field.
-fn omit_first_attempt_history(projected: &mut serde_json::Map<String, Value>) -> bool {
+pub fn omit_first_attempt_history(projected: &mut serde_json::Map<String, Value>) -> bool {
     first_attempt_history_is_redundant(projected)
         && projected.shift_remove("operation_history").is_some()
 }
@@ -471,8 +471,17 @@ fn first_attempt_history_is_redundant(object: &serde_json::Map<String, Value>) -
     };
     // Accept only the host's known first-attempt advisory shape. Preserve the
     // entire value if a producer adds, renames or specializes a recovery fact.
-    if history.len() != 11 {
+    // The current journal records the recovery reason and enqueue outcome.
+    // Never hide missing durability, an active recovery or an unfamiliar policy.
+    let Some(policy) = history.get("retry_policy").and_then(Value::as_str) else {
         return false;
+    };
+    match history.len() {
+        11 if policy == "memory_is_not_authorization_or_a_permanent_retry_ban; unchanged_uncertain_attempts_require_owner_recovery_first; changed_state_or_settled_no_effects_transient_failures_allow_reconsideration" => {}
+        13 if history.get("recovery_reason").is_some_and(Value::is_null)
+            && history.get("persistence").and_then(Value::as_str) == Some("queued")
+            && policy == "memory_is_not_authorization_or_a_permanent_retry_ban; unresolved_effects_require_owner_recovery_regardless_of_observed_state; settled_no_effects_transient_failures_allow_reconsideration" => {}
+        _ => return false,
     }
     let (Some(instance), Some(origin)) = (
         history.get("instance"),
@@ -493,9 +502,6 @@ fn first_attempt_history_is_redundant(object: &serde_json::Map<String, Value>) -
         && history.get("unchanged_unsuccessful_attempt_count").and_then(Value::as_u64) == Some(0)
         && history.get("last_unsuccessful_attempt").is_some_and(Value::is_null)
         && history.get("recovery_required").and_then(Value::as_bool) == Some(false)
-        && history.get("retry_policy").and_then(Value::as_str) == Some(
-            "memory_is_not_authorization_or_a_permanent_retry_ban; unchanged_uncertain_attempts_require_owner_recovery_first; changed_state_or_settled_no_effects_transient_failures_allow_reconsideration"
-        )
 }
 
 /// Keep each instrumented root's created executable and prepared shell startup.
@@ -554,11 +560,14 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
     let routine = RoutineSuccess::of(tool, raw);
     let committed_patch = matches!(routine, Some(RoutineSuccess::Patch));
     let complete_read = is_complete_read(tool, raw);
-    let listing = is_listing(tool, raw)
-        .then(|| compact_listing_entries(raw))
-        .flatten();
+    let (listing, cutoffs) = if is_listing(tool, raw) {
+        (compact_listing_entries(raw), compact_listing_cutoffs(raw))
+    } else {
+        (None, None)
+    };
     let mut projected = model_visible_tool_result(tool, raw)
-        .or_else(|| (routine.is_some() || complete_read || listing.is_some()).then(|| raw.clone()))?;
+        .or_else(|| (routine.is_some() || complete_read || listing.is_some() || cutoffs.is_some())
+            .then(|| raw.clone()))?;
     if tool.namespace.is_none() && tool.name == "read_file" {
         compact_selector_bindings(raw, &mut projected);
     }
@@ -581,6 +590,9 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
     {
         compact_failed_action_echoes(raw, object);
         receipts::pipe_origin(raw, object);
+    }
+    if let Some(table) = cutoffs {
+        projected["unexplored"] = table;
     }
     if let Some(table) = listing
         && let Some(object) = projected.as_object_mut()
@@ -738,6 +750,16 @@ fn is_listing(tool: &ToolName, raw: &Value) -> bool {
         && raw["effective_walk_options"].is_object()
         && raw["path"].is_string()
         && raw["entries"].is_array()
+}
+
+/// A depth-limited listing often repeats identical recovery instructions
+/// for every sibling. Retain each path and all differing stop metadata.
+fn compact_listing_cutoffs(raw: &Value) -> Option<Value> {
+    let stops = raw["unexplored"].as_array()?;
+    let mut table = pack_evidence_sequence(stops)?;
+    let shared = take_shared_listing_columns(&mut table, &["path"])?;
+    table["shared"] = shared;
+    (table.to_string().len() < raw["unexplored"].to_string().len()).then_some(table)
 }
 
 fn compact_listing_entries(raw: &Value) -> Option<Value> {

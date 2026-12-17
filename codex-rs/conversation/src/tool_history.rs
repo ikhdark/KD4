@@ -4835,6 +4835,7 @@ fn workspace_call_observes_from_arguments(
                     || path.starts_with("context:unsettled-tools/")
                     || path == crate::RESUME_STATE_LOCATOR
                     || path == crate::context::desktop_instructions::LOCATOR
+                    || path == crate::context::IMAGE_WORKFLOW_LOCATOR
                     || path == crate::MULTI_AGENT_USAGE_HINT_LOCATOR
                     || path == crate::TURN_DIFF_LOCATOR
             });
@@ -4910,6 +4911,7 @@ fn source_dependencies_from_arguments(
             || path.starts_with("context:unsettled-tools/")
             || path == crate::RESUME_STATE_LOCATOR
             || path == crate::context::desktop_instructions::LOCATOR
+            || path == crate::context::IMAGE_WORKFLOW_LOCATOR
             || path == crate::MULTI_AGENT_USAGE_HINT_LOCATOR
             || path == crate::TURN_DIFF_LOCATOR
         {

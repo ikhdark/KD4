@@ -17,6 +17,7 @@ pub mod line_mapping;
 
 #[path = "structured_extraction.rs"]
 pub mod structured;
+pub mod structured_query;
 
 #[path = "retention_pressure.rs"]
 pub mod pressure;
@@ -9915,6 +9916,21 @@ fn select_tool_output_snapshot_indexed(
         } else {
             source_bytes
         };
+        // A lone script byte range has no siblings to starve. Size its first
+        // UTF-8-aligned child against the actual escaped payload budget, leaving
+        // one display fragment for the overflow descriptor and continuation.
+        // Display-sized children can exhaust the drain's page limit long before
+        // filling the script payload (each suffix also costs a subdivision).
+        let fragment_ceiling = if selectors.len() == 1
+            && matches!(selector, ToolOutputSelector::Bytes { .. })
+            && selection_ceiling > RECOVERY_AGGREGATE_TOKEN_CEILING
+            && source_bytes != usize::MAX
+            && source_bytes >= codex_utils_string::approx_bytes_for_tokens(selection_ceiling)
+        {
+            selection_ceiling - RECOVERY_FRAGMENT_TOKEN_CEILING
+        } else {
+            selection_ceiling.min(RECOVERY_FRAGMENT_TOKEN_CEILING)
+        };
         let mut selected =
             if let Some(message) = pointers.and_then(|pointers| pointers.error(selector)) {
                 let mut result = ToolOutputSelectorResult::state(
@@ -9932,7 +9948,7 @@ fn select_tool_output_snapshot_indexed(
                     metadata,
                     snapshot,
                     selector.clone(),
-                    selection_ceiling.min(RECOVERY_FRAGMENT_TOKEN_CEILING),
+                    fragment_ceiling,
                     selection_ceiling,
                     &response.results,
                     Some(&cost),

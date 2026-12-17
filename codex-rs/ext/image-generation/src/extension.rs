@@ -45,7 +45,7 @@ struct ImageGenerationSettings {
 impl ImageGenerationSettings {
     fn from_config(config: &Config, resolve_save_root: &SaveRootResolver) -> Self {
         Self {
-            workflow_assets: Self::workflow_assets(config),
+            workflow_assets: config.image_workflow_assets(),
             save_root: resolve_save_root(config),
             http_client_factory: config.http_client_factory(),
         }
@@ -53,22 +53,9 @@ impl ImageGenerationSettings {
 
     fn matches(&self, config: &Config, resolve_save_root: &SaveRootResolver) -> bool {
         self.http_client_factory == config.http_client_factory()
-            && self.workflow_assets == Self::workflow_assets(config)
+            && self.workflow_assets == config.image_workflow_assets()
             && self.save_root == resolve_save_root(config)
     }
-
-    fn workflow_assets(config: &Config) -> Option<std::path::PathBuf> {
-        (config.include_skill_instructions && config.bundled_skills_enabled()).then(|| {
-            // This is a prompt locator, not the native image save root.
-            let home = if config.isolated_exec_inputs() {
-                std::path::PathBuf::from("..").join("home")
-            } else {
-                config.codex_home.to_path_buf()
-            };
-            home.join("skills").join(".system").join("imagegen")
-        })
-    }
-
 }
 
 struct ImageGenerationExtensionConfig {
@@ -219,23 +206,13 @@ impl ContextContributor for ImageGenerationExtension {
             let Some(config) = ImageGenerationThreadState::snapshot(thread_store) else {
                 return Vec::new();
             };
-            let Some(assets) = &config.settings.workflow_assets else {
+            if config.settings.workflow_assets.is_none() {
                 return Vec::new();
-            };
+            }
             // The CLI route must be discoverable even when the native tool is not exposed.
             vec![PromptFragment::developer_capability(format!(
-                "## Raster image workflow\n\
-                 Use the built-in image tool for raster work, one call per asset or variant. Use vectors or code-native rendering where appropriate, not as substitutes for requested raster assets. \
-                 For image work, consult the bundled `references/prompting.md` and `references/sample-prompts.md` under `{}` on the Codex host (locate a readable copy if remote). \
-                 Label reference roles apart from edit targets, locate or ask for missing targets, preserve exact text and constraints, add only useful framing (not new requirements), and inspect and iterate one change at a time. \
-                 For simple transparency use a contrasting chroma key, `scripts/remove_chroma_key.py` (Pillow), and validate alpha and edges. \
-                 Use `scripts/image_gen.py` only when explicitly requested (CLI/API/model) or with informed consent for fallback: tool unavailable, chroma key failed, or native transparency/complex cutouts needed. \
-                 Attachments do not authorize CLI use; neither do ordinary quality, size, destination, or batch requests. \
-                 For authorized CLI work consult `references/cli.md` and `references/image-api.md` (`references/codex-network.md` for network issues). \
-                 Native transparency requires `gpt-image-1.5 --background transparent --output-format png`; do not switch models silently. \
-                 Use `generate-batch` with one job per generated asset (`n` for variants), or `edit` for edits; it needs a local `OPENAI_API_KEY`, unlike the built-in tool. Never ask for secrets in chat. \
-                 Unless preview-only, copy finals to their destination with versioned names unless overwrite is authorized, keep originals, and verify integration.",
-                assets.display()
+                "Before image work, read and follow the complete raster workflow via `read_file(path=\"{}\")`. Use the built-in image tool by default; CLI only on explicit request or informed fallback consent. Never ask for secrets in chat.",
+                codex_conversation::context::IMAGE_WORKFLOW_LOCATOR
             ))]
         })
     }

@@ -82,6 +82,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("batch_workflows.js"), "\n",
         include_str!("orchestration.js"), "\n",
         include_str!("source_retrieval.js"), "\n",
+        include_str!("prototypes.js"), "\n",
         include_str!("file_workflows.js"), "\n",
         include_str!("context_evidence.js"), "\n",
         include_str!("command_workflows.js"), "\n",

@@ -6807,7 +6807,7 @@ pub fn response_event_records_model_output(event: &ResponseEvent) -> bool {
         | ResponseEvent::ReasoningContentDelta { delta: text, .. }
         | ResponseEvent::ReasoningSummaryDone { text, .. }
         | ResponseEvent::ToolCallInputDelta { delta: text, .. } => !text.is_empty(),
-        ResponseEvent::Created
+        ResponseEvent::Created { .. }
         | ResponseEvent::ServerModel(_)
         | ResponseEvent::ModelVerifications(_)
         | ResponseEvent::TurnModerationMetadata(_)
@@ -6831,7 +6831,7 @@ pub fn response_event_records_actionable_output(event: &ResponseEvent) -> bool {
         | ResponseEvent::ReasoningContentDelta { .. }
         | ResponseEvent::ToolCallInputDelta { .. }
         | ResponseEvent::ReasoningSummaryDone { .. }
-        | ResponseEvent::Created
+        | ResponseEvent::Created { .. }
         | ResponseEvent::ServerModel(_)
         | ResponseEvent::ModelVerifications(_)
         | ResponseEvent::TurnModerationMetadata(_)
@@ -6851,7 +6851,7 @@ pub fn response_event_records_visible_output(event: &ResponseEvent) -> bool {
         ResponseEvent::OutputTextDelta(text)
         | ResponseEvent::ReasoningSummaryDelta { delta: text, .. }
         | ResponseEvent::ReasoningContentDelta { delta: text, .. } => !text.is_empty(),
-        ResponseEvent::Created
+        ResponseEvent::Created { .. }
         | ResponseEvent::ServerModel(_)
         | ResponseEvent::ModelVerifications(_)
         | ResponseEvent::TurnModerationMetadata(_)

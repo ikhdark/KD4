@@ -305,11 +305,22 @@ impl TurnExecutionControl {
         // A local JS cell can inspect many retained windows without a nested
         // call. It breaks a run of consecutive single calls, but its work
         // cannot be classified as progress (or a stall) from counts alone.
-        if calls == 0 && state.direct_code_mode_exec_count != 0 {
-            self.serial_single_action_streak = 0;
-        }
+        let tool_free_exec = calls == 0 && state.direct_code_mode_exec_count != 0;
         let observation_only = !state.saw_mutation && !state.saw_coordination;
         drop(state);
+        if tool_free_exec {
+            self.serial_single_action_streak = 0;
+            self.tool_free_exec_streak = self.tool_free_exec_streak.saturating_add(1);
+            if self.tool_free_exec_streak >= 3 {
+                tracing::info!(
+                    target: "codex_core::repeated_loop",
+                    tool_free_exec_streak = self.tool_free_exec_streak,
+                    "consecutive exec-only generations without nested calls"
+                );
+            }
+        } else {
+            self.tool_free_exec_streak = 0;
+        }
         let progressed = !progress.is_empty()
             || agent_delivery_progress
             || process_progress

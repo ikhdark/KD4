@@ -106,6 +106,8 @@ impl WorldStateSection for EnvironmentsState {
         text.lines()
             .nth(1)
             .is_some_and(|line| line == ENVIRONMENT_REPLACEMENT)
+            && (!text.contains("  <status>available</status>")
+                || text.contains("  <CARGO_TARGET_DIR>") || text.contains("  <CARGO_TARGET_DIR state=\"unset\" />"))
     }
 
     fn snapshot(&self) -> Self::Snapshot {
@@ -151,11 +153,17 @@ impl ContextualUserFragment for EnvironmentsState {
         push_optional_element(&mut rendered, "os", self.snapshot.os.as_deref());
         push_optional_element(&mut rendered, "status", Some(self.snapshot.status.as_str()));
         push_optional_element(&mut rendered, "shell", self.snapshot.shell.as_deref());
-        push_optional_element(
-            &mut rendered,
-            "CARGO_TARGET_DIR",
-            self.snapshot.cargo_target_dir.as_deref(),
-        );
+        if self.snapshot.status == EnvironmentStatus::Available
+            && self.snapshot.cargo_target_dir.is_none()
+        {
+            rendered.push_str("  <CARGO_TARGET_DIR state=\"unset\" />\n");
+        } else {
+            push_optional_element(
+                &mut rendered,
+                "CARGO_TARGET_DIR",
+                self.snapshot.cargo_target_dir.as_deref(),
+            );
+        }
         rendered.push_str("  ");
         rendered.push_str(
             self.snapshot

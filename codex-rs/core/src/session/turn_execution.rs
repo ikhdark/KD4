@@ -2864,6 +2864,8 @@ pub(crate) struct TurnExecutionControl {
     next_assessment_at: u32,
     /// Consecutive continuations that issued exactly one non-mutating observation.
     serial_single_action_streak: u32,
+    /// Consecutive exec-only generations with no nested calls. Diagnostic only.
+    tool_free_exec_streak: u32,
     batching_advice_issued: bool,
     /// Consecutive wait-only continuations that returned no new information.
     unproductive_wait_streak: u32,
@@ -2916,6 +2918,7 @@ impl TurnExecutionControl {
             source_actions_since_progress: 0,
             next_assessment_at: NO_PROGRESS_ASSESSMENT_THRESHOLD,
             serial_single_action_streak: 0,
+            tool_free_exec_streak: 0,
             batching_advice_issued: false,
             unproductive_wait_streak: 0,
             wait_advice_issued: false,
@@ -3036,6 +3039,7 @@ impl TurnExecutionControl {
         self.guard_notice_pending = None;
         self.next_assessment_at = NO_PROGRESS_ASSESSMENT_THRESHOLD;
         self.serial_single_action_streak = 0;
+        self.tool_free_exec_streak = 0;
         self.unproductive_wait_streak = 0;
         if instructions_changed {
             self.batching_advice_issued = false;

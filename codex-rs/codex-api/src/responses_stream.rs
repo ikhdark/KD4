@@ -1330,8 +1330,10 @@ fn process_responses_event(
             }
         }
         "response.created" => {
-            if event.response.is_some() {
-                return Ok(Some(ResponseEvent::Created {}));
+            if let Some(response) = event.response {
+                let response_id = response.id.as_ref().and_then(Value::as_str)
+                    .filter(|id| valid_receipt_identity(id)).map(str::to_owned);
+                return Ok(Some(ResponseEvent::Created { response_id }));
             }
         }
         "response.failed" => {

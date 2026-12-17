@@ -342,6 +342,18 @@ pub(super) async fn handle_runtime_response(
                     preserve_emitted_prefix_offsets |= compacted_escaped;
                     compacted |= compacted_escaped;
                     compacted |= compact_exact_failed_command_streams(entry);
+                    // The launch and every observation can carry the same
+                    // empty retry advisory. Compact only this display copy;
+                    // the canonical directory above retains each exact result.
+                    if matches!(entry["tool_name"].as_str(), Some("exec_command" | "write_stdin"))
+                        && let Some(id) = entry["call_id"].as_str()
+                        && entry.pointer("/outcome/result/operation_history/instance/call_id")
+                            .and_then(serde_json::Value::as_str) == Some(id)
+                        && let Some(result) = entry.pointer_mut("/outcome/result")
+                            .and_then(serde_json::Value::as_object_mut)
+                    {
+                        compacted |= codex_code_mode::omit_first_attempt_history(result);
+                    }
                     // Keep the full record in canonical_text. Failure fitting
                     // reserves the diagnostic before this display copy.
                     if entry["failed"] == true

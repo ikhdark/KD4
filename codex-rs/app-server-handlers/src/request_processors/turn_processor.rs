@@ -2741,7 +2741,7 @@ async fn consume_bug_classification_stream(
             }
         };
         match event {
-            ResponseEvent::Created => {
+            ResponseEvent::Created { .. } => {
                 // Provider acknowledgement proves dispatch, not completion.
                 receipt.dispatched = Some(true);
             }
