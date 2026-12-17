@@ -25,6 +25,7 @@ use super::nested_results::compact_emitted_packet_recovery;
 use super::nested_results::compact_escaped_command_display;
 use super::nested_results::compact_exact_failed_command_streams;
 use super::nested_results::is_complete_structured_read;
+use super::nested_results::is_complete_text_read;
 use super::nested_results::retain_bulk_failed_cell_result;
 use super::response_projection::format_runtime_response;
 use super::response_projection::merge_code_mode_signal;
@@ -254,14 +255,14 @@ pub(super) async fn handle_runtime_response(
             };
             let mut directory = Vec::with_capacity(packet.nested_recovery.len());
             for (ordinal, entry) in packet.nested_recovery {
-                // A retained structured selection already has an exact recovery
+                // A retained text or structured selection already has an exact recovery
                 // recipe. Keep its source identity, not a truncated graph preview.
-                let structured_summary = if script_failed
+                let read_summary = if script_failed
                     && entry["failed"] == false
                     && entry["tool_name"] == "read_file"
                     && let Some(result) = entry.pointer("/outcome/result")
                     && result["retained_artifact_complete"] == true
-                    && is_complete_structured_read(result)
+                    && (is_complete_structured_read(result) || is_complete_text_read(result))
                 {
                     Some(serde_json::json!({
                         "path": result["path"],
@@ -269,6 +270,8 @@ pub(super) async fn handle_runtime_response(
                         "source_sha256": result["source_sha256"],
                         "complete": result["complete"],
                         "file_complete": result["file_complete"],
+                        "canonical_bytes": result["canonical_bytes"],
+                        "total_lines": result["total_lines"],
                     }))
                 } else {
                     None
@@ -292,7 +295,7 @@ pub(super) async fn handle_runtime_response(
                         == entry["outcome"]["artifact_id"]
                     && entry["outcome"]["artifact_id"].is_string()
                 {
-                    if let Some(summary) = structured_summary {
+                    if let Some(summary) = read_summary {
                         entry["outcome"]["summary"] = summary;
                     }
                     if entry["outcome"]["summary"].is_object() {

@@ -522,7 +522,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     })
     .instrument(exec_span)
     .await;
-    if turn_result.as_ref().is_err_and(|error| error.is::<ExecForcedShutdown>()) {
+    if turn_result.as_ref().is_err_and(anyhow::Error::is::<ExecForcedShutdown>) {
         // A forced session exit must not start a second unbounded observer
         // wait. The runtime still owns any native I/O already admitted.
         let _ = trace_stop.send(());
@@ -1057,13 +1057,13 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
                 .to_owned(),
         );
     }
-    if let Some(message) = stream_error.clone() {
-        if let Ok(((), error)) = wait_for!(
+    if let Some(message) = stream_error.clone()
+        && let Ok(((), error)) = wait_for!(
             output.run(move |processor| processor.process_event_stream_error(message)),
             || None
-        ).and_then(std::convert::identity) {
-            output_errors.extend(error);
-        }
+        ).and_then(std::convert::identity)
+    {
+        output_errors.extend(error);
     }
 
     // Canonical stdout does not depend on unsubscribe or persistence cleanup.

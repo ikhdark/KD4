@@ -554,9 +554,7 @@ fn display_bytes<'a>(
         return Cow::Borrowed(snapshot);
     }
     let tail_start = head.saturating_add(omitted);
-    let marker = (omitted != 0)
-        .then(|| omitted_output_marker(omitted).len())
-        .unwrap_or(0);
+    let marker = if omitted != 0 { omitted_output_marker(omitted).len() } else { 0 };
     let seam_offset = |seam: usize| {
         if seam < head {
             seam

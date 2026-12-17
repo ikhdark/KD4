@@ -135,7 +135,7 @@ pub fn create_send_message_tool() -> ToolSpec {
 
     ToolSpec::Function(ResponsesApiTool {
         name: "send_message".to_string(),
-        description: "Queue a message for a child or peer, or the same message for explicit targets, without starting a new turn. Batches return success, partial_success or failed with accepted_targets, failed_targets and per-recipient acknowledgments/failures; partial outcomes remain data, not permission to resend accepted recipients. Sub-agents cannot message ancestors: use agent_task/publish for nonterminal evidence or dependencies when assigned a typed task; otherwise include blockers in the final answer for host delivery. Do not send routine progress or request acknowledgment. The root can use followup_task for in-scope corrections or urgent instructions on an active typed attempt."
+        description: "Queue a message for a child or peer, or the same message for explicit targets, without starting a new turn. Batches return success, partial_success or failed with accepted_targets, failed_targets and per-recipient acknowledgments/failures; partial outcomes remain data, not permission to resend accepted recipients. Sub-agents cannot message ancestors: use agent_task/publish for nonterminal evidence or dependencies when assigned a typed task; otherwise report blockers in the terminal handoff (in the receipt for typed work). Do not send routine progress or request acknowledgment. The root can use followup_task for in-scope corrections or urgent instructions on an active typed attempt."
             .to_string(),
         strict: false,
         defer_loading: None,
@@ -189,7 +189,7 @@ pub fn create_followup_task_tool() -> ToolSpec {
 
     ToolSpec::Function(ResponsesApiTool {
         name: "followup_task".to_string(),
-        description: "Root only: send an authorized in-scope correction or urgent instruction to an existing non-root agent's exact active typed attempt; trigger a turn if idle. If running, deliver promptly at message boundaries while sampling, or after the pending tool call completes. An accepted follow-up can include coverage_id for the parent plan inventory; acceptance does not settle it. Use send_message for information that does not require a new turn. For an eligible correction to a sealed worker assignment, recover agent_task/get and use agent_control/amend, then pass the assignment_id and exact new attempt_id; this preserves the original receipt and write boundaries. Use agent_control/spawn for a new authorized assignment; followup_task cannot open a new assignment."
+        description: "Root only: send an authorized in-scope correction or urgent instruction to an existing non-root agent's exact active typed attempt; trigger a turn if idle. If running, deliver promptly at message boundaries while sampling, or after the pending tool call completes. An accepted follow-up can include coverage_id for the parent plan inventory; acceptance does not settle it. Use send_message for information that does not require a new turn. For the single correction to an initial sealed scoped write after review changes_requested, recover agent_task/get and use agent_control/amend, then pass the assignment_id and exact new attempt_id; this preserves the original receipt and write boundaries. Use agent_control/spawn for a new authorized assignment; followup_task cannot open a new assignment."
             .to_string(),
         strict: false,
         defer_loading: None,
@@ -833,7 +833,7 @@ fn typed_assignment_schema() -> JsonSchema {
     ]), Some(vec!["id".into(), "text".into(), "evidence_policy".into()]), Some(false.into()));
     let paths = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("paths")], None)),
-        ("scopes".into(), nonempty_scopes.clone()),
+        ("scopes".into(), nonempty_scopes),
     ]), Some(vec!["kind".into(), "scopes".into()]), Some(false.into()));
     let operations = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("create"), json!("delete"), json!("move")], None)),
@@ -906,7 +906,7 @@ Fit assignments to actual worker context, reserving reasoning/evidence/reporting
 Every task requires a typed `assignment`. Include the task type, scope, exclusions, detection criteria, user restrictions, evidence, and stop condition in the contract. For a general read-only task, use a nonempty `read_scope` and `write_scope: []`; use criterion-specific evidence policies, including `report_only` for narrative findings. Writable work requires explicit write scopes and owned source-inspection evidence policies. Never infer write authority from natural-language instructions. Assign permitted worker-run builds, benchmarks and verification as additional `report_only` criteria when not covered by native input-bound evidence; ask for raw evidence and exact inputs. Native source acquisition is not semantic acceptance; root owns integration and acceptance.
 Launch authorized independent assignments in the same batch, not a serial spawn loop. Use direct agent_control calls, never Code Mode; retain every success and failure; failed siblings do not justify respawning successes.
 Sequence only real dependencies or shared-resource conflicts. Integrate completions with the next substantive step/final, not an acknowledgment-only model round.
-Workers may message peers but cannot spawn children or message ancestors. Each worker’s final answer and terminal outcome are delivered automatically to the root.
+Workers may message peers but cannot spawn children or message ancestors. The host delivers terminal outcomes to root. Completed reports can include final prose; for other typed outcomes rely on the receipt summary, blockers and next_action.
 Supply `task_name` and a valid typed `assignment`; invalid contracts are rejected before execution. Workers can run commands and manage their own processes under inherited permissions, approval and validation policy. Commands are not OS-confined to assignment scopes. Keep read-only assignments free of writes, including indirect ones; route checks that write to an authorized owner. Writable workers use the scope-checked patch owner, submit native assignment-specific evidence and an exact scoped change declaration; root independently reviews acceptance. The returned assignment_id and attempt_id identify the initial attempt; overlap warnings are advisory, never redundancy or completion proof."#;
 
     if let Some(usage_hint_text) = usage_hint_text {

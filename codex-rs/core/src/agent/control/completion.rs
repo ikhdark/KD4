@@ -113,20 +113,12 @@ impl AgentControl {
                 // Read independent exact attempts concurrently, but consume
                 // them in target order. Dropping the stream cancels only these
                 // read futures and preserves every outcome already published.
-                let reads = result
-                    .pending
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, binding)| {
-                        !completed[*index] && changed.contains(&binding.assignment_id)
-                    })
-                    .map(|(index, binding)| (index, binding.assignment_id, binding.attempt_id))
-                    .collect::<Vec<_>>();
+                let mut reads = result.pending.iter().enumerate();
                 // A finished read behind a slower earlier target is parked in
                 // `arrived` instead of holding one of the read slots, so later
                 // reads keep starting. Parked plus running reads stay bounded,
                 // and results still leave strictly in target order.
-                let mut reads = reads.into_iter().enumerate();
+                let mut started = 0_usize;
                 let mut in_flight = futures::stream::FuturesUnordered::new();
                 let mut arrived = std::collections::BTreeMap::new();
                 let mut next = 0_usize;
@@ -134,9 +126,14 @@ impl AgentControl {
                     while in_flight.len() < ATTEMPT_READS_IN_FLIGHT
                         && in_flight.len() + arrived.len() < ATTEMPT_READS_BUFFERED
                     {
-                        let Some((position, (index, assignment, attempt))) = reads.next() else {
+                        let Some((index, binding)) = reads.find(|(index, binding)| {
+                            !completed[*index] && changed.contains(&binding.assignment_id)
+                        }) else {
                             break;
                         };
+                        let position = started;
+                        started += 1;
+                        let (assignment, attempt) = (binding.assignment_id, binding.attempt_id);
                         let store = &store;
                         in_flight.push(async move {
                             let read = store
@@ -245,7 +242,7 @@ impl AgentControl {
         let mut completed = completed.into_iter();
         result
             .pending
-            .retain(|_| !completed.next().expect("one state per selected binding"));
+            .retain(|_| !completed.next().unwrap_or_else(|| unreachable!("one state per selected binding")));
         Ok(result)
     }
 }

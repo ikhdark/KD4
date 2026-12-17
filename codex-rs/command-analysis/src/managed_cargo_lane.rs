@@ -599,10 +599,11 @@ fn cargo_home(cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
 }
 
 fn config_directories(cwd: &Path, home: Option<&Path>) -> impl Iterator<Item = PathBuf> {
-    let ancestors = cwd.ancestors().collect::<Vec<_>>();
+    let mut ancestors = cwd.ancestors().collect::<Vec<_>>();
+    ancestors.reverse();
     home.map(Path::to_path_buf)
         .into_iter()
-        .chain(ancestors.into_iter().rev().map(|path| path.join(".cargo")))
+        .chain(ancestors.into_iter().map(|path| path.join(".cargo")))
 }
 
 #[derive(Default)]

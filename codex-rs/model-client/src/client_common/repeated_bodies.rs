@@ -947,9 +947,10 @@ fn compact_listing_cutoffs(object: &mut serde_json::Map<String, Value>) -> bool 
         let Some(mut fields) = stop.as_object().cloned() else { return false };
         let Some(path @ Value::String(_)) = fields.remove("path") else { return false };
         if let Some(last) = groups.last_mut()
-            && last["fields"] == Value::Object(fields.clone())
+            && last["fields"].as_object() == Some(&fields)
+            && let Some(paths) = last["paths"].as_array_mut()
         {
-            last["paths"].as_array_mut().unwrap().push(path);
+            paths.push(path);
         } else {
             groups.push(json!({"fields":fields,"paths":[path]}));
         }

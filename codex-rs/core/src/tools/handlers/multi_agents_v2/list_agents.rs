@@ -338,7 +338,7 @@ impl ListAgentsResult {
                 Some(AgentStatus::Stopped { stop_cause, .. }) if include_failures => {
                     ListedAgentStatus::Full(Arc::new(AgentStatus::Stopped {
                         last_agent_message: None,
-                        stop_cause: stop_cause.clone(),
+                        stop_cause: *stop_cause,
                     }))
                 }
                 _ => continue,

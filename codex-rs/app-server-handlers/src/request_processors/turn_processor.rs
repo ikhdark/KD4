@@ -354,11 +354,9 @@ enum TurnStartAdmission {
 }
 
 async fn claim_turn_start_before_connection_updates<F, Fut>(
-    thread_state_manager: &ThreadStateManager,
-    background_tasks: &TaskTracker,
+    (thread_state_manager, background_tasks): (&ThreadStateManager, &TaskTracker),
     task_fingerprint: Option<&str>,
-    thread_id: ThreadId,
-    turn_id: &str,
+    (thread_id, turn_id): (ThreadId, &str),
     client_submission: Option<(&str, &str)>,
     request_identity: Option<&str>,
     pending_direct: Option<&PendingDirectTurnStart>,
@@ -783,6 +781,7 @@ impl TurnRequestProcessor {
                 started: std::sync::Once::new(),
                 wake: tokio::sync::watch::channel(()).0,
                 owner: uuid::Uuid::new_v4().to_string(),
+                route_publication: tokio::sync::Semaphore::new(1),
                 accepted_routes: tokio::sync::Mutex::default(),
             }),
             background_tasks,
@@ -793,8 +792,7 @@ impl TurnRequestProcessor {
         &self,
         request_id: ConnectionRequestId,
         mut params: TurnStartParams,
-        app_server_client_name: Option<String>,
-        app_server_client_version: Option<String>,
+        (app_server_client_name, app_server_client_version): (Option<String>, Option<String>),
         supports_openai_form_elicitation: bool,
         cancellation: Option<CancellationToken>,
         direct_start: DirectTurnStartRegistration,
@@ -843,8 +841,7 @@ impl TurnRequestProcessor {
         &self,
         request_id: ConnectionRequestId,
         mut params: TurnStartParams,
-        client_name: Option<String>,
-        client_version: Option<String>,
+        (client_name, client_version): (Option<String>, Option<String>),
         supports_openai_form_elicitation: bool,
         turn_id: String,
         cancellation: Option<CancellationToken>,
@@ -918,8 +915,9 @@ impl TurnRequestProcessor {
         // Register the route before the raw row can become visible. A caller
         // dropping the SQLite await cannot leave a committed row bound to a
         // different route. Only independently generated opaque IDs reach disk.
-        let mut routes = self.bug_dispatch.accepted_routes.lock().await;
-        let route_id = routes.record(thread_id, route);
+        let publication = self.bug_dispatch.route_publication.acquire().await
+            .map_err(|_| internal_error("classifier route publication closed"))?;
+        let route_id = self.bug_dispatch.accepted_routes.lock().await.record(thread_id, route);
         let created = store
             .create_for_classifier(StateBugCreateParams {
                 raw_text: &params.raw_text,
@@ -931,7 +929,7 @@ impl TurnRequestProcessor {
             }, &self.bug_dispatch.owner, &route_id)
             .await
             .map_err(|_| internal_error("failed to persist bug report"))?;
-        drop(routes);
+        drop(publication);
         self.wake_bug_workers(store);
 
         let response = BugCreateResponse {
@@ -1051,7 +1049,10 @@ impl TurnRequestProcessor {
     }
 
     async fn classify_on_accepted_route(&self, store: &BugStore, claim: BugClaim, route_id: &str) {
-        let route = self.bug_dispatch.accepted_routes.lock().await.get(route_id);
+        let route = {
+            let Ok(_publication) = self.bug_dispatch.route_publication.acquire().await else { return };
+            self.bug_dispatch.accepted_routes.lock().await.get(route_id)
+        };
         classify_bug_claim(store, &self.bug_worker_shutdown, claim, async {
             let route = route.ok_or(BugClassificationFailure::ProviderContextUnavailable)?;
             route.auth_manager.check_auth_load()
@@ -1062,9 +1063,9 @@ impl TurnRequestProcessor {
 
         // Keep the exact route for the existing bounded older-retry policy.
         // Serialize retirement with accepted-route reuse and the raw insert.
-        let mut routes = self.bug_dispatch.accepted_routes.lock().await;
+        let Ok(_publication) = self.bug_dispatch.route_publication.acquire().await else { return };
         match store.has_pending_classifier_route(&self.bug_dispatch.owner, route_id).await {
-            Ok(false) => routes.remove(route_id),
+            Ok(false) => self.bug_dispatch.accepted_routes.lock().await.remove(route_id),
             Ok(true) => {}
             Err(error) => tracing::warn!(%error, "could not retire classifier route"),
         }
@@ -1564,11 +1565,9 @@ impl TurnRequestProcessor {
                     // are rejected without changing shared thread or MCP state, and a failed capability update
                     // releases the claim so the request can be retried.
                     let admission = claim_turn_start_before_connection_updates(
-                        &processor.thread_state_manager,
-                        &processor.background_tasks,
+                        (&processor.thread_state_manager, &processor.background_tasks),
                         task_fingerprint.as_deref(),
-                        thread_id,
-                        &turn_id,
+                        (thread_id, &turn_id),
                         client_user_message_id.as_deref().zip(submission_fingerprint.as_deref()),
                         request_identity.as_deref(),
                         pending_direct.as_deref(),
@@ -2229,6 +2228,7 @@ struct BugDispatch {
     wake: tokio::sync::watch::Sender<()>,
     /// A new process cannot infer the authorization behind another queue.
     owner: String,
+    route_publication: tokio::sync::Semaphore,
     accepted_routes: tokio::sync::Mutex<BugClassifierRoutes>,
 }
 
@@ -2655,18 +2655,19 @@ async fn classify_bug_report(
         context.config.http_client_factory(),
     ).with_expected_managed_auth_epoch(Some(context.managed_auth_epoch));
 
-    let mut prompt = Prompt::default();
-    prompt.input = vec![ResponseItem::Message {
-        id: None,
-        role: "user".to_string(),
-        content: vec![ContentItem::InputText {
-            text: raw_text.to_string(),
-        }],
-        phase: None,
-        internal_chat_message_metadata_passthrough: None,
-    }]
-    .into();
-    prompt.base_instructions = Arc::from(BUG_CLASSIFIER_INSTRUCTIONS);
+    let mut prompt = Prompt {
+        base_instructions: Arc::from(BUG_CLASSIFIER_INSTRUCTIONS),
+        input: vec![ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: raw_text.to_string(),
+            }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        }].into(),
+        ..Default::default()
+    };
     prompt.set_output_schema(Some(bug_classifier_schema()));
 
     let telemetry = SessionTelemetry::new(

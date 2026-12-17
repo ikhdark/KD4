@@ -214,7 +214,7 @@ impl LocalThreadStore {
     pub fn new(config: LocalThreadStoreConfig, state_db: Option<StateDbHandle>) -> Self {
         let compression_worker =
             codex_rollout::spawn_rollout_compression_worker(config.codex_home.clone())
-                .expect("local thread store requires a Tokio runtime");
+                .unwrap_or_else(|| panic!("local thread store requires a Tokio runtime"));
         Self::with_registered_compression(config, state_db, compression_worker)
     }
 
@@ -498,7 +498,7 @@ impl LocalThreadStore {
             .map_err(|error| {
                 // Only a split batch with an admitted prefix can own records
                 // on error. Pre-admission rejection must not poison the session.
-                if !error.get_ref().is_some_and(|cause| cause.is::<codex_rollout::RolloutBatchAdmissionError>()) {
+                if !error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<codex_rollout::RolloutBatchAdmissionError>) {
                     uncertain.store(false, Ordering::Release);
                 }
                 crate::error::thread_store_io_error(error)

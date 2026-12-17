@@ -279,12 +279,12 @@ fn declaration_changes(
     static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?m)^[\t ]*(?:(?:pub(?:\([^)\r\n]*\))?|export|default|declare|async|unsafe|static|abstract|public|private|protected|final|extern|open|override)[\t ]+)*(?:fn|function|class|def|struct|enum|trait|interface|type|impl|const|mod|record|protocol|union)[\t ]+([A-Za-z_][A-Za-z_0-9]*)[^\r\n{;]*"
-    ).expect("valid declaration pattern")
+    ).unwrap_or_else(|error| panic!("valid declaration pattern: {error:?}"))
     });
     static DEFAULT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r#"(?mi)^[\t ]*(?:["']?(default(?:[_-]?(?:path|location|dir|directory|root|file|home|config|destination|output|workspace|target))[A-Za-z0-9_-]*)["']?[\t ]*[:=][\t ]*|.*?\b(default_value)[\t ]*\([\t ]*)["']([^"'\r\n]+)["']"#
-    ).expect("valid default pattern")
+    ).unwrap_or_else(|error| panic!("valid default pattern: {error:?}"))
     });
 
     let declarations = |source: &str| -> BTreeMap<String, Vec<String>> {

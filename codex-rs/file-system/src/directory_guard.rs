@@ -101,9 +101,10 @@ fn ensure_patch_parents(path: &Path, created: &mut CreatedPatchParents) -> io::R
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         match create_pinned_directory(parent, name) {
                             Ok(handle) => {
+                                let index = created.0.len();
                                 created.0.push((current.clone(), handle));
                                 let pinned = open()?;
-                                let original = &created.0.last().expect("newly created").1;
+                                let original = &created.0[index].1;
                                 if crate::file_identity(original)? != crate::file_identity(&pinned)? {
                                     return Err(io::Error::other("created patch parent was replaced"));
                                 }

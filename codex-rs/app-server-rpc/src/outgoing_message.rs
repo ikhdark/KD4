@@ -1738,9 +1738,15 @@ impl OutgoingMessageSender {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.request_publication_stopped.cancel();
             let ids = callbacks.entries.keys().cloned().collect::<Vec<_>>();
-            ids.into_iter().filter_map(|id| {
-                callbacks.retain_published_recipients(&id).then(|| callbacks.remove(&id)).flatten()
-            }).collect::<Vec<_>>()
+            let mut unpublished = Vec::new();
+            for id in &ids {
+                if callbacks.retain_published_recipients(id)
+                    && let Some(entry) = callbacks.remove(id)
+                {
+                    unpublished.push(entry);
+                }
+            }
+            unpublished
         };
         for entry in unpublished {
             let _ = entry.callback.send(Err(internal_error(

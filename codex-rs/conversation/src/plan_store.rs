@@ -1965,11 +1965,20 @@ impl PlanHistoryReplay {
 }
 
 /// Authoritative session-local checklist state.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PlanStore {
     current: Mutex<PlanState>,
     /// Orders durable publication and client notification without taking a workspace writer.
-    publication: Mutex<()>,
+    publication: tokio::sync::Semaphore,
+}
+
+impl Default for PlanStore {
+    fn default() -> Self {
+        Self {
+            current: Mutex::default(),
+            publication: tokio::sync::Semaphore::new(1),
+        }
+    }
 }
 
 /// Holds the existing plan lock across publication so revision validation and
@@ -2029,7 +2038,7 @@ impl<'a> StagedPlanUpdate<'a> {
         self.update.current.plan.iter().filter_map(|step| {
             let id = self.update.lineage.step_id(&step.step);
             (old_statuses.get(&id).copied() != Some(&step.status))
-                .then(|| (id, step.status.clone()))
+                .then_some((id, step.status))
         }).collect()
     }
 
@@ -2082,6 +2091,8 @@ impl<'a> StagedPlanUpdate<'a> {
         self.update
     }
 }
+
+type ScopeReduction = (ScopeReductionReceipt, BTreeMap<String, String>);
 
 impl PlanStore {
     /// Have the owner render the actual original requirements to be retired.
@@ -2141,8 +2152,9 @@ impl PlanStore {
         }
     }
 
-    pub async fn publication_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.publication.lock().await
+    pub async fn publication_guard(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.publication.acquire().await
+            .unwrap_or_else(|_| unreachable!("plan publication never closes"))
     }
 
 
@@ -3047,7 +3059,7 @@ impl PlanStore {
         instructions: &BTreeMap<String, String>,
         references: &BTreeMap<String, PlanInputReference>,
         inputs: Option<&PlanScopeInputs>,
-    ) -> Result<Option<(ScopeReductionReceipt, BTreeMap<String, String>)>, String> {
+    ) -> Result<Option<ScopeReduction>, String> {
         if superseded.is_empty() && instructions.is_empty() && references.is_empty() {
             return Ok(None);
         }

@@ -80,7 +80,7 @@ impl Custody {
     }
 
     fn read_bytes(&self) -> io::Result<Option<Vec<u8>>> {
-        let parent = self.path.parent().expect("private custody directory");
+        let parent = self.path.parent().ok_or_else(invalid)?;
         match fs::symlink_metadata(parent) {
             Ok(metadata) if !metadata.is_dir() || super::is_windows_reparse(&metadata) => return Err(invalid()),
             Ok(_) => {},
@@ -125,7 +125,7 @@ impl Custody {
 
     pub(super) fn publish(&self, record: Record) -> io::Result<()> {
         let bytes = self.encode(record)?;
-        let parent = self.path.parent().expect("private custody directory");
+        let parent = self.path.parent().ok_or_else(invalid)?;
         fs::create_dir_all(parent)?;
         if super::is_windows_reparse(&fs::symlink_metadata(parent)?) {
             return Err(invalid());
@@ -192,17 +192,17 @@ fn publish(source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 
-    let parent = fs::canonicalize(destination.parent().expect("private custody directory"))?;
-    let encode = |path: &Path| {
-        parent
-            .join(path.file_name().expect("private custody file"))
+    let parent = fs::canonicalize(destination.parent().ok_or_else(invalid)?)?;
+    let encode = |path: &Path| -> io::Result<Vec<u16>> {
+        Ok(parent
+            .join(path.file_name().ok_or_else(invalid)?)
             .as_os_str()
             .encode_wide()
             .chain([0])
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>())
     };
-    let source = encode(source);
-    let destination = encode(destination);
+    let source = encode(source)?;
+    let destination = encode(destination)?;
     // SAFETY: Paths are NUL-terminated UTF-16 buffers. Source and destination
     // are private names in the same directory; never replace an earlier receipt.
     if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {

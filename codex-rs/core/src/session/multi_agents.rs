@@ -10,7 +10,7 @@ pub(crate) use codex_conversation::MULTI_AGENT_USAGE_HINT_LOCATOR as USAGE_HINT_
 
 /// Defer assignment mechanics for the built-in root policy. The mode fragment
 /// itself is eager so root can make the delegation decision before reading the guide.
-const DEFERRED_ROOT_USAGE_HINT_TEXT: &str = "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals. Agent tools (`spawn_agent`, `followup_task`, `send_message` and related tools) can delegate work when delegation is authorized; use their advertised namespace and entrypoints. Before spawning, messaging or waiting on agents, read the team guidance with `read_file(path=\"context:multi-agent\")`.";
+const DEFERRED_ROOT_USAGE_HINT_TEXT: &str = "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals. When delegation is authorized, use `agent_control/spawn` for new assignments and `followup_task` for eligible continuations. Use the advertised namespace and entrypoints. Before spawning, messaging or waiting on agents, read the team guidance with `read_file(path=\"context:multi-agent\")`.";
 
 pub(super) fn usage_hint_text<'a>(
     turn_context: &'a TurnContext,

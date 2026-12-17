@@ -103,12 +103,9 @@ fn source(snapshot: &ToolOutputSnapshot, total_lines: usize) -> LineMapSource {
 pub async fn map_lines(
     home: &Path,
     thread: &str,
-    before_id: &str,
-    after_id: &str,
-    before_sha256: &str,
-    after_sha256: &str,
-    start_line: usize,
-    end_line: usize,
+    (before_id, before_sha256): (&str, &str),
+    (after_id, after_sha256): (&str, &str),
+    (start_line, end_line): (usize, usize),
     cancellation: &CancellationToken,
 ) -> Result<LineMap, ReadToolOutputError> {
     if start_line == 0 || end_line < start_line || end_line - start_line >= MAX_REQUEST_LINES {

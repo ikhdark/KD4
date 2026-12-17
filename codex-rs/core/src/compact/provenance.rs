@@ -74,10 +74,6 @@ fn digest(value: &impl Serialize) -> Result<String> {
     Ok(hex::encode(writer.0.finalize()))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Explicit durable source and operation identities"
-)]
 pub(crate) fn install(
     source: &[ResponseItem],
     replacement: &mut Vec<ResponseItem>,

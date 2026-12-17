@@ -125,7 +125,7 @@ struct HostProcessGuard {
 
 impl HostProcessGuard {
     fn owned_mut(&mut self) -> &mut OwnedHostProcess {
-        self.owned.as_mut().expect("code-mode host still owned")
+        self.owned.as_mut().unwrap_or_else(|| unreachable!("code-mode host still owned"))
     }
 
     fn start_cleanup(&mut self) -> Option<impl Future<Output = io::Result<()>>> {

@@ -1736,7 +1736,7 @@ impl ThreadRequestProcessor {
         let _publication_delivery = project_permit.map(|permit| {
             listener_task_context
                 .thread_list_state_permit
-                .into_publication_delivery(permit, thread_id, None)
+                .publication_delivery(permit, thread_id, None)
         });
         listener_task_context
             .outgoing
@@ -2191,6 +2191,9 @@ impl ThreadRequestProcessor {
             .map_err(|err| thread_store_archive_error("unarchive", err))?;
         let (mut thread, _) =
             thread_from_stored_thread(stored_thread, &self.config.cwd);
+        if let Ok(loaded) = self.thread_manager.get_thread(thread_id).await {
+            thread.session_id = loaded.session_configured().session_id.to_string();
+        }
 
         thread.status = resolve_thread_status(
             self.thread_watch_manager
@@ -2355,6 +2358,15 @@ impl ThreadRequestProcessor {
         for thread in threads {
             if let Some(status) = statuses.get(&thread.id) {
                 thread.status = status.clone();
+            }
+            // A legacy worker's stored session can be its own thread ID.
+            // Core recovers the actual session from ancestry when loading it.
+            if is_spawned_subagent(thread)
+                && let Ok(id) = ThreadId::from_string(&thread.id)
+                && let Ok(loaded) = self.thread_manager.get_thread(id).await
+            {
+                thread.session_id = loaded.session_configured().session_id.to_string();
+                apply_live_subagent_model(thread, &loaded.config_snapshot().await);
             }
         }
     }
@@ -2863,11 +2875,11 @@ impl ThreadRequestProcessor {
             .load_persisted_thread_for_read(thread_id, include_turns)
             .await?
         {
-            // Keep persisted metadata, but prefer a loaded child's current settings.
-            if let Some(loaded_thread) = loaded_thread.as_ref()
-                && is_spawned_subagent(&thread)
-            {
-                apply_live_subagent_model(&mut thread, &loaded_thread.config_snapshot().await);
+            if let Some(loaded_thread) = loaded_thread.as_ref() {
+                thread.session_id = loaded_thread.session_configured().session_id.to_string();
+                if is_spawned_subagent(&thread) {
+                    apply_live_subagent_model(&mut thread, &loaded_thread.config_snapshot().await);
+                }
             }
             thread
         } else if let Some(loaded_thread) = loaded_thread.as_ref() {
@@ -2965,7 +2977,7 @@ impl ThreadRequestProcessor {
         &self,
         thread_id: ThreadId,
         include_turns: bool,
-        loaded_thread: &CodexThread,
+        loaded_thread: &Arc<CodexThread>,
         persisted_thread: Option<Thread>,
     ) -> Result<Thread, ThreadReadViewError> {
         let config_snapshot = loaded_thread.config_snapshot().await;
@@ -2999,16 +3011,79 @@ impl ThreadRequestProcessor {
         thread_id: ThreadId,
         thread: &mut Thread,
         include_turns: bool,
-        loaded_thread: &CodexThread,
+        loaded_thread: &Arc<CodexThread>,
     ) -> Result<(), ThreadReadViewError> {
         if include_turns {
+            let listener = self.thread_state_manager.existing_thread_state(thread_id).await;
+            let seed = if let Some(listener) = &listener {
+                let state = listener.lock().await;
+                state.owns_live_history(loaded_thread).then(|| (
+                    state.listener_generation,
+                    state.turn_index_history_generation(),
+                    state.resume_history_preparation_needs().0,
+                ))
+            } else {
+                None
+            };
             let history = loaded_thread
                 .load_history(/*include_archived*/ true)
                 .await
                 .map_err(|err| thread_read_history_load_error(thread_id, err))?;
-            thread.turns = project_thread_read_turns(history.items).await?;
+            if let (Some(listener), Some((generation, history_generation, needs_index))) = (listener, seed) {
+                // Preserve read errors and source integrity checks. Overlay
+                // listener events that are ahead of the ordered rollout writer.
+                let prepared = tokio::task::spawn_blocking(move || {
+                    if needs_index {
+                        ThreadState::prepare_turn_index(&history.items).map(Some)
+                            .map_err(|error| ThreadReadViewError::Internal(error.to_string()))
+                    } else {
+                        codex_rollout::ensure_rollout_source_integrity(&history.items)
+                            .map_err(|error| ThreadReadViewError::Internal(error.to_string()))?;
+                        Ok(None)
+                    }
+                }).await.map_err(|error| ThreadReadViewError::Internal(format!("thread history projection failed: {error}")))??;
+                let changed = || ThreadReadViewError::InvalidRequest(
+                    "thread history changed during read; retry the request".to_string(),
+                );
+                let mut state = listener.lock().await;
+                if !state.owns_live_history(loaded_thread)
+                    || state.listener_generation != generation
+                    || !state.history_seed_is_current(history_generation)
+                {
+                    return Err(changed());
+                }
+                if let Some(index) = prepared {
+                    state.try_seed_prepared_turn_index(Ok(index), history_generation).map_err(|()| changed())?;
+                }
+                thread.turns = state.resume_turns_snapshot(usize::MAX, SortDirection::Asc, TurnItemsView::Full)
+                    .ok_or_else(changed)?.turns;
+            } else {
+                thread.turns = project_thread_read_turns(history.items).await?;
+            }
         }
 
+        Ok(())
+    }
+
+    async fn live_history_state(&self, thread_id: ThreadId) -> Option<(HistoryProjection, u64)> {
+        let state = self.thread_state_manager.existing_thread_state(thread_id).await?;
+        let loaded = self.thread_manager.get_thread(thread_id).await.ok()?;
+        let generation = {
+            let guard = state.lock().await;
+            if !guard.owns_live_history(&loaded) || !guard.has_indexed_history() {
+                return None;
+            }
+            guard.listener_generation
+        };
+        Some((state, generation))
+    }
+
+    fn check_page_listener(state: &ThreadState, generation: Option<u64>) -> Result<(), JSONRPCErrorError> {
+        if let Some(generation) = generation
+            && (state.listener_generation != generation || !state.listener_active() || state.has_pending_rollback())
+        {
+            return Err(invalid_request("thread history changed during pagination; retry the request"));
+        }
         Ok(())
     }
 
@@ -3032,15 +3107,8 @@ impl ThreadRequestProcessor {
             .as_deref()
             .map(parse_thread_turns_cursor)
             .transpose()?;
-        let thread_state = self
-            .thread_state_manager
-            .existing_thread_state(thread_uuid)
-            .await;
-        let indexed_live_in_progress = match thread_state.as_ref() {
-            Some(state) => state.lock().await.in_progress_turn_id().is_some(),
-            None => false,
-        };
-        if !indexed_live_in_progress {
+        let thread_state = self.live_history_state(thread_uuid).await;
+        if thread_state.is_none() {
             match self
                 .thread_store
                 .list_turns(StoreListTurnsParams {
@@ -3147,11 +3215,12 @@ impl ThreadRequestProcessor {
                 }
             }
         }
-        let thread_state = self
+        let (thread_state, listener_generation) = self
             .fallback_history_state(thread_uuid, "thread/turns/list", thread_state)
             .await?;
         let (indexed_page, indexed_live_in_progress, history_generation) = {
             let state = thread_state.lock().await;
+            Self::check_page_listener(&state, listener_generation)?;
             (
                 state.indexed_turns_page(
                     anchor
@@ -3178,6 +3247,7 @@ impl ThreadRequestProcessor {
                 .await
                 .map_err(|error| internal_error(format!("thread history projection failed: {error}")))?;
                 let mut state = thread_state.lock().await;
+                Self::check_page_listener(&state, listener_generation)?;
                 state
                     .try_seed_prepared_turn_index(prepared, history_generation)
                     .map_err(|()| {
@@ -3265,17 +3335,10 @@ impl ThreadRequestProcessor {
             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
         let page_size = thread_page_size(limit);
         let sort_direction = sort_direction.unwrap_or(SortDirection::Asc);
-        let thread_state = self
-            .thread_state_manager
-            .existing_thread_state(thread_id)
-            .await;
-        let indexed_live_in_progress = match thread_state.as_ref() {
-            Some(state) => state.lock().await.in_progress_turn_id().is_some(),
-            None => false,
-        };
-        let stored_page = if indexed_live_in_progress {
+        let thread_state = self.live_history_state(thread_id).await;
+        let stored_page = if thread_state.is_some() {
             Err(ThreadStoreError::Unsupported {
-                operation: "list_items_with_live_turn",
+                operation: "list_items_with_live_history",
             })
         } else {
             self.thread_store
@@ -3303,18 +3366,18 @@ impl ThreadRequestProcessor {
         let page = match stored_page {
             Ok(page) => page,
             Err(ThreadStoreError::Unsupported { .. }) => {
-                // Stores without a durable projection, plus threads with a live
-                // unflushed turn, use the shared rollback-aware index. Seed it
-                // once, then serve every page incrementally.
+                // The listener can be ahead of the store even after a turn
+                // ends. Use its rollback-aware index or seed it once.
                 let anchor = cursor
                     .as_deref()
                     .map(parse_reconstructed_thread_items_cursor)
                     .transpose()?;
-                let thread_state = self
+                let (thread_state, listener_generation) = self
                     .fallback_history_state(thread_id, "thread/items/list", thread_state)
                     .await?;
                 let (indexed_page, history_generation) = {
                     let state = thread_state.lock().await;
+                    Self::check_page_listener(&state, listener_generation)?;
                     (
                         state.indexed_items_page(
                             turn_id.as_deref(),
@@ -3344,6 +3407,7 @@ impl ThreadRequestProcessor {
                         .await
                         .map_err(|error| internal_error(format!("thread history projection failed: {error}")))?;
                         let mut state = thread_state.lock().await;
+                        Self::check_page_listener(&state, listener_generation)?;
                         state
                             .try_seed_prepared_turn_index(prepared, history_generation)
                             .map_err(|()| {
@@ -3453,15 +3517,15 @@ impl ThreadRequestProcessor {
         &self,
         thread_id: ThreadId,
         operation: &'static str,
-        existing: Option<HistoryProjection>,
-    ) -> Result<HistoryProjection, JSONRPCErrorError> {
-        if let Some(existing) = existing {
-            return Ok(existing);
+        existing: Option<(HistoryProjection, u64)>,
+    ) -> Result<(HistoryProjection, Option<u64>), JSONRPCErrorError> {
+        if let Some((state, generation)) = existing {
+            return Ok((state, Some(generation)));
         }
-        Ok(self
-            .versioned_history_projection(thread_id, operation)
+        let state = self.versioned_history_projection(thread_id, operation)
             .await?
-            .unwrap_or_default())
+            .unwrap_or_default();
+        Ok((state, None))
     }
 
     // Only stores that can name immutable history generations may share
@@ -3494,7 +3558,9 @@ impl ThreadRequestProcessor {
                 .iter()
                 .position(|entry| entry.thread_id == thread_id && entry.revision == revision)
             {
-                let entry = cache.remove(position).expect("located cache entry");
+                let Some(entry) = cache.remove(position) else {
+                    unreachable!("located cache entry");
+                };
                 let projection = Arc::clone(&entry.projection);
                 cache.push_back(entry);
                 (projection, None)
@@ -3839,8 +3905,7 @@ impl ThreadRequestProcessor {
         &self,
         request_id: ConnectionRequestId,
         params: ThreadResumeParams,
-        app_server_client_name: Option<String>,
-        app_server_client_version: Option<String>,
+        (app_server_client_name, app_server_client_version): (Option<String>, Option<String>),
         supports_openai_form_elicitation: bool,
         diagnostic_operation: Option<&str>,
         prepared_thread_id: Option<ThreadId>,
@@ -3852,8 +3917,7 @@ impl ThreadRequestProcessor {
                 .thread_resume_attempt(
                     request_id.clone(),
                     params.clone(),
-                    app_server_client_name.clone(),
-                    app_server_client_version.clone(),
+                    (app_server_client_name.clone(), app_server_client_version.clone()),
                     supports_openai_form_elicitation,
                     diagnostic_operation,
                     prepared_thread_id,
@@ -3898,8 +3962,7 @@ impl ThreadRequestProcessor {
         &self,
         request_id: ConnectionRequestId,
         mut params: ThreadResumeParams,
-        app_server_client_name: Option<String>,
-        app_server_client_version: Option<String>,
+        (app_server_client_name, app_server_client_version): (Option<String>, Option<String>),
         supports_openai_form_elicitation: bool,
         diagnostic_operation: Option<&str>,
         prepared_thread_id: Option<ThreadId>,
@@ -4566,13 +4629,10 @@ impl ThreadRequestProcessor {
             )
             .await?;
 
-            let mut thread_summary = self.stored_thread_to_api_thread(
+            let thread_summary = self.stored_thread_to_api_thread(
                 source_thread,
                 /*include_turns*/ false,
             );
-            thread_summary.session_id = existing_thread.session_configured().session_id.to_string();
-            apply_live_subagent_model(&mut thread_summary, &config_snapshot);
-            let instruction_sources = existing_thread.legacy_instruction_sources().await;
 
             let (
                 listener_command_tx,
@@ -4631,8 +4691,6 @@ impl ThreadRequestProcessor {
                     history_generation,
                     listener_generation,
                     dynamic_tool_executor: params.dynamic_tool_executor,
-                    config_snapshot,
-                    instruction_sources,
                     thread_summary,
                     include_turns,
                     initial_turns_page: params.initial_turns_page.clone(),
@@ -5368,7 +5426,7 @@ impl ThreadRequestProcessor {
         // A project-bearing fork publishes both from its source and under its
         // new ID. The delivery handoff must exclude mutations of either thread.
         let _publication_delivery = project_permit.map(|permit| {
-            self.thread_list_state_permit.into_publication_delivery(
+            self.thread_list_state_permit.publication_delivery(
                 permit,
                 thread_id,
                 Some(source_thread_id),
@@ -6302,7 +6360,7 @@ fn is_spawned_subagent(thread: &Thread) -> bool {
         )
 }
 
-fn apply_live_subagent_model(thread: &mut Thread, config_snapshot: &ThreadConfigSnapshot) {
+pub(super) fn apply_live_subagent_model(thread: &mut Thread, config_snapshot: &ThreadConfigSnapshot) {
     if is_spawned_subagent(thread) {
         thread.model = Some(config_snapshot.model.clone());
         thread.reasoning_effort = Some(config_snapshot.reasoning_effort.clone());

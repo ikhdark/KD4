@@ -258,7 +258,7 @@ fn mcp_servers_table_for_write(doc: &mut DocumentMut) -> &mut dyn TableLike {
         table.set_implicit(true);
         *item = TomlItem::Table(table);
     }
-    item.as_table_like_mut().expect("preflighted MCP server table")
+    item.as_table_like_mut().unwrap_or_else(|| unreachable!("preflighted MCP server table"))
 }
 
 fn serialize_mcp_server_table(config: &McpServerConfig) -> TomlTable {

@@ -148,7 +148,7 @@ impl DeferredHistory {
 
     fn append_committed(&mut self, items: &[RolloutItem]) -> io::Result<()> {
         self.spill_seed()?;
-        let spill = self.spill.as_mut().expect("spill_seed publishes the replay log");
+        let spill = self.spill.as_mut().ok_or_else(|| io::Error::other("missing replay log"))?;
         // A write or flush can fail after writing a partial record. Publish the
         // new bound only after the complete batch; retries overwrite that tail.
         spill.committed_end = write_projection_spill(&mut spill.file, spill.committed_end, items)?;
@@ -214,8 +214,10 @@ fn projection_spill_error(error: io::Error) -> ThreadStoreError {
 
 impl LocalThreadProjection {
     fn initialize(&mut self, items: Cow<'_, [RolloutItem]>) -> ThreadStoreResult<()> {
-        let mut replacement = Self::default();
-        replacement.source_partial = codex_rollout::ensure_rollout_source_integrity(&items).is_err();
+        let mut replacement = Self {
+            source_partial: codex_rollout::ensure_rollout_source_integrity(&items).is_err(),
+            ..Default::default()
+        };
         let persisted_items = match items {
             Cow::Owned(mut items) => {
                 items.retain(is_persisted_rollout_item);
@@ -808,9 +810,12 @@ pub(super) async fn initialize_deferred(
         ..Default::default()
     };
     let previous = {
-        let mut source_version = projection.source_version.lock().await;
-        let mut gap_source_version = projection.gap_source_version.lock().await;
-        let mut state = projection.state.lock().await;
+        // Acquire the independent slots before publishing any of the replacement.
+        let (mut source_version, mut gap_source_version, mut state) = tokio::join!(
+            projection.source_version.lock(),
+            projection.gap_source_version.lock(),
+            projection.state.lock(),
+        );
 
         // A new writer seed is not the snapshot authenticated by an earlier read.
         *source_version = None;

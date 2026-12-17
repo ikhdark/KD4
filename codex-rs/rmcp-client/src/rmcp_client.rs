@@ -71,7 +71,7 @@ use crate::executor_process_transport::ExecutorProcessTransport;
 use crate::executor_process_transport::StdioServerProcessHandle;
 use crate::stdio_server_launcher::ExecutorStdioServerLauncher;
 enum ClientState {
-    Connecting { transport: ExecutorProcessTransport },
+    Connecting { transport: Box<ExecutorProcessTransport> },
     Initializing(Arc<AtomicBool>),
     Ready { service: Arc<RunningClientService> },
     Closed,
@@ -809,7 +809,7 @@ impl RmcpClient {
         let stdio_process = transport.process_handle();
 
         Ok(Self {
-            state: Mutex::new(ClientState::Connecting { transport }),
+            state: Mutex::new(ClientState::Connecting { transport: Box::new(transport) }),
             stdio_process,
             elicitation_pause_state: ElicitationPauseRegistry::default(),
         })
@@ -934,7 +934,7 @@ impl RmcpClient {
             ) else {
                 unreachable!("initialization checked the state under the same lock");
             };
-            (transport, InitializationAttempt(active))
+            (*transport, InitializationAttempt(active))
         };
 
         let service =

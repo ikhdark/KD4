@@ -21,7 +21,7 @@ use super::ExecContext;
 use super::delegate::CodeModeDispatchBroker;
 use super::delegate::CodeModeDispatchWorker;
 
-const RUNTIME_REPLACED_EARLIER_IN_STEP: &str = "This cell did not run: an earlier `exec` call in this response reported that the Code Mode runtime was replaced and its stored values were lost. Read that result, then run the cell again.";
+const RUNTIME_REPLACED_EARLIER_IN_STEP: &str = "This cell did not run: an earlier `exec` call in this response reported that the Code Mode runtime was replaced. Follow that result's recovery guidance before retrying this unstarted cell if still needed.";
 
 impl CodeModeService {
     pub(crate) fn new(session_provider: Arc<dyn CodeModeSessionProvider>) -> Self {

@@ -523,17 +523,18 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
             std::task::Poll::Pending => hook.await,
         };
         let mutation_receipt = if entered.load(std::sync::atomic::Ordering::Acquire) {
-            let mut tracker = crate::tools::tool_dispatch_trace::observe_resource_wait(
-                "resource:diff_tracker",
-                tracker.lock(),
-            ).await;
-            let before_revision = tracker.current_mutation_revision();
-            tracker.record_unknown_mutation();
-            let receipt = Some(WorkspaceHookMutationReceipt {
-                before_revision,
-                after_revision: tracker.current_mutation_revision(),
-            });
-            drop(tracker);
+            let receipt = {
+                let mut tracker = crate::tools::tool_dispatch_trace::observe_resource_wait(
+                    "resource:diff_tracker",
+                    tracker.lock(),
+                ).await;
+                let before_revision = tracker.current_mutation_revision();
+                tracker.record_unknown_mutation();
+                Some(WorkspaceHookMutationReceipt {
+                    before_revision,
+                    after_revision: tracker.current_mutation_revision(),
+                })
+            };
             session.invalidate_tool_history_sources(None, None).await;
             receipt
         } else {
@@ -1026,7 +1027,7 @@ async fn acquire_read_cohort(
         selected_cohort = Some(cohort);
         std::future::Future::poll(std::pin::Pin::new(admission), cx)
     })).await;
-    selected_cohort.expect("completed admission must have a selected cohort")
+    selected_cohort.unwrap_or_else(|| unreachable!("completed admission must have a selected cohort"))
 }
 
 struct WorkspaceGlobalHolder {
@@ -1527,8 +1528,7 @@ impl ToolCallRuntime {
         &self,
         response: &ResponseInputItem,
         baseline: Option<WorkspaceEvidenceBaseline>,
-        mutation_advanced: bool,
-        captured_current: bool,
+        (mutation_advanced, captured_current): (bool, bool),
         history_gate: Option<WorkspaceGateGuard>,
         source_dependencies_override: Option<
             std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
@@ -1686,8 +1686,7 @@ impl ToolCallRuntime {
 
     pub(crate) async fn record_code_mode_failure(
         &self,
-        cell_id: &str,
-        call_id: &str,
+        (cell_id, call_id): (&str, &str),
         tool_name: &codex_tools::ToolName,
         payload: Option<&ToolPayload>,
         settlement: Option<&ToolDispatchSettlement>,
@@ -1948,10 +1947,6 @@ impl ToolCallRuntime {
         }
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "hold the revision stable until its captured identity is published; baseline writers never acquire the tracker lock"
-    )]
     pub(crate) fn handle_model_tool_call_with_admission(
         self,
         call: ToolCall,
@@ -2351,8 +2346,7 @@ impl ToolCallRuntime {
                     } else { self.register_workspace_evidence_for_response(
                         &response,
                         workspace_revision_before,
-                        mutation_advanced,
-                        captured_current,
+                        (mutation_advanced, captured_current),
                         history_gate.take(),
                         source_dependencies_override,
                         &evidence_classification,
@@ -2436,8 +2430,7 @@ impl ToolCallRuntime {
                     } else { self.register_workspace_evidence_for_response(
                         &response,
                         workspace_revision_before,
-                        mutation_advanced,
-                        false,
+                        (mutation_advanced, false),
                         history_gate.take(),
                         None,
                         &workspace_call_classification,
@@ -2958,7 +2951,7 @@ impl ToolCallRuntime {
                             || acquire_workspace_gate_for_call(
                                 Arc::clone(&lock),
                                 Arc::clone(&workspace_execution),
-                                first_admission.take().unwrap_or_else(|| WorkspaceAdmissionPlan {
+                                first_admission.take().unwrap_or(WorkspaceAdmissionPlan {
                                     native_additions: None,
                                     native_read_cohort: fallback_admission.native_read_cohort,
                                     bypass_outer_gate: fallback_admission.bypass_outer_gate,
@@ -3041,7 +3034,7 @@ impl ToolCallRuntime {
                         guard.is_globally_exclusive() || guard.holds_native_footprint()
                     })
                 {
-                    let guard = Arc::new(gate_guard.take().expect("exclusive gate missing"));
+                    let guard = Arc::new(gate_guard.take().unwrap_or_else(|| unreachable!("exclusive gate missing")));
                     let _ = slot.set(Arc::clone(&guard));
                     gate_guard = Some(WorkspaceGateGuard::NestedDeadline { _guard: guard });
                 }
@@ -3135,16 +3128,22 @@ impl ToolCallRuntime {
 
                 // Keep the handler future out of every task-local/join wrapper's
                 // inline state; large handler variants otherwise exhaust a worker stack.
-                let dispatch = Box::pin(crate::elicitation::scope_pending_dispatch(pending_dispatch.expect("dispatch reservation missing"), router.dispatch_tool_call_with_terminal_outcome(
-                    Arc::clone(&session),
-                    Arc::clone(&step_context),
-                    invocation_cancellation_token,
-                    tracker,
-                    dispatch_call,
-                    deferred_name,
-                    source,
-                    router_dispatch_state,
-                )))
+                let Some(pending_dispatch) = pending_dispatch else {
+                    unreachable!("dispatch reservation missing");
+                };
+                let dispatch = Box::pin(crate::elicitation::scope_pending_dispatch(
+                    pending_dispatch,
+                    router.dispatch_tool_call_with_terminal_outcome(
+                        Arc::clone(&session),
+                        Arc::clone(&step_context),
+                        invocation_cancellation_token,
+                        tracker,
+                        dispatch_call,
+                        deferred_name,
+                        source,
+                        router_dispatch_state,
+                    ),
+                ))
                 .instrument(dispatch_span.clone());
                 let dispatch =
                     crate::tools::registry::with_prepared_hook_input(hook_notice, dispatch);
@@ -3379,7 +3378,7 @@ impl ToolCallRuntime {
                         } else if !cancelled_before_admission
                             && observational_call
                             && let Some(recovery) = cancellation_recovery.as_mut()
-                            && recovery["live_operations"].as_array().is_none_or(|live| live.is_empty())
+                            && recovery["live_operations"].as_array().is_none_or(Vec::is_empty)
                         {
                             recovery["effects_state"] = "none".into();
                             recovery["retry_safe"] = true.into();

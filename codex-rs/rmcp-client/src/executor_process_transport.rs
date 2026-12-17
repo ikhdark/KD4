@@ -43,7 +43,6 @@ use rmcp::service::TxJsonRpcMessage;
 use rmcp::transport::Transport;
 use serde_json::from_slice;
 use serde_json::to_vec;
-use tokio::sync::Mutex;
 use tokio::sync::Semaphore;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
@@ -274,10 +273,15 @@ impl StderrDiagnostics {
     }
 }
 
+struct FrameWriter {
+    turn: Semaphore,
+    at_boundary: AtomicBool,
+}
+
 /// A client-side rmcp transport backed by an executor-managed process.
 pub(super) struct ExecutorProcessTransport {
     process: StdioServerProcessHandle,
-    stdin_at_frame_boundary: Arc<Mutex<bool>>,
+    stdin_writer: Arc<FrameWriter>,
 
     /// Pushed output/lifecycle stream for the process.
     ///
@@ -320,7 +324,10 @@ impl ExecutorProcessTransport {
         let stderr = Some(StderrDiagnostics::new(Arc::clone(&program_name)));
         Self {
             process: StdioServerProcessHandle::new(Arc::clone(&program_name), process),
-            stdin_at_frame_boundary: Arc::new(Mutex::new(true)),
+            stdin_writer: Arc::new(FrameWriter {
+                turn: Semaphore::new(1),
+                at_boundary: AtomicBool::new(true),
+            }),
             events,
             program_name,
             stdout: LineBuffer::default(),
@@ -353,7 +360,7 @@ impl Transport<RoleClient> for ExecutorProcessTransport {
         item: TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send + 'static {
         let process = Arc::clone(&self.process.inner.process);
-        let frame_boundary = Arc::clone(&self.stdin_at_frame_boundary);
+        let writer = Arc::clone(&self.stdin_writer);
         async move {
             let mut bytes = to_vec(&item).map_err(io::Error::other)?;
             bytes.push(b'\n');
@@ -361,14 +368,13 @@ impl Transport<RoleClient> for ExecutorProcessTransport {
             // The backend admits bounded writes, not JSON-RPC messages.
             // Serialize whole frames and never send another after ambiguous
             // admission or a cancelled partial write.
-            let mut at_boundary = frame_boundary.lock().await;
-            if !*at_boundary {
+            let _turn = writer.turn.acquire().await.map_err(io::Error::other)?;
+            if !writer.at_boundary.swap(false, Ordering::AcqRel) {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "MCP stdin is not at a confirmed frame boundary",
                 ));
             }
-            *at_boundary = false;
             for chunk in bytes.chunks(MAX_STDIN_CHUNK_BYTES) {
                 let response = process.write(chunk.to_vec()).await.map_err(io::Error::other)?;
                 match response.status {
@@ -384,7 +390,7 @@ impl Transport<RoleClient> for ExecutorProcessTransport {
                     }
                 }
             }
-            *at_boundary = true;
+            writer.at_boundary.store(true, Ordering::Release);
             Ok(())
         }
     }

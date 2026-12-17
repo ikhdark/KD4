@@ -217,11 +217,47 @@ struct Entry {
     diagnostics: Vec<String>,
 }
 
-#[derive(Default)]
 struct State {
     loaded: tokio::sync::OnceCell<()>,
-    journal: tokio::sync::Mutex<Vec<QueuedReceipt>>,
+    publication: tokio::sync::Semaphore,
+    journal: Mutex<Vec<QueuedReceipt>>,
     pending: Mutex<Pending>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            loaded: Default::default(),
+            publication: tokio::sync::Semaphore::new(1),
+            journal: Default::default(),
+            pending: Default::default(),
+        }
+    }
+}
+
+// Return unflushed receipts on error or cancellation before the next
+// publication takes custody. No data lock spans a storage operation.
+struct Publication<'a> {
+    state: &'a State,
+    queued: Vec<QueuedReceipt>,
+    _turn: tokio::sync::SemaphorePermit<'a>,
+}
+
+impl State {
+    async fn publication(&self) -> Publication<'_> {
+        let Ok(turn) = self.publication.acquire().await else {
+            unreachable!("journal publication never closes");
+        };
+        let mut journal = self.journal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Publication { state: self, queued: std::mem::take(&mut *journal), _turn: turn }
+    }
+}
+
+impl Drop for Publication<'_> {
+    fn drop(&mut self) {
+        let mut journal = self.state.journal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *journal = std::mem::take(&mut self.queued);
+    }
 }
 
 #[derive(Default)]
@@ -334,9 +370,8 @@ pub(super) const fn managed(_turn: &TurnContext) -> bool {
 /// The live state is shared across turns; durable Begin rows survive process
 /// interruption, and only exact, matching settlement records can retire them.
 pub(crate) async fn restore(session: &Session, turn: &TurnContext) {
-    match restore_result(session, turn).await {
-        Err(error) => tracing::warn!(%error, "could not load managed-patch evidence"),
-        Ok(()) => {}
+    if let Err(error) = restore_result(session, turn).await {
+        tracing::warn!(%error, "could not load managed-patch evidence");
     }
 }
 
@@ -348,7 +383,7 @@ async fn restore_result(session: &Session, turn: &TurnContext) -> io::Result<()>
         let thread = session.live_thread();
         // A transient persist/load error does not initialize the cell or
         // publish partial state. Once read, a malformed row remains blocking.
-        let _journal = state.journal.lock().await;
+        let _journal = state.publication().await;
         thread.persist().await.map_err(io::Error::other)?;
         let history = thread.load_history(false).await.map_err(io::Error::other)?;
         let mut pending = state.pending();
@@ -369,9 +404,9 @@ async fn restore_result(session: &Session, turn: &TurnContext) -> io::Result<()>
         }
         Ok::<(), io::Error>(())
     }).await?;
-    let mut journal = state.journal.lock().await;
-    flush_receipts(session, &state, &mut journal).await?;
-    recover_custody(session, turn, &state, &mut journal).await
+    let mut journal = state.publication().await;
+    flush_receipts(session, &state, &mut journal.queued).await?;
+    recover_custody(session, turn, &state, &mut journal.queued).await
 }
 
 async fn persist(session: &Session, record: &Record) -> io::Result<()> {
@@ -519,7 +554,9 @@ pub(super) async fn prepare(
         // that directory rather than the directory itself.
         let case = inventory::CaseKeys::new(&root);
         for directory in &directories {
-            let to = directory.new.as_deref().expect("proved directory destination");
+            let Some(to) = directory.new.as_deref() else {
+                unreachable!("proved directory destination");
+            };
             let nested = directories.iter().any(|parent| {
                 parent.old != directory.old && relocation_contains(parent, &directory.old, to, &case)
             });
@@ -634,8 +671,8 @@ pub(super) async fn register(
     })).await != Some(true) {
         return Err(io::Error::other("managed patch preimages or absence cannot be authenticated within the readback bound"));
     }
-    let mut journal = state.journal.lock().await;
-    flush_receipts(session, &state, &mut journal).await?;
+    let mut journal = state.publication().await;
+    flush_receipts(session, &state, &mut journal.queued).await?;
     {
         let pending = state.pending();
         if pending.history_error.is_some() || pending.entries.len() >= MAX_PENDING {
@@ -657,8 +694,8 @@ pub(super) async fn register(
             // No mutation has been invoked, including when the write outcome
             // of the Begin row itself was uncertain.
             let no_effect = Record::NoEffect { id, revision: intent.revision };
-            journal.push(QueuedReceipt { record: no_effect, custody: None, custody_synced: true });
-            if let Err(error) = flush_receipts(session, &state, &mut journal).await {
+            journal.queued.push(QueuedReceipt { record: no_effect, custody: None, custody_synced: true });
+            if let Err(error) = flush_receipts(session, &state, &mut journal.queued).await {
                 tracing::warn!(%error, "could not persist no-effect managed-patch settlement");
             }
             return Err(error);
@@ -760,12 +797,12 @@ impl Admission {
             // Checkpoint outside the ledger lock: a temporary failure or a
             // queued receipt for another operation must not strand this result.
             let synced = publish_custody(self.custody.clone(), record.clone()).await;
-            let mut journal = self.state.journal.lock().await;
-            journal.push(QueuedReceipt {
+            let mut journal = self.state.publication().await;
+            journal.queued.push(QueuedReceipt {
                 record, custody: Some(self.custody), custody_synced: synced.is_ok(),
             });
             synced?;
-            flush_receipts(session, &self.state, &mut journal).await?;
+            flush_receipts(session, &self.state, &mut journal.queued).await?;
         }
         if proved && let Some(operation) = self.intent.operation {
             let endpoints = self.intent.endpoints;
@@ -1241,7 +1278,7 @@ fn current(
         }
         // A later verified write can replace an earlier postimage only if
         // its mutation-owner preimage agrees, not merely the path spelling.
-        let root = &entry.intent.operation.as_ref().expect("composed operation carries root").root;
+        let root = &entry.intent.operation.as_ref().unwrap_or_else(|| unreachable!("composed operation carries root")).root;
         let case = case_by_root.entry(root).or_insert_with(|| inventory::CaseKeys::new(root));
         for (path, endpoint) in &entry.intent.endpoints {
             let key = (root, case.path(path));
@@ -1277,17 +1314,14 @@ pub(crate) async fn settle_completion(session: &Session, turn: &TurnContext) -> 
 }
 
 async fn check_completion(session: &Session, turn: &TurnContext, close: bool) -> Option<String> {
-    match restore_result(session, turn).await {
-        Err(error) => {
-            tracing::warn!(%error, "could not load managed-patch evidence");
-            return Some(format!("durable managed-patch evidence could not be recovered: {error}"));
-        }
-        Ok(()) => {}
+    if let Err(error) = restore_result(session, turn).await {
+        tracing::warn!(%error, "could not load managed-patch evidence");
+        return Some(format!("durable managed-patch evidence could not be recovered: {error}"));
     }
     let state = turn.extension_data.get::<TurnLedger>()?;
     let (version, entries, observed, cargo) = {
-        let mut journal = state.0.journal.lock().await;
-        if let Err(error) = flush_receipts(session, &state.0, &mut journal).await {
+        let mut journal = state.0.publication().await;
+        if let Err(error) = flush_receipts(session, &state.0, &mut journal.queued).await {
             tracing::warn!(%error, "could not retry managed-patch evidence persistence");
             return Some("queued managed-patch receipt could not be persisted; retry after storage is available".into());
         }
@@ -1312,7 +1346,7 @@ async fn check_completion(session: &Session, turn: &TurnContext, close: bool) ->
     };
     let restoration = rust_restoration::capture(plans).await;
     let result = bounded(move || current(entries, observed, cargo, restoration)).await;
-    let _journal = state.0.journal.lock().await;
+    let _journal = state.0.publication().await;
     if state.0.pending().version != version {
         return Some("a managed patch changed during completion verification".into());
     }

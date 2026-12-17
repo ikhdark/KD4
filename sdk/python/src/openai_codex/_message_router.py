@@ -495,10 +495,6 @@ class MessageRouter:
         with self.consume_turn(turn_id, register=False) as notifications:
             return notifications.get(timeout=timeout_s)
 
-    def turn_notification_queue(self, turn_id: str) -> _NotificationQueue:
-        with self._lock:
-            return self._turn_notification_queue_locked(turn_id)
-
     def _turn_notification_queue_locked(self, turn_id: str) -> _NotificationQueue:
         if self._failure is not None and turn_id not in self._terminal_turns:
             raise self._failure.exception()

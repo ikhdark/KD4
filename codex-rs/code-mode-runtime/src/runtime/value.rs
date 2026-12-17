@@ -757,7 +757,7 @@ pub(super) fn error_value<'s>(
         if object.create_data_property(scope, key.into(), value) == Some(true) {
             if message.len() <= 4096
                 && envelope.as_object().is_some_and(|fields| fields.len() == 1)
-                && envelope.to_string() == message
+                && serde_json::to_string(&envelope).is_ok_and(|json| json == message)
             {
                 super::output_projection::register_native_failure_message(scope, error, error_message);
             }

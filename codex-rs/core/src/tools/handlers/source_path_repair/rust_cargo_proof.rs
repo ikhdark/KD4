@@ -671,13 +671,11 @@ fn source_modules(
             ControlFlow::Continue(())
         }
     };
-    let Some(tree) = parser.parse_with_options(
+    let tree = parser.parse_with_options(
         &mut |offset, _| &source.as_bytes()[offset..],
         None,
         Some(ParseOptions::new().progress_callback(&mut stop)),
-    ) else {
-        return None;
-    };
+    )?;
     let root = tree.root_node();
     if root.has_error() {
         return None;

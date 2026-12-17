@@ -780,7 +780,7 @@ impl ReviewDiffIndex {
             ReviewDiffSide::Present => (2, b'+'),
         };
         let field = line
-            .split(|byte| byte.is_ascii_whitespace())
+            .split(u8::is_ascii_whitespace)
             .nth(index)
             .and_then(|field| field.strip_prefix(&[marker]))
             .and_then(|field| std::str::from_utf8(field).ok())

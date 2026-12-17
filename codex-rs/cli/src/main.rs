@@ -681,7 +681,9 @@ fn try_parse_multitool_cli(
     cli.config_overrides = config_overrides;
     match &mut cli.subcommand {
         Some(Subcommand::Exec(exec)) => {
-            let (_, exec_matches) = matches.subcommand().expect("parsed exec subcommand");
+            let (_, exec_matches) = matches.subcommand().ok_or_else(|| {
+                MultitoolCli::command().error(clap::error::ErrorKind::MissingSubcommand, "expected exec")
+            })?;
             exec.apply_cli_image_order(exec_matches);
         }
         Some(Subcommand::Debug(DebugCommand {
@@ -690,7 +692,10 @@ fn try_parse_multitool_cli(
             let (_, prompt_matches) = matches
                 .subcommand()
                 .and_then(|(_, debug_matches)| debug_matches.subcommand())
-                .expect("parsed debug prompt-input subcommand");
+                .ok_or_else(|| MultitoolCli::command().error(
+                    clap::error::ErrorKind::MissingSubcommand,
+                    "expected debug prompt-input",
+                ))?;
             SharedCliOptions::merge_image_paths_in_arg_order(
                 prompt_matches,
                 &mut prompt.images,
@@ -1521,7 +1526,7 @@ fn describe_cli(command: &clap::Command) -> serde_json::Value {
                 "index": arg.get_index(),
                 "required": arg.is_required_set(),
                 "value_names": arg.get_value_names().map(|names|
-                    names.iter().map(|name| name.as_str()).collect::<Vec<_>>()),
+                    names.iter().map(clap::builder::Str::as_str).collect::<Vec<_>>()),
                 "arity": arity,
                 "possible_values": possible_values,
                 "repeatable": matches!(arg.get_action(), clap::ArgAction::Append | clap::ArgAction::Count),

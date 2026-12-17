@@ -181,10 +181,6 @@ PROTECTED_TARGET_DIR_NAMES = frozenset(
     }
 )
 PROTECTED_TARGET_DIR_PREFIXES = ("ci-test", "publish-")
-RUST_PROCESS_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?:cargo|cargo-clippy|cargo-nextest|clippy-driver|rustc|rustup)(?:\.exe)?(?![A-Za-z0-9_.-])",
-    re.IGNORECASE,
-)
 RUST_MIN_STACK_BYTES = "8388608"
 LANE_COORDINATION_GRACE_SECONDS = 1.0
 LANE_COORDINATION_RETRY_FLOOR_SECONDS = 0.05
@@ -3225,11 +3221,6 @@ def _source_qualification_gaps(
         if any(document.get(name) for name in ("lib", "bin", "example", "test", "bench")) or package.get("links"):
             gaps.append(f"{path}: custom Cargo targets or native links are not authenticated")
     return gaps
-
-
-
-def source_tree_manifest(root: Path, *, materialize_internal_file_links: bool = False) -> dict[str, object]:
-    return _source_manifest(root, materialize_internal_file_links=materialize_internal_file_links).summary()
 
 
 def _manifest_sha256(entries: Mapping[str, str]) -> str:

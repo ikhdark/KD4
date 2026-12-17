@@ -143,7 +143,7 @@ impl Candidates {
         }
         let matcher = AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostFirst)
-            .build(needles.iter().map(|s| s.as_bytes()))
+            .build(needles.iter().map(regex_syntax::hir::literal::Literal::as_bytes))
             .ok()?;
         Some(Self {
             matcher,

@@ -460,7 +460,7 @@ fn require_resolved_receipt_plan(
         ),
     );
     failure.safe_next_actions = vec![
-        "Continue any unmet work. For a fulfilled original requirement or pin, complete all mapped steps and pass that exact requirement ID in update_plan resolve with the current expected_revision. For an unmapped fulfilled pin, submit the unchanged plan plus resolve. For an inventory ID, use update_plan inventory.dispositions instead of resolve. Resubmit completed only after the unresolved requirements are cleared. If genuinely blocked, keep the outstanding requirements open and submit a truthful blocked receipt.".into(),
+        "Continue any unmet work. For a fulfilled original requirement or pin, complete all mapped steps and pass that exact requirement ID in update_plan resolve with the current expected_revision. Combine resolve with final status changes, or send only resolve and expected_revision for unchanged stored rows, including unmapped fulfilled pins. For an inventory ID, use update_plan inventory.dispositions instead of resolve. Resubmit completed only after the unresolved requirements are cleared. If genuinely blocked, keep the outstanding requirements open and submit a truthful blocked receipt.".into(),
     ];
     if !plan.stale_validation_ids.is_empty() {
         failure.safe_next_actions.insert(
@@ -2144,7 +2144,7 @@ fn submit_agent_receipt_spec() -> ToolSpec {
             (
                 "evidence",
                 JsonSchema::string(Some(
-                    "Optional short explanation when evidence needs interpretation. For each passing criterion without an explicit evidence reference, the harness attaches an unambiguous owned source-inspection or validation call for the required input unless validation_call_ids is explicitly empty. The store still validates freshness and applicability; this does not infer coverage or correctness.".to_string(),
+                    "Optional short explanation when evidence needs interpretation. For passing criteria, automatic citation covers unambiguous owned source inspections on completed or needs_main receipts, and current validation executions on completed receipts only. An empty validation_call_ids disables it. Supply evidence_ref for other required native proof. The store still validates freshness and applicability; this does not infer coverage or correctness.".to_string(),
                 )).allow_null(),
             ),
             (
@@ -2246,7 +2246,7 @@ fn submit_agent_receipt_spec() -> ToolSpec {
 fn set_agent_gate_spec() -> ToolSpec {
     function_spec(
         SET_AGENT_GATE_TOOL,
-        "Submit an evidence-backed gate verdict. Subagents cannot seal gates; root must independently review their receipts. Use waive_agent_gate for permitted soft-gate waivers.",
+        "Submit an evidence-backed gate verdict. Subagents cannot seal gates; root must independently review their receipts. Use agent_control/waive_gate for permitted soft-gate waivers.",
         object_schema(
             [
                 ("assignment_id", assignment_id_schema()),
@@ -2303,8 +2303,8 @@ fn amend_agent_task_spec() -> ToolSpec {
     );
     function_spec(
         AMEND_AGENT_TASK_TOOL,
-        "Create the one allowed correction attempt for a sealed worker assignment \
-         after its review gate requests changes. A typed correction adds to the original \
+        "Create the one allowed correction attempt for an initial sealed scoped write \
+         after its review gate records changes_requested. A typed correction adds to the original \
          contract; it cannot revise an original criterion or its evidence policy. This updates \
          the durable binding but does not notify or start the worker. Use followup_task to request \
          the correction; the worker must recover its current attempt and effective contract before acting.",

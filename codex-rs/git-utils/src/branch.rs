@@ -128,7 +128,9 @@ fn resolve_upstream_if_remote_ahead(
         Err(other) => return Err(other),
     };
 
-    let counts = match run_git_for_stdout_with_control(
+    // Both operands resolved above, so a failed comparison is a Git failure
+    // and not evidence that the upstream is absent or not ahead.
+    let counts = run_git_for_stdout_with_control(
         repo_root,
         vec![
             OsString::from("rev-list"),
@@ -138,12 +140,7 @@ fn resolve_upstream_if_remote_ahead(
         ],
         /*env*/ None,
         control,
-    ) {
-        Ok(counts) => counts,
-        // Both operands resolved above, so a failed comparison is a Git failure
-        // and not evidence that the upstream is absent or not ahead.
-        Err(other) => return Err(other),
-    };
+    )?;
 
     let mut parts = counts.split_whitespace();
     let _left: i64 = parts.next().unwrap_or("0").parse().unwrap_or(0);

@@ -125,10 +125,10 @@ impl TokenUsageTurnOwner {
 
 pub(super) fn snapshot_from_history(
     rollout_items: &[RolloutItem],
-    active_turn: Option<&Turn>,
+    response_turns: &[Turn],
 ) -> Option<TokenUsageReplaySnapshot> {
     let mut replay = TokenUsageReplay::default();
-    let mut turns = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_observer(
+    let _ = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_observer(
         rollout_items.iter().filter(|item| is_persisted_rollout_item(item)),
         codex_app_server_protocol_types::TurnItemsView::NotLoaded,
         |builder, item, applied| {
@@ -139,23 +139,8 @@ pub(super) fn snapshot_from_history(
             }
         },
     );
-    if let Some(active) = active_turn {
-        turns.retain(|turn| turn.id != active.id);
-        // Only id/order are observable to token attribution.
-        turns.push(Turn {
-            id: active.id.clone(),
-            items: Vec::new(),
-            items_view: codex_app_server_protocol_types::TurnItemsView::NotLoaded,
-            error: None,
-            status: active.status.clone(),
-            started_at: None,
-            completed_at: None,
-            duration_ms: None,
-            timing: None,
-            surfaced_result: None,
-        });
-    }
-    replay.into_snapshot(&turns)
+    // Resolve against the actual resume view, including its live overlay.
+    replay.into_snapshot(response_turns)
 }
 
 pub(super) fn build_turns_with_token_usage_replay(

@@ -454,7 +454,7 @@ pub(crate) async fn handle_output_item_done(
                 .native_workspace_analysis_cwd(&call.payload);
             let analysis_cwd = native_analysis_cwd.as_ref().map_or_else(
                 || ctx.turn_context.config.cwd.to_path_buf(),
-                |cwd| cwd.to_path_buf(),
+                codex_utils_absolute_path::AbsolutePathBuf::to_path_buf,
             );
             let (admission, read_only) =
                 crate::tool_history::classify_workspace_tool_call_at_admission(

@@ -667,7 +667,7 @@ impl ContextManager {
             self.tool_call_classes = Arc::new(StdMutex::new(index));
         }
         let index_slot = Arc::get_mut(&mut self.tool_call_classes)
-            .expect("classification index was detached before the append")
+            .unwrap_or_else(|| unreachable!("classification index was detached before the append"))
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Do not publish a partial index if the input iterator unwinds before
@@ -2906,7 +2906,7 @@ fn estimate_original_image_bytes(
 
 pub fn estimate_image_bytes(image_url: &str, detail: Option<ImageDetail>) -> i64 {
     ContextManager::estimate_image_bytes_with_checkpoint(image_url, detail, &|| Ok(()))
-        .expect("the image checkpoint cannot fail")
+        .unwrap_or_else(|error| panic!("the image checkpoint cannot fail: {error:?}"))
 }
 
 impl ContextManager {

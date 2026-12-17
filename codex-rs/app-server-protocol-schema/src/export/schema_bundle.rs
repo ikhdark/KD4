@@ -313,12 +313,11 @@ fn insert_definition(
         let normalize = |value: &Value| {
             let mut value = value.clone();
             remove_schema_titles(&mut value);
-            if let Some(map) = value.as_object_mut() {
-                if map.get("$schema").and_then(Value::as_str)
+            if let Some(map) = value.as_object_mut()
+                && map.get("$schema").and_then(Value::as_str)
                     == Some("http://json-schema.org/draft-07/schema#")
-                {
-                    map.remove("$schema");
-                }
+            {
+                map.remove("$schema");
             }
             value
         };

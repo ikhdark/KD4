@@ -245,10 +245,12 @@ pub(crate) async fn worker_startup_preflight(
     crate::client::validate_request_effort_for_model(&info, effort.as_ref())
         .map_err(FunctionCallError::RespondToModel)?;
     let cwd = codex_utils_path_uri::PathUri::from_abs_path(&config.cwd);
-    let mut sandbox = codex_file_system::FileSystemSandboxContext::default();
-    sandbox.permissions = config.permissions.permission_profile().clone().into();
-    sandbox.workspace_roots = config.workspace_roots.iter()
-        .map(codex_utils_path_uri::PathUri::from_abs_path).collect();
+    let sandbox = codex_file_system::FileSystemSandboxContext {
+        permissions: config.permissions.permission_profile().clone().into(),
+        workspace_roots: config.workspace_roots.iter()
+            .map(codex_utils_path_uri::PathUri::from_abs_path).collect(),
+        ..Default::default()
+    };
     // Report the tier the worker would send now, without pinning inherited workers.
     let selected_tier = crate::session::get_service_tier(
         config

@@ -574,7 +574,7 @@ impl MessageProcessor {
         );
         turn_processor.resume_durable_bug_dispatch();
         let thread_queue_processor = ThreadQueueRequestProcessor::new(
-            state_db.clone(),
+            state_db,
             &thread_processor,
             turn_processor.clone(),
         );
@@ -598,7 +598,7 @@ impl MessageProcessor {
         }
         let config_processor = ConfigRequestProcessor::new(
             outgoing.clone(),
-            config_manager.clone(),
+            config_manager,
             thread_manager.clone(),
             analytics_events_client,
         );
@@ -869,7 +869,7 @@ impl MessageProcessor {
                 };
                 finish_raw_request_admission(
                     observation,
-                    result.as_ref().map(|()| ()),
+                    result.as_ref().copied(),
                     unimplemented_method,
                 );
                 if let Err(error) = result {
@@ -1728,8 +1728,7 @@ impl MessageProcessor {
                         Box::pin(self.thread_processor.thread_resume(
                             request_id.clone(),
                             params,
-                            app_server_client_name.clone(),
-                            client_version.clone(),
+                            (app_server_client_name.clone(), client_version.clone()),
                             /*supports_openai_form_elicitation*/
                             supports_openai_form_elicitation,
                             mobile_observation_id.as_deref(),
@@ -2034,8 +2033,7 @@ impl MessageProcessor {
                             .turn_start(
                                 request_id.clone(),
                                 params,
-                                app_server_client_name.clone(),
-                                client_version.clone(),
+                                (app_server_client_name.clone(), client_version.clone()),
                                 /*supports_openai_form_elicitation*/
                                 supports_openai_form_elicitation,
                                 turn_start_cancellation,

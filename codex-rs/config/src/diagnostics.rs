@@ -567,7 +567,7 @@ fn span_for_config_error(
         return native_span;
     };
     let node = node_for_path(doc.as_item(), path);
-    if matches!(path.iter().last(), Some(SerdeSegment::Map { key }) if key == "features") {
+    if matches!(path.iter().next_back(), Some(SerdeSegment::Map { key }) if key == "features") {
         if let Some(span) = node.as_ref().and_then(|node| {
             let feature = named_feature_for_error(message)?;
             map_child(node, feature)?.span()

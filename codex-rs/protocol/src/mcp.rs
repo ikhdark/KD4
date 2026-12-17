@@ -187,7 +187,7 @@ impl JsonSchema for EmbeddedToolSchema {
                 { "type": "boolean" }
             ]
         }))
-        .expect("embedded MCP tool schema shape must be a valid schema")
+        .unwrap_or_else(|error| panic!("embedded MCP tool schema shape must be a valid schema: {error:?}"))
     }
 }
 
@@ -556,7 +556,7 @@ fn identifier_validator(format: &str) -> jsonschema::Validator {
         .with_draft(jsonschema::Draft::Draft7)
         .should_validate_formats(true)
         .build(&serde_json::json!({ "type": "string", "format": format }))
-        .expect("MCP resource identifier format must be valid")
+        .unwrap_or_else(|error| panic!("MCP resource identifier format must be valid: {error:?}"))
 }
 
 fn validate_identifier(

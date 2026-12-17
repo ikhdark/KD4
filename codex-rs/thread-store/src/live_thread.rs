@@ -263,7 +263,7 @@ impl LiveThreadInitGuard {
     pub fn thread(&self) -> &LiveThread {
         self.live_thread
             .as_ref()
-            .expect("initialization guard no longer owns a live thread")
+            .unwrap_or_else(|| unreachable!("initialization guard no longer owns a live thread"))
     }
 
     pub fn commit(&mut self) {

@@ -75,7 +75,10 @@ impl ConnectionSessionState {
             .is_some_and(|session| session.supports_openai_form_elicitation)
     }
 
-    pub fn initialize(&self, session: InitializedConnectionSessionState) -> Result<(), ()> {
-        self.initialized.set(session).map_err(|_| ())
+    pub fn initialize(
+        &self,
+        session: InitializedConnectionSessionState,
+    ) -> Result<(), InitializedConnectionSessionState> {
+        self.initialized.set(session)
     }
 }

@@ -106,7 +106,9 @@ impl LocalPathUpdateWorker {
                 let mut all_pending = PENDING_UPDATES
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let queue = all_pending.get_mut(&self.path).expect("registered update worker");
+                let Some(queue) = all_pending.get_mut(&self.path) else {
+                    unreachable!("registered update worker");
+                };
                 let Some(first) = queue.pop_front() else {
                     all_pending.remove(&self.path);
                     self.registered = false;
@@ -127,7 +129,7 @@ impl LocalPathUpdateWorker {
                 batch
             };
             let (mutations, completions): (Vec<_>, Vec<_>) = batch.into_iter()
-                .map(|update| (update.mutation.expect("mutation batch"), update.completion))
+                .map(|update| (update.mutation.unwrap_or_else(|| unreachable!("mutation batch")), update.completion))
                 .unzip();
             match apply_local_path_mutations(&self.path, mutations) {
                 Ok(results) => {

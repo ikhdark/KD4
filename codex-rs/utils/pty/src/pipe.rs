@@ -481,10 +481,8 @@ fn finish_pipe_process_setup(
                 log::warn!("failed to observe pipe exit; retaining child and admission: {error}");
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    let status = child.try_wait();
-                    match status {
-                        Ok(Some(status)) => break status,
-                        _ => {}
+                    if let Ok(Some(status)) = child.try_wait() {
+                        break status;
                     }
                 }
             }

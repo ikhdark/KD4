@@ -584,7 +584,7 @@ pub(super) fn build_task_input_checkpoint_with_details(
     let (mut history, retained_images, omitted_images, _, omitted_text, overflow_omissions) =
         build_bounded_input_history(task_items, true, has_source_observations);
     let total_omitted_images =
-        inherited_image_omission_count(&task_items).saturating_add(omitted_images);
+        inherited_image_omission_count(task_items).saturating_add(omitted_images);
     if total_omitted_images > 0 {
         history.push(compaction_context_message(
             compaction_image_omission_marker(total_omitted_images),
@@ -850,7 +850,7 @@ fn agent_message_text_tokens(item: &ResponseItem) -> usize {
 
 enum OmissionReceiptCandidate<'a> {
     Inherited(&'a ResponseItem),
-    New(CompactionTextOmissionReceiptV1, String),
+    New(Box<CompactionTextOmissionReceiptV1>, String),
 }
 
 fn bound_omission_receipt_tokens(text: &str) -> usize {
@@ -884,11 +884,11 @@ fn retain_omission_receipts(
         })
         .chain(new_receipts.into_iter().map(|(index, receipt)| {
             let text = serde_json::to_string(&receipt)
-                .expect("compaction omission receipt must serialize");
+                .unwrap_or_else(|error| panic!("compaction omission receipt must serialize: {error:?}"));
             (
                 index,
                 bound_omission_receipt_tokens(&text),
-                OmissionReceiptCandidate::New(receipt, text),
+                OmissionReceiptCandidate::New(Box::new(receipt), text),
             )
         }))
         .collect::<Vec<_>>();
@@ -930,7 +930,7 @@ fn retain_omission_receipts(
                             unreachable!("bookkeeping must contain only input text");
                         };
                         serde_json::from_str::<serde_json::Value>(text)
-                            .expect("recognized compaction bookkeeping must be valid JSON")
+                            .unwrap_or_else(|error| panic!("recognized compaction bookkeeping must be valid JSON: {error:?}"))
                     }));
                 }
                 OmissionReceiptCandidate::Inherited(_) => {
@@ -941,7 +941,7 @@ fn retain_omission_receipts(
                     // them directly into the recovery archive, without reparsing.
                     overflow.push(
                         serde_json::to_value(receipt)
-                            .expect("compaction omission receipt must serialize"),
+                            .unwrap_or_else(|error| panic!("compaction omission receipt must serialize: {error:?}")),
                     );
                 }
             }
@@ -1198,7 +1198,9 @@ fn append_bounded_user_messages(
         let mut content = Vec::new();
         while let Some(&part) = message.content.get(part_index) {
             if groups.peek().is_some_and(|group| group.parts.start == part_index) {
-                let image = groups.next().expect("peeked image group");
+                let Some(image) = groups.next() else {
+                    unreachable!("peeked image group");
+                };
                 if image.retained {
                     content.extend(message.content[image.parts.clone()].iter().map(|&part| part.clone()));
                 }

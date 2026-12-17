@@ -40,7 +40,7 @@ pub(crate) struct UnclaimedSpawn {
 
 impl UnclaimedSpawn {
     pub(crate) fn into_parts(mut self) -> (Child, ObservedProcess, ManagedRootProcess) {
-        self.owned.take().expect("unclaimed spawn still owned")
+        self.owned.take().unwrap_or_else(|| unreachable!("unclaimed spawn still owned"))
     }
 }
 

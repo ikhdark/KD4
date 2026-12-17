@@ -156,8 +156,9 @@ impl TurnTimingState {
     }
 
     pub fn record_transport_interval(&self, identity: (&str, &str), phase: &str,
-        interval: (std::time::Instant, std::time::Instant), wire_bytes: Option<u64>, provenance: &str,
-        connection_id: Option<u64>, connection_scoped: bool, outcome: &str) {
+        interval: (std::time::Instant, std::time::Instant), wire_bytes: Option<u64>,
+        (provenance, outcome): (&str, &str),
+        (connection_id, connection_scoped): (Option<u64>, bool)) {
         let duration = interval.1.checked_duration_since(interval.0);
         let duration_ns = duration.and_then(|value| u64::try_from(value.as_nanos()).ok());
         let supported = matches!(phase, "dns_lookup" | "tcp_connect" | "tls_handshake" | "request_upload"
@@ -263,8 +264,7 @@ impl TurnTimingState {
     /// dispatch. Preserve unavailable phases too; never fill them by residuals.
     pub fn record_transport_phase(
         &self,
-        request: &str,
-        attempt: &str,
+        (request, attempt): (&str, &str),
         phase: &str,
         duration: Option<Duration>,
         wire_bytes: Option<u64>,

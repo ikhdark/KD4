@@ -57,21 +57,42 @@ fn cursor_key(cursor: &str) -> CursorKey {
 pub(super) struct InboundReplay {
     entries: HashMap<CursorKey, ReplayEntry>,
     seen: VecDeque<(usize, CursorKey)>,
+    // Only tracker-owned initializes may reopen a stopped writer. Keep fixed
+    // digests, separate from ordinary messages behind a stalled frontier.
+    initializes: HashMap<CursorKey, (CursorKey, Option<CursorKey>)>,
 }
 
 struct ReplayEntry {
     admitted: Arc<AtomicBool>,
     seen: bool,
-    // Ordinary reconnect still lets the tracker reopen a stopped route
-    // when its initialize is replayed. Capacity rollover retires that route.
-    allow_initialize_replay: bool,
+}
+
+fn route_key(client: &ClientId, stream: &StreamId) -> CursorKey {
+    let mut digest = sha2::Sha256::new();
+    digest.update(client.0.len().to_be_bytes());
+    digest.update(client.0.as_bytes());
+    digest.update(stream.0.as_bytes());
+    digest.finalize().into()
 }
 
 impl InboundReplay {
     pub(super) fn retire_initializes(&mut self) {
-        for entry in self.entries.values_mut() {
-            entry.allow_initialize_replay = false;
+        self.initializes.clear();
+    }
+
+    pub(super) fn bind_initialize(&mut self, cursor: &str, client: &ClientId, stream: &StreamId, legacy: bool) {
+        let cursor = cursor_key(cursor);
+        if self.entries.contains_key(&cursor) {
+            self.initializes.insert(cursor, (route_key(client, stream), legacy.then(|| cursor_key(&client.0))));
         }
+    }
+
+    pub(super) fn retire_route(&mut self, client: &ClientId, stream: Option<&StreamId>) {
+        let route = stream.map(|stream| route_key(client, stream));
+        let legacy = stream.is_none().then(|| cursor_key(&client.0));
+        self.initializes.retain(|_, (key, alias)| {
+            route != Some(*key) && (legacy.is_none() || legacy != *alias)
+        });
     }
 
     fn start_socket(&mut self) {
@@ -80,6 +101,7 @@ impl InboundReplay {
             entry.seen = false;
             entry.admitted.load(Ordering::Acquire)
         });
+        self.initializes.retain(|key, _| self.entries.contains_key(key));
     }
 
     pub(super) fn observe(
@@ -87,7 +109,7 @@ impl InboundReplay {
     ) -> io::Result<bool> {
         let key = cursor_key(cursor);
         if let Some(entry) = self.entries.get_mut(&key) {
-            let allow_replay = initialize && entry.allow_initialize_replay;
+            let allow_replay = initialize && self.initializes.contains_key(&key);
             if !entry.seen {
                 self.seen.push_back((if allow_replay { ordinal } else { previous_ordinal }, key));
                 entry.seen = true;
@@ -100,7 +122,6 @@ impl InboundReplay {
         self.entries.insert(key, ReplayEntry {
             admitted: Arc::new(AtomicBool::new(false)),
             seen: true,
-            allow_initialize_replay: initialize,
         });
         self.seen.push_back((ordinal, key));
         Ok(true)
@@ -114,6 +135,7 @@ impl InboundReplay {
         while self.seen.front().is_some_and(|(seen, _)| *seen <= ordinal) {
             if let Some((_, key)) = self.seen.pop_front() {
                 self.entries.remove(&key);
+                self.initializes.remove(&key);
             }
         }
     }
@@ -734,7 +756,7 @@ pub(super) fn encode_server_payloads_for_transport(
                 return Err(prepared_size_error());
             }
             wire.push(b',');
-            wire.extend_from_slice(route_json[1..].as_bytes());
+            wire.extend_from_slice(&route_json.as_bytes()[1..]);
             return emit_wire(String::from_utf8(wire).map_err(io::Error::other)?, None, 1);
         }
     }

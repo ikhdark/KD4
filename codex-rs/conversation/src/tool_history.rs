@@ -1755,7 +1755,7 @@ impl ToolHistoryState {
         origin_thread_id: &str,
         call_id: &str,
     ) -> Result<Option<crate::operation_history::OperationAttempt>, String> {
-        let mut matches = self.operation_attempts.values().flat_map(|history| history.iter())
+        let mut matches = self.operation_attempts.values().flat_map(crate::operation_history::OperationAttempts::iter)
             .filter(|attempt| attempt.thread_id == origin_thread_id && attempt.call_id == call_id);
         let Some(attempt) = matches.next() else { return Ok(None) };
         if matches.next().is_some() {
@@ -2262,6 +2262,14 @@ impl ToolHistoryState {
             let mut resolution_call_id = None;
             let reason = if saved >= target_tokens { "target_satisfied" }
                 else if let Some(candidate) = candidate {
+                    let mut representation_changed = || {
+                        let expected = &candidate.derived.bounded_model_output_sha256;
+                        match &mut hashes {
+                            Some(hashes) => hashes.output_text.entry(index)
+                                .or_insert_with(|| sha256(output.as_bytes())).as_str() != expected,
+                            None => sha256(output.as_bytes()) != *expected,
+                        }
+                    };
                     if reused.contains(call_id) { "reused_call_id" }
                     else if retired.contains(call_id) { "already_retired" }
                     else if has_non_text_output(item) { "non_text_output" }
@@ -2271,14 +2279,7 @@ impl ToolHistoryState {
                         resolution_call_id = self.failure_resolution(candidate, &resolutions).map(|resolved| resolved.call_id.as_str());
                         resolution_call_id.is_none()
                     } { "unresolved_failure" }
-                    else if {
-                        let expected = &candidate.derived.bounded_model_output_sha256;
-                        match &mut hashes {
-                            Some(hashes) => hashes.output_text.entry(index)
-                                .or_insert_with(|| sha256(output.as_bytes())).as_str() != expected,
-                            None => sha256(output.as_bytes()) != *expected,
-                        }
-                    } { "representation_changed" }
+                    else if representation_changed() { "representation_changed" }
                     else if exclude == Some(call_id) { "before_candidate_cut" }
                     else if let Some(replacement) = self.checkpoint_rewrite(candidate, pairs[index].map(|call| (call, &items[call]))) {
                         let reclaim = replacement.saved_tokens_estimate;
@@ -2592,10 +2593,9 @@ impl ToolHistoryState {
         for (parent, children) in &self.code_mode_nested_evidence {
             if !excluded_call_ids.contains(parent)
                 && children.keys().any(|child| stale_calls.contains(child))
+                && let Some(observation) = self.workspace_evidence.get_mut(parent)
             {
-                if let Some(observation) = self.workspace_evidence.get_mut(parent) {
-                    changed |= std::mem::replace(&mut observation.source_dependencies_current, false);
-                }
+                changed |= std::mem::replace(&mut observation.source_dependencies_current, false);
             }
         }
         for (call_id, observation) in &self.workspace_evidence {
@@ -4757,7 +4757,7 @@ pub async fn classify_workspace_tool_call_at_admission(
             && arguments
                 .as_ref()
                 .and_then(|arguments| {
-                    if command_has_environment_overrides(&arguments) {
+                    if command_has_environment_overrides(arguments) {
                         return None;
                     }
                     // String commands execute in PowerShell 7. Do not flatten
@@ -4935,9 +4935,9 @@ fn source_dependencies_from_arguments(
                     && path.as_path().extension().is_some_and(|ext| ext == "rs")
                     && path.as_path().starts_with(cwd)
                     && arguments.get("intent").and_then(|v| v.as_str()) != Some("exact")
-                    && arguments.get("force_fresh").and_then(|v| v.as_bool()) != Some(true)
+                    && arguments.get("force_fresh").and_then(serde_json::Value::as_bool) != Some(true)
                     && ["if_source_hash", "if_file_revision", "revision", "encoding"].iter()
-                        .all(|key| arguments.get(*key).is_none_or(|v| v.is_null()))
+                        .all(|key| arguments.get(*key).is_none_or(serde_json::Value::is_null))
                     && match arguments.get("selectors").and_then(|v| v.as_array()) {
                         None => arguments.get("intent").and_then(|v| v.as_str()) == Some("browse"),
                         Some(items) => !items.is_empty() && items.iter().all(|item| {

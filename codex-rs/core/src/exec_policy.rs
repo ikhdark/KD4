@@ -560,7 +560,7 @@ impl ExecPolicyManager {
             let saved = blocking_append_allow_prefix_rule(&policy_path, &prefix);
             // Directory sync can fail after rename. Reconcile the live policy
             // with the bytes already published, but still report uncertainty.
-            if saved.as_ref().err().is_none_or(|error| error.publication_may_have_occurred())
+            if saved.as_ref().err().is_none_or(codex_execpolicy::AmendError::publication_may_have_occurred)
                 && let Some(updated_policy) = updated_policy
             {
                 policy.store(Arc::new(updated_policy));

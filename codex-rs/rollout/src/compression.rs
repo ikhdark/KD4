@@ -1073,17 +1073,20 @@ impl BlockingRolloutLineReader {
                     return Ok(None);
                 }
             }
-            if self.pending.is_none() {
-                let Some(state) = cached.take() else {
-                    return Ok(None);
-                };
-                // Never keep a worker waiting for the consumer: the consumer
-                // may need that same blocking pool to hydrate this batch.
-                self.pending = Some(tokio::task::spawn_blocking(move || state.read_step()));
-            }
             // Keep the join handle in the reader when the caller cancels this
             // particular read, so a later read can still collect the same bytes.
-            let state = self.pending.as_mut().expect("rollout read is pending").await;
+            let pending = match &mut self.pending {
+                Some(pending) => pending,
+                None => {
+                    let Some(state) = cached.take() else {
+                        return Ok(None);
+                    };
+                    // Never keep a worker waiting for the consumer: the consumer
+                    // may need that same blocking pool to hydrate this batch.
+                    self.pending.insert(tokio::task::spawn_blocking(move || state.read_step()))
+                }
+            };
+            let state = pending.await;
             self.pending = None;
             *cached = Some(state.map_err(io::Error::other)?);
         }
@@ -1227,9 +1230,11 @@ impl RolloutLineReader {
             let capture_versions = self.payload_versions.is_some();
             let (line, result, elapsed, dependencies) = tokio::task::spawn_blocking(move || {
                 let started = measure.then(std::time::Instant::now);
-                let dependencies = capture_versions
-                    .then(|| crate::payload_artifact::named_payload_version(&path, &line))
-                    .unwrap_or_default();
+                let dependencies = if capture_versions {
+                    crate::payload_artifact::named_payload_version(&path, &line)
+                } else {
+                    Default::default()
+                };
                 let result = crate::payload_artifact::enroll_replay_reference(&path, &line);
                 drop(payload_sync_owner);
                 (line, result, started.map(|started| started.elapsed()), dependencies)
@@ -1263,9 +1268,11 @@ impl RolloutLineReader {
         let payload_sync_owner = enroll.then(|| crate::payload_artifact::PayloadSyncOwner::new(&path));
         let measure_payload = timing.is_some();
         let (version, result, contribution) = tokio::task::spawn_blocking(move || {
-            let version = capture_versions
-                .then(|| crate::payload_artifact::named_payload_version(&path, &line))
-                .unwrap_or_default();
+            let version = if capture_versions {
+                crate::payload_artifact::named_payload_version(&path, &line)
+            } else {
+                Default::default()
+            };
             let mut contribution = measure_payload.then(Default::default);
             let result = crate::payload_artifact::hydrate_record(
                 &path,

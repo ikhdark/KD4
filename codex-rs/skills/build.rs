@@ -5,15 +5,15 @@ fn main() {
         samples_dir.is_dir(),
         "bundled skills directory src/assets/samples is missing"
     );
-    let bundled_dir =
-        std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo must set OUT_DIR"))
-            .join("bundled-skills");
+    let out_dir = std::env::var_os("OUT_DIR").unwrap_or_else(|| panic!("Cargo must set OUT_DIR"));
+    let bundled_dir = std::path::PathBuf::from(out_dir).join("bundled-skills");
     match std::fs::remove_dir_all(&bundled_dir) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => panic!("failed to replace staged bundled skills: {error}"),
     }
-    stage_bundled_skills(samples_dir, &bundled_dir).expect("failed to stage bundled skills");
+    stage_bundled_skills(samples_dir, &bundled_dir)
+        .unwrap_or_else(|error| panic!("failed to stage bundled skills: {error:?}"));
 }
 
 fn stage_bundled_skills(

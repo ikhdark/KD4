@@ -17,7 +17,6 @@ codex-protocol = { workspace = true }
 codex-rollout = { workspace = true }
 codex-tools = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
-codex-utils-output-truncation = { workspace = true }
 codex-utils-string = { workspace = true }
 codex-utils-path-uri = { workspace = true }
 csv = { workspace = true }

@@ -160,10 +160,10 @@ impl OtelProvider {
     /// again awaits the same report; a timeout does not restart any SDK work.
     pub async fn shutdown(&self) -> OtelShutdownReport {
         let mut report = self.start_shutdown(/*best_effort*/ false).clone();
-        match report.wait_for(Option::is_some).await {
-            Ok(report) => report.as_ref().expect("shutdown report is available").clone(),
-            Err(_) => self.failed_shutdown_report("telemetry shutdown coordinator stopped"),
-        }
+        let ready = report.wait_for(Option::is_some).await;
+        ready.ok().and_then(|report| report.clone()).unwrap_or_else(|| {
+            self.failed_shutdown_report("telemetry shutdown coordinator stopped")
+        })
     }
 
     fn failed_shutdown_report(&self, message: &str) -> OtelShutdownReport {

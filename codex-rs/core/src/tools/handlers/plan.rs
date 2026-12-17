@@ -231,10 +231,7 @@ impl ToolExecutor<ToolInvocation> for PlanHandler {
 }
 
 impl PlanHandler {
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "session-local publication gate must order durable persistence, state commit, and client events; releasing it early can reorder plan revisions"
-    )]
+    // session-local publication gate must order durable persistence, state commit, and client events; releasing it early can reorder plan revisions.
     async fn handle_call(
         &self,
         invocation: ToolInvocation,
@@ -318,7 +315,7 @@ impl PlanHandler {
             && matches!(&source, ToolCallSource::CodeMode { cell_id, .. }
                 if session.services.code_mode_service.checked_plan_delivery(cell_id, &turn));
         requested_args.validate_operation().map_err(no_effects)?;
-        if requested_args.inventory.as_ref().is_some_and(|inventory| inventory.has_worker_evidence())
+        if requested_args.inventory.as_ref().is_some_and(codex_conversation::plan_store::InventoryUpdate::has_worker_evidence)
             && turn.session_source.get_agent_path().is_some_and(|path| !path.is_root())
         {
             return Err(no_effects("worker evidence inventory is only available on the root thread".into()));
@@ -421,13 +418,13 @@ impl PlanHandler {
                 use crate::session::turn_execution::load_plan_validation_receipt;
                 use crate::session::turn_execution::verify_plan_validation_receipt;
 
-                let receipt_ids: Vec<_> = inventory.validation_receipts().map(str::to_owned).collect();
+                let receipt_ids = inventory.validation_receipts().map(str::to_owned);
                 // Each check authenticates one immutable receipt and reads its
                 // live inputs independently. Keep admission and final plan CAS
                 // ordered, but overlap a bounded number of these read-only checks.
                 let session = session.as_ref();
                 let turn = turn.as_ref();
-                let receipts = futures::stream::iter(receipt_ids.into_iter().enumerate())
+                let receipts = futures::stream::iter(receipt_ids.enumerate())
                     .map(|(index, call_id)| async move {
                         let result = match load_plan_validation_receipt(session, turn, &call_id).await {
                             Ok(proof) => verify_plan_validation_receipt(turn, &proof, &proof.argv)
@@ -461,7 +458,7 @@ impl PlanHandler {
                     }
                     let store = coordinator.store()
                         .ok_or_else(|| no_effects("worker proof requires initialized durable coordination".into()))?;
-                    let cwd = turn.environments.primary().map(|environment| environment.native_cwd())
+                    let cwd = turn.environments.primary().map(crate::session::turn_context::TurnEnvironment::native_cwd)
                         .ok_or_else(|| no_effects("worker proof requires a local root workspace".into()))?;
                     let cwd = cwd.to_path_buf();
                     let repository = codex_git_utils::get_git_repo_root(&cwd).unwrap_or(cwd);

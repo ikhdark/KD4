@@ -77,7 +77,9 @@ static IMAGE_PROCESSING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_
 async fn process_image<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
-    let permit = IMAGE_PROCESSING.acquire().await.expect("global image processing semaphore is never closed");
+    let Ok(permit) = IMAGE_PROCESSING.acquire().await else {
+        unreachable!("global image processing semaphore is never closed");
+    };
     // A timed-out caller can drop the join handle, not the work's capacity.
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -205,7 +207,7 @@ async fn run_image_completion<T: Send + 'static>(
     let pending = completion
         .pending
         .as_mut()
-        .expect("image completion future is pending");
+        .unwrap_or_else(|| unreachable!("image completion future is pending"));
     let result = if let Some(cancellation) = cancellation {
         tokio::select! {
             biased;

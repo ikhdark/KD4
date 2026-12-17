@@ -649,7 +649,7 @@ pub(crate) async fn apply_bespoke_event_handling(
         }
         EventMsg::ElicitationRequest(request) => {
             let lifetime = conversation.mcp_elicitation_lifetime(&request.server_name, &request.id);
-            if lifetime.as_ref().is_some_and(|lifetime| lifetime.is_cancelled()) {
+            if lifetime.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
                 return;
             }
             let permission_guard = thread_watch_manager
@@ -1178,13 +1178,14 @@ pub(crate) async fn apply_bespoke_event_handling(
             }
         }
         EventMsg::TurnDiff(turn_diff_event) => {
-            handle_turn_diff(conversation_id, &event_turn_id, turn_diff_event, &outgoing).await;
+            handle_turn_diff(conversation_id, &event_turn_id, turn_diff_event, &thread_state, &outgoing).await;
         }
         EventMsg::PlanUpdate(plan_update_event) => {
             handle_turn_plan_update(
                 conversation_id,
                 &event_turn_id,
                 plan_update_event,
+                &thread_state,
                 &outgoing,
             )
             .await;
@@ -1206,6 +1207,7 @@ async fn handle_turn_diff(
     conversation_id: ThreadId,
     event_turn_id: &str,
     turn_diff_event: TurnDiffEvent,
+    thread_state: &Mutex<ThreadState>,
     outgoing: &ThreadScopedOutgoingMessageSender,
 ) {
     let notification = TurnDiffUpdatedNotification {
@@ -1213,15 +1215,16 @@ async fn handle_turn_diff(
         turn_id: event_turn_id.to_string(),
         diff: turn_diff_event.unified_diff,
     };
-    outgoing
-        .send_server_notification(ServerNotification::TurnDiffUpdated(notification))
-        .await;
+    let notification = ServerNotification::TurnDiffUpdated(notification);
+    thread_state.lock().await.note_turn_snapshot(&notification);
+    outgoing.send_server_notification(notification).await;
 }
 
 async fn handle_turn_plan_update(
     conversation_id: ThreadId,
     event_turn_id: &str,
     plan_update_event: UpdatePlanArgs,
+    thread_state: &Mutex<ThreadState>,
     outgoing: &ThreadScopedOutgoingMessageSender,
 ) {
     let notification = TurnPlanUpdatedNotification {
@@ -1234,9 +1237,9 @@ async fn handle_turn_plan_update(
             .map(TurnPlanStep::from)
             .collect(),
     };
-    outgoing
-        .send_server_notification(ServerNotification::TurnPlanUpdated(notification))
-        .await;
+    let notification = ServerNotification::TurnPlanUpdated(notification);
+    thread_state.lock().await.note_turn_snapshot(&notification);
+    outgoing.send_server_notification(notification).await;
 }
 
 struct TurnCompletionMetadata {

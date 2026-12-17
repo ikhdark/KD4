@@ -90,7 +90,8 @@ impl WakeSubscriptions {
             "SELECT root_session_id, next_sequence, retained_from_sequence, latest_event_id, NULL
              FROM wake_streams WHERE root_session_id IN (SELECT value FROM json_each(?))"
         };
-        let versions: Vec<(String, Option<i64>, Option<i64>, Option<String>, Option<i64>)> = sqlx::query_as(query)
+        type VersionRow = (String, Option<i64>, Option<i64>, Option<String>, Option<i64>);
+        let versions: Vec<VersionRow> = sqlx::query_as(query)
         .bind(serde_json::to_string(&names)?)
         .fetch_all(&mut *connection)
         .await?;

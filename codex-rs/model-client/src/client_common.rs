@@ -470,7 +470,7 @@ pub struct RequestOutputSchema {
 impl RequestOutputSchema {
     pub fn new(schema: Value, strict: bool) -> Self {
         let text = codex_api::create_text_param_for_request(None, &Some(schema), strict)
-            .expect("an output schema always produces text controls");
+            .unwrap_or_else(|| unreachable!("an output schema always produces text controls"));
         Self {
             strict,
             original: OutputSchemaRepresentation::new(text),

@@ -497,8 +497,7 @@ impl Source {
                 }
                 visit_modules(
                     root,
-                    &target.src,
-                    target.src.parent()?,
+                    (&target.src, target.src.parent()?),
                     &mut files,
                     &mut rust_inputs,
                     deadline,
@@ -1042,8 +1041,7 @@ fn read_auto_targets(dir: &Path, targets: &mut BTreeMap<String, PathBuf>) -> Opt
 
 fn visit_modules(
     root: &Path,
-    src: &Path,
-    module_dir: &Path,
+    (src, module_dir): (&Path, &Path),
     files: &mut Inputs,
     rust_inputs: &mut BTreeSet<String>,
     deadline: Instant,
@@ -1070,8 +1068,7 @@ fn visit_modules(
         };
         visit_modules(
             root,
-            &src,
-            &next_dir,
+            (&src, &next_dir),
             files,
             rust_inputs,
             deadline,

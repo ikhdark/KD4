@@ -364,8 +364,10 @@ pub(super) fn graph_observation_callback(
                         "definition_unavailable_reason":"invalid_topology", "shared_ns":shared}),
                 };
                 let observation = codex_protocol::timing::observations::Span::start("graph", "", "", &key, data);
-                if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
-                    if state.graph_observations.len() < 1024 { state.graph_observations.insert(key.clone(), observation); }
+                if let Some(state) = scope.get_slot_mut::<RuntimeState>()
+                    && state.graph_observations.len() < 1024
+                {
+                    state.graph_observations.insert(key.clone(), observation);
                 }
             }
             if let Some(value) = v8::String::new(scope, &key) { retval.set(value.into()); }
@@ -382,8 +384,10 @@ pub(super) fn graph_observation_callback(
                 let observation = codex_protocol::timing::observations::Span::start("graph_node", "", "", &operation,
                     serde_json::json!({"graph_id":key, "node_id":node.trace_value(), "cell_call_id":cell,
                         "shared_ns":codex_code_mode_protocol::shared_monotonic_now()}));
-                if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
-                    if state.graph_observations.len() < 1024 { state.graph_observations.insert(operation, observation); }
+                if let Some(state) = scope.get_slot_mut::<RuntimeState>()
+                    && state.graph_observations.len() < 1024
+                {
+                    state.graph_observations.insert(operation, observation);
                 }
                 if let Some(value) = v8::String::new(scope, &context) {
                     scope.set_continuation_preserved_embedder_data(value.into());
@@ -805,7 +809,12 @@ pub(super) fn store_callback(
             return;
         }
     };
-    let presentation = super::output_projection::capture_stored_presentation(scope, value);
+    let (presentation, required) =
+        super::output_projection::capture_stored_presentation(scope, value).unwrap_or_default();
+    if required && presentation.is_none() {
+        reject_storage_limit(scope);
+        return;
+    }
     if scope.is_execution_terminating() {
         return;
     }
@@ -823,7 +832,9 @@ pub(super) fn store_callback(
         );
         // Presentation is optional; never reject an otherwise admissible value
         // merely because its display recipe would exceed the existing limit.
-        if stored.bytes > remaining {
+        // Review readbacks and changed sections are reusable data, not an
+        // optional display recipe. Reject atomically rather than lose them.
+        if stored.bytes > remaining && !required {
             stored = plain;
         }
         let total_bytes = state

@@ -342,11 +342,10 @@ async fn select_and_deliver(
     };
     // Fit the actual escaped response, rather than charging every source byte
     // the worst-case expansion. ASCII logs can use the requested script budget.
-    let command_delivery_limit = if code_mode_recovery {
-        READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES
-    } else {
-        delivery_policy.expect("direct recovery has a delivery policy").byte_budget()
-    };
+    let command_delivery_limit = delivery_policy.as_ref().map_or(
+        READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES,
+        codex_protocol::protocol::TruncationPolicy::byte_budget,
+    );
     let mut command_limit = max_bytes;
     let mut command_identity = None;
     // Oversized envelope of the previous attempt, and whether that attempt was
@@ -478,16 +477,14 @@ async fn select_and_deliver(
     // this selection to its display budget makes a small summary require extra
     // recovery calls. Scripts automatically drain within the fixed payload cap;
     // direct reads and explicit smaller budgets retain display-sized caps.
-    let token_ceiling = if code_mode_recovery && max_bytes > READ_TOOL_OUTPUT_MAX_BYTES {
+    let token_ceiling = if let Some(policy) = delivery_policy {
+        RECOVERY_AGGREGATE_TOKEN_CEILING.min(policy.token_budget())
+    } else if max_bytes > READ_TOOL_OUTPUT_MAX_BYTES {
         // Approximate token costs use UTF-8 bytes / 4. Leave ample space for
         // escaping, continuation metadata and the retry-avoidance margin.
         (READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES - 128 * 1024) / 4
-    } else if code_mode_recovery {
-        CODE_MODE_RECOVERY_TOKEN_CEILING
     } else {
-        RECOVERY_AGGREGATE_TOKEN_CEILING.min(
-            delivery_policy.expect("direct recovery has a delivery policy").token_budget(),
-        )
+        CODE_MODE_RECOVERY_TOKEN_CEILING
     };
     attempt.phase = "snapshot_load";
     let snapshot = match load_tool_output_snapshot_cancellable(

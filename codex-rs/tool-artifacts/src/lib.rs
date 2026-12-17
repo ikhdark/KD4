@@ -257,8 +257,8 @@ const fn artifact_search_default_exact_count() -> bool {
     true
 }
 
-const fn artifact_search_has_default_count(exact: &bool) -> bool {
-    *exact
+fn artifact_search_has_default_count(exact: &impl PartialEq<bool>) -> bool {
+    *exact == artifact_search_default_exact_count()
 }
 
 const fn artifact_search_default_max_results() -> usize {
@@ -1632,6 +1632,12 @@ fn scan_retention_root_blocking(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolOutputArtifactId(uuid::Uuid);
+
+impl Default for ToolOutputArtifactId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ToolOutputArtifactId {
     pub fn new() -> Self {
@@ -4316,8 +4322,7 @@ pub async fn create_durable_recovery_artifact(
     let cleanup_home = codex_home.to_path_buf();
     let cleanup_thread = thread_id.to_string();
     create_canonical_output_artifact_with_backing(
-        codex_home,
-        thread_id,
+        (codex_home, thread_id),
         canonical,
         ToolOutputArtifactId::new(),
         Some(ArtifactProtection::DurableReceipt),
@@ -4394,7 +4399,7 @@ async fn create_canonical_output_artifact_inner(
     id: ToolOutputArtifactId,
     protection: Option<ArtifactProtection>,
 ) -> CanonicalOutputArtifact {
-    create_canonical_output_artifact_with_backing(codex_home, thread_id, canonical, id, protection, None, false, std::future::ready).await
+    create_canonical_output_artifact_with_backing((codex_home, thread_id), canonical, id, protection, None, false, std::future::ready).await
 }
 
 
@@ -4406,12 +4411,12 @@ where
     F: FnOnce(CanonicalOutputArtifact) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = CanonicalOutputArtifact> + Send + 'static,
 {
-    create_canonical_output_artifact_with_backing(codex_home, thread_id, canonical,
+    create_canonical_output_artifact_with_backing((codex_home, thread_id), canonical,
         ToolOutputArtifactId::new(), Some(ArtifactProtection::ToolHistory), backing, false, completion).await
 }
 
 async fn create_canonical_output_artifact_with_backing<F, Fut>(
-    codex_home: &Path, thread_id: &str, canonical: &CanonicalToolResult,
+    (codex_home, thread_id): (&Path, &str), canonical: &CanonicalToolResult,
     id: ToolOutputArtifactId, protection: Option<ArtifactProtection>, backing: Option<String>,
     require_vacant: bool,
     completion: F,
@@ -4591,10 +4596,10 @@ fn stage_create_canonical_output_artifact(
         &canonical, id, &metadata_budget, existing_bytes, &staged_segments, None,
     ).map_err(|error| CanonicalOutputArtifact {
         id: Some(id),
-        retained_bytes: existing_bytes.unwrap_or_default(),
+        retained_bytes: 0,
         complete: false,
         unavailable_ranges: normalized_unavailable_ranges(
-            canonical.exact_bytes, &canonical.unavailable_ranges, existing_bytes.unwrap_or_default(),
+            canonical.exact_bytes, &canonical.unavailable_ranges, 0,
         ),
         error: Some(error),
     })?;
@@ -5143,7 +5148,8 @@ fn stage_attach_canonical_output_artifact(
         unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
         error: Some(error),
     })?;
-    let existing_bytes = Some(existing.len() as u64);
+    let retained_bytes = existing.len() as u64;
+    let existing_bytes = Some(retained_bytes);
     let staged_end = metadata_budget
         .staged_end(canonical.bytes.len(), existing_bytes)
         .map_err(|error| CanonicalOutputArtifact {
@@ -5214,10 +5220,10 @@ fn stage_attach_canonical_output_artifact(
         &canonical, id, &metadata_budget, existing_bytes, &staged_segments, None,
     ).map_err(|error| CanonicalOutputArtifact {
         id: Some(id),
-        retained_bytes: existing_bytes.unwrap_or_default(),
+        retained_bytes,
         complete: false,
         unavailable_ranges: normalized_unavailable_ranges(
-            canonical.exact_bytes, &canonical.unavailable_ranges, existing_bytes.unwrap_or_default(),
+            canonical.exact_bytes, &canonical.unavailable_ranges, retained_bytes,
         ),
         error: Some(error),
     })?;
@@ -5589,8 +5595,7 @@ pub async fn remint_tool_history_artifact_for_thread(
         sections: metadata.sections,
     };
     let reminted = create_canonical_output_artifact_with_backing(
-        codex_home,
-        target_thread_id,
+        (codex_home, target_thread_id),
         &canonical,
         source_id,
         Some(ArtifactProtection::ToolHistory),
@@ -7916,7 +7921,7 @@ impl CommandSearchSnapshot {
         max_bytes: usize,
         cancellation: Option<&CancellationToken>,
     ) -> ToolOutputSelectorResult {
-        search_logical_artifact(&self.metadata, &self.bytes, selector, SearchBudget::SelectorBytes(max_bytes), usize::MAX, &[], None, cancellation)
+        search_logical_artifact((&self.metadata, &self.bytes), selector, SearchBudget::SelectorBytes(max_bytes), usize::MAX, &[], None, cancellation)
     }
 }
 
@@ -7965,8 +7970,7 @@ fn find_literal_search_match(
 }
 
 fn search_logical_artifact(
-    metadata: &LogicalArtifactMetadata,
-    snapshot: &[u8],
+    (metadata, snapshot): (&LogicalArtifactMetadata, &[u8]),
     selector: ToolOutputSelector,
     budget: SearchBudget,
     source_bytes: usize,
@@ -8993,8 +8997,7 @@ fn select_logical_artifact(
     }
     if selector.is_search() {
         return search_logical_artifact(
-            metadata,
-            snapshot,
+            (metadata, snapshot),
             selector,
             SearchBudget::ResponseTokens(final_token_ceiling),
             structured_source_bytes,
@@ -9259,8 +9262,7 @@ impl ToolOutputSnapshot {
                 None
             };
             let result = select_tool_output_snapshot_indexed(
-                &snapshot.metadata,
-                &snapshot.bytes,
+                (&snapshot.metadata, &snapshot.bytes),
                 selectors,
                 token_ceiling,
                 pointers,
@@ -9761,8 +9763,7 @@ fn select_tool_output_snapshot(
         .any(|selector| matches!(selector, ToolOutputSelector::JsonPointer { .. }))
         .then(|| ValidatedJsonPointers::for_selectors(metadata, snapshot, &selectors));
     select_tool_output_snapshot_indexed(
-        metadata,
-        snapshot,
+        (metadata, snapshot),
         selectors,
         token_ceiling,
         pointers.as_ref(),
@@ -9846,8 +9847,7 @@ fn materialize_deferred_sections(
 }
 
 fn select_tool_output_snapshot_indexed(
-    metadata: &LogicalArtifactMetadata,
-    snapshot: &[u8],
+    (metadata, snapshot): (&LogicalArtifactMetadata, &[u8]),
     selectors: Vec<ToolOutputSelector>,
     token_ceiling: usize,
     pointers: Option<&ValidatedJsonPointers>,
@@ -10304,8 +10304,7 @@ pub fn select_file_snapshot_for_script(
                 |frame| serde_json::to_vec(frame).map_or(0, |bytes| remaining.saturating_sub(bytes.len())))
         } else if selector.is_search() {
             search_logical_artifact(
-                &metadata,
-                &canonical.bytes,
+                (&metadata, &canonical.bytes),
                 selector.clone(),
                 SearchBudget::SelectorBytes(remaining),
                 usize::MAX,
@@ -12492,14 +12491,11 @@ fn enforce_global_retention_scan_locked_blocking(
                 let Ok(metadata) = entry.metadata() else {
                     return None;
                 };
-                let Some(bytes) = path
+                let bytes = path
                     .file_stem()
                     .and_then(|stem| stem.to_str())
                     .and_then(|stem| family_sizes.get(stem))
-                    .copied()
-                else {
-                    return None;
-                };
+                    .copied()?;
                 let Ok(modified) = metadata.modified() else {
                     return None;
                 };

@@ -19,12 +19,9 @@ const ERROR_NEXT_ACTION: &str = "This agent's turn failed. The full sealed error
 const TYPED_COMPLETION_NEXT_ACTION: &str = "The full sealed receipt remains available through agent_task/get; use the assignment_id and producer attempt_id from this handoff.";
 
 pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
-    control: &crate::agent::AgentControl,
-    codex_home: &std::path::Path,
-    parent_thread_id: ThreadId,
-    task_name: AgentPath,
-    sender: AgentPath,
-    sender_thread_id: ThreadId,
+    (control, codex_home): (&crate::agent::AgentControl, &std::path::Path),
+    (parent_thread_id, task_name): (ThreadId, AgentPath),
+    (sender, sender_thread_id): (AgentPath, ThreadId),
     status: &AgentStatus,
     handoff: Option<AgentHandoff>,
     binding: Option<&AgentTaskBinding>,
@@ -198,10 +195,7 @@ fn format_inter_agent_completion_message_with_diagnostics(
             return Some(format_bounded_inter_agent_completion_message(
                 task_name,
                 sender,
-                &format!(
-                    "Agent errored: {}",
-                    error
-                ),
+                &format!("Agent errored: {error}"),
                 ERROR_NEXT_ACTION,
                 receipt,
                 protected_host_summary,
@@ -268,7 +262,7 @@ fn format_bounded_inter_agent_completion_message(
         // Preserve an explicit material-omission notice and exact recovery
         // identity rather than silently dropping the tail of host diagnostics.
         protected = format!(
-            "{}\nMaterial host diagnostics omitted (completion checks, verification gaps, advisories and/or delivery recovery); retrieve the exact receipt for the complete facts.",
+            "{}\nMaterial host diagnostics omitted (completion checks, verification gaps, advisories and/or delivery recovery); recover /host_diagnostics and /status from the Full result recovery artifact above.",
             truncate_text(&protected, TruncationPolicy::Tokens(512))
         );
     }

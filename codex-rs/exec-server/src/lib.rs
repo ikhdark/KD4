@@ -4,9 +4,6 @@ mod error;
 mod executable_lookup;
 mod local_file_system;
 mod local_process;
-#[cfg(windows)]
-#[allow(dead_code, reason = "reserved for managed-write broker admission")]
-mod managed_write_token;
 mod process;
 mod process_replay;
 mod process_sandbox;

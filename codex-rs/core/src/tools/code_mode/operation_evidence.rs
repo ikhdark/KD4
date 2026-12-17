@@ -107,13 +107,18 @@ fn reference_text(mut reference: JsonValue, diagnostics: Option<JsonValue>) -> O
     inline_receipt_text(&reference)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CallIdentity<'a> {
+    pub(super) exec: &'a ExecContext,
+    pub(super) cell_id: &'a CellId,
+    pub(super) call_id: &'a str,
+    pub(super) parent_call_id: Option<&'a str>,
+    pub(super) runtime_tool_call_id: &'a str,
+    pub(super) tool_name: &'a ToolName,
+}
+
 pub(super) fn publish(
-    exec: &ExecContext,
-    cell_id: &CellId,
-    call_id: &str,
-    parent_call_id: Option<&str>,
-    runtime_tool_call_id: &str,
-    tool_name: &ToolName,
+    identity: CallIdentity<'_>,
     payload: &ToolPayload,
     result: Arc<JsonValue>,
     failed: bool,
@@ -125,7 +130,7 @@ pub(super) fn publish(
     // result before script-visible compaction. Neither JS prints nor cell/turn
     // completion can substitute for this receipt.
     publish_envelope(
-        exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name,
+        identity,
         payload_json(payload), result, failed, duration, exact_result, preceding,
     )
 }
@@ -147,12 +152,7 @@ fn payload_json(payload: &ToolPayload) -> JsonValue {
 /// The packet owner rejected this callback before the dispatch gate. A
 /// malformed or unexamined payload has no executed argument identity.
 pub(super) fn publish_rejection(
-    exec: &ExecContext,
-    cell_id: &CellId,
-    call_id: &str,
-    parent_call_id: Option<&str>,
-    runtime_tool_call_id: &str,
-    tool_name: &ToolName,
+    identity: CallIdentity<'_>,
     tool_kind: CodeModeToolKind,
     payload: Option<&ToolPayload>,
     message: &str,
@@ -161,7 +161,7 @@ pub(super) fn publish_rejection(
 ) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
     let payload = payload.map_or_else(
         || match tool_kind {
-            CodeModeToolKind::Function if tool_name == &ToolName::plain(codex_tools::TOOL_SEARCH_TOOL_NAME) =>
+            CodeModeToolKind::Function if identity.tool_name == &ToolName::plain(codex_tools::TOOL_SEARCH_TOOL_NAME) =>
                 serde_json::json!({"type": "tool_search", "arguments": null}),
             CodeModeToolKind::Function => serde_json::json!({"type": "function", "arguments": null}),
             CodeModeToolKind::Freeform => serde_json::json!({"type": "custom", "input": null}),
@@ -173,18 +173,13 @@ pub(super) fn publish_rejection(
         "payload_authority": "requested",
     });
     publish_envelope(
-        exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name,
+        identity,
         payload, Arc::new(result), true, duration, None, preceding,
     )
 }
 
 fn publish_envelope(
-    exec: &ExecContext,
-    cell_id: &CellId,
-    call_id: &str,
-    parent_call_id: Option<&str>,
-    runtime_tool_call_id: &str,
-    tool_name: &ToolName,
+    identity: CallIdentity<'_>,
     payload: JsonValue,
     result: Arc<JsonValue>,
     failed: bool,
@@ -192,6 +187,7 @@ fn publish_envelope(
     exact_result: Option<ExactResultArtifact>,
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
 ) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
+    let CallIdentity { exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name } = identity;
     let arguments = serde_json::json!({
         "call_id": call_id, "parent_call_id": parent_call_id,
         "parent_cell_id": cell_id.as_str(),

@@ -347,7 +347,7 @@ impl LocalProcess {
             PROCESS_EVENT_CHANNEL_CAPACITY,
             RETAINED_OUTPUT_BYTES_PER_PROCESS,
         );
-        {
+        let cleanup = 'publish: {
             let mut process_map = self.inner.processes.lock().await;
             if start_expired() {
                 // The unpublished session still owns native cleanup on drop;
@@ -371,12 +371,7 @@ impl LocalProcess {
                             "termination of a cancelled process start could not be confirmed");
                     }
                 });
-                if let Err(error) = cleanup.await {
-                    tracing::warn!(%process_id, %error, "cancelled process start cleanup worker failed");
-                }
-                return Err(invalid_request(format!(
-                    "process {process_id} start was cancelled"
-                )));
+                break 'publish Some(cleanup);
             }
             process_map.insert(
                 process_id.clone(),
@@ -406,6 +401,15 @@ impl LocalProcess {
                 })),
             );
             reservation.active = false;
+            None
+        };
+        if let Some(cleanup) = cleanup {
+            if let Err(error) = cleanup.await {
+                tracing::warn!(%process_id, %error, "cancelled process start cleanup worker failed");
+            }
+            return Err(invalid_request(format!(
+                "process {process_id} start was cancelled"
+            )));
         }
         tokio::spawn(stream_output(
             process_id.clone(),
@@ -457,7 +461,7 @@ impl LocalProcess {
             let (mut response, output_notify, chunks) = {
                 let process_map = self.inner.processes.lock().await;
                 let process = process_map.get(process_id).ok_or_else(|| {
-                    invalid_request(format!("unknown process id {}", process_id))
+                    invalid_request(format!("unknown process id {process_id}"))
                 })?;
                 if !identity.matches(process) {
                     return Err(invalid_request(
@@ -465,10 +469,7 @@ impl LocalProcess {
                     ));
                 }
                 let ProcessEntry::Running(process) = process else {
-                    return Err(invalid_request(format!(
-                        "process id {} is starting",
-                        process_id
-                    )));
+                    return Err(invalid_request(format!("process id {process_id} is starting")));
                 };
                 if after_seq >= process.next_seq {
                     return Err(invalid_params(format!(
@@ -1148,7 +1149,7 @@ async fn maybe_emit_closed(
         // There is no longer an out-of-lock sandbox assessment. Commit the
         // close under the same lock that checked termination and stream state.
         // KD4 launches local processes without a sandbox; keep the wire field.
-        let assessment = Some(false);
+        let sandbox_denied = false;
         // Release empty jobs promptly; retained records must still be able to
         // cancel descendants after a natural root exit, without cancelling them
         // merely because output finished or the replay record later expires.
@@ -1157,14 +1158,14 @@ async fn maybe_emit_closed(
         if !process.session.try_finish_for_replay() {
             return;
         }
-        process.sandbox_denied = assessment.unwrap_or(false);
+        process.sandbox_denied = sandbox_denied;
         process.closed = true;
         let seq = process.next_seq;
         process.next_seq += 1;
         let _ = process.wake_tx.send(seq);
         process.events.publish(ExecProcessEvent::Closed {
             seq,
-            sandbox_denied: assessment,
+            sandbox_denied: Some(sandbox_denied),
         });
         (
             Arc::clone(&process.output_notify),

@@ -500,7 +500,7 @@ fn serialize_ordered_client_metadata<S: serde::Serializer>(
         return serializer.serialize_none();
     };
     let mut fields: Vec<_> = metadata.iter().collect();
-    fields.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    fields.sort_unstable_by_key(|(key, _)| *key);
     serializer.collect_map(fields)
 }
 

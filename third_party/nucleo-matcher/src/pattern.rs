@@ -171,10 +171,6 @@ impl Atom {
             {
                 ignore_case = false;
             }
-            #[cfg(feature = "unicode-normalization")]
-            {
-                normalize = matches!(normalization, Normalization::Smart);
-            }
             let chars = chars::graphemes(&needle).map(|mut c| {
                 match case {
                     #[cfg(feature = "unicode-casefold")]
@@ -185,20 +181,26 @@ impl Atom {
                     }
                     CaseMatching::Respect => (),
                 }
-                match normalization {
-                    #[cfg(feature = "unicode-normalization")]
-                    Normalization::Smart => {
-                        normalize = normalize && chars::normalize(c) == c;
-                    }
-                    Normalization::Never => (),
-                }
                 c
             });
             needle_.extend(chars);
+            #[cfg(feature = "unicode-normalization")]
+            {
+                normalize = normalize
+                    && needle_
+                        .iter()
+                        .all(|&c| chars::normalize_for_match(c, ignore_case) == c);
+            }
             if append_dollar {
                 needle_.push('$');
             }
-            Utf32String::Unicode(needle_.into_boxed_slice())
+            // Grapheme projection and folding can leave an entirely ASCII
+            // needle. The ASCII haystack fast paths reject Unicode needles.
+            if needle_.iter().all(char::is_ascii) {
+                Utf32String::Ascii(needle_.into_iter().collect::<String>().into_boxed_str())
+            } else {
+                Utf32String::Unicode(needle_.into_boxed_slice())
+            }
         };
         Atom {
             kind,

@@ -14,7 +14,6 @@ use crate::session::turn_context::TurnEnvironment;
 use crate::tools::context::ApplyPatchToolOutput;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolInvocation;
-use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::events::ToolEmitter;
@@ -804,10 +803,9 @@ impl ApplyPatchHandler {
                     .is_some_and(|metadata| metadata.is_file && metadata.size <= 8 * 1024 * 1024)
                 && let Ok(Some(digest)) = fs.checksum_file(&path, false, Some(&sandbox)).await
                 && digest.file_bytes <= 8 * 1024 * 1024
+                && digest.sha256 == prior.mismatch.current_content_sha256
             {
-                if digest.sha256 == prior.mismatch.current_content_sha256 {
-                    reused_failure = Some(prior);
-                }
+                reused_failure = Some(prior);
             }
             let failure_was_reused = reused_failure.is_some();
             let repeated_note = reused_failure.as_ref().map(|prior| format!(
@@ -938,7 +936,7 @@ impl ApplyPatchHandler {
             "cancelled"
         } else if result
             .as_ref()
-            .is_ok_and(|output| output.success_for_logging())
+            .is_ok_and(codex_tools::ToolOutput::success_for_logging)
         {
             "success"
         } else {
@@ -1455,7 +1453,7 @@ async fn run_owned_patch(
                 .unwrap_or_default();
             &unattempted
         } else { runtime.committed_delta() };
-        let result = match result {
+        match result {
             Ok(text) => {
                 let mut output = ApplyPatchToolOutput::from_delta(
                     text,
@@ -1514,8 +1512,7 @@ async fn run_owned_patch(
                 .with_failure(failure))
             }
             Err(error) => Err(error),
-        };
-        result
+        }
     };
     terminal_tasks
         .spawn(async move {

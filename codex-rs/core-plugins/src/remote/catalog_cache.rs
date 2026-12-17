@@ -168,6 +168,48 @@ pub(crate) async fn write_cached_global_directory_plugins(
     }
 }
 
+// Only automatic refreshes consult this marker. It contains no catalog data
+// and shares the positive cache's home, service and account partition.
+pub(super) struct OversizeBackoff {
+    key: RemotePluginCatalogCacheKey,
+    path: PathBuf,
+}
+
+impl OversizeBackoff {
+    pub(super) fn new(codex_home: &Path, config: &RemotePluginServiceConfig, auth: &CodexAuth) -> Self {
+        let key = RemotePluginCatalogCacheKey::global(config, auth);
+        let path = cache_path(codex_home, &key).with_extension(format!(
+            "v{REMOTE_PLUGIN_CATALOG_DISK_CACHE_SCHEMA_VERSION}.{}.oversize",
+            super::MAX_REMOTE_PLUGIN_LIST_BYTES
+        ));
+        Self { key, path }
+    }
+
+    pub(super) fn matches(&self, config: &RemotePluginServiceConfig, auth: &CodexAuth) -> bool {
+        self.key == RemotePluginCatalogCacheKey::global(config, auth)
+    }
+
+    pub(super) async fn active(&self) -> bool {
+        // Missing/unreadable markers and future timestamps never block a fetch.
+        tokio::fs::symlink_metadata(&self.path)
+            .await
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() == 4)
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age < std::time::Duration::from_secs(15 * 60))
+    }
+
+    pub(super) async fn record(self) {
+        // The existing atomic writer serializes () as the four bytes "null".
+        match tokio::task::spawn_blocking(move || super::cache_io::write(&self.path, &(), false)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!("failed to record oversized catalog: {err}"),
+            Err(err) => warn!("failed to join oversized catalog write: {err}"),
+        }
+    }
+}
+
 fn cache_path(codex_home: &Path, cache_key: &RemotePluginCatalogCacheKey) -> PathBuf {
     let cache_key_json = serde_json::to_vec(cache_key).unwrap_or_default();
     let mut cache_key_hash = 0xcbf29ce484222325_u64;

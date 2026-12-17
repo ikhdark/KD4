@@ -587,23 +587,20 @@ impl ProcessExecRequestProcessor {
     }
 
     async fn close_connection_processes(&self, connection_id: ConnectionId) {
-        let controls: Vec<_> = self
-            .sessions
-            .lock()
-            .await
-            .connection_values_mut(connection_id)
-            .filter_map(Option::take)
-            .collect();
-
-        futures::future::join_all(controls.into_iter().map(|control| async move {
-            let _ = control
-                .control_tx
-                .send(ProcessControlRequest {
-                    control: ProcessControl::Kill,
-                    response_tx: None,
-                })
-                .await;
-        })).await;
+        let shutdowns = {
+            let mut sessions = self.sessions.lock().await;
+            let controls = sessions.connection_values_mut(connection_id).filter_map(Option::take);
+            futures::future::join_all(controls.map(|control| async move {
+                let _ = control
+                    .control_tx
+                    .send(ProcessControlRequest {
+                        control: ProcessControl::Kill,
+                        response_tx: None,
+                    })
+                    .await;
+            }))
+        };
+        shutdowns.await;
     }
 
     async fn send_control(

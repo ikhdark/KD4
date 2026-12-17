@@ -237,9 +237,8 @@ pub fn display_page(bytes: &[u8], at_file_start: bool, budget_cutoff: bool) -> D
         Err(error) if budget_cutoff && error.error_len().is_none() && error.valid_up_to() > 0 => {
             // Only the exceptional boundary case uses a second validation;
             // the ordinary text route borrows the first validation's result.
-            let valid = std::str::from_utf8(&bytes[..error.valid_up_to()])
-                .expect("UTF-8 validator identified a valid prefix");
-            DisplayPage::Text(valid)
+            std::str::from_utf8(&bytes[..error.valid_up_to()])
+                .map_or_else(|_| DisplayPage::Unsupported(unknown_page_encoding()), DisplayPage::Text)
         }
         Err(_) => DisplayPage::Unsupported(unknown_page_encoding()),
     }

@@ -29,20 +29,6 @@ function Set-CodexRustSccacheEnvironment {
     $env:SCCACHE_CACHE_SIZE = Get-CodexRustSccacheCacheSize
 }
 
-function Get-CodexRustProcessEnvironmentSnapshot {
-    param([string[]]$Names)
-
-    # Enumerate instead of looking up each value: older .NET can return null
-    # for an existing Win32 variable whose value is empty. Use case-insensitive
-    # entries because a Windows process can inherit a differently cased key.
-    $snapshot = @{}
-    foreach ($name in $Names) { $snapshot[$name] = $null }
-    foreach ($entry in [Environment]::GetEnvironmentVariables("Process").GetEnumerator()) {
-        if ($snapshot.ContainsKey($entry.Key)) { $snapshot[$entry.Key] = $entry.Value }
-    }
-    return $snapshot
-}
-
 function Set-CodexRustEmptyProcessEnvironmentVariable {
     param([string]$Name)
 
@@ -66,30 +52,6 @@ namespace CodexRust {
     }
     if (-not [CodexRust.NativeEnvironment]::Set($Name, "")) {
         throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
-    }
-}
-
-function Restore-CodexRustProcessEnvironment {
-    param([hashtable]$Snapshot)
-
-    $current = Get-CodexRustProcessEnvironmentSnapshot -Names @($Snapshot.Keys)
-    foreach ($name in $Snapshot.Keys) {
-        $value = $Snapshot[$name]
-        if ($value -ceq $current[$name]) { continue }
-        try {
-            if ($null -eq $value) {
-                [Environment]::SetEnvironmentVariable($name, [NullString]::Value, "Process")
-            }
-            elseif ($value -ceq "" -and $PSVersionTable.PSVersion -lt [version]"7.5") {
-                Set-CodexRustEmptyProcessEnvironmentVariable -Name $name
-            }
-            else {
-                [Environment]::SetEnvironmentVariable($name, $value, "Process")
-            }
-        }
-        catch {
-            Write-Warning "Could not restore process environment variable '${name}': $($_.Exception.Message)" -WarningAction Continue
-        }
     }
 }
 

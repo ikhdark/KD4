@@ -1,0 +1,913 @@
+================================================================================
+KD4 BENCHMARK EFFICIENCY & CORRECTNESS AUDIT — 25 FINDINGS
+================================================================================
+Date:           2026-12-16
+Evidence root:  C:\Users\kuh\Desktop\KDR\KD4binarybench\astra-high\results\kd4
+Codebase audit: C:\Users\kuh\Desktop\kd4\codex-rs
+Corpus size:    17 benchmark directories | 102 completed derived task-runs
+                - kd4-astra-high-v7: 12 dirs (14 complete 5-task suites = 70 runs
+                  + 1 partial dir with 1 completed run & 1 unsettled failure = 71
+                  derived runs; includes 3 matched old/new paired suites = 15 pairs)
+                - kd4-astra-high-v3: 5 dirs (31 derived runs + 1 unsettled failure)
+                - Latest complete suite: kd4bb-f61ee3377b9648f8b71e9718b4547963
+                  (2026-12-16 15:06, commit 867de0a9, CLI d883ea0c0c4f)
+Reference:      Frozen Upstream 0.177.3 (v3 3-task snapshot; non-paired context)
+
+--------------------------------------------------------------------------------
+EXECUTIVE BASELINE (71 v7 DERIVED TASK-RUNS | LATEST SUITE f61ee337)
+--------------------------------------------------------------------------------
+Metric                              All 71 v7 Runs      Latest (f61ee337, 5 runs)
+--------------------------------------------------------------------------------
+Total requests                      920 (71 open + 849 fu)  62 (5 open + 57 fu)
+Weighted units (Astra Standard)     7,140,149.4             503,864.8 (7.180 bp)
+Elapsed wall time                   9,640.4s (94.7% model)  647.7s
+  - TTFT share of wall time         4,973.3s (51.6%)        p50 3,501.5 / p90 8,249 ms
+  - Decode share of wall time       4,084.2s (42.4%)        -
+  - Non-model (tools/cargo/startup) 507.8s   ( 5.3%)        -
+Input tokens                        38,904,720              2,611,411
+Cached input (overall hit rate)     35,195,248 (90.47%)     2,339,796 (89.60%)
+Uncached input                      3,709,472               271,615
+  - Opening (entry) uncached        1,598,192 (43.1% unc)   115,722 (entry_cached=0)
+  - Opening cache hit rate          2.52% (3/71 runs > 0)   0.00% (0/5 runs)
+  - Follow-up uncached              2,111,280 (56.9% unc)   155,893
+  - Follow-up cache hit rate        94.33%                  93.75%
+Output tokens (reasoning)           334,183 (112,892 reas)  23,052 (6,795 reas)
+First-compile exit zero             70/71 (98.6%)           5/5 (100.0%)
+Patch events / file touches         96 / 190                7 / 14
+Repeat touches (repeat touch rate)  35 (18.4%; 22/71 runs)  3 (21.4%)
+Comparable reads (repeated / unq)   714 (34=4.76% / 69 unq) 52 (2=3.85% / 1 unq)
+Observed display chars (repeated)   4,840,078 (534,647)     342,888 (37,598)
+Repeated display char share         11.05%                  10.97%
+TTFT median / p90 / p95 / max (ms)  3,058.5 / 11,364 /      3,501.5 / 8,249 / - / -
+                                    16,981 / 59,107
+
+Weighted Unit Cost Decomposition (71 v7 runs, total = 7,140,149.4 WU):
+  1. Follow-up net_growth (tool outputs/new ctx) : 1,773,423.0 WU (24.84%)
+  2. Cached input (at 1/20x)                     : 1,759,762.4 WU (24.65%)
+  3. Opening entry_uncached                      : 1,598,192.0 WU (22.38%)
+  4. Non-reasoning output (at 5x)                : 1,106,455.0 WU (15.50%)
+  5. Reasoning output (at 5x)                    :   564,460.0 WU ( 7.91%)
+  6. Follow-up prev_output re-prefill            :   320,597.0 WU ( 4.49%)
+  7. Follow-up prefix drops (>3 tok)             :    14,713.0 WU ( 0.21%)
+  8. Follow-up 3-token frame delta               :     2,547.0 WU ( 0.04%)
+
+--------------------------------------------------------------------------------
+COVERAGE MATRIX (REQUESTED TARGETS -> FINDING NUMBERS)
+--------------------------------------------------------------------------------
+First-attempt correctness & execution efficiency : F08, F09, F10, F11, F12, F24, F25
+Unnecessary code gen, rewrites & repeat edits    : F13, F14, F15, F22
+Context preservation & redundant reconstruction  : F02, F03, F05, F08, F09, F15, F16, F17, F18
+Repo retrieval accuracy & speculative exploration: F05, F17, F18, F19, F20, F21
+Operation consolidation & inference cycle cuts   : F14, F19, F22, F23
+Uncached input                                   : F01, F02, F03, F04, F05, F06, F07, F09, F15
+Cache hit rate                                   : F01, F02, F04, F05, F06, F25
+Repeat touch rate                                : F13, F14, F25
+Time to first token (TTFT)                       : F14, F22, F24, F25
+Follow-up cache rate                             : F06, F07, F09, F15, F25
+Repeated display characters                      : F09, F14, F15, F16, F25
+
+
+================================================================================
+PART I: UNCACHED INPUT, CACHE HIT RATE & FOLLOW-UP CACHE RATE
+================================================================================
+
+FINDING 01 — `shared_prompt_cache_key` & `transport_session_id` Are Salted With
+             Per-Home `installation_id`, Causing 95.8% Cold Opening Cache Misses
+Targets:     Uncached input | Cache hit rate
+Evidence:
+  - Across 71 v7 runs, opening `entry_input` averages 23,092 tokens (total
+    1,639,536), yet `entry_cached` is 0 on 68/71 runs (95.8%). Total opening
+    cache hit rate is 2.52% (41,344 / 1,639,536), vs 67.8% (28,800 / 42,492) on
+    Upstream 0.177.3 across its own fresh isolated homes. (v3: 1/31 runs > 0.)
+  - Opening `entry_uncached` alone accounts for 1,598,192 tokens = 43.1% of all
+    uncached input and 22.38% of total weighted units across v7.
+  - The 3 lucky hits (`0ec2c92a/overhead`: 19,456; `83d80caf/new/render`: 19,840;
+    `1d5e65d1/layout`: 2,048) prove that `item[0..4]` (~19,840 tokens) is
+    content-identical across tasks of the same binary and IS cacheable whenever
+    two runs accidentally land on the same backend cache shard.
+  - In `kd4bb-f61ee337`, every task had a distinct `x-codex-installation-id`
+    and therefore a distinct `prompt_cache_key` (5 unique UUIDv5 values for 5
+    tasks), yielding `entry_cached = 0` on all 5 runs (`115,722` uncached tok).
+Root Cause:
+  - `codex-rs/model-client/src/client.rs:2137-2199` (`CurrentClientSetup::
+    shared_cache_scope`) derives both `shared_prompt_cache_key` and
+    `transport_session_id` via `Uuid::new_v5(&installation, ...)` where
+    `installation = Uuid::parse_str(&metadata.installation_id)`. Any isolated
+    `CODEX_HOME`, CI worker, ephemeral container, or fresh profile generates a
+    new `installation_id`, defeating cross-thread prefix cache sharing for the
+    exact same account/user and binary.
+Fix:
+  - Key `shared_cache_scope` off a fixed KD4 domain namespace UUID + account/
+    user/fedramp scope (optionally including a binary/prompt-prefix version tag
+    only if routing separation is desired), NOT the per-home `installation_id`.
+Estimated Impact:
+  - Reusing the ~19,840-token prefix on runs 2..5 of each 5-task suite saves
+    ~79,360 uncached tokens (~75,392 WU, ~15% of total suite WU) and lifts
+    overall `input_cached_pct` from ~89.6% to ~93.5%+ without touching behavior.
+
+--------------------------------------------------------------------------------
+
+FINDING 02 — Eager 47.3 KB `agents` Namespace + Multi-Agent Preamble (51.4 KB /
+             ~12,000+ Tokens) Loaded on Every Single-Agent Session
+Targets:     Uncached input | Cache hit rate | Context preservation
+Evidence:
+  - Opening `item[3]` (`additional_tools`) is 92,804 bytes (`22,810` local
+    tokens, 74.8% of the entire 122 KB opening request).
+  - More than half of `additional_tools` is the `agents` namespace: 47,286 bytes
+    across 5 tools, ALL with `defer_loading: None`:
+      * `agents.agent_control` : 20,789 bytes
+      * `agents.agent_team`    : 12,993 bytes
+      * `agents.agent_task`    :  8,918 bytes
+      * `agents.send_message`  :  2,841 bytes
+      * `agents.followup_task` :  1,623 bytes
+  - Combined with `wait` (1,498 B), `item[1]` (`<multi_agent_usage_hint>`,
+    866 B), and `item[2]` (`<multi_agent_mode>`, 1,729 B), single-agent runs
+    pay 51,379 bytes (~12,000+ provider tokens) of unused multi-agent context.
+  - Across all 102/102 benchmark runs, `subagents = 0`, and `item[2]` itself
+    states "No specialization is currently qualified."
+  - Because this sits in the opening prefix, it inflates `entry_input` to
+    23,092 tok/run (+63% over Upstream 0.177.3's 14,164 tok/run) AND adds
+    ~12,000 cached tokens to every follow-up request (~156K cached tok/task,
+    contributing to `cached_input / 20` being 24.65% of total WU).
+Root Cause:
+  - `codex-rs/core/src/tools/spec_plan.rs:500-508` exposes the entire `agents`
+    namespace eagerly whenever `agent_surface_stage != Prohibited`.
+Fix:
+  - Default `agents` namespace schemas to `defer_loading: true` (or expose a
+    compact activation stub resolved via `tool_search` / `context:multi-agent`),
+    and omit multi-agent schemas completely in non-delegating / `exec` single-
+    agent sessions unless explicitly enabled.
+Estimated Impact:
+  - Cuts `entry_input` by ~11,000-12,000 tokens (~50% reduction in opening
+    size), saving ~55,000-60,000 WU/suite when cold AND ~35,000+ WU/suite in
+    reduced cached-input accumulation across all 62+ requests even when warm.
+
+--------------------------------------------------------------------------------
+
+FINDING 03 — 43.9 KB Monolithic `exec` Tool Description Embeds Full TypeScript
+             Declarations & Niche Recipes Eagerly on Turn 0
+Targets:     Uncached input | Context preservation
+Evidence:
+  - `item[3].exec` is 43,954 bytes (`description` = 43,080 chars, 267 lines):
+    ~10 KB of helper prose and ~30 KB of `declare const tools` TypeScript
+    definitions (`CodeModeShape1..N`, `manage_process`, `inspect_files`, etc.).
+  - Across 71 v7 runs (1,454 total nested tool calls), ONLY 4 nested tools were
+    ever used: `read_file` (783), `exec_command` (438), `list_files` (137), and
+    `apply_patch` (96). Zero calls used `create_verified_text`, `guarded_line`,
+    `replace_with_compensation`, `save_selected_text`, `ensure_json_value`, or
+    `emit_file_report`, yet all their contracts are eagerly serialized in every
+    opening prompt despite `context:exec-reference` already existing.
+Root Cause:
+  - `codex-rs/code-mode-protocol/src/description/exec_prompt.rs` and eager
+    TypeScript declaration emission in `spec_plan.rs`.
+Fix:
+  - Keep a lean core `exec` contract (runtime rules + core 4 tools: `read_file`,
+    `exec_command`, `inspect_files/list`, `apply_patch` + `apply_patch_plan` /
+    `review_patch` / `read_files`) in the eager description (~8-12 KB), and
+    move specialized file/JSON/stream/compensation helper recipes and full TS
+    shapes to `context:exec-reference` / `resolve_tool()`.
+Estimated Impact:
+  - Removes ~25-30 KB (~6,000-7,500 tokens) from every opening request and
+    every subsequent turn's context footprint (~350K-450K fewer input tokens
+    per 5-task suite).
+
+--------------------------------------------------------------------------------
+
+FINDING 04 — Unconditional 2.15 KB `Raster image workflow` Injection With
+             Host-Specific Absolute Path Bloats Non-Image Sessions
+Targets:     Uncached input | Cache hit rate
+Evidence:
+  - `item[9]` (`<turn_context_contribution index="3">`, 2,153 bytes, ~430 tok)
+    is injected into 71/71 Rust coding sessions. It documents Pillow chroma-key
+    removal, `scripts/image_gen.py`, `gpt-image-1.5 --background transparent`,
+    and embeds a unique per-run absolute Windows path:
+    `...\kd4bb-...\r1\new\<task>\home\skills\.system\imagegen`.
+  - Every run pays ~430 uncached tokens at opening plus ~430 cached tokens per
+    follow-up turn (~30,000+ wasted tokens per 5-task suite) for an unrelated
+    capability, and embeds volatile per-home paths in developer instructions.
+Root Cause:
+  - `codex-rs/ext/image-generation/src/extension.rs:212-241`
+    (`ImageGenerationExtension::contribute_thread_context`) unconditionally
+    returns the full prose fragment whenever `workflow_assets` is configured.
+Fix:
+  - Replace the eager 2.15 KB workflow block with a 1-line skill pointer in the
+    existing `<skills_instructions>` list (loaded via `read_file("skill:imagegen")`
+    only when raster image generation is requested), or gate injection on image
+    intent / image-tool activation. Omit absolute host paths until loaded.
+
+--------------------------------------------------------------------------------
+
+FINDING 05 — Ancestor `AGENTS.md` Walk Crosses Isolated `-C` Workspace Root and
+             Injects Duplicate ~4.7 KB Repo Instructions (`item[5]` = 9.9 KB)
+Targets:     Uncached input | Cache hit rate | Context preservation |
+             Repository retrieval accuracy
+Evidence:
+  - `item[5]` (`repositoryContext` = 2,476 local tokens, 9,917 bytes) in
+    `kd4bb-f61ee337/layout` (and every benchmark run nested under `Desktop\KDR`)
+    contains TWO full copies of KDR's `AGENTS.md`:
+      1. `C:\Users\kuh\Desktop\KDR\AGENTS.md` (parent repo outside `-C <work>`)
+      2. `...\r1\new\layout\work\AGENTS.md` (the actual isolated workspace copy)
+  - Nearly 50% (~4.7 KB / ~1,150 tokens) of `item[5]` is duplicate rules, AND
+    the parent `AGENTS.md` leaks out-of-scope rules (`KD4binarybench`, parent
+    KDR repo layout) into an isolated copy instructed to "Work solely under the
+    current working directory."
+  - In addition, line 1 of `item[5]` embeds the unique per-run absolute path
+    (`# AGENTS.md instructions for C:\...\kd4bb-...\work`), preventing prefix
+    cache sharing across `item[5..6]` even when `AGENTS.md` content is identical.
+Root Cause:
+  - KD4's `AGENTS.md` discovery walks parent directories past `-C` / project-root
+    boundaries (e.g. `Cargo.toml` / isolated workspace root) without content
+    deduplication or workspace-root clamping, and formats the header using the
+    volatile absolute path before the shared instruction body.
+Fix:
+  - Stop upward `AGENTS.md` traversal at the explicit `-C` / project root (or
+    deduplicate identical/near-identical instruction blocks when an inner root
+    overrides an outer one), and emit shared instruction content BEFORE per-run
+    absolute CWD path metadata so static repo instructions remain cacheable.
+
+--------------------------------------------------------------------------------
+
+FINDING 06 — Trailing `role=developer` Context Notices Cause Deterministic
+             Prefix Cache Drops (100% at `req#1`, 100% at `req#17`, 9/9 on Advice)
+Targets:     Follow-up cache rate | Uncached input | Cache hit rate
+Evidence:
+  - Across all 849 v7 follow-up requests, exact `prev_in - cur_cached` drops
+    follow a striking bimodal distribution:
+      * `drop == 3`   : 752 requests (exact incremental KV cache reuse)
+      * `drop 4..64`  :   0 requests
+      * `drop > 64`   :  97 requests — of which 95 (97.9%) are deterministic
+        drops caused by a trailing `role=developer` item appended at the end of
+        the previous request's `input`:
+          1. `req#1` (71/71 runs = 100%): exact `drop = 124` tokens (8,804
+             uncached tokens wasted) from `item[12]` `<tool_search_sources>`
+             (834 bytes) appended AFTER user prompt `item[10]` & `item[11]`.
+          2. `req#17` (15/15 v7 runs reaching req#17 = 100%, plus 10/10 v3 runs):
+             `drop = 192-210` tokens (~2,970 uncached tokens) from
+             `<workflow_checkpoint>` (1,286 bytes) appended after the 16th tool
+             output — often right before the final answer (`f61ee337/layout`!).
+          3. Mid-turn `Batching advice` (9/9 firings = 100%): exact `drop = 97`
+             tokens (`873` uncached tokens) from the 713-byte developer notice.
+  - Because each trailing developer notice is uncached when sent on `req[k]` AND
+    excluded from the cached prefix on `req[k+1]` (while remaining in `input`),
+    it is effectively billed as uncached input TWICE (~2x its token size).
+Root Cause:
+  - `codex-rs/core/src/session/turn/sampling_retry.rs:152-158` appends
+    `tool_search_sources` via `record_context_notice_if_changed` AFTER the user
+    message (`item[10]`).
+  - `codex-rs/core/src/session/workflow_checkpoint.rs:39,79-83` appends
+    `<workflow_checkpoint>` at `tool_outputs_since_user >= 16` unconditionally
+    (even post-compile / near turn completion).
+  - `codex-rs/core/src/session/turn_execution/convergence.rs:440-451` injects
+    `Batching advice` as a trailing developer message.
+Fix:
+  - Fold `<tool_search_sources>` into the static pre-user developer prefix
+    (`item[0..4]`) whenever the tool router surface is unchanged on turn open
+    (eliminates 100% of `req#1` 124-token drops immediately).
+  - Suppress `<workflow_checkpoint>` when recent validation (`cargo check`) has
+    already succeeded or raise its threshold / fold policy reminders into
+    existing tool-result metadata rather than standalone trailing developer
+    messages.
+  - Gate `Batching advice` accurately (see Finding 22) and avoid injecting it as
+    a cache-breaking trailing developer message.
+
+--------------------------------------------------------------------------------
+
+FINDING 07 — Follow-Up Uncached Input Is Dominated by Oversized Tool Outputs
+             (84.0%) and Previous-Output Re-Prefill (15.2%), Plus Zero-Advance
+             Cache Stalls After Empty/Reasoning-Heavy Cells
+Targets:     Follow-up cache rate | Uncached input
+Evidence:
+  - Across 849 v7 follow-up requests: `input = 37,265,184`, `cached = 35,153,904`
+    (`followup_cache_pct = 94.33%`; latest `f61ee337`: `93.75%`, vs Upstream
+    0.177.3's `96.24%`), `uncached = 2,111,280`:
+      * `net_growth` (new tool outputs / injected context): 1,773,423 (84.0%)
+      * `prev_output` re-prefill (prior turn's output tokens): 320,597 (15.2%)
+      * `prefix_drops > 3` + 3-tok frame: 17,260 (0.8%)
+  - `prev_output` re-prefill creates a 6x cost multiplier on every output token
+    retained in history (5 WU as output + 1 WU as uncached input on the next
+    request!). Giant JS draft cells (`3,168` output tokens in `f61ee337/layout`
+    Cell #11) cost 15,840 WU on generation + 3,171 WU uncached input on Cell #12.
+  - 147 follow-up requests had `net_growth > 4,000` tokens (peaking at `12,256`
+    tokens from a single 48.9 KB tool output in `06ad6b7b/old/overhead` req#3,
+    and `10,000-11,213` tokens repeatedly in `layout` post-patch cells).
+  - Separately, 1 v7 request (`4f4e9c1d/new/lineage req#11`: `drop = 2,230`,
+    `cached` stuck at `47,321`) and 15 v3 requests (`drop = 679-2,346`) suffered
+    zero KV-cache advancement across a prior `cell without tool calls` (e.g.,
+    `req#9` emitted empty `out=""` followed by `req#10` with 845/880 reasoning
+    tokens and a 62-char JS slice).
+Fix:
+  - Cap/compact `custom_tool_call_output` projections (especially post-patch
+    reviews, failed-cell nested dumps, and raw file prints; see Findings 09, 15,
+    16) and discourage multi-kilobyte draft-only JS cells (Finding 14).
+  - Audit empty-output `custom_tool_call_output` (`output: ""`) + minimal-text
+    continuation handling on `previous_response_id` chains to prevent cache-
+    checkpoint skips.
+
+
+================================================================================
+PART II: FIRST-ATTEMPT CORRECTNESS, EXECUTION EFFICIENCY & CELL RELIABILITY
+================================================================================
+
+FINDING 08 — `review_patch` Non-Enumerable `.readbacks` and `.changed` Are
+             Silently Stripped by `store()`/`load()`, Causing 65% (13/20) of
+             All v7 Cell Failures
+Targets:     First-attempt correctness and execution efficiency | Context
+             preservation | Repeated reads
+Evidence:
+  - Across all 71 v7 runs, 20 `code_mode_cell` executions failed with runtime
+    errors. **13 of 20 (65.0%)** crashed directly after the model called
+    `store("review", review)` in the patch cell and then accessed `load("review")`
+    in the next cell:
+      * 8 crashes (40%): `TypeError: Cannot read properties of undefined
+        (reading 'map')` accessing `load("review").readbacks.map(...)`
+        (`06ad6b7b` new/old layout & lineage; `4f4e9c1d` new/old layout;
+        `f2a0a9df` new/layout & old/lineage).
+      * 5 crashes (25%): `TypeError: Cannot read properties of undefined
+        (reading 'sections')` (3x: `f61ee337/layout`, `4f4e9c1d/new/layout`,
+        `f2a0a9df/old/layout`) and `(reading 'omitted')` (2x: `06ad6b7b/old/layout`,
+        `4f4e9c1d/old/layout`) accessing `f.changed.sections` / `f.changed.omitted`.
+  - Each crash wastes a full inference cycle, breaks post-patch verification,
+    and forces the model to call `read_files(..., {full: true})` a second time
+    on files `review_patch` ALREADY read from disk.
+Root Cause:
+  - `codex-rs/code-mode-runtime/src/runtime/file_workflows.js:783-787`:
+      `Object.defineProperty(file, "changed", {value: changed})`
+      `Object.defineProperty({...}, "readbacks", {value: readbacks})`
+    Both omit `enumerable: true`. `store()` serializes only enumerable own
+    properties, silently dropping `.readbacks` and `.changed` across cell
+    boundaries (unlike `diff_turn_changes`, which has explicit retention logic
+    mentioned in `exec_prompt.rs:49`, `review_patch` does not!).
+Fix:
+  - Teach `store()`/`load()` to preserve `review_patch`'s `.readbacks` and
+    `file.changed` views (just as `diff_turn_changes` retains `all_files` and
+    `changed`), OR provide a `store_review` / enumerable-safe wrapper while
+    keeping `text(review)` serialization compact via `toJSON()`.
+
+--------------------------------------------------------------------------------
+
+FINDING 09 — Failed `code_mode_cell` Projection Dumps Full Raw Nested
+             `read_file` Payloads (Up to 37.6 KB / +10,360 Uncached Tokens)
+Targets:     First-attempt correctness and execution efficiency | Uncached input
+             | Follow-up cache rate | Repeated display characters
+Evidence:
+  - In `f61ee337/new/layout` Cell #15 (and mirrored in `06ad6b7b/old/layout`
+    C14, `4f4e9c1d/new/layout` C22, `4f4e9c1d/old/layout` C15, `f2a0a9df/old/
+    layout` C19), the script called `const rs = await read_files(..., {full:true});
+    store("after", rs);` and then threw `TypeError` on `f.changed.sections`.
+  - Even though `nested_effects == "none"` and `store("after", rs)` already
+    persisted both files in JS state (which Cell #16 immediately used via
+    `load("after")` without re-reading!), KD4's failed-cell output dumped
+    **37,627 chars** of raw nested `read_file` JSON + a `read_tool_output`
+    truncation envelope straight into the model context — injecting **+10,360
+    uncached input tokens** on `req#15` for zero value.
+Root Cause:
+  - `codex-rs/core/src/tools/code_mode/response_projection.rs:240`
+    unconditionally extends `content_items` with `nested_result_content_items(
+    nested_results, &nested_presentations)` on cell failure, regardless of
+    whether nested calls were pure read-only `read_file` operations already
+    consumed/stored by the script before the late JS exception.
+Fix:
+  - On failed cells with `without_nested_effects == true`, emit only compact
+    receipt summaries (call_id, tool, path, status, bytes, `source_sha256`,
+    `artifact_id`) for read-only nested calls instead of dumping tens of
+    kilobytes of raw file text into the error response; keep full bodies
+    accessible via `load(...)` (if stored) or `read_tool_output(artifact_id)`.
+
+--------------------------------------------------------------------------------
+
+FINDING 10 — `apply_patch_plan` & Helper Prelude Contract Traps Account for 90%
+             (18/20) of All v7 Cell Failures
+Targets:     First-attempt correctness and execution efficiency
+Evidence:
+  - Beyond the 13 `review_patch` crashes (Finding 08), 5 more of the remaining
+    7 cell failures across 71 v7 runs are KD4 helper prelude contract traps:
+      * 4 crashes (20%): `TypeError: expected replacement lines at plus() at
+        apply_patch_plan()` (`dd04ee1d/overhead`, `7a798559/overhead`,
+        `06ad6b7b/old/lineage`, `06ad6b7b/old/overhead`).
+      * 1 crash (5%): `TypeError: expected an original path, distinct literals
+        and positive count at previewReplacements` (`06ad6b7b/old/render`).
+      * 1 crash (5%): `Error: source_batch: range outside source: src/compare.rs`
+        (`f2a0a9df/old/cleanup` — threw instead of clamping to EOF).
+      * Only 1 crash (5%) was a model JS syntax error (`4049bdcf/layout`).
+  - Failed `cell without tool calls` alone cost `147,338 WU` (2.1% of total WU)
+    and `160.2s` model time across 14 cells (plus 6 more failed cells with
+    nested calls).
+Root Cause:
+  - `codex-rs/code-mode-runtime/src/runtime/file_workflows.js:157-166`:
+    `plus(lines, false, saved)` throws `TypeError("expected replacement lines")`
+    when `lines` is a multiline string OR an empty array `[]` (deletion of a
+    line range), forcing callers into awkward workarounds.
+  - `source_batch.windows()` throws fatally when an end line slightly exceeds
+    `total_lines` rather than clamping with a metadata flag.
+Fix:
+  - In `apply_patch_plan`: accept `lines: []` on inclusive `start..end` ranges
+    as an explicit guarded range deletion (emitting `@@ codex-range` deletion
+    syntax), and optionally split a string on `\n` or give an exact diagnostic
+    naming the offending tuple index and field (`update[k][4]`).
+  - In `source_batch`: clamp `end` to `total_lines` (returning `clamped: true`)
+    instead of aborting an entire multi-file batch cell.
+
+--------------------------------------------------------------------------------
+
+FINDING 11 — Mid-Stream WebSocket/TCP Disconnects Abort Whole Sessions Without
+             Server-Side Outcome Reconciliation (`2/17` Runs Unsettled)
+Targets:     First-attempt correctness and execution efficiency
+Evidence:
+  - 2 of 17 benchmark directories halted mid-suite as `Unsettled CLI outcome`:
+      * `kd4bb-90bb4207/r1/new/repairs`: `websocket closed before
+        response.completed` on turn 1 (`codex.responses_replay_stopped`,
+        `reconnectable_close: false`), terminating `turn.failed` immediately.
+      * `kd4bb-ed01d61d/r1/new/layout`: `IO error: An existing connection was
+        forcibly closed by the remote host (os error 10054)` after Cell #5,
+        discarding all 5 completed cells and failing the entire task.
+  - `kd4bb-90bb4207` also logged 3 `ERROR` lines at startup (`skills scan
+    reached its traversal limit` inside `home/plugins/cache/openai-curated-
+    remote/sites/1.1.7/skills`), wasting startup I/O on unused plugin caches.
+Root Cause:
+  - `codex_core::responses_retry` stops automatic replay whenever a transport
+    stream drops after dispatch because response outcome is unknown, without
+    polling/retrieving the server-side response status or offering a safe
+    continuation strategy when `store=false` / `previous_response_id` was used.
+Fix:
+  - Where the Responses API exposes an in-flight/response ID or idempotency
+    token, query response completion state before declaring the turn failed;
+    if unrecoverable on a read-only/pre-effect step, allow bounded transparent
+    recovery rather than losing multi-minute work. Also bound/skip plugin
+    cache skill scans when no plugin skills are active in `exec` mode.
+
+--------------------------------------------------------------------------------
+
+FINDING 12 — First-Attempt Compile Rate Is 98.6% (70/71), But Target-Dir
+             Overrides Trigger Cold Dependency Rebuilds (4.3-5.4s vs 1.33s)
+Targets:     First-attempt correctness and execution efficiency
+Evidence:
+  - `first_compile_exit_zero` is 70/71 (98.6%) in v7 and 31/31 (100%) in v3.
+    The sole first-compile failure (`4f4e9c1d/new/overhead` Cell #16, exit 101)
+    was a Rust lifetime omission (`error[E0621]: explicit lifetime required in
+    the type of costed`), fixed and verified in 1 follow-up cell (`1.33s`).
+  - However, when the model runs `cargo check` with a fresh/overridden
+    `CARGO_TARGET_DIR=".local/scratch/target"` (e.g. `4f4e9c1d/new/lineage`
+    Cell #13, `a9009437/new/lineage` Cell #15, `8568a976/new/layout` Cell #23),
+    Cargo compiles `memchr`, `proc-macro2`, `quote`, `serde_core`, etc. from
+    scratch (4.3-5.4s and ~1,251 chars of crate-compile output) vs `1.33s` and
+    ~180 chars when reusing the warm target directory.
+Fix:
+  - Surface the pre-configured `CARGO_TARGET_DIR` cleanly in `<environment_
+    context>` (see Finding 19) so the agent never guesses or overrides it with
+    an empty `.local/scratch/target`, and add `--quiet` or tail-only projection
+    for successful `cargo check` dependency compilation noise.
+
+
+================================================================================
+PART III: UNNECESSARY CODE GENERATION, FILE REWRITES & REPEAT TOUCH RATE
+================================================================================
+
+FINDING 13 — Repeat Touch Rate Is 18.4% in v7 (Up to 31.1% in `lineage`) and
+             96% of Extra Patch Events Occur Before/Without Any Compile Failure
+Targets:     Repeat touch rate | Unnecessary code generation, file rewrites,
+             and repeated edit reduction
+Evidence:
+  - Across 71 v7 runs: 96 `patch_events`, 190 `file_touches`, **35 `repeat_
+    touches` (18.4% repeat touch rate)** across **22/71 runs (31.0%)** (v3 is
+    nearly identical: 40/225 = 17.8% across 15/31 runs; latest `f61ee337` is
+    3/14 = 21.4%).
+  - Repeat touches concentrate heavily in multi-file logic tasks:
+      * `lineage` : 19/61 touches = **31.1% repeat rate** (12/14 runs!)
+      * `overhead`: 12/60 touches = **20.0% repeat rate** ( 6/14 runs)
+      * `layout`  :  4/32 touches = **12.5% repeat rate** ( 4/14 runs)
+      * `cleanup` :  0/23 touches = ** 0.0% repeat rate**
+      * `render`  :  0/14 touches = ** 0.0% repeat rate**
+  - Critically, of the 25 extra `patch_events` beyond the first patch per run,
+    **23 occurred BEFORE any `cargo check`**, 1 in the same cell as `cargo
+    check`, and only **1** after a compile error!
+  - In **20 of 22 repeat-touch runs (90.9%)**, the later patch touched ONLY a
+    subset of files ALREADY edited in patch #1 (pure post-patch self-review
+    refinements — e.g. `f61ee337/overhead` Cell #14 re-patched `src/ab.rs` just
+    to swap 2 import lines and tweak a comment string; `f61ee337/lineage`
+    Cell #11 re-patched `efficiency.rs` to fix an edge case spotted only after
+    applying patch #1).
+  - Cost penalty within the same task: runs with `repeat_touches > 0` averaged
+    **+12,948 WU (+12.1%) and +2.1 requests** in `lineage`, and **+13,712 WU
+    (+12.1%), +2.2 requests, and +23.0s** in `overhead`.
+Root Cause:
+  - The model commits `apply_patch_plan` before completing edge-case/import/
+    wording verification, then treats post-patch `review_patch` output as its
+    first real code-review surface and issues a second patch to polish.
+Fix:
+  - Provide an in-memory dry-run / unified-diff preview helper (`preview_patch_
+    plan(plan, before)`) that computes the exact post-image diff and runs
+    JS assertions (import ordering, reference coverage, edge-case checks)
+    BEFORE calling `apply_patch_plan`, converting 2-patch write-review-rewrite
+    cycles into 1 single committed `apply_patch_plan` call.
+
+--------------------------------------------------------------------------------
+
+FINDING 14 — "Draft-in-`store()`, Mutate, Then Patch" Workflow Burns 529.5K WU
+             (7.4% of Cost) and 1,484.9s of Model Time on Redundant Code Gen
+Targets:     Unnecessary code generation, file rewrites, and repeated edit
+             reduction | Time to first token
+Evidence:
+  - Across 71 v7 runs, **24/71 runs** used a multi-step draft-in-store pattern:
+    **47 `cell without tool calls` requests** generated large code strings into
+    `store("body"/"draft"/"candidate")` without calling `apply_patch` — costing
+    **529,472 WU (7.4% of total v7 cost)** and **1,484.9s of model time**
+    (**31.6s average per cell!!**).
+  - Worst offender (`f61ee337/new/layout`):
+      * Cell #11: Generated **11,893 chars (3,168 output tokens = 15,840 WU)**
+        of a full 781-line `src/report.rs` rewrite into `store("body")` —
+        calling ZERO tools.
+      * Cell #12 & #13: Printed `22,304` chars of `load("body")` back to the
+        model to inspect its own draft.
+      * Cell #14: Generated ANOTHER **7,202 chars (1,762 output tokens =
+        8,810 WU)** of `.replace(...)` patches against `load("body")` before
+        finally calling `apply_patch_plan`.
+  - Across `f61ee337`, total `exec` JS code generated was **1.12x to 7.63x**
+    the final Rust diff bytes (`render` 7.63x: 4,134 B JS for +542 B Rust;
+    `cleanup` 4.24x: 4,321 B JS for +1,020 B Rust; `lineage` 2.38x; `overhead`
+    2.36x; total across 71 v7 runs = `770,319` chars of JS code!).
+  - In `layout`, the agent replaced the entire 628-line region (`163..790`) of
+    `src/report.rs` (`+549/-399` lines = +22.8 KB), regenerating hundreds of
+    unchanged lines instead of extracting/reordering helper blocks.
+Root Cause:
+  - Code Mode encourages composing large `String.raw` drafts in JS state across
+    turns rather than applying minimal targeted hunks directly in one patch cell.
+Fix:
+  - Update the `exec` editing guidance to prohibit draft-only `store()` cells
+    that defer `apply_patch_plan` to a later turn: when the edit design is
+    ready, construct and commit the patch in the same cell (using surgical
+    helper-level ranges or JS slice assembly from `before` rather than
+    re-emitting unchanged code verbatim).
+
+--------------------------------------------------------------------------------
+
+FINDING 15 — Oversized `review_patch` Dumps (~41 KB per `layout` Edit) Hit the
+             32 KiB Budget, Set `complete: false`, and Double Post-Patch Cost
+Targets:     Unnecessary code generation / file rewrites | Uncached input |
+             Follow-up cache rate | Context preservation
+Evidence:
+  - In EVERY `layout` run that used `review_patch` (`f61ee337` C14: 41,667c;
+    `f2a0a9df/new` C13: 42,902c; `f2a0a9df/old` C18: 40,834c; `06ad6b7b/old`
+    C12: 41,063c; `06ad6b7b/new` C11: 40,443c; `4f4e9c1d/new` C20: 40,603c;
+    `4f4e9c1d/old` C13: 40,556c), printing `review` / `f.changed` emitted
+    **40-43 KB** of JSON diff sections (+10,500-12,500 uncached input tokens!).
+  - Because the rewritten `src/report.rs` region exceeded `reviewBudget()`
+    (32,768 UTF-16 units in `file_workflows.js:758`), `review_patch` STILL
+    returned `complete: false` with `text_included: false` on tail sections and
+    on `src/main.rs` — guaranteeing a second verification turn!
+Root Cause:
+  - `review_patch` serializes verbose JSON (`before`/`after` line blocks) for
+    the entire rewritten block while capping at 32 KiB, AND the model prints
+    `f.changed` raw via `text(...)` instead of inspecting concise hunk headers.
+Fix:
+  - Add a `summary: true` / `compact: true` option to `review_patch` (returning
+    file hashes, `complete`, hunk coordinate ranges, and compact unified diff
+    only for small hunks, while retaining full `readbacks` in JS memory for
+    in-cell programmatic checks). Never echo 40 KB of already-authored diff
+    text back into model context.
+
+
+================================================================================
+PART IV: CONTEXT PRESERVATION, REPEATED DISPLAY CHARS & REDUNDANT READS
+================================================================================
+
+FINDING 16 — Repeated Display Characters Hit 534,647 Chars (11.05% of Observed
+             Display Output; 18.7% in `layout`) Across 4 Avoidable Echo Loops
+Targets:     Repeated display characters | Context preservation and redundant
+             reconstruction prevention
+Evidence:
+  - Across 71 v7 runs, `observed_display_chars = 4,840,078` and
+    `repeated_display_chars = 534,647` (**11.05%**; latest `f61ee337`:
+    37,598 / 342,888 = 10.97%). By task:
+      * `layout`  : 20,284 / 108,519 chars repeated/run (**18.7%**)
+      * `render`  :  3,087 /  33,924 chars repeated/run (  9.1%)
+      * `lineage` :  7,205 /  67,193 chars in `f61ee337` ( 10.7%)
+      * `overhead`:  6,827 /  90,876 chars repeated/run (  7.5%)
+      * `cleanup` :  2,569 /  38,604 chars repeated/run (  6.7%)
+  - Pairwise line-exposure forensics across all 5 tasks of `f61ee337` (37,598
+    repeated chars) isolates 4 exact root mechanisms:
+      1. **Own-draft echo (`reprint_own_draft`)**: 11 cells across v7 printed
+         117,015 chars of `load("body")` back to the model (`76.4K WU`). In
+         `f61ee337/layout`, C3->C12 (`6,499`c), C11->C12 (`2,102`c), C3->C13
+         (`1,945`c), C3->C11 (`962`c), and C11->C13 (`923`c) account for
+         **12,431 of 17,118 repeated chars (72.6%)**!
+      2. **Outline-then-full-print**: Printing `pub|fn|mod` outlines in Cell N
+         then printing the full file/slices in Cell N+1 (`layout` C2->C3
+         `1,474`c, C4->C5 `1,360`c; `overhead` C2->C3 `1,280`c).
+      3. **Overlapping `rg` -> `rg` and `rg` -> `read_file` echoes**:
+         (`lineage` C2->C3 `1,776`c, C3->C4 `892`c; `cleanup` C2->C3 `1,392`c;
+         `render` C2->C3 `1,613`c).
+      4. **Running `rg` on files already printed from JS memory**:
+         (`overhead` C3->C8 `1,571`c).
+Fix:
+  - Eliminate draft-echo cells (Finding 14).
+  - For `rg` exploratory calls, default to `--files-with-matches` (`-l`) or
+    compact `file:line` index when full reads will follow, and query already-
+    stored JS snapshots (`load(...)`) in-memory instead of re-running `rg` on
+    already-read files.
+  - Track displayed line ranges in the `source_batch` / `show` helper so
+    subsequent slices automatically skip or warn on already-printed spans.
+
+--------------------------------------------------------------------------------
+
+FINDING 17 — Repeated Comparable Reads (34/714 = 4.76%, 1.34 MB Repeated Bytes)
+             Are 88% Concentrated in Post-Patch `layout` & `lineage` Re-Reads
+Targets:     Context preservation and redundant reconstruction prevention |
+             Repository retrieval accuracy
+Evidence:
+  - Across 71 v7 runs: 714 complete comparable reads (20.62 MB), **34 repeated
+    comparable reads** (4.76%, **1,344,788 repeated bytes = 6.52%**):
+      * `layout`  : 15 repeated reads (33.3 KB/run = **12.8%** of read bytes;
+        `f61ee337/layout` hit **64,813 / 262,906 bytes = 24.7% repeated!**)
+      * `lineage` : 15 repeated reads
+      * `overhead`:  4 repeated reads
+      * `cleanup` / `render`: 0 repeated reads
+  - 27 of 71 v7 runs issued a separate post-patch `read_file` cell (`403,976`
+    chars of tool output) after `apply_patch` + `review_patch` had ALREADY read
+    back those exact files at the exact same `content_sha256`.
+Root Cause:
+  - Direct downstream consequence of Finding 08 (`store("review", review)`
+    dropping `.readbacks`) and Finding 13 (multi-patch sequences re-reading
+    files between patch #1 and patch #2).
+Fix:
+  - Preserve `review.readbacks` across `store()`/`load()` (Finding 08) and add
+    an in-session read cache check in `read_files()` that detects unchanged
+    `source_sha256` / already-held post-patch readbacks rather than issuing
+    duplicate `tools.read_file` calls.
+
+--------------------------------------------------------------------------------
+
+FINDING 18 — 69 Unqualified Selector Reads Blind Coverage Accounting and Often
+             Trigger Immediate Follow-Up Full-File Reads (+ Telemetry Artifact)
+Targets:     Context preservation | Repository retrieval accuracy
+Evidence:
+  - 69 `unqualified_reads` occurred across all 5 v7 tasks (`lineage` 18,
+    `layout` 16, `overhead` 16, `cleanup` 11, `render` 8).
+  - Common pattern: calling `tools.read_file({path, selectors: [{kind:"tail",
+    lines: 55}]})` or `{kind:"search", query:...}` (which do not record
+    comparable byte extents), immediately followed on the next turn by
+    `read_files([path], {full: true})` on the exact same file (e.g.,
+    `f61ee337/overhead` C6 -> C7 on `ab/subscription-qualification.md`,
+    `4049bdcf/layout` C5 -> C6 on `src/main.rs`).
+  - Separately, `sampling_boundaries_with_unresolved_context == 1` fired on
+    **71/71 runs**, ALWAYS at `sampling_boundary[0]` (the opening turn before
+    any prior history exists). This conflates normal session-start cold state
+    with genuine mid-session unresolved context boundaries.
+Fix:
+  - For small-to-medium workspace files (<64 KB) that the agent is likely to
+    edit or inspect further, prefer one full `read_files([path], {full: true})`
+    into `store()` instead of a `tail`/`search` selector followed by a full
+    read. Ensure selector reads still emit byte-range coverage metadata when
+    contiguous.
+  - Exclude or separately label `sampling_boundary[0]` (initial turn open) from
+    mid-session `unresolved_context` diagnostics.
+
+
+================================================================================
+PART V: REPOSITORY RETRIEVAL ACCURACY & SPECULATIVE EXPLORATION REDUCTION
+================================================================================
+
+FINDING 19 — 100% of Runs (71/71) Waste Cells Probing Nonexistent Nested
+             `AGENTS.md` Files (88 Cells) and Cargo Env Vars (87 Cells)
+Targets:     Repository retrieval accuracy and speculative exploration
+             reduction | Related operation consolidation
+Evidence:
+  - **88 cells across 71/71 runs (100%)** ran `inspect_files(include:
+    ["AGENTS.md"])` or `rg --glob AGENTS.md` scanning `src/` or `ab/`. Zero
+    nested `AGENTS.md` files existed in any run (`entries: []` 100% of the
+    time; `8568a976/cleanup` even logged a `failed_commands` exit-1 `rg` miss!).
+  - **87 cells across 71/71 runs (100%)** spawned PowerShell (`Get-Item Env:
+    CARGO_TARGET_DIR...; Get-Command cargo`) to probe Cargo paths/target dir —
+    and `f61ee337/layout` spent TWO consecutive turns (Cells #9 AND #10,
+    totaling 13.3s TTFT!) probing `CARGO_TARGET_DIR` & `cargo.exe` twice!
+Root Cause:
+  - Opening context (`item[0]`) instructs the model to "Read applicable
+    repository guidance", while `item[5]`/`item[7]` never state whether nested
+    `AGENTS.md` files exist in the workspace, and `<environment_context>` omits
+    toolchain / build-cache env vars (`CARGO_TARGET_DIR`) when present.
+Fix:
+  - Include a 1-line discovery manifest in `<environment_context>` (or `item[5]`):
+    e.g., `nested_agents_md: none` (or list exact relative paths if any exist)
+    and key build-cache env presence (`CARGO_TARGET_DIR` set/unset) when a
+    Cargo workspace is detected. Immediately eliminates ~175 speculative probe
+    operations (~1-2 turns saved per session!).
+
+--------------------------------------------------------------------------------
+
+FINDING 20 — Speculative `rg` Symbol Guesses Cause 92.3% (12/13) of All Failed
+             Commands in v7 (6 Repeats of the Exact Same Miss in `layout`)
+Targets:     Repository retrieval accuracy and speculative exploration reduction
+Evidence:
+  - Across 71 v7 runs, 12 of 13 non-zero commands are `rg` misses (11 exit-1
+    no-matches + 1 exit-2 typo path `src/useage` in `4049bdcf/layout`).
+  - In `layout` alone, **6 separate runs** (`c203a72c`, `06ad6b7b` old & new,
+    `4f4e9c1d` new, `f61ee337` new, plus `4049bdcf` path typo) speculatively
+    guessed `session_report|SessionReport|print_session|render_session` in `src`
+    BEFORE listing `src/` (`src/report.rs` uses `pub fn report(...)`).
+  - In the latest binary `d883ea0c` (`f61ee337/layout` Cell #1), that `rg`
+    exit-1 miss escalated into `status = "failed"`, `failed_commands = 1`, and
+    `nested_failures = 1` while `confirmed_search_misses = 0` (classification
+    regression compared to older builds where `rg` exit 1 was `completed`!).
+Fix:
+  - List `src/` filenames first (or read `src/main.rs` module map) before
+    running speculative symbol-name regexes.
+  - Fix `rg` exit-code 1 handling in `d883ea0c` so a valid ripgrep zero-match
+    exit-1 is classified as `confirmed_search_miss` (non-fatal) rather than a
+    `nested_failure` / failed command.
+
+--------------------------------------------------------------------------------
+
+FINDING 21 — Over-Broad Full-File Ingestion Reads 3.14x More Files Than Edited
+             (31.8% Edit-to-Read Precision; 19.67 MB Read Across 71 Runs)
+Targets:     Repository retrieval accuracy and speculative exploration reduction
+Evidence:
+  - Across 71 v7 runs: 487 distinct file reads vs 155 distinct files edited
+    (**31.8% edit-to-read ratio**), ingesting **19.67 MB** of source bytes:
+      * `render`  : 8.4 files read (127 KB) -> 1.0 edited (**11.9%**)
+      * `layout`  : 7.2 files read (254 KB) -> 2.0 edited (**27.7%**)
+      * `cleanup` : 4.5 files read (167 KB) -> 1.5 edited (**34.3%**)
+      * `lineage` : 7.1 files read (493 KB) -> 3.0 edited (**42.0%**)
+      * `overhead`: 7.2 files read (386 KB) -> 3.4 edited (**47.5%**)
+  - Full-file reads (`{full: true}`) are routinely pulled for reference-only
+    files (`Cargo.toml`, `src/util/time.rs`, `src/rollout/session.rs` >100 KB),
+    inflating JS memory and prompting extra follow-up slicing turns.
+Fix:
+  - Use a targeted 2-tier retrieval workflow: list files + `rg` definitions/call
+    sites first; only `{full: true}`-load files slated for editing or deep
+    control-flow tracing, while reading reference-only signatures via bounded
+    line ranges in the same consolidated discovery cell.
+
+
+================================================================================
+PART VI: OPERATION CONSOLIDATION & REDUNDANT INFERENCE CYCLE REDUCTION
+================================================================================
+
+FINDING 22 — Tool-Free JS Cells (`cell without tool calls`) Consume 26.6% of
+             All Requests (245/920), 25.6% of Weighted Units, and 35.0% of Time
+Targets:     Related operation consolidation and redundant inference cycle
+             reduction | Time to first token
+Evidence:
+  - Across 71 v7 runs, **245 of 920 requests (26.6%)** executed a JS `exec`
+    cell with ZERO nested tool calls, consuming **1,828,181 WU (25.6% of total
+    cost)** and **3,375.5s (35.0% of total wall time!!)**:
+      * `slice_stored_files`  : 137 reqs | 808,130 WU (11.3%) | 1,358.9s | 1.77 MB out
+      * `draft_code_in_store` :  47 reqs | 529,472 WU ( 7.4%) | 1,484.9s | 189 KB out
+      * `post_patch_js_verify`:  36 reqs | 266,825 WU ( 3.7%) |   291.5s | 164 KB out
+      * `failed_cell`         :  14 reqs | 147,338 WU ( 2.1%) |   160.2s |  49 KB out
+      * `reprint_own_draft`   :  11 reqs |  76,416 WU ( 1.1%) |    80.0s | 117 KB out
+  - Typical waste: `f61ee337/layout` loads `src/metrics.rs` in Cell #4, then
+    burns **5 consecutive inference requests (Cells #5-#9)** slicing 30-60 line
+    windows from `load("more")[0]` instead of printing all needed structs/
+    functions in Cell #4 or #5!
+  - Overall, **538/920 requests (58.5%)** execute 0 or 1 nested tool calls
+    (275 with 0; 263 with 1).
+  - Meanwhile, `Batching advice` (`convergence.rs:440`) misfires: in 4/9 cases
+    it fired after a `cell without tool calls`, in 5/9 cases the next turn was
+    already an `edit`, and in 3/9 cases the next turn stayed `cell without tool
+    calls` — all while incurring a 97-token cache drop (Finding 06).
+Root Cause:
+  - Models default to a 2-phase "load into `store()` and print only outlines ->
+    slice tiny windows one request at a time" idiom, AND `convergence.rs:331`
+    returns early on `observation.calls == 0`, so multi-turn `slice_stored_files`
+    streaks are invisible to convergence tracking!
+Fix:
+  - Combine initial `read_files` + target section printing in the SAME cell
+    (skipping the outline-only intermediate turn when the target file is known,
+    e.g., `src/report.rs` in `layout`).
+  - Combine post-patch JS verification + `cargo check` (+ `deliver: true`) into
+    ONE single verification cell instead of splitting across 2-3 separate turns.
+  - Fix `convergence.rs` to distinguish productive multi-op JS cells from
+    serial 1-window `load()` slicing, and suppress `Batching advice` once the
+    turn has already gathered primary edit targets.
+
+--------------------------------------------------------------------------------
+
+FINDING 23 — Under-Adoption of `// @exec: {"deliver": true}` Wastes 30 Extra
+             Final Inference Cycles (42.3% of Runs; 133.8K WU, 143.8s)
+Targets:     Related operation consolidation and redundant inference cycle
+             reduction
+Evidence:
+  - 41/71 v7 runs (57.7%) used `// @exec: {"deliver": true}` in the `cargo
+    check` cell (`4/5` in latest `f61ee337`), publishing the final answer
+    directly with zero trailing inference turn.
+  - The remaining **30/71 runs (42.3%)** incurred **31 post-compile requests**
+    (29 `message only` + 1 `cell without tool calls` -> `message only`),
+    wasting **133,783.5 WU** (`4,255 WU` and `4.62s` per avoided final turn,
+    re-sending 50K-80K cached tokens just to format a 3-sentence summary!).
+  - Example: `f61ee337/layout` ran `cargo check` (exit 0) in Cell #16, then ran
+    a pure-JS check in Cell #17 (triggering `<workflow_checkpoint>` + 200-token
+    cache drop!), then ran Req #18 (`message only`) — burning 2 full 80K-token
+    cycles after compilation already succeeded.
+Fix:
+  - Strengthen `deliver: true` prompting/ergonomics for deterministic final
+    validation cells (`cargo check` + `require_checks` -> direct final text),
+    and bundle post-patch JS assertions inside the same `deliver: true`
+    validation cell before `cargo check`.
+
+
+================================================================================
+PART VII: TIME TO FIRST TOKEN (TTFT) & CROSS-BUILD REGRESSION ANALYSIS
+================================================================================
+
+FINDING 24 — TTFT Accounts for 51.6% of Total Wall Time (4,973.3s / 9,640.4s)
+             and Is Driven by Hidden Reasoning Spikes, Not Prefill Size
+Targets:     Time to first token | First-attempt correctness & efficiency
+Evidence:
+  - Across all 71 v7 runs (9,640.4s total elapsed):
+      * `model_ms`  = 9,132.7s (**94.7%** of wall time)
+      * `ttft_ms`   = 4,973.3s (**51.6%** of wall time!)
+      * `decode_ms` = 4,084.2s (**42.4%** of wall time)
+      * local tools + cargo + startup = only 507.8s (**5.3%**)
+  - Across all 920 v7 requests: `TTFT mean = 5,405.8 ms`, `p50 = 3,058.5 ms`,
+    `p90 = 11,364 ms`, `p95 = 16,981 ms`, `max = 59,107 ms` (latest `f61ee337`:
+    `p50 = 3,501.5 ms`, `p90 = 8,249 ms` vs Upstream `p50 = 1,750 ms`,
+    `p90 = 2,726 ms`).
+  - Prefill size does NOT explain high TTFT — `uncached_input` is INVERSELY
+    correlated with TTFT because opening requests have `reas = 0`:
+      * `10k-25k uncached` (n=86) : p50 =  1,795 ms | p90 =  2,724 ms | max =  4,923 ms
+      * `3k-10k uncached`  (n=218): p50 =  3,003 ms | p90 =  9,112 ms | max = 22,105 ms
+      * `1k-3k uncached`   (n=398): p50 =  4,026 ms | p90 = 12,671 ms | max = 52,484 ms
+      * `<1k uncached`     (n=218): p50 =  2,892 ms | p90 = 14,900 ms | max = 59,107 ms
+  - Instead, **hidden reasoning tokens (`reasoning_output`)** explain almost
+    the entire TTFT tail:
+      * `reas = 0`        (n=341): mean =  2,226 ms | p50 =  1,861 ms | p90 =  3,405 ms
+      * `reas 1-500`      (n=522): mean =  5,314 ms | p50 =  4,410 ms | p90 =  9,841 ms
+      * `reas 501-1500`   (n= 49): mean = 22,113 ms | p50 = 19,253 ms | p90 = 36,220 ms
+      * `reas 1500+`      (n=  8): mean = 44,621 ms | p50 = 46,852 ms | max = 59,107 ms
+  - By request lifecycle: **`req#6-10` (synthesis/drafting)** has mean TTFT =
+    **9,879 ms** (p50 = 6,459 ms, p90 = 21,274 ms — 5.1x higher than `req#0`
+    at 1,948 ms), and **`cell without tool calls` (`mean = 7,237 ms`)** +
+    **`edit` (`mean = 7,034 ms`)** dominate total TTFT latency (e.g., `4f4e9c1d/
+    new/lineage` req#9 + req#10 burned 36.7s + 24.7s = **61.4s of TTFT alone**
+    on two draft/slice JS cells before patching!).
+Fix:
+  - Eliminating redundant mid-turn `cell without tool calls` (Finding 22),
+    draft-in-store splits (Finding 14), and pre-compile repeat-touch cycles
+    (Finding 13) directly removes the highest-TTFT requests (saving ~25-40% of
+    total TTFT wall time even at constant `effort="high"`).
+  - Where policy/plan allows step-level effort control, keep `effort="high"`
+    for design/edit synthesis while downgrading mechanical read/slice/compile-
+    verification/final-summary continuations to lower reasoning effort.
+
+--------------------------------------------------------------------------------
+
+FINDING 25 — Paired A/B (`old` vs `new`, 15 Pairs) & Chronological v7 Trends
+             Show Commentary Suppression Worked, But Cost/Latency Plateaued
+             and Apparent Gains Were Masked by One Lucky Entry-Cache Hit
+Targets:     All metrics (execution efficiency, cache hit rate, follow-up cache,
+             repeat touch rate, TTFT, repeated display chars)
+Evidence:
+  - Across the 3 matched paired v7 suites (`kd4bb-747c30ba`, `kd4bb-5ba67ebe`,
+    `kd4bb-83d80caf`; `old` CLI `7f00078e` vs `new` CLI `12e5b5a9`, 15 pairs):
+      * `commentary`             : 3 -> 0 (-100%; down from 5-7 in early builds)
+      * `repeated_display_chars` : 115,805 -> 102,331 (-11.6%)
+      * `weighted_units`         : 1,549,641 -> 1,532,153 (-17,488 WU, -1.1%)
+        CRITICAL: 100% of that -17,488 WU gain came from ONE random warm-shard
+        hit (`entry_cached = 19,840` = 18,848 WU saved) in `83d80caf/new/render`!
+        Without that single cold-shard lottery hit, `new` was **+1,360 WU
+        (+0.1%) WORSE** than `old`.
+      * `elapsed_ms`             : 2,069.6s -> 2,158.3s (+4.3% slower)
+      * `requests`               : 194 -> 203 (+4.6%)
+      * `repeat_touches`         : 4 -> 7 (+75.0%)
+      * `repeated_reads`         : 10 -> 15 (+50.0%)
+      * `ttft_p90_ms`            : 10,528 -> 14,284 ms (+35.7%)
+      * `first_compile_exit_zero`: 15/15 -> 14/15 (-6.7%)
+  - Across all 14 complete v7 suites chronologically, total suite cost has
+    oscillated inside a narrow **477.5K - 550.0K WU** band (`c203a72c`: 477.5K;
+    latest `f61ee337` CLI `d883ea0c`: **503.9K WU**, 62 reqs, 647.7s, 89.60%
+    cache hit, 93.75% follow-up cache, 3/14 repeat touches, 37,598 repeated
+    display chars, 0 commentary, `ttft_p90` improved to 8,249 ms).
+  - Conclusion: Micro-tuning commentary/prompt wording alone has hit a hard
+    ~480K-505K WU floor. Breaking below ~300K-350K WU and <400s wall time on
+    v7 requires the structural fixes in Findings 01-24.
+
+
+================================================================================
+PRIORITIZED REMEDIATION ROADMAP (HIGHEST ROI FIRST)
+================================================================================
+Priority  Finding(s)  Change                                   Projected Suite Win (v7)
+--------------------------------------------------------------------------------
+P0        F01         Remove `installation_id` salt from       -75K WU (-15%)
+                      `shared_prompt_cache_key` &              Cache hit: 89.6% -> ~93.5%
+                      `transport_session_id`                   Entry uncached: -68%
+P0        F02, F03,   Defer 47.3 KB `agents` namespace, slim   -60K to -95K WU (-12-19%)
+          F04, F05    43.9 KB `exec` schema, remove eager      Entry input: 23.1K -> ~10-12K
+                      2.15 KB imagegen & duplicate AGENTS.md   Lower cached cost every turn
+P0        F08, F09,   Preserve `review.readbacks`/`.changed`   Eliminates 90% of cell crashes,
+          F10, F15    across `store()`, stop dumping raw       -15K to -25K WU/suite,
+                      37 KB nested reads on failed cells,      Repeated reads: -60-80%,
+                      compact `review_patch`, fix `plus([])`   Follow-up cache: +0.8-1.5 pp
+P1        F14, F22,   Eliminate draft-in-`store()` & serial    -80K to -130K WU (-16-26%)
+          F16, F24    `load()` micro-slicing cells; bundle     Wall time / TTFT: -25-35%
+                      read+slice and check+`deliver:true`      Repeated display chars: -50-70%
+P1        F13         Add in-memory `preview_patch_plan()`     Repeat touch rate: 18.4% -> <5%
+                      so edge-case review happens pre-commit   -10K to -15K WU on multi-file tasks
+P1        F06         Move `<tool_search_sources>` into pre-   Eliminates 98% of follow-up
+                      user prefix; gate `<workflow_checkpoint>` prefix drops (~1-2K WU/suite,
+                      and `Batching advice` cleanly            cleaner follow-up cache rate)
+P2        F19, F20,   Add `nested_agents_md` + Cargo env to    Eliminates ~2 probe cells/run,
+          F23         `<environment_context>`; fix `rg` exit 1 92% of failed commands, and
+                      classification; boost `deliver:true`     ~9K-10K WU on trailing final turns
+P2        F11, F12,   Reconcile mid-stream transport drops;    Eliminates unsettled benchmark
+          F18         preserve warm `CARGO_TARGET_DIR`; fix    aborts; faster `cargo check`;
+                      opening `unresolved_context` labeling    cleaner coverage telemetry
+================================================================================

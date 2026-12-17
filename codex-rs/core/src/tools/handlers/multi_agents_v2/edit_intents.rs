@@ -134,7 +134,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                 }
                 let result = async {
                     let thread_id = ThreadId::from_string(&thread).map_err(|e| e.to_string())?;
-                    let recipient = path.parse::<AgentPath>().map_err(|e| e.to_string())?;
+                    let recipient = path.parse::<AgentPath>()?;
                     control.ensure_agent_in_tree(thread_id).await.map_err(|e| e.to_string())?;
                     let text = advisory_text.get_or_init(|| {
                         let warnings = serde_json::to_string(&warnings).map_err(|e| e.to_string())?;

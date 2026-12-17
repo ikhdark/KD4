@@ -408,7 +408,7 @@ impl ConnectionDriver {
 
     fn handle_event(&mut self, event: DriverEvent) -> bool {
         match event {
-            DriverEvent::HostMessage(message) => self.handle_host_message(message),
+            DriverEvent::HostMessage(message) => self.handle_host_message(*message),
             DriverEvent::DelegateCompleted { id, result } => self.complete_delegate(id, result),
             DriverEvent::DelegateTimeoutPause { id, paused } => self.pause_delegate_timeout(id, paused),
             DriverEvent::RequestCancelled(id) => self.cancel_request(id),

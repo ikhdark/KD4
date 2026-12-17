@@ -52,7 +52,7 @@ fn merge_windows_env_layers(
     #[cfg(not(windows))]
     let key_for = |name: &OsStr| name.as_encoded_bytes().to_ascii_lowercase();
 
-    let mut winners = index_env_layer(inherited, &key_for);
+    let mut winners = index_env_layer(inherited, key_for);
     winners.extend(index_env_layer(explicit, key_for));
     winners.into_values().collect()
 }

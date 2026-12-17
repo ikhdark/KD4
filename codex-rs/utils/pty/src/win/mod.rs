@@ -103,16 +103,20 @@ impl RegisteredProcessWait {
             .map_err(|_| IoError::other("process handle lock poisoned"))?
             .as_raw_handle();
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let context = Box::into_raw(Box::new(Some(sender)));
+        let context = NonNull::from(Box::leak(Box::new(Some(sender))));
         // SAFETY: The callback and stable context match the Win32 signature.
         // A null environment uses the default pool.
         let wait = unsafe {
-            CreateThreadpoolWait(Some(process_wait_callback), context.cast(), std::ptr::null_mut())
+            CreateThreadpoolWait(
+                Some(process_wait_callback),
+                context.as_ptr().cast(),
+                std::ptr::null_mut(),
+            )
         };
         let Some(wait) = NonNull::new(wait) else {
             let error = IoError::last_os_error();
             // SAFETY: Registration failed without arming a callback.
-            drop(unsafe { Box::from_raw(context) });
+            drop(unsafe { Box::from_raw(context.as_ptr()) });
             return Err(error);
         };
         // SAFETY: The process handle cannot be replaced, and the resulting
@@ -121,7 +125,7 @@ impl RegisteredProcessWait {
         unsafe { SetThreadpoolWait(wait.as_ptr(), handle.cast(), std::ptr::null_mut()) };
         Ok(Self {
             wait,
-            context: NonNull::new(context).expect("Box pointer is non-null"),
+            context,
             receiver,
             _process: process,
         })
@@ -349,11 +353,14 @@ impl std::future::Future for WinChild {
                 Poll::Ready(Err(err).context("Failed to retrieve process exit status"))
             }
             Ok(None) => {
-                if self.waiter.is_none() {
-                    self.waiter = Some(RegisteredProcessWait::new(Arc::clone(&self.proc))?);
-                }
                 // The same receiver replaces the registered waker on each poll.
-                let waiter = self.waiter.as_mut().expect("process wait is registered");
+                let waiter = match &mut self.waiter {
+                    Some(waiter) => waiter,
+                    None => {
+                        let waiter = RegisteredProcessWait::new(Arc::clone(&self.proc))?;
+                        self.waiter.insert(waiter)
+                    }
+                };
                 match std::future::Future::poll(Pin::new(&mut waiter.receiver), cx) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(result) => {

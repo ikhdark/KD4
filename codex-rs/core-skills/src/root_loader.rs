@@ -185,7 +185,6 @@ where
     // Preserve discovery priority independently of completion order. Limit
     // concurrent root scans, each of which also bounds per-file work.
     const MAX_CONCURRENT_ROOTS: usize = 4;
-    let roots = roots.into_iter().collect::<Vec<_>>();
     let mut results = futures::stream::iter(roots.into_iter().enumerate())
         .map(|(index, root)| async move {
         let publication = plugin_skill_snapshots.map(PluginSkillSnapshots::cache_identity);

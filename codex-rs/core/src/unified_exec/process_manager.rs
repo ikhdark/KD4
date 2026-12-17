@@ -862,7 +862,7 @@ impl Drop for PendingProcessRegistration {
                 let process = cleanup
                     .primary_process
                     .as_ref()
-                    .expect("command Begin follows attached process");
+                    .unwrap_or_else(|| unreachable!("command Begin follows attached process"));
                 let append = self.register_startup_append(&mut owners, process);
                 (startup, Arc::clone(process), append)
             })
@@ -1135,7 +1135,7 @@ fn start_direct_completion(
     let process = registration
         .primary_process
         .as_ref()
-        .expect("completion follows an attached process and accepted command Begin")
+        .unwrap_or_else(|| unreachable!("completion follows an attached process and accepted command Begin"))
         .clone();
     let cleanup = registration.retain_cleanup(failure.is_some());
     registration.committed = true;
@@ -1436,8 +1436,16 @@ impl UnifiedExecProcessManager {
         // consumed bytes. Neither the worker nor a timed-out poll acknowledges
         // bytes. No suspension follows a successful commit.
         let commit = async {
-            let mut buffer = handles.output_buffer.lock().await;
-            let mut store = self.process_store.lock().await;
+            let (mut buffer, mut store) = loop {
+                {
+                    let buffer = handles.output_buffer.lock().await;
+                    if let Ok(store) = self.process_store.try_lock() {
+                        break (buffer, store);
+                    }
+                }
+                // Wait for contention to clear without pinning output delivery.
+                drop(self.process_store.lock().await);
+            };
             let matches = store.processes.get(&process_id)
                 .is_some_and(|entry| Arc::ptr_eq(&entry.process, process));
             if !matches {
@@ -1917,7 +1925,7 @@ impl UnifiedExecProcessManager {
             let startup = registration
                 .pending_startup_completion
                 .take()
-                .expect("a direct process still owns its accepted Begin");
+                .unwrap_or_else(|| unreachable!("a direct process still owns its accepted Begin"));
             let completion = start_direct_completion(
                 registration,
                 context,
@@ -2250,29 +2258,30 @@ impl UnifiedExecProcessManager {
         );
 
         // A preceding poll may have retired this process while we queued.
-        let store = self.process_store.lock();
-        let store = if input_operation {
-            let Some(store) = poll_stdin_before(Some(admission_deadline), cancellation, store).await else {
-                return Ok(not_admitted());
+        {
+            let store = self.process_store.lock();
+            let store = if input_operation {
+                let Some(store) = poll_stdin_before(Some(admission_deadline), cancellation, store).await else {
+                    return Ok(not_admitted());
+                };
+                store
+            } else {
+                let Ok(store) = tokio::time::timeout_at(admission_deadline, store).await else {
+                    return Ok(not_admitted());
+                };
+                store
             };
-            store
-        } else {
-            let Ok(store) = tokio::time::timeout_at(admission_deadline, store).await else {
-                return Ok(not_admitted());
-            };
-            store
-        };
-        if observation == WriteStdinObservation::BackgroundCompletion {
-            if !store.processes.get(&process_id).is_some_and(|entry| {
-                Arc::ptr_eq(&entry.process, locked_process)
-                    && Self::background_completion_ready(entry)
-            }) {
-                return Err(UnifiedExecError::UnknownProcessId { process_id });
+            if observation == WriteStdinObservation::BackgroundCompletion {
+                if !store.processes.get(&process_id).is_some_and(|entry| {
+                    Arc::ptr_eq(&entry.process, locked_process)
+                        && Self::background_completion_ready(entry)
+                }) {
+                    return Err(UnifiedExecError::UnknownProcessId { process_id });
+                }
+            } else if let Some(response) = Self::finished_stdin_response(&store, &request) {
+                return response;
             }
-        } else if let Some(response) = Self::finished_stdin_response(&store, &request) {
-            return response;
         }
-        drop(store);
         if request.acknowledge_only && prepared_handles.tty {
             return Err(UnifiedExecError::process_failed(
                 "acknowledge_only requires piped stdin, not a terminal; input was not delivered".into(),

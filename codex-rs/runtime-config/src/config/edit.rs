@@ -370,17 +370,17 @@ impl<'a> ConfigDocument<'a> {
 
         match parent.get_mut("disabled_tools") {
             Some(TomlItem::Value(toml_edit::Value::Array(array))) => {
-                let entry = new_items
-                    .as_array_mut()
-                    .expect("disabled tools serialize to an array")
-                    .remove(0);
+                let Some(items) = new_items.as_array_mut() else {
+                    return false;
+                };
+                let entry = items.remove(0);
                 array.push(entry);
             }
             Some(TomlItem::ArrayOfTables(tables)) => {
-                let mut entry = new_items
-                    .into_array_of_tables()
-                    .expect("disabled tools serialize to an array of inline tables")
-                    .remove(0);
+                let Ok(mut items) = new_items.into_array_of_tables() else {
+                    return false;
+                };
+                let mut entry = items.remove(0);
                 // Emit after all parsed tables, including interleaved child tables
                 // of the preceding records, so none attach to the new record.
                 entry.set_position(Some(isize::MAX));
@@ -470,16 +470,17 @@ impl<'a> ConfigDocument<'a> {
                 return Ok(false);
             };
 
-            if self.skill_index.is_none() {
+            let index = if let Some(index) = &mut self.skill_index {
+                index
+            } else {
                 let mut index: HashMap<SkillConfigSelector, Vec<usize>> = HashMap::new();
                 for (position, table) in overrides.iter().enumerate() {
                     if let Some(selector) = read_skill_config_selector(table, &mut self.skill_paths)? {
                         index.entry(selector).or_default().push(position);
                     }
                 }
-                self.skill_index = Some(index);
-            }
-            let index = self.skill_index.as_mut().expect("skill selector index initialized");
+                self.skill_index.insert(index)
+            };
             let existing_indices = index.entry(selector.clone()).or_default();
 
             if existing_indices.is_empty() {

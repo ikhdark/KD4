@@ -3623,7 +3623,7 @@ impl TurnTimingState {
         if state.tool_calls.len() >= MAX_TOOL_CALL_TIMINGS {
             state.tool_call_timing_overflow = state.tool_call_timing_overflow.saturating_add(1);
             state.archive_record(&mut archive, true, || ArchiveEvent::ToolCall {
-                call: tool_call,
+                call: Box::new(tool_call),
                 relay_delivered_at_ns: timing.relay_delivered_at_ns,
                 handler_lifecycle_events_omitted_count: timing.handler_lifecycle_events_omitted_count,
             });

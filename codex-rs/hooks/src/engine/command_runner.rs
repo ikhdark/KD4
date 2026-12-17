@@ -263,16 +263,14 @@ async fn run_owned_command(
                 let Some(pid) = owned.child.id() else {
                     return Err(HookLaunchError::Containment(
                         io::Error::other("spawned hook process has no process id"),
-                        process,
+                        Box::new(process),
                     ));
                 };
-                if let Err(err) = begin_hook_launch(&launch_state, timeout_deadline) {
-                    // Dropping a process starts retained cleanup, including
-                    // for a suspended child received after caller timeout.
-                    return Err(err);
-                }
+                // Dropping a process starts retained cleanup, including
+                // for a suspended child received after caller timeout.
+                begin_hook_launch(&launch_state, timeout_deadline)?;
                 if let Err(err) = owned.managed.root.attach_and_resume(pid) {
-                    return Err(HookLaunchError::Containment(err, process));
+                    return Err(HookLaunchError::Containment(err, Box::new(process)));
                 }
             }
             Ok(process)
@@ -497,7 +495,7 @@ enum HookLaunchError {
     Deadline,
     Spawn(io::Error),
     #[cfg(windows)]
-    Containment(io::Error, HookProcess),
+    Containment(io::Error, Box<HookProcess>),
 }
 
 fn begin_hook_launch(state: &AtomicU8, deadline: TokioInstant) -> Result<(), HookLaunchError> {
@@ -547,11 +545,11 @@ impl HookProcess {
 
     #[cfg(windows)]
     fn running(&self) -> &RunningHook {
-        self.running.as_ref().expect("owned hook process")
+        self.running.as_ref().unwrap_or_else(|| unreachable!("owned hook process"))
     }
 
     fn running_mut(&mut self) -> &mut RunningHook {
-        self.running.as_mut().expect("owned hook process")
+        self.running.as_mut().unwrap_or_else(|| unreachable!("owned hook process"))
     }
 
     fn reaped(&mut self) {
@@ -637,22 +635,19 @@ impl RunningHook {
         // Send the root kill immediately, rather than waiting out the Job
         // termination budget before trying the fallback. Waiting for both
         // operations happens under one caller budget; this task retains custody.
-        let status = {
-            // On Windows forced termination can report an ordinary-looking
-            // numeric exit code. Only a status observed before our kill is
-            // authoritative for interpreting hook decisions.
-            let before_kill = self.child.try_wait().ok().flatten();
-            Self::log_root_kill(self.child.start_kill());
-            #[cfg(windows)]
-            if let Err(err) = self.managed.terminate().await {
-                tracing::warn!("failed to terminate hook process Job Object: {err:?}");
-            }
-            if let Err(err) = self.child.wait().await {
-                tracing::warn!("failed to reap hook process: {err:?}");
-            }
-            before_kill
-        };
-        status
+        // On Windows forced termination can report an ordinary-looking
+        // numeric exit code. Only a status observed before our kill is
+        // authoritative for interpreting hook decisions.
+        let before_kill = self.child.try_wait().ok().flatten();
+        Self::log_root_kill(self.child.start_kill());
+        #[cfg(windows)]
+        if let Err(err) = self.managed.terminate().await {
+            tracing::warn!("failed to terminate hook process Job Object: {err:?}");
+        }
+        if let Err(err) = self.child.wait().await {
+            tracing::warn!("failed to reap hook process: {err:?}");
+        }
+        before_kill
     }
 
     fn log_root_kill(result: io::Result<()>) {

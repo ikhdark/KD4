@@ -44,7 +44,6 @@ use super::LoginServerOptions;
 use super::LoginSuccessPage;
 use super::LoginSuccessPageBrand;
 use super::LogoutAccountResponse;
-use super::Mutex;
 use super::OutgoingMessageSender;
 use super::RateLimitResetCreditsSummary;
 use super::Result;
@@ -143,6 +142,36 @@ impl Drop for ActiveLogin {
     }
 }
 
+// Only the transition owner can publish or replace a login. A cancelled
+// transition returns the current registration before releasing its turn.
+struct LoginRegistry {
+    turn: Arc<tokio::sync::Semaphore>,
+    active: std::sync::Mutex<Option<ActiveLogin>>,
+}
+
+struct LoginTransition {
+    registry: Arc<LoginRegistry>,
+    active: Option<ActiveLogin>,
+    _turn: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl LoginRegistry {
+    async fn transition(self: &Arc<Self>) -> LoginTransition {
+        let Ok(turn) = Arc::clone(&self.turn).acquire_owned().await else {
+            unreachable!("login transition admission never closes");
+        };
+        let active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        LoginTransition { registry: Arc::clone(self), active, _turn: turn }
+    }
+}
+
+impl Drop for LoginTransition {
+    fn drop(&mut self) {
+        *self.registry.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            self.active.take();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AccountRequestProcessor {
     auth_manager: Arc<AuthManager>,
@@ -150,7 +179,7 @@ pub(crate) struct AccountRequestProcessor {
     outgoing: Arc<OutgoingMessageSender>,
     config_manager: ConfigManager,
     backend_client: Arc<std::sync::Mutex<(String, codex_http_client::HttpClientFactory, BackendClient)>>,
-    active_login: Arc<Mutex<Option<ActiveLogin>>>,
+    active_login: Arc<LoginRegistry>,
 }
 
 impl AccountRequestProcessor {
@@ -175,7 +204,10 @@ impl AccountRequestProcessor {
                 config.http_client_factory(),
                 backend_client,
             ))),
-            active_login: Arc::new(Mutex::new(None)),
+            active_login: Arc::new(LoginRegistry {
+                turn: Arc::new(tokio::sync::Semaphore::new(1)),
+                active: Default::default(),
+            }),
         }
     }
 
@@ -186,11 +218,11 @@ impl AccountRequestProcessor {
             .load_latest_config(/*fallback_cwd*/ None)
             .await
             .map_config_load_error()?;
-        let mut guard = self.active_login.lock().await;
+        let mut guard = self.active_login.transition().await;
         if self.config_manager.publish_account_login_restrictions(
             generation, &self.auth_manager, &config,
         ).map_err(|err| internal_error(format!("failed to update account login policy: {err}")))? {
-            Self::cancel_active_login_locked(&mut guard).await;
+            Self::cancel_active_login_locked(&mut guard.active).await;
             self.auth_manager.reload().await;
             self.config_manager.complete_auth_transition(
                 self.auth_manager.clone(),
@@ -317,8 +349,8 @@ impl AccountRequestProcessor {
     }
 
     pub(crate) async fn cancel_active_login(&self) {
-        let mut guard = self.active_login.lock().await;
-        Self::cancel_active_login_locked(&mut guard).await;
+        let mut guard = self.active_login.transition().await;
+        Self::cancel_active_login_locked(&mut guard.active).await;
     }
 
 
@@ -526,12 +558,12 @@ impl AccountRequestProcessor {
         response_enqueued: oneshot::Receiver<()>,
     ) -> Result<LoginAccountResponse, JSONRPCErrorError> {
         let config = self.current_config().await?;
-        let mut guard = self.active_login.lock().await;
+        let mut guard = self.active_login.transition().await;
         // Validate first, as the other login flows do: a rejected request
         // must not cancel the login already in flight.
         let opts =
             self.login_chatgpt_common(&config, codex_streamlined_login, login_success_page)?;
-        Self::cancel_active_login_locked(&mut guard).await;
+        Self::cancel_active_login_locked(&mut guard.active).await;
         // Register immediately after startup, before yielding to another
         // transition; no admitted browser writer may be left unaccounted for.
         let server = run_login_server_async(opts)
@@ -540,7 +572,7 @@ impl AccountRequestProcessor {
         let login_id = Uuid::new_v4();
         let shutdown_handle = server.cancel_handle();
         let (commit_settled_tx, commit_settled) = tokio::sync::watch::channel(false);
-        *guard = Some(ActiveLogin::Browser {
+        guard.active = Some(ActiveLogin::Browser {
             shutdown_handle: shutdown_handle.clone(),
             commit_settled,
             login_id,
@@ -591,9 +623,9 @@ impl AccountRequestProcessor {
             .await;
 
             // Clear the active login if it matches this attempt. It may have been replaced or cancelled.
-            let mut guard = active_login.lock().await;
-            if guard.as_ref().map(ActiveLogin::login_id) == Some(login_id) {
-                *guard = None;
+            let mut guard = active_login.transition().await;
+            if guard.active.as_ref().map(ActiveLogin::login_id) == Some(login_id) {
+                guard.active = None;
             }
         });
 
@@ -630,7 +662,7 @@ impl AccountRequestProcessor {
         let cancel = CancellationToken::new();
 
         {
-            let mut guard = self.active_login.lock().await;
+            let mut guard = self.active_login.transition().await;
             // Account policy publication uses this same lock. Check the
             // options before disturbing any login that started while we waited.
             self.validate_chatgpt_login()?;
@@ -641,8 +673,8 @@ impl AccountRequestProcessor {
                     "ChatGPT login workspace restrictions changed. Restart device-code login.",
                 ));
             }
-            Self::cancel_active_login_locked(&mut guard).await;
-            *guard = Some(ActiveLogin::DeviceCode {
+            Self::cancel_active_login_locked(&mut guard.active).await;
+            guard.active = Some(ActiveLogin::DeviceCode {
                 cancel: cancel.clone(),
                 login_id,
                 commit_admitted: false,
@@ -669,11 +701,11 @@ impl AccountRequestProcessor {
                 };
                 // Keep the admitted writer in cancellation accounting until it
                 // settles. Logout/replacement must join it before mutating auth.
-                let mut guard = active_login.lock().await;
-                if guard.as_ref().map(ActiveLogin::login_id) != Some(login_id) {
+                let mut guard = active_login.transition().await;
+                if guard.active.as_ref().map(ActiveLogin::login_id) != Some(login_id) {
                     return Err(IoError::new(std::io::ErrorKind::Interrupted, "Login was not completed"));
                 }
-                if let Some(ActiveLogin::DeviceCode { commit_admitted, .. }) = guard.as_mut() {
+                if let Some(ActiveLogin::DeviceCode { commit_admitted, .. }) = guard.active.as_mut() {
                     *commit_admitted = true;
                 }
                 let result = pending.persist().await;
@@ -698,9 +730,9 @@ impl AccountRequestProcessor {
             )
             .await;
 
-            let mut guard = active_login.lock().await;
-            if guard.as_ref().map(ActiveLogin::login_id) == Some(login_id) {
-                *guard = None;
+            let mut guard = active_login.transition().await;
+            if guard.active.as_ref().map(ActiveLogin::login_id) == Some(login_id) {
+                guard.active = None;
             }
         });
 
@@ -715,19 +747,19 @@ impl AccountRequestProcessor {
         &self,
         login_id: Uuid,
     ) -> std::result::Result<(), CancelLoginError> {
-        let mut guard = self.active_login.lock().await;
-        if guard.as_ref().map(ActiveLogin::login_id) == Some(login_id) {
-            if matches!(guard.as_ref(), Some(ActiveLogin::DeviceCode { commit_admitted: true, .. })) {
+        let mut guard = self.active_login.transition().await;
+        if guard.active.as_ref().map(ActiveLogin::login_id) == Some(login_id) {
+            if matches!(guard.active.as_ref(), Some(ActiveLogin::DeviceCode { commit_admitted: true, .. })) {
                 return Err(CancelLoginError::NotFound);
             }
             if let Some(ActiveLogin::Browser {
                 shutdown_handle, ..
-            }) = guard.as_ref()
+            }) = guard.active.as_ref()
                 && !shutdown_handle.try_cancel()
             {
                 return Err(CancelLoginError::NotFound);
             }
-            if let Some(active) = guard.take() {
+            if let Some(active) = guard.active.take() {
                 drop(active);
             }
             Ok(())
@@ -752,7 +784,7 @@ impl AccountRequestProcessor {
 
     async fn send_current_account_updated(&self) {
         let Some(permit) = self.outgoing.reserve_server_notification().await else { return; };
-        let _guard = self.active_login.lock().await;
+        let _guard = self.active_login.transition().await;
         permit.send(ServerNotification::AccountUpdated(self.current_account_updated_notification()));
     }
 
@@ -773,7 +805,7 @@ impl AccountRequestProcessor {
     #[allow(clippy::too_many_arguments)]
     async fn send_chatgpt_login_completion_notifications(
         outgoing: &OutgoingMessageSender,
-        active_login: Arc<Mutex<Option<ActiveLogin>>>,
+        active_login: Arc<LoginRegistry>,
         config_manager: ConfigManager,
         thread_manager: Arc<ThreadManager>,
         chatgpt_base_url: String,
@@ -782,8 +814,8 @@ impl AccountRequestProcessor {
         success: bool,
         error_msg: Option<String>,
     ) {
-        let mut guard = active_login.lock().await;
-        let is_current = guard.as_ref().map(ActiveLogin::login_id) == Some(login_id);
+        let mut guard = active_login.transition().await;
+        let is_current = guard.active.as_ref().map(ActiveLogin::login_id) == Some(login_id);
         let (success, error_msg) = if success {
             if !is_current {
                 (false, Some("login was superseded before publication".into()))
@@ -816,7 +848,7 @@ impl AccountRequestProcessor {
             .await;
         }
         if is_current {
-            guard.take();
+            guard.active.take();
         }
         drop(guard);
         let payload_v2 = AccountLoginCompletedNotification {
@@ -830,7 +862,7 @@ impl AccountRequestProcessor {
         if publish_account_updated
             && let Some(permit) = outgoing.reserve_server_notification().await
         {
-            let _guard = active_login.lock().await;
+            let _guard = active_login.transition().await;
             let auth = thread_manager.auth_manager().auth_cached();
             permit.send(ServerNotification::AccountUpdated(AccountUpdatedNotification {
                 auth_mode: auth.as_ref().map(CodexAuth::auth_mode).map(AuthMode::from),
@@ -851,8 +883,8 @@ impl AccountRequestProcessor {
                 (cached.0.clone(), cached.1.clone())
             }
         };
-        let mut guard = Arc::clone(&self.active_login).lock_owned().await;
-        Self::cancel_active_login_locked(&mut guard).await;
+        let mut guard = self.active_login.transition().await;
+        Self::cancel_active_login_locked(&mut guard.active).await;
         let processor = self.clone();
         tokio::spawn(async move {
             processor.auth_manager.logout_with_revoke().await

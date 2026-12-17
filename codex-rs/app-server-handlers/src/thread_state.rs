@@ -16,14 +16,12 @@ use codex_app_server_protocol_types::TurnItemsView;
 use codex_app_server_protocol_types::TurnStatus;
 use codex_core::CodexThread;
 use codex_core::OutOfBandElicitationLeaseId;
-use codex_core::ThreadConfigSnapshot;
 use codex_file_watcher::WatchRegistration;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
-use codex_utils_path_uri::LegacyAppPathString;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -238,8 +236,6 @@ pub(crate) struct PendingThreadResumeRequest {
     pub(crate) history_generation: u64,
     pub(crate) listener_generation: u64,
     pub(crate) dynamic_tool_executor: bool,
-    pub(crate) config_snapshot: ThreadConfigSnapshot,
-    pub(crate) instruction_sources: Vec<LegacyAppPathString>,
     pub(crate) thread_summary: codex_app_server_protocol_types::Thread,
     pub(crate) include_turns: bool,
     pub(crate) initial_turns_page:
@@ -398,7 +394,9 @@ impl ThreadTurnIndex {
         while let Some(key) = self.item_order.last()
             && self.turn_positions[&key.turn_id] >= retained
         {
-            let key = self.item_order.pop().expect("last item was just checked");
+            let Some(key) = self.item_order.pop() else {
+                unreachable!("last item was just checked");
+            };
             self.item_locations.remove(&key);
         }
         self.order.truncate(retained);
@@ -774,6 +772,7 @@ pub(crate) struct ThreadState {
     listener_command_tx: Option<mpsc::Sender<ThreadListenerCommand>>,
     current_turn_history: ThreadHistoryBuilder,
     active_stream_replay: active_stream_replay::ActiveStreamReplay,
+    listener_usage: Option<(String, codex_protocol::protocol::TokenUsageInfo)>,
     turn_index: ThreadTurnIndex,
     turn_index_source_partial: bool,
     turn_index_rollback_generation: u64,
@@ -879,6 +878,7 @@ impl ThreadState {
             previous.cancel();
         }
         self.active_stream_replay = active_stream_replay::ActiveStreamReplay::default();
+        self.listener_usage = None;
         self.listener_generation = self.listener_generation.wrapping_add(1);
         self.last_thread_settings = Some(thread_settings_baseline);
         self.pending_thread_settings_updates.clear();
@@ -896,6 +896,7 @@ impl ThreadState {
         self.listener_command_tx = None;
         self.pending_thread_settings_updates.clear();
         self.active_stream_replay = active_stream_replay::ActiveStreamReplay::default();
+        self.listener_usage = None;
         self.current_turn_history.reset();
         self.turn_summary = TurnSummary::default();
         self.turn_summary_id = None;
@@ -927,10 +928,35 @@ impl ThreadState {
         self.turn_index.turns.get(turn_id).map(|turn| clone_turn_with_items_view(turn, TurnItemsView::NotLoaded))
     }
 
+    pub(crate) fn listener_usage(&self) -> Option<(String, codex_protocol::protocol::TokenUsageInfo)> {
+        self.listener_usage.as_ref()
+            .filter(|(turn_id, _)| self.turn_index.turns.contains_key(turn_id))
+            .cloned()
+    }
+
+    pub(crate) fn note_turn_snapshot(&mut self, notification: &codex_app_server_protocol_types::ServerNotification) {
+        self.active_stream_replay.note_turn_snapshot(notification);
+    }
+
     pub(crate) fn active_stream_replay(
         &self,
     ) -> Vec<codex_app_server_protocol_types::ServerNotification> {
         self.active_stream_replay.snapshot(self.in_progress_turn_id())
+    }
+
+    pub(crate) fn owns_live_history(&self, thread: &Arc<CodexThread>) -> bool {
+        self.listener_matches(thread) && self.listener_active()
+    }
+
+    pub(crate) fn listener_active(&self) -> bool {
+        self.listener_command_tx.as_ref().is_some_and(|tx| !tx.is_closed())
+            && self.listener_cancellation.as_ref().is_some_and(|token| !token.is_cancelled())
+    }
+
+    // A background command can finish after the turn's durable barrier.
+    // Its completion is authoritative even while the thread is idle.
+    pub(crate) fn has_indexed_history(&self) -> bool {
+        self.turn_index.initialized || !self.turn_index.order.is_empty()
     }
 
     pub(crate) fn has_live_in_progress_turn(&self) -> bool {
@@ -996,15 +1022,15 @@ impl ThreadState {
     /// commits a rollback marker to the rollout before this listener consumes
     /// its live ThreadRolledBack, so a read during a pending rollback may
     /// already reflect it and the live event would remove those turns again.
-    fn history_seed_is_current(&self, expected_generation: u64) -> bool {
+    pub(crate) fn history_seed_is_current(&self, expected_generation: u64) -> bool {
         self.turn_index_rollback_generation == expected_generation && !self.has_pending_rollback()
     }
 
     /// Project durable items without holding the live state lock.
     pub(crate) fn prepare_turn_index(
         items: &[RolloutItem],
-    ) -> Result<PreparedTurnIndex, ()> {
-        codex_rollout::ensure_rollout_source_integrity(items).map_err(|_| ())?;
+    ) -> std::io::Result<PreparedTurnIndex> {
+        codex_rollout::ensure_rollout_source_integrity(items)?;
         let (index, _) = Self::project_turn_index(items);
         Ok(PreparedTurnIndex(index))
     }
@@ -1013,7 +1039,7 @@ impl ThreadState {
     /// the race to another initializer must leave that live index intact.
     pub(crate) fn try_seed_prepared_turn_index(
         &mut self,
-        prepared: Result<PreparedTurnIndex, ()>,
+        prepared: std::io::Result<PreparedTurnIndex>,
         expected_generation: u64,
     ) -> Result<(), ()> {
         if self.turn_index.initialized && !self.turn_index_source_partial {
@@ -1155,6 +1181,13 @@ impl ThreadState {
             return Vec::new();
         }
         self.active_stream_replay.track(thread_id, event_turn_id, event);
+        if let EventMsg::TokenCount(count) = event
+            && let Some(info) = &count.info
+        {
+            // The event envelope still has the exact owner; a stored count
+            // alone can only infer it from neighboring rollout records.
+            self.listener_usage = Some((event_turn_id.to_owned(), info.clone()));
+        }
         if let EventMsg::TurnStarted(payload) = event {
             if self.turn_summary_id.as_deref() != Some(event_turn_id) {
                 let previous = std::mem::take(&mut self.turn_summary);
@@ -1166,6 +1199,7 @@ impl ThreadState {
             self.turn_summary.origin_connection_id = self.turn_origin_tracker.take(event_turn_id);
         }
         if let EventMsg::ThreadRolledBack(rollback) = event {
+            self.listener_usage = None;
             self.turn_index_rollback_generation =
                 self.turn_index_rollback_generation.wrapping_add(1);
             // The current-turn reducer is reset at terminal boundaries. Only
@@ -1843,26 +1877,28 @@ impl ThreadStateManager {
         thread: &Arc<CodexThread>,
         hold_dispatch: bool,
     ) -> CodexResult<i64> {
-        let mut state = self.state.lock().await;
-        if !state.live_connections.contains_key(&lease.connection_id) {
-            return Err(CodexErr::InvalidRequest(
-                "connection is no longer active".to_string(),
-            ));
-        }
+        let count = {
+            let mut state = self.state.lock().await;
+            if !state.live_connections.contains_key(&lease.connection_id) {
+                return Err(CodexErr::InvalidRequest(
+                    "connection is no longer active".to_string(),
+                ));
+            }
 
-        let leases = state
-            .out_of_band_elicitation_leases
-            .entry(thread_id)
-            .or_default();
-        if leases.contains_key(&lease) {
-            return Err(CodexErr::InvalidRequest(
-                "out-of-band elicitation lease already exists".to_string(),
-            ));
-        }
+            let leases = state
+                .out_of_band_elicitation_leases
+                .entry(thread_id)
+                .or_default();
+            if leases.contains_key(&lease) {
+                return Err(CodexErr::InvalidRequest(
+                    "out-of-band elicitation lease already exists".to_string(),
+                ));
+            }
 
-        let count = thread.acquire_out_of_band_elicitation_lease(core_lease_id(&lease), hold_dispatch)?;
-        leases.insert(lease.clone(), Arc::downgrade(thread));
-        drop(state);
+            let count = thread.acquire_out_of_band_elicitation_lease(core_lease_id(&lease), hold_dispatch)?;
+            leases.insert(lease.clone(), Arc::downgrade(thread));
+            count
+        };
         if hold_dispatch {
             if !thread.wait_for_pending_dispatches(&core_lease_id(&lease)).await {
                 return Err(CodexErr::InvalidRequest("elicitation lease was released before dispatch quiesced".to_string()));

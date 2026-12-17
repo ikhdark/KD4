@@ -493,7 +493,7 @@ impl AgentsMdState {
         if matches!(previous, PreviousSectionState::Known(previous)
             if previous.directory == current.directory
                 && previous.text.is_none() == current.text.is_none()
-                && instruction_body(previous) == instruction_body(&current))
+                && instruction_body(previous) == instruction_body(current))
         {
             let PreviousSectionState::Known(previous) = previous else {
                 unreachable!()
@@ -503,7 +503,7 @@ impl AgentsMdState {
             .then(|| {
                 Box::new(codex_context_fragments::RenderedContextFragment::new(
                     "developer",
-                    observation_text(&current),
+                    observation_text(current),
                 )) as Box<dyn ContextualUserFragment>
             });
         }
@@ -512,7 +512,7 @@ impl AgentsMdState {
             return Some(Box::new(
                 codex_context_fragments::RenderedContextFragment::new(
                     "developer",
-                    observation_text(&current),
+                    observation_text(current),
                 ),
             ));
         }
@@ -573,7 +573,7 @@ impl AgentsMdState {
                 return Some(Box::new(
                     codex_context_fragments::RenderedContextFragment::new(
                         "developer",
-                        observation_text(&current),
+                        observation_text(current),
                     ),
                 ));
             }
@@ -820,9 +820,7 @@ fn retained_diff_allowance<'a>(
     items: &[ResponseItem],
     deliveries: impl Iterator<Item = (usize, &'a str)>,
 ) -> Option<usize> {
-    let Some(body) = instruction_body(previous) else {
-        return None;
-    };
+    let body = instruction_body(previous)?;
     let mut expected = state_digest(previous.directory.as_deref(), body);
     let mut first_update: Option<usize> = None;
     let mut update_bytes = 0_usize;

@@ -404,7 +404,7 @@ pub(super) fn compaction_text_recovery_sidecar_token_reserve() -> usize {
                 ))
             })
             .max()
-            .expect("compaction recovery always has a sidecar shape")
+            .unwrap_or_else(|| unreachable!("compaction recovery always has a sidecar shape"))
     })
 }
 

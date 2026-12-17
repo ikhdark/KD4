@@ -157,13 +157,13 @@ struct WeeklyWindow {
 }
 
 fn serialize_plan_type<S: serde::Serializer>(
-    plan: &PlanType,
+    plan: impl std::borrow::Borrow<PlanType>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    match plan {
+    match plan.borrow() {
         PlanType::ProLite => serializer.serialize_str("pro_lite"),
         PlanType::ProMax => serializer.serialize_str("pro_max"),
-        _ => plan.serialize(serializer),
+        other => other.serialize(serializer),
     }
 }
 

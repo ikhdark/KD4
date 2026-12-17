@@ -130,7 +130,7 @@ impl fmt::Debug for OutboundProxyRoute {
 /// Construct this once from the effective application configuration and carry it with the
 /// session or component that owns outbound requests. Individual request paths should supply only
 /// their destination and route class rather than selecting routing policy.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct HttpClientFactory {
     chatgpt_cookie_store: Option<Arc<ChatGptCookieStore>>,
 }

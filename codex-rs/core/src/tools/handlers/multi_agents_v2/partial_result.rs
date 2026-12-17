@@ -292,18 +292,31 @@ impl ToolOutput for PartialResultOutput {
     }
 }
 
-fn output(assignment_id: AssignmentId, result: Option<AgentPartialResult>) -> PartialResultOutput {
-    let retrieval = match &result {
-        Some(result) => json!({
-            "tool": GET_TOOL,
-            "arguments": {
-                "assignment_id": assignment_id,
-                "attempt_id": result.attempt_id,
-                "version": result.version,
-            },
-        }),
-        None => json!({"tool": GET_TOOL, "arguments": {"assignment_id": assignment_id}}),
-    };
+fn output(
+    assignment_id: AssignmentId,
+    result: Option<AgentPartialResult>,
+    request: Option<&GetArgs>,
+) -> PartialResultOutput {
+    let mut arguments = json!({"assignment_id": assignment_id});
+    if let Some(row) = &result {
+        arguments["attempt_id"] = json!(row.attempt_id);
+        arguments["version"] = json!(row.version);
+    } else if let Some(request) = request {
+        // A miss on a pinned lookup must not redirect recovery to the latest result.
+        if let Some(attempt_id) = &request.attempt_id {
+            arguments["attempt_id"] = json!(attempt_id);
+        }
+        if let Some(version) = request.version {
+            arguments["version"] = json!(version);
+        }
+    }
+    if request.is_some_and(|args| args.reconstruct_statuses) {
+        arguments["reconstruct_statuses"] = json!(true);
+    }
+    let retrieval = json!({
+        "tool": "agent_task",
+        "arguments": {"operation": "partial_result", "arguments": arguments},
+    });
     PartialResultOutput {
         partial_result: result,
         acceptance: "not_evaluated",
@@ -356,6 +369,7 @@ async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Func
     Ok(boxed_tool_output(output(
         binding.assignment_id,
         Some(result),
+        None,
     )))
 }
 
@@ -383,7 +397,7 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
         .get_agent_partial_result(root.clone(), assignment_id, attempt_id, args.version)
         .await
         .map_err(|error| task_store_error(GET_TOOL, error))?;
-    let mut response = output(assignment_id, result);
+    let mut response = output(assignment_id, result, Some(&args));
     if let Some(next) = &response.partial_result {
         if args.reconstruct_statuses || may_contain_status_publication(next) {
             let base = store
@@ -457,9 +471,9 @@ async fn record_result_consumption(
 fn publish_spec() -> ToolSpec {
     function_spec(
         PUBLISH_TOOL,
-        "Publish immutable, versioned PROVISIONAL evidence for your active bound attempt without ending the assignment. Supply expected_version=0 initially, then the latest retained version; conflicting publications are rejected and an identical immediate retry is idempotent. Copy actual intermediate evidence into result.evidence (not merely a worker-private artifact pointer), preserve source identities/hashes and limitations. Source declarations are not host-verified acquisition or freshness proof. The full result JSON is limited to 64 KiB. Publication produces a task wake observation, not ancestor progress mail, accepted deliverables, a sealed receipt or terminal completion. The parent retrieves it through get_agent_partial_result and independently evaluates it; final receipt/completion workflows are unchanged.",
+        "Publish immutable, versioned PROVISIONAL evidence for your active bound attempt without ending the assignment. Supply expected_version=0 initially, then the last worker publication version for this attempt, never a host checkpoint; conflicting publications are rejected and an identical immediate retry is idempotent. Copy actual intermediate evidence into result.evidence (not merely a worker-private artifact pointer), preserve source identities/hashes and limitations. Source declarations are not host-verified acquisition or freshness proof. The full result JSON is limited to 64 KiB. Publication produces a task wake observation, not ancestor progress mail, accepted deliverables, a sealed receipt or terminal completion. The parent retrieves it through agent_task/partial_result and independently evaluates it; final receipt/completion workflows are unchanged.",
         object_schema([
-            ("expected_version", JsonSchema::integer(Some("Latest retained version for this attempt, or 0 for its first publication.".into()))),
+            ("expected_version", JsonSchema::integer(Some("Latest worker version for this attempt, or 0 before the first worker publication even if host checkpoints exist.".into()))),
             ("result", object_schema([
                 ("summary", JsonSchema::string(Some("Nonempty intermediate-result summary.".into()))),
                 ("evidence", JsonSchema::string(Some("Nonempty self-contained evidence copied into shared task storage. Private references alone are insufficient.".into()))),
@@ -476,7 +490,7 @@ fn publish_spec() -> ToolSpec {
                     ("locations", string_array_schema("All original locations; nonempty.")),
                     ("occurrence_count", JsonSchema::integer(Some("Positive original reported count; never infer unique-defect count.".into()))),
                     ("evidence", string_array_schema("All distinct original evidence, not only a representative; nonempty.")),
-                ], &["id", "defect", "trigger", "remedy", "locations", "occurrence_count", "evidence"]), Some("Optional structured findings for lossless group_agent_findings. Uncertain overlap must retain separate occurrences.".into()))),
+                ], &["id", "defect", "trigger", "remedy", "locations", "occurrence_count", "evidence"]), Some("Optional structured findings for lossless agent_task/group_findings. Uncertain overlap must retain separate occurrences.".into()))),
             ], &["summary", "evidence", "sources", "limitations"])),
         ], &["expected_version", "result"]),
     )
@@ -485,11 +499,11 @@ fn publish_spec() -> ToolSpec {
 fn get_spec() -> ToolSpec {
     function_spec(
         GET_TOOL,
-        "Retrieve a worker's durable PROVISIONAL partial result through the existing team task owner. Omit attempt_id/version for the current attempt's latest result, or supply both to recover an exact immutable historical publication. Versions start at 1 and are scoped to an attempt. Null means no matching publication, not successful completion. Evidence, source identities and limitations are retained here, independently of worker-private artifacts; oversized delivery uses the caller's ordinary read_tool_output recovery. Partial results never establish acceptance or terminal completion. Team read restrictions are identical to get_agent_task.",
+        "Retrieve durable PROVISIONAL evidence. Supply attempt_id and version for an exact immutable publication. Omit both for the current attempt. Without version, get the latest worker publication (numbered from 1 per attempt) or, if none, the latest host checkpoint (1000001 or higher), not worker analysis. Null means no matching publication, not successful completion. Evidence, source identities and limitations are retained here, independently of worker-private artifacts; oversized delivery uses the caller's ordinary read_tool_output recovery. Partial results never establish acceptance or terminal completion. Team read restrictions are identical to agent_task/get.",
         object_schema([
             ("assignment_id", assignment_id_schema()),
             ("attempt_id", JsonSchema::string(Some("Optional exact producer attempt; omitted selects the current attempt.".into()))),
-            ("version", JsonSchema::integer(Some("Optional exact version (>=1); omitted selects the latest publication for the selected attempt.".into()))),
+            ("version", JsonSchema::integer(Some("Optional exact version (>=1); omitted prefers the latest worker publication over host checkpoints.".into()))),
             ("reconstruct_statuses", JsonSchema::boolean(Some("Recognized version-2 status reports automatically include reconstructed_statuses beside the unchanged report when the same attempt has a valid F00–F99 pass/fail/unknown version-1 baseline and the combined result fits delivery. Set true only to require reconstruction or an explicit refusal for an exact attempt_id and version 2. The original baseline remains available by exact version-1 lookup.".into()))),
         ], &["assignment_id"]),
     )

@@ -415,10 +415,10 @@ impl AgentRegistry {
         {
             self.ever_had_live_agents.store(true, Ordering::Release);
         }
-        if let Some(parent) = parent_thread_id {
-            if active_agents.parents.insert(thread_id, parent) != Some(parent) {
-                self.note_spawn_edge_change();
-            }
+        if let Some(parent) = parent_thread_id
+            && active_agents.parents.insert(thread_id, parent) != Some(parent)
+        {
+            self.note_spawn_edge_change();
         }
         active_agents.agent_tree.insert(key, agent_metadata);
         Ok(())

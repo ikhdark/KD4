@@ -361,7 +361,7 @@ impl CloudBundleSnapshot {
             }
         });
         CloudConfigBundleLayers::from_buckets(
-            fragments.config.each_ref().map(|bucket| bucket.as_slice()),
+            fragments.config.each_ref().map(Vec::as_slice),
             fragments.requirements.each_ref().map(|bucket| bucket.iter().cloned()),
             base_dir,
             |bucket, tier| cloud_config_layers_from_inputs_for_tier(

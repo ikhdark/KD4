@@ -1379,25 +1379,28 @@ impl AnalyticsReducer {
         out: &mut DispatchEvents,
     ) {
         match notification {
-            AnalyticsNotification::Protocol(ServerNotification::ThreadClosed(notification)) => {
-                if let Some(thread) = self.threads.get_mut(&notification.thread_id) {
-                    thread.retire_when_unreferenced = true;
-                    self.retirement_pending = true;
-                    self.retirement_dirty = true;
+            AnalyticsNotification::Protocol(notification) => match *notification {
+                ServerNotification::ThreadClosed(notification) => {
+                    if let Some(thread) = self.threads.get_mut(&notification.thread_id) {
+                        thread.retire_when_unreferenced = true;
+                        self.retirement_pending = true;
+                        self.retirement_dirty = true;
+                    }
                 }
-            }
-            AnalyticsNotification::Protocol(ServerNotification::ThreadArchived(notification)) => {
-                if let Some(thread) = self.threads.get_mut(&notification.thread_id) {
-                    thread.retire_when_unreferenced = true;
-                    self.retirement_pending = true;
-                    self.retirement_dirty = true;
+                ServerNotification::ThreadArchived(notification) => {
+                    if let Some(thread) = self.threads.get_mut(&notification.thread_id) {
+                        thread.retire_when_unreferenced = true;
+                        self.retirement_pending = true;
+                        self.retirement_dirty = true;
+                    }
                 }
-            }
-            AnalyticsNotification::Protocol(ServerNotification::ThreadUnarchived(notification)) => {
-                if let Some(thread) = self.threads.get_mut(&notification.thread_id) {
-                    thread.retire_when_unreferenced = false;
+                ServerNotification::ThreadUnarchived(notification) => {
+                    if let Some(thread) = self.threads.get_mut(&notification.thread_id) {
+                        thread.retire_when_unreferenced = false;
+                    }
                 }
-            }
+                _ => {}
+            },
             AnalyticsNotification::ToolStarted { item, thread_id, turn_id, started_at_ms } => {
                 let Some(started_at_ms) = option_i64_to_u64(Some(started_at_ms))
                 else {
@@ -1541,7 +1544,7 @@ impl AnalyticsReducer {
                 };
                 turn_state.thread_id = Some(thread_id);
                 if turn_state.timing.is_none() {
-                    turn_state.timing = timing;
+                    turn_state.timing = timing.map(|timing| *timing);
                 }
                 if turn_state.started_at.is_none() {
                     turn_state.started_at = option_i64_to_u64(started_at);
@@ -1560,7 +1563,6 @@ impl AnalyticsReducer {
                 });
                 self.pending_completions.insert(turn_id);
             }
-            _ => {}
         }
     }
 
@@ -2043,9 +2045,7 @@ pub(crate) fn analytics_review_request(request: &ServerRequest) -> Option<(Reque
             } else {
                 ReviewTrigger::Initial
             };
-            let Some(started_at_ms) = option_i64_to_u64(Some(params.started_at_ms)) else {
-                return None;
-            };
+            let started_at_ms = option_i64_to_u64(Some(params.started_at_ms))?;
             let review = PendingReviewState {
                     thread_id: params.thread_id.clone(),
                     turn_id: params.turn_id.clone(),
@@ -2070,9 +2070,7 @@ pub(crate) fn analytics_review_request(request: &ServerRequest) -> Option<(Reque
         }
         ServerRequest::FileChangeRequestApproval { request_id, params } => {
             let requested_additional_permissions = params.grant_root.is_some();
-            let Some(started_at_ms) = option_i64_to_u64(Some(params.started_at_ms)) else {
-                return None;
-            };
+            let started_at_ms = option_i64_to_u64(Some(params.started_at_ms))?;
             let review = PendingReviewState {
                     thread_id: params.thread_id.clone(),
                     turn_id: params.turn_id.clone(),
@@ -2107,9 +2105,7 @@ pub(crate) fn analytics_review_request(request: &ServerRequest) -> Option<(Reque
             } else {
                 ReviewTrigger::Initial
             };
-            let Some(started_at_ms) = option_i64_to_u64(Some(params.started_at_ms)) else {
-                return None;
-            };
+            let started_at_ms = option_i64_to_u64(Some(params.started_at_ms))?;
             let review = PendingReviewState {
                     thread_id: params.thread_id.clone(),
                     turn_id: params.turn_id.clone(),
@@ -2474,7 +2470,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 event_type: "codex_web_search_event",
                 event_params: CodexWebSearchEventParams {
                     base,
-                    web_search_action: action.clone(),
+                    web_search_action: *action,
                     query_present: *query_present,
                     query_count: *query_count,
                 },

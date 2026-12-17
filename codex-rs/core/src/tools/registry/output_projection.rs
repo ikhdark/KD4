@@ -80,7 +80,7 @@ pub(crate) struct ModelToolProjection {
 #[derive(Clone, Debug)]
 enum BoundedModelProjection {
     Envelope {
-        envelope: ToolProjectionV1,
+        envelope: Box<ToolProjectionV1>,
         rendered: String,
     },
     Fallback {
@@ -1273,7 +1273,7 @@ fn cell_recovery_pages(
     let mut max_bytes = 0;
     let mut remaining = Vec::new();
     let mut spans = spans.into_iter();
-    'paging: while let Some(span) = spans.next() {
+    'paging: for span in spans.by_ref() {
         let mut page_start = span.start as usize;
         let span_end = span.end as usize;
         while page_start < span_end {
@@ -1935,7 +1935,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                         <= applied_token_limit as u64
                     {
                         Some(BoundedModelProjection::Envelope {
-                            envelope: with_content,
+                            envelope: Box::new(with_content),
                             rendered,
                         })
                     } else {
@@ -2584,7 +2584,7 @@ fn serialize_projection_fragments(
         envelope.result["selected_text"] = Value::String(output.to_owned());
         let rendered = render_projection_with_exact_metrics(&mut envelope)?;
         if envelope.model_approximate_tokens <= effective_limit as u64 {
-            return Some(BoundedModelProjection::Envelope { envelope, rendered });
+            return Some(BoundedModelProjection::Envelope { envelope: Box::new(envelope), rendered });
         }
     }
     envelope.result["selected_text"] = Value::String(String::new());
@@ -2663,7 +2663,7 @@ fn serialize_projection_fragments(
         let rendered = render_projection_with_exact_metrics(&mut envelope)?;
         let rendered_tokens = approx_token_count(&rendered);
         if rendered_tokens <= effective_limit {
-            return Some(BoundedModelProjection::Envelope { envelope, rendered });
+            return Some(BoundedModelProjection::Envelope { envelope: Box::new(envelope), rendered });
         }
         if output_limit == 0 {
             break;
@@ -2688,7 +2688,7 @@ fn serialize_projection_fragments(
         "selected_text": "",
     });
     let rendered = render_projection_with_exact_metrics(&mut envelope)?;
-    Some(BoundedModelProjection::Envelope { envelope, rendered })
+    Some(BoundedModelProjection::Envelope { envelope: Box::new(envelope), rendered })
 }
 
 /// Section identities are independent of byte coverage. Send each byte at

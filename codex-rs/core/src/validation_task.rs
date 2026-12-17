@@ -398,7 +398,7 @@ pub(crate) async fn retain_compilation_success(
     }
     let owner = reservation_owner(session, turn, call_id);
     let paths = turn.full_suite_budget.compilation_evidence_inputs(&owner)?;
-    if !raw_output_artifact.as_ref().is_some_and(|artifact| artifact.capture_finalized_complete()) {
+    if !raw_output_artifact.as_ref().is_some_and(codex_tool_artifacts::RawOutputArtifact::capture_finalized_complete) {
         *raw_output_artifact = Some(crate::tools::command_output_artifact::create_raw_output_artifact(
             turn.config.codex_home.as_path(), &session.thread_id().to_string(),
             &output.aggregated_output,

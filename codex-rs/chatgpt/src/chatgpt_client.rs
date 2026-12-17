@@ -39,7 +39,7 @@ pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
         ),
         None => codex_model_provider::auth_provider_from_auth(auth),
     };
-    let mut recovery = auth_manager.map(|manager| manager.unauthorized_recovery());
+    let mut recovery = auth_manager.map(codex_login::AuthManager::unauthorized_recovery);
 
     loop {
         let mut headers = Default::default();

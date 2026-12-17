@@ -366,7 +366,7 @@ fn parse_attributes(
         return Err("Incomplete Git attribute records".into());
     }
     let mut attributes = BTreeMap::<String, BTreeMap<String, String>>::new();
-    for row in fields.chunks_exact(3) {
+    for row in fields.as_chunks::<3>().0 {
         if !matches!(row[1], "linguist-generated" | "generated" | "build-output") {
             return Err("Unexpected Git classification attribute".into());
         }

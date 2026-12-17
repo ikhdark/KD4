@@ -161,7 +161,7 @@ impl LocalAgentTaskStore {
         .await?;
         let observation = append_observation_tx(
             &mut transaction, &assignment, attempt_id, ObservationKind::PartialResult,
-            format!("Provisional partial result v{version}; retrieve with get_agent_partial_result assignment_id={} attempt_id={attempt_id} version={version}. This is not accepted evidence or terminal completion.", assignment.assignment_id),
+            format!("Provisional partial result v{version}; retrieve with agent_task/partial_result assignment_id={} attempt_id={attempt_id} version={version}. This is not accepted evidence or terminal completion.", assignment.assignment_id),
             None,
         ).await?;
         sqlx::query(

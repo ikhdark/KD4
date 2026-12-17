@@ -72,7 +72,7 @@ impl NativeCaptureAdmission<'_> {
             .features
             .enabled_features()
             .into_iter()
-            .map(|feature| feature.key())
+            .map(codex_features::Feature::key)
             .collect();
         features.sort_unstable();
 

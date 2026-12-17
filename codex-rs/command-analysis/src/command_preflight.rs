@@ -316,25 +316,24 @@ pub async fn preflight_invocation(
             }
         };
     // Never inspect the host filesystem for a remote command.
-    if let Some(cwd) = local_cwd {
-        if cfg!(windows)
-            && !outcome.repaired()
-            && outcome
-                .advisory
-                .as_deref()
-                .is_some_and(|notice| notice.contains("rg_literal_glob_path"))
-            && direct_shell_syntax(command) == Some(CommandSyntax::PowerShell)
+    if let Some(cwd) = local_cwd
+        && cfg!(windows)
+        && !outcome.repaired()
+        && outcome
+            .advisory
+            .as_deref()
+            .is_some_and(|notice| notice.contains("rg_literal_glob_path"))
+        && direct_shell_syntax(command) == Some(CommandSyntax::PowerShell)
+    {
+        let invocation = invocation.clone();
+        let command = command.to_vec();
+        let cwd = cwd.to_path_buf();
+        if let Ok(Some(repaired)) = crate::run_blocking_command_analysis(move || {
+            repair_powershell_rg_leaf_glob(&invocation, &command, &cwd)
+        })
+        .await
         {
-            let invocation = invocation.clone();
-            let command = command.to_vec();
-            let cwd = cwd.to_path_buf();
-            if let Ok(Some(repaired)) = crate::run_blocking_command_analysis(move || {
-                repair_powershell_rg_leaf_glob(&invocation, &command, &cwd)
-            })
-            .await
-            {
-                outcome = repaired;
-            }
+            outcome = repaired;
         }
     }
     Ok(outcome)

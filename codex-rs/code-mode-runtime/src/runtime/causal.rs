@@ -309,7 +309,7 @@ impl Capture {
             if let Some(helper) = &row.helper { break self.helper_join(helper); }
             if let Some(graph) = &row.graph {
                 break self.graphs.get(graph).and_then(|graph| graph.completed.as_deref())
-                    .map(|frontier| frontier.to_vec());
+                    .map(<[String]>::to_vec);
             }
             if let Some(aggregate) = &row.aggregate {
                 break self.aggregate_join(aggregate, depth, walk);

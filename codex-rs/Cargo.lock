@@ -797,7 +797,6 @@ dependencies = [
  "codex-utils-cli",
  "futures",
  "serde_json",
- "time",
  "tokio",
  "tokio-util",
  "toml",
@@ -852,7 +851,6 @@ dependencies = [
  "codex-login",
  "codex-protocol",
  "codex-utils-absolute-path",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -866,13 +864,11 @@ dependencies = [
 name = "codex-app-server-exec"
 version = "0.0.0"
 dependencies = [
- "async-channel",
  "base64 0.23.1",
  "codex-app-server-config",
  "codex-app-server-protocol-types",
  "codex-app-server-rpc",
  "codex-core",
- "codex-exec-server",
  "codex-protocol",
  "codex-utils-absolute-path",
  "codex-utils-pty",
@@ -888,7 +884,6 @@ name = "codex-app-server-handlers"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "async-channel",
  "axum",
  "base64 0.23.1",
  "chrono",
@@ -943,8 +938,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
- "time",
  "tokio",
  "tokio-util",
  "toml",
@@ -974,7 +967,6 @@ dependencies = [
  "indexmap 2.14.2",
  "serde_json",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -1232,7 +1224,6 @@ dependencies = [
  "codex-mcp",
  "codex-model-provider",
  "codex-model-provider-info",
- "codex-models-manager",
  "codex-plugin",
  "codex-process-hardening",
  "codex-protocol",
@@ -1527,7 +1518,6 @@ dependencies = [
  "codex-agent-graph-store",
  "codex-agent-task-store",
  "codex-analytics",
- "codex-api",
  "codex-app-server-protocol",
  "codex-apply-patch",
  "codex-async-utils",
@@ -1580,7 +1570,6 @@ dependencies = [
  "dunce",
  "flate2",
  "futures",
- "glob",
  "hex",
  "http",
  "iana-time-zone",
@@ -1607,7 +1596,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
- "toml_edit",
  "tracing",
  "tree-sitter",
  "tree-sitter-rust",
@@ -1730,7 +1718,6 @@ name = "codex-exec-server"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
- "bytes",
  "codex-exec-server-protocol",
  "codex-file-system",
  "codex-git-utils",
@@ -1738,7 +1725,6 @@ dependencies = [
  "codex-utils-absolute-path",
  "codex-utils-path-uri",
  "codex-utils-pty",
- "futures",
  "serde",
  "serde_json",
  "sha2",
@@ -1774,7 +1760,6 @@ dependencies = [
  "serde_json",
  "shlex 2.0.1",
  "starlark",
- "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -1797,7 +1782,6 @@ dependencies = [
  "codex-protocol",
  "codex-tools",
  "codex-utils-absolute-path",
- "codex-utils-path-uri",
  "serde_json",
 ]
 
@@ -2140,7 +2124,6 @@ dependencies = [
  "codex-protocol",
  "codex-response-debug-context",
  "http",
- "serde",
  "serde_json",
  "sha2",
  "tokio",
@@ -2352,7 +2335,6 @@ dependencies = [
  "anyhow",
  "codex-config",
  "codex-core-plugins",
- "codex-core-skills",
  "codex-exec-server",
  "codex-features",
  "codex-file-system",
@@ -2373,8 +2355,6 @@ dependencies = [
  "dunce",
  "rmcp",
  "serde",
- "serde_json",
- "similar",
  "tokio",
  "toml",
  "toml_edit",
@@ -2512,7 +2492,6 @@ dependencies = [
  "codex-rollout",
  "codex-tools",
  "codex-utils-absolute-path",
- "codex-utils-output-truncation",
  "codex-utils-path-uri",
  "codex-utils-string",
  "csv",

@@ -124,7 +124,7 @@ pub(super) async fn local_publish_check(
         (current_exe, current_is_target)
     })
     .await
-    .expect("doctor local publish path comparison task panicked");
+    .unwrap_or_else(|error| panic!("doctor local publish path comparison task panicked: {error:?}"));
     let build_info = BuildInfo::current();
     let mut details = vec![
         format!(
@@ -181,7 +181,7 @@ pub(super) async fn local_publish_check(
 
     if let Some(repo_root) = tokio::task::spawn_blocking(source_repo_root)
         .await
-        .expect("doctor source checkout lookup task panicked")
+        .unwrap_or_else(|error| panic!("doctor source checkout lookup task panicked: {error:?}"))
     {
         details.push(format!("source repo root: {}", repo_root.display()));
         details.push(format!(

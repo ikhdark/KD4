@@ -207,7 +207,7 @@ pub(crate) struct InputQueue {
     activity_tx: watch::Sender<InputQueueActivity>,
     agent_activity_tx: watch::Sender<InputQueueActivity>,
     startup_recovery_items: Arc<Mutex<TurnInputQueue>>,
-    mailbox: Mutex<MailboxState>,
+    mailbox: Mailbox,
     // Bound receiver-owned writes before they can wait on the mailbox owner.
     // Staging has its own ceiling: a full live queue can still recognize a
     // retry or accept an in-place replacement, without unbounded waiters.
@@ -254,6 +254,58 @@ struct MailboxState {
     validation_origins: HashMap<codex_protocol::ResponseItemId, (String, String)>,
 }
 
+// Mailbox persistence can suspend. Move the state into the admitted operation
+// and return it on drop, including cancellation, before admitting the next one.
+struct Mailbox {
+    turn: tokio::sync::Semaphore,
+    state: std::sync::Mutex<MailboxState>,
+}
+
+struct MailboxLease<'a> {
+    owner: &'a Mailbox,
+    state: MailboxState,
+    _turn: tokio::sync::SemaphorePermit<'a>,
+}
+
+impl Mailbox {
+    fn lease<'a>(&'a self, turn: tokio::sync::SemaphorePermit<'a>) -> MailboxLease<'a> {
+        let mut slot = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        MailboxLease { owner: self, state: std::mem::take(&mut *slot), _turn: turn }
+    }
+
+    async fn lock(&self) -> MailboxLease<'_> {
+        let Ok(turn) = self.turn.acquire().await else {
+            unreachable!("mailbox admission never closes");
+        };
+        self.lease(turn)
+    }
+
+    fn try_lock(&self) -> Result<MailboxLease<'_>, tokio::sync::TryAcquireError> {
+        self.turn.try_acquire().map(|turn| self.lease(turn))
+    }
+}
+
+impl std::ops::Deref for MailboxLease<'_> {
+    type Target = MailboxState;
+
+    fn deref(&self) -> &MailboxState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for MailboxLease<'_> {
+    fn deref_mut(&mut self) -> &mut MailboxState {
+        &mut self.state
+    }
+}
+
+impl Drop for MailboxLease<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.owner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = std::mem::take(&mut self.state);
+    }
+}
+
 impl InputQueue {
     pub(super) fn remember_input_receipt(&self, id: &str) -> bool {
         self.input_receipt_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.to_string())
@@ -271,7 +323,10 @@ impl InputQueue {
             activity_tx,
             agent_activity_tx,
             startup_recovery_items: Arc::new(Mutex::new(TurnInputQueue::default())),
-            mailbox: Mutex::new(MailboxState::default()),
+            mailbox: Mailbox {
+                turn: tokio::sync::Semaphore::new(1),
+                state: Default::default(),
+            },
             mailbox_staging_items: Arc::new(Semaphore::new(MAX_PENDING_MAILBOX_COMMUNICATIONS)),
             mailbox_staging_bytes: Arc::new(Semaphore::new(MAX_PENDING_TURN_INPUT_BYTES)),
             max_pending_mailbox_communications: MAX_PENDING_MAILBOX_COMMUNICATIONS,
@@ -651,8 +706,9 @@ impl InputQueue {
         if let Some(index) = replace {
             if mailbox.pending_mails.remove(index).is_some()
                 && let Some(id) = replaced_id
+                && let Some(outstanding) = mailbox.seen_communication_ids.get_mut(&id)
             {
-                if let Some(outstanding) = mailbox.seen_communication_ids.get_mut(&id) { *outstanding = false; }
+                *outstanding = false;
             }
             mailbox.bytes -= removed_bytes;
         }
@@ -722,7 +778,9 @@ impl InputQueue {
         needs_materialization: bool,
         rollout_path: &std::path::Path,
     ) -> io::Result<()> {
-        let mut recovered = self.startup_recovery_items.lock().await;
+        // Own the same recovery reservation as final publication until both
+        // the durable generation and the recovered input queue are reconciled.
+        let mut recovered = Arc::clone(&self.startup_recovery_items).lock_owned().await;
         let mut mailbox = self.mailbox.lock().await;
         let id = session.thread_id;
         let mut storage = MailboxStorage::load(
@@ -783,7 +841,9 @@ impl InputQueue {
                 mailbox.seen_communication_id_order.push_back(id.clone());
             }
             for communication in &storage.snapshot.pending {
-                let id = communication.id.as_ref().expect("snapshot envelope has an id");
+                let Some(id) = communication.id.as_ref() else {
+                    unreachable!("snapshot envelope has an id");
+                };
                 mailbox.seen_communication_ids.insert(id.clone(), true);
                 mailbox.seen_communication_id_order.push_back(id.clone());
                 seed_mailbox_progress(&mut mailbox, communication);

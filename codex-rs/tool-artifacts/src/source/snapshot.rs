@@ -112,7 +112,7 @@ pub fn file_recovery_recipe(
         return None;
     }
 
-    let fields = recipe.as_object_mut().expect("recovery recipe object");
+    let fields = recipe.as_object_mut()?;
     if omitted == 0 {
         fields.remove("omitted_selectors");
         fields.remove("remaining_selector_source");
@@ -124,8 +124,7 @@ pub fn file_recovery_recipe(
         // selectors would instead read an unrelated default prefix.
         fields.remove("arguments");
     } else {
-        let arguments = fields.get_mut("arguments").and_then(Value::as_object_mut)
-            .expect("recovery arguments");
+        let arguments = fields.get_mut("arguments").and_then(Value::as_object_mut)?;
         arguments.remove("max_bytes");
         arguments.insert("selectors".into(), json!(&selectors));
         fields.insert("remaining_selectors".into(), json!(selectors));

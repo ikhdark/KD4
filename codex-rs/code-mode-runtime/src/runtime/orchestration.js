@@ -1158,6 +1158,7 @@
             Object.defineProperty(evidence, "consistency", {enumerable: false});
           const totalLines = Number.isSafeInteger(initial.total_lines) && initial.total_lines >= 0
             ? initial.total_lines : undefined;
+          if (totalLines !== undefined) evidence.total_lines = totalLines;
           if (prior !== undefined && initial.unchanged === true) {
             // This is a freshness observation, not newly acquired content.
             // Only the caller can establish prior coverage for the same scope.
@@ -1566,8 +1567,15 @@
         },
         windows(requests) {
           let remaining = 8 * 1024 * 1024;
-          return group(requests, 3, (...args) => {
-            const result = window(...args);
+          return group(requests, 3, (path, start, end) => {
+            // Display windows may clip like read_files. Drafts use strict window().
+            check(isLineWindow("lines", start, end), "invalid line window: " + path);
+            const result = window(path, start, Math.min(end, lines(path).offsets.length - 1));
+            if (result.end !== end) {
+              result.requested_end = end;
+              result.clamped = true;
+              result.selection_complete = false;
+            }
             remaining -= bytes(result.text);
             check(remaining >= 0, "requested windows exceed 8 MiB");
             return result;
@@ -1666,7 +1674,8 @@
             check((start === "after" ? end : start - 1) >= (last.get(key) ?? 0),
               "overlapping or unordered ranges: " + path);
             last.set(key, end);
-            check(Array.isArray(replacement) && replacement.length, "expected replacement lines");
+            check(Array.isArray(replacement) && (replacement.length || start !== "after"),
+              "expected a line array; [] deletes an inclusive range only");
             return [start, end, Array.from(replacement, line => {
               check(typeof line === "string" && !/[\r\n\0]/.test(line), "invalid replacement line");
               return line;
@@ -1680,7 +1689,7 @@
             const entry = lines(path);
             const { text, offsets } = entry;
             const length = end - start + 1;
-            if (length === 1 || replacement.length === 1) continue;
+            if (length === 1 || replacement.length <= 1) continue;
             // A BOM can change the native hunk's interpretation of line one.
             if (text.startsWith("\uFEFF") && replacement.some(line => line.startsWith("\uFEFF"))) continue;
             const line = n => text.slice(offsets[n-1], offsets[n]).replace(/\r?\n$/, "");

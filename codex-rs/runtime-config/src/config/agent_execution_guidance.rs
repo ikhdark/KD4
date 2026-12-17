@@ -53,7 +53,7 @@ Only when report files are authorized and within your write scope, write one dec
 
 Report disposition, changed contracts, exact remaining scope, checks and outcome evidence. Request verification only for concrete authority, capability or access blockers. Keep bulky evidence in retained artifacts; do not overwrite peer reports. Exact response/tool schemas take precedence.
 
-The host delivers the final response: return brief status/counts, absolute report paths and blockers, not raw output or report bodies. Without report-write authority, give the concise terminal handoff and do not write files or send ancestor progress.
+Put the outcome, material gaps and next action in the typed receipt itself. For non-completed outcomes the host may deliver only receipt fields, not final prose. Keep the final handoff to brief status/counts, absolute report paths and blockers, not raw output or report bodies. Without report-write authority, give the concise terminal handoff and do not write files or send ancestor progress.
 "#;
 
 pub(super) const SHARED: &str = r#"# Shared team constraints

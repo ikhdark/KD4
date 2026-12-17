@@ -600,8 +600,10 @@ fn insert_handoffs(
 ) -> Option<()> {
     // Handoffs cover a measured elapsed gap after explicit prerequisites.
     // Only a recorded sampling await or runtime-proven parent join is wait.
-    for id in retained.nodes.keys().cloned().collect::<Vec<_>>() {
-        if id == "start" { continue; }
+    // Snapshot only original nodes; handoffs inserted below are not inputs.
+    let original_ids = retained.nodes.keys().filter(|id| id.as_str() != "start")
+        .cloned().collect::<Vec<_>>();
+    for id in original_ids {
         let row = &retained.nodes[&id];
         if row.depends_on.is_empty() { reasons.insert("unbound_task_span"); continue; }
         let previous = row.depends_on.iter().try_fold(0, |latest, dep| {

@@ -437,24 +437,24 @@ impl PendingServerEncoding {
     }
 
     async fn receive(encoding: &mut Option<Self>) {
-        if let Some(encoding) = encoding {
-            if encoding.ready.is_none() {
-                let delivery_failure = &encoding.delivery_failure;
-                let cancelled = async {
-                    if let Some(token) = delivery_failure {
-                        token.cancelled().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    () = cancelled => {}
-                    frame = encoding.frames.recv() => {
-                        // Preserve a ready item in shared custody before taking
-                        // the replay lock or yielding to another worker.
-                        encoding.ready = Some(frame.unwrap_or_else(|| Err(Self::closed_error())));
-                    }
+        if let Some(encoding) = encoding
+            && encoding.ready.is_none()
+        {
+            let delivery_failure = &encoding.delivery_failure;
+            let cancelled = async {
+                if let Some(token) = delivery_failure {
+                    token.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = cancelled => {}
+                frame = encoding.frames.recv() => {
+                    // Preserve a ready item in shared custody before taking
+                    // the replay lock or yielding to another worker.
+                    encoding.ready = Some(frame.unwrap_or_else(|| Err(Self::closed_error())));
                 }
             }
         }
@@ -993,23 +993,48 @@ async fn run_client_ingress(
         })
             && let Some((key, (envelope, initialize_cursor, message_bytes, completed, committed))) = queued.remove(index)
         {
-            if matches!(&envelope.event, ClientEvent::ClientClosed | ClientEvent::ReassemblyRejected)
-                && key.1.is_none()
-                && let Some(stream) = tracker.legacy_stream_id(&key.0)
-            {
-                // The owner resolves the streamless close before removing its
-                // route; later explicit traffic observes the close barrier.
-                let mut state = state.lock().await;
-                state.client_segment_reassembler.invalidate_stream(&key.0, stream);
-                state.invalidate_client_message_stream(&key.0, stream);
-            }
-            let admitted = if let Some(cursor) = envelope.cursor.as_deref() {
-                state.lock().await.client_segment_reassembler.replay.admission(cursor)
+            let closing_route = matches!(&envelope.event, ClientEvent::ClientClosed | ClientEvent::ReassemblyRejected);
+            let boundary = ingress_generation_boundary(&envelope.event);
+            let mut locked = if boundary || envelope.cursor.is_some() {
+                Some(state.lock().await)
             } else {
                 None
             };
+            let admitted = locked.as_ref().and_then(|state| {
+                envelope.cursor.as_deref().and_then(|cursor| state.client_segment_reassembler.replay.admission(cursor))
+            });
+            if closing_route && let Some(state) = locked.as_mut() {
+                let stream = key.1.as_ref().or_else(|| tracker.legacy_stream_id(&key.0));
+                // The reader can already have observed a later initialize. Only
+                // retire identities bound by this serialized ingress owner.
+                state.client_segment_reassembler.replay.retire_route(&key.0, stream);
+                if key.1.is_none() && let Some(stream) = stream {
+                    state.client_segment_reassembler.invalidate_stream(&key.0, stream);
+                    state.invalidate_client_message_stream(&key.0, stream);
+                }
+            }
+            if !boundary {
+                locked = None;
+            }
             let receipts = (completed, committed, admitted);
-            match tracker.handle_message(envelope, initialize_cursor, message_bytes, &reservations) {
+            let cursor = initialize_cursor.clone();
+            let effect = tracker.handle_message(envelope, initialize_cursor, message_bytes, &reservations);
+            if let Some(state) = locked.as_mut() {
+                let replay = &mut state.client_segment_reassembler.replay;
+                match &effect {
+                    Ok(IngressEffect::Opening(open)) => {
+                        if let Some(cursor) = cursor {
+                            replay.bind_initialize(&cursor, &key.0, &open.key.1, key.1.is_none());
+                        }
+                    }
+                    Ok(IngressEffect::Closing((client, stream))) if !closing_route => {
+                        replay.retire_route(client, Some(stream));
+                    }
+                    _ => {}
+                }
+            }
+            drop(locked);
+            match effect {
                 Ok(IngressEffect::Ready) =>
                     complete_ingress(&tracker, key, receipts, &mut uncommitted, &commits),
                 Ok(IngressEffect::Closing(stream)) => { closing.insert(stream, (key, receipts)); }
@@ -1086,6 +1111,7 @@ async fn run_client_ingress(
                     }
                     state.client_segment_reassembler.invalidate_stream(&client, &stream);
                     state.invalidate_client_message_stream(&client, &stream);
+                    state.client_segment_reassembler.replay.retire_route(&client, Some(&stream));
                     tracker.close_client(&(client, stream), "idle_expired");
                 }
             }
@@ -1197,7 +1223,7 @@ pub(crate) struct RemoteControlWebsocket {
     desired_state_rx: watch::Receiver<RemoteControlDesiredState>,
     desired_state_persistence_lock: Arc<Semaphore>,
     http_clients: RouteAwareClientPool,
-    connector_preparation: Mutex<ConnectorPreparation>,
+    connector_preparation: ConnectorPreparation,
     policy_rx: watch::Receiver<RemoteControlPolicyDecision>,
 }
 
@@ -1272,11 +1298,17 @@ pub(super) struct RemoteControlChannels {
 #[derive(Clone)]
 pub(super) struct RemoteControlStatusPublisher {
     tx: watch::Sender<RemoteControlStatusChangedNotification>,
+    // A socket must not republish an old environment after a fast re-enable.
+    lifecycle: Option<Arc<RemoteControlLifecycle>>,
 }
 
 impl RemoteControlStatusPublisher {
     pub(super) fn new(tx: watch::Sender<RemoteControlStatusChangedNotification>) -> Self {
-        Self { tx }
+        Self { tx, lifecycle: None }
+    }
+
+    fn retired(&self) -> bool {
+        self.lifecycle.as_ref().is_some_and(|lifecycle| lifecycle.is_retired())
     }
 
     fn status(&self) -> RemoteControlStatusChangedNotification {
@@ -1286,6 +1318,9 @@ impl RemoteControlStatusPublisher {
     fn publish_status(&self, connection_status: RemoteControlConnectionStatus) {
         let mut status_change = None;
         self.tx.send_if_modified(|status| {
+            if self.retired() {
+                return false;
+            }
             let next_status =
                 remote_control_status_with_connection_status(status, connection_status);
             if *status == next_status {
@@ -1311,7 +1346,7 @@ impl RemoteControlStatusPublisher {
 
     fn publish_connected(&self, enrollment: &RemoteControlEnrollment) {
         self.tx.send_if_modified(|status| {
-            if status.status == RemoteControlConnectionStatus::Disabled {
+            if self.retired() || status.status == RemoteControlConnectionStatus::Disabled {
                 return false;
             }
             status.status = RemoteControlConnectionStatus::Connected;
@@ -1324,7 +1359,7 @@ impl RemoteControlStatusPublisher {
         // Compare and update under the watch lock so a concurrent disable or
         // policy/auth error cannot be overwritten by a late worker completion.
         self.tx.send_if_modified(|status| {
-            if status.status != RemoteControlConnectionStatus::Connected {
+            if self.retired() || status.status != RemoteControlConnectionStatus::Connected {
                 return false;
             }
             *status = remote_control_status_with_connection_status(
@@ -1341,7 +1376,7 @@ impl RemoteControlStatusPublisher {
     pub(super) fn publish_environment_id(&self, environment_id: Option<String>) {
         let mut status_change = None;
         self.tx.send_if_modified(|status| {
-            if status.status == RemoteControlConnectionStatus::Disabled {
+            if self.retired() || status.status == RemoteControlConnectionStatus::Disabled {
                 return false;
             }
             let next_status = RemoteControlStatusChangedNotification {
@@ -1380,7 +1415,6 @@ pub(super) struct RemoteControlConnectOptions<'a> {
     desired_state_tx: &'a watch::Sender<RemoteControlDesiredState>,
     desired_state_persistence_lock: &'a Arc<Semaphore>,
     http_clients: &'a RouteAwareClientPool,
-    connector_preparation: &'a Mutex<ConnectorPreparation>,
     request_state: &'a super::RemoteControlEnrollmentState,
     /// Managed-requirements decision that must admit the current identity before any backend
     /// contact for its account.
@@ -1448,7 +1482,7 @@ impl RemoteControlWebsocket {
             desired_state_rx,
             desired_state_persistence_lock: channels.desired_state_persistence_lock,
             http_clients: config.http_clients,
-            connector_preparation: Mutex::new(ConnectorPreparation::default()),
+            connector_preparation: ConnectorPreparation::default(),
             policy_rx: channels.policy_rx,
         }
     }
@@ -1487,6 +1521,9 @@ impl RemoteControlWebsocket {
         };
         self.pairing_persistence_key
             .send_replace(app_server_client_name.clone());
+        // Keep replay custody bound to the lifecycle that admitted it, even
+        // when a disable/enable pair coalesces to Enabled in the watch.
+        let mut lifecycle = self.current_enrollment.lifecycle();
         loop {
             if !self.wait_for_startup_or_enablement().await {
                 info!(
@@ -1500,7 +1537,10 @@ impl RemoteControlWebsocket {
                 break;
             }
 
-            let lifecycle = self.current_enrollment.lifecycle();
+            if lifecycle.is_retired() {
+                self.retire_transport().await;
+                lifecycle = self.current_enrollment.lifecycle();
+            }
             let desired_state = *self.desired_state_rx.borrow();
             if desired_state == RemoteControlDesiredState::Unknown {
                 if !self.resolve_unknown_desired_state(app_server_client_name.as_deref()).await {
@@ -1509,6 +1549,7 @@ impl RemoteControlWebsocket {
                 continue;
             }
             if !desired_state.is_enabled() {
+            self.status_publisher.lifecycle = Some(Arc::clone(&lifecycle));
                 continue;
             }
 
@@ -1523,22 +1564,22 @@ impl RemoteControlWebsocket {
                 "starting app-server remote control websocket connection cycle"
             );
             let shutdown_token = self.shutdown_token.child_token();
-            let (websocket_connection, socket_generation) = match self
-                .connect(&shutdown_token, app_server_client_name.as_deref())
-                .await
-            {
+            let outcome = tokio::select! {
+                biased;
+                _ = lifecycle.retirement_wake.cancelled() => ConnectOutcome::Disabled,
+                outcome = self.connect(&shutdown_token, app_server_client_name.as_deref()) => outcome,
+            };
+            let (websocket_connection, socket_generation) = match outcome {
                 ConnectOutcome::Connected(websocket_connection, generation) => (*websocket_connection, generation),
                 ConnectOutcome::Disabled => {
                     self.retire_transport().await;
-                    self.status_publisher
-                        .publish_status(RemoteControlConnectionStatus::Disabled);
                     continue;
                 }
                 ConnectOutcome::Shutdown => break,
             };
 
             let connection_end_reason = self
-                .run_connection(websocket_connection, shutdown_token, socket_generation, lifecycle)
+                .run_connection(websocket_connection, shutdown_token, socket_generation, Arc::clone(&lifecycle))
                 .await;
             let status = self.status_publisher.status();
             info!(
@@ -1551,8 +1592,13 @@ impl RemoteControlWebsocket {
                 desired_state = ?*self.desired_state_rx.borrow(),
                 "app-server remote control websocket connection cycle ended"
             );
-            if !self.wait_to_reconnect_after(connection_end_reason, socket_generation).await {
-                break;
+            tokio::select! {
+                _ = lifecycle.retirement_wake.cancelled() => {}
+                retry = self.wait_to_reconnect_after(connection_end_reason, socket_generation) => {
+                    if !retry {
+                        break;
+                    }
+                }
             }
         }
 
@@ -1815,7 +1861,6 @@ impl RemoteControlWebsocket {
                 desired_state_tx: &self.desired_state_tx,
                 desired_state_persistence_lock: &self.desired_state_persistence_lock,
                 http_clients: &self.http_clients,
-                connector_preparation: &self.connector_preparation,
                 request_state: &self.current_enrollment,
                 policy: &self.policy_rx,
             };
@@ -1855,7 +1900,7 @@ impl RemoteControlWebsocket {
                         self.state_db.as_deref(),
                         auth_context,
                         &self.current_enrollment,
-                        connect_options,
+                        (connect_options, &mut self.connector_preparation),
                         &self.status_publisher,
                         socket_generation,
                     )
@@ -1911,7 +1956,7 @@ impl RemoteControlWebsocket {
                         self.current_enrollment
                             .snapshot()
                             .and_then(|enrollment| enrollment.next_refresh_at)
-                            .map(|deadline| deadline.remaining())
+                            .map(super::server_api::RemoteControlDeadline::remaining)
                             .unwrap_or(REMOTE_CONTROL_ACCOUNT_ID_RETRY_INTERVAL)
                     } else {
                         self.status_publisher
@@ -2058,8 +2103,6 @@ impl RemoteControlWebsocket {
             _ = lifecycle.retirement_wake.cancelled() => ConnectionEndReason::Disabled,
             changed = desired_state_rx.wait_for(|state| !state.is_enabled()) => {
                 if changed.is_ok() {
-                    self.status_publisher
-                        .publish_status(RemoteControlConnectionStatus::Disabled);
                     ConnectionEndReason::Disabled
                 } else {
                     ConnectionEndReason::EnabledWatchClosed
@@ -2119,26 +2162,27 @@ impl RemoteControlWebsocket {
             queued.capacity_recovery_requested = false;
             while queued.try_recv().is_ok() {}
         }
-        let mut state = self.state.lock().await;
-        state.outbound_buffer.buffer_by_stream.clear();
-        state.outbound_buffer.used_tx.send_replace(0);
-        if (capacity_rollover || state.outbound_buffer.sequence_floor > 1)
-            && let Some(next) = state.next_seq_id_by_stream.values().copied().max()
-        {
-            state.outbound_buffer.sequence_floor = state.outbound_buffer.sequence_floor.max(next);
-        }
-        state.next_seq_id_by_stream.clear();
-        state.last_ack_activity_by_stream.clear();
-        if capacity_rollover {
-            // Resubscribe to the same enrollment at its committed frontier.
-            // Don't let an already admitted initialize reopen a retired route.
-            state.client_segment_reassembler.replay.retire_initializes();
-        } else {
-            state.subscribe_cursor = None;
-            state.client_segment_reassembler = ClientSegmentReassembler::default();
-        }
-        let decode_owner = Arc::clone(&state.inbound_decode);
-        drop(state);
+        let decode_owner = {
+            let mut state = self.state.lock().await;
+            state.outbound_buffer.buffer_by_stream.clear();
+            state.outbound_buffer.used_tx.send_replace(0);
+            if (capacity_rollover || state.outbound_buffer.sequence_floor > 1)
+                && let Some(next) = state.next_seq_id_by_stream.values().copied().max()
+            {
+                state.outbound_buffer.sequence_floor = state.outbound_buffer.sequence_floor.max(next);
+            }
+            state.next_seq_id_by_stream.clear();
+            state.last_ack_activity_by_stream.clear();
+            if capacity_rollover {
+                // Resubscribe to the same enrollment at its committed frontier.
+                // Don't let an already admitted initialize reopen a retired route.
+                state.client_segment_reassembler.replay.retire_initializes();
+            } else {
+                state.subscribe_cursor = None;
+                state.client_segment_reassembler = ClientSegmentReassembler::default();
+            }
+            Arc::clone(&state.inbound_decode)
+        };
         decode_owner.retire().await;
         if !capacity_rollover {
             self.transport_enrollment = None;
@@ -2403,7 +2447,8 @@ impl RemoteControlWebsocket {
         // Quiesce a naturally finishing parse within the shutdown grace.
         // A stalled blocking worker stays transport-owned across reconnect.
         let _ = tokio::time::timeout(INBOUND_DECODE_QUIESCE_GRACE, async {
-            if let Some(job) = decode_owner.job.lock().await.as_mut() {
+            let mut lease = decode_owner.lease().await;
+            if let Some(job) = lease.job.as_mut() {
                 job.quiesce().await;
             }
         }).await;
@@ -2493,7 +2538,7 @@ impl RemoteControlWebsocket {
                 }
                 completed = async { (&mut decode.as_mut().expect("decode in flight").result).await }, if decode_pending => {
                     decode = None;
-                    InboundFrame::Envelope(completed?)
+                    InboundFrame::Envelope(Box::new(completed?))
                 }
                 incoming = async {
                     if !decode_pending && let Some(frame) = lookahead.pop() {
@@ -2572,7 +2617,7 @@ impl RemoteControlWebsocket {
                                 continue;
                             }
                         }
-                        InboundFrame::Envelope(InboundEnvelope { envelope: parsed, bytes, received, completed: None, message_bytes: None })
+                        InboundFrame::Envelope(Box::new(InboundEnvelope { envelope: parsed, bytes, received, completed: None, message_bytes: None }))
                     } else {
                         InboundFrame::Text(text, received)
                     };
@@ -2593,7 +2638,7 @@ impl RemoteControlWebsocket {
                     received,
                     completed: None,
                 },
-                InboundFrame::Envelope(envelope) => envelope,
+                InboundFrame::Envelope(envelope) => *envelope,
             };
             let client_envelope = match envelope {
                 Ok(envelope) => envelope,
@@ -2806,7 +2851,7 @@ fn count_client_message(envelope: &ClientEnvelope) -> Option<usize> {
 
 enum InboundFrame {
     Text(tungstenite::Utf8Bytes, InboundReceipt),
-    Envelope(InboundEnvelope),
+    Envelope(Box<InboundEnvelope>),
     AckCursor(String),
 }
 
@@ -2932,19 +2977,45 @@ struct DecodedInbound {
 }
 
 struct InboundDecodeOwner {
-    job: Mutex<Option<InboundDecodeJob>>,
+    job: std::sync::Mutex<Option<InboundDecodeJob>>,
+    access: Semaphore,
     running: Arc<Semaphore>,
 }
 
 impl Default for InboundDecodeOwner {
     fn default() -> Self {
-        Self { job: Mutex::new(None), running: Arc::new(Semaphore::new(1)) }
+        Self {
+            job: std::sync::Mutex::new(None),
+            access: Semaphore::new(1),
+            running: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+
+// Return even a partially observed job before admitting the next reader.
+struct DecodeLease<'a> {
+    owner: &'a InboundDecodeOwner,
+    job: Option<InboundDecodeJob>,
+    _turn: tokio::sync::SemaphorePermit<'a>,
+}
+
+impl Drop for DecodeLease<'_> {
+    fn drop(&mut self) {
+        *self.owner.job.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.job.take();
     }
 }
 
 impl InboundDecodeOwner {
+    async fn lease(&self) -> DecodeLease<'_> {
+        let Ok(turn) = self.access.acquire().await else {
+            unreachable!("decode access is never closed");
+        };
+        let job = self.job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        DecodeLease { owner: self, job, _turn: turn }
+    }
+
     async fn retire(&self) {
-        if let Some(job) = self.job.lock().await.take() {
+        if let Some(job) = self.lease().await.job.take() {
             // Cancel queued work; a running parse retains only its permit
             // and own input until its detached result is dropped.
             job.result.abort();
@@ -2989,7 +3060,8 @@ impl InboundDecode {
             };
             let bytes = payload.len();
             let seq_id = reassembled.as_ref().and_then(|(envelope, _)| envelope.seq_id);
-            let mut owned_job = owner.job.lock().await;
+            let mut lease = owner.lease().await;
+            let owned_job = &mut lease.job;
             if let Some(job) = owned_job.as_mut()
                 && !job.payload.matches(&payload)
             {
@@ -3171,12 +3243,12 @@ async fn wait_for_policy_change(
     }
 }
 
-pub(super) async fn connect_remote_control_websocket(
+async fn connect_remote_control_websocket(
     remote_control_target: &RemoteControlTarget,
     state_db: Option<&StateRuntime>,
     mut auth_context: RemoteControlAuthContext<'_>,
     current_enrollment: &CurrentRemoteControlEnrollment,
-    connect_options: RemoteControlConnectOptions<'_>,
+    (connect_options, preparation): (RemoteControlConnectOptions<'_>, &mut ConnectorPreparation),
     status_publisher: &RemoteControlStatusPublisher,
     socket_generation: Option<uuid::Uuid>,
 ) -> io::Result<(
@@ -3187,7 +3259,6 @@ pub(super) async fn connect_remote_control_websocket(
     // CA reads and native-root initialization may block. Keep them off the
     // connection task, before enrollment can change state or contact the server.
     let connector = {
-        let mut preparation = connect_options.connector_preparation.lock().await;
         if let Some(connector) = preparation.ready.as_ref() {
             connector.clone()
         } else {

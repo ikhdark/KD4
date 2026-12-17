@@ -1147,10 +1147,7 @@ async fn apply_hunks_to_files(
                         contents.clone().into_bytes(),
                         codex_exec_server::FileMutationRetention::None,
                         sandbox,
-                        &mut delta.exact,
-                        &mut delta.manifest,
-                        retained_deletions,
-                        created_parents,
+                        PatchWriteState { delta, retained_deletions, created_parents },
                     )
                     .await,
                     &path_uri,
@@ -1265,10 +1262,7 @@ async fn apply_hunks_to_files(
                                 codex_exec_server::FileMutationRetention::RetainReplaced
                             },
                             sandbox,
-                            &mut delta.exact,
-                            &mut delta.manifest,
-                            retained_deletions,
-                            created_parents,
+                            PatchWriteState { delta, retained_deletions, created_parents },
                         )
                         .await,
                         &dest_uri,
@@ -2111,6 +2105,12 @@ async fn note_existing_path_delta_support(
     }
 }
 
+struct PatchWriteState<'a> {
+    delta: &'a mut AppliedPatchDelta,
+    retained_deletions: &'a mut RetainedDeletions,
+    created_parents: &'a mut CreatedParentJournal,
+}
+
 async fn write_file_with_missing_parent_retry(
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
@@ -2118,11 +2118,10 @@ async fn write_file_with_missing_parent_retry(
     contents: Vec<u8>,
     retention: codex_exec_server::FileMutationRetention,
     sandbox: Option<&FileSystemSandboxContext>,
-    exact: &mut bool,
-    manifest: &mut manifest::PatchManifest,
-    retained_deletions: &mut RetainedDeletions,
-    created_parents: &mut CreatedParentJournal,
+    state: PatchWriteState<'_>,
 ) -> anyhow::Result<Option<AppliedPatchWriteReceipt>> {
+    let PatchWriteState { delta, retained_deletions, created_parents } = state;
+    let AppliedPatchDelta { exact, manifest, .. } = delta;
     match conditional_mutation_with_retention(fs, path, expected, Some(contents.clone()), retention.clone(), sandbox, exact, manifest).await {
         Ok((receipt, file)) => {
             if let (Some(file), Some(content)) = (file, expected) {
@@ -2469,7 +2468,7 @@ impl<'a> PreparedSource<'a> {
     }
 
     fn newline(&self) -> &'static str {
-        *self.newline.get_or_init(|| self.contents.find('\n')
+        self.newline.get_or_init(|| self.contents.find('\n')
             .filter(|&index| self.contents[..index].ends_with('\r'))
             .map_or("\n", |_| "\r\n"))
     }
@@ -2514,7 +2513,7 @@ fn new_contents_from_prepared(
     hunk_ordinal: Option<usize>,
 ) -> std::result::Result<String, ApplyPatchError> {
     edit_from_prepared(path, source, chunks, hunk_ordinal, true)
-        .map(|candidate| candidate.expect("requested a materialized patch candidate"))
+        .map(|candidate| candidate.unwrap_or_else(|| unreachable!("requested a materialized patch candidate")))
 }
 
 fn edit_from_prepared(
@@ -3204,7 +3203,7 @@ impl<'a> ChunkMatcher<'a, '_> {
         let chunk = &self.chunks[chunk_index];
         let context = chunk.change_context.as_ref()?;
         let lines = self.original_lines;
-        if &lines[anchor_index] != context || chunk.old_lines.first()?.trim().is_empty() {
+        if lines[anchor_index] != context || chunk.old_lines.first()?.trim().is_empty() {
             return None;
         }
         let start = anchor_index + 1;
@@ -3768,7 +3767,7 @@ fn located_patch_mismatch(
         // As supplied (a prefix or the full hash); `current_content_sha256` is the full one.
         .and_then(|hash| SourceHashRef::parse(hash).ok())
         .map(|hash| hash.to_string());
-    let candidate_locations = (current_line_start != 0).then(|| PatchCandidateLocation {
+    let candidate_locations = (current_line_start != 0).then_some(PatchCandidateLocation {
         line_start: current_line_start, line_end: current_line_end, advisory_only: true,
     }).into_iter().collect();
     ApplyPatchError::PatchContextMismatch(PatchContextMismatch {

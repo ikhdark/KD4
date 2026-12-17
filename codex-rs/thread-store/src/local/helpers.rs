@@ -244,7 +244,7 @@ pub(super) async fn resolve_git_compatibility_rollout_path(
     if existing.len() != 1 {
         return Err(Error::other("cannot identify a unique Git compatibility rollout"));
     }
-    let path = existing.into_iter().next().expect("one existing rollout");
+    let path = existing.into_iter().next().ok_or_else(|| Error::other("missing rollout"))?;
     if let Some(live_path) = live_path {
         let Some(current) = codex_rollout::try_existing_rollout_path(live_path).await? else {
             return Err(Error::other("current writer rollout is not materialized"));

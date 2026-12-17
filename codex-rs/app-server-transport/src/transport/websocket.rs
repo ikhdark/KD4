@@ -125,7 +125,7 @@ impl Listener for AdmittedTcpListener {
         let permit = Arc::clone(&self.sockets)
             .acquire_owned()
             .await
-            .expect("TCP admission semaphore is never closed");
+            .unwrap_or_else(|_| unreachable!("TCP admission semaphore is never closed"));
         let (stream, addr) = Listener::accept(&mut self.listener).await;
         (
             AdmittedTcpStream {

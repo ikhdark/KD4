@@ -25,11 +25,14 @@ pub struct RawSchemaEntry {
 
 /// Parameterless methods accept omission/null and the legacy empty-object form.
 pub fn no_params_schema(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-    let mut object = schemars::schema::SchemaObject::default();
-    object.instance_type = Some(schemars::schema::InstanceType::Object.into());
-    object.object = Some(Box::new(schemars::schema::ObjectValidation {
-        max_properties: Some(0), ..Default::default()
-    }));
+    let object = schemars::schema::SchemaObject {
+        instance_type: Some(schemars::schema::InstanceType::Object.into()),
+        object: Some(Box::new(schemars::schema::ObjectValidation {
+            max_properties: Some(0),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
     schemars::schema::SchemaObject {
         subschemas: Some(Box::new(schemars::schema::SubschemaValidation {
             any_of: Some(vec![

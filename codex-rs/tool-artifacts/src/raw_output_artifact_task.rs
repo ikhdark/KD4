@@ -202,7 +202,7 @@ impl RawOutputArtifactTask {
             }
             _ => { ready.cancel(); return None; }
         };
-        let id = reserved_id.unwrap_or_else(ToolOutputArtifactId::new);
+        let id = reserved_id.unwrap_or_default();
         let path = codex_home.join("command-output").join(&thread_id).join(format!("{id}.log"));
         let mut capture = Self { state, ready, writer: None, handle: None, _residency: None, id, path, bytes: 0, digest: Sha256::new(),
             incomplete: false, ceiling_omitted: None, failure: None, finished: false };
@@ -1102,7 +1102,9 @@ pub async fn read_command_log_cancellable(
                             bytes, capture_complete,
                         ));
                     }
-                    let snapshot = search_snapshot.as_ref().expect("snapshot prepared");
+                    let snapshot = search_snapshot.as_ref().ok_or_else(|| {
+                        super::ReadToolOutputError::Io("command log search snapshot unavailable".into())
+                    })?;
                     if cancellation.is_some() {
                         snapshot.select_cancellable(selector.clone(), remaining, cancellation)
                     } else {
@@ -1229,7 +1231,9 @@ pub async fn read_command_log_cancellable(
                 }
                 break;
             }
-            let reader = reader.as_mut().expect("reader available with delivery capacity");
+            let reader = reader.as_mut().ok_or_else(|| {
+                super::ReadToolOutputError::Io("command log reader unavailable".into())
+            })?;
             let mut end = first_end;
             let mut valid_start = None;
             let mut consumed = 0;
@@ -1362,7 +1366,9 @@ pub async fn read_command_log_cancellable(
             let count = (end - start).min(remaining as u64) as usize;
             let mut bytes = vec![0; count];
             if count != 0 {
-                let reader = reader.as_mut().expect("reader available with delivery capacity");
+                let reader = reader.as_mut().ok_or_else(|| {
+                    super::ReadToolOutputError::Io("command log reader unavailable".into())
+                })?;
                 reader.seek(SeekFrom::Start(start)).map_err(io_error)?;
                 reader.read_exact(&mut bytes).map_err(io_error)?;
             }

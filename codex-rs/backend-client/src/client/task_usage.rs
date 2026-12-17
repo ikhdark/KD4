@@ -750,7 +750,7 @@ fn provider_request_id(headers: &http::HeaderMap) -> Option<String> {
         .find(|id| {
             let token = id.strip_prefix("req_").unwrap_or(id);
             (16..=64).contains(&token.len())
-                && token.bytes().filter(|byte| byte.is_ascii_hexdigit()).count() >= 16
+                && token.bytes().filter(u8::is_ascii_hexdigit).count() >= 16
                 && token.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
         })
         .map(str::to_owned)

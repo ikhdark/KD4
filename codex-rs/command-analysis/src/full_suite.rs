@@ -90,7 +90,7 @@ enum CompilationRetry {
     ConfirmedInterruption(Vec<String>),
 }
 
-fn is_zero_revision(revision: &u64) -> bool { *revision == 0 }
+fn is_zero_revision(revision: &impl PartialEq<u64>) -> bool { *revision == 0 }
 
 fn same_compilation_retry_inputs(previous: &CompilationInputs, current: &CompilationInputs) -> bool {
     // The path edit map is session-local; its checkpoint clock can reset per
@@ -180,7 +180,7 @@ impl FullSuiteBudget {
         before_observation: u64,
     ) -> Option<String> {
         let mut inputs: CompilationInputs = serde_json::from_str(revision).ok()?;
-        if context.is_empty() || command.first().is_none_or(|program| program.is_empty())
+        if context.is_empty() || command.first().is_none_or(String::is_empty)
             || !inputs.closed_inputs || inputs.fingerprints.is_empty()
             || inputs.fingerprints.values().any(|hash|
                 hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))

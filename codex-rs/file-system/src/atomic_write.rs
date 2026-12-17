@@ -176,7 +176,7 @@ impl std::error::Error for PublishedAtomicWriteError {
 pub fn atomic_write_error_was_published(error: &io::Error) -> bool {
     error
         .get_ref()
-        .is_some_and(|source| source.is::<PublishedAtomicWriteError>())
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<PublishedAtomicWriteError>)
 }
 
 pub fn write_atomically(write_path: &Path, contents: &str) -> io::Result<()> {

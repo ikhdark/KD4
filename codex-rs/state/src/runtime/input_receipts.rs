@@ -25,23 +25,25 @@ impl StateRuntime {
         Ok(())
     }
     async fn input_receipts_pool(&self) -> anyhow::Result<sqlx::SqlitePool> {
-        let mut pool = self.input_receipts_pool.lock().await;
+        let pool = self.input_receipts_pool.get_or_try_init(|| async {
+            anyhow::ensure!(
+                !self.pool.is_closed() && !self.is_closing(),
+                "state runtime is closing"
+            );
+            // Admissions must survive a crash before model/tool work. EXTRA is
+            // FULL in WAL and also syncs the directory in rollback-journal DELETE
+            // mode. Use it only on the dedicated writer for this same database.
+            let options = self.pool.connect_options().as_ref().clone()
+                .synchronous(sqlx::sqlite::SqliteSynchronous::Extra);
+            let connected = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+                .connect_with(options).await?;
+            Ok::<_, anyhow::Error>(Some(connected))
+        }).await?;
         anyhow::ensure!(
             !self.pool.is_closed() && !self.is_closing(),
             "state runtime is closing"
         );
-        if let Some(pool) = pool.as_ref() {
-            return Ok(pool.clone());
-        }
-        // Admissions must survive a crash before model/tool work. EXTRA is
-        // FULL in WAL and also syncs the directory in rollback-journal DELETE
-        // mode. Use it only on the dedicated writer for this same database.
-        let options = self.pool.connect_options().as_ref().clone()
-            .synchronous(sqlx::sqlite::SqliteSynchronous::Extra);
-        let connected = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
-            .connect_with(options).await?;
-        *pool = Some(connected.clone());
-        Ok(connected)
+        pool.clone().ok_or_else(|| anyhow::anyhow!("state runtime is closing"))
     }
 
     /// Durable exact membership for historical mailbox acknowledgement,

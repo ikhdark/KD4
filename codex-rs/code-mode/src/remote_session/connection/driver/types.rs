@@ -62,7 +62,7 @@ pub(in crate::remote_session::connection) enum DriverCommand {
 }
 
 pub(in crate::remote_session::connection) enum DriverEvent {
-    HostMessage(HostToClient),
+    HostMessage(Box<HostToClient>),
     DelegateCompleted {
         id: DelegateRequestId,
         result: Result<DelegateResponse, String>,

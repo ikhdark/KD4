@@ -659,6 +659,14 @@ impl<'a> GlobBuilder<'a> {
     }
 }
 
+/// What follows a branch, including outside any enclosing braces.
+#[derive(Clone, Copy)]
+enum RightContext {
+    End,
+    Separator,
+    Component,
+}
+
 impl Tokens {
     /// Convert this pattern to a string that is guaranteed to be a valid
     /// regular expression and will represent the matching semantics of this
@@ -670,24 +678,29 @@ impl Tokens {
             re.push_str("(?i)");
         }
         re.push('^');
-        Self::tokens_to_regex(options, tokens, &mut re, true);
+        Self::tokens_to_regex(options, tokens, &mut re, true, RightContext::End);
         re.push('$');
         re
     }
 
+    /// Returns whether the branch consumed the separator supplied by its
+    /// caller. A recursive wildcard can include that slash in its optional
+    /// match, while a sibling literal still requires the slash.
     fn tokens_to_regex(
         options: &GlobOptions,
         tokens: &[Token],
         re: &mut String,
         whole_pattern: bool,
-    ) {
+        right: RightContext,
+    ) -> bool {
         if whole_pattern
             && matches!(tokens, [Token::RecursivePrefix | Token::RecursiveBranchEnd])
         {
             re.push_str(".*");
-            return;
+            return false;
         }
-        for tok in tokens.iter() {
+        let mut iter = tokens.iter().peekable();
+        while let Some(tok) = iter.next() {
             match *tok {
                 Token::Literal(c) => {
                     push_escaped_literal(c, re);
@@ -714,9 +727,22 @@ impl Tokens {
                     re.push_str("(?:/?|.*/)");
                 }
                 Token::RecursiveBranchEnd => {
-                    re.push_str(if options.literal_separator { "[^/]*[^/]*" } else { ".*.*" });
+                    match right {
+                        RightContext::End => re.push_str(".*"),
+                        RightContext::Separator => {
+                            re.push_str("(?:.*/)?");
+                            return true;
+                        }
+                        RightContext::Component => {
+                            re.push_str(if options.literal_separator { "[^/]*[^/]*" } else { ".*.*" });
+                        }
+                    }
                 }
                 Token::RecursiveSuffix => {
+                    if iter.peek().is_none() && matches!(right, RightContext::Separator) {
+                        re.push_str("(?:/|/.*/)");
+                        return true;
+                    }
                     re.push_str("/.*");
                 }
                 Token::RecursiveZeroOrMore => {
@@ -799,12 +825,23 @@ impl Tokens {
                     }
                 }
                 Token::Alternates(ref patterns) => {
+                    let following = match iter.peek() {
+                        None => right,
+                        Some(Token::Literal('/') | Token::RecursiveZeroOrMore | Token::RecursiveSuffix) => {
+                            RightContext::Separator
+                        }
+                        Some(_) => RightContext::Component,
+                    };
                     let mut parts = vec![];
+                    let mut absorbed = false;
                     for pat in patterns {
                         let mut altre = String::new();
-                        Self::tokens_to_regex(options, &pat, &mut altre, whole_pattern && tokens.len() == 1);
+                        let consumed = Self::tokens_to_regex(
+                            options, pat, &mut altre, whole_pattern && tokens.len() == 1, following,
+                        );
                         if !altre.is_empty() || options.empty_alternates {
-                            parts.push(altre);
+                            absorbed |= consumed;
+                            parts.push((altre, consumed));
                         }
                     }
 
@@ -812,12 +849,32 @@ impl Tokens {
                     // resulting alternation '()' would be an error.
                     if !parts.is_empty() {
                         re.push_str("(?:");
-                        re.push_str(&parts.join("|"));
+                        for (i, (part, consumed)) in parts.iter().enumerate() {
+                            if i != 0 {
+                                re.push('|');
+                            }
+                            re.push_str(part);
+                            if absorbed && !consumed {
+                                re.push('/');
+                            }
+                        }
                         re.push(')');
+                    }
+                    if absorbed {
+                        // Consume just the leading slash; keep the rest of a
+                        // following /**/ or /** outside the alternation.
+                        match iter.next() {
+                            None => return true,
+                            Some(Token::Literal('/')) => {}
+                            Some(Token::RecursiveZeroOrMore) => re.push_str("(?:.*/)?"),
+                            Some(Token::RecursiveSuffix) => re.push_str(".*"),
+                            _ => unreachable!("only separators can be absorbed"),
+                        }
                     }
                 }
             }
         }
+        false
     }
 }
 
@@ -1052,6 +1109,11 @@ impl<'a> Parser<'a> {
         match self.pop_token()? {
             Token::RecursivePrefix => {
                 self.push_token(Token::RecursivePrefix)?;
+                // In a branch, **/** still has a final wildcard whose
+                // right boundary may be outside the closing brace.
+                if is_suffix && !self.alternates_stack.is_empty() {
+                    self.push_token(Token::RecursiveBranchEnd)?;
+                }
             }
             Token::RecursiveSuffix => {
                 self.push_token(Token::RecursiveSuffix)?;

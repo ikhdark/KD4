@@ -176,7 +176,10 @@ pub(super) fn index_with_cached_syntax(
     let mut combined = empty_index();
     let mut failed = BTreeMap::new();
     let mut used = Budget::new(MAX_POINTER_ENTRIES, MAX_POINTER_BYTES);
-    for target in targets.iter().collect::<BTreeSet<_>>() {
+    let mut unique_targets = targets.iter().collect::<Vec<_>>();
+    unique_targets.sort_unstable();
+    unique_targets.dedup();
+    for target in unique_targets {
         check_cancelled(cancelled)?;
         let selected = match index_bytes(
             text, base, std::slice::from_ref(target),
@@ -190,9 +193,9 @@ pub(super) fn index_with_cached_syntax(
             Err(error) => return Err(error),
         };
         for (pointer, entry) in selected.pointers {
-            if !combined.pointers.contains_key(&pointer) {
-                used.address(&pointer)?;
-                combined.pointers.insert(pointer, entry);
+            if let std::collections::btree_map::Entry::Vacant(slot) = combined.pointers.entry(pointer) {
+                used.address(slot.key())?;
+                slot.insert(entry);
             }
         }
         for pointer in selected.ambiguous {

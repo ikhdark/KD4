@@ -1208,7 +1208,7 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
                         }
                         if !preferred {
                             observation.supporting_state.as_object_mut()
-                                .expect("retirement supporting state is an object")
+                                .unwrap_or_else(|| unreachable!("retirement supporting state is an object"))
                                 .remove("later_cut");
                         }
                     }

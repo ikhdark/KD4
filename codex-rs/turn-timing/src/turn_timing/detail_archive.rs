@@ -134,7 +134,7 @@ impl Drop for ArchiveProducer {
 pub(super) enum ArchiveEvent {
     Dependency { edge: TurnTimingDependencyEdge },
     ToolCall {
-        call: TurnTimingToolCall,
+        call: Box<TurnTimingToolCall>,
         #[serde(skip_serializing_if = "Option::is_none")]
         relay_delivered_at_ns: Option<u64>,
         #[serde(skip_serializing_if = "is_zero")]
@@ -340,7 +340,7 @@ fn value_heap_bytes(value: &Value, depth: u8) -> usize {
     }
 }
 
-fn is_zero(value: &u32) -> bool {
+fn is_zero(value: &impl PartialEq<u32>) -> bool {
     *value == 0
 }
 
@@ -380,6 +380,7 @@ impl ArchiveEvent {
             Self::ToolCall { call, .. } => {
                 let git_dependencies = &call.workspace_evidence_before_timed_out_git_dependencies;
                 [
+                    size_of::<TurnTimingToolCall>(),
                     call.call_id.capacity(),
                     call.tool_name.capacity(),
                     call.execution_id.0.capacity(),
@@ -757,7 +758,7 @@ async fn run_writer(
         let writer_slot = WRITER_SLOTS
             .acquire()
             .await
-            .expect("static writer semaphore is never closed");
+            .unwrap_or_else(|_| unreachable!("static writer semaphore is never closed"));
         writer = tokio::task::spawn_blocking(move || {
             let _writer_slot = writer_slot;
             for (record, _slot) in batch {
@@ -770,7 +771,7 @@ async fn run_writer(
     let writer_slot = WRITER_SLOTS
         .acquire()
         .await
-        .expect("static writer semaphore is never closed");
+        .unwrap_or_else(|_| unreachable!("static writer semaphore is never closed"));
     tokio::task::spawn_blocking(move || {
         let _writer_slot = writer_slot;
         writer.finish();

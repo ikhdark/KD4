@@ -410,6 +410,17 @@ pub(super) fn compact_exact_failed_command_streams(entry: &mut JsonValue) -> boo
     true
 }
 
+pub(super) fn is_complete_text_read(result: &JsonValue) -> bool {
+    result["source_sha256"].is_string()
+        && result["complete"] == true
+        && result["file_complete"] == true
+        && result["results"].as_array().is_some_and(|rows| {
+            !rows.is_empty() && rows.iter().all(|row| {
+                row["status"] == "ok" && row["complete"] == true && row["text"].is_string()
+            })
+        })
+}
+
 pub(super) fn is_complete_structured_read(result: &JsonValue) -> bool {
     result["source_sha256"].is_string()
         && result["complete"] == true
@@ -461,6 +472,14 @@ pub(super) async fn retain_bulk_failed_cell_result(exec: &ExecContext, entry: &m
                 "file_bytes",
                 "file_revision",
                 "readback_sha256",
+            ]
+        }
+        (Some(false), Some("read_file"))
+            if is_complete_text_read(result) =>
+        {
+            &[
+                "path", "environment_id", "source_sha256", "canonical_bytes", "total_lines",
+                "complete", "file_complete", "source_encoding", "module_resolution", "git_source",
             ]
         }
         (Some(false), Some("read_file"))
@@ -660,12 +679,11 @@ pub(super) fn retain_failed_dispatch_result(
             "recovery":{"tool":"read_tool_output", "arguments":{"artifact_id":id.to_string(),
                 "selectors":[{"kind":"bytes", "start":0, "end":bytes}]}}}
     }));
-    let cell_id = cell_id.clone();
     let nested_call_id = nested_call_id.to_owned();
     let tool_name = tool_name.to_string();
     let (retained_output, output_truncated, _) = bounded_failed_nested_text(message);
     let retention_exec = exec.clone();
-    let retention_cell = cell_id.clone();
+    let retention_cell = CellId::clone(cell_id);
     let retention = async move {
         let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact_with_id(
             &retention_exec.turn.config.codex_home, &retention_exec.session.thread_id.to_string(),

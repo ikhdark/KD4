@@ -89,9 +89,11 @@ impl Drop for ConnectorObservationWindow {
     }
 }
 
+type PreparationTimings = Arc<Mutex<[Option<Duration>; 2]>>;
+
 struct TransportTimingContext {
     timing: std::cell::Cell<TransportTiming>,
-    preparation: Arc<Mutex<[Option<Duration>; 2]>>,
+    preparation: PreparationTimings,
     interval_observer: Option<TransportIntervalObserver>,
     connector_observer: Option<reqwest::kd4_timing::Observer>,
 }
@@ -175,7 +177,7 @@ impl TransportPreparationPhase {
 /// scope. A phase is absent rather than zero when it never started.
 pub(crate) struct TransportPreparationGuard {
     phase: TransportPreparationPhase,
-    active: Option<(Arc<Mutex<[Option<Duration>; 2]>>, Instant)>,
+    active: Option<(PreparationTimings, Instant)>,
     outcome: &'static str,
 }
 

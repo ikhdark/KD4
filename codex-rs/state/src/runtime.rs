@@ -137,7 +137,7 @@ pub struct RuntimeDbPath {
 pub struct StateRuntime {
     codex_home: PathBuf,
     pool: Arc<sqlx::SqlitePool>,
-    input_receipts_pool: Arc<tokio::sync::Mutex<Option<sqlx::SqlitePool>>>,
+    input_receipts_pool: Arc<tokio::sync::OnceCell<Option<sqlx::SqlitePool>>>,
     logs_pool: Arc<std::sync::OnceLock<SqlitePool>>,
     logs_initialization: Arc<tokio::sync::Mutex<()>>,
     deleted_thread_log_cleanup: Arc<logs::DeletedThreadLogCleanup>,
@@ -379,10 +379,8 @@ impl StateRuntime {
     )]
     pub async fn close(&self) {
         self.closing.store(true, Ordering::Release);
-        // Retain lazy-pool custody until the primary pool is closed. An
-        // admission cannot initialize a fresh writer after shutdown checked it.
-        let input_receipts_pool = self.input_receipts_pool.lock().await;
-        if let Some(pool) = input_receipts_pool.as_ref() {
+        // Wait for an admitted writer or seal the empty cell before shutdown.
+        if let Some(pool) = self.input_receipts_pool.get_or_init(|| async { None }).await {
             pool.close().await;
         }
         let logs_initialization = self.logs_initialization.lock().await;
@@ -391,7 +389,6 @@ impl StateRuntime {
         }
         self.pool.close().await;
         drop(logs_initialization);
-        drop(input_receipts_pool);
     }
 }
 

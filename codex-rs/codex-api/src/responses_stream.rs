@@ -474,7 +474,7 @@ impl ResponsesEventInterpreter {
             });
         let scoped_token_receipt_invalid =
             raw_scoped_receipt.is_some() && scoped_token_receipt.is_none();
-        let mut token_observation = observe.is_some().then(|| self.token_observation);
+        let mut token_observation = observe.is_some().then_some(self.token_observation);
         let provider_observation = token_observation.as_mut().and_then(|tokens| {
             let token_receipts = tokens.stage(&event);
             let mut observation = event.provider_observation(

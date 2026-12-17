@@ -565,11 +565,11 @@ pub async fn plan_skill_injections_with_resolved(
         let Some((index, contents, owner_delivered, complete)) = in_flight.next().await else {
             break;
         };
-        completed_bytes += contents.as_ref().map_or(0, |body| body.len());
+        completed_bytes += contents.as_ref().map_or(0, String::len);
         completed.insert(index, (contents, owner_delivered, complete));
 
         while let Some((contents, owner_delivered, complete)) = completed.remove(&next_emit) {
-            completed_bytes -= contents.as_ref().map_or(0, |body| body.len());
+            completed_bytes -= contents.as_ref().map_or(0, String::len);
             let skill = &mentioned_skills[next_emit];
             next_emit += 1;
             let contents = contents.and_then(|body| {

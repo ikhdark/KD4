@@ -218,7 +218,7 @@ async fn assess_selected_with_calls_tx(
     allow_uncited: bool,
     calls: &[ValidationCall],
     selected: Option<&[String]>,
-    mut observation: Option<&mut SourceObservation>,
+    observation: Option<&mut SourceObservation>,
 ) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
     let effective = effective_criteria(assignment, attempt.amendment.as_ref());
     let criteria = effective.iter()
@@ -239,7 +239,7 @@ async fn assess_selected_with_calls_tx(
                 let root = sqlx::query_scalar::<_, String>(
                 "SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?",
                 ).bind(assignment_id.as_str()).fetch_optional(&mut **transaction).await?;
-                if let Some(observation) = observation.as_deref_mut() {
+                if let Some(observation) = observation {
                     observation.roots.insert(assignment_id, root.clone());
                 }
                 root

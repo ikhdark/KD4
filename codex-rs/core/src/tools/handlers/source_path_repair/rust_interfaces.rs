@@ -139,7 +139,7 @@ impl Budget {
         if self.nodes > MAX_NODES {
             return Err("Rust declaration node budget exceeded");
         }
-        if self.nodes % 256 == 0 {
+        if self.nodes.is_multiple_of(256) {
             self.check_time()?;
         }
         Ok(())

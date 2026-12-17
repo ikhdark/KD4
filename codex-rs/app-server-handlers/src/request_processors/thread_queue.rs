@@ -74,7 +74,7 @@ use std::fs::TryLockError;
 use std::ops::Deref;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -866,16 +866,24 @@ enum QueueRetirement {
     Deleted,
 }
 
-#[derive(Default)]
 struct QueueGate {
-    admission: Arc<Mutex<()>>,
+    admission: Arc<Semaphore>,
     revision: Mutex<u64>,
+}
+
+impl Default for QueueGate {
+    fn default() -> Self {
+        Self {
+            admission: Arc::new(Semaphore::new(1)),
+            revision: Mutex::default(),
+        }
+    }
 }
 
 struct QueueLock {
     // Release the cross-process guard before admitting another local poller.
     _file: File,
-    _local: OwnedMutexGuard<()>,
+    _local: OwnedSemaphorePermit,
 }
 
 type QueueAdmission = (QueueLock, Arc<QueueGate>);
@@ -1210,7 +1218,7 @@ impl ThreadQueueRequestProcessor {
                         if let Some(gate) = gates.get(&id) {
                             // Local mutations may commit before their response is queued.
                             // Do not publish ahead of the local admission owner.
-                            let Ok(_admission) = gate.admission.try_lock() else {
+                            let Ok(_admission) = gate.admission.try_acquire() else {
                                 continue;
                             };
                             processor.changed(id, revision, Arc::clone(gate)).await;
@@ -1304,7 +1312,7 @@ impl ThreadQueueRequestProcessor {
                     // Only this process can recreate an in-memory refusal proof.
                     // The committed deletion is already durable. Join the local
                     // writer even if the OS lock/path cannot currently be opened.
-                    let _local = gate.admission.lock().await;
+                    let Ok(_local) = gate.admission.acquire().await else { return };
                     let mut origins = origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if origins.retiring.get(&id) == Some(&QueueRetirement::Deleted) {
                         origins.finish_retirement(id);
@@ -1670,8 +1678,9 @@ impl ThreadQueueRequestProcessor {
         let deadline = tokio::time::Instant::now() + QUEUE_LOCK_TIMEOUT;
         let busy = QueueAttemptError::busy;
         let publication = self.publication(id);
-        let local = tokio::time::timeout_at(deadline, Arc::clone(&publication.admission).lock_owned())
+        let local = tokio::time::timeout_at(deadline, Arc::clone(&publication.admission).acquire_owned())
             .await
+            .map_err(|_| busy())?
             .map_err(|_| busy())?;
         if tokio::time::Instant::now() >= deadline {
             return Err(busy());
@@ -2771,8 +2780,7 @@ impl ThreadQueueRequestProcessor {
                     input: execution_input,
                     ..Default::default()
                 },
-                origin.client_name,
-                origin.client_version,
+                (origin.client_name, origin.client_version),
                 origin.supports_openai_form_elicitation,
                 turn_id.clone(),
                 cancellation,

@@ -185,7 +185,7 @@ fn remove_thread_name_entries_blocking(
             line.clear();
         }
         if let Some(writer) = replacement {
-            let temp_file = writer.into_inner().map_err(|error| error.into_error())?;
+            let temp_file = writer.into_inner().map_err(std::io::IntoInnerError::into_error)?;
             temp_file.as_file().sync_all()?;
             drop(reader);
             temp_file.persist(path).map_err(|error| error.error)?;

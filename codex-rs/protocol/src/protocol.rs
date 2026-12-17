@@ -2175,8 +2175,8 @@ pub enum ToolLifecycleBoundary {
 
 // Zero lifecycle counters are omitted from serialized timing; a missing counter
 // deserializes as zero, so older records and readers stay compatible.
-fn is_zero_u32(value: &u32) -> bool {
-    *value == 0
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// Queue and waiter state captured at a lifecycle boundary.
@@ -2184,15 +2184,15 @@ fn is_zero_u32(value: &u32) -> bool {
 #[serde(rename_all = "camelCase")]
 #[ts(rename_all = "camelCase")]
 pub struct ToolLifecycleContext {
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub relay_queue_depth: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub parallel_gate_waiter_count: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub sampling_gate_waiter_count: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub process_output_waiter_count: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub active_tool_count: u32,
 }
 
@@ -2267,9 +2267,9 @@ pub struct TurnTimingToolLifecycleEvent {
     pub at_ms: u64,
     #[serde(default)]
     pub context: ToolLifecycleContext,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub retry_count: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub reentry_count: u32,
 }
 

@@ -1050,10 +1050,8 @@ enum BackfillRead {
         status: BackfillMemoStatus,
     },
     Read {
-        source_version: RolloutSourceVersion,
-        gap_dependencies: Option<Vec<PayloadDependencyVersion>>,
-        expected: Option<codex_state::ThreadMetadata>,
-        extraction: anyhow::Result<ExtractionOutcome>,
+        start: Box<BackfillReadStart>,
+        extraction: anyhow::Result<Box<ExtractionOutcome>>,
     },
 }
 
@@ -1118,10 +1116,8 @@ async fn finish_backfill_read(
     };
     let extraction = extract_metadata_inner(&rollout.path, Some(stop)).await;
     BackfillRead::Read {
-        extraction,
-        source_version: start.source_version,
-        gap_dependencies: start.gap_dependencies,
-        expected: start.expected,
+        start: Box::new(start),
+        extraction: extraction.map(Box::new),
     }
 }
 
@@ -1401,7 +1397,7 @@ pub(crate) async fn backfill_sessions_until(
                 // Read-ahead can leave a completed result waiting behind other
                 // paths. Recheck identity at application, not in the read task.
                 let recheck_source = match &attempt {
-                    BackfillRead::Read { source_version, .. } => Some(source_version),
+                    BackfillRead::Read { start, .. } => Some(&start.source_version),
                     BackfillRead::Unchanged { source_version, .. } if buffered => {
                         Some(source_version)
                     }
@@ -1475,12 +1471,9 @@ pub(crate) async fn backfill_sessions_until(
                         }
                         continue;
                     }
-                    BackfillRead::Read {
-                        source_version,
-                        gap_dependencies,
-                        expected,
-                        extraction,
-                    } => (source_version, gap_dependencies, expected, extraction),
+                    BackfillRead::Read { start, extraction } => (
+                        start.source_version, start.gap_dependencies, start.expected, extraction,
+                    ),
                 };
                 report.extracted = report.extracted.saturating_add(1);
                 let (settled, remembered) = match extraction {

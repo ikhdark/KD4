@@ -144,6 +144,16 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
       keepHistory(value, {baseline: stringify(value), omitted});
     };
   };
+  // Only helper-created views participate. Store hidden data before its nested
+  // presentation records so native read provenance can bind on restore.
+  const reviewViews = new WeakMap();
+  const reviewField = reviewViews.get.bind(reviewViews);
+  const markReview = reviewViews.set.bind(reviewViews);
+  registerCommandEvidence.reviewView = (target, name, value) => {
+    defineProperty(target, name, {value});
+    markReview(target, name);
+    return target;
+  };
   // A command helper owns a private data copy of its launch receipt. Let that
   // copy print like the receipt. Only the display recipe is shared: no source,
   // trusted-frame or extraction identity, and get()/same() still compare the
@@ -1430,8 +1440,9 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
     // lookalike JSON never gains tool provenance.
     if (arguments.length === 2 && original === 'capture_presentation') {
       attributionRealmIntact();
-      if (!inert(value, new Set(), 0, true)) return [];
+      if (!inert(value, new Set(), 0, true)) return [[], false];
       const records = [];
+      let required = false;
       const delta = (before, after, path = [], edits = []) => {
         if (same(before, after)) return edits;
         if (Array.isArray(before) && Array.isArray(after) && before.length === after.length) {
@@ -1445,6 +1456,13 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
       };
       const visit = (item, path, depth) => {
         if (!item || typeof item !== 'object' || depth >= 128) return;
+        const review = reviewField(item);
+        if (review) {
+          const hidden = descriptor(item, review).value;
+          required = true;
+          records.push({path, review, hidden});
+          visit(hidden, [...path, review], depth + 1);
+        }
         const history = historyOf(item);
         if (history && attributionRealmIntact()) {
           // Only compare after the inert traversal above. A caller may
@@ -1492,7 +1510,7 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
         }
       };
       visit(value, [], 0);
-      return records;
+      return [records, required];
     }
     if (arguments.length === 3 && original === 'restore_presentation') {
       attributionRealmIntact();
@@ -1504,6 +1522,12 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
         if (!target || typeof target !== 'object') continue;
         if (hasOwn(record, 'searchContext')) {
           searches.push([target, record.searchContext]);
+          continue;
+        }
+        if (hasOwn(record, 'review')) {
+          if ((record.review === 'readbacks' || record.review === 'changed') &&
+              !hasOwn(target, record.review))
+            registerCommandEvidence.reviewView(target, record.review, record.hidden);
           continue;
         }
         if (hasOwn(record, 'diffHistory')) {
@@ -2391,7 +2415,7 @@ pub(super) fn tool_result_to_v8<'s>(
     let wire = if lazy_file_results {
         // Preserve key order: replace the results value in place, not the
         // property. Serialize borrowed fields instead of cloning source text.
-        let fields = raw.as_object().expect("file result object");
+        let fields = raw.as_object().ok_or("expected file result object")?;
         let mut map = serde_json::Serializer::new(Vec::new());
         let mut output = serde::Serializer::serialize_map(&mut map, Some(fields.len()))
             .map_err(|error| error.to_string())?;
@@ -2631,12 +2655,16 @@ fn bounded_json_codec_mode<'s>(
 pub(super) fn capture_stored_presentation(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
-) -> Option<Value> {
-    let metadata = json_codec(scope, value, "capture_presentation")?;
-    super::value::v8_value_to_json(scope, metadata)
+) -> Option<(Option<Value>, bool)> {
+    let packet = json_codec(scope, value, "capture_presentation")?;
+    let packet = v8::Local::<v8::Array>::try_from(packet).ok()?;
+    let metadata = packet.get_index(scope, 0)?;
+    let required = packet.get_index(scope, 1)?.is_true();
+    let records = super::value::v8_value_to_json(scope, metadata)
         .ok()
         .flatten()
-        .filter(|value| value.as_array().is_some_and(|entries| !entries.is_empty()))
+        .filter(|value| value.as_array().is_some_and(|entries| !entries.is_empty()));
+    Some((records, required))
 }
 
 pub(super) fn restore_stored_presentation(

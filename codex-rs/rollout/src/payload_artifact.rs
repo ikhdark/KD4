@@ -115,7 +115,7 @@ impl RolloutHistoryVersion {
                 let mut tail = [0];
                 file.read_exact(&mut tail).ok()?;
                 // Never cache a projection of an unterminated live append.
-                if tail != [b'\n'] || PayloadBodyVersion::from_file(&file)? != stamp {
+                if tail != *b"\n" || PayloadBodyVersion::from_file(&file)? != stamp {
                     return None;
                 }
             }
@@ -171,7 +171,7 @@ fn versions(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<PayloadDe
         .extension()
         .is_some_and(|e| e == replay_chunks::SUFFIX)
     {
-        let h = p["sha256"].as_str().expect("validated hash");
+        let h = p["sha256"].as_str().ok_or_else(|| io::Error::other("missing payload hash"))?;
         out.push(PayloadDependencyVersion {
             path: directory.join(format!("{h}.json")),
             stamp: DependencyStamp::Missing,
@@ -492,7 +492,7 @@ impl PayloadBodyVersion {
                 (identity.assume_init(), basic.assume_init())
             };
             let id = identity.FileId.Identifier;
-            (id != [0; 16] && basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0).then(|| {
+            (id != [0; 16] && basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some(
                 Self {
                     identity: (identity.VolumeSerialNumber, id),
                     version: (
@@ -502,7 +502,7 @@ impl PayloadBodyVersion {
                         basic.ChangeTime,
                     ),
                 }
-            })
+            )
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -1375,8 +1375,8 @@ fn hydrate_record_with_limit(
         .extension()
         .is_some_and(|e| e == replay_chunks::SUFFIX)
     {
-        let blocks =
-            replay_chunks::manifest(&reference["payload"])?.expect("selected chunk representation");
+        let blocks = replay_chunks::manifest(&reference["payload"])?
+            .ok_or_else(|| io::Error::other("missing chunk representation"))?;
         let data = time_append_stage(timing.as_deref_mut().map(|t| &mut t.read), || {
             replay_chunks::read(&directory, &blocks, bytes)
         })?;

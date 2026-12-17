@@ -214,11 +214,8 @@ impl DisableObservation {
         let values = identity
             .map(|identity| {
                 let digest = sha2::Sha256::digest(identity.as_bytes());
-                std::array::from_fn(|index| {
-                    u64::from_be_bytes(
-                        digest[index * 8..index * 8 + 8].try_into().expect("SHA256 word"),
-                    )
-                })
+                let (words, _) = digest.as_slice().as_chunks::<8>();
+                std::array::from_fn(|index| u64::from_be_bytes(words[index]))
             })
             .unwrap_or([0, 0, 0, u64::from(committed)]);
         codex_protocol::timing::client_probe::record(
@@ -366,7 +363,7 @@ impl Error for RemoteControlServiceDeferred {}
 pub fn remote_control_retry_details(error: &io::Error) -> Option<(&'static str, Option<String>)> {
     if error
         .get_ref()
-        .is_some_and(|cause| cause.is::<enroll::ExpiredPairingCode>())
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<enroll::ExpiredPairingCode>)
     {
         return Some(("remoteControlPairingCodeExpired", None));
     }
@@ -590,9 +587,16 @@ impl RemoteControlEnrollmentState {
         self.lifecycle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    fn retire_lifecycle<T>(&self, commit: impl FnOnce() -> T) -> T {
+    fn retire_lifecycle_if<T>(
+        &self,
+        should_retire: impl FnOnce() -> bool,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
         let (retired, result) = {
             let mut lifecycle = self.lifecycle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !should_retire() {
+                return None;
+            }
             lifecycle.retired.store(true, Ordering::Release);
             let retired = std::mem::replace(&mut *lifecycle, Arc::new(RemoteControlLifecycle::new()));
             (retired, commit())
@@ -600,7 +604,7 @@ impl RemoteControlEnrollmentState {
         // Cancellation can invoke wakers synchronously. The retired flag already
         // fences old work; notify its waiters only after releasing the commit lock.
         retired.retirement_wake.cancel();
-        result
+        Some(result)
     }
 }
 
@@ -1050,7 +1054,9 @@ impl RemoteControlHandle {
     }
 
     fn transition_disabled(&self) -> RemoteControlStatusChangedNotification {
-        self.current_enrollment.retire_lifecycle(|| self.publish_disabled())
+        self.current_enrollment
+            .retire_lifecycle_if(|| true, || self.publish_disabled())
+            .unwrap_or_else(|| self.status())
     }
 
     fn publish_disabled(&self) -> RemoteControlStatusChangedNotification {
@@ -1941,8 +1947,6 @@ pub async fn start_remote_control(
         .flatten();
     let (shared_policy, websocket_policy) = watch::channel((policy, policy_epoch));
     let shared_policy = Arc::new(shared_policy);
-    let monitored_policy = shared_policy.clone();
-    let policy_auth_manager = auth_manager.clone();
     let mut policy_auth_changes = auth_manager.auth_change_receiver();
     let state_db_available = state_db.is_some();
     let requested_initial_enabled = startup_mode == RemoteControlStartupMode::EnabledEphemeral;
@@ -1986,7 +1990,6 @@ pub async fn start_remote_control(
     let desired_state_rpc_lock = Arc::new(Semaphore::new(1));
     let desired_state_persistence_lock = Arc::new(Semaphore::new(1));
     let websocket_desired_state_tx = desired_state_tx.clone();
-    let policy_desired_state_tx = desired_state_tx.clone();
     let websocket_desired_state_persistence_lock = desired_state_persistence_lock.clone();
     let current_enrollment = Arc::new(RemoteControlEnrollmentState::new(
         None,
@@ -2036,6 +2039,22 @@ pub async fn start_remote_control(
         shutdown: shutdown_token.clone(),
         status: status_tx.clone(),
     };
+    let handle = RemoteControlHandle {
+        policy: shared_policy,
+        worker_stopped,
+        desired_state_tx,
+        desired_state_rpc_lock,
+        desired_state_persistence_lock,
+        status_tx: Arc::new(status_tx),
+        state_db: handle_state_db,
+        remote_control_url: handle_remote_control_url,
+        current_enrollment,
+        pairing_persistence_key,
+        pairing_persistence_key_required,
+        auth_manager: handle_auth_manager,
+        http_clients,
+    };
+    let monitor = handle.clone();
     let join_handle = tokio::spawn(async move {
         info!(
             remote_control_url = %remote_control_url_for_log,
@@ -2076,19 +2095,25 @@ pub async fn start_remote_control(
                         // A completed account id keeps its identity's decision, held for a
                         // requirements re-check. Any other identity change disables remote
                         // control until a decision for the new identity is recorded.
-                        let same_identity = policy_auth_manager
-                            .with_policy_identity(|identity| {
-                                policy_decided_for_identity(*monitored_policy.borrow(), identity)
-                            })
-                            .unwrap_or(false);
-                        if !same_identity {
-                            policy_desired_state_tx.send_if_modified(|state| {
-                                if matches!(*state, RemoteControlDesiredState::DeferredStartup(_) | RemoteControlDesiredState::Disabled) {
-                                    return false;
-                                }
-                                *state = RemoteControlDesiredState::Disabled;
-                                true
-                            });
+                        // Use the same auth -> lifecycle -> policy ordering as enable.
+                        // A watch can coalesce disable and re-enable during backoff.
+                        let disable_if_changed = |identity: Option<PolicyIdentity>| {
+                            let _ = monitor.current_enrollment.retire_lifecycle_if(
+                                || {
+                                    !identity.is_some_and(|identity| {
+                                        policy_decided_for_identity(*monitor.policy.borrow(), identity)
+                                    }) && !matches!(
+                                        *monitor.desired_state_tx.borrow(),
+                                        RemoteControlDesiredState::DeferredStartup(_) | RemoteControlDesiredState::Disabled
+                                    )
+                                },
+                                || monitor.publish_disabled(),
+                            );
+                        };
+                        if monitor.auth_manager.with_policy_identity(|identity| {
+                            disable_if_changed(Some(identity));
+                        }).is_err() {
+                            disable_if_changed(None);
                         }
                     }
                 }
@@ -2130,23 +2155,6 @@ pub async fn start_remote_control(
         }
     });
 
-    Ok((
-        join_handle,
-        RemoteControlHandle {
-            policy: shared_policy,
-            worker_stopped,
-            desired_state_tx,
-            desired_state_rpc_lock,
-            desired_state_persistence_lock,
-            status_tx: Arc::new(status_tx),
-            state_db: handle_state_db,
-            remote_control_url: handle_remote_control_url,
-            current_enrollment,
-            pairing_persistence_key,
-            pairing_persistence_key_required,
-            auth_manager: handle_auth_manager,
-            http_clients,
-        },
-    ))
+    Ok((join_handle, handle))
 }
 

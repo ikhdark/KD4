@@ -1716,9 +1716,7 @@ impl GoTestOptions<'_> {
         use ValidationExecutionMode as Mode;
         if !self.has_known_execution_envelope() {
             Mode::Unknown
-        } else if self.help {
-            Mode::Listing
-        } else if self.list.is_some_and(|value| !value.is_empty()) {
+        } else if self.help || self.list.is_some_and(|value| !value.is_empty()) {
             Mode::Listing
         } else if self.dry_run {
             Mode::DryRun
@@ -3267,13 +3265,13 @@ fn policy_kda(mut args: &[String]) -> ValidationPolicyClassification {
 /// Admit only a single, inspectable KDA source analysis gate as tooling.
 /// Other gates keep their check classification.
 fn is_kda_static_gate(args: &[String]) -> bool {
-    let mut pairs = args.chunks_exact(2);
-    if !pairs.remainder().is_empty() {
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if !remainder.is_empty() {
         return false;
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut inline = None;
-    for pair in &mut pairs {
+    for pair in pairs {
         let slot = match pair[0].as_str() {
             "--json" => {
                 inline = Some(pair[1].as_str());

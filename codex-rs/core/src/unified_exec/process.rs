@@ -501,7 +501,7 @@ impl UnifiedExecProcess {
         self.validation.get().cloned()
     }
     pub(super) fn environment_receipt(&self) -> Option<codex_utils_pty::process_observation::ProcessStartSnapshot> {
-        self.launch_observation.as_ref().map(|context| context.snapshot())
+        self.launch_observation.as_ref().map(codex_utils_pty::process_observation::ProcessObservationContext::snapshot)
     }
 
     fn new(

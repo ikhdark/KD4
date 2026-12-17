@@ -165,7 +165,7 @@ macro_rules! client_notification_definitions {
                 #[serde(rename = $wire)]
                 #[ts(rename = $wire)]
                 #[strum(serialize = $wire)]
-                $variant $( ( $payload ) )?,
+                $variant $( ( Box<$payload> ) )?,
             )*
         }
 

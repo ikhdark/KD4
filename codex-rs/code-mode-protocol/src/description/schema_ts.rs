@@ -83,9 +83,11 @@ pub fn hoist_shared_fragments(
             slot.1 += 1;
         }
     }
-    let mut candidates = hints.into_iter().filter_map(|(rendered, (hint, count))| {
-        (count > 1).then(|| (rendered.len().saturating_mul(count - 1), rendered, hint))
-    }).collect::<Vec<_>>();
+    let mut candidates = hints
+        .into_iter()
+        .filter(|(_, (_, count))| *count > 1)
+        .map(|(rendered, (hint, count))| (rendered.len().saturating_mul(count - 1), rendered, hint))
+        .collect::<Vec<_>>();
     candidates.sort_unstable_by(|(left, left_text, _), (right, right_text, _)| {
         right.cmp(left).then_with(|| left_text.cmp(right_text))
     });

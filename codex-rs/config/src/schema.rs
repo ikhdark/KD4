@@ -123,10 +123,10 @@ fn normalize_toml_schema(schema: &mut Value) {
         }
     }
 
-    if let Some(mut default) = schema.remove("default") {
-        if normalize_toml_default(&mut default) {
-            schema.insert("default".to_string(), default);
-        }
+    if let Some(mut default) = schema.remove("default")
+        && normalize_toml_default(&mut default)
+    {
+        schema.insert("default".to_string(), default);
     }
 
     for key in ["definitions", "properties", "patternProperties", "dependencies"] {

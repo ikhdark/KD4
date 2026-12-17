@@ -110,7 +110,9 @@ fn build_full_rollout_page<'a>(
         return (Vec::new(), total);
     }
     let mut hydrate = vec![false; rollout.len()];
-    let sources = structure.page_sources.take().expect("page source tracking");
+    let Some(sources) = structure.page_sources.take() else {
+        unreachable!("page source tracking");
+    };
     for source in sources.into_iter().skip(range.start).take(range.len()).flatten() {
         hydrate[source] = true;
     }
@@ -772,7 +774,7 @@ impl ThreadHistoryBuilder {
 
     fn item_at(&self, location: ItemLocation) -> &ThreadItem {
         if location.turn == self.turns.len() {
-            &self.current_turn.as_ref().expect("active item owner").items[location.item]
+            &self.current_turn.as_ref().unwrap_or_else(|| unreachable!("active item owner")).items[location.item]
         } else {
             &self.turns[location.turn].items[location.item]
         }

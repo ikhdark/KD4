@@ -69,8 +69,7 @@ impl SessionTask for RegularTask {
                 let mut final_response_client_session = None;
                 let mut turn_result = Box::pin(run_turn(
                     Arc::clone(&sess),
-                    Arc::clone(&ctx),
-                    Arc::clone(&turn_extension_data),
+                    (Arc::clone(&ctx), Arc::clone(&turn_extension_data)),
                     next_input,
                     continuing_client_session.take(),
                     &mut final_response_client_session,

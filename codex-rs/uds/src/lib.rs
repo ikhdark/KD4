@@ -487,7 +487,9 @@ mod platform {
         static STARTED: OnceLock<()> = OnceLock::new();
         static STARTING: Mutex<()> = Mutex::new(());
         if STARTED.get().is_none() {
-            let _starting = STARTING.lock().unwrap_or_else(|error| error.into_inner());
+            let _starting = STARTING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if STARTED.get().is_none() {
                 let mut data = std::mem::MaybeUninit::<WinSock::WSADATA>::uninit();
                 // SAFETY: WSAStartup writes to the supplied WSADATA storage.

@@ -532,7 +532,9 @@ impl StateRuntime {
                     RetentionBatchResult::SizeApplied { usage, count } => {
                         plan.next += count;
                         if plan.next == plan.candidates.len() {
-                            let plan = scope.size_plan.take().expect("active size retention plan");
+                            let Some(plan) = scope.size_plan.take() else {
+                                unreachable!("active size retention plan");
+                            };
                             scope.complete_size_batch(plan.partition, plan.keys);
                         } else {
                             plan.usage = usage;

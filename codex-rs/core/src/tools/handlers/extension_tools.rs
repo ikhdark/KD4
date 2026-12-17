@@ -152,13 +152,13 @@ async fn to_extension_call(
         )
         .await
         .additional_permissions_uri;
-        let mut file_system_sandbox_context =
-            codex_file_system::FileSystemSandboxContext::default();
-        file_system_sandbox_context.permissions =
-            codex_sandboxing::policy_transforms::effective_permission_profile_uri(
+        let file_system_sandbox_context = codex_file_system::FileSystemSandboxContext {
+            permissions: codex_sandboxing::policy_transforms::effective_permission_profile_uri(
                 &invocation.step_context.turn.permission_profile(),
                 additional_permissions.as_ref(),
-            );
+            ),
+            ..Default::default()
+        };
         ToolEnvironment::Ready {
             cwd: environment.cwd().clone(),
             file_system: environment.environment.get_filesystem(),

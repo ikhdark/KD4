@@ -339,6 +339,7 @@ impl CodeModeDispatchBroker {
                         enqueued_at,
                         response_tx,
                     } => {
+                        let invocation = *invocation;
                         let host = Arc::clone(&host);
                         let cells = Arc::clone(&cells);
                         let environment_scope = environment_scope.clone();
@@ -695,7 +696,7 @@ impl CodeModeSessionDelegate for CodeModeDispatchBroker {
                 _ = cancellation_token.cancelled() => return Err(failure(ToolFailureCode::Cancelled, "code mode nested tool call cancelled", false)),
                 sent = self.dispatch_tx
                 .send(DispatchMessage::InvokeTool {
-                    invocation,
+                    invocation: Box::new(invocation),
                     cancellation: cancellation.clone(),
                     enqueued_at: Instant::now(),
                     response_tx,
@@ -790,7 +791,7 @@ type NestedDispatchReply = (Result<JsonValue, String>, Option<Arc<TurnTimingStat
 
 enum DispatchMessage {
     InvokeTool {
-        invocation: CodeModeNestedToolCall,
+        invocation: Box<CodeModeNestedToolCall>,
         cancellation: NestedCancellation,
         enqueued_at: Instant,
         response_tx: oneshot::Sender<NestedDispatchReply>,

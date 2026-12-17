@@ -172,7 +172,7 @@ impl Session {
     ) -> McpRuntimeContext {
         let cwd = environments
             .cwd()
-            .map(|cwd| cwd.to_path_buf())
+            .map(codex_utils_absolute_path::AbsolutePathBuf::to_path_buf)
             .unwrap_or_else(|| previous.local_fallback_cwd());
         McpRuntimeContext::new(self.services.turn_environments.environment_manager(), cwd)
             .with_deferred_optional_stdio_startup(previous.defers_optional_stdio_startup())
@@ -364,7 +364,10 @@ impl Session {
                     .is_some_and(|terminal| terminal.turn_id() == turn_context.sub_id)
             }) {
                 Some(at) => {
-                    let owner = at.task.as_ref().expect("matched task").cancellation_token.clone();
+                    let Some(task) = at.task.as_ref() else {
+                        unreachable!("matched task");
+                    };
+                    let owner = task.cancellation_token.clone();
                     let mut ts = at.turn_state.lock().await;
                     let cleanup = owner.child_token();
                     self.turn_mcp_elicitation_lifetimes.lock()

@@ -535,8 +535,8 @@ impl ThreadGitInfoOrigins {
         }
     }
 
-    fn is_explicit(&self) -> bool {
-        *self == Self::default()
+    fn is_explicit(value: &impl PartialEq<Self>) -> bool {
+        *value == Self::default()
     }
 }
 

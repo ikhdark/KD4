@@ -162,12 +162,14 @@ impl ElicitationService {
             {
                 let mut state = self.inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if state.dispatch_holds == 0 {
-                    state.pending_dispatches = state.pending_dispatches.checked_add(1).expect("pending dispatch count overflowed");
+                    state.pending_dispatches = state.pending_dispatches.strict_add(1);
                     self.inner.pending_dispatches.send_replace(state.pending_dispatches);
                     return PendingDispatch { service: self.clone() };
                 }
             }
-            held.wait_for(|held| !*held).await.expect("dispatch hold sender closed");
+            if held.wait_for(|held| !*held).await.is_err() {
+                unreachable!("the dispatch hold sender is owned by this service");
+            }
         }
     }
 

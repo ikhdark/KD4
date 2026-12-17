@@ -72,7 +72,7 @@ impl RequirementSource {
 
         match flattened.len() {
             0 => RequirementSource::Unknown,
-            1 => flattened.pop().expect("single source"),
+            1 => flattened.pop().unwrap_or(RequirementSource::Unknown),
             _ => RequirementSource::Composite {
                 sources: flattened.into_iter().collect(),
             },

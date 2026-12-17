@@ -20,11 +20,13 @@ pub(super) const LOGICAL_PROMPT_TAIL: &[u8] = b"]";
 pub(super) const LOGICAL_PROMPT_FRAMING_BYTES: usize =
     LOGICAL_PROMPT_HEAD.len() + LOGICAL_PROMPT_SEPARATOR.len() + LOGICAL_PROMPT_TAIL.len();
 
+type PreviousPrefix = Mutex<Option<(u64, Arc<Prefix>)>>;
+
 /// Only the preceding logical request in this turn. This is measurement state,
 /// not proof of a dispatch or authority to reuse a provider response ID.
 #[derive(Default)]
 pub(super) struct LogicalContextHash {
-    previous: Arc<Mutex<Option<(u64, Arc<Prefix>)>>>,
+    previous: Arc<PreviousPrefix>,
     next_sequence: u64,
 }
 
@@ -65,7 +67,7 @@ impl Write for HashWriter {
 }
 
 pub(super) struct LogicalContextHashMeasurement {
-    owner: Weak<Mutex<Option<(u64, Arc<Prefix>)>>>,
+    owner: Weak<PreviousPrefix>,
     sequence: u64,
 }
 

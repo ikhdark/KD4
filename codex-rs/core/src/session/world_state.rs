@@ -239,11 +239,6 @@ impl Session {
     }
 }
 
-/// Apps availability for a step whose MCP capture timed out. The placeholder
-/// catalog is empty, so reuse the delivered state rather than retracting
-/// guidance; a session that never received the guidance stays unavailable.
-
-
 pub(crate) fn agents_md_state(
     loaded: Option<&crate::agents_md::LoadedAgentsMd>,
     stable_context: Option<&crate::agents_md::RepositoryStableContextBundle>,
@@ -284,6 +279,16 @@ fn environment_state(
             cwd: environment.native_cwd().clone(),
             os: std::env::consts::OS.to_owned(),
             shell: environment.shell.name().to_string(),
+            // Match the launch policy before per-command overrides. Never
+            // expose a host value filtered out of the child environment.
+            cargo_target_dir: crate::exec_env::create_env(
+                &turn_context.config.permissions.shell_environment_policy,
+                None,
+            )
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("CARGO_TARGET_DIR"))
+            .map(|(_, value)| value)
+            .filter(|value| !value.is_empty()),
             filesystem: Arc::clone(filesystem),
         }
     } else {

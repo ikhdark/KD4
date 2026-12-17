@@ -50,7 +50,7 @@ impl serde::Serialize for Cursor {
             .map_err(|e| serde::ser::Error::custom(format!("format error: {e}")))?;
         match self.id {
             Some(id) => serializer.serialize_str(&format!("{ts_str}|{id}")),
-            None => serializer.serialize_str(&format!("{ts_str}")),
+            None => serializer.serialize_str(&ts_str),
         }
     }
 }

@@ -11,7 +11,6 @@ import tempfile
 import uuid
 from collections.abc import Iterator
 from contextvars import ContextVar
-from scripts.common.process_owner import OwnedThreadPoolExecutor as ThreadPoolExecutor
 from scripts.common.atomic_json import write_json_atomic
 from scripts.common.file_digest import sha256_file
 from scripts.common.generated_output_lock import exclusive_file_lock

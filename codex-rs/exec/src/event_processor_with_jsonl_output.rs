@@ -1125,13 +1125,12 @@ impl EventProcessor for EventProcessorWithJsonOutput {
         }
         if self.emit_final_message_on_shutdown
             && let (Some(path), Some(output)) = (self.last_message_path.as_deref(), output)
+            && handle_last_message(self.final_message.as_deref(), path, output)?
         {
-            if handle_last_message(self.final_message.as_deref(), path, output)? {
-                self.stderr.write(format_args!(
-                    "Warning: no last agent message; wrote empty content to {}\n",
-                    path.display()
-                ));
-            }
+            self.stderr.write(format_args!(
+                "Warning: no last agent message; wrote empty content to {}\n",
+                path.display()
+            ));
         }
         Ok(())
     }

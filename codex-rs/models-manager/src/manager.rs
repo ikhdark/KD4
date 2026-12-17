@@ -308,7 +308,7 @@ impl ModelState {
 
     fn select_model_info(&self, model: &str) -> Result<Option<ModelInfo>, ()> {
         select_model_info_with_rejections(model, &self.remote_models, &self.rejected_slugs)
-            .map(|info| info.cloned())
+            .map(Option::<&ModelInfo>::cloned)
     }
 
     fn replace_catalog(&mut self, normalized: NormalizedModelCatalog) {

@@ -1006,9 +1006,9 @@ fn bounded_patch(patch: &[u8], max_bytes: usize) -> (String, &'static str, usize
             // This prefix has no invalid sequence; a cap may cut a character.
             let valid_bytes = std::str::from_utf8(candidate)
                 .map_or_else(|error| error.valid_up_to(), str::len);
-            if valid_bytes > hex_bytes {
-                let text = std::str::from_utf8(&candidate[..valid_bytes])
-                    .expect("UTF-8 prefix was validated");
+            if valid_bytes > hex_bytes
+                && let Ok(text) = std::str::from_utf8(&candidate[..valid_bytes])
+            {
                 return utf8_prefix(text);
             }
             (crate::working_tree::hex(&patch[..hex_bytes]), "hex", hex_bytes)

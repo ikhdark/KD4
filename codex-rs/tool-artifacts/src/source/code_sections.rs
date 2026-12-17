@@ -31,7 +31,7 @@ pub(crate) struct CodeItem {
     pub linked_path_candidates: Vec<String>,
     #[serde(skip)]
     module_candidate_group_size: usize,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     module_discovery_incomplete: bool,
     #[serde(skip)]
     in_test_cfg: bool,
@@ -48,9 +48,6 @@ pub(crate) struct CodeItem {
     pub end: usize,
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
 
 const JAVASCRIPT: &str = "JavaScript";
 
@@ -274,7 +271,7 @@ pub fn javascript_extra_closer(before: &str, after: &str, deadline: Instant) -> 
     // tokens, a missing token or a fragment boundary is not precise enough.
     while !node.is_error() {
         let mut cursor = node.walk();
-        node = node.children(&mut cursor).find(|n| n.has_error())?;
+        node = node.children(&mut cursor).find(tree_sitter::Node::has_error)?;
         if Instant::now() >= deadline {
             return None;
         }

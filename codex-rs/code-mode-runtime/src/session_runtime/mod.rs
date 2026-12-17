@@ -110,7 +110,7 @@ struct OwnedTerminalSpill {
 
 impl TerminalSpill {
     fn file(&self) -> &tempfile::NamedTempFile {
-        &self.owned.as_ref().expect("live spill owns its file").file
+        &self.owned.as_ref().unwrap_or_else(|| unreachable!("live spill owns its file")).file
     }
 
     fn runtime_handle(&self) -> tokio::runtime::Handle {
@@ -372,17 +372,21 @@ pub(crate) async fn with_terminal_copy_budget<T: Send + 'static>(
     if bytes <= 64 * 1024 {
         return work();
     }
-    let job = TERMINAL_COPY_JOBS.acquire().await.expect("terminal copy jobs");
-    let bytes = TERMINAL_COPY_BYTES
+    let Ok(job) = TERMINAL_COPY_JOBS.acquire().await else {
+        unreachable!("terminal copy jobs semaphore is never closed");
+    };
+    let Ok(bytes) = TERMINAL_COPY_BYTES
         .acquire_many(bytes.min(TERMINAL_COPY_BYTES_LIMIT) as u32)
         .await
-        .expect("terminal copy bytes");
+    else {
+        unreachable!("terminal copy bytes semaphore is never closed");
+    };
     tokio::task::spawn_blocking(move || {
         let _permits = (job, bytes);
         work()
     })
     .await
-    .expect("terminal copy worker")
+    .unwrap_or_else(|error| panic!("terminal copy worker: {error:?}"))
 }
 
 pub(crate) async fn materialize_terminal_parts(
@@ -1348,9 +1352,12 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                     pending_initial_yield_items.as_deref().map_or(0, output_items_resident_bytes)
                 ).clamp(1, SNAPSHOT_PREP_BYTES_LIMIT) as u32;
             let prepare = async {
-                let jobs = SNAPSHOT_PREP_JOBS.acquire().await.expect("static preparation slots");
-                let bytes = SNAPSHOT_PREP_BYTES.acquire_many(copy_bytes).await
-                    .expect("static preparation bytes");
+                let Ok(jobs) = SNAPSHOT_PREP_JOBS.acquire().await else {
+                    unreachable!("static preparation slots are never closed");
+                };
+                let Ok(bytes) = SNAPSHOT_PREP_BYTES.acquire_many(copy_bytes).await else {
+                    unreachable!("static preparation bytes are never closed");
+                };
                 (jobs, bytes)
             };
             let permits = tokio::select! {
@@ -1474,7 +1481,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                 if staged.is_some() && tokio::time::Instant::now() >= deadline {
                     let (mut pending, timeout_error) = staged.as_mut()
                         .and_then(|(_, _, prepared, _, _)| prepared.take())
-                        .expect("durable staging prepared the provisional event");
+                        .unwrap_or_else(|| unreachable!("durable staging prepared the provisional event"));
                     if let CellEvent::Completed { error_text, .. } = &mut pending {
                         *error_text = timeout_error;
                     }
@@ -1489,7 +1496,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                 }
                 if let Some((_, _, pending, _, _)) = staged.as_mut() {
                     let (pending, _) = pending.take()
-                        .expect("durable staging prepared the provisional event");
+                        .unwrap_or_else(|| unreachable!("durable staging prepared the provisional event"));
                     Arc::new(pending)
                 } else {
                     event
@@ -1598,7 +1605,9 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
             if let Err(reason) = result {
                 // Only a changed termination receipt must go back to the actor.
                 // Its active permit still bounds outstanding close preparations.
-                let original = event.take().expect("termination has a receipt");
+                let Some(original) = event.take() else {
+                    unreachable!("termination has a receipt");
+                };
                 let prep = {
                     let original = Arc::clone(&original);
                     self.inner.storage_tasks.spawn_blocking(move || {

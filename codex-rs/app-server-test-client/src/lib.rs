@@ -1495,7 +1495,9 @@ impl BufferedOutput {
             }
         }
         if pending.len() == DISPLAY_QUEUE_CHUNKS {
-            let receipt = pending.pop_front().expect("the display queue is full");
+            let Some(receipt) = pending.pop_front() else {
+                unreachable!("the display queue is full");
+            };
             wait_for_write(receipt, deadline)?;
         }
         let writer = self.writer.get_or_init(|| WriteWorker::new(std::io::stdout(), DISPLAY_QUEUE_CHUNKS));
@@ -2827,14 +2829,12 @@ impl TestClientTracing {
             .is_some();
         if let Some(provider) = otel_provider.as_ref()
             && traces_enabled
-        {
-            if let Err(error) = tracing_subscriber::registry()
+            && let Err(error) = tracing_subscriber::registry()
                 .with(provider.tracing_layer())
                 .try_init()
-                && error.subscriber_installed()
-            {
-                tracing::warn!(%error, "tracing is active without the log bridge");
-            }
+            && error.subscriber_installed()
+        {
+            tracing::warn!(%error, "tracing is active without the log bridge");
         }
         Ok(Self {
             traces_enabled,

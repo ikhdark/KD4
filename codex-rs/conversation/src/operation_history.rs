@@ -124,7 +124,7 @@ impl AttemptPages {
         if self.len.is_multiple_of(ATTEMPT_PAGE_SIZE) {
             self.pages.push(Arc::new(Vec::new()));
         }
-        Arc::make_mut(self.pages.last_mut().expect("an append has a page")).push(attempt);
+        Arc::make_mut(self.pages.last_mut().unwrap_or_else(|| unreachable!("an append has a page"))).push(attempt);
         self.len += 1;
     }
 
@@ -247,7 +247,9 @@ impl OperationAttempts {
             return false;
         }
         let archive = Arc::make_mut(&mut self.0);
-        let index = archive.index.get_mut().expect("operation index was initialized");
+        let Some(index) = archive.index.get_mut() else {
+            unreachable!("operation index was initialized");
+        };
         index.insert_identity(attempt);
         if let Some(resolved) = index.record_input(attempt, archive.attempts.len) {
             archive.attempts.release_archived_recovery(resolved);
@@ -292,10 +294,14 @@ impl OperationAttempts {
             return;
         }
         let archive = Arc::make_mut(&mut self.0);
-        let index = archive.index.get_mut().expect("operation index was initialized");
+        let Some(index) = archive.index.get_mut() else {
+            unreachable!("operation index was initialized");
+        };
         for position in matching {
             let origin = archive.attempts.get(position);
-            let revision = origin.input_revision.as_deref().expect("indexed effective input");
+            let Some(revision) = origin.input_revision.as_deref() else {
+                unreachable!("indexed effective input");
+            };
             index.remove_unresolved_effect(origin, revision, position);
             let page = Arc::make_mut(&mut archive.attempts.pages[position / ATTEMPT_PAGE_SIZE]);
             Arc::make_mut(&mut page[position % ATTEMPT_PAGE_SIZE]).owner_resolution =
@@ -789,7 +795,7 @@ fn insert_small_field(summary: &mut Value, key: &str, value: &impl Serialize) {
     if serde_json::to_writer(Remaining(MAX_OWNER_FAILURE_BYTES), value).is_ok() {
         summary[key] = serde_json::json!(value);
         if serde_json::to_writer(Remaining(MAX_OWNER_FAILURE_BYTES), &*summary).is_err() {
-            summary.as_object_mut().expect("summary is an object").remove(key);
+            summary.as_object_mut().unwrap_or_else(|| unreachable!("summary is an object")).remove(key);
         }
     }
 }

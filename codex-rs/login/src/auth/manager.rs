@@ -315,7 +315,7 @@ impl std::error::Error for AuthPolicyDenied {}
 
 fn is_auth_policy_denial(err: &std::io::Error) -> bool {
     err.get_ref()
-        .is_some_and(|inner| inner.is::<AuthPolicyDenied>())
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<AuthPolicyDenied>)
 }
 
 /// Persist the provided auth payload to `CODEX_HOME/auth.json`.
@@ -2279,7 +2279,7 @@ impl AuthManager {
             Err(RefreshTokenError::Transient(error)) => {
                 // A partial response may have advanced the refresh token but
                 // not the request credential; throttle that successor as well.
-                let retry_key = if error.get_ref().is_some_and(|e| e.is::<MalformedRefreshResponse>()) {
+                let retry_key = if error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<MalformedRefreshResponse>) {
                     self.auth_cached().as_ref().and_then(ManagedRefreshKey::from_auth)
                         .filter(|current| current.lifecycle == key.lifecycle
                             && current.authority == key.authority

@@ -12,7 +12,7 @@ fn json_blocks(
         let mut rest = line;
         if line.starts_with(['[', '{'])
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
-            && v.to_string() == line.trim_end_matches(['\r', '\n'])
+            && serde_json::to_string(&v).is_ok_and(|json| json == line.trim_end_matches(['\r', '\n']))
         {
             let mut parts = Vec::new();
             gather(&v, &mut parts);
@@ -920,7 +920,7 @@ pub(super) mod window_bridge {
         if l.starts_with(['[', '{'])
             && l.contains("\\n")
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(l)
-            && v.to_string() == l.trim_end_matches(['\r', '\n'])
+            && serde_json::to_string(&v).is_ok_and(|json| json == l.trim_end_matches(['\r', '\n']))
         {
             strings(&v, "", &mut out)
         }

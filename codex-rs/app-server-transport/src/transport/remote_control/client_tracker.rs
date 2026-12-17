@@ -454,7 +454,7 @@ impl ClientTracker {
                         {
                             // The RPC owner validates the request ID. With no
                             // live route, no application reply is possible.
-                            let _ = crate::transport::enqueue_request_rejection(
+                            if crate::transport::enqueue_request_rejection(
                                 &self.transport_event_tx,
                                 client.connection_id,
                                 request.id,
@@ -463,9 +463,14 @@ impl ClientTracker {
                                     message: "Remote initialize history is full; use a new stream".to_string(),
                                     data: None,
                                 },
-                            );
+                            ).is_ok() {
+                                return Ok(IngressEffect::Ready);
+                            }
                         }
-                        return Ok(IngressEffect::Ready);
+                        // Never commit a silent rejection on a still-live route.
+                        let closed = self.close_client(&client_key, "initialize_rejection_failed");
+                        self.send_unknown(client_id, stream_id);
+                        return Ok(if closed { IngressEffect::Closing(client_key) } else { IngressEffect::Ready });
                     }
                     let identity = match (initialize_cursor, seq_id) {
                         (Some(cursor), _) => InitializeIdentity::RelayCursor(cursor),
@@ -621,8 +626,7 @@ impl ClientTracker {
             client_id.clone(),
             stream_id.clone(),
             connection_id,
-            self.data_lane.clone(),
-            self.status_lane.clone(),
+            (self.data_lane.clone(), self.status_lane.clone()),
             writer_rx,
             status_rx,
             (client.disconnect_token.clone(), self.replay_retired_tx.clone()),
@@ -650,8 +654,7 @@ impl ClientTracker {
         client_id: ClientId,
         stream_id: StreamId,
         connection_id: ConnectionId,
-        data_lane: OutboundLane,
-        status_lane: OutboundLane,
+        (data_lane, status_lane): (OutboundLane, OutboundLane),
         mut writer_rx: mpsc::Receiver<QueuedOutgoingMessage>,
         mut status_rx: watch::Receiver<PongStatus>,
         (disconnect_token, replay_retired_tx): (CancellationToken, watch::Sender<()>),

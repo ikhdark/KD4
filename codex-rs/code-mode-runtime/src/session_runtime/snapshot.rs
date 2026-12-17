@@ -203,10 +203,12 @@ impl Write for CheckpointWriter<'_> {
     }
 }
 
+type LoadedJournal = (Snapshot<Box<RawValue>>, HashMap<String, StoredValue>);
+
 fn load_journal(
     journal: &[u8],
     version: u32,
-) -> Result<(Snapshot<Box<RawValue>>, HashMap<String, StoredValue>), String> {
+) -> Result<LoadedJournal, String> {
     let mut frames = journal.split_inclusive(|byte| *byte == b'\n');
     let checkpoint = frames.next().ok_or("missing journal checkpoint")?;
     let payload = frame_payload(checkpoint)?;

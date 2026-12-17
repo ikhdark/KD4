@@ -75,7 +75,7 @@ pub(crate) fn lock_marketplace_publication_for_detail(
     codex_home: &Path,
     name: &str,
 ) -> Result<File, String> {
-    validate_plugin_segment(name, "marketplace name").map_err(|err| err.to_string())?;
+    validate_plugin_segment(name, "marketplace name")?;
     let install_root = marketplace_install_root(codex_home);
     let path = publication_lock_path(&install_root, name);
     let file = File::open(&path)

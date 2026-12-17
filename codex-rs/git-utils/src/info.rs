@@ -114,9 +114,7 @@ pub async fn collect_git_info(cwd: &Path) -> Option<GitInfo> {
 pub async fn discover_repository_context(cwd: &Path) -> Option<RepositoryContext> {
     // Avoid starting Git outside a checkout; inspection ignores inherited
     // repository-routing variables, including GIT_DIR.
-    if get_git_repo_root(cwd).is_none() {
-        return None;
-    }
+    get_git_repo_root(cwd)?;
     let output = run_git_command_with_timeout(
         &[
             "rev-parse",
@@ -960,7 +958,7 @@ async fn run_git_child(
         };
         check_interest()?;
         let pid = pid.ok_or_else(|| std::io::Error::other("missing Git process id"))?;
-        let (managed, _) = root.owned.as_ref().expect("Git root still owned");
+        let (managed, _) = root.owned.as_ref().ok_or_else(|| std::io::Error::other("Git root no longer owned"))?;
         managed.attach_and_resume(pid)?;
         root.attached = true;
         Ok::<_, std::io::Error>((root, stdout, stderr))
@@ -969,7 +967,7 @@ async fn run_git_child(
     .map_err(std::io::Error::other)??;
     drop(setup_interest);
 
-    let (managed, child) = root.owned.as_mut().expect("Git root still owned");
+    let (managed, child) = root.owned.as_mut().ok_or_else(|| std::io::Error::other("Git root no longer owned"))?;
     let status = loop {
         tokio::select! {
             status = child.wait() => break status?,

@@ -1450,8 +1450,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                 queue,
                 directory,
                 false,
-                examination_reason,
-                examination_limit,
+                (examination_reason, examination_limit),
             ));
         }
         let remaining = examination_limit - entry_count;
@@ -1485,8 +1484,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                         queue,
                         directory,
                         true,
-                        "response_bytes",
-                        MAX_WALK_RESPONSE_BYTES,
+                        ("response_bytes", MAX_WALK_RESPONSE_BYTES),
                     ));
                 }
                 continue;
@@ -1555,8 +1553,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                                 queue,
                                 directory,
                                 false,
-                                "response_bytes",
-                                MAX_WALK_RESPONSE_BYTES,
+                                ("response_bytes", MAX_WALK_RESPONSE_BYTES),
                             ));
                         }
                         record_walk_stop(
@@ -1580,8 +1577,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                             queue,
                             directory,
                             false,
-                            "response_bytes",
-                            MAX_WALK_RESPONSE_BYTES,
+                            ("response_bytes", MAX_WALK_RESPONSE_BYTES),
                         ));
                     }
                 }
@@ -1679,8 +1675,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                             queue,
                             directory.clone(),
                             true,
-                            "response_bytes",
-                            MAX_WALK_RESPONSE_BYTES,
+                            ("response_bytes", MAX_WALK_RESPONSE_BYTES),
                         ));
                     }
                     continue;
@@ -1698,8 +1693,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                             queue,
                             directory.clone(),
                             true,
-                            "response_bytes",
-                            MAX_WALK_RESPONSE_BYTES,
+                            ("response_bytes", MAX_WALK_RESPONSE_BYTES),
                         ));
                     }
                     continue;
@@ -1783,8 +1777,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                         queue,
                         directory.clone(),
                         true,
-                        "response_bytes",
-                        MAX_WALK_RESPONSE_BYTES,
+                        ("response_bytes", MAX_WALK_RESPONSE_BYTES),
                     ));
                 }
                 continue;
@@ -1839,8 +1832,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                         queue,
                         directory.clone(),
                         true,
-                        "entry_limit",
-                        options.max_entries,
+                        ("entry_limit", options.max_entries),
                     ));
                 }
                 if let Some(summary) = &mut outcome.summary
@@ -1870,8 +1862,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                             queue,
                             directory.clone(),
                             true,
-                            "response_bytes",
-                            MAX_WALK_RESPONSE_BYTES,
+                            ("response_bytes", MAX_WALK_RESPONSE_BYTES),
                         ));
                     }
                 }
@@ -1903,8 +1894,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                             queue,
                             directory.clone(),
                             true,
-                            "response_bytes",
-                            MAX_WALK_RESPONSE_BYTES,
+                            ("response_bytes", MAX_WALK_RESPONSE_BYTES),
                         ));
                     }
                     outcome.entries.push(entry);
@@ -1936,8 +1926,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                                     queue,
                                     directory.clone(),
                                     true,
-                                    "response_bytes",
-                                    MAX_WALK_RESPONSE_BYTES,
+                                    ("response_bytes", MAX_WALK_RESPONSE_BYTES),
                                 ));
                             }
                             continue;
@@ -2055,8 +2044,7 @@ fn finish_stopped_walk(
     queue: WalkQueue,
     directory: PathUri,
     partially_examined: bool,
-    reason: &str,
-    limit: usize,
+    (reason, limit): (&str, usize),
 ) -> WalkOutcome {
     record_walk_stop(&mut outcome, budget, root, directory, partially_examined, reason, limit);
     for (path, _, _, _) in queue {

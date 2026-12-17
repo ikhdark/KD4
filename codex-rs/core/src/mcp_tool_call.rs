@@ -100,7 +100,6 @@ pub(crate) async fn handle_mcp_tool_call(
         failure.into_tool_failure(&owner_call_id, &sampled_server, &sampled_tool_name)
     };
     // Dispatch already parsed and validated the exact post-hook argument object.
-    let arguments_value = Some(arguments);
     if cancellation_token.is_cancelled() {
         return HandledMcpToolCall {
             result: CallToolResult::from_error_text(
@@ -110,8 +109,7 @@ pub(crate) async fn handle_mcp_tool_call(
                 ToolFailureCode::Cancelled,
                 "cancelled_before_dispatch",
             ))),
-            tool_input: arguments_value
-                .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
+            tool_input: arguments,
         };
     }
     let live_tool_info = manager.tool_info(&sampled_server, &sampled_tool_name).await;
@@ -119,7 +117,7 @@ pub(crate) async fn handle_mcp_tool_call(
         let invocation = McpInvocation {
             server: sampled_server.clone(),
             tool: sampled_tool_name.clone(),
-            arguments: arguments_value.clone(),
+            arguments: Some(arguments.clone()),
         };
         let result = notify_mcp_tool_call_skip(
             sess.as_ref(),
@@ -147,8 +145,7 @@ pub(crate) async fn handle_mcp_tool_call(
                 ToolFailureCode::StaleInput,
                 "catalog_unavailable",
             ))),
-            tool_input: arguments_value
-                .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
+            tool_input: arguments,
         };
     };
     let server = live_tool_info.server_name.clone();
@@ -165,8 +162,7 @@ pub(crate) async fn handle_mcp_tool_call(
                     ToolFailureCode::Cancelled,
                     "cancelled_before_dispatch",
                 ))),
-                tool_input: arguments_value
-                    .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
+                tool_input: arguments,
             };
         }
         metadata = mcp_tool_metadata_from_tool_info(
@@ -178,7 +174,7 @@ pub(crate) async fn handle_mcp_tool_call(
     let invocation = McpInvocation {
         server: server.clone(),
         tool: tool_name.clone(),
-        arguments: arguments_value,
+        arguments: Some(arguments),
     };
     let item_metadata = McpToolCallItemMetadata::from_tool_metadata(metadata.as_ref());
     if !mcp_tool_contract_matches(tool_info, &live_tool_info) {

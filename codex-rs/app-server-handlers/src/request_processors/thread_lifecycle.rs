@@ -844,7 +844,7 @@ pub(super) async fn ensure_listener_task_running(
                     }
                     ListenerWork::Event(event) => {
                         prefer_event = false;
-                        let event = match event {
+                        let event = match *event {
                             Ok(event) => event,
                             Err(err) => {
                                 listener_command_rx.close();
@@ -977,7 +977,7 @@ pub(super) async fn ensure_listener_task_running(
 
 enum ListenerWork {
     Command(Option<ThreadListenerCommand>),
-    Event(Result<codex_protocol::protocol::Event, CodexErr>),
+    Event(Box<Result<codex_protocol::protocol::Event, CodexErr>>),
 }
 
 async fn next_listener_work(
@@ -986,7 +986,7 @@ async fn next_listener_work(
     prefer_event: bool,
 ) -> ListenerWork {
     let command = std::pin::pin!(commands.recv().map(ListenerWork::Command));
-    let event = std::pin::pin!(conversation.next_event().map(ListenerWork::Event));
+    let event = std::pin::pin!(conversation.next_event().map(|event| ListenerWork::Event(Box::new(event))));
     if prefer_event {
         match futures::future::select(event, command).await {
             Either::Left((work, _)) | Either::Right((work, _)) => work,
@@ -1379,6 +1379,7 @@ pub(super) async fn handle_pending_thread_resume_request(
         .contains(&pending.request_id.connection_id);
     let mut stream_prefix = Vec::new();
     let mut resume_turns = None;
+    let mut listener_usage = None;
     let mut indexed_initial_page = None;
     let history_items = pending.history_items;
     let (history_items, prepared) = if let Some(history_items) = history_items {
@@ -1456,6 +1457,7 @@ pub(super) async fn handle_pending_thread_resume_request(
         let state = thread_state.lock().await;
         listener_has_live_in_progress_turn = state.has_live_in_progress_turn();
         if pending.include_turns {
+            listener_usage = state.listener_usage();
             resume_turns = state.resume_turns_snapshot(usize::MAX, SortDirection::Asc, TurnItemsView::Full)
                 .map(|page| page.turns);
         } else if let Some(params) = pending.initial_turns_page.as_ref() {
@@ -1505,10 +1507,9 @@ pub(super) async fn handle_pending_thread_resume_request(
         match tokio::task::spawn_blocking(move || {
             let mut thread = thread;
             let usage = if let Some(turns) = resume_turns {
-                let usage = super::token_usage_replay::snapshot_from_history(
-                    &history_items,
-                    active_turn.as_ref(),
-                );
+                let usage = listener_usage
+                    .map(|(turn_id, info)| TokenUsageReplaySnapshot { turn_id, info })
+                    .or_else(|| super::token_usage_replay::snapshot_from_history(&history_items, &turns));
                 thread.turns = turns;
                 usage
             } else {
@@ -1585,8 +1586,12 @@ pub(super) async fn handle_pending_thread_resume_request(
     } else {
         None
     };
-    let config_snapshot = pending.config_snapshot;
+    // A settings submission can be applied and published while the RPC
+    // reads history, before this connection joins the subscriber set.
+    let config_snapshot = conversation.config_snapshot().await;
+    super::thread_processor::apply_live_subagent_model(&mut thread, &config_snapshot);
     let cwd = config_snapshot.cwd().clone();
+    thread.cwd.clone_from(&cwd);
     let ThreadConfigSnapshot {
         model,
         service_tier,
@@ -1598,7 +1603,7 @@ pub(super) async fn handle_pending_thread_resume_request(
         originator,
         ..
     } = config_snapshot;
-    let instruction_sources = pending.instruction_sources;
+    let instruction_sources = conversation.legacy_instruction_sources().await;
     let active_permission_profile =
         thread_response_active_permission_profile(active_permission_profile);
     let session_id = conversation.session_configured().session_id.to_string();

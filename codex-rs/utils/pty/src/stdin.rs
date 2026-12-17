@@ -5,10 +5,9 @@ use std::sync::LazyLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use tokio::sync::Mutex;
-use tokio::sync::MutexGuard;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
+use tokio::sync::SemaphorePermit;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 
@@ -118,12 +117,11 @@ impl CustodyDiagnostics {
         };
         let previous_state = self
             .state
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+            .update(Ordering::Relaxed, Ordering::Relaxed, |state| {
                 let resident = count_after(state & !SAMPLED);
                 let sampled = resident != 0 && (state & SAMPLED != 0 || resident >= MIB);
-                Some(if sampled { resident | SAMPLED } else { resident })
-            })
-            .expect("diagnostic state update always supplies a new state");
+                if sampled { resident | SAMPLED } else { resident }
+            });
         let previous = previous_state & !SAMPLED;
         let resident = count_after(previous);
         let global = if release {
@@ -181,7 +179,7 @@ impl Deref for StdinPayload {
 #[derive(Clone)]
 pub struct StdinSender {
     sender: mpsc::Sender<StdinPayload>,
-    admission_order: Arc<Mutex<()>>,
+    admission_order: Arc<Semaphore>,
     admission_closed: Arc<watch::Sender<bool>>,
     budget: Arc<Semaphore>,
     diagnostics: Option<Arc<CustodyDiagnostics>>,
@@ -192,7 +190,7 @@ pub struct StdinSender {
 pub struct StdinPermit<'a> {
     slot: mpsc::Permit<'a, StdinPayload>,
     payload: StdinPayload,
-    _turn: MutexGuard<'a, ()>,
+    _turn: SemaphorePermit<'a>,
 }
 
 struct StdinReservation<'a> {
@@ -200,7 +198,7 @@ struct StdinReservation<'a> {
     budgets: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
     diagnostics: Option<Arc<CustodyDiagnostics>>,
     diagnostic_started: Option<std::time::Instant>,
-    turn: MutexGuard<'a, ()>,
+    turn: SemaphorePermit<'a>,
 }
 
 impl<'a> StdinReservation<'a> {
@@ -233,7 +231,7 @@ pub fn stdin_channel(capacity: usize) -> (StdinSender, mpsc::Receiver<StdinPaylo
     (
         StdinSender {
             sender,
-            admission_order: Arc::new(Mutex::new(())),
+            admission_order: Arc::new(Semaphore::new(1)),
             admission_closed: Arc::new(watch::Sender::new(false)),
             budget: Arc::new(Semaphore::new(PROCESS_STDIN_BYTES)),
             diagnostics: log::log_enabled!(target: DIAGNOSTIC_TARGET, log::Level::Debug).then(|| {
@@ -276,8 +274,9 @@ impl StdinSender {
         let turn = tokio::select! {
             biased;
             _ = &mut closed => return Err(StdinSendError::Closed(())),
-            turn = self.admission_order.lock() => turn,
-        };
+            turn = self.admission_order.acquire() => turn,
+        }
+        .map_err(|_| StdinSendError::Closed(()))?;
         // A full local queue must not park any shared byte permits. The FIFO
         // turn prevents other writes from overtaking this slot reservation.
         let slot = tokio::select! {

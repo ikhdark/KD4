@@ -101,7 +101,7 @@ pub(crate) fn convert_apply_patch_to_protocol(
                 move_path,
                 new_content: _new_content,
             } => {
-                let display_path = move_path.as_ref().map(|path| path.to_path_buf());
+                let display_path = move_path.as_ref().map(codex_utils_path_uri::PathUri::to_path_buf);
                 let move_path_uri = move_path
                     .as_ref()
                     .zip(display_path.as_deref())

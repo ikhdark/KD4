@@ -923,15 +923,11 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
             .services
             .command_execution
             .record_terminal_facts(
-                process_id,
-                parent,
-                process.session_capabilities(tty).incarnation,
-                exit_code,
-                metadata.failure_cause.as_deref(),
+                (process_id, parent, process.session_capabilities(tty).incarnation),
+                (exit_code, metadata.failure_cause.as_deref()),
                 false,
                 search_no_match,
-                process_exited,
-                output_drained,
+                (process_exited, output_drained),
                 exact_streams,
             )
             .await;

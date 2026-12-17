@@ -168,8 +168,12 @@ struct AssignmentUpdate {
 }
 
 impl AssignmentUpdate {
+    fn slot(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        self.lock.as_ref().unwrap_or_else(|| unreachable!("assignment update slot is owned"))
+    }
+
     async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.lock.as_ref().expect("assignment update slot is owned").lock().await
+        self.slot().lock().await
     }
 }
 
@@ -180,7 +184,9 @@ impl Drop for AssignmentUpdate {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // With no other caller holding or waiting, only this owner and the
         // index retain the slot. Removal is serialized with slot lookup.
-        let lock = self.lock.take().expect("assignment update slot is owned");
+        let Some(lock) = self.lock.take() else {
+            unreachable!("assignment update slot is owned");
+        };
         if Arc::strong_count(&lock) == 2 {
             index.remove(&self.assignment_id);
         }
@@ -1124,7 +1130,7 @@ impl AgentTaskCoordinator {
         thread_id: ThreadId,
     ) -> StoreResult<Option<ActiveTypedFollowup>> {
         let update = self.assignment_update(attempt.assignment_id);
-        let guard = Arc::clone(update.lock.as_ref().expect("assignment update slot is owned"))
+        let guard = Arc::clone(update.slot())
             .lock_owned()
             .await;
         let thread_id = thread_id.to_string();

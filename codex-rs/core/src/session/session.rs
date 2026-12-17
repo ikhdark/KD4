@@ -805,7 +805,8 @@ pub(crate) struct Session {
     /// Correlated pre-turn startup phases, frozen at the first model send.
     pub(crate) startup_timing: Arc<StartupTimingState>,
     pub(super) startup_diagnostics_id: uuid::Uuid,
-    pub(super) persisted_startup_diagnostics: Mutex<(usize, bool)>,
+    pub(super) startup_diagnostics_writer: tokio::sync::Semaphore,
+    pub(super) persisted_startup_diagnostics: std::sync::Mutex<(usize, bool)>,
     pub(crate) startup_cancellation: CancellationToken,
     /// One-shot startup-prepared router handoff to the first pending-turn plan.
     pub(crate) startup_prepared_router: crate::session_startup_prewarm::StartupPreparedRouterCache,
@@ -1910,7 +1911,8 @@ impl Session {
                 active_turn: Mutex::new(None),
                 startup_timing: Arc::clone(&startup_timing),
                 startup_diagnostics_id: uuid::Uuid::new_v4(),
-                persisted_startup_diagnostics: Mutex::new((0, false)),
+                startup_diagnostics_writer: tokio::sync::Semaphore::new(1),
+                persisted_startup_diagnostics: std::sync::Mutex::new((0, false)),
                 startup_cancellation: CancellationToken::new(),
                 startup_prepared_router: Default::default(),
                 prepared_tool_router: Default::default(),

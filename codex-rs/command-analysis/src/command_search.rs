@@ -31,7 +31,11 @@ pub fn rg_search_no_match_eligible(command: &[String], shell_wrapper_is_owned: b
     // empty stderr are checked by the command owner before accepting exit 1.
     roles.searches
         && !roles.uses_stdin
-        && codex_shell_command::is_safe_command::is_known_safe_direct_argv(argv)
+        // Only direct argv has the prepared process environment unchanged.
+        // CommandAttemptKey::with_search_environment vetoes ambient configs.
+        && (codex_shell_command::is_safe_command::is_known_safe_direct_argv(argv)
+            || (!shell_wrapper_is_owned
+                && codex_shell_command::is_safe_command::plain_rg_status_candidate(argv)))
 }
 
 struct SearchDiagnosticBudget {

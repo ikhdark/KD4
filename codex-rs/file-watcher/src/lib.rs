@@ -835,8 +835,8 @@ impl FileWatcher {
         result
     }
 
-    fn register_paths_locked<'a>(
-        &'a self,
+    fn register_paths_locked(
+        &self,
         state: &mut WatchState,
         subscriber_id: SubscriberId,
         watched_paths: &[SubscriberWatchRegistration],

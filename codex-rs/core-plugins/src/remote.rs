@@ -463,6 +463,9 @@ pub enum RemotePluginCatalogError {
     #[error("workspace plugin upload response did not include an etag")]
     MissingUploadEtag,
 
+    #[error("remote plugin listing exceeded {MAX_REMOTE_PLUGIN_LIST_BYTES} total response bytes")]
+    ListingTooLarge,
+
     #[error("{0}")]
     UnexpectedResponse(String),
 
@@ -496,7 +499,7 @@ impl RemotePluginCatalogError {
             Self::ArchiveJoin(_) => "remote_catalog_archive_join",
             Self::ArchiveTooLarge { .. } => "remote_catalog_archive_too_large",
             Self::MissingUploadEtag => "remote_catalog_missing_upload_etag",
-            Self::UnexpectedResponse(_) => "remote_catalog_unexpected_response",
+            Self::ListingTooLarge | Self::UnexpectedResponse(_) => "remote_catalog_unexpected_response",
             Self::CacheRemove(_) => "remote_catalog_cache_remove",
         }
     }
@@ -536,6 +539,7 @@ impl RemotePluginCatalogError {
             | Self::UnexpectedSkillName { .. }
             | Self::UnexpectedEnabledState { .. }
             | Self::MissingUploadEtag
+            | Self::ListingTooLarge
             | Self::UnexpectedResponse(_) => PluginRemoteErrorReason::InvalidResponse,
             Self::HttpClient(_)
             | Self::AuthToken(_)
@@ -1102,6 +1106,26 @@ fn build_shared_workspace_marketplaces(
     Ok(directly_shared.into_iter().chain(unlisted).collect())
 }
 
+pub(crate) async fn refresh_global_remote_plugin_catalog(
+    codex_home: &Path,
+    config: &RemotePluginServiceConfig,
+    auth: Option<&CodexAuth>,
+) -> Result<(), RemotePluginCatalogError> {
+    let auth = ensure_chatgpt_auth(auth)?;
+    let backoff = catalog_cache::OversizeBackoff::new(codex_home, config, auth);
+    if backoff.active().await && backoff.matches(config, auth) {
+        tracing::debug!("deferring automatic refresh of recently oversized global plugin catalog");
+        return Ok(());
+    }
+    let result = fetch_and_cache_global_remote_plugin_catalog(codex_home, config, Some(auth)).await;
+    if matches!(result, Err(RemotePluginCatalogError::ListingTooLarge))
+        && backoff.matches(config, auth)
+    {
+        backoff.record().await;
+    }
+    result
+}
+
 pub async fn fetch_and_cache_global_remote_plugin_catalog(
     codex_home: &Path,
     config: &RemotePluginServiceConfig,
@@ -1286,7 +1310,7 @@ fn build_remote_marketplace<'a>(
         plugins.extend(
             installed_plugins
                 .into_values()
-                .map(|plugin| build_remote_plugin_summary(&plugin.plugin, Some(&plugin)))
+                .map(|plugin| build_remote_plugin_summary(&plugin.plugin, Some(plugin)))
                 .collect::<Result<Vec<_>, _>>()?,
         );
     }
@@ -2481,9 +2505,7 @@ pub(crate) async fn decode_plugin_json<T: serde::de::DeserializeOwned + Send + '
 }
 
 fn remote_plugin_list_budget_exceeded() -> RemotePluginCatalogError {
-    RemotePluginCatalogError::UnexpectedResponse(format!(
-        "remote plugin listing exceeded {MAX_REMOTE_PLUGIN_LIST_BYTES} total response bytes"
-    ))
+    RemotePluginCatalogError::ListingTooLarge
 }
 
 pub(crate) const MAX_PLUGIN_JSON_BYTES: usize = 16 * 1024 * 1024;

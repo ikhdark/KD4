@@ -379,7 +379,9 @@ fn sanitize_server_collection_error(message: impl Display) -> String {
     }
     if summary.count > MAX {
         let prefix_bytes = summary.short.char_indices().nth(HEAD).map(|(index, _)| index);
-        summary.short.truncate(prefix_bytes.expect("summary holds the full prefix"));
+        if let Some(prefix_bytes) = prefix_bytes {
+            summary.short.truncate(prefix_bytes);
+        }
         summary.short.push_str(MARKER);
         summary.short.extend(summary.tail);
     }
@@ -822,8 +824,8 @@ impl McpConnectionManager {
             // Ad hoc status clients are never catalog donors for threads.
             let deferred_key = (discover_tools && !server.required && defer_optional_servers)
                 .then(|| deferred_catalog_key(
-                    &server_name,
-                    &server,
+                    server_name,
+                    server,
                     &runtime_context,
                     &client_elicitation_capability,
                     supports_openai_form_elicitation,

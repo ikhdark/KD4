@@ -53,7 +53,7 @@ impl std::error::Error for MissingRemoteAppServer {}
 pub(super) fn is_missing_remote_app_server(error: &io::Error) -> bool {
     error
         .get_ref()
-        .is_some_and(|cause| cause.is::<MissingRemoteAppServer>())
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<MissingRemoteAppServer>)
 }
 
 // A generic routing 404 is not evidence that the selected server was removed.
@@ -95,7 +95,7 @@ impl std::error::Error for PairingCredentialError {}
 pub(super) fn pairing_error_requires_server_token_refresh(error: &io::Error) -> bool {
     error
         .get_ref()
-        .is_some_and(|cause| cause.is::<PairingCredentialError>())
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<PairingCredentialError>)
 }
 
 pub(super) fn pairing_error_rejected_server_token(error: &io::Error) -> bool {

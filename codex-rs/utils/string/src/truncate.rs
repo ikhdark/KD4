@@ -159,11 +159,10 @@ impl<'a> TokenTruncation<'a> {
         let mut output = String::with_capacity(self.output_len() + 1);
         output.push_str(self.left);
         let removed_tokens = self.removed_tokens;
-        write!(
+        let _ = write!(
             output,
             "{TOKEN_MARKER_PREFIX}{removed_tokens}{TOKEN_MARKER_SUFFIX}"
-        )
-        .expect("writing to a String cannot fail");
+        );
         output.push_str(self.right);
         output
     }

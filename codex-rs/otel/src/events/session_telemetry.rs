@@ -105,8 +105,9 @@ impl std::fmt::Write for OutputDimensionWriter {
 impl ToolResultOutputStats {
     fn from_display(error: &impl std::fmt::Display) -> Self {
         let mut writer = OutputDimensionWriter::default();
-        std::fmt::write(&mut writer, format_args!("{error}"))
-            .expect("Display returned an error while collecting tool result dimensions");
+        if std::fmt::write(&mut writer, format_args!("{error}")).is_err() {
+            panic!("Display returned an error while collecting tool result dimensions");
+        }
         Self {
             utf8_bytes: writer.utf8_bytes,
             line_count: writer.newlines

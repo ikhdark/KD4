@@ -152,7 +152,7 @@ pub fn upgrade_configured_git_marketplaces(
         }
         let mut results = Vec::with_capacity(jobs.len());
         for _ in 0..jobs.len() {
-            let (index, prepared) = receive.recv().expect("one completion per marketplace job");
+            let (index, prepared) = receive.recv().unwrap_or_else(|error| panic!("one completion per marketplace job: {error:?}"));
             let (marketplace, record_in_base_config) = &jobs[index];
             let result = prepared.and_then(|prepared| {
                 publish_marketplace_upgrade(

@@ -187,7 +187,7 @@ pub trait CodeModeSession: Send + Sync {
 /// Returned instead of running a cell when the host that ran a session's
 /// earlier cells exited. Its stored values died with it; running the cell on
 /// the empty replacement runtime would present them as never stored.
-pub const RUNTIME_REPLACED_NOTICE: &str = "The Code Mode host process exited, so its runtime was replaced and this cell did not run. Values that earlier cells stored with `store` are lost; values committed by completed `// @exec: {\"persist\":true}` cells return when the next persist cell runs. A cell that was running when the host exited may have stopped part-way after some of its tool calls took effect. Rebuild the state you need, then run the cell again.";
+pub const RUNTIME_REPLACED_NOTICE: &str = "The Code Mode host process exited, so its runtime was replaced and this cell did not run. In-memory values were lost. If durability was enabled, request `// @exec: {\"persist\":true}` in the first replacement cell before storing anything. Check notices and listKeys() for restored committed values. Reconcile earlier in-flight effects before resuming; recover only missing state and retry this unstarted cell only if still needed.";
 
 /// Creates code-mode sessions for Codex threads.
 ///

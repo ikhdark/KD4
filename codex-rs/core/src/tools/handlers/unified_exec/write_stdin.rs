@@ -498,7 +498,7 @@ impl WriteStdinHandler {
                 output.wall_time = observed_wall_time;
             }
             if !wait_for_output
-                || turn_handoff.is_some_and(|token| token.is_cancelled())
+                || turn_handoff.is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
                 || response.as_ref().map_or(true, |output| {
                     output.process_exited
                         || !output.raw_output.is_empty()

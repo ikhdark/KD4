@@ -1209,7 +1209,7 @@ async fn shutdown_thread_persistence(
                     drop(storage_ownership);
                 }
                 let append_result = background_append_result.as_ref()
-                    .expect("background terminal append wait precedes writer retirement");
+                    .unwrap_or_else(|| unreachable!("background terminal append wait precedes writer retirement"));
                 let is_retired = writer_retirement.is_ok();
                 let result = match (append_result, writer_retirement) {
                     (Err(append), Err(writer)) => Err(format!("{append}; {writer}")),
@@ -1779,7 +1779,9 @@ async fn dispatch_submission(
                 false
             }
             Op::Compact => {
-                let admission = manual_compact.expect("compact submissions carry an admission");
+                let Some(admission) = manual_compact else {
+                    unreachable!("compact submissions carry an admission");
+                };
                 compact(&sess, sub.id.clone(), &admission).await;
                 false
             }

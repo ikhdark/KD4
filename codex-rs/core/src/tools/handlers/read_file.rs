@@ -1708,7 +1708,7 @@ fn html_outside_workspace(invocation: &ToolInvocation, environment_id: &str, pat
         .environments
         .primary()
         .filter(|environment| environment.environment_id == environment_id)
-        .map(|environment| environment.native_cwd())
+        .map(crate::session::turn_context::TurnEnvironment::native_cwd)
     else {
         return false;
     };
@@ -1839,9 +1839,7 @@ async fn unsupported_text_output(
     invocation: &ToolInvocation,
     path: &codex_utils_path_uri::PathUri,
     environment_id: &str,
-    file_bytes: u64,
-    inspected_bytes: usize,
-    revision: Option<&str>,
+    (file_bytes, inspected_bytes, revision): (u64, usize, Option<&str>),
     classification: encoding::Classification,
     snapshot: Option<Vec<u8>>,
     search: Option<WithheldSearch>,
@@ -2249,7 +2247,7 @@ async fn read_environment_file(
                                 "file exceeds the 8 MiB text snapshot limit; readable prefix does not establish whole-file encoding or format".into(), None,
                             ));
                         return unsupported_text_output(invocation, &path, &environment.environment_id,
-                            prefix.file_bytes, prefix.bytes.len(), Some(&prefix.revision), classification, None, None).await;
+                            (prefix.file_bytes, prefix.bytes.len(), Some(&prefix.revision)), classification, None, None).await;
                     }
                     return ranges::read_ranges(invocation, args, fs.as_ref(), &path, &sandbox,
                         &environment.environment_id).await.map(EnvironmentFileRead::Ranges);
@@ -2282,7 +2280,7 @@ async fn read_environment_file(
                 (snapshot.filter(|_| source_inspection.is_none()), None)
             };
             return unsupported_text_output(invocation, &path, &environment.environment_id,
-                file_bytes as u64, file_bytes, None, classification, snapshot, search).await;
+                (file_bytes as u64, file_bytes, None), classification, snapshot, search).await;
         }
     };
     if decoded.is_some() && source_inspection.take().is_some() {

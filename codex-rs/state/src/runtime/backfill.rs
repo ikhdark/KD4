@@ -11,7 +11,8 @@ pub(super) struct BackfillWorker {
     stop: std::sync::atomic::AtomicBool,
     claim: std::sync::Mutex<Option<crate::BackfillClaim>>,
     coverage_changed: tokio::sync::watch::Sender<u64>,
-    unchecked_until: tokio::sync::Mutex<Option<(u64, tokio::time::Instant)>>,
+    coverage_poll: tokio::sync::Semaphore,
+    unchecked_until: std::sync::Mutex<Option<(u64, tokio::time::Instant)>>,
 }
 
 impl Default for BackfillWorker {
@@ -20,6 +21,7 @@ impl Default for BackfillWorker {
             stop: Default::default(),
             claim: Default::default(),
             coverage_changed: tokio::sync::watch::channel(0).0,
+            coverage_poll: tokio::sync::Semaphore::new(1),
             unchecked_until: Default::default(),
         }
     }
@@ -476,19 +478,26 @@ impl StateRuntime {
         &self,
         generation: u64,
     ) -> anyhow::Result<Option<tokio::time::Instant>> {
-        let mut retry = self.backfill_worker.unchecked_until.lock().await;
-        if let Some((noted_generation, poll_at)) = *retry
+        // Serialize database polls without holding the retry state across I/O.
+        let _poll = self.backfill_worker.coverage_poll.acquire().await?;
+        let retry = || {
+            self.backfill_worker
+                .unchecked_until
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some((noted_generation, poll_at)) = *retry()
             && noted_generation == generation
             && poll_at > tokio::time::Instant::now()
         {
             return Ok(Some(poll_at));
         }
         if self.get_backfill_state().await?.coverage_certified() {
-            *retry = None;
+            *retry() = None;
             return Ok(None);
         }
         let poll_at = tokio::time::Instant::now() + COVERAGE_POLL_INTERVAL;
-        *retry = Some((generation, poll_at));
+        *retry() = Some((generation, poll_at));
         Ok(Some(poll_at))
     }
 

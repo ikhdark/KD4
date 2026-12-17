@@ -239,7 +239,7 @@ where
         return parsed;
     }
     ParsedFunctionArguments::from_raw(arguments).deserialize(arguments)
-        .expect("fresh parsed arguments match their input")
+        .unwrap_or_else(|| panic!("fresh parsed arguments match their input"))
 }
 
 fn deserialize_argument_value<T>(value: &Value) -> Result<T, FunctionCallError>

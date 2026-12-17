@@ -323,15 +323,14 @@ async fn update_thread_metadata_owned(
         }
         Some(applied.metadata)
     } else {
-        let updated = apply_metadata_update(
+        apply_metadata_update(
             store,
             thread_id,
             patch,
             params.include_archived,
             require_sqlite_write,
         )
-        .await?;
-        updated
+        .await?
     };
 
     // Prefer the committed row; compatibility reads must not reapply older

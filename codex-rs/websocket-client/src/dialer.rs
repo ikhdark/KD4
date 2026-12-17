@@ -691,7 +691,7 @@ impl LookupOwner {
         if !self.retire_if(|outcome| outcome.receiver_count() == 0) {
             let outcome = tokio::net::lookup_host(self.key.1.clone())
                 .await
-                .map(|addresses| addresses.collect())
+                .map(Iterator::collect)
                 .map_err(|error| LookupFailure {
                     kind: error.kind(),
                     message: error.to_string().into(),

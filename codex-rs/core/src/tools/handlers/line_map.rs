@@ -110,12 +110,9 @@ impl ToolExecutor<ToolInvocation> for LineMapHandler {
             let mapping = map_lines(
                 invocation.step_context.turn.config.codex_home.as_path(),
                 &invocation.session.thread_id.to_string(),
-                &args.before_artifact_id,
-                &args.after_artifact_id,
-                &args.before_sha256,
-                &args.after_sha256,
-                args.start_line,
-                args.end_line,
+                (&args.before_artifact_id, &args.before_sha256),
+                (&args.after_artifact_id, &args.after_sha256),
+                (args.start_line, args.end_line),
                 &invocation.cancellation_token,
             )
             .await;

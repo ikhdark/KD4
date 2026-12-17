@@ -1959,11 +1959,11 @@ impl ExecOutputEncoding {
                 )
             }
             Self::Utf16Le => {
-                if bytes.len() % 2 != 0 {
+                if !bytes.len().is_multiple_of(2) {
                     return None;
                 }
                 char::decode_utf16(
-                    bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+                    bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes),
                 )
                 .collect::<Result<String, _>>()
                 .ok()

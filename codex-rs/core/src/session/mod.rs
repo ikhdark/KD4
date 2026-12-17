@@ -1245,7 +1245,7 @@ impl Codex {
 
     pub(crate) fn submission_loop_termination(&self) -> SessionLoopTermination {
         self.session.submission_loop_termination.get()
-            .expect("published Codex has a submission loop")
+            .unwrap_or_else(|| unreachable!("published Codex has a submission loop"))
             .clone()
     }
 
@@ -3478,12 +3478,9 @@ impl Session {
         let binding = turn_context.agent_task_binding.get().and_then(Option::as_ref);
         let communication =
             crate::session_prefix::inter_agent_completion_communication_with_diagnostics(
-                &self.services.agent_control,
-                &turn_context.config.codex_home,
-                parent_thread_id,
-                parent_agent_path,
-                child_agent_path.clone(),
-                self.thread_id,
+                (&self.services.agent_control, &turn_context.config.codex_home),
+                (parent_thread_id, parent_agent_path),
+                (child_agent_path.clone(), self.thread_id),
                 &status,
                 handoff,
                 binding,
@@ -3637,7 +3634,10 @@ impl Session {
 
     async fn persist_startup_diagnostics(&self) -> std::io::Result<()> {
         let live_thread = self.live_thread();
-        let mut progress = self.persisted_startup_diagnostics.lock().await;
+        let _writer = self.startup_diagnostics_writer.acquire().await.map_err(std::io::Error::other)?;
+        let progress_slot = || self.persisted_startup_diagnostics.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let progress = *progress_slot();
         let observations = self.startup_timing.diagnostics_since(progress.0);
         let runtime_journal = (!progress.1)
             .then(codex_protocol::timing::observations::journal_identity)
@@ -3668,6 +3668,7 @@ impl Session {
                 runtime_journal,
             },
         )]).await.map_err(std::io::Error::other)?;
+        let mut progress = progress_slot();
         progress.0 += count;
         progress.1 |= journal_linked;
         Ok(())
@@ -4182,7 +4183,9 @@ impl Session {
             let Some(owner) = interactive_approval_owner(active.as_ref(), &turn_context.sub_id) else {
                 return ReviewDecision::Abort;
             };
-            let at = active.as_ref().expect("approval owner requires an active turn");
+            let Some(at) = active.as_ref() else {
+                return ReviewDecision::Abort;
+            };
             let mut ts = at.turn_state.lock().await;
             let pending = PendingApproval::Command {
                 offered_decisions: event.effective_available_decisions(),
@@ -4240,7 +4243,9 @@ impl Session {
             let Some(owner) = interactive_approval_owner(active.as_ref(), &turn_context.sub_id) else {
                 return ReviewDecision::Abort;
             };
-            let at = active.as_ref().expect("approval owner requires an active turn");
+            let Some(at) = active.as_ref() else {
+                return ReviewDecision::Abort;
+            };
             let mut ts = at.turn_state.lock().await;
             let previous =
                 ts.insert_pending_approval(approval_id.clone(), PendingApproval::Patch(tx_approve));
@@ -5331,7 +5336,7 @@ impl Session {
         turn_context: &Arc<TurnContext>,
         items: &[ResponseItem],
     ) -> std::io::Result<()> {
-        self.record_conversation_items_committed(turn_context, items, true, None, None, false, None)
+        self.record_conversation_items_committed(turn_context, items, true, (None, None), false, None)
             .await
     }
 
@@ -5352,7 +5357,7 @@ impl Session {
         items: &[ResponseItem],
         origin: Option<DiagnosticOrigin>,
     ) -> std::io::Result<()> {
-        self.record_conversation_items_committed(turn_context, items, false, None, None, false, origin)
+        self.record_conversation_items_committed(turn_context, items, false, (None, None), false, origin)
             .await
     }
 
@@ -5369,8 +5374,7 @@ impl Session {
             turn_context,
             items,
             false,
-            Some(call_id.to_owned()),
-            pending_continuation_ack,
+            (Some(call_id.to_owned()), pending_continuation_ack),
             false,
             None,
         )
@@ -5382,8 +5386,9 @@ impl Session {
         turn_context: &Arc<TurnContext>,
         items: &[ResponseItem],
         wait_for_durability: bool,
-        post_tool_context_call_id: Option<String>,
-        pending_continuation_ack: Option<crate::tools::code_mode::PendingContinuationAcknowledgment>,
+        (post_tool_context_call_id, pending_continuation_ack): (
+            Option<String>, Option<crate::tools::code_mode::PendingContinuationAcknowledgment>,
+        ),
         anchor_steering: bool,
         sampled_origin: Option<DiagnosticOrigin>,
     ) -> std::io::Result<()> {
@@ -6090,9 +6095,9 @@ impl Session {
         turn_context: &Arc<TurnContext>,
         expected_source_history: ContextManager,
         items: Vec<ResponseItem>,
-        reference_context_item: Option<TurnContextItem>,
-        world_state_baseline: Option<WorldStateSnapshot>,
-        fragment_digests: Vec<ContextFragmentDigest>,
+        (reference_context_item, world_state_baseline, fragment_digests): (
+            Option<TurnContextItem>, Option<WorldStateSnapshot>, Vec<ContextFragmentDigest>,
+        ),
         operation: codex_protocol::protocol::CompactionOperation,
         cancellation_token: CancellationToken,
     ) -> CodexResult<()> {
@@ -7444,10 +7449,7 @@ impl Session {
         self.retain_delegation_coverage_inner(turn, call_id, true).await
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Order durable delegation coverage with plan publication and steering"
-    )]
+    // Order durable delegation coverage with plan publication and steering.
     async fn retain_delegation_coverage_inner(
         self: &Arc<Self>,
         turn: &TurnContext,
@@ -7484,10 +7486,7 @@ impl Session {
     }
 
     /// Close the coverage row of a dispatch that launched no worker.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Order durable delegation coverage with plan publication and steering"
-    )]
+    // Order durable delegation coverage with plan publication and steering.
     pub(crate) async fn settle_unlaunched_delegation_coverage(
         self: &Arc<Self>,
         turn: &TurnContext,
@@ -7550,10 +7549,7 @@ impl Session {
     /// criterion passed. That receipt is the reconciliation the row asks for;
     /// leaving it to the model cost a deferred final plus bookkeeping requests.
     /// Any other outcome keeps the row open for the parent.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Order durable delegation coverage with plan publication and steering"
-    )]
+    // Order durable delegation coverage with plan publication and steering.
     pub(crate) async fn settle_completed_delegations(self: &Arc<Self>) {
         self.settle_delivered_followups().await;
         let Some(dispatches) = self.services.session_extension_data.get::<DelegationDispatches>() else {
@@ -7647,10 +7643,7 @@ impl Session {
 
     /// Reconcile this sender's durable follow-up links, including after restart.
     /// Never use an assignment's current/latest receipt for this operation.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Order exact follow-up settlement with plan publication and steering"
-    )]
+    // Order exact follow-up settlement with plan publication and steering.
     async fn settle_delivered_followups(self: &Arc<Self>) {
         let coordinator = self.services.agent_control.task_coordinator();
         let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else {
@@ -8427,10 +8420,10 @@ impl Session {
         let mutation = command.as_mutation();
         let mut writer = self.tool_history_persistence.writer().await;
         let mut state = self.state.lock().await;
-        if state.apply_tool_history_mutation(mutation) {
-            if let Err(err) = writer.enqueue_prepared_mutation(command, retained_bytes, "workspace source invalidation") {
-                tracing::warn!("failed to enqueue workspace source invalidation: {err}");
-            }
+        if state.apply_tool_history_mutation(mutation)
+            && let Err(err) = writer.enqueue_prepared_mutation(command, retained_bytes, "workspace source invalidation")
+        {
+            tracing::warn!("failed to enqueue workspace source invalidation: {err}");
         }
     }
 
@@ -9074,28 +9067,28 @@ impl Session {
         // Its durable input receipt retains the original admission kind.
         let anchor_steering = steering || identity.is_receipted_steering();
         self.record_conversation_items_committed(
-            turn_context, std::slice::from_ref(&response_item), false, None, None, anchor_steering, None,
+            turn_context, std::slice::from_ref(&response_item), false, (None, None), anchor_steering, None,
         ).await?;
         let turn_item = TurnItem::UserMessage(user_message_item);
         self.emit_turn_item_started(turn_context, &turn_item).await;
         self.emit_turn_item_completed(turn_context, turn_item).await;
-        if let UserInputIdentity::Receipted(receipt) = identity {
-            if let Err(error) = self.complete_accepted_input_receipt(&receipt).await {
-                // Canonical append has committed. Never return this prompt to
-                // runnable recovery merely because receipt settlement failed.
-                tracing::warn!(%error, "recorded input receipt settlement remains pending");
-                let session = Arc::clone(self);
-                let custody = self.retain_tool_dispatch_commit();
-                tokio::spawn(async move {
-                    let _custody = custody;
-                    for delay in [100, 500, 1000] {
-                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                        if session.complete_accepted_input_receipt(&receipt).await.is_ok() { return; }
-                    }
-                    // Cold recovery recognizes the deterministic recorded ID.
-                    tracing::error!("input receipt settlement deferred to durable history reconciliation");
-                });
-            }
+        if let UserInputIdentity::Receipted(receipt) = identity
+            && let Err(error) = self.complete_accepted_input_receipt(&receipt).await
+        {
+            // Canonical append has committed. Never return this prompt to
+            // runnable recovery merely because receipt settlement failed.
+            tracing::warn!(%error, "recorded input receipt settlement remains pending");
+            let session = Arc::clone(self);
+            let custody = self.retain_tool_dispatch_commit();
+            tokio::spawn(async move {
+                let _custody = custody;
+                for delay in [100, 500, 1000] {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    if session.complete_accepted_input_receipt(&receipt).await.is_ok() { return; }
+                }
+                // Cold recovery recognizes the deterministic recorded ID.
+                tracing::error!("input receipt settlement deferred to durable history reconciliation");
+            });
         }
         // Keep the accepted input ordered in the rollout, then let the sampling or terminal
         // barrier materialize the complete prefix once. Materializing here would force an extra

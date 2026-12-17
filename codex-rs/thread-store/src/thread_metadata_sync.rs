@@ -94,7 +94,7 @@ impl ThreadMetadataSync {
             agent_nickname: Some(params.source.get_nickname()),
             agent_role: Some(params.source.get_agent_role()),
             agent_path: Some(params.source.get_agent_path().map(Into::into)),
-            cwd: Some(cwd.clone()),
+            cwd: Some(cwd),
             cli_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             ..Default::default()
         };

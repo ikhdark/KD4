@@ -185,15 +185,32 @@
         }
         group.parts.push(chunk);
       };
-      for (const row of update) {
+      const deletions = new Map();
+      for (const [index, row] of update.entries()) {
         const [path, hash, start, end, lines] = tuple(row, 5);
         if (!patchHash(hash) || !Number.isSafeInteger(end) ||
             (start === "after" ? end < 0 : !Number.isSafeInteger(start) || start < 1 || end < start))
           throw new TypeError("expected a full source hash and an inclusive range or 'after' position");
         const saved = [];
         draft.update.push([path, hash, start, end, saved]);
-        appendChunk(path, hash, "@@ codex-range " + start + ":" + end + " sha256:" + hash + "\n" +
-          plus(lines, false, saved));
+        const header = "@@ codex-range " + start + ":" + end + " sha256:" + hash + "\n";
+        if (!Array.isArray(lines) || (start === "after" && !lines.length))
+          throw new TypeError("update[" + index + "][4] requires a line array; [] deletes an inclusive range only");
+        const deleting = lines.length === 0;
+        const body = plus(lines, deleting, saved);
+        if (!body && !deleting) throw new TypeError("range deletion requires explicit []");
+        if (body) {
+          appendChunk(path, hash, header + body);
+        } else {
+          // Never send a bare header. Bind explicit '-' lines to the caller's
+          // full guard; the patch owner checks both again at publication.
+          const group = deletions.get(path) ?? {hash, ranges: []};
+          if (group.hash !== hash) throw new TypeError("deletions require one original revision per file");
+          deletions.set(path, group);
+          appendChunk(path, hash, header);
+          const {parts} = latest.get(publishedPathKey(path) ?? path);
+          group.ranges.push({start, end, parts, position: parts.length - 1});
+        }
       }
       // Native range and literal chunks cannot share a hunk.
       latest.clear();
@@ -229,6 +246,28 @@
         guards.push("*** Guard File: " + path + "\n*** Expect: sha256:" + hash + "\n");
         return "*** Delete File: " + path + "\n";
       });
+      const paths = [...deletions.keys()];
+      for (let i = 0; i < paths.length; i += 32) {
+        const batch = paths.slice(i, i + 32);
+        const rows = await read_files(batch, {
+          intent: "exact",
+          source_hashes: Object.fromEntries(batch.map(path => [path, deletions.get(path).hash])),
+          line_ranges: Object.fromEntries(batch.map(path =>
+            [path, deletions.get(path).ranges.map(({start, end}) => [start, end])])),
+        });
+        for (const row of rows) {
+          if (row.status === "rejected") throw row.reason;
+          const {ranges} = deletions.get(row.path);
+          if (!row.value.selection_complete || row.value.line_windows.length !== ranges.length)
+            throw new Error("incomplete deletion preimage: " + row.path);
+          for (const [j, {start, end, parts, position}] of ranges.entries()) {
+            const old = row.value.line_windows[j].text.replace(/\r?\n$/, "").split(/\r?\n/);
+            if (old.length !== end - start + 1 || old.some(line => /[\r\0]/.test(line)))
+              throw new Error("invalid deletion preimage: " + row.path);
+            parts[position] += old.map(line => "-" + line + "\n").join("");
+          }
+        }
+      }
       const sources = acquire.size ? await acquirePatchSources([...acquire]) : new Map();
       for (let {path, hash, from, to, count} of literals) {
         // Bind matching fresh and guarded spellings to the same resolved path
@@ -418,7 +457,7 @@
       files.set(path, { original, key, hash: r.source_sha256, sites: [] });
     }
     let remainingSites = 100000, remainingChars = 8 * 1024 * 1024;
-    const replace = Array.from(edits, item => {
+    const replace = Array.from(edits, (item, index) => {
       if (!Array.isArray(item) || (item.length !== 3 && item.length !== 4))
         throw new TypeError("expected [path,from,to,count=1]");
       const [path, from, to, count = 1] = item;
@@ -426,7 +465,8 @@
       if (!file || typeof from !== "string" || !from || !from.isWellFormed() ||
           typeof to !== "string" || !to.isWellFormed() || from === to ||
           !Number.isSafeInteger(count) || count < 1)
-        throw new TypeError("expected an original path, distinct literals and positive count");
+        throw new TypeError("preview_replacements edits[" + index + "] for " + path +
+          ": expected an original path, distinct literals and positive count");
       const { original, sites } = file;
       let found = 0;
       for (let at = original.indexOf(from); at >= 0; at = original.indexOf(from, at + from.length)) {
@@ -780,11 +820,11 @@
           const changed = reviewSections(change.kind === "add" ? change : {
             ...change, unified_diff:change.changed_headers, diff_complete:!!change.changed_headers,
           }, original, current, changedBudget);
-          return Object.defineProperty(file, "changed", {value:changed});
+          return registerCommandEvidence.reviewView(file, "changed", changed);
         });
         // Keep complete, reusable rows available without echoing entire files.
-        return Object.defineProperty({operation_id, outcome, environment_id:environment,
-          complete:files.every(file => file.complete), files}, "readbacks", {value:readbacks});
+        return registerCommandEvidence.reviewView({operation_id, outcome, environment_id:environment,
+          complete:files.every(file => file.complete), files}, "readbacks", readbacks);
       } catch (cause) {
         throw Object.assign(new Error("patch review unverified; do not replay the write: " + (cause?.message ?? String(cause)),
           {cause}), {evidence});

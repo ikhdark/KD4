@@ -131,12 +131,14 @@ pub async fn read_ranges(
             let offset = (start - base).min(bytes.len() as u64) as usize;
             let len = (planned_end - start).min(bytes.len().saturating_sub(offset) as u64) as usize;
             let bytes = &bytes[offset..offset + len];
-            let selected_end = end.min(file_bytes.expect("range acquired")).max(start);
+            let size = file_bytes.ok_or_else(|| error("missing byte-range file size".into()))?;
+            let selected_end = end.min(size).max(start);
             let row = range_row(
                 selector_index, (start, end), bytes, selected_end, args.encoding,
                 path, revision.as_deref(),
             );
-            let delivered = row["exact_bytes"].as_u64().expect("row length") as usize;
+            let delivered = row["exact_bytes"].as_u64()
+                .ok_or_else(|| error("missing delivered range length".into()))? as usize;
             remaining -= delivered;
             // Hash one delivered original-byte body, not a union of live reads.
             if args.encoding.is_some() && requested.len() == 1 && start == 0
@@ -166,9 +168,10 @@ pub async fn read_ranges(
         output["encoding"] = json!(encoding);
     }
     let update = |output: &mut Value| {
-        update_range_coverage(output, &requested, file_bytes, revision.as_deref(), args.encoding);
+        update_range_coverage(output, &requested, file_bytes, revision.as_deref(), args.encoding)
+            .ok_or_else(|| error("invalid byte range coverage metadata".into()))
     };
-    update(&mut output);
+    update(&mut output)?;
     let fits = |output: &Value| {
         serde_json::to_vec(output).is_ok_and(|bytes| bytes.len() <= MAX_SERIALIZED_RANGE_BYTES)
             && args.delivery_fits.is_none_or(|fits| fits(output))
@@ -181,15 +184,20 @@ pub async fn read_ranges(
     // acquired data (no reread), keeping the exact remainder in the original
     // request order and unchanged revision. Each candidate includes metadata,
     // encoding/escaping, and the complete recovery selector list.
-    output.as_object_mut().expect("range output object").remove("readback_sha256");
-    let mut keep = output["results"].as_array().expect("range rows").len();
+    output.as_object_mut()
+        .ok_or_else(|| error("invalid byte-range output".into()))?
+        .remove("readback_sha256");
+    let mut keep = output["results"].as_array()
+        .ok_or_else(|| error("missing byte-range rows".into()))?.len();
     while keep > 1 {
         if cancellation_token.is_cancelled() {
             return Err(error("read_file cancelled".into()));
         }
         keep = keep.div_ceil(2).min(keep - 1);
-        output["results"].as_array_mut().expect("range rows").truncate(keep);
-        update(&mut output);
+        output["results"].as_array_mut()
+            .ok_or_else(|| error("missing byte-range rows".into()))?
+            .truncate(keep);
+        update(&mut output)?;
         if fits(&output) {
             return Ok(output);
         }
@@ -197,14 +205,16 @@ pub async fn read_ranges(
 
     if let Some(first) = output["results"].get(0) {
         let start = requested[0].0;
-        let selected_end = requested[0].1.min(file_bytes.expect("range acquired")).max(start);
+        let size = file_bytes.ok_or_else(|| error("missing byte-range file size".into()))?;
+        let selected_end = requested[0].1.min(size).max(start);
         let bytes = if let Some(body) = first["text"].as_str() {
             body.as_bytes().to_vec()
         } else if let Some(body) = first["data_hex"].as_str() {
-            hex::decode(body).expect("range hex round-trip")
+            hex::decode(body).map_err(|_| error("invalid hex range body".into()))?
         } else {
-            STANDARD.decode(first["data_base64"].as_str().expect("range base64 body"))
-                .expect("range base64 round-trip")
+            let body = first["data_base64"].as_str()
+                .ok_or_else(|| error("missing base64 range body".into()))?;
+            STANDARD.decode(body).map_err(|_| error("invalid base64 range body".into()))?
         };
         let mut len = bytes.len();
         while len > 1 {
@@ -216,7 +226,7 @@ pub async fn read_ranges(
                 0, requested[0], &bytes[..len], selected_end, args.encoding,
                 path, revision.as_deref(),
             );
-            update(&mut output);
+            update(&mut output)?;
             if fits(&output) {
                 return Ok(output);
             }
@@ -277,8 +287,8 @@ fn update_range_coverage(
     file_bytes: Option<u64>,
     revision: Option<&str>,
     encoding: Option<ByteEncoding>,
-) {
-    let results = output["results"].as_array().expect("range rows");
+) -> Option<()> {
+    let results = output["results"].as_array()?;
     let mut pending = results.iter().filter_map(|row| row.get("continuation").cloned())
         .collect::<Vec<_>>();
     pending.extend(requested[results.len()..].iter().map(|&(start, end)| {
@@ -287,8 +297,8 @@ fn update_range_coverage(
 
     let mut delivered = results.iter().map(|row| {
         let range = &row["canonical_range"];
-        (range["start"].as_u64().expect("range start"), range["end"].as_u64().expect("range end"))
-    }).collect::<Vec<_>>();
+        Some((range["start"].as_u64()?, range["end"].as_u64()?))
+    }).collect::<Option<Vec<_>>>()?;
     delivered.sort_unstable();
     let file_complete = delivered.first().is_some_and(|&(start, _)| start == 0)
         && file_bytes.is_some_and(|size| {
@@ -314,6 +324,7 @@ fn update_range_coverage(
         }
         output["range_recovery"] = json!({"tool":"read_file", "arguments":arguments});
     } else {
-        output.as_object_mut().expect("range output object").remove("range_recovery");
+        output.as_object_mut()?.remove("range_recovery");
     }
+    Some(())
 }

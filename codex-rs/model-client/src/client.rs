@@ -1661,7 +1661,7 @@ impl ModelAttemptState {
             Arc::clone(&DIAGNOSTICS)
                 .acquire_owned()
                 .await
-                .expect("model request diagnostics semaphore is never closed"),
+                .unwrap_or_else(|_| unreachable!("model request diagnostics semaphore is never closed")),
         )
     }
 
@@ -5245,8 +5245,7 @@ impl ModelClientSession {
                                 // Acquiring an established lower transport is not a DNS,
                                 // TCP, or TLS interval. The WebSocket upgrade still follows.
                                 timing.record_transport_phase(
-                                    &identity.sampling_request_id,
-                                    &identity.physical_attempt_id,
+                                    (&identity.sampling_request_id, &identity.physical_attempt_id),
                                     observation.phase,
                                     observation.completed_at.checked_duration_since(observation.started_at),
                                     None,
@@ -5260,10 +5259,8 @@ impl ModelClientSession {
                                 observation.phase,
                                 (observation.started_at, observation.completed_at),
                                 observation.wire_bytes,
-                                observation.provenance,
-                                observation.connection_id,
-                                observation.connection_scoped,
-                                observation.outcome,
+                                (observation.provenance, observation.outcome),
+                                (observation.connection_id, observation.connection_scoped),
                             );
                         }
                     }) as codex_http_client::TransportIntervalObserver
@@ -6149,7 +6146,7 @@ impl ModelClientSession {
     }
 
     pub fn effective_input_shared(&self) -> Option<Arc<[ResponseItem]>> {
-        self.effective_input.as_ref().map(|input| Arc::clone(input))
+        self.effective_input.as_deref().cloned()
     }
 
     /// The formatted provider history without synthetic policy or tool prefix
@@ -6994,8 +6991,7 @@ impl WebsocketTelemetry for ApiTelemetry {
                 // This is the Responses send wait, including the pump and sink,
                 // not an isolated wire upload or provider acknowledgement.
                 timing.record_transport_phase(
-                    &identity.sampling_request_id,
-                    &identity.physical_attempt_id,
+                    (&identity.sampling_request_id, &identity.physical_attempt_id),
                     "websocket_send_wait",
                     Some(duration),
                     None,
@@ -7081,12 +7077,11 @@ impl WebsocketTelemetry for ApiTelemetry {
         duration: Duration,
         raw_ingress_residence: Option<Duration>,
     ) {
-        if matches!(result, Ok(Some(Ok(Message::Text(text)))) if !text.is_empty())
-            || matches!(result, Ok(Some(Ok(Message::Binary(bytes)))) if !bytes.is_empty())
+        if let Some((_, clock)) = &self.websocket_response
+            && (matches!(result, Ok(Some(Ok(Message::Text(text)))) if !text.is_empty())
+                || matches!(result, Ok(Some(Ok(Message::Binary(bytes)))) if !bytes.is_empty()))
         {
-            if let Some((_, clock)) = &self.websocket_response {
-                clock.mark_websocket_first_message();
-            }
+            clock.mark_websocket_first_message();
         }
         if let Some((identity, _)) = &self.websocket_response
             && {
@@ -7094,7 +7089,7 @@ impl WebsocketTelemetry for ApiTelemetry {
                 // Keep first, termination and error polls. Successful routine
                 // polls are sampled; the exact kind metrics and provider
                 // timing receipts below still observe every event.
-                ordinal % 64 == 0
+                ordinal.is_multiple_of(64)
                     || !matches!(result, Ok(Some(Ok(message))) if !message.is_close())
             }
         {

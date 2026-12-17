@@ -375,7 +375,9 @@ fn spawn_remote_installed_plugin_bundle_sync(ready: ReadySync) {
                 _ = registration.wake.notified() => (),
                 _ = poll_fn(|cx| {
                     let mut state = registration.root.lock_state();
-                    let active = state.active.as_mut().expect("registered bundle sync");
+                    let Some(active) = state.active.as_mut() else {
+                        unreachable!("registered bundle sync");
+                    };
                     if active.listeners.background
                         || active.listeners.completions.iter_mut().any(|sender| sender.poll_closed(cx).is_pending())
                     {
@@ -457,7 +459,9 @@ fn finish_remote_installed_plugin_bundle_sync(
         if state.authority_epoch != registration.authority_epoch {
             return;
         }
-        let active = state.active.as_mut().expect("registered bundle sync");
+        let Some(active) = state.active.as_mut() else {
+            unreachable!("registered bundle sync");
+        };
         active.accepting = false;
         listeners = std::mem::take(&mut active.listeners);
         let changed = outcome.is_some_and(RemoteInstalledPluginBundleSyncOutcome::changed_local_cache);
@@ -590,7 +594,7 @@ impl RemoteInstalledPluginBundleSyncGuard {
             state
                 .active
                 .as_mut()
-                .expect("registered bundle sync")
+                .unwrap_or_else(|| unreachable!("registered bundle sync"))
                 .listeners
                 .on_installed_snapshot
                 .take()
@@ -994,7 +998,7 @@ impl RemotePluginCacheMutationGuard {
     ) -> Result<RemotePluginCachePublicationGuard<'_>, PluginStoreError> {
         self.root
             .lock_for_publication(self.sync_registration.as_deref(), None)
-            .map(|guard| guard.expect("unconditional publication after generation check"))
+            .map(|guard| guard.unwrap_or_else(|| unreachable!("unconditional publication after generation check")))
     }
 }
 

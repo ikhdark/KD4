@@ -39,7 +39,7 @@ use crate::NoopCodeModeSessionDelegate;
 mod connection;
 
 const CODE_MODE_HOST_PATH_ENV: &str = "CODEX_CODE_MODE_HOST_PATH";
-const LOST_CELL_WAIT_NOTICE: &str = "The Code Mode host process exited and was replaced. The requested cell belongs to the lost runtime, so a live-cell wait cannot establish its final outcome. It may have completed nested effects; do not replay the cell. Stored values are lost unless committed by completed persist cells; supported terminal-receipt recovery remains available. Rebuild required state before starting new work.";
+const LOST_CELL_WAIT_NOTICE: &str = "The Code Mode host process exited and was replaced. The requested cell belongs to the lost runtime, so a live-cell wait cannot establish its final outcome. It may have completed nested effects; do not replay the cell. Recover supported terminal receipts and reconcile uncertain effects. If durability was enabled, request `// @exec: {\"persist\":true}` in the first replacement cell before storing anything. Check notices and listKeys(); rebuild only missing state.";
 
 type ShutdownResultReceiver = watch::Receiver<Option<Result<(), String>>>;
 type PendingWait = Arc<tokio::sync::Mutex<Option<RetainedWait>>>;

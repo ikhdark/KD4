@@ -549,6 +549,8 @@ impl fmt::Debug for WorldState {
     }
 }
 
+type WorldStateFragments = Vec<(&'static str, Box<dyn ContextualUserFragment>)>;
+
 impl WorldState {
     /// Refresh one section while retaining the immutable owners of every other section.
     pub fn replacing_section<S: WorldStateSection>(&self, section: S) -> Self {
@@ -638,7 +640,7 @@ impl WorldState {
     pub fn render_full_with_snapshot(
         &self,
         retained_items: &[ResponseItem],
-    ) -> (Vec<(&'static str, Box<dyn ContextualUserFragment>)>, WorldStateSnapshot) {
+    ) -> (WorldStateFragments, WorldStateSnapshot) {
         let mut fragments = Vec::new();
         let snapshot = self.render_with(
             None,
@@ -720,32 +722,30 @@ impl WorldState {
                     .iter()
                     .all(|fragment| matches!(fragment.role(), "developer" | "user"))
                 && let Some((snapshot, fragment)) = section.budget_fallback()
+                && !snapshot.is_null()
+                && matches!(fragment.role(), "developer" | "user")
+                && let Some(text) = render_world_state_candidate(fragment.as_ref(), annotation.as_deref(), 1024)
             {
-                if !snapshot.is_null()
-                    && matches!(fragment.role(), "developer" | "user")
-                    && let Some(text) = render_world_state_candidate(fragment.as_ref(), annotation.as_deref(), 1024)
-                {
-                    // Only this bounded invalidation may overflow the optional allowance.
-                    // Never advance to the full catalog's snapshot on fallback delivery.
-                    let already_delivered = rejected_snapshot == Some(&snapshot)
-                        && accepted_rendering.as_ref().is_some_and(|old| {
-                            old["role"] == fragment.role() && old["text"] == text.as_str()
-                        });
-                    fallback_snapshot = Some(snapshot);
-                    delivery = if already_delivered {
-                        Vec::new()
-                    } else {
-                        vec![fragment]
-                    };
-                    rendered = if already_delivered {
-                        Vec::new()
-                    } else {
-                        vec![text]
-                    };
-                    required = true;
-                    candidate_budget = budget.clone();
-                    fits = rendered.iter().all(|text| candidate_budget.try_take(text));
-                }
+                // Only this bounded invalidation may overflow the optional allowance.
+                // Never advance to the full catalog's snapshot on fallback delivery.
+                let already_delivered = rejected_snapshot == Some(&snapshot)
+                    && accepted_rendering.as_ref().is_some_and(|old| {
+                        old["role"] == fragment.role() && old["text"] == text.as_str()
+                    });
+                fallback_snapshot = Some(snapshot);
+                delivery = if already_delivered {
+                    Vec::new()
+                } else {
+                    vec![fragment]
+                };
+                rendered = if already_delivered {
+                    Vec::new()
+                } else {
+                    vec![text]
+                };
+                required = true;
+                candidate_budget = budget.clone();
+                fits = rendered.iter().all(|text| candidate_budget.try_take(text));
             }
             let mut delivered_digest = None;
             let snapshot_advanced = if delivery
@@ -814,7 +814,7 @@ impl WorldState {
                 // resolve_previous validated the retained delivery receipt.
                 let accepted = previous_snapshot
                     .and_then(|snapshot| snapshot.sections.get(*id))
-                    .expect("snapshot reuse requires a known previous snapshot");
+                    .unwrap_or_else(|| unreachable!("snapshot reuse requires a known previous snapshot"));
                 sections.insert((*id).to_string(), Arc::clone(accepted));
                 continue;
             }

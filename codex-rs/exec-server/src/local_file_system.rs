@@ -2095,10 +2095,10 @@ fn read_pinned_walk_directory(
             let next = info.NextEntryOffset as usize;
             let end = if next == 0 { remaining.len() } else { next };
             let name_bytes = info.FileNameLength as usize;
-            if next % 8 != 0
+            if !next.is_multiple_of(8)
                 || end > remaining.len()
                 || name_bytes == 0
-                || name_bytes % 2 != 0
+                || !name_bytes.is_multiple_of(2)
                 || name_bytes > end.saturating_sub(NAME_OFFSET)
             {
                 return Err(invalid_record());

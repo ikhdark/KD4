@@ -48,7 +48,7 @@ pub fn content_aware_serialized_tokens(serialized: &[u8]) -> u64 {
 /// detail-aware image token contribution. Used by both whole-prompt and
 /// independently decoded, composable prompt fragments.
 pub fn strip_prompt_image_urls(value: &mut serde_json::Value) -> u64 {
-    strip_prompt_image_urls_with_checkpoint(value, &|| Ok(())).expect("the image checkpoint cannot fail")
+    strip_prompt_image_urls_with_checkpoint(value, &|| Ok(())).unwrap_or_else(|error| panic!("the image checkpoint cannot fail: {error:?}"))
 }
 
 fn strip_prompt_image_urls_with_checkpoint(
@@ -645,7 +645,7 @@ impl PromptProvenanceSidecar {
             let mut provenance = aligned
                 .find(|(index, _)| *index == item_index)
                 .map(|(_, provenance)| provenance.clone())
-                .expect("exact fragment position is aligned");
+                .unwrap_or_else(|| unreachable!("exact fragment position is aligned"));
             let mut exact_categories = Arc::clone(&provenance.categories);
             let categories = Arc::make_mut(&mut exact_categories);
             for &(_, part_index, category) in group {
@@ -1019,11 +1019,13 @@ fn checkpointed_hash_update(
     Ok(())
 }
 
+type ToolOrigins<'a> = HashMap<&'a str, Option<(&'a str, Option<&'a str>)>>;
+
 impl PromptContextBreakdown {
     fn tool_origins<'a>(
         items: &'a [impl Borrow<ResponseItem>],
         checkpoint: &impl Fn() -> serde_json::Result<()>,
-    ) -> serde_json::Result<HashMap<&'a str, Option<(&'a str, Option<&'a str>)>>> {
+    ) -> serde_json::Result<ToolOrigins<'a>> {
         let mut origins = HashMap::new();
         for item in items {
             checkpoint()?;
@@ -1092,7 +1094,7 @@ impl PromptContextBreakdown {
             let before = breakdown.contribution_counts();
             let embedded_base = embedded_base_index == Some(index);
             if !breakdown.record_tool_result(
-                index, item, &serialized_item, &origins, retained_tokens.as_ref(),
+                (index, item), &serialized_item, &origins, retained_tokens.as_ref(),
                 embedded_base, checkpoint,
             )? {
                 breakdown.record_response_item(
@@ -1176,7 +1178,7 @@ impl PromptContextBreakdown {
             let before = breakdown.contribution_counts();
             let embedded_base = embedded_base_index == Some(index);
             if !breakdown.record_tool_result(
-                index, item, serialized_item, &origins, retained_tokens.as_ref(),
+                (index, item), serialized_item, &origins, retained_tokens.as_ref(),
                 embedded_base, checkpoint,
             )? {
                 breakdown.record_response_item(
@@ -1195,10 +1197,9 @@ impl PromptContextBreakdown {
 
     fn record_tool_result(
         &mut self,
-        input_index: usize,
-        item: &ResponseItem,
+        (input_index, item): (usize, &ResponseItem),
         serialized: &[u8],
-        origins: &HashMap<&str, Option<(&str, Option<&str>)>>,
+        origins: &ToolOrigins<'_>,
         retained_tokens: Option<&RetainedToolResultTokenLookup<'_>>,
         embedded_base: bool,
         checkpoint: &impl Fn() -> serde_json::Result<()>,
@@ -1474,7 +1475,7 @@ impl PromptContextBreakdown {
             serialized_bytes.saturating_add(3) / 4,
             stable_source,
             &|| Ok(()),
-        ).expect("the overhead checkpoint cannot fail");
+        ).unwrap_or_else(|error| panic!("the overhead checkpoint cannot fail: {error:?}"));
     }
 
     /// Charges envelope bytes to a category without contributing to its

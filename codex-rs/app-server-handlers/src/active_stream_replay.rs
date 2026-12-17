@@ -19,6 +19,9 @@ pub(super) struct ActiveStreamReplay {
     bytes: usize,
     incomplete_items: HashSet<String>,
     untracked_incomplete: bool,
+    // Separate latest-only slots: a large diff must not evict live text.
+    plan: Option<Result<Box<ServerNotification>, ()>>,
+    diff: Option<Result<Box<ServerNotification>, ()>>,
 }
 
 struct Entry {
@@ -200,6 +203,22 @@ impl ActiveStreamReplay {
         self.bytes += bytes;
     }
 
+    pub(super) fn note_turn_snapshot(&mut self, notification: &ServerNotification) {
+        let (turn_id, slot) = match notification {
+            ServerNotification::TurnPlanUpdated(update) => (&update.turn_id, &mut self.plan),
+            ServerNotification::TurnDiffUpdated(update) => (&update.turn_id, &mut self.diff),
+            _ => return,
+        };
+        if self.turn_id.as_ref() == Some(turn_id) {
+            // Replace even on overflow: an earlier snapshot is now stale.
+            *slot = Some(if bounded_size(notification) <= MAX_PREFIX_BYTES {
+                Ok(Box::new(notification.clone()))
+            } else {
+                Err(())
+            });
+        }
+    }
+
     pub(super) fn snapshot(&self, active_turn_id: Option<&str>) -> Vec<ServerNotification> {
         if !self.is_active_turn(active_turn_id) {
             return Vec::new();
@@ -215,6 +234,19 @@ impl ActiveStreamReplay {
                 notification
             })
             .collect::<Vec<_>>();
+        let mut partial_snapshot = false;
+        for snapshot in [&self.plan, &self.diff].into_iter().flatten() {
+            match snapshot {
+                Ok(notification) => notifications.push(notification.as_ref().clone()),
+                Err(()) => partial_snapshot = true,
+            }
+        }
+        if partial_snapshot {
+            notifications.push(ServerNotification::ConfigWarning(codex_app_server_protocol_types::ConfigWarningNotification {
+                summary: "An active plan or diff exceeded the replay limit and was not restored.".into(),
+                details: self.turn_id.as_ref().map(|id| format!("turn_id: {id}")), path: None, range: None,
+            }));
+        }
         if self.untracked_incomplete || !self.incomplete_items.is_empty() {
             notifications.push(ServerNotification::ConfigWarning(codex_app_server_protocol_types::ConfigWarningNotification {
                 summary: "Active stream recovery is partial: the bounded prefix retention limit was exceeded. Wait for canonical item completion; do not treat the visible prefix as the complete result.".into(),

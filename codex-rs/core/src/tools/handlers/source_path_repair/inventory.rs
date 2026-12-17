@@ -950,10 +950,8 @@ pub(super) fn scan(
             continue;
         }
         let changes = analyze(
-            &path,
-            source,
-            &transitions,
-            &paths.uncertain,
+            (&path, source),
+            (&transitions, &paths.uncertain),
             patterns,
             overlay_text.is_some(),
             &mut relative_targets,
@@ -1090,7 +1088,8 @@ fn capture_refs(regex: &Regex, source: &str, base: Base, refs: &mut Vec<Referenc
         }
         if let Some(value) = captures.iter().skip(1).flatten().next() {
             if matches!(base, Base::Relative) {
-                let start = captures.get(0).expect("full capture").start();
+                let Some(full) = captures.get(0) else { return false };
+                let start = full.start();
                 let end = value.start();
                 if source[start..end].trim_start().starts_with("//") {
                     continue;
@@ -1110,28 +1109,28 @@ fn references(path: &str, source: &str, refs: &mut Vec<Reference>) -> bool {
         Regex::new(
             r"(?m)(?:\]\([ \t]*|^[ \t]*\[[^\]\r\n]+\]:[ \t]*)(?:<([^>\r\n]+)>|([^ \t\r\n)]+))",
         )
-        .expect("fixed Markdown link pattern")
+        .unwrap_or_else(|error| panic!("fixed Markdown link pattern: {error:?}"))
     });
     static INLINE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\x60([^\x60\r\n]+)\x60").expect("fixed inline locator pattern")
+        Regex::new(r"\x60([^\x60\r\n]+)\x60").unwrap_or_else(|error| panic!("fixed inline locator pattern: {error:?}"))
     });
     static INCLUDE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?m)^[^"'\r\n]*\binclude(?:_str|_bytes)?![ \t]*\([ \t]*"([^"\r\n]+)""#)
-            .expect("fixed native source include pattern")
+            .unwrap_or_else(|error| panic!("fixed native source include pattern: {error:?}"))
     });
     static PSSCRIPTROOT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)\bJoin-Path[ \t]+\$PSScriptRoot[ \t]+(?:'([^'\r\n]+)'|"([^"\r\n]+)")"#)
-            .expect("fixed PowerShell script-relative path pattern")
+            .unwrap_or_else(|error| panic!("fixed PowerShell script-relative path pattern: {error:?}"))
     });
     static CONFIG: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r#"(?im)^[ \t{"']*(?:path|file|script|entrypoint|working-directory|default[-_]?path)["']?[ \t]*[:=][ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)')"#,
-    ).expect("fixed structured path key pattern")
+    ).unwrap_or_else(|error| panic!("fixed structured path key pattern: {error:?}"))
     });
     static SHELL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r#"(?m)^[ \t]*(?:&[ \t]*|(?:call|source|\.)[ \t]+)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|((?:\.[/\\]|\.\.[/\\])[^ \t\r\n;|&]+))"#,
-    ).expect("fixed invocation pattern")
+    ).unwrap_or_else(|error| panic!("fixed invocation pattern: {error:?}"))
     });
 
     let lower = key(path);
@@ -1203,13 +1202,13 @@ fn replace_prefix(path: &str, offset: usize, new: &str) -> String {
 fn relative(base: &str, path: &str, case: &CaseKeys<'_>) -> String {
     let base_key = case.path(base);
     let path_key = case.path(path);
-    let base: Vec<_> = base.split('/').filter(|part| !part.is_empty()).collect();
+    let base_len = base.split('/').filter(|part| !part.is_empty()).count();
     let path: Vec<_> = path.split('/').collect();
     let common = base_key.split('/').filter(|part| !part.is_empty())
         .zip(path_key.split('/'))
         .take_while(|(a, b)| a == b)
         .count();
-    let parts: Vec<_> = std::iter::repeat_n("..", base.len() - common)
+    let parts: Vec<_> = std::iter::repeat_n("..", base_len - common)
         .chain(path[common..].iter().copied())
         .collect();
     if parts.is_empty() {
@@ -1297,10 +1296,8 @@ fn path_part(value: &str) -> Option<&str> {
 
 fn spelling(new: &str, old: &str) -> String {
     let mut value = new.to_owned();
-    if old.starts_with("./") || old.starts_with(".\\") {
-        if !value.starts_with('.') {
-            value.insert_str(0, "./");
-        }
+    if (old.starts_with("./") || old.starts_with(".\\")) && !value.starts_with('.') {
+        value.insert_str(0, "./");
     }
     if old.ends_with(['/', '\\']) && !value.ends_with('/') {
         value.push('/');
@@ -1580,10 +1577,8 @@ fn named_defaults(
 }
 
 fn analyze(
-    path: &str,
-    source: &str,
-    transitions: &[Transition],
-    uncertain_dirs: &BTreeSet<String>,
+    (path, source): (&str, &str),
+    (transitions, uncertain_dirs): (&[Transition], &BTreeSet<String>),
     patterns: &Patterns,
     projected: bool,
     relative_targets: &mut RelativeTargets<'_>,
@@ -2024,7 +2019,9 @@ fn directory_transitions(
         if !complete || destinations.len() != 1 {
             continue;
         }
-        let destination = destinations.into_iter().next().expect("one destination");
+        let Some(destination) = destinations.into_iter().next() else {
+            unreachable!("one destination");
+        };
         let old = case.path(&origin);
         let new = case.path(&destination);
         if !census.directories.contains(&old)

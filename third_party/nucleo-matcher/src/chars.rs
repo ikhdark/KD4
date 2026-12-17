@@ -114,29 +114,14 @@ impl Char for char {
     }
 
     #[inline(always)]
-    fn char_class_and_normalize(mut self, config: &Config) -> (Self, CharClass) {
+    fn char_class_and_normalize(self, config: &Config) -> (Self, CharClass) {
         if self.is_ascii() {
             let (c, class) = AsciiChar(self as u8).char_class_and_normalize(config);
             return (c.0 as char, class);
         }
-        let char_class = char_class_non_ascii(self);
-        #[cfg(feature = "unicode-casefold")]
-        let mut case_fold = char_class == CharClass::Upper;
-        #[cfg(feature = "unicode-normalization")]
-        if config.normalize {
-            self = normalize::normalize(self);
-            #[cfg(feature = "unicode-casefold")]
-            {
-                case_fold = true;
-            }
-        }
-        #[cfg(feature = "unicode-casefold")]
-        if case_fold && config.ignore_case {
-            self = CASE_FOLDING_SIMPLE
-                .binary_search_by_key(&self, |(upper, _)| *upper)
-                .map_or(self, |idx| CASE_FOLDING_SIMPLE[idx].1)
-        }
-        (self, char_class)
+        // Even lowercase characters (e.g. final sigma) can case-fold. Use the
+        // prefilter's transformation while scoring the original character class.
+        (self.normalize(config), char_class_non_ascii(self))
     }
 
     #[inline(always)]
@@ -146,13 +131,14 @@ impl Char for char {
         if self.is_ascii() {
             return AsciiChar(self as u8).normalize(config).0 as char;
         }
-        #[cfg(feature = "unicode-normalization")]
-        if config.normalize {
-            self = normalize::normalize(self);
-        }
         #[cfg(feature = "unicode-casefold")]
         if config.ignore_case {
-            self = to_lower_case(self)
+            self = to_lower_case(self);
+        }
+        #[cfg(feature = "unicode-normalization")]
+        if config.normalize {
+            let folded = cfg!(feature = "unicode-casefold") && config.ignore_case;
+            self = normalize_for_match(self, folded);
         }
         self
     }
@@ -160,6 +146,22 @@ impl Char for char {
 
 #[cfg(feature = "unicode-normalization")]
 pub use normalize::normalize;
+
+#[cfg(feature = "unicode-normalization")]
+pub(crate) fn normalize_for_match(c: char, ignore_case: bool) -> char {
+    if !ignore_case {
+        return normalize(c);
+    }
+    // Folding precedes normalization, as in the pattern. Keep the ASCII
+    // aliases for Ƅ, Ⱥ and Ⱦ whose folded forms lack a table entry.
+    match c {
+        'ƅ' => 'b',
+        'ⱥ' => 'a',
+        'ⱦ' => 't',
+        _ => normalize(c).to_ascii_lowercase(),
+    }
+}
+
 #[cfg(feature = "unicode-segmentation")]
 use unicode_segmentation::UnicodeSegmentation;
 

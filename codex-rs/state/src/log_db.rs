@@ -513,7 +513,8 @@ fn format_span_fields<R: RecordFields>(previous: String, fields: R) -> String {
     if tail.stopped {
         tail.bytes.extend(SPAN_FORMAT_STOP_MARKER.bytes());
     }
-    String::from_utf8(Vec::from(tail.bytes)).expect("span fields contain only valid UTF-8")
+    String::from_utf8(Vec::from(tail.bytes))
+        .unwrap_or_else(|_| unreachable!("span fields contain only valid UTF-8"))
 }
 
 // Retain the same newest suffix as before, without allocating the whole

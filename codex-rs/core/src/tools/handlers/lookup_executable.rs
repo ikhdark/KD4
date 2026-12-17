@@ -220,7 +220,9 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                     "cwd":environment.cwd().inferred_native_path_string(),"availability_only":true,"results":results}));
                 return deliver_exact_or_retain(output, &invocation).await;
             }
-            let name = args.name.expect("exclusive name validated above");
+            let Some(name) = args.name else {
+                unreachable!("exclusive name validated above");
+            };
             let params = LookupExecutableParams {
                 name: name.clone(),
                 all_matches: args.all_matches,

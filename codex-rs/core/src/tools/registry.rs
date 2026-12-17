@@ -2497,30 +2497,29 @@ impl ToolRegistry {
                     .turn
                     .queue_post_tool_contexts(&invocation.call_id, contexts)
                     .await;
-            } else if !contexts.is_empty() {
-                if let Err(error) = invocation
+            } else if !contexts.is_empty()
+                && let Err(error) = invocation
                     .session
                     .record_conversation_items_ordered(&invocation.step_context.turn, &contexts)
                     .await
-                {
-                    let message = format!(
-                        "Tool completed; post-tool context publication failed: {error}. Stop continuation. Its effects remain applied; do not repeat the tool. Durable context recovery is unavailable."
-                    );
-                    result
-                        .code_mode_feedback
-                        .push(FunctionCallOutputContentItem::InputText {
-                            text: message.clone(),
-                        });
-                    result.result = Box::new(PostToolUseFeedbackOutput {
-                        original: std::mem::replace(
-                            &mut result.result,
-                            Box::new(FunctionToolOutput::from_text(String::new(), None)),
-                        ),
-                        model_visible: FunctionToolOutput::from_text(message.clone(), Some(true)),
-                        context_error: Some(message),
-                        accounting_error: None,
+            {
+                let message = format!(
+                    "Tool completed; post-tool context publication failed: {error}. Stop continuation. Its effects remain applied; do not repeat the tool. Durable context recovery is unavailable."
+                );
+                result
+                    .code_mode_feedback
+                    .push(FunctionCallOutputContentItem::InputText {
+                        text: message.clone(),
                     });
-                }
+                result.result = Box::new(PostToolUseFeedbackOutput {
+                    original: std::mem::replace(
+                        &mut result.result,
+                        Box::new(FunctionToolOutput::from_text(String::new(), None)),
+                    ),
+                    model_visible: FunctionToolOutput::from_text(message.clone(), Some(true)),
+                    context_error: Some(message),
+                    accounting_error: None,
+                });
             }
             record_lifecycle_phase(&invocation, "additional_context", phase_started);
         }

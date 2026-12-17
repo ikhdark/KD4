@@ -177,8 +177,7 @@ impl Capture {
     fn freeze(
         &mut self,
         at_ns: u128,
-        thread: &str,
-        turn: &str,
+        (thread, turn): (&str, &str),
         outcome: &str,
         accepted: usize,
         ungated: bool,
@@ -500,8 +499,7 @@ impl TurnTimingState {
             && emitted == direct;
         let closed = state.measurements.app_server.freeze(
             at_ns,
-            thread,
-            turn,
+            (thread, turn),
             outcome,
             accepted,
             ungated,

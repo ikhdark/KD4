@@ -334,10 +334,9 @@ fn capture_blame(
             next = group.range.end + 1;
             if group.boundary
                 && let Some(oid) = &group.commit_oid
+                && !boundaries.get(oid).ok_or("missing raw boundary commit")?.is_empty()
             {
-                if !boundaries.get(oid).ok_or("missing raw boundary commit")?.is_empty() {
-                    group.attribution = BlameAttribution::UnavailableHistory;
-                }
+                group.attribution = BlameAttribution::UnavailableHistory;
             }
         }
         if next != result.range.end + 1 {

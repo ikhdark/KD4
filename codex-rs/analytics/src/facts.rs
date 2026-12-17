@@ -497,7 +497,7 @@ pub(crate) enum AnalyticsNotification {
         started_at: Option<i64>,
         completed_at: Option<i64>,
         duration_ms: Option<i64>,
-        timing: Option<TurnTiming>,
+        timing: Option<Box<TurnTiming>>,
         timing_completed_at_ms: Option<i64>,
     },
     ToolStarted {
@@ -518,7 +518,7 @@ pub(crate) enum AnalyticsNotification {
         turn_id: String,
         counts: crate::accepted_lines::AcceptedLineCounts,
     },
-    Protocol(ServerNotification),
+    Protocol(Box<ServerNotification>),
 }
 
 pub(crate) enum CustomAnalyticsFact {

@@ -340,7 +340,9 @@ impl DelegateRuntime {
 
     fn take_pause(&mut self) -> Option<(DelegateRequestId, bool)> {
         let ((_, id), paused) = self.pending_pauses.pop_first()?;
-        let call = self.calls.get_mut(&id).expect("paused call is live");
+        let Some(call) = self.calls.get_mut(&id) else {
+            unreachable!("paused call is live");
+        };
         call.pause_pending_at = None;
         call.pause_sent = paused;
         Some((id, paused))

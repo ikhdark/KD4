@@ -66,7 +66,7 @@ pub struct HistoricalReversalCheck {
     pub skipped_omitted: usize,
 }
 
-fn is_zero(value: &usize) -> bool {
+fn is_zero(value: &impl PartialEq<usize>) -> bool {
     *value == 0
 }
 

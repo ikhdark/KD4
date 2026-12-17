@@ -286,9 +286,7 @@ async fn run_remote_compact_task_inner_impl(
         turn_context,
         source_history,
         new_history,
-        reference_context_item,
-        world_state_baseline,
-        fragment_digests,
+        (reference_context_item, world_state_baseline, fragment_digests),
         CompactionOperation {
             request: serde_json::to_value(compaction_metadata).map_err(|error| {
                 CodexErr::Fatal(format!("failed to encode compaction operation: {error}"))

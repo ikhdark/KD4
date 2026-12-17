@@ -731,7 +731,9 @@ impl CatalogRequestProcessor {
                     // Preserve the original cwd spelling and one entry per input.
                     // Move the result for the first input; clone only for aliases.
                     let mut requested = requested.into_iter();
-                    let first = requested.next().expect("each discovery job has a cwd");
+                    let Some(first) = requested.next() else {
+                        unreachable!("each discovery job has a cwd");
+                    };
                     let mut entries = Vec::with_capacity(requested.len() + 1);
                     entries.extend(requested.map(|cwd| entry(cwd, outcome.clone())));
                     entries.push(entry(first, outcome));

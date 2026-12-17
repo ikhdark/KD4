@@ -255,8 +255,7 @@ async fn finish_stopped_session_start(
 ///
 pub(crate) fn run_turn<'a>(
     sess: Arc<Session>,
-    turn_context: Arc<TurnContext>,
-    turn_extension_data: Arc<codex_extension_api::ExtensionData>,
+    (turn_context, turn_extension_data): (Arc<TurnContext>, Arc<codex_extension_api::ExtensionData>),
     input: Vec<TurnInput>,
     continuing_client_session: Option<ModelClientSession>,
     final_response_client_session: &'a mut Option<ModelClientSession>,
@@ -1049,7 +1048,7 @@ pub(crate) fn run_turn<'a>(
                                     continue 'sampling_loop;
                                 }
                                 plan_blocker::Handoff::Stop(detail) => {
-                                    required_tool_terminal.message.push_str("\n");
+                                    required_tool_terminal.message.push('\n');
                                     required_tool_terminal.message.push_str(&detail);
                                     sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
                                         message: required_tool_terminal.message.clone(),
@@ -2527,7 +2526,7 @@ fn changed_tests_advisory(paths: &[String]) -> Option<String> {
     (!paths.is_empty()).then(|| {
         format!(
             "This turn modified or deleted existing test files; review any changed expectations or execution policy: {}.",
-            serde_json::to_string(paths).expect("path inventory is JSON serializable")
+            serde_json::to_string(paths).unwrap_or_else(|error| panic!("path inventory is JSON serializable: {error:?}"))
         )
     })
 }
@@ -2542,7 +2541,7 @@ fn incomplete_test_evidence_advisory(paths: &[(String, &'static str)]) -> Option
     }
     Some(format!(
         "Existing-test evidence could not be fully assessed; paths by analysis gap: {}. Do not treat this as proof that tests were unchanged or attribute uncertain edits to this turn.",
-        serde_json::to_string(&by_reason).expect("path inventory is JSON serializable")
+        serde_json::to_string(&by_reason).unwrap_or_else(|error| panic!("path inventory is JSON serializable: {error:?}"))
     ))
 }
 
@@ -2559,7 +2558,7 @@ fn uncertain_content_advisory(paths: &[String]) -> Option<String> {
     }).into_values().collect::<Vec<_>>();
     (!paths.is_empty()).then(|| format!(
         "File-content before/after attribution is uncertain: {}. Do not attribute uncertain edits to this turn or treat this as proof that these files were unchanged.",
-        serde_json::to_string(&paths).expect("path inventory is JSON serializable")
+        serde_json::to_string(&paths).unwrap_or_else(|error| panic!("path inventory is JSON serializable: {error:?}"))
     ))
 }
 

@@ -55,7 +55,7 @@ impl PluginSnapshot {
         while let Some(path) = pending.pop() {
             check_cancelled(cancelled)?;
             let pin = if path == snapshot.root.as_path() {
-                snapshot.root_pin.take().expect("unsealed snapshot root")
+                snapshot.root_pin.take().unwrap_or_else(|| unreachable!("unsealed snapshot root"))
             } else {
                 open_for_sealing(&path)?
             };

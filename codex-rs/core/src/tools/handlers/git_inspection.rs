@@ -256,7 +256,7 @@ impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
             if args.layer_view {
                 let operation = DiffInspection::inspect_path_layers(
                     cwd,
-                    args.paths.into_iter().next().expect("one validated path"),
+                    args.paths.into_iter().next().unwrap_or_else(|| unreachable!("one validated path")),
                     args.if_layer_sha256,
                 );
                 let layers = tokio::select! {

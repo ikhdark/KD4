@@ -13,7 +13,7 @@ pub fn image_generation_artifact_path(
 ) -> AbsolutePathBuf {
     let component = |value: &str| {
         let reserved = matches!(value, "con" | "nul" | "aux" | "prn")
-            || (value.as_bytes().len() == 4
+            || (value.len() == 4
                 && (value.starts_with("com") || value.starts_with("lpt"))
                 && value.as_bytes()[3].is_ascii_digit());
         if !value.is_empty() && value.len() <= 96 && !reserved

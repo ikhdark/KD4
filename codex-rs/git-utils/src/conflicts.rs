@@ -65,7 +65,7 @@ impl ConflictMarkerScan {
     }
 }
 
-fn is_zero(value: &usize) -> bool {
+fn is_zero(value: &impl PartialEq<usize>) -> bool {
     *value == 0
 }
 
@@ -294,7 +294,7 @@ fn marker_sizes(
     if fields.len() != entries.len() * 3 {
         return Err("Incomplete Git conflict-marker-size attributes".into());
     }
-    for (fields, entry) in fields.chunks_exact(3).zip(entries) {
+    for (fields, entry) in fields.as_chunks::<3>().0.iter().zip(entries) {
         if fields[0] != entry.path || fields[1] != "conflict-marker-size" {
             return Err("Mismatched Git conflict-marker-size attributes".into());
         }

@@ -685,8 +685,7 @@ pub(crate) fn list_configured_marketplaces_with_home(
     home_dir: Option<&Path>,
     include: impl Fn(&AbsolutePathBuf, &str) -> bool,
     mut observations: Option<&mut HashMap<AbsolutePathBuf, ConfiguredMarketplaceRootObservation>>,
-    mode: MarketplaceListingMode,
-    discovery_cache: &mut MarketplaceDiscoveryCache,
+    (mode, discovery_cache): (MarketplaceListingMode, &mut MarketplaceDiscoveryCache),
 ) -> MarketplaceListOutcome {
     let MarketplaceDiscoveryCache {
         snapshots,

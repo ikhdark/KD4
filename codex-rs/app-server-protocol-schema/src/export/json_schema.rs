@@ -371,17 +371,17 @@ fn constrain_timing_contract(name: &str, schema: &mut Value) {
         schemars::schema_for!(TurnTimingExclusive)
             .schema
             .object
-            .expect("exclusive timing buckets are an object")
+            .unwrap_or_else(|| unreachable!("exclusive timing buckets are an object"))
             .properties
             .keys()
-            .map(|name| name.strip_suffix("Ns").expect("exclusive bucket ends in Ns").to_owned())
+            .map(|name| name.strip_suffix("Ns").unwrap_or_else(|| unreachable!("exclusive bucket ends in Ns")).to_owned())
             .collect()
     });
     static PURPOSE_COUNT: LazyLock<usize> = LazyLock::new(|| {
         schemars::schema_for!(TurnTimingGenerationPurpose)
             .schema
             .enum_values
-            .expect("timing generation purposes have a finite wire enum")
+            .unwrap_or_else(|| unreachable!("timing generation purposes have a finite wire enum"))
             .len()
     });
 
@@ -984,8 +984,8 @@ pub(super) fn constrain_fixed_width_integers(schema: &mut Value) {
             _ => None,
         };
         if let Some((min, max)) = bounds {
-            enforce_integer_bound(object, "minimum", Value::from(min), |order| order.is_gt());
-            enforce_integer_bound(object, "maximum", Value::from(max), |order| order.is_lt());
+            enforce_integer_bound(object, "minimum", Value::from(min), std::cmp::Ordering::is_gt);
+            enforce_integer_bound(object, "maximum", Value::from(max), std::cmp::Ordering::is_lt);
         }
     }
     for_each_schema_child_mut(schema, true, &mut constrain_fixed_width_integers);

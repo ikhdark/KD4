@@ -125,7 +125,7 @@ impl ToolExecutor<ToolInvocation> for CanonicalPathsHandler {
                         continue;
                     }
                 };
-                let (canonical_path, status, message) = match observed.next().expect("validated batch count") {
+                let (canonical_path, status, message) = match observed.next().unwrap_or_else(|| unreachable!("validated batch count")) {
                     R::Resolved { path } => (Some(path.inferred_native_path_string()), "resolved", None),
                     R::Missing => (None, "not_found", Some("path not found".to_string())),
                     R::Inaccessible { error } => (None, "access_denied", Some(error)),

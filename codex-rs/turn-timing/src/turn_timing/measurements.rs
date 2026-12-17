@@ -233,7 +233,7 @@ impl Capture {
                 .skip(1)
                 .rev()
                 .min_by_key(|(_, row)| (row.priority, row.bucket_tail))
-                .expect("a full quota inventory has an interior row");
+                .unwrap_or_else(|| unreachable!("a full quota inventory has an interior row"));
             if row.priority == QuotaReadingPriority::PercentageTransition {
                 self.dropped_quota_transitions = self.dropped_quota_transitions.saturating_add(1);
             }
@@ -551,12 +551,11 @@ impl Capture {
                     if let Some(event) = label["event_id"].as_str()
                         .and_then(|id| event_indices.get(id).copied().flatten())
                         .and_then(|index| events.get_mut(index))
+                        && let (Some(target), Some(source)) = (event.as_object_mut(), label.as_object())
                     {
-                        if let (Some(target), Some(source)) = (event.as_object_mut(), label.as_object()) {
-                            for key in ["outcome","progress_evidence_ref","necessity","unnecessary","necessity_evidence_ref",
-                                        "operation_id","duplicate_of"] {
-                                if let Some(value) = source.get(key) { target.insert(key.to_owned(), value.clone()); }
-                            }
+                        for key in ["outcome","progress_evidence_ref","necessity","unnecessary","necessity_evidence_ref",
+                                    "operation_id","duplicate_of"] {
+                            if let Some(value) = source.get(key) { target.insert(key.to_owned(), value.clone()); }
                         }
                     }
                 }
@@ -1131,11 +1130,11 @@ impl TurnTimingState {
                         }
                     }
                 }
-                if let Some(repeat) = row.get("repeatOf") {
-                    if !repeat.as_str().is_some_and(|prior| prior != id && known.contains(prior))
-                        || !row["workIdentity"].is_string() || !row["inputIdentity"].is_string() {
-                        return Err("repeatOf requires a distinct retained native node and work/input identities".into());
-                    }
+                if let Some(repeat) = row.get("repeatOf")
+                    && (!repeat.as_str().is_some_and(|prior| prior != id && known.contains(prior))
+                        || !row["workIdentity"].is_string() || !row["inputIdentity"].is_string())
+                {
+                    return Err("repeatOf requires a distinct retained native node and work/input identities".into());
                 }
                 if let Some(necessity) = row.get("necessity") {
                     if !matches!(necessity.as_str(), Some("required" | "unnecessary" | "unknown")) {
@@ -1195,10 +1194,10 @@ impl TurnTimingState {
                         }.into());
                     }
                 }
-                if let Some(unnecessary) = row.get("unnecessary") {
-                    if !unnecessary.is_boolean() || !text(row.get("necessityEvidenceRef")) {
-                        return Err("necessity labels require a boolean and necessityEvidenceRef".into());
-                    }
+                if let Some(unnecessary) = row.get("unnecessary")
+                    && (!unnecessary.is_boolean() || !text(row.get("necessityEvidenceRef")))
+                {
+                    return Err("necessity labels require a boolean and necessityEvidenceRef".into());
                 }
                 if let Some(attribution) = row.get("modelTimeAttribution") {
                     let fields = attribution.as_object().ok_or("modelTimeAttribution must be an object")?;

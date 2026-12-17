@@ -302,6 +302,12 @@ impl TurnExecutionControl {
                         && !state.process_monitor_ordinals.contains(&outcome.ordinal)
                 }
         });
+        // A local JS cell can inspect many retained windows without a nested
+        // call. It breaks a run of consecutive single calls, but its work
+        // cannot be classified as progress (or a stall) from counts alone.
+        if calls == 0 && state.direct_code_mode_exec_count != 0 {
+            self.serial_single_action_streak = 0;
+        }
         let observation_only = !state.saw_mutation && !state.saw_coordination;
         drop(state);
         let progressed = !progress.is_empty()

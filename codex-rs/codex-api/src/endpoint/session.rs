@@ -75,7 +75,7 @@ where
     let permit = jobs
         .acquire()
         .await
-        .expect("endpoint JSON semaphore is never closed");
+        .map_err(|_| ApiError::Stream("endpoint JSON semaphore closed".into()))?;
     let work = prepare();
     let mut job = JsonJob(tokio::task::spawn_blocking(move || {
         let _permit = permit;

@@ -426,7 +426,7 @@ impl ProcessStore {
             max_output_tokens: response.max_output_tokens,
             quiet_on_success: response.quiet_on_success,
             process_id: response.process_id,
-            session_capabilities: response.session_capabilities.clone(),
+            session_capabilities: response.session_capabilities,
             exit_code: response.exit_code,
             process_exited: response.process_exited,
             search_no_match: response.search_no_match,

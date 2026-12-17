@@ -140,8 +140,7 @@ pub(crate) async fn run_codex_thread_interactive(
         forward_events(
             codex_for_events,
             tx_sub,
-            parent_session_clone,
-            parent_ctx_clone,
+            (parent_session_clone, parent_ctx_clone),
             cancel_token_events,
             cancel_token,
             completed,
@@ -346,8 +345,7 @@ const MAX_DELEGATE_INTERACTIONS: usize = 4;
 async fn forward_events(
     codex: Arc<Codex>,
     tx_sub: Sender<Event>,
-    parent_session: Arc<Session>,
-    parent_ctx: Arc<TurnContext>,
+    (parent_session, parent_ctx): (Arc<Session>, Arc<TurnContext>),
     cancel_token: CancellationToken,
     parent_cancel: CancellationToken,
     completed: CancellationToken,
@@ -532,18 +530,15 @@ async fn forward_event_or_shutdown(
     completed: &CancellationToken,
     event: Event,
 ) -> EventForward {
-    let send = codex_mcp::event_queue::send_event(tx_sub, event.clone());
-    tokio::pin!(send);
     tokio::select! {
         biased;
         _ = parent_cancel.cancelled() => {}
-        result = &mut send => {
+        result = codex_mcp::event_queue::send_event(tx_sub, event.clone()) => {
             if result.is_ok() {
                 return EventForward::Sent;
             }
         }
         _ = completed.cancelled() => {
-            drop(send);
             drain_completed_events(codex, tx_sub, parent_cancel, Some(event)).await;
             return EventForward::ProducerDrained;
         }

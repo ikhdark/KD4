@@ -345,61 +345,52 @@ impl CommandExecutionLedger {
         epoch
     }
 
-    pub(crate) fn current_workspace_identity_hash<'a>(
-        &'a self,
-        cwd: &'a Path,
-    ) -> impl std::future::Future<Output = Option<String>> + Send + 'a {
-        async move {
-            let command_root = if self.workspace_cwd != cwd {
+    pub(crate) async fn current_workspace_identity_hash(&self, cwd: &Path) -> Option<String> {
+        let command_root = if self.workspace_cwd != cwd {
+            {
+                let state = self.state.lock().await;
+                let (epoch, _) = state.repository.observed_workspace_identity_hash.as_ref()?;
+                if *epoch != state.repository.epoch
+                    || state.repository.observed_workspace_identity.is_none()
                 {
-                    let state = self.state.lock().await;
-                    let (epoch, _) = state.repository.observed_workspace_identity_hash.as_ref()?;
-                    if *epoch != state.repository.epoch
-                        || state.repository.observed_workspace_identity.is_none()
-                    {
-                        return None;
-                    }
-                }
-                let cwd = cwd.to_path_buf();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        codex_git_utils::get_git_repo_root(&cwd)
-                            .and_then(|root| dunce::canonicalize(root).ok())
-                    })
-                    .await
-                    .ok()??,
-                )
-            } else {
-                None
-            };
-            let state = self.state.lock().await;
-            if let Some(root) = command_root {
-                let (_, identity) = state.repository.observed_workspace_identity.as_ref()?;
-                if identity.repository_root.as_deref() != root.to_str() {
                     return None;
                 }
             }
-            let (epoch, identity_hash) = state.repository.observed_workspace_identity_hash.as_ref()?;
-            if *epoch != state.repository.epoch {
+            let cwd = cwd.to_path_buf();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    codex_git_utils::get_git_repo_root(&cwd)
+                        .and_then(|root| dunce::canonicalize(root).ok())
+                })
+                .await
+                .ok()??,
+            )
+        } else {
+            None
+        };
+        let state = self.state.lock().await;
+        if let Some(root) = command_root {
+            let (_, identity) = state.repository.observed_workspace_identity.as_ref()?;
+            if identity.repository_root.as_deref() != root.to_str() {
                 return None;
             }
-            Some(identity_hash.clone())
         }
+        let (epoch, identity_hash) = state.repository.observed_workspace_identity_hash.as_ref()?;
+        if *epoch != state.repository.epoch {
+            return None;
+        }
+        Some(identity_hash.clone())
     }
 
     /// Enrich the existing identity even when an exit-only watcher got there
     /// first. A later failure must never be overwritten by a weaker success.
     pub(crate) async fn record_terminal_facts(
         &self,
-        process_id: u32,
-        parent: &str,
-        incarnation: uuid::Uuid,
-        exit_code: Option<i32>,
-        failure_cause: Option<&str>,
+        (process_id, parent, incarnation): (u32, &str, uuid::Uuid),
+        (exit_code, failure_cause): (Option<i32>, Option<&str>),
         sandbox_denied: bool,
         search_no_match: bool,
-        process_exited: bool,
-        output_drained: bool,
+        (process_exited, output_drained): (bool, bool),
         exact_streams: Option<[String; 2]>,
     ) {
         let mut facts = CommandTerminalFacts {

@@ -906,21 +906,19 @@ impl ExecCommandHandler {
                             .update_running_artifact(process_id, capabilities.incarnation, finalized_artifact)
                             .await;
                     }
-                } else if let Some(exit_code) = response.exit_code {
-                    if let Some((execution_id, parent_tool_execution_id)) =
-                        tracked_execution.as_ref()
-                    {
-                        session
-                            .services
-                            .command_execution
-                            .finish_running_process_with_execution_id(
-                                process_id,
-                                *execution_id,
-                                parent_tool_execution_id,
-                                Some(exit_code),
-                            )
-                            .await;
-                    }
+                } else if let Some(exit_code) = response.exit_code
+                    && let Some((execution_id, parent_tool_execution_id)) = tracked_execution.as_ref()
+                {
+                    session
+                        .services
+                        .command_execution
+                        .finish_running_process_with_execution_id(
+                            process_id,
+                            *execution_id,
+                            parent_tool_execution_id,
+                            Some(exit_code),
+                        )
+                        .await;
                 }
                 attach_powershell_failure_advisory(&mut response, shell_wrapper_is_owned, is_powershell_script);
                 attach_missing_rg_path_advisory(&mut response, native_cwd.as_path(), &turn)
@@ -942,7 +940,7 @@ impl ExecCommandHandler {
                     && let crate::validation_task::ExecValidationOwner::Direct(targets) = validation_owner
                 {
                     crate::validation_task::retain_exec_compilation(
-                        &session, &turn, &call_id, &mut response, &turn_environment, targets,
+                        &session, &turn, &call_id, &mut response, turn_environment, targets,
                     ).await;
                 }
                 if let Some(probe) = layout_probe {

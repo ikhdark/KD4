@@ -1266,7 +1266,7 @@ pub async fn persist_tool_history_mutations_with_writer(
                 .as_ref()
                 .is_some_and(|stamp| stamp.len == append_offset.saturating_add(persisted_bytes))
         {
-            sequences.insert(writer_id, records.last().expect("nonempty batch").sequence);
+            sequences.insert(writer_id, records.last().unwrap_or_else(|| unreachable!("nonempty batch")).sequence);
             writer.validated_sources = Some(ValidatedJournalSources {
                 ledger,
                 journal: appended_stamp,
@@ -1553,7 +1553,7 @@ async fn validate_operation_archive_extent(
     state: &ToolHistoryState,
 ) -> Result<(), String> {
     let mut required = 0_u64;
-    for record in state.operation_attempts.values().flat_map(|history| history.iter())
+    for record in state.operation_attempts.values().flat_map(crate::operation_history::OperationAttempts::iter)
         .filter_map(|attempt| attempt.archived_original())
     {
         required = required.max(record.end().ok_or("operation archive range overflow")?);
@@ -1587,7 +1587,7 @@ pub(super) async fn copy_operation_attempt_archive(
     let target_id = target_thread_id.to_owned();
     tokio::task::spawn_blocking(move || {
         let refs: Vec<_> = state.operation_attempts.values()
-            .flat_map(|history| history.iter())
+            .flat_map(crate::operation_history::OperationAttempts::iter)
             .filter_map(|attempt| attempt.archived_original())
             .collect();
         if !refs.is_empty() {

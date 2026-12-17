@@ -60,8 +60,6 @@ pub enum ToolDecisionSource {
     User,
 }
 
-/// Coarsens the authentication domain into the dimensions used by telemetry.
-
 /// Start a metrics timer using the globally installed metrics client.
 pub fn start_global_timer(name: &str, tags: &[(&str, &str)]) -> MetricsResult<Timer> {
     let Some(metrics) = crate::metrics::global() else {

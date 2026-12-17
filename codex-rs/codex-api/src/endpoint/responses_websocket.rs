@@ -343,12 +343,12 @@ impl PendingWsSend {
                 }
                 self.pieces = None;
             }
-            if self.message.is_some() {
+            if let Some(message) = self.message.take() {
                 self.receipt.dispatch_started = true;
                 last_write_id.fetch_add(1, Ordering::AcqRel);
                 socket
                     .as_mut()
-                    .start_send(self.message.take().expect("unsent request"))
+                    .start_send(message)
                     .map_err(WsSendError::Socket)?;
             }
             socket.as_mut().poll_flush(cx).map_err(WsSendError::Socket)
@@ -499,10 +499,9 @@ impl WsStream {
                         if let Some(ping) = pending_ping.as_mut()
                             && ping.message.is_some()
                             && let Poll::Ready(ready) = socket.as_mut().poll_ready(cx)
+                            && let Some(message) = ping.message.take()
                         {
-                            let result = ready.and_then(|()| {
-                                socket.as_mut().start_send(ping.message.take().expect("unsent Ping"))
-                            });
+                            let result = ready.and_then(|()| socket.as_mut().start_send(message));
                             if result.is_err() {
                                 if let Some(probe) = &active_probe {
                                     probe.ping_finished(ping.id, false);
@@ -538,7 +537,9 @@ impl WsStream {
                     }) => {
                         let message = match event {
                             WsPumpEvent::Write(result) => {
-                                let write = pending_write.take().expect("active request write");
+                                let Some(write) = pending_write.take() else {
+                                    unreachable!("write event requires an active request write");
+                                };
                                 if result.is_ok() {
                                     // This flush included any automatically queued Pong.
                                     pong_deadline = None;
@@ -755,12 +756,9 @@ impl WsStream {
                     biased;
                     failure = rx_failure => {
                         self.rx_failure = None;
-                        match failure {
-                            Ok(error) => {
-                                self.pending_failure = Some(error);
-                                continue;
-                            }
-                            Err(_) => {}
+                        if let Ok(error) = failure {
+                            self.pending_failure = Some(error);
+                            continue;
                         }
                     }
                     message = self.rx_message.recv() => return message.map(Ok),
@@ -1106,7 +1104,9 @@ impl ResponsesWebsocketConnection {
                         retired: &retired,
                         armed: true,
                     };
-                    let ws_stream = lease.stream.as_mut().expect("admitted websocket stream");
+                    let Some(ws_stream) = lease.stream.as_mut() else {
+                        unreachable!("admitted websocket stream");
+                    };
                     let result = 'response: {
                         let send_result = tokio::select! {
                             biased;
@@ -1576,7 +1576,7 @@ async fn connect_websocket(
                 WsError::Io(error)
                     if error
                         .get_ref()
-                        .is_some_and(|source| source.is::<rustls::Error>()) =>
+                        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<rustls::Error>) =>
                 {
                     ResponsesWebsocketProbeFailureStage::Tls
                 }

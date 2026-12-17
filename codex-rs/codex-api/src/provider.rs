@@ -50,7 +50,8 @@ pub struct Provider {
 impl Provider {
     pub fn chatgpt_codex(headers: HeaderMap) -> Self {
         Self {
-            base_url: Url::parse(CHATGPT_CODEX_BASE_URL).expect("valid fixed Codex URL"),
+            base_url: Url::parse(CHATGPT_CODEX_BASE_URL)
+                .unwrap_or_else(|error| panic!("invalid fixed Codex URL: {error}")),
             headers,
             retry: RetryConfig {
                 max_retries: REQUEST_MAX_RETRIES,

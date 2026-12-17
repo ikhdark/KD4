@@ -3780,7 +3780,7 @@ impl LocalAgentTaskStore {
                 // One canonical acquisition is retained under one immutable
                 // requirement. If several aliases match, the caller can read
                 // any of the exact required spellings to select that obligation.
-                let path = canonical_binding.or_else(|| if ambiguous { None } else { alternate })?;
+                let path = canonical_binding.or(if ambiguous { None } else { alternate })?;
                 Some((canonical, path.to_owned()))
             }).await.map_err(|error| StoreError::CorruptData(error.to_string()))?;
             Ok(binding.map(|(canonical_path, path)| crate::SourceInspectionStart {
@@ -5032,6 +5032,8 @@ struct DependencyGraphCache {
     acyclic_subtrees: HashSet<AssignmentId>,
 }
 
+type DependencyReceipt = (Attempt, Option<(AgentReceipt, String)>);
+
 /// Rows of ONE validation operation that only reads inside a single
 /// transaction: each row of that snapshot is loaded at most once. The operation
 /// creates it and drops it; it is never carried into a retry, a later
@@ -5040,7 +5042,7 @@ struct DependencyGraphCache {
 struct DependencyObservation {
     assignments: HashMap<AssignmentId, Arc<Assignment>>,
     bound_repositories: HashMap<AssignmentId, Option<String>>,
-    receipts: HashMap<AssignmentId, Arc<(Attempt, Option<(AgentReceipt, String)>)>>,
+    receipts: HashMap<AssignmentId, Arc<DependencyReceipt>>,
     gates: HashMap<AssignmentId, Arc<DependencyGates>>,
     sources: source_inspection::SourceObservation,
 }
@@ -5396,7 +5398,7 @@ async fn validate_direct_dependencies_tx(
             });
             continue;
         }
-        if !receipt.completes_current_contract(&dependency_assignment, &dependency_attempt) {
+        if !receipt.completes_current_contract(&dependency_assignment, dependency_attempt) {
             blockers.push(DependencyBlocker {
                 assignment_id: *dependency,
                 state: DependencyState::Blocked,
@@ -5580,7 +5582,10 @@ fn validate_completion_manifest_delta(
     let new = after.entries.iter().map(|entry|
         (entry.path.as_str(), entry.content_hash.as_deref())).collect::<BTreeMap<_, _>>();
     let mut changed = Vec::new();
-    for path in old.keys().chain(new.keys()).copied().collect::<BTreeSet<_>>() {
+    // Diff each path once, in canonical order, including creations and deletions.
+    let mut paths = old.keys().copied().collect::<BTreeSet<_>>();
+    paths.extend(new.keys().copied());
+    for path in paths {
         let left = old.get(path).copied().flatten();
         let right = new.get(path).copied().flatten();
         if left == right { continue; }

@@ -239,7 +239,7 @@ impl ProxyCallbackRegistration {
         // can deliver a final notification after close has returned.
         let id = NEXT_PROXY_CONTEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("WinHTTP proxy callback tokens exhausted");
+            .unwrap_or_else(|_| panic!("WinHTTP proxy callback tokens exhausted"));
         completions.insert(id, sender);
         (Self(id), receiver)
     }

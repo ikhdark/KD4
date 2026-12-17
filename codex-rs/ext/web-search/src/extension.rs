@@ -95,8 +95,7 @@ impl WebSearchThreadState {
 
     fn snapshot(thread_store: &ExtensionData) -> Option<Arc<WebSearchExtensionConfig>> {
         let state = thread_store.get::<Self>()?;
-        let config = state.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        config
+        state.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 

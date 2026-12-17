@@ -1524,7 +1524,7 @@ pub fn format_allow_prefixes(prefixes: Vec<Vec<String>>) -> Option<String> {
         }
         output.extend_from_slice(TRUNCATED_MARKER.as_bytes());
     }
-    Some(String::from_utf8(output).expect("JSON strings are UTF-8"))
+    String::from_utf8(output).ok()
 }
 
 fn render_allow_prefixes(
@@ -2050,7 +2050,9 @@ impl ResponseInputItem {
                         local_image(&path, image_index, detail)
                     }
                     UserInput::LocalPath { content, .. } => {
-                        let (demand, budget) = paths.next().expect("one demand per local path");
+                        let Some((demand, budget)) = paths.next() else {
+                            unreachable!("one demand per local path");
+                        };
                         let text = match budget {
                             Some(budget) => demand.render(&content, budget),
                             None if path_group_omission_emitted => return Vec::new(),
@@ -2535,7 +2537,7 @@ fn convert_mcp_content_item(
             let text = match content.as_object() {
                 Some(object) if object.contains_key("_meta") => {
                     serde_json::to_string(&McpPublicContent(object))
-                        .expect("JSON value can be serialized")
+                        .unwrap_or_else(|error| panic!("JSON value can be serialized: {error:?}"))
                 }
                 _ => content.to_string(),
             };

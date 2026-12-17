@@ -335,8 +335,7 @@ fn append_activation_description_paragraph(
         };
         if punctuation == "."
             && ["e.g.", "i.e."].iter().any(|abbreviation| {
-                description[start..punctuation_end]
-                    .as_bytes()
+                description.as_bytes()[start..punctuation_end]
                     .get((punctuation_end - start).saturating_sub(abbreviation.len())..)
                     .is_some_and(|suffix| suffix.eq_ignore_ascii_case(abbreviation.as_bytes()))
             })

@@ -1,6 +1,6 @@
 use super::ContextualUserFragment;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct ModelSwitchInstructions;
 
 impl ModelSwitchInstructions {

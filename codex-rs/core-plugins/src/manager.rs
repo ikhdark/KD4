@@ -497,7 +497,7 @@ pub struct PluginsManager {
     // Keep the cache auth-independent so auth changes only need to resolve capabilities again.
     loaded_plugins_cache: RwLock<LoadedPluginsCache>,
     loaded_plugins_load_semaphore: Semaphore,
-    plugin_loads_by_key: std::sync::Mutex<Vec<(PluginLoadCacheKey, Weak<tokio::sync::Mutex<()>>)>>,
+    plugin_loads_by_key: std::sync::Mutex<Vec<(PluginLoadCacheKey, Weak<tokio::sync::Semaphore>)>>,
     tool_suggest_metadata_cache: ToolSuggestMetadataCache,
     remote_installed_plugins_cache: RwLock<Option<Arc<[RemoteInstalledPlugin]>>>,
     remote_installed_plugins_cache_generation: AtomicU64,
@@ -775,7 +775,9 @@ impl PluginsManager {
         drop(_read_leases);
 
         let load = self.plugin_load_for_key(&cache_key);
-        let _key_permit = load.lock().await;
+        let Ok(_key_permit) = load.acquire().await else {
+            return PluginLoadOutcome::default();
+        };
         let Ok(_load_permit) = self.loaded_plugins_load_semaphore.acquire().await else {
             warn!("plugin load semaphore closed");
             return PluginLoadOutcome::default();
@@ -810,8 +812,7 @@ impl PluginsManager {
             cache_generation,
             cache_key,
             plugins,
-            resolved_auth_mode,
-            outcome.clone(),
+            (resolved_auth_mode, outcome.clone()),
             plugin_skill_snapshots,
             loaded.retryable_failure,
         );
@@ -993,7 +994,9 @@ impl PluginsManager {
         }
         drop(_read_leases);
         let load = self.plugin_load_for_key(&key);
-        let _key_permit = load.lock().await;
+        let Ok(_key_permit) = load.acquire().await else {
+            return (Vec::new(), None);
+        };
         let Ok(_permit) = self.loaded_plugins_load_semaphore.acquire().await else {
             warn!("plugin load semaphore closed");
             return (Vec::new(), None);
@@ -1138,7 +1141,7 @@ impl PluginsManager {
         Some(cached.resolved_outcome.clone())
     }
 
-    fn plugin_load_for_key(&self, key: &PluginLoadCacheKey) -> Arc<tokio::sync::Mutex<()>> {
+    fn plugin_load_for_key(&self, key: &PluginLoadCacheKey) -> Arc<tokio::sync::Semaphore> {
         let mut loads = self.plugin_loads_by_key.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loads.retain(|(_, load)| load.strong_count() != 0);
@@ -1147,7 +1150,7 @@ impl PluginsManager {
         }) {
             return load;
         }
-        let load = Arc::new(tokio::sync::Mutex::new(()));
+        let load = Arc::new(tokio::sync::Semaphore::new(1));
         loads.push((key.clone(), Arc::downgrade(&load)));
         load
     }
@@ -1164,8 +1167,7 @@ impl PluginsManager {
         generation: u64,
         key: PluginLoadCacheKey,
         plugins: Vec<LoadedPlugin>,
-        resolved_auth_mode: Option<AuthMode>,
-        resolved_outcome: PluginLoadOutcome,
+        (resolved_auth_mode, resolved_outcome): (Option<AuthMode>, PluginLoadOutcome),
         plugin_skill_snapshots: PluginSkillSnapshots,
         retryable_failure: bool,
     ) {
@@ -1218,7 +1220,7 @@ impl PluginsManager {
                 })
             })
             .await
-            .expect("remote installed plugin projection task failed");
+            .unwrap_or_else(|error| panic!("remote installed plugin projection task failed: {error:?}"));
 
             // A refresh or clear may win while we inspect the bundle directories.
             // Discard a replaced snapshot without changing the cache's generation or tickets.
@@ -2847,8 +2849,7 @@ impl PluginsManager {
             include_openai_curated,
         );
         let mut outcome = Self::list_marketplaces_with_context(
-            &self.store,
-            self.codex_home.as_path(),
+            (&self.store, self.codex_home.as_path()),
             self.restriction_product,
             config,
             additional_roots,
@@ -2881,8 +2882,7 @@ impl PluginsManager {
         for scope in scopes {
             let mut scope_sources = HashMap::new();
             let outcome = Self::list_marketplaces_with_context(
-                &self.store,
-                self.codex_home.as_path(),
+                (&self.store, self.codex_home.as_path()),
                 self.restriction_product,
                 &scope.config,
                 &scope.roots,
@@ -2977,8 +2977,7 @@ impl PluginsManager {
                     include_openai_curated,
                 );
                 let mut outcome = Self::list_marketplaces_with_context(
-                    &store,
-                    codex_home.as_path(),
+                    (&store, codex_home.as_path()),
                     restriction_product,
                     &config,
                     &[],
@@ -3004,8 +3003,7 @@ impl PluginsManager {
     }
 
     fn list_marketplaces_with_context(
-        store: &PluginStore,
-        codex_home: &Path,
+        (store, codex_home): (&PluginStore, &Path),
         restriction_product: Option<Product>,
         config: &PluginsConfigInput,
         additional_roots: &[AbsolutePathBuf],
@@ -4103,7 +4101,7 @@ impl PluginsManager {
                 }
             };
 
-            match crate::remote::fetch_and_cache_global_remote_plugin_catalog(
+            match crate::remote::refresh_global_remote_plugin_catalog(
                 self.codex_home.as_path(),
                 &request.service_config,
                 request.auth.as_ref(),
@@ -4259,8 +4257,7 @@ impl PluginsManager {
                     .is_ok()
             },
             observations,
-            mode,
-            discovery_cache,
+            (mode, discovery_cache),
         )
     }
 }

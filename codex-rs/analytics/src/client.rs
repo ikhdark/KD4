@@ -859,7 +859,7 @@ impl AnalyticsEventsClient {
                 started_at: completed.turn.started_at,
                 completed_at: completed.turn.completed_at,
                 duration_ms: completed.turn.duration_ms,
-                timing: completed.timing.as_ref().or(completed.turn.timing.as_ref()).cloned(),
+                timing: completed.timing.as_ref().or(completed.turn.timing.as_ref()).cloned().map(Box::new),
                 timing_completed_at_ms: [&completed.timing, &completed.turn.timing]
                     .into_iter().filter_map(Option::as_ref)
                     .find_map(|timing| timing.completed_at_unix_ms.filter(|ms| *ms >= 0)),
@@ -869,7 +869,7 @@ impl AnalyticsEventsClient {
                 turn_id: updated.turn_id.clone(),
                 counts: accepted_line_counts_from_unified_diff(&updated.diff),
             },
-            notification => AnalyticsNotification::Protocol(notification.clone()),
+            notification => AnalyticsNotification::Protocol(Box::new(notification.clone())),
         };
         permit.send(AnalyticsFact::Notification(Box::new(notification)));
     }

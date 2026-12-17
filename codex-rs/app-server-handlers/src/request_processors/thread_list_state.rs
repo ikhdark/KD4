@@ -105,7 +105,7 @@ impl ThreadResumePermit {
     ) -> Option<PublicationDelivery> {
         self._state
             .take()
-            .map(|state| list.into_publication_delivery(state, thread_id, None))
+            .map(|state| list.publication_delivery(state, thread_id, None))
     }
 
     pub(super) async fn reacquire_state(&mut self) {
@@ -184,7 +184,7 @@ impl ThreadListState {
     /// sends. Never wait for delivery locks under state: a mutator may own one
     /// and be waiting for state. If the keys cannot be reserved immediately,
     /// retain the original guard through publication instead.
-    pub(super) fn into_publication_delivery(
+    pub(super) fn publication_delivery(
         &self,
         state: OwnedRwLockReadGuard<()>,
         thread_id: ThreadId,

@@ -191,7 +191,9 @@ impl RequestTracker {
         let pending = self.pending.remove(&id)?;
         if let PendingRequest::Wait { session, cell_id, .. } = &pending {
             let key = WaitKey::new(session, cell_id);
-            let ids = self.pending_waits.get_mut(&key).expect("pending wait indexed");
+            let Some(ids) = self.pending_waits.get_mut(&key) else {
+                unreachable!("pending wait indexed");
+            };
             ids.remove(&id);
             if ids.is_empty() {
                 self.pending_waits.remove(&key);
@@ -399,8 +401,12 @@ impl RequestTracker {
                 .then_some(CancellationAction::Send(id));
         }
         if let Some(key) = self.deferred_keys.remove(&id) {
-            let waits = self.deferred_waits.get_mut(&key).expect("deferred wait indexed");
-            let tracked = waits.remove(&id).expect("deferred wait exists");
+            let Some(waits) = self.deferred_waits.get_mut(&key) else {
+                unreachable!("deferred wait indexed");
+            };
+            let Some(tracked) = waits.remove(&id) else {
+                unreachable!("deferred wait exists");
+            };
             if waits.is_empty() {
                 self.deferred_waits.remove(&key);
             }

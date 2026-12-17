@@ -113,7 +113,9 @@ pub fn executable_sha256() -> Option<&'static str> {
         return Some(hash);
     }
     // Serializes initialization and throttles repeated reads after a failure.
-    let mut failure = FAILURE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut failure = FAILURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(hash) = HASH.get() {
         return Some(hash);
     }

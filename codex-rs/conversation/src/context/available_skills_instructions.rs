@@ -56,12 +56,15 @@ impl AvailableSkillsInstructions {
                 break;
             }
             // Keep the whole-name prefix and leave room for the actual omission count.
-            index.truncate(name_checkpoints.pop().expect("the footer fits on its own"));
+            let Some(checkpoint) = name_checkpoints.pop() else {
+                unreachable!("the footer fits on its own");
+            };
+            index.truncate(checkpoint);
             unlisted += 1;
         }
         let instructions = Self {
             body: format!(
-                "\n## Skills\nAvailable: {index}.\nWhen the user names one or one clearly fits the requested workflow, read it with read_file(path=\"skill:<name>\") before acting. Otherwise do not look for skills; only when the user asks for a capability none of these names covers, read_file(path=\"skill:catalog\", selectors=[{{kind:\"search\", query:\"<keyword>\"}}]) searches their descriptions. Use provider-specific discovery for other skill sources.\n"
+                "\n## Skills\nAvailable: {index}.\nBefore acting, read each user-named or clearly applicable skill in full with read_file(path=\"skill:<name>\"). For ambiguous names or incomplete discovery use an exact locator. Search read_file(path=\"skill:catalog\", selectors=[{{kind:\"search\", query:\"<keyword>\"}}]) only to resolve such a locator or a requested capability not covered by the index. Use provider-specific discovery for other skill sources.\n"
             ),
         };
         (instructions, unlisted)

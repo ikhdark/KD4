@@ -401,8 +401,8 @@ pub(super) fn format_runtime_response(
     });
     let whole_limit = recovery_whole_limit.filter(|_| success && !yielded);
     let truncate = |items, budget, hard, whole| truncate_code_mode_result_at_lines(
-        items, Some(budget), outcome, hard, diagnostic_index,
-        canonical_text_only.then_some((line_offset, total_lines)), whole, &attribution,
+        items, Some(budget), outcome, hard,
+        (diagnostic_index, canonical_text_only.then_some((line_offset, total_lines))), whole, &attribution,
     );
     let missing_controls = |items: &[FunctionCallOutputContentItem]| {
         if command_states.is_empty() {
@@ -669,8 +669,7 @@ fn truncate_code_mode_result_at_lines(
     max_output_tokens: Option<usize>,
     outcome: OutputOutcome,
     hard_limit: usize,
-    diagnostic_index: Option<usize>,
-    source_lines: Option<(usize, usize)>,
+    (diagnostic_index, source_lines): (Option<usize>, Option<(usize, usize)>),
     recovery_whole_limit: Option<usize>,
     attribution: &[Option<NativeOutputAttribution>],
 ) -> (

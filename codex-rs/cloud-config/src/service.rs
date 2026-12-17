@@ -199,8 +199,7 @@ impl CloudConfigBundleService {
                 STARTUP_TRIGGER,
                 outcome,
                 reason,
-                progress.attempt,
-                progress.request_count,
+                (progress.attempt, progress.request_count),
                 progress.phase,
                 progress.last_status_code,
                 bundle,
@@ -339,8 +338,7 @@ impl CloudConfigBundleService {
                     progress.failure_reason = "auth_recovery_failed";
                     match self
                         .handle_unauthorized(
-                            &mut auth,
-                            &mut auth_recovery,
+                            (&mut auth, &mut auth_recovery),
                             request_auth.auth_recovery_revision(),
                             attempt,
                             status_code,
@@ -391,7 +389,7 @@ impl CloudConfigBundleService {
         let permit = BUNDLE_VALIDATION_SLOTS
             .acquire()
             .await
-            .expect("the process-wide validation semaphore is never closed");
+            .unwrap_or_else(|_| unreachable!("the process-wide validation semaphore is never closed"));
         self.check_deadline(deadline)?;
         self.validate_current()?;
 
@@ -456,8 +454,7 @@ impl CloudConfigBundleService {
 
     async fn handle_unauthorized(
         &self,
-        auth: &mut CodexAuth,
-        auth_recovery: &mut UnauthorizedRecovery,
+        (auth, auth_recovery): (&mut CodexAuth, &mut UnauthorizedRecovery),
         rejected_revision: Option<u64>,
         attempt: usize,
         status_code: Option<u16>,

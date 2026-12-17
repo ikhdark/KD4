@@ -141,17 +141,14 @@ fn checksum_input_failure(
 
 impl ChecksumFailure {
     fn into_tool_error(self) -> FunctionCallError {
-        match self.reason {
-            "invalid_path" => {
-                return checksum_input_failure(
-                    self.reason,
-                    "/path",
-                    "a regular file path resolvable in the selected execution environment",
-                    "Supply an absolute or resolvable cwd-relative file path.",
-                    self.message,
-                );
-            }
-            _ => {}
+        if self.reason == "invalid_path" {
+            return checksum_input_failure(
+                self.reason,
+                "/path",
+                "a regular file path resolvable in the selected execution environment",
+                "Supply an absolute or resolvable cwd-relative file path.",
+                self.message,
+            );
         }
         let code = match self.reason {
             "access_denied" => ToolFailureCode::PermissionDenied,

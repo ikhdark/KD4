@@ -27,7 +27,7 @@ pub(super) async fn drive_reader<R: AsyncRead + Unpin>(
             // Teardown must not depend on space in the driver's event queue.
             // Its failure path owns notification of every pending operation.
             _ = cancellation.cancelled() => return Ok(()),
-            result = events.send(DriverEvent::HostMessage(message)) => {
+            result = events.send(DriverEvent::HostMessage(Box::new(message))) => {
                 result.map_err(|_| "code-mode connection driver closed".to_string())?;
             }
         }

@@ -228,7 +228,7 @@ impl NewlineAnchors {
         let (anchor, count) = anchors
             .into_iter()
             .min_by_key(|(anchor, _)| seam.abs_diff(*anchor))
-            .unwrap();
+            .unwrap_or((0, 0));
         if seam >= anchor {
             count + count_newlines(&bytes[anchor..seam])
         } else {
@@ -616,15 +616,7 @@ fn truncate_over_budget_lines_with_markers(
         let [before, after] = markers.as_ref().map_or([BEFORE_MIDDLE, AFTER_MIDDLE], |(text, _)| {
             [text[0].as_str(), text[1].as_str()]
         });
-        let _ = write!(
-            candidate,
-            "{}{}{}{}{}",
-            head_text,
-            before,
-            middle_text,
-            after,
-            tail_text
-        );
+        let _ = write!(candidate, "{head_text}{before}{middle_text}{after}{tail_text}");
         let actual_tokens = approx_token_count(&candidate);
         if actual_tokens <= max_tokens {
             let spans = [

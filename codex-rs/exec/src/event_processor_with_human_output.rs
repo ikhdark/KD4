@@ -772,10 +772,9 @@ impl EventProcessor for EventProcessorWithHumanOutput {
     ) -> std::io::Result<()> {
         if self.emit_final_message_on_shutdown
             && let (Some(path), Some(output)) = (self.last_message_path.as_deref(), output)
+            && handle_last_message(self.final_message.as_deref(), path, output)?
         {
-            if handle_last_message(self.final_message.as_deref(), path, output)? {
-                stderrln!(self, "Warning: no last agent message; wrote empty content to {}", path.display());
-            }
+            stderrln!(self, "Warning: no last agent message; wrote empty content to {}", path.display());
         }
         Ok(())
     }

@@ -222,7 +222,7 @@ where
                     .should_retry(&err, attempt, policy.max_retries) =>
             {
                 let retry_after = err.retry_after();
-                if retry_after.is_some_and(|advice| advice.is_out_of_range()) {
+                if retry_after.is_some_and(codex_http_client::RetryAfter::is_out_of_range) {
                     // An unbounded owner must not sleep to an approximate floor and retry early.
                     return Err(err);
                 }
@@ -232,7 +232,7 @@ where
                 let deadline = paced_retry_deadline(
                     now,
                     local_delay,
-                    retry_after.map(|advice| advice.deadline()),
+                    retry_after.map(codex_http_client::RetryAfter::deadline),
                     None,
                 );
                 if cutoff.is_some_and(|end| deadline >= end) {

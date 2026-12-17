@@ -247,7 +247,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
         }
         retry_state.repaired_explicit_rejection = true;
         record_decision(&err, RetryAction::WebsocketRepair,
-            Some(retry_after.map_or(Duration::ZERO, |advice| advice.remaining_delay())));
+            Some(retry_after.map_or(Duration::ZERO, codex_client::RetryAfter::remaining_delay)));
         // This rejection proves the current generation was not accepted.
         // Reconnect and send full input, preserving affinity only for eviction.
         if *reason == WebsocketRecoveryReason::PreviousResponseNotFound {

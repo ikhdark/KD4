@@ -88,16 +88,17 @@ where
 }
 
 fn serialize_request_id_integer<S>(
-    value: &i64,
+    value: impl std::borrow::Borrow<i64>,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
-    if !request_id_integer_is_safe(*value) {
+    let value = *value.borrow();
+    if !request_id_integer_is_safe(value) {
         return Err(serde::ser::Error::custom(INVALID_INTEGER_REQUEST_ID));
     }
-    serializer.serialize_i64(*value)
+    serializer.serialize_i64(value)
 }
 
 fn request_id_integer_schema(

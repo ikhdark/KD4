@@ -361,15 +361,14 @@ impl CodeModeService {
     /// recreated.
     fn record_packet_call_identity(
         &self,
-        cell_id: &CellId,
+        identity: operation_evidence::CallIdentity<'_>,
         ordinal: usize,
-        call_id: &str,
-        tool_name: &str,
-        parent_call_id: Option<&str>,
-        runtime_tool_call_id: &str,
         dispatch: Arc<crate::tools::context::ToolDispatchState>,
         native_read_without_hooks: bool,
     ) {
+        let operation_evidence::CallIdentity {
+            cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name, ..
+        } = identity;
         if let Some(metrics) = self
             .packet_admission
             .lock()
@@ -381,7 +380,7 @@ impl CodeModeService {
                 ordinal,
                 PendingNestedCall {
                     identity: serde_json::json!({
-                        "call_id": call_id, "tool_name": tool_name,
+                        "call_id": call_id, "tool_name": tool_name.to_string(),
                         "parent_call_id": parent_call_id, "cell_id": cell_id.as_str(),
                         "runtime_tool_call_id": runtime_tool_call_id,
                     }),
@@ -459,7 +458,7 @@ impl CodeModeService {
             let charges = same_turn().map(|metrics| {
                 metrics.delivery_recovery.len()
                     .saturating_add(metrics.pending_recovery_metadata.len().saturating_mul(2))
-            }).sum::<usize>() + closed.into_iter().flatten().map(|cell| cell.len()).sum::<usize>();
+            }).sum::<usize>() + closed.into_iter().flatten().map(std::collections::HashMap::len).sum::<usize>();
             if charges.saturating_add(2) > MAX_TURN_DELIVERY_OBLIGATIONS {
                 recovery_only = recovery_arguments.is_some_and(|arguments| {
                     let Some(id) = arguments["artifact_id"].as_str() else { return false };
@@ -780,7 +779,7 @@ async fn call_nested_tool(
         no_dispatch_hooks && tool_runtime.is_native_file_read(&tool_name);
     let recovery_arguments = (native_read_without_hooks
         && tool_name == ToolName::plain("read_tool_output"))
-        .then(|| input.as_ref()).flatten();
+        .then_some(input.as_ref()).flatten();
     let (packet_ordinal, recovery_only) = exec
         .session
         .services
@@ -804,24 +803,27 @@ async fn call_nested_tool(
             FunctionCallError::structured(failure)
         })?;
     let dispatch_state = Arc::new(crate::tools::context::ToolDispatchState::new());
+    let identity = operation_evidence::CallIdentity {
+        exec: &exec,
+        cell_id: &cell_id,
+        call_id: &nested_call_id,
+        parent_call_id: parent_tool_call_id.as_deref(),
+        runtime_tool_call_id: &runtime_tool_call_id,
+        tool_name: &tool_name,
+    };
     exec.session
         .services
         .code_mode_service
         .record_packet_call_identity(
-            &cell_id,
+            identity,
             packet_ordinal,
-            &nested_call_id,
-            &tool_name.to_string(),
-            parent_tool_call_id.as_deref(),
-            &runtime_tool_call_id,
             Arc::clone(&dispatch_state),
             native_read_without_hooks,
         );
     if is_exec_tool_name(&tool_name) {
         let message = format!("{PUBLIC_TOOL_NAME} cannot invoke itself");
         if let Some(previous) = operation_evidence::publish_rejection(
-            &exec, &cell_id, &nested_call_id, parent_tool_call_id.as_deref(), &runtime_tool_call_id,
-            &tool_name, tool_kind, None, &message, request_started_at.elapsed(), None,
+            identity, tool_kind, None, &message, request_started_at.elapsed(), None,
         ) {
             tokio::select! {
                 biased;
@@ -861,8 +863,7 @@ async fn call_nested_tool(
                 &tool_name, Arc::new(serde_json::json!({"tool_failure":failure.failure(),
                     "payload_authority":"requested"})), &error);
             if let Some(previous) = operation_evidence::publish_rejection(
-                &exec, &cell_id, &nested_call_id, parent_tool_call_id.as_deref(), &runtime_tool_call_id,
-                &tool_name, tool_kind, None, &error, request_started_at.elapsed(), retention.map(|retention| retention.work),
+                identity, tool_kind, None, &error, request_started_at.elapsed(), retention.map(|retention| retention.work),
             ) {
                 tokio::select! {
                     biased;
@@ -873,8 +874,7 @@ async fn call_nested_tool(
             let (retained_output, output_truncated, _) = bounded_failed_nested_text(&error);
             tool_runtime
                 .record_code_mode_failure(
-                    cell_id.as_str(),
-                    &nested_call_id,
+                    (cell_id.as_str(), &nested_call_id),
                     &tool_name,
                     None,
                     None,
@@ -922,6 +922,7 @@ async fn call_nested_tool(
     // Malformed groups still enter the normal failure/packet-settlement path.
     let owner = tool_runtime.resolve_tool_call(call.clone()).unwrap_or_else(|_| call.clone());
     let tool_name = owner.tool_name;
+    let identity = operation_evidence::CallIdentity { tool_name: &tool_name, ..identity };
     let payload = owner.payload;
     let native_read_without_hooks =
         native_read_without_hooks && tool_runtime.is_native_file_read(&tool_name);
@@ -980,12 +981,7 @@ async fn call_nested_tool(
                 (Some(retention.work), retention.exact, retention.transport_receipt)
             });
             let previous = operation_evidence::publish(
-                &exec,
-                &cell_id,
-                &nested_call_id,
-                parent_tool_call_id.as_deref(),
-                &runtime_tool_call_id,
-                &tool_name,
+                identity,
                 &payload,
                 failure_result,
                 true,
@@ -1011,8 +1007,7 @@ async fn call_nested_tool(
             )).then_some(&payload);
             tool_runtime
                 .record_code_mode_failure(
-                    cell_id.as_str(),
-                    &nested_call_id,
+                    (cell_id.as_str(), &nested_call_id),
                     &tool_name,
                     failure_payload,
                     dispatch_state.error_settlement(),
@@ -1130,8 +1125,7 @@ async fn call_nested_tool(
         .record_delivery_evidence(
             &cell_id,
             &tool_name,
-            canonical_artifact_required,
-            delivery_artifact,
+            (canonical_artifact_required, delivery_artifact),
             signal.as_ref(),
             &result_value,
             recovery_only,
@@ -1393,7 +1387,7 @@ async fn call_nested_tool(
         }
     });
     let preceding = if defer_retention {
-        retention.map(|retention| retention.boxed())
+        retention.map(futures::FutureExt::boxed)
     } else {
         if let Some(retention) = retention {
             retention.await;
@@ -1401,12 +1395,7 @@ async fn call_nested_tool(
         None
     };
     let previous_publication = operation_evidence::publish(
-        &exec,
-        &cell_id,
-        &nested_call_id,
-        parent_tool_call_id.as_deref(),
-        &runtime_tool_call_id,
-        &tool_name,
+        identity,
         &payload,
         Arc::clone(&result_value),
         nested_failed,

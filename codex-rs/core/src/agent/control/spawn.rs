@@ -192,7 +192,7 @@ struct PendingSpawnCleanupJob {
 
 enum PendingSpawnCleanupAction {
     Rollback {
-        error: CodexErr,
+        error: Box<CodexErr>,
         result: Option<tokio::sync::oneshot::Sender<CodexErr>>,
     },
     ConfirmDetach,
@@ -207,7 +207,7 @@ impl Drop for PendingSpawnCleanupCustody {
         if let Some(job) = self.0.take() {
             let runtime = job.runtime.clone();
             let action = if job.rollback_pending {
-                PendingSpawnCleanupAction::Rollback { error: CodexErr::TurnAborted, result: None }
+                PendingSpawnCleanupAction::Rollback { error: Box::new(CodexErr::TurnAborted), result: None }
             } else {
                 PendingSpawnCleanupAction::ConfirmDetach
             };
@@ -234,7 +234,7 @@ impl PendingSpawnCleanupCustody {
             job.rollback_pending = false;
             drop(rollback);
             let error = match cleanup {
-                Ok(()) => error,
+                Ok(()) => *error,
                 Err(cleanup) => CodexErr::Fatal(format!(
                     "initial submission to spawned agent {} failed ({error}); cleanup was incomplete: {cleanup}",
                     job.child_thread_id,
@@ -299,7 +299,7 @@ impl PendingSpawnCleanup {
     async fn rollback(mut self, error: CodexErr) -> CodexErr {
         let (result, completion) = tokio::sync::oneshot::channel();
         self.dispatch(PendingSpawnCleanupAction::Rollback {
-            error,
+            error: Box::new(error),
             result: Some(result),
         });
         completion.await.unwrap_or_else(|error| {
@@ -341,7 +341,7 @@ impl PendingSpawnCleanup {
 impl Drop for PendingSpawnCleanup {
     fn drop(&mut self) {
         self.dispatch(PendingSpawnCleanupAction::Rollback {
-            error: CodexErr::TurnAborted,
+            error: Box::new(CodexErr::TurnAborted),
             result: None,
         });
     }

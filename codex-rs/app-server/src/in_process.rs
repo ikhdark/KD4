@@ -697,8 +697,11 @@ async fn start_uninitialized(args: InProcessStartArgs) -> IoResult<InProcessClie
                 remote_control_handle: None,
                 plugin_startup_tasks: crate::PluginStartupTasks::Start,
             };
-            let processor = tokio::task::spawn_blocking(move || Arc::new(MessageProcessor::new(processor_args)))
-                .await.expect("embedded message processor construction failed");
+            let processor = tokio::task::spawn_blocking(move || {
+                Arc::new(MessageProcessor::new(processor_args))
+            })
+            .await
+            .unwrap_or_else(|error| panic!("embedded message processor construction failed: {error:?}"));
             let mut thread_created_rx = processor.subscribe_thread_created();
             let session = Arc::new(ConnectionSessionState::new());
             let mut listen_for_threads = true;

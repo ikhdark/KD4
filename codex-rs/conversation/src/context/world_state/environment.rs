@@ -21,12 +21,14 @@ impl EnvironmentsState {
             EnvironmentState::Available {
                 cwd,
                 shell,
+                cargo_target_dir,
                 os,
                 filesystem,
             } => EnvironmentsSnapshot {
                 cwd: Some(cwd.as_path().to_string_lossy().into_owned()),
                 status: EnvironmentStatus::Available,
                 shell: Some(shell),
+                cargo_target_dir,
                 os: Some(os),
                 filesystem: Some(filesystem),
                 relative_cwd: false,
@@ -149,6 +151,11 @@ impl ContextualUserFragment for EnvironmentsState {
         push_optional_element(&mut rendered, "os", self.snapshot.os.as_deref());
         push_optional_element(&mut rendered, "status", Some(self.snapshot.status.as_str()));
         push_optional_element(&mut rendered, "shell", self.snapshot.shell.as_deref());
+        push_optional_element(
+            &mut rendered,
+            "CARGO_TARGET_DIR",
+            self.snapshot.cargo_target_dir.as_deref(),
+        );
         rendered.push_str("  ");
         rendered.push_str(
             self.snapshot
@@ -259,6 +266,7 @@ pub enum EnvironmentState {
     Available {
         cwd: AbsolutePathBuf,
         shell: String,
+        cargo_target_dir: Option<String>,
         os: String,
         filesystem: Arc<str>,
     },
@@ -275,6 +283,8 @@ pub struct EnvironmentsSnapshot {
     relative_cwd: bool,
     filesystem: Option<Arc<str>>,
     shell: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cargo_target_dir: Option<String>,
     os: Option<String>,
 }
 

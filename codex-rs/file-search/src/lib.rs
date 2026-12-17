@@ -1001,7 +1001,7 @@ fn literal_rank(
         .chars()
         .enumerate()
         .filter_map(|(index, c)| (c == '/').then_some(index + 1))
-        .last()
+        .next_back()
         .unwrap_or(0);
     if exact.is_some_and(|atom| atom.score(column.slice(start..), matcher).is_some()) {
         2

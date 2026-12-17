@@ -275,13 +275,12 @@ impl ConfigManager {
             .clone()
     }
 
-    pub fn extend_runtime_feature_enablement<I>(&self, enablement: I) -> Result<(), ()>
+    pub fn extend_runtime_feature_enablement<I>(&self, enablement: I) -> std::io::Result<()>
     where
         I: IntoIterator<Item = (String, bool)>,
     {
         self.extend_runtime_feature_enablement_inner(None, enablement)
             .map(|_| ())
-            .map_err(|_| ())
     }
 
     pub fn extend_runtime_feature_enablement_for_generation<I>(
@@ -891,7 +890,9 @@ impl ConfigManager {
             })?);
         }
         let mut merged_cli_overrides = cli_overrides.to_vec();
-        for (key, value) in request_overrides.into_iter().collect::<BTreeMap<_, _>>() {
+        let mut overrides = request_overrides.into_iter().collect::<Vec<_>>();
+        overrides.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        for (key, value) in overrides {
             let value = json_to_toml(value).map_err(|err| {
                 std::io::Error::new(
                     err.kind(),

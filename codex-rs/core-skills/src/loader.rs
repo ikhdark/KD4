@@ -255,9 +255,7 @@ pub(crate) async fn load_skill_root(
         file_system.as_ref(),
         &root,
         scope,
-        plugin_id.as_deref(),
-        plugin_namespace.as_deref(),
-        plugin_root.as_ref(),
+        (plugin_id.as_deref(), plugin_namespace.as_deref(), plugin_root.as_ref()),
         sandbox,
         &mut outcome,
     )
@@ -632,9 +630,7 @@ async fn load_skills_under_root(
     fs: &dyn ExecutorFileSystem,
     root: &AbsolutePathBuf,
     scope: SkillScope,
-    plugin_id: Option<&str>,
-    plugin_namespace: Option<&str>,
-    plugin_root: Option<&AbsolutePathBuf>,
+    (plugin_id, plugin_namespace, plugin_root): (Option<&str>, Option<&str>, Option<&AbsolutePathBuf>),
     sandbox: Option<&FileSystemSandboxContext>,
     outcome: &mut SkillLoadOutcome,
 ) {
@@ -720,8 +716,7 @@ async fn load_skills_under_root(
                     &skill.path,
                     &skill.path_uri,
                     scope,
-                    plugin_id,
-                    plugin_root,
+                    (plugin_id, plugin_root),
                     sandbox,
                 )
                 .await;
@@ -831,8 +826,7 @@ async fn parse_skill_file(
     path: &AbsolutePathBuf,
     path_uri: &PathUri,
     scope: SkillScope,
-    plugin_id: Option<&str>,
-    plugin_root: Option<&AbsolutePathBuf>,
+    (plugin_id, plugin_root): (Option<&str>, Option<&AbsolutePathBuf>),
     sandbox: Option<&FileSystemSandboxContext>,
 ) -> Result<(SkillMetadata, Vec<SkillError>, bool), SkillParseError> {
     let metadata_path = path_uri
