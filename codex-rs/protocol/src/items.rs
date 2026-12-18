@@ -205,6 +205,10 @@ pub struct CommandExecutionOutputMetadata {
     pub display_reduced: bool,
     /// Conservative owner-classified search miss; the raw exit code remains 1.
     pub search_no_match: bool,
+    /// Result-bearing direct exit, separate from successful validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub outcome: Option<String>,
     /// Explicit post-launch denial from the executor, not inferred from exit or text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

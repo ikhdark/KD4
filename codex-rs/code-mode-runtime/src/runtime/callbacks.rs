@@ -742,6 +742,46 @@ fn generated_image_output_hint<'s>(
     Ok(Some(output_hint))
 }
 
+/// Private to the workflow closure. One argument hashes UTF-8, two retain
+/// a revision, three look it up by its framed key and expected digest.
+pub(super) fn snapshot_bytes(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut retval: v8::ReturnValue<v8::Value>,
+) {
+    use sha2::Digest;
+    let Ok(input) = v8::Local::<v8::String>::try_from(args.get(0)) else { return };
+    let Ok(input) = super::value::bounded_string(scope, input, MAX_SESSION_STORED_VALUE_BYTES) else { return };
+    if args.length() == 1 {
+        let hash = hex::encode(sha2::Sha256::digest(input.as_bytes()));
+        if let Some(hash) = v8::String::new(scope, &hash) { retval.set(hash.into()); }
+        return;
+    }
+    let Ok(path) = v8::Local::<v8::String>::try_from(args.get(1)) else { return };
+    let Ok(path) = super::value::bounded_string(scope, path, 128 * 1024) else { return };
+    let Some(state) = scope.get_slot::<RuntimeState>() else { return };
+    let mut cache = state.preimages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if args.length() == 2 {
+        // The key includes the expected SHA-256; recheck on retrieval.
+        let Ok((_, _, hash)) = serde_json::from_str::<(String, String, String)>(&path) else { return };
+        if hash != hex::encode(sha2::Sha256::digest(input.as_bytes())) { return }
+        cache.retain(|(key, _, _)| *key != path);
+        let mut size = cache.iter().map(|(k, _, body)| k.len() + body.len()).sum::<usize>();
+        while cache.len() >= 256 || size + input.len() + path.len() > MAX_SESSION_STORED_VALUE_BYTES + 128 * 1024 {
+            let Some((key, _, body)) = cache.pop_front() else { return };
+            size -= key.len() + body.len();
+        }
+        cache.push_back((path, hash, input.into()));
+        return;
+    }
+    let Some(index) = cache.iter().position(|(key, hash, _)| *key == input && *hash == path) else { return };
+    let Some(entry) = cache.remove(index) else { return };
+    let content = std::sync::Arc::clone(&entry.2);
+    cache.push_back(entry);
+    drop(cache);
+    if let Some(text) = v8::String::new(scope, &content) { retval.set(text.into()); }
+}
+
 pub(super) fn store_callback(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
@@ -835,7 +875,17 @@ pub(super) fn store_callback(
         // Review readbacks and changed sections are reusable data, not an
         // optional display recipe. Reject atomically rather than lose them.
         if stored.bytes > remaining && !required {
-            stored = plain;
+            // Prefer the small native extraction records to optional display
+            // deltas. Never invent provenance for an unrecognized object.
+            let mut records = stored.presentation.as_deref()
+                .and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+            records.retain(|record| record.get("extractionTool").is_some());
+            stored = if records.is_empty() {
+                plain
+            } else {
+                let compact = plain.clone().with_presentation(Some(serde_json::Value::Array(records)));
+                if compact.bytes <= remaining { compact } else { plain }
+            };
         }
         let total_bytes = state
             .total_stored_value_bytes

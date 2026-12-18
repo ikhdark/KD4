@@ -1600,6 +1600,7 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
         "session_capabilities",
         "process_exited",
         "search_no_match",
+        "outcome",
         "mixed_search",
         "quiet_success",
         "success",

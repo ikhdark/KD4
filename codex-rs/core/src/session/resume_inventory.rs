@@ -217,6 +217,7 @@ fn observe_command_record(
                 json!({"source": "durable_command_lifecycle", "exit_code": command.exit_code,
                     "output_drained": metadata.output_drained,
                     "search_no_match": metadata.search_no_match,
+                    "outcome":metadata.outcome,
                     "sandbox_denied": metadata.sandbox_denied,
                     "failure_cause": metadata.failure_cause,
                     "raw_output_artifact_id": metadata.raw_output_artifact_id})).or(previous),
@@ -667,7 +668,8 @@ impl Session {
         let sandbox_denied = receipt["sandbox_denied"] == true;
         let success = (detailed && (sandbox_denied || receipt["exit_code"].is_i64() || receipt["failure_cause"].is_string()))
             .then(|| !sandbox_denied && receipt["failure_cause"].is_null()
-            && (receipt["exit_code"] == 0 || receipt["search_no_match"] == true));
+            && (receipt["exit_code"] == 0 || receipt["search_no_match"] == true
+                || (receipt["exit_code"] == 1 && receipt["output_drained"] == true && receipt["outcome"] == "differences_found")));
         let artifact_id = receipt["raw_output_artifact_id"].clone();
         let mut result = json!({
             "completion_recovered": true, "polled_session_id": process_id,
@@ -680,6 +682,7 @@ impl Session {
             "execution_state": "exited", "process_exited": true,
             "exit_code": receipt["exit_code"], "output_drained": receipt["output_drained"],
             "success": success, "search_no_match": !sandbox_denied && receipt["search_no_match"] == true,
+            "outcome":receipt["outcome"],
             "error": receipt["failure_cause"], "terminal_facts_available": detailed,
             "output": "", "output_complete": false, "output_reduced": true,
             "raw_output_artifact_retention_limit_hit": null, "retained_artifact_complete": false,

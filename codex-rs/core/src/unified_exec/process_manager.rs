@@ -3062,9 +3062,9 @@ impl UnifiedExecProcessManager {
         let request = attempt.env_for(command, options).await.map_err(ToolError::Codex)?;
         // Only direct launches carry this turn. Use the final argv and
         // prepared environment, including any executable pinning or config.
-        let search_scope = if cfg!(windows) && !tty && request.arg0.is_none()
-            && direct_launch.is_some_and(|(_, argv)| argv.get(1..) == request.command.get(1..))
-        {
+        let attributable = cfg!(windows) && !tty && !pipe_stdin && request.arg0.is_none()
+            && direct_launch.is_some_and(|(_, argv)| argv.get(1..) == request.command.get(1..));
+        let search_scope = if attributable {
             let configured = codex_utils_pty::environment_receipt::prepared_environment_value(
                 &request.env, "RIPGREP_CONFIG_PATH",
             ).is_some_and(|value| !value.is_empty());
@@ -3096,9 +3096,12 @@ impl UnifiedExecProcessManager {
         .await
         .inspect(|process| process.attach_cargo_reconciliation_probe(cargo_probe))
         .map(|process| {
-            let bound = search_scope.and_then(|scope| {
-                BoundSearch::bind(scope, &process.environment_receipt()?).map(Arc::new)
-            });
+            let bound = attributable.then(|| {
+                BoundSearch::bind(&request.command, search_scope, &process.environment_receipt()?).map(Arc::new)
+            }).flatten();
+            if let Some(scope) = &bound {
+                let _ = process.result_scope.set(Arc::clone(scope));
+            }
             (process, bound)
         })
         .map_err(|err| ToolError::Codex(CodexErr::Io(std::io::Error::other(err))))

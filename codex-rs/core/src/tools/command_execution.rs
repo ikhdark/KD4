@@ -184,6 +184,7 @@ struct CommandTerminalFacts {
     output_drained: bool,
     success: Option<bool>,
     search_no_match: bool,
+    outcome: Option<&'static str>,
     failure_cause: Option<String>,
     sandbox_denied: bool,
     sampling_signal: Option<serde_json::Value>,
@@ -390,6 +391,7 @@ impl CommandExecutionLedger {
         (exit_code, failure_cause): (Option<i32>, Option<&str>),
         sandbox_denied: bool,
         search_no_match: bool,
+        outcome: Option<&'static str>,
         (process_exited, output_drained): (bool, bool),
         exact_streams: Option<[String; 2]>,
     ) {
@@ -397,8 +399,10 @@ impl CommandExecutionLedger {
             process_exited,
             output_drained,
             success: (process_exited && (sandbox_denied || exit_code.is_some() || failure_cause.is_some()))
-                .then_some(!sandbox_denied && failure_cause.is_none() && (exit_code == Some(0) || search_no_match)),
+                .then_some(!sandbox_denied && failure_cause.is_none()
+                    && (exit_code == Some(0) || search_no_match || outcome == Some("differences_found"))),
             search_no_match,
+            outcome,
             sandbox_denied,
             failure_cause: failure_cause.map(|cause| cause.chars().take(2048).collect()),
             sampling_signal: None,
@@ -447,9 +451,11 @@ impl CommandExecutionLedger {
                     facts.success.or(previous.success)
                 };
                 facts.search_no_match |= previous.search_no_match;
+                facts.outcome = facts.outcome.or(previous.outcome);
             }
             if facts.sandbox_denied || facts.failure_cause.is_some() {
                 facts.success = Some(false);
+                facts.outcome = None;
             }
             facts.search_no_match &= facts.success == Some(true);
             *slot = Some(facts);
@@ -634,6 +640,7 @@ impl CommandExecutionLedger {
             "completion_recovered": true,
             "success": facts.and_then(|facts| facts.success),
             "search_no_match": facts.is_some_and(|facts| facts.search_no_match),
+            "outcome": facts.and_then(|facts| facts.outcome),
             "error": facts.and_then(|facts| facts.failure_cause.as_deref()).or_else(|| {
                 facts.is_none().then_some("Terminal outcome details were not retained; do not infer successful execution from the exit code or replay the command.")
             }),

@@ -484,6 +484,8 @@ fn unified_exec_output_schema() -> Value {
                 "additionalProperties": true
             },
             "search_no_match": { "type": "boolean" },
+            "outcome": {"enum":["no_match","differences_found","format_differences","partial_paths"],
+                "description":"Direct result with original exit code. Formatting check failures and partial paths are not successes; see mixed_search.missing_operands for identified gaps."},
             "mixed_search": {
                 "type": "object",
                 "description": "Incomplete direct rg search (exit 2). first_positive_record identifies the reported path, source line if numbered, and 1-based stdout line. This is output-shape attribution, not executable verification. missing_operands binds Windows errors to zero-based effective args indexes and 1-based stderr lines. Output is partial evidence only, not success or absence.",

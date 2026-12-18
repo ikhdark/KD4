@@ -170,7 +170,11 @@ pub(super) fn format_runtime_response(
     if let Some(receipt) = &mut helper_failure {
         script_error = Some(receipt["diagnostic"].as_str().unwrap_or("dependency graph failed").to_owned());
         receipt["evidence_output_available"] = JsonValue::Bool(helper_evidence.is_some());
-        receipt["notice"] = "All started nodes settled; do not replay completed work. Recover only needed node selectors from the canonical cell-output artifact; unavailable evidence is not permission to rerun effects.".into();
+        receipt["notice"] = if receipt["attachment"] == "evidence" {
+            "Recover the helper attachment from the canonical cell-output artifact. Verify committed endpoints; do not replay writes.".into()
+        } else {
+            "All started nodes settled; do not replay completed work. Recover only needed node selectors from the canonical cell-output artifact; unavailable evidence is not permission to rerun effects.".into()
+        };
     }
 
     // Read only the runtime's error envelope, never script-printed output.

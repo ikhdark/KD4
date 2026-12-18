@@ -55,7 +55,7 @@ pub(crate) struct ReadFileHandler;
 pub(crate) struct ReadStatusHandler;
 
 const MODULE_BROWSE_HELP: &str = "For exploratory whole-file Rust browsing use intent:browse; unclassified whole files stay exact. Symbols, outline and zero-offset searches imply browsing. Use intent:exact for path-specific reads, edits and verification. A missing .rs may resolve to one declared owner: path and resolved_path identify the source; requested_path and module_resolution explain the substitution. Never use a substituted snapshot as edit or proof input.";
-const READ_FILE_NOT_FOUND_HELP: &str = "A settled live README or AGENTS discovery miss returns read_mode:not_found and source_bytes_acquired:0, not acquired source. A run_graph node rejects this result by default; use a node accept predicate that accepts this exact absence only if the dependent work can use it.";
+const READ_FILE_NOT_FOUND_HELP: &str = "A settled project-document or confirmed local workspace Code Mode miss returns read_mode:not_found and source_bytes_acquired:0, not acquired source. A run_graph node rejects this result by default; use a node accept predicate that accepts this exact absence only if the dependent work can use it.";
 
 /// Eager prompt projection of the read_file contract. It is part of the logical
 /// request when advertised; incremental transports can reuse the earlier prefix.
@@ -410,7 +410,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
         output["properties"]["selector_coordinate_space"] = json!({"type":"string", "enum":["decoded_utf8","source_bytes"], "description":"Omitted for UTF-8 snapshots, whose selectors address canonical bytes. Decoded snapshot selectors, byte/search offsets, canonical_range and recovery address retained UTF-8 bytes, never original UTF-16 bytes or code units. Lines/structure refer to this decoded text. Live byte_ranges use source_bytes: original bytes, including with encoding:hex|base64."});
         output["properties"]["read_mode"] = json!({"enum":["byte_ranges","unsupported_text","not_found"], "description":"not_found records a settled observation of absence, not successful source acquisition."});
         output["properties"]["source_bytes_acquired"] = json!({"const":0, "description":"No bytes were acquired from the requested path. Returned only for read_mode:not_found."});
-        output["properties"]["existing_paths"] = json!({"type":"array", "items":{"type":"string"}, "description":"With read_mode:not_found: files of the same name observed to exist nearest to the missing README or AGENTS path."});
+        output["properties"]["existing_paths"] = json!({"type":"array", "items":{"type":"string"}, "description":"With read_mode:not_found: possible existing paths, not verified replacements."});
         output["properties"]["classification"] = json!({"type":"object", "properties":{
             "kind":{"enum":["unsupported_text","likely_binary"]},
             "confidence":{"enum":["low","medium","high"]},
@@ -2174,14 +2174,26 @@ async fn read_environment_file(
                 // Keep this settled observation available to direct discovery
                 // without throwing and interrupting sibling work. Successful
                 // delivery does not mean that the requested source was acquired.
-                if uses_project_doc_discovery_receipt(&args.path) {
+                let discovery = uses_project_doc_discovery_receipt(&args.path);
+                let mut observed = discovery;
+                if !observed && matches!(&invocation.source, ToolCallSource::CodeMode { .. })
+                    && fs.uses_host_native_paths()
+                    && turn.file_system_sandbox_policy().has_full_disk_read_access()
+                    && let Ok(local) = path.to_abs_path()
+                    && local.as_path().starts_with(environment.native_cwd().as_path())
+                    && super::list_files::confirmed_missing(local.as_path().to_owned()).await
+                    && !invocation.cancellation_token.is_cancelled()
+                {
+                    observed = true;
+                }
+                if observed {
                     let name = args.path.rsplit(['/', '\\']).next().unwrap_or(&args.path);
                     let cwd = environment.cwd().to_abs_path().ok();
                     let existing = existing_suggestions(err.kind())
                         .await
                         .into_iter()
                         .filter(|candidate| {
-                            candidate
+                            !discovery || candidate
                                 .file_name()
                                 .and_then(|candidate| candidate.to_str())
                                 .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
@@ -2199,7 +2211,7 @@ async fn read_environment_file(
                     );
                     if !existing.is_empty() {
                         note.push_str(&format!(
-                            " Existing {name} files nearest to it: {}.",
+                            " Possible existing paths (not verified replacements): {}.",
                             existing.join(", ")
                         ));
                     }

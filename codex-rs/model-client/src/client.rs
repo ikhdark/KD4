@@ -1954,11 +1954,43 @@ struct PromptContextMeasurements {
     baseline: Option<PromptContextBaseline>,
     /// Last admitted comparison-eligible completion and its request-time authority.
     latest_cache_comparison: Option<([u8; 32], String)>,
+    last_cache_receipt: Option<CacheReceipt>,
     latest_attempt: Option<String>,
     predecessor: Option<oneshot::Receiver<Option<PromptContextBaseline>>>,
 }
 
-type CacheComparisonCompletion = ([u8; 32], Arc<StdMutex<PromptContextMeasurements>>);
+#[derive(Debug)]
+struct CacheReceipt {
+    completed: Instant,
+    connection: String,
+    responses: u64,
+    input: Option<i64>,
+    cached: Option<i64>,
+    incremental: bool,
+}
+
+impl CacheReceipt {
+    // Observational bands, not a provider TTL or proof of a hit.
+    fn forecast(&self, incremental: bool) -> &'static str {
+        let idle = self.completed.elapsed().as_secs();
+        if idle > 65 * 60 {
+            "cold"
+        } else if !incremental {
+            "replay"
+        } else if idle < 30 * 60 && self.input.is_some_and(|n| n > 0) {
+            "warm"
+        } else {
+            "unknown"
+        }
+    }
+}
+
+struct CacheComparisonCompletion {
+    scope: [u8; 32],
+    owner: Arc<StdMutex<PromptContextMeasurements>>,
+    connection: String,
+    incremental: bool,
+}
 
 impl PromptContextMeasurements {
     fn begin(&mut self, physical_attempt_id: String) -> PromptContextMeasurementDispatch {
@@ -2077,7 +2109,7 @@ fn base_developer_message(instructions: &str) -> ResponseItem {
 /// The last immutable Lite envelope. Never holds conversation history or
 /// request settings. A different policy or tool artifact is a miss.
 #[derive(Debug, Default)]
-struct ResponsesLitePrefixCache(Arc<[ResponseItem]>);
+struct ResponsesLitePrefixCache(Arc<[ResponseItem]>, [u8; 32]);
 
 impl ResponsesLitePrefixCache {
     fn matches(&self, instructions: &str, tools: &Arc<[serde_json::Value]>) -> bool {
@@ -2102,9 +2134,9 @@ impl ResponsesLitePrefixCache {
         &mut self,
         instructions: &str,
         tools: Arc<[serde_json::Value]>,
-    ) -> (Arc<[ResponseItem]>, bool) {
+    ) -> serde_json::Result<(Arc<[ResponseItem]>, [u8; 32], bool)> {
         if self.matches(instructions, &tools) {
-            return (Arc::clone(&self.0), true);
+            return Ok((Arc::clone(&self.0), self.1, true));
         }
 
         let mut items = Vec::with_capacity(if instructions.is_empty() { 1 } else { 2 });
@@ -2116,8 +2148,10 @@ impl ResponsesLitePrefixCache {
             role: "developer".to_string(),
             tools,
         });
+        // Only hash the static policy/catalog on a cache miss, never history.
+        self.1 = Sha256::digest(serde_json::to_vec(&items)?).into();
         self.0 = items.into();
-        (Arc::clone(&self.0), false)
+        Ok((Arc::clone(&self.0), self.1, false))
     }
 }
 
@@ -2138,6 +2172,7 @@ impl CurrentClientSetup {
         &self,
         model: &str,
         metadata: &CodexResponsesMetadata,
+        prefix: [u8; 32],
     ) -> Option<String> {
         use crate::responses_metadata::CodexResponsesRequestKind;
 
@@ -2147,9 +2182,12 @@ impl CurrentClientSetup {
         ) {
             return None;
         }
-        let (installation, identity) = self.shared_cache_scope(model, metadata)?;
-        let name = format!("codex:shared-prompt-cache:v1:{identity}");
-        Some(Uuid::new_v5(&installation, name.as_bytes()).to_string())
+        let scope = self.shared_cache_scope(model, metadata)?;
+        let key = Uuid::new_v5(&scope, &[b"codex:shared-prompt-cache:v2:".as_slice(), &prefix].concat());
+        trace!(target: "codex_core::client", scope_mode = "account_user_epoch_v2",
+            auth_epoch = ?self.auth_policy_epoch, scope = ?&scope.as_bytes()[..6],
+            prefix_abi = ?&prefix[..4], "shared cache isolation");
+        Some(key.to_string())
     }
 
     /// The Responses `session-id` header is a cache-affinity input on the
@@ -2160,22 +2198,17 @@ impl CurrentClientSetup {
     /// metadata still carry the caller's own identities.
     fn transport_session_id(&self, model: &str, metadata: &CodexResponsesMetadata) -> String {
         match self.shared_cache_scope(model, metadata) {
-            Some((installation, identity)) => {
-                let name = format!("codex:shared-transport-session:v1:{identity}");
-                Uuid::new_v5(&installation, name.as_bytes()).to_string()
-            }
+            Some(scope) => Uuid::new_v5(&scope, b"codex:shared-transport-session:v2").to_string(),
             None => metadata.transport_session_id(),
         }
     }
 
-    /// The installation namespace and identity frame of shared default accounting.
+    /// Share only within a managed account, seat, route and credential epoch.
     fn shared_cache_scope(
         &self,
         model: &str,
         metadata: &CodexResponsesMetadata,
-    ) -> Option<(Uuid, String)> {
-        self.auth_policy_epoch?;
-        let auth = self.auth.as_ref()?;
+    ) -> Option<Uuid> {
         // On GPT-5.6 and later the provider handles prefix placement; the key
         // only needs to separate cache accounting, not individual sessions.
         let version = model.strip_prefix("gpt-")?.split('-').next()?;
@@ -2184,18 +2217,11 @@ impl CurrentClientSetup {
             return None;
         }
 
-        let installation = Uuid::parse_str(&metadata.installation_id).ok()?;
-        let account = auth.get_account_id().filter(|id| !id.is_empty())?;
-        let user = auth.get_chatgpt_user_id().filter(|id| !id.is_empty())?;
-        // Length-frame the account before the user. Callers domain-separate
-        // their value from each other and from named exec groups. Neither
-        // identity is sent in a derived value.
-        let identity = format!(
-            "{}:{}:{account}{user}",
-            u8::from(auth.is_fedramp_account()),
-            account.len(),
-        );
-        Some((installation, identity))
+        // Keep malformed installations on the existing unshared fallback.
+        Uuid::parse_str(&metadata.installation_id).ok()?;
+        let namespace = Uuid::from_u128(0xcbaac306_ee35_44d5_85a3_9fa07929f996);
+        let scope = Uuid::new_v5(&namespace, &self.cache_comparison_scope()?);
+        Some(Uuid::new_v5(&scope, model.as_bytes()))
     }
 
     fn cache_comparison_scope(&self) -> Option<[u8; 32]> {
@@ -2205,8 +2231,12 @@ impl CurrentClientSetup {
         let epoch = self.auth_policy_epoch?;
         use crate::account_identity::AccountChangeIdentity;
         let identity = AccountChangeIdentity::from_auth(auth)?;
+        let user = auth.get_chatgpt_user_id()?;
+        if identity.as_str().trim().is_empty() || user.trim().is_empty() {
+            return None;
+        }
         let mut hasher = Sha256::new();
-        hasher.update(b"CODEX-CACHE-COMPARISON-SCOPE-V1\0");
+        hasher.update(b"CODEX-CACHE-COMPARISON-SCOPE-V2\0");
         let mut field = |bytes: &[u8]| {
             hasher.update((bytes.len() as u64).to_be_bytes());
             hasher.update(bytes);
@@ -2216,6 +2246,7 @@ impl CurrentClientSetup {
         field(&epoch.to_be_bytes());
         field(&[u8::from(auth.is_fedramp_account())]);
         field(identity.as_str().as_bytes());
+        field(user.as_bytes());
         // Include delegation/actor identity when present and the provider's
         // transport headers.
         let actor = self.api_auth.connection_identity();
@@ -2228,7 +2259,7 @@ impl CurrentClientSetup {
             field(name.as_str().as_bytes());
             field(value.as_bytes());
         }
-        // The fingerprint is used for in-memory comparison only.
+        // Never log the identity fields or send them as cache keys.
         Some(hasher.finalize().into())
     }
 }
@@ -3537,12 +3568,12 @@ impl ModelClient {
         let RequestSchemaCacheValue { tools, text } =
             self.request_schema_components(prompt, verbosity)?;
         let named_cache_key = self.named_exec_cache_key(responses_metadata);
-        let (prefix, reused) = self
+        let (prefix, prefix_digest, reused) = self
             .state
             .responses_lite_prefix
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_or_build(&prompt.base_instructions, tools);
+            .get_or_build(&prompt.base_instructions, tools)?;
         trace!(target: "codex_core::client", reused, "assembled Responses Lite prefix");
         // Keep base policy first, then any workspace-independent context that
         // participates in reuse through the catalog. Workspace-specific context
@@ -3561,7 +3592,7 @@ impl ModelClient {
         };
         let prompt_cache_key = Some(
             named_cache_key
-                .or_else(|| setup.shared_prompt_cache_key(&model_info.slug, responses_metadata))
+                .or_else(|| setup.shared_prompt_cache_key(&model_info.slug, responses_metadata, prefix_digest))
                 .unwrap_or_else(|| responses_metadata.prompt_cache_routing_id()),
         );
         let service_tier = model_info.service_tier_for_request(service_tier);
@@ -3604,7 +3635,9 @@ impl ModelClient {
             .latest_cache_comparison.as_ref()
             .filter(|(previous_scope, _)| *previous_scope == scope)
             .map(|(_, id)| codex_api::PromptCacheOptions { comparison_response_id: id.clone() });
-        Some((scope, Arc::clone(owner)))
+        Some(CacheComparisonCompletion {
+            scope, owner: Arc::clone(owner), connection: String::new(), incremental: false,
+        })
     }
 
     fn prepare_response_items_for_request(&self, input: &mut codex_api::ResponsesInput) {
@@ -3827,6 +3860,24 @@ impl Drop for ModelClientSession {
 }
 
 impl ModelClientSession {
+    /// Re-evaluate at the decision boundary, after tool execution. A freshly
+    /// admitted full replay can warm the next increment even at zero cached input.
+    pub fn cache_forecast(&mut self) -> &'static str {
+        let Some(last) = self.get_last_response() else { return "unknown" };
+        let socket = &self.websocket_session;
+        let state = self.prompt_context_measurements.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.latest_cache_comparison.as_ref().is_some_and(|(_, id)| *id == last.response_id) {
+            return "unknown";
+        }
+        let Some(receipt) = &state.last_cache_receipt else { return "unknown" };
+        receipt.forecast(socket.diagnostic_connection_id.as_ref() == Some(&receipt.connection)
+            && socket.connection.as_ref().is_some_and(|c| c.closure_reason().is_none())
+            && !websocket_connection_expiring(socket.connected_at, Instant::now())
+            && socket.last_request.is_some()
+            && (socket.last_request_history.is_some() || socket.pending_history.is_some()))
+    }
+
     /// The turn accepted its final reply. The next turn may inherit completed
     /// ancestry only after the normal socket, request, and exact-prefix checks.
     /// The sticky routing token remains in this turn's session.
@@ -3943,14 +3994,32 @@ impl ModelClientSession {
         })
     }
 
+    fn release_observation(&mut self, reason: &'static str, cause: &'static str) {
+        let socket = &mut self.websocket_session;
+        let Some(observation) = socket.startup_observation.take() else { return };
+        let (idle_ms, responses) = {
+            let state = self.prompt_context_measurements.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.last_cache_receipt.as_ref()
+                .filter(|r| socket.diagnostic_connection_id.as_ref() == Some(&r.connection))
+                .map_or((None, None), |r| (u64::try_from(r.completed.elapsed().as_millis()).ok(), Some(r.responses)))
+        };
+        observation.release_with_facts(reason, codex_turn_timing::startup_timing::ReleaseFacts {
+            cause,
+            age_ms: socket.connected_at.and_then(|at| u64::try_from(at.elapsed().as_millis()).ok()),
+            idle_ms,
+            observed_responses: responses,
+        });
+    }
+
     fn reset_websocket_session(&mut self) {
+        let cause = self.websocket_session.connection.as_ref()
+            .and_then(|conn| conn.closure_reason()).unwrap_or("client_reset");
+        self.release_observation("connection_reset", cause);
         self.websocket_session.connection = None;
         self.websocket_session.diagnostic_connection_id = None;
         self.websocket_session.preconnected_timing = None;
         self.websocket_session.adopted_startup_dial = false;
-        if let Some(observation) = self.websocket_session.startup_observation.take() {
-            observation.release("connection_reset");
-        }
         self.websocket_session.connected_at = None;
         self.websocket_session.dial_duration = None;
         self.websocket_session.routing_hint = None;
@@ -4984,30 +5053,24 @@ impl ModelClientSession {
         } = params;
         let setup_fingerprint = websocket_setup_fingerprint(&api_provider, api_auth.as_ref(), include_attestation);
         self.failed_websocket_setup = None;
-        let needs_new = match self.websocket_session.connection.as_ref() {
-            Some(conn) => {
-                setup_fingerprint.is_none()
-                    || self.websocket_session.setup_fingerprint != setup_fingerprint
-                    // The provider routes by the handshake's session header.
-                    || self.websocket_session.transport_session_id.as_deref()
-                        != Some(transport_session_id.as_str())
-                    // Preserve model routing, but service_tier is selected on each
-                    // response.create, not inherited from the handshake hint.
-                    || self.websocket_session.routing_hint.as_ref().map(routing_hint_model)
-                        != routing_hint.as_ref().map(routing_hint_model)
-                    || websocket_connection_expiring_for(
-                        self.websocket_session.connected_at,
-                        Instant::now(),
-                        progress_deadline,
-                    )
-                    || conn.is_closed().await
-            }
-            None => true,
+        let socket = &self.websocket_session;
+        let replacement = match socket.connection.as_ref() {
+            None => Some("initial"),
+            Some(_) if setup_fingerprint.is_none() => Some("setup_fingerprint_unavailable"),
+            Some(_) if socket.setup_fingerprint != setup_fingerprint => Some("setup_fingerprint_changed"),
+            Some(_) if socket.transport_session_id.as_deref() != Some(transport_session_id.as_str()) =>
+                Some("transport_session_changed"),
+            // The service tier is selected per response, not by the handshake.
+            Some(_) if socket.routing_hint.as_ref().map(routing_hint_model)
+                != routing_hint.as_ref().map(routing_hint_model) => Some("routing_model_changed"),
+            Some(_) if websocket_connection_expiring_for(socket.connected_at, Instant::now(), progress_deadline) =>
+                Some("rotation_age"),
+            Some(conn) => conn.closure_reason(),
         };
 
-        if needs_new {
+        if let Some(reason) = replacement {
+            let age = socket.connected_at.map(|at| at.elapsed());
             self.invalidate_incremental_history_for_transport("websocket reconnect");
-            self.websocket_session.diagnostic_connection_id = Some(Uuid::now_v7().to_string());
             self.websocket_session.preconnected_timing = None;
             // The first dial after a steer is the one the user is waiting on.
             let connect_budget = self
@@ -5071,6 +5134,10 @@ impl ModelClientSession {
                     return Err(err);
                 }
             };
+            self.release_observation("connection_replaced", reason);
+            tracing::info!(target: "codex_core::client", reason, ?age,
+                connection = ?self.websocket_session.diagnostic_connection_id, "websocket dial selected");
+            self.websocket_session.diagnostic_connection_id = Some(Uuid::now_v7().to_string());
             self.websocket_session.connection = Some(new_conn);
             self.websocket_session.preconnected_timing = preconnected_timing;
             // The handshake header stays fixed for this connection's lifetime; reused
@@ -5078,9 +5145,6 @@ impl ModelClientSession {
             self.websocket_session.routing_hint = routing_hint;
             self.websocket_session.transport_session_id = Some(transport_session_id);
             self.websocket_session.adopted_startup_dial = false;
-            if let Some(observation) = self.websocket_session.startup_observation.take() {
-                observation.release("connection_replaced");
-            }
             self.websocket_session.startup_observation = self.startup_timing.as_ref()
                 .and_then(|timing| timing.observe_connection_ready(!self.publish_websocket_transport));
             self.websocket_session.connected_at = Some(Instant::now());
@@ -5202,7 +5266,7 @@ impl ModelClientSession {
                     }
                 };
             let mut request = request;
-            let cache_comparison = if warmup {
+            let mut cache_comparison = if warmup {
                 None
             } else {
                 self.client.attach_cache_comparison(&client_setup, model_info, &mut request)
@@ -5489,6 +5553,19 @@ impl ModelClientSession {
             } else {
                 ModelAttemptProviderBaseline::FreshFullReplay
             };
+            if let Some(dispatch) = cache_comparison.as_mut() {
+                dispatch.connection = self.websocket_session.diagnostic_connection_id.clone().unwrap_or_default();
+                dispatch.incremental = previous_response_id_present;
+                let state = dispatch.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(last) = &state.last_cache_receipt {
+                    let idle = last.completed.elapsed();
+                    let forecast = last.forecast(dispatch.incremental && dispatch.connection == last.connection);
+                    trace!(target: "codex_core::client", forecast, ?idle, prior_input = ?last.input,
+                        prior_cached = ?last.cached, prior_incremental = last.incremental,
+                        responses = last.responses, idle_cache_risk = idle.as_secs() >= 240
+                            && last.input.is_some_and(|n| n >= 96_000), "cache forecast");
+                }
+            }
             let ResponsesWsRequest::ResponseCreate(ws_payload) = &mut ws_request;
             self.client
                 .prepare_response_items_for_request(&mut ws_payload.input);
@@ -6283,14 +6360,23 @@ fn map_response_stream(
     .inspect(move |event| {
         // Publish only admitted completions. This brief existing-owner lock has
         // no awaits/nested locks and does not wait for optional diagnostics.
-        if let Ok(ResponseEvent::Completed { response_id, .. }) = event.event()
+        if let Ok(ResponseEvent::Completed { response_id, token_usage, .. }) = event.event()
             && !response_id.is_empty() && response_id.len() <= 256
             && response_id.bytes().all(|byte| byte.is_ascii_alphanumeric()
                 || matches!(byte, b'_' | b'-' | b'.'))
-            && let Some((scope, owner)) = cache_comparison.as_ref()
+            && let Some(dispatch) = cache_comparison.as_ref()
         {
-            owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .latest_cache_comparison = Some((*scope, response_id.clone()));
+            let mut state = dispatch.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let responses = state.last_cache_receipt.as_ref()
+                .filter(|last| last.connection == dispatch.connection)
+                .map_or(1, |last| last.responses.saturating_add(1));
+            state.latest_cache_comparison = Some((dispatch.scope, response_id.clone()));
+            state.last_cache_receipt = Some(CacheReceipt {
+                completed: Instant::now(), connection: dispatch.connection.clone(), responses,
+                input: token_usage.as_ref().and_then(TokenUsage::known_input),
+                cached: token_usage.as_ref().and_then(TokenUsage::known_cached_input),
+                incremental: dispatch.incremental,
+            });
         }
     });
     map_response_events(

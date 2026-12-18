@@ -871,7 +871,10 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     let output_drained = process.output_is_closed();
     let failure_cause = failure_cause.or_else(|| process.failure_message());
     let streams_are_exact = snapshot.streams_are_exact && !tty;
-    let search_no_match =
+    let outcome = if process_exited && output_drained && !tty && !timed_out && failure_cause.is_none() {
+        process.result_scope.get().and_then(|scope| scope.outcome(exit_code, &snapshot))
+    } else { None };
+    let search_no_match = outcome == Some("no_match") ||
         crate::tools::context::ExecCommandToolOutput::classified_search_no_match_is_success(
             classified_search,
             exit_code,
@@ -897,6 +900,7 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         decoding_lossy: false,
         display_reduced: false,
         search_no_match,
+        outcome: outcome.map(str::to_owned),
         sandbox_denied: None,
         failure_cause,
         // Preserve a readable partial command-log locator too. Recovery
@@ -927,13 +931,14 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
                 (exit_code, metadata.failure_cause.as_deref()),
                 false,
                 search_no_match,
+                outcome,
                 (process_exited, output_drained),
                 exact_streams,
             )
             .await;
         if process_exited && output_drained {
             let mut signal = serde_json::json!({"outcome": if metadata.failure_cause.is_none()
-                && (exit_code == Some(0) || search_no_match) { "success" } else { "failure" }});
+                && (exit_code == Some(0) || search_no_match || outcome == Some("differences_found")) { "success" } else { "failure" }});
             let validation = process.validation();
             crate::tools::context::attach_command_validation(&mut signal,
                 snapshot.aggregated_output.as_slice(),

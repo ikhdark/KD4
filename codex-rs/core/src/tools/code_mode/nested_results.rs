@@ -440,6 +440,13 @@ pub(super) async fn retain_bulk_failed_cell_result(exec: &ExecContext, entry: &m
         return;
     };
     let summary_keys: &[&str] = match (entry["failed"].as_bool(), entry["tool_name"].as_str()) {
+        (Some(false), Some("apply_patch"))
+            if result["success"] == true && result["changes_exact"] == true
+                && result["outcome"] == "committed" && result["operation_id"].is_string()
+                && result["manifest"].is_array() =>
+        {
+            &["operation_id", "outcome", "environment_id", "changes_exact"]
+        }
         (Some(false), Some("exec_command" | "write_stdin"))
             if result["execution_state"] == "exited"
                 && result["process_exited"] == true
@@ -519,6 +526,19 @@ pub(super) async fn retain_bulk_failed_cell_result(exec: &ExecContext, entry: &m
         .iter()
         .filter_map(|key| result.get(*key).map(|value| ((*key).to_string(), value.clone())))
         .collect();
+    if entry["tool_name"] == "apply_patch" {
+        summary.insert("do_not_replay".into(), true.into());
+        summary.insert("review".into(), "unverified".into());
+        if let Some(entries) = result["manifest"].as_array() {
+            summary.insert("endpoint_count".into(), entries.len().into());
+            let endpoints = entries.iter().take(3).map(|e| serde_json::json!({
+                "path": e["path"], "after": e["after"],
+            })).collect::<Vec<_>>();
+            if serde_json::to_vec(&endpoints).is_ok_and(|bytes| bytes.len() <= 768) {
+                summary.insert("first_endpoints".into(), endpoints.into());
+            }
+        }
+    }
     // Keep the typed cause, correction, and any actionable retry history
     // inline. Spill only if the normal failure projection pays for the locator.
     if entry["failed"] == true

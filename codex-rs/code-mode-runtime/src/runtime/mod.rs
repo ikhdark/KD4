@@ -530,6 +530,7 @@ pub(crate) fn prewarm_runtime() {
 
 pub(crate) async fn spawn_runtime_with_catalog(
     stored_values: HashMap<String, StoredValue>,
+    preimages: Preimages,
     request: ExecuteRequest,
     enabled_tools: Arc<EnabledToolCatalog>,
     default_tool_timeout_ms: u64,
@@ -558,6 +559,7 @@ pub(crate) async fn spawn_runtime_with_catalog(
         enabled_tools,
         source,
         stored_values,
+        preimages,
         default_tool_timeout_ms,
         output_admission,
     };
@@ -671,7 +673,12 @@ fn report_runtime_panic(
     let _ = event_tx.send(RuntimeEvent::ThreadPanicked);
 }
 
+// Historical bytes only. Scoped to one runtime session, never persisted,
+// never a substitute for live file admission or a patch manifest.
+pub(crate) type Preimages = Arc<Mutex<VecDeque<(String, String, Arc<str>)>>>;
+
 struct RuntimeConfig {
+    preimages: Preimages,
     tool_call_id: String,
     enabled_tools: Arc<EnabledToolCatalog>,
     source: String,
@@ -1113,6 +1120,7 @@ pub(super) struct RuntimeState {
     unhandled_rejections: Vec<v8::Global<v8::Promise>>,
     untracked_rejections: usize,
     stored_values: HashMap<String, StoredValue>,
+    preimages: Preimages,
     total_stored_value_bytes: usize,
     stored_value_writes: HashMap<String, StoredValue>,
     storage_limit_rejected: bool,
@@ -1312,6 +1320,7 @@ fn run_runtime<'s>(
         unhandled_rejections: Vec::new(),
         untracked_rejections: 0,
         stored_values: config.stored_values,
+        preimages: config.preimages,
         total_stored_value_bytes,
         stored_value_writes: HashMap::new(),
         storage_limit_rejected: false,
@@ -1659,22 +1668,26 @@ fn send_result(
                 "retry_safe": false,
             }).to_string();
         }
-        if text.len() > MAX_ERROR_TEXT_BYTES {
-            if let Some(split) = text.find("\nHelper evidence:\n")
-                && split <= MAX_ERROR_TEXT_BYTES
-                && let Some(state) = scope.get_slot::<RuntimeState>()
-            {
-                // Emit the attachment once. Preserve the ordinary bounded
-                // diagnostic if the output owner could not admit it.
-                let attachment = FunctionCallOutputContentItem::InputText {
-                    text: text[split..].trim_start_matches('\n').to_owned(),
-                };
-                return if state.try_emit_output(attachment) {
-                    text[..split].to_owned()
-                } else {
-                    clip_runtime_error(&text)
-                };
+        if let Some((diagnostic, _)) = text.split_once("\nHelper evidence:\n")
+            && text.len() > 1024
+            && let Some(state) = scope.get_slot::<RuntimeState>()
+        {
+            let prefix = format!("Code mode helper evidence {}\n", uuid::Uuid::new_v4());
+            let bytes = prefix.len() + text.len();
+            if state.try_emit_output(FunctionCallOutputContentItem::InputText {
+                text: format!("{prefix}{text}"),
+            }) {
+                let mut end = diagnostic.len().min(640);
+                while !diagnostic.is_char_boundary(end) { end -= 1; }
+                return serde_json::json!({
+                    "kind":"code_mode_helper_failure", "version":1, "attachment":"evidence",
+                    "diagnostic":&diagnostic[..end], "evidence_prefix":prefix,
+                    "evidence_bytes":bytes, "retry_safe":false,
+                }).to_string();
             }
+            return clip_runtime_error(&text);
+        }
+        if text.len() > MAX_ERROR_TEXT_BYTES {
             // Error frames stay small, but settled helper evidence belongs
             // in the existing bounded content/artifact path before clipping.
             if text.contains("\nHelper ")

@@ -62,6 +62,7 @@ impl CellActor {
         request: CellRequest,
         catalog: Arc<crate::runtime::EnabledToolCatalog>,
         stored_values: HashMap<String, StoredValue>,
+        preimages: crate::runtime::Preimages,
         host: Arc<H>,
         initial_observe_mode: ObserveMode,
         cell_state: Arc<CellState>,
@@ -82,6 +83,7 @@ impl CellActor {
         let output_admission = Arc::new(OutputAdmission::new(MAX_BUFFERED_OUTPUT_BYTES));
         let (runtime_tx, runtime_terminate_handle, start_gate) = crate::runtime::spawn_runtime_with_catalog(
             stored_values,
+            preimages,
             runtime_request(request),
             catalog,
             default_tool_timeout_ms,

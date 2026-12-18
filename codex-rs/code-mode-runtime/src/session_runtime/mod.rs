@@ -418,6 +418,7 @@ pub(crate) struct SessionRuntime<D: SessionRuntimeDelegate> {
 struct Inner<D: SessionRuntimeDelegate> {
     // Cells snapshot keys but share immutable payloads; later commits cannot change their view.
     stored_values: Mutex<HashMap<String, StoredValue>>,
+    preimages: crate::runtime::Preimages,
     // Serialize snapshot revisions without locking readers or the cell phase
     // during I/O. A blocking transaction keeps this guard after wait expiry.
     commit_gate: Arc<Mutex<()>>,
@@ -475,6 +476,7 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
         Self {
             inner: Arc::new(Inner {
                 stored_values: Mutex::new(HashMap::new()),
+                preimages: Default::default(),
                 commit_gate: Arc::new(Mutex::new(())),
                 durable_state: tokio::sync::OnceCell::new(),
                 restored_cell_ids: StdMutex::new(std::collections::HashSet::new()),
@@ -993,6 +995,7 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
                 request,
                 catalog,
                 stored_values,
+                Arc::clone(&self.inner.preimages),
                 host,
                 initial_observe_mode,
                 Arc::clone(&cell_state),

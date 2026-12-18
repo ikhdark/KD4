@@ -47,7 +47,8 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
         (Array.isArray(receipt.pending_deferred_completions) &&
           receipt.pending_deferred_completions.length === 0));
     const isSettledSearchMiss = (receipt) =>
-      receipt.exit_code === 1 && receipt.search_no_match === true &&
+      receipt.exit_code === 1 && (receipt.search_no_match === true ||
+        (receipt.outcome === "differences_found" && receipt.success === true)) &&
       receipt.execution_state === "exited" && receipt.process_exited === true &&
       receipt.output_drained === true;
     // Read and graph batches settle independently; resolution of the batch
@@ -68,9 +69,9 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
     // read_file can deliver a successful discovery observation without
     // acquiring the source. The filename does not make it an optional input.
     const isReadSourceAbsent = (item) =>
-      item?.read_mode === "not_found" && item.file_complete === false &&
-      item.selection_status === "failed" &&
-      typeof item.path === "string" && typeof item.environment_id === "string";
+      typeof item?.path === "string" && typeof item.environment_id === "string" &&
+      ((item.read_mode === "not_found" && item.file_complete === false && item.selection_status === "failed") ||
+        (item.status === "not_found" && item.exists === false));
     const defaultRejection = (value) => {
       let reason = "postcondition failed";
       const accepted = resultItems(value).every((result) => {

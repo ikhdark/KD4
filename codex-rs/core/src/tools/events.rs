@@ -749,7 +749,8 @@ async fn emit_exec_stage(
                     && (exit_code == Some(0)
                         || ctx
                             .output_metadata
-                            .is_some_and(|metadata| metadata.search_no_match))
+                            .is_some_and(|metadata| metadata.search_no_match ||
+                                (exit_code == Some(1) && metadata.outcome.as_deref() == Some("differences_found"))))
                 {
                     ExecCommandStatus::Completed
                 } else {

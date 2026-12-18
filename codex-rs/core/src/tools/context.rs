@@ -1386,6 +1386,7 @@ impl ApplyPatchToolOutput {
                 remaining_diff_bytes -= rendered.prefix.len();
                 let mut change = serde_json::json!({
                     "path": applied.path, "kind": kind, "move_path": move_path,
+                    "canonical_uri": applied.path_uri().to_string(),
                     "outcome": "committed",
                     "write_receipt": applied.write_receipt,
                     "diff_complete": rendered.prefix.len() == rendered.bytes,
@@ -2069,6 +2070,7 @@ impl ToolOutput for ExecCommandToolOutput {
             || (self.process_exited
                 && self.exit_code != Some(0)
                 && !self.search_no_match_is_success()
+                && !self.comparison_completed()
                 && !cancellation_confirmed)
         {
             ToolOutputOutcome::Failure
@@ -2076,6 +2078,7 @@ impl ToolOutput for ExecCommandToolOutput {
             ToolOutputOutcome::Yielded
         } else if self.exit_code == Some(0)
             || self.search_no_match_is_success()
+            || self.comparison_completed()
             || cancellation_confirmed
         {
             ToolOutputOutcome::Success
@@ -2307,6 +2310,8 @@ impl ToolOutput for ExecCommandToolOutput {
             output_drained: Option<bool>,
             #[serde(skip_serializing_if = "Option::is_none")]
             search_no_match: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            outcome: Option<&'static str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             mixed_search: Option<JsonValue>,
             output_complete: bool,
@@ -2543,6 +2548,7 @@ impl ToolOutput for ExecCommandToolOutput {
             process_exited: self.process_exited,
             output_drained: self.output_drained(),
             search_no_match: self.search_no_match_is_success().then_some(true),
+            outcome: self.result_outcome(),
             mixed_search: streams.filter(|_| streams_complete == Some(true))
                 .and_then(|[stdout, stderr]| self.mixed_search(stdout, stderr)),
             output_complete: self.process_exited
@@ -3348,7 +3354,18 @@ impl ExecCommandToolOutput {
         }
     }
 
+    fn result_outcome(&self) -> Option<&'static str> {
+        if self.sandbox_denied || self.error.is_some() || !self.process_exited || self.process_id.is_some()
+            || self.session_capabilities.is_some_and(|caps| caps.shutdown.is_some()) { return None; }
+        self.search_scope.as_ref()?.outcome(self.exit_code, self.process_output.as_deref()?)
+    }
+
+    fn comparison_completed(&self) -> bool {
+        self.exit_code == Some(1) && self.result_outcome() == Some("differences_found")
+    }
+
     pub(crate) fn search_no_match_is_success(&self) -> bool {
+        (self.exit_code == Some(1) && self.result_outcome() == Some("no_match")) ||
         Self::classified_search_no_match_is_success(
             self.search_no_match && !self.sandbox_denied,
             self.exit_code,

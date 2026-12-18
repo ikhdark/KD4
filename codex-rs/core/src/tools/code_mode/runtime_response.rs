@@ -438,7 +438,7 @@ pub(super) async fn handle_runtime_response(
         // A script printing only result.output must not hide a crashed or
         // unstarted command behind later successful output.
         if (state["exit_code"].as_i64().is_some_and(|code| code != 0)
-            && !(state["search_no_match"] == true && state["exit_code"] == 1)
+            && !((state["search_no_match"] == true || (state["outcome"] == "differences_found" && state["success"] == true)) && state["exit_code"] == 1)
             && !cancellation_confirmed(state))
             || state["execution_state"] == "unknown"
             || state["execution_state"] == "not_started"

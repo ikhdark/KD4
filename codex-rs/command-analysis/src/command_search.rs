@@ -38,6 +38,34 @@ pub fn rg_search_no_match_eligible(command: &[String], shell_wrapper_is_owned: b
                 && codex_shell_command::is_safe_command::plain_rg_status_candidate(argv)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitOne {
+    NoMatch,
+    Differences,
+    FormatCheck,
+}
+
+/// Only direct, attributed launches. Parse flags before the path separator;
+/// never infer an outcome from a shell command line or diagnostic text alone.
+pub fn exit_one_candidate(argv: &[String], image: &str) -> Option<ExitOne> {
+    let name = Path::new(argv.first()?).file_name()?.to_str()?.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    if !image.eq_ignore_ascii_case(&format!("{name}.exe")) { return None; }
+    let args = &argv[1..];
+    let first = args.first()?.as_str();
+    let has = |flag: &str| args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| arg == flag);
+    match name {
+        "git" if first == "diff" && (has("--no-index") || has("--exit-code") || has("--quiet")) =>
+            Some(ExitOne::Differences),
+        "diff" | "cmp" | "fc" if args.len() >= 2 => Some(ExitOne::Differences),
+        "git" if first == "grep" && args.len() >= 2 => Some(ExitOne::NoMatch),
+        "grep" | "findstr" => Some(ExitOne::NoMatch),
+        "rustfmt" if has("--check") => Some(ExitOne::FormatCheck),
+        "cargo" if first == "fmt" && args.iter().any(|arg| arg == "--check") => Some(ExitOne::FormatCheck),
+        _ => None,
+    }
+}
+
 struct SearchDiagnosticBudget {
     remaining: usize,
     deadline: Instant,

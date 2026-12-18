@@ -44,14 +44,13 @@ impl ExecCommandToolOutput {
 /// The ledger can retain exact terminal pipes independently of a live
 /// process. Bind operand identity to that incarnation before registration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BoundSearch {
-    kind: RgRecordKind,
-    roots: Vec<SearchRoot>,
-    indices: Vec<Option<usize>>,
+pub(crate) enum BoundSearch {
+    Rg { kind: RgRecordKind, roots: Vec<SearchRoot>, indices: Vec<Option<usize>> },
+    ExitOne(codex_command_analysis::command_search::ExitOne),
 }
 
 impl BoundSearch {
-    pub(crate) fn bind(scope: RgRecordScope, receipt: &ProcessStartSnapshot) -> Option<Self> {
+    pub(crate) fn bind(argv: &[String], scope: Option<RgRecordScope>, receipt: &ProcessStartSnapshot) -> Option<Self> {
         if receipt.dropped_details != 0 || receipt.requested_root_starts_observed != 1 {
             return None;
         }
@@ -66,10 +65,14 @@ impl BoundSearch {
             .file_name()?
             .to_str()?;
         let environment = launch.environment.as_ref()?;
+        if environment.launcher_kind != "direct_executable" || environment.shell.is_some() {
+            return None;
+        }
+        let Some(scope) = scope else {
+            return codex_command_analysis::command_search::exit_one_candidate(argv, image).map(Self::ExitOne);
+        };
         let roots = environment.search_roots.as_ref()?;
         if !image.eq_ignore_ascii_case("rg.exe")
-            || environment.launcher_kind != "direct_executable"
-            || environment.shell.is_some()
             || roots.len() != scope.operands.len()
             || roots.iter().map(|root| {
                 root.requested.len() + root.resolved.as_ref().map_or(0, String::len)
@@ -85,15 +88,35 @@ impl BoundSearch {
             return None;
         }
 
-        Some(Self {
+        Some(Self::Rg {
             kind: scope.kind,
             roots: roots.clone(),
             indices: scope.operands.into_iter().map(|(_, index)| index).collect(),
         })
     }
 
+    pub(crate) fn outcome(&self, exit: Option<i32>, snapshot: &crate::unified_exec::ProcessOutputSnapshot)
+        -> Option<&'static str>
+    {
+        use codex_command_analysis::command_search::ExitOne;
+        if !snapshot.output_closed || !snapshot.streams_are_exact { return None; }
+        if exit == Some(1) && snapshot.stderr.is_empty() {
+            match self {
+                Self::ExitOne(ExitOne::Differences) => return Some("differences_found"),
+                Self::ExitOne(ExitOne::NoMatch) if snapshot.stdout.is_empty() => return Some("no_match"),
+                Self::ExitOne(ExitOne::FormatCheck) if snapshot.stdout.starts_with(b"Diff in ") =>
+                    return Some("format_differences"),
+                _ => {}
+            }
+        }
+        if exit != Some(2) { return None; }
+        let mixed = self.diagnostic(std::str::from_utf8(&snapshot.stdout).ok()?,
+            std::str::from_utf8(&snapshot.stderr).ok()?)?;
+        (mixed["other_stderr_lines"] == 0).then_some("partial_paths")
+    }
+
     pub(crate) fn diagnostic(&self, stdout: &str, stderr: &str) -> Option<Value> {
-        let roots = &self.roots;
+        let Self::Rg { kind, roots, indices } = self else { return None };
         let mut missing = Vec::new();
         let mut other = 0;
         let mut failed = vec![false; roots.len()];
@@ -104,7 +127,7 @@ impl BoundSearch {
                 continue;
             };
             failed[index] = true;
-            let Some(args_index) = self.indices[index] else {
+            let Some(args_index) = indices[index] else {
                 other += 1;
                 continue;
             };
@@ -131,7 +154,7 @@ impl BoundSearch {
             .map(|(root, _)| spelling(&root.requested))
             .collect();
         let (first, spelling_on_pipe, source_line) = stdout.lines().enumerate().find_map(|(i, row)| {
-            let (original, line) = record_path(self.kind, row)?;
+            let (original, line) = record_path(*kind, row)?;
             if original.len() > 2048 {
                 return None;
             }
@@ -156,7 +179,7 @@ impl BoundSearch {
                 });
             in_scope.then_some((i, original, line))
         })?;
-        let kind = match self.kind {
+        let kind = match kind {
             RgRecordKind::ListedPath => "listed_path",
             RgRecordKind::MatchingPath => "matching_path",
             RgRecordKind::NumberedHit => "numbered_hit",

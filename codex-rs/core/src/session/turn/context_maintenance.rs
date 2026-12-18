@@ -620,6 +620,7 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
     sess: &Session,
     turn_context: &TurnContext,
     delivered: Option<&[ResponseItem]>,
+    cold_boundary: bool,
     cancellation_token: &CancellationToken,
 ) -> bool {
     if cancellation_token.is_cancelled() {
@@ -708,6 +709,7 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
         cached_input_cost_ratio(turn_context);
     observation.supporting_state = serde_json::json!({
         "target_tokens":target, "excess_tokens":excess,
+        "cold_boundary":cold_boundary,
         "headroom_tokens":headroom,
         "carried_tokens":carried, "rewritten_tokens":rewritten,
         "charged_this_request_tokens":charged_this_request,
@@ -716,7 +718,9 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
         "cached_cost_denominator":cached_cost_denominator,
     });
     let rent_covers_rewrite = |rent: u64, suffix: u64| {
-        u128::from(rent) * cached_cost_numerator
+        // A long-idle continuation already requires rotation and likely
+        // replay. Coalesce that boundary, not ordinary uncertain reconnects.
+        cold_boundary || u128::from(rent) * cached_cost_numerator
             >= u128::from(suffix) * (cached_cost_denominator - cached_cost_numerator)
     };
     if !rent_covers_rewrite(carried, rewritten) {
@@ -1092,7 +1096,8 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
         0
     };
     let candidate = sess.clone_history().await;
-    let (mut call_ids, _, decisions) = candidate.pressure_retirement_decision(kept_generations, excess);
+    let (mut call_ids, selection_saved, decisions) =
+        candidate.pressure_retirement_decision(kept_generations, excess);
     observation.output_decisions = decisions;
     observation.selected_outputs = call_ids.len();
     if call_ids.is_empty() {
@@ -1149,25 +1154,27 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
         observation.outcome = "insufficient_reclaim";
         return false;
     }
-    // Try one later cut only for live routine soft relief. Both limit scopes
-    // use the same absolute reclaim; body scope additionally needs an established
-    // prefill. Hard relief, projected admission and failure recovery keep the
-    // original selection.
+    // A fitting physical-window batch may also have a later cut. Preserve
+    // its full reclaim, including overshoot, before comparing the prefix.
+    // Pending inputs are replanned after relief; never relax their admission.
+    let hard_limit = hard_reclaim > 0;
+    let trial_target = if hard_limit { excess.max(selection_saved) } else { excess };
+    let required_saving = if hard_limit { saved } else { saved.min(soft_reclaim as i64) };
     let scope_has_baseline = match turn_context.config.model_auto_compact_token_limit_scope {
         AutoCompactTokenLimitScope::Total => true,
         AutoCompactTokenLimitScope::BodyAfterPrefix => {
             status.auto_compact_window_prefill_tokens.is_some()
         }
     };
-    if projected_pressure.is_none()
-        && hard_reclaim == 0
+    if (projected_pressure.is_none() || hard_limit)
         && kept_generations == CONTEXT_PRESSURE_KEPT_GENERATIONS
         && scope_has_baseline
+        && !cancellation_token.is_cancelled()
     {
         let (ids, estimate, decisions) = candidate.pressure_retirement_later_cut(
-            kept_generations, excess, &call_ids[0], call_ids.len(),
+            kept_generations, trial_target, &call_ids[0], call_ids.len(),
         );
-        if !ids.is_empty() && ids.len() <= call_ids.len() && estimate >= excess {
+        if !ids.is_empty() && ids.len() <= call_ids.len() && estimate >= trial_target {
             let baseline_decisions = std::mem::replace(&mut observation.output_decisions, decisions);
             observation.selected_outputs = ids.len();
             let trial = checkpoint_for(&ids, &observation);
@@ -1179,7 +1186,7 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
                 // A later item boundary alone says nothing about the cost of
                 // the remaining suffix. Keep the target headroom (or the
                 // baseline's reclaim if already below target) as well.
-                if fits(trial_saved) && trial_saved >= saved.min(soft_reclaim as i64) {
+                if fits(trial_saved) && trial_saved >= required_saving {
                     let (baseline_prefix, _, baseline_suffix) =
                         candidate.retirement_sampling_rewrite(&baseline_rewrite, modalities);
                     let (trial_prefix, _, trial_suffix) =
@@ -1198,7 +1205,7 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
                             let final_saved = calibrated_before.saturating_sub(
                                 sess.calibrated_prompt_tokens(turn_context, final_after).await,
                             );
-                            if fits(final_saved) && final_saved >= saved.min(soft_reclaim as i64) {
+                            if fits(final_saved) && final_saved >= required_saving {
                                 call_ids = ids;
                                 saved = final_saved;
                                 observation.estimated_saved_tokens = saved;

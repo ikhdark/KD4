@@ -625,6 +625,18 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
     },
     writable: true, configurable: true,
   });
+  const errorSerializer = NativeError.prototype.toJSON;
+  // Storage has already serialized ordinary errors through canonicalError.
+  // They are opaque diagnostics, not native receipts. Never import provenance
+  // from their projected fields or accept a caller-selected serializer.
+  const errorPrototypes = new Set([TypeError.prototype, RangeError.prototype, SyntaxError.prototype,
+    URIError.prototype, ReferenceError.prototype, EvalError.prototype, AggregateError.prototype]);
+  function storedDiagnostic(value, proto) {
+    const base = NativeError.prototype;
+    return isNativeError(value) && !descriptor(value, 'toJSON') &&
+      (proto === base || (errorPrototypes.has(proto) && prototype(proto) === base && !descriptor(proto, 'toJSON'))) &&
+      prototype(base) === objectPrototype && descriptor(base, 'toJSON')?.value === errorSerializer;
+  }
   function same(value, original, depth = 0) {
     if (value === original) return true;
     if (depth >= 128 || value === null || original === null ||
@@ -647,27 +659,28 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
   // Root memoization is safe only if this serialization cannot execute user
   // code between rows. Inspect data descriptors without calling getters or
   // proxy traps, including roots referenced only by selected fragments.
-  function inert(value, seen, depth = 0, allowCommandOutput = false) {
+  function inert(value, seen, depth = 0, storing = false) {
     if (typeof value === 'function') return false;
     if (value === null || typeof value !== 'object') return true;
     if (depth >= 128 || isProxy(value)) return false;
     if (seen.has(value)) return true;
     seen.add(value);
     const proto = prototype(value);
-    if (proto !== null && proto !== objectPrototype && proto !== arrayPrototype) return false;
+    if (proto !== null && proto !== objectPrototype && proto !== arrayPrototype)
+      return storing && storedDiagnostic(value, proto);
     if (prototype(objectPrototype) !== null || prototype(arrayPrototype) !== objectPrototype ||
         descriptor(objectPrototype, 'toJSON') || descriptor(arrayPrototype, 'toJSON')) return false;
     for (const name of keys(value)) {
       const field = descriptor(value, name);
       // Derived views are non-enumerable and never part of stored JSON.
-      if (allowCommandOutput && field && !field.enumerable &&
+      if (storing && field && !field.enumerable &&
           ((name === 'changed' && isHistoryRow(value)) ||
            ((name === 'snapshot' || name === 'all_files') && historyOf(value)))) continue;
-      if (allowCommandOutput && name === 'output' && isCommandOutput(value, field)) continue;
-      if (!field || !('value' in field) || !inert(field.value, seen, depth + 1, allowCommandOutput)) return false;
+      if (storing && name === 'output' && isCommandOutput(value, field)) continue;
+      if (!field || !('value' in field) || !inert(field.value, seen, depth + 1, storing)) return false;
     }
     const entry = get(value);
-    return !entry?.root || inert(entry.root, seen, depth + 1, allowCommandOutput);
+    return !entry?.root || inert(entry.root, seen, depth + 1, storing);
   }
   // Native escaping won a narrow ASCII probe; this predicate instead avoids
   // allocating that full escaped copy. Match JSON's lone-surrogate rules.
@@ -1492,6 +1505,9 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => 
       };
       const visit = (item, path, depth) => {
         if (!item || typeof item !== 'object' || depth >= 128) return;
+        // canonicalError replaces this subtree with data. Continue visiting
+        // its siblings, including intact read receipts in a mixed batch.
+        if (isNativeError(item)) return;
         const review = reviewField(item);
         if (review) {
           const hidden = descriptor(item, review).value;

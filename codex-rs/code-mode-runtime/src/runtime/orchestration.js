@@ -1135,10 +1135,8 @@
               ? `native file read failed: ${reason.replace(/[\r\n]+/g, " ").slice(0, 300)}`
               : "native file read returned no usable receipt", { initial });
           }
-          // A missing README or AGENTS file is a settled native observation.
-          // Report it as itself, not as an incomplete read worth retrying.
           if (initial.read_mode === "not_found")
-            fail(typeof initial.delivery_note === "string" ? initial.delivery_note : "file not found", { initial });
+            return {initial, missing:true, file_complete:false};
           const evidence = {
             initial,
             pages: [],
@@ -1372,6 +1370,14 @@
       const byPath = new Map(unique.map((path, i) => [path, settled[i]]));
       return requested.map((path) => {
         const row = byPath.get(path);
+        if (row.value?.missing) {
+          const {initial} = row.value;
+          // Remain rejected for dependency and batch consumers, but carry
+          // only inert data so the entire batch can round-trip through store.
+          return {path, status:"rejected", missing:true, exists:false, file_complete:false,
+            candidates:initial.existing_paths ?? [],
+            reason:{message:initial.delivery_note, evidence:{initial}}};
+        }
         const file_complete = row.status === "fulfilled" && row.value.file_complete === true;
         const initial = row.value?.initial;
         // The same hash, also beside the row's other facts. Scripts look for it
@@ -1406,6 +1412,7 @@
   // Project an existing full read; do not reopen a file or discard its receipt.
   Object.defineProperty(globalThis, "full_read_text", {
     value: function full_read_text(row) {
+      if (row?.missing) fail("path not found on disk: " + row.path + " (check list_files or module path)", row);
       if (row?.status === "rejected") throw row.reason;
       const value = row?.value, initial = value?.initial;
       if (row?.status !== "fulfilled" || value?.file_complete !== true ||
@@ -2606,6 +2613,7 @@
         // Collection failed, not necessarily the process. Keep the handle and
         // terminal facts but never admit this wrapper as a successful dependency.
         evidence.success = false;
+        evidence.ok = false;
         // A collected terminal is this list's last observation; print it once.
         // This aliases display only: success stays false, the evidence whole.
         registerCommandEvidence(evidence, true);
@@ -2775,7 +2783,8 @@
             // Keep observation-only, recovered and cancelled outcomes separate.
             const shutdownConfirmed = current.session_capabilities?.shutdown === "shutdown_confirmed";
             const accepted = expected_exit_code === undefined
-              ? current.exit_code === 0 || (current.exit_code === 1 && current.search_no_match === true) || shutdownConfirmed
+              ? current.exit_code === 0 || (current.exit_code === 1 && (current.search_no_match === true ||
+                (current.outcome === "differences_found" && current.success === true && current.output_drained === true))) || shutdownConfirmed
               : current.exit_code === expected_exit_code && current.output_drained === true &&
                 current.status_only !== true && current.completion_recovered !== true &&
                 current.tool_failure == null && !shutdownConfirmed;
@@ -2785,9 +2794,11 @@
                 reject("exact separate command streams are unavailable from the closed owner; retain these observations, do not restart the command", evidence);
               if (retainedBytes > max_bytes)
                 reject("command settled but its completed evidence exceeded the byte limit; retain these observations, do not restart the command", evidence);
-              // Collection can accept a search miss or an explicitly expected
-              // failure. Mirror only a known terminal outcome, never infer one.
-              if (typeof current.success === "boolean") evidence.success = current.success;
+              evidence.ok = current.exit_code === 0 && current.output_drained === true &&
+                current.success !== false && !shutdownConfirmed && current.status_only !== true &&
+                current.tool_failure == null && current.error == null;
+              evidence.success = current.success ?? evidence.ok;
+              if (current.outcome) evidence.outcome = current.outcome;
               registerCommandEvidence(evidence, true);
               return evidence;
             }

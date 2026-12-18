@@ -77,7 +77,7 @@ static GRAPH: BootstrapScript = BootstrapScript::new(
 );
 static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
     concat!(
-        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys) => {\n",
+        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes) => {\n",
         include_str!("search_pagination.js"), "\n",
         include_str!("batch_workflows.js"), "\n",
         include_str!("orchestration.js"), "\n",
@@ -251,9 +251,11 @@ pub(super) fn install_globals<'s>(
         super::callbacks::callback_capacity_available)?;
     let expired_search_keys = helper_function(scope, "expiredSearchKeys",
         super::callbacks::expired_search_keys_callback)?;
+    let snapshot_bytes = helper_function(scope, "snapshotBytes", super::callbacks::snapshot_bytes)?;
     factory.call(scope, receiver, &[
         register.into(), register_command, observe_graph.into(), read_file_full_snapshot.into(),
         callback_capacity.into(), expired_search_keys.into(),
+        snapshot_bytes.into(),
     ])
         .ok_or_else(|| "failed to initialize orchestration helpers".to_string())?;
     Ok(())

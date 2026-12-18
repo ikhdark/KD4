@@ -374,6 +374,7 @@ pub(crate) struct UnifiedExecProcess {
     // reporting can wait.
     launch_observed_at: std::time::Instant,
     incarnation: std::sync::OnceLock<uuid::Uuid>,
+    pub(super) result_scope: std::sync::OnceLock<Arc<crate::tools::context::BoundSearch>>,
     validation: std::sync::OnceLock<crate::validation::CommandValidation>,
     process_handle: Arc<ExecCommandSession>,
     owner_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
@@ -572,6 +573,7 @@ impl UnifiedExecProcess {
             environment: std::sync::OnceLock::new(),
             validation: std::sync::OnceLock::new(),
             incarnation: std::sync::OnceLock::new(),
+            result_scope: std::sync::OnceLock::new(),
             process_handle,
             owner_runtime: std::sync::OnceLock::new(),
             output_tx,

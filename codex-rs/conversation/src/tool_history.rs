@@ -386,6 +386,8 @@ struct CheckpointPins {
     original_model_tokens: usize,
     base: CheckpointPin,
     enriched: Option<CheckpointPin>,
+    qualified: Option<CheckpointPin>,
+    stale_qualified: Option<CheckpointPin>,
     stale_base: CheckpointPin,
     stale_enriched: Option<CheckpointPin>,
 }
@@ -3600,6 +3602,7 @@ impl ToolHistoryState {
             let base = CheckpointPin::new(serde_json::to_string(&pin).ok()?);
             const MAX_NESTED_READS: usize = 4;
             let mut reads = Vec::new();
+            let mut coverage = Vec::new();
             let mut omitted = 0usize;
             for result in self.code_mode_nested_evidence.get(&candidate.call_id)
                 .into_iter().flat_map(|nested| nested.values())
@@ -3624,6 +3627,17 @@ impl ToolHistoryState {
                 if let Some(bytes) = output.get("canonical_bytes") {
                     read["canonical_bytes"] = bytes.clone();
                 }
+                // A matching source hash need not have delivered any content.
+                // Describe this observation, not freshness or cumulative coverage.
+                coverage.push(if output["unchanged"] == true || output["selection_status"] == "unchanged" {
+                    "identity_only"
+                } else if output["file_complete"] == true && output["complete"] == true {
+                    "full_file"
+                } else if output["file_complete"] == false && output["complete"] == true {
+                    "selection_only"
+                } else {
+                    "incomplete_or_unknown"
+                });
                 reads.push(read);
             }
             pin["source_dependencies_current"] = false.into();
@@ -3631,6 +3645,15 @@ impl ToolHistoryState {
             if let Some(object) = pin.as_object_mut() {
                 object.remove("source_dependencies_current");
             }
+            let variants = |pin: &mut serde_json::Value| {
+                let current = serde_json::to_string(&*pin).ok().map(CheckpointPin::new);
+                pin["source_dependencies_current"] = false.into();
+                let stale = serde_json::to_string(&*pin).ok().map(CheckpointPin::new);
+                if let Some(object) = pin.as_object_mut() {
+                    object.remove("source_dependencies_current");
+                }
+                (current, stale)
+            };
             let (enriched, stale_enriched) = if reads.is_empty() {
                 (None, None)
             } else {
@@ -3638,14 +3661,27 @@ impl ToolHistoryState {
                 if omitted > 0 {
                     pin["nested_reads_omitted"] = omitted.into();
                 }
-                let enriched = serde_json::to_string(&pin).ok().map(CheckpointPin::new);
-                pin["source_dependencies_current"] = false.into();
-                (enriched, serde_json::to_string(&pin).ok().map(CheckpointPin::new))
+                variants(&mut pin)
+            };
+            // Preserve the existing bytes for full-file batches. For mixed
+            // batches qualify each entry, keeping the compact variant if the
+            // alternative would drop source identities at the savings floor.
+            let (qualified, stale_qualified) = if coverage.iter().any(|scope| *scope != "full_file")
+                && let Some(entries) = pin.get_mut("nested_reads").and_then(serde_json::Value::as_array_mut)
+            {
+                for (entry, scope) in entries.iter_mut().zip(coverage) {
+                    entry["coverage"] = scope.into();
+                }
+                variants(&mut pin)
+            } else {
+                (None, None)
             };
             Some(Arc::new(CheckpointPins {
                 original_model_tokens: codex_utils_output_truncation::model_token_count(candidate.bounded_model_output.as_str()),
                 base,
                 enriched,
+                qualified,
+                stale_qualified,
                 stale_base,
                 stale_enriched,
             }))
@@ -3668,10 +3704,10 @@ impl ToolHistoryState {
                 && saved.saturating_mul(100)
                     >= original.saturating_mul(MINIMUM_RELATIVE_SAVINGS_PERCENT as usize)
         };
-        let (base, enriched) = if self.artifact_pin_source_invalidated(candidate) {
-            (&pins.stale_base, &pins.stale_enriched)
+        let (base, enriched, qualified) = if self.artifact_pin_source_invalidated(candidate) {
+            (&pins.stale_base, &pins.stale_enriched, &pins.stale_qualified)
         } else {
-            (&pins.base, &pins.enriched)
+            (&pins.base, &pins.enriched, &pins.qualified)
         };
         if !meets_savings(pins.original_model_tokens, base.model_tokens) {
             return None;
@@ -3687,7 +3723,7 @@ impl ToolHistoryState {
                 .saturating_sub(pin.estimated_tokens as u64);
             (meets_savings(raw, replacement) && estimate > 0).then_some((raw, replacement, estimate))
         };
-        let enriched = enriched.iter().filter(|pin| {
+        let enriched = qualified.iter().chain(enriched).filter(|pin| {
             meets_savings(pins.original_model_tokens, pin.model_tokens)
         });
         for pin in enriched.chain(std::iter::once(base)) {

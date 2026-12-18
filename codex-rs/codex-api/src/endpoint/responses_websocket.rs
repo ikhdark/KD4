@@ -850,8 +850,18 @@ impl ResponsesWebsocketConnection {
         self.telemetry.as_ref()?.logical_transport_id()
     }
 
+    pub fn closure_reason(&self) -> Option<&'static str> {
+        if self.retired.load(Ordering::Acquire) {
+            Some("stream_retired")
+        } else if self.pump_handle.is_finished() {
+            Some("pump_finished")
+        } else {
+            None
+        }
+    }
+
     pub async fn is_closed(&self) -> bool {
-        self.retired.load(Ordering::Acquire) || self.pump_handle.is_finished()
+        self.closure_reason().is_some()
     }
 
     /// Handoff must exclude an active response that may still retire the socket

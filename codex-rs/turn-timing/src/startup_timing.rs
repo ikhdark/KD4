@@ -55,6 +55,14 @@ impl StartupPhaseLog {
 }
 const MAX_STARTUP_LIFECYCLE_EVENTS: u32 = 128;
 
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct ReleaseFacts {
+    pub cause: &'static str,
+    pub age_ms: Option<u64>,
+    pub idle_ms: Option<u64>,
+    pub observed_responses: Option<u64>,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct StartupLifecycleEvent {
     version: u16,
@@ -68,6 +76,8 @@ pub struct StartupLifecycleEvent {
     connection_id: Option<String>,
     owner_id: Option<String>,
     reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release: Option<ReleaseFacts>,
     physical_attempt_id: Option<String>,
     tool_preparation_active: bool,
 }
@@ -109,6 +119,7 @@ pub struct StartupConnectionObservation {
     connection_id: String,
     owner_id: String,
     release_reason: &'static str,
+    release: Option<ReleaseFacts>,
 }
 
 impl StartupConnectionObservation {
@@ -119,8 +130,13 @@ impl StartupConnectionObservation {
     pub fn claimed(&self) {
         self.timing.record_lifecycle(
             "connection_claimed", Some(&self.connection_id), Some(&self.owner_id),
-            Some("adopted_by_ordinary_turn"),
+            Some("adopted_by_ordinary_turn"), None,
         );
+    }
+
+    pub fn release_with_facts(mut self, reason: &'static str, facts: ReleaseFacts) {
+        self.release = Some(facts);
+        self.release(reason);
     }
 
     pub fn release(mut self, reason: &'static str) {
@@ -132,7 +148,7 @@ impl Drop for StartupConnectionObservation {
     fn drop(&mut self) {
         self.timing.record_lifecycle(
             "connection_released", Some(&self.connection_id), Some(&self.owner_id),
-            Some(self.release_reason),
+            Some(self.release_reason), self.release,
         );
     }
 }
@@ -144,7 +160,7 @@ impl Drop for StartupToolPreparationGuard {
         let event = {
             let mut inner = self.0.inner();
             inner.tool_preparation_active = inner.tool_preparation_active.saturating_sub(1);
-            inner.lifecycle_event(self.0.clock.sample(), "tools_preparation_ended", None, None, None, None)
+            inner.lifecycle_event(self.0.clock.sample(), "tools_preparation_ended", None, None, None, None, None)
         };
         if let Some(event) = event { event.trace(); }
     }
@@ -395,10 +411,11 @@ impl StartupTimingState {
         connection: Option<&str>,
         owner: Option<&str>,
         reason: Option<&str>,
+        release: Option<ReleaseFacts>,
     ) {
         let event =
             self.inner()
-                .lifecycle_event(self.clock.sample(), kind, connection, owner, reason, None);
+                .lifecycle_event(self.clock.sample(), kind, connection, owner, reason, None, release);
         if let Some(event) = event {
             event.trace();
         }
@@ -408,7 +425,7 @@ impl StartupTimingState {
         let event = {
             let mut inner = self.inner();
             inner.tool_preparation_active = inner.tool_preparation_active.saturating_add(1);
-            inner.lifecycle_event(self.clock.sample(), "tools_preparation_started", None, None, None, None)
+            inner.lifecycle_event(self.clock.sample(), "tools_preparation_started", None, None, None, None, None)
         };
         if let Some(event) = event { event.trace(); }
         StartupToolPreparationGuard(Arc::clone(self))
@@ -417,15 +434,16 @@ impl StartupTimingState {
     pub fn observe_connection_ready(self: &Arc<Self>, speculative: bool) -> Option<StartupConnectionObservation> {
         let (connection_id, owner_id, event) = {
             let mut inner = self.inner();
-            if inner.completed_snapshot.is_some() { return None; }
+            // The startup snapshot freezes durations, not later socket lifetimes.
+            if inner.lifecycle_sequence > MAX_STARTUP_LIFECYCLE_EVENTS { return None; }
             let connection_id = uuid::Uuid::new_v4().to_string();
             let owner_id = uuid::Uuid::new_v4().to_string();
             let event = inner.lifecycle_event(self.clock.sample(), "connection_ready", Some(&connection_id), Some(&owner_id),
-                Some(if speculative { "speculative" } else { "ordinary" }), None);
+                Some(if speculative { "speculative" } else { "ordinary" }), None, None);
             (connection_id, owner_id, event)
         };
         if let Some(event) = event { event.trace(); }
-        Some(StartupConnectionObservation { timing: Arc::clone(self), connection_id, owner_id, release_reason: "owner_dropped" })
+        Some(StartupConnectionObservation { timing: Arc::clone(self), connection_id, owner_id, release: None, release_reason: "owner_dropped" })
     }
 
     /// Close router preparation at handoff without awaiting task cleanup.
@@ -439,7 +457,7 @@ impl StartupTimingState {
         inner.prewarm_cancel_requested = true;
         inner.prewarm_status = Some(status.to_string());
         inner.active.prewarm_preparation = 0;
-        let event = inner.lifecycle_event(self.clock.sample(), "cancellation_requested", None, None, Some(status), None);
+        let event = inner.lifecycle_event(self.clock.sample(), "cancellation_requested", None, None, Some(status), None, None);
         drop(inner);
         if let Some(event) = event { event.trace(); }
     }
@@ -459,6 +477,7 @@ impl StartupTimingState {
                 None,
                 None,
                 Some("session_shutdown"),
+                None,
                 None,
             )
         };
@@ -493,6 +512,7 @@ impl StartupTimingState {
                 None,
                 Some(transport),
                 attempt_id,
+                None,
             );
             let snapshot = inner.complete(sample);
             inner.diagnostics.push(StartupDiagnostic::FirstTransportSnapshot {
@@ -532,6 +552,7 @@ impl StartupTimingInner {
         owner: Option<&str>,
         reason: Option<&str>,
         physical_attempt_id: Option<&str>,
+        release: Option<ReleaseFacts>,
     ) -> Option<StartupLifecycleEvent> {
         // One explicit overflow marker; late cleanup remains observable after the frozen
         // duration snapshot, but cannot create an unbounded per-session event stream.
@@ -550,6 +571,7 @@ impl StartupTimingInner {
             connection_id: connection.map(str::to_owned),
             owner_id: owner.map(str::to_owned),
             reason: reason.map(str::to_owned),
+            release,
             physical_attempt_id: physical_attempt_id.map(str::to_owned),
             tool_preparation_active: self.tool_preparation_active > 0,
         };

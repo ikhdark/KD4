@@ -88,6 +88,9 @@ impl PlanToolOutput {
         if self.status_v1 {
             response["obligations"] = serde_json::json!(obligations);
         }
+        if response["obligations"].is_object() {
+            response["obligations"]["items"] = serde_json::json!(obligations.unresolved);
+        }
         if !obligations.unresolved.is_empty()
             && self.current_plan.plan.iter().all(|step| step.status == StepStatus::Completed)
         {

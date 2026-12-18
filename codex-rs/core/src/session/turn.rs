@@ -1379,6 +1379,11 @@ pub(crate) fn run_turn<'a>(
                         || (!has_pending_input
                             && !logical_generation_budget.has_regular_generation_capacity());
                     let mut token_status = token_status;
+                    let cache_forecast = if needs_follow_up {
+                        client_session.cache_forecast()
+                    } else {
+                        "unknown"
+                    };
                     if needs_follow_up
                         && !next_request_is_tool_free
                         && !token_status.token_limit_reached
@@ -1386,6 +1391,7 @@ pub(crate) fn run_turn<'a>(
                             sess.as_ref(),
                             turn_context.as_ref(),
                             client_session.effective_history().map(Arc::as_ref),
+                            cache_forecast == "cold",
                             &cancellation_token,
                         )
                         .await
@@ -1456,10 +1462,13 @@ pub(crate) fn run_turn<'a>(
                                 // budget boundary, even without a completed checklist.
                                 || (!has_pending_input
                                     && !logical_generation_budget.has_regular_generation_capacity())
-                                // A known warm prefix can make one more request cheaper than
-                                // invalidating it now. Never waive physical-window pressure.
-                                || (generation_cache_warm
-                                    && !token_status.full_context_window_limit_reached),
+                                // Recheck after tool waits. Unknown and replay retain
+                                // the receipt heuristic, never waive physical pressure.
+                                || (match cache_forecast {
+                                    "warm" => true,
+                                    "cold" => false,
+                                    _ => generation_cache_warm,
+                                } && !token_status.full_context_window_limit_reached),
                             token_status.active_context_tokens,
                             turn_context.model_context_window(),
                         );

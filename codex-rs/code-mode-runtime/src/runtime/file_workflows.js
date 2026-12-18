@@ -141,7 +141,7 @@
   // One builder for staging and publication. Staging resolves fresh literals
   // once. Publishing the resulting tuples never refreshes their guards.
   const planBuilder = {
-    async prepare(options) {
+    async prepare(options, preview = false) {
       const { update = [], replace = [], add = [], remove = [], guard = [] } =
         fileOptions("apply_patch_plan", options, ["update", "replace", "add", "remove", "guard"]);
       if (![update, replace, add, remove, guard].every(Array.isArray) ||
@@ -230,6 +230,7 @@
         if (!patchPath(path) || (!fresh && !patchHash(hash)) || typeof from !== "string" || !from ||
             typeof to !== "string" || !Number.isSafeInteger(count) || count < 0)
           throw new TypeError("expected a patch path, guarded tuple or fresh literal object, and nonnegative count");
+        if (fresh && preview) throw new TypeError("preview needs guarded literal tuples");
         if (fresh) acquire.add(path);
         return {path, hash, from, to, count};
       });
@@ -248,7 +249,7 @@
         guards.push("*** Guard File: " + path + "\n*** Expect: sha256:" + hash + "\n");
         return "*** Delete File: " + path + "\n";
       });
-      const paths = [...deletions.keys()];
+      const paths = preview ? [] : [...deletions.keys()];
       for (let i = 0; i < paths.length; i += 32) {
         const batch = paths.slice(i, i + 32);
         const rows = await read_files(batch, {
@@ -556,6 +557,13 @@
       if (found !== count) throw new Error("literal count mismatch in " + path + ": expected " + count + ", found " + found);
       return [path, file.hash, from, to, count];
     });
+    const guard = [];
+    for (const [path, file] of files) {
+      if (file.sites.length) continue;
+      guard.push([path, file.hash]);
+      files.delete(path);
+    }
+    if (guard.length + replace.length > patchLimit) throw new RangeError("too many edits and guards");
     const expected = Array.from(files, ([path, { original, hash, key, sites }]) => {
       const parts = [];
       let offset = 0;
@@ -570,12 +578,58 @@
       if (remainingChars < 0) throw new RangeError("preview exceeds 8 Mi UTF-16 units");
       parts.push(original.slice(offset));
       const text = parts.join("");
-      if (text === original) throw new Error("unused or unchanged original: " + path);
+      if (text === original) throw new Error("unchanged original: " + path);
       return { path, key, source_sha256: hash, text };
     });
-    return { plan: { replace }, expected };
+    return { plan: { replace, ...(guard.length && {guard}) }, expected };
   };
   Object.defineProperty(globalThis, "preview_replacements", { value: previewReplacements });
+
+  // Validate the same tuples as publication. No fresh guards, reads or
+  // filesystem assertions: creates and dependencies still require admission.
+  Object.defineProperty(globalThis, "preview_patch_plan", {
+    value: async function preview_patch_plan(plan, before = Array.from(originals.values(), v => v.row)) {
+      const {draft} = await planBuilder.prepare(plan, true);
+      const rows = new Map(), endpoints = new Set(), kinds = new Map();
+      for (const row of before) {
+        if (rows.has(row.path)) throw new Error("ambiguous original: " + row.path);
+        rows.set(row.path, row);
+      }
+      const claim = (kind, path, hash) => {
+        const row = rows.get(path), initial = row?.value?.initial;
+        if (kind !== "add" && (!initial || initial.git_source || initial.module_resolution ||
+            initial.source_sha256 !== hash || snapshotBytes(full_read_text(row)) !== hash))
+          throw new Error("missing or stale original: " + path);
+        if (!kinds.has(path)) {
+          const key = (initial?.path ?? path).replaceAll("\\", "/").toLowerCase();
+          if (endpoints.has(key)) throw new Error("aliased endpoint: " + path);
+          endpoints.add(key);
+          kinds.set(path, kind);
+        } else if (kinds.get(path) !== kind || !["replace","update"].includes(kind))
+          throw new Error("conflicting plan rows: " + path);
+        return row;
+      };
+      for (const kind of ["guard","remove","replace","update","add"])
+        for (const [path, hash] of draft[kind]) claim(kind, path, hash);
+      const selected = kind => Array.from(kinds).filter(([,k]) => k === kind).map(([p]) => rows.get(p));
+      const expected = [];
+      if (draft.update.length) expected.push(...source_batch(selected("update")).previewRanges(
+        draft.update.map(([p,,...rest]) => [p,...rest])).expected);
+      if (draft.replace.length) expected.push(...previewReplacements(selected("replace"),
+        draft.replace.map(([p,,...rest]) => [p,...rest])).expected);
+      for (const [path, content] of draft.add) {
+        if (rows.has(path) && !rows.get(path)?.missing) throw new Error("create target exists: " + path);
+        expected.push({path, text:typeof content === "string" ? content : content.map(line => line + "\n").join("")});
+      }
+      for (const [path, source_sha256] of draft.remove) expected.push({path, source_sha256, text:null});
+      const files = expected.map(({path, source_sha256, text}) => {
+        const preview_sha256 = text === null ? null : snapshotBytes(text);
+        if (text !== null && (!text.isWellFormed() || !preview_sha256)) throw new Error("invalid or oversized preview: " + path);
+        return {path, kind:kinds.get(path), before_sha256:source_sha256 ?? null, preview_sha256};
+      });
+      return {ok:true, plan:draft, expected, files};
+    },
+  });
 
   Object.defineProperty(globalThis, "review_replacements", {
     value: async function review_replacements(patch, before, edits) {
@@ -898,8 +952,68 @@
       ...(missing.length && {missing_ranges:"[before start,count,after start,count]", missing_context:missing})};
   });
 
-  // Keep bounded references, not extra copies of the caller's source text.
-  // Manifest URI, environment, digest and native provenance must all agree.
+  // Scratch files stay inside the ordinary guarded patch and mutation ledger.
+  // Only this cell's confirmed creates may be removed, never a discovered file.
+  const scratch = new Map();
+  const scratchPath = name => {
+    if (typeof name !== "string" || name.length > 200 ||
+        name.split(/[\\/]/).some(part => !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(part) ||
+          part.endsWith(".") || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(part)))
+      throw new TypeError("expected a relative scratch filename without traversal or device names");
+    return ".local/scratch/" + name.replaceAll("\\", "/");
+  };
+  const writeScratch = async files => {
+    if (!Array.isArray(files) || !files.length || files.length > 32)
+      throw new TypeError("expected 1–32 scratch files");
+    const add = files.map(({path, content}) => {
+      if (typeof content !== "string" || !content.isWellFormed()) throw new TypeError("expected UTF-8 content");
+      return [scratchPath(path), content];
+    });
+    const hashes = add.map(([,content]) => snapshotBytes(content));
+    if (hashes.some(hash => !patchHash(hash)) || new Set(add.map(([p]) => p.toLowerCase())).size !== add.length)
+      throw new Error("oversized or duplicate scratch file");
+    const patch = await apply_patch_plan({add});
+    if (!patch.success || !patch.changes_exact || patch.outcome !== "committed" ||
+        patch.changes.length !== add.length || patch.changes.some((change,i) =>
+          change.kind !== "add" || change.write_receipt?.sha256 !== hashes[i]))
+      throw Object.assign(new Error("scratch creation unverified; reconcile receipt, do not replay"), {evidence:patch});
+    add.forEach(([path],i) => scratch.set(path, hashes[i]));
+    return patch;
+  };
+  const removeScratch = async names => {
+    const targets = names === undefined ? [...scratch.keys()] : names.map(scratchPath);
+    if (!targets.length) return;
+    const remove = targets.map(path => {
+      if (!scratch.has(path)) throw new Error("not a scratch create owned by this cell: " + path);
+      return [path, scratch.get(path)];
+    });
+    const patch = await apply_patch_plan({remove});
+    if (!patch.success || !patch.changes_exact || patch.outcome !== "committed" ||
+        patch.changes.length !== remove.length || patch.changes.some(change => change.kind !== "delete"))
+      throw Object.assign(new Error("scratch cleanup unverified; reconcile changed paths"), {evidence:patch});
+    targets.forEach(path => scratch.delete(path));
+    return patch;
+  };
+  Object.defineProperty(globalThis, "write_scratch_files", {value:writeScratch});
+  Object.defineProperty(globalThis, "remove_scratch_files", {value:removeScratch});
+  Object.defineProperty(globalThis, "with_scratch_files", {
+    value: async (files, work) => {
+      if (typeof work !== "function") throw new TypeError("expected a scratch consumer");
+      const batch = files.map(({path,content}) => ({path,content}));
+      const names = batch.map(file => file.path);
+      await writeScratch(batch);
+      const [result] = await Promise.allSettled([Promise.resolve().then(() => work(".local/scratch"))]);
+      try { await removeScratch(names); }
+      catch (error) {
+        throw Object.assign(new Error("scratch cleanup failed; do not replay work", {cause:error}),
+          {evidence:{result, cleanup:error.evidence}});
+      }
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
+    },
+  });
+
+  // Keep bounded row references here and exact historical bytes in the host.
   const originals = new Map();
   const revisionKey = (env, uri, sha) => JSON.stringify([env, uri, sha]);
   let originalBytes = 0;
@@ -908,6 +1022,8 @@
     if (s.git_source || s.module_resolution || !s.canonical_uri || !patchHash(s.source_sha256) ||
         !Number.isSafeInteger(s.canonical_bytes) || s.canonical_bytes < 0 || s.canonical_bytes > 8388608) return;
     const key = revisionKey(s.environment_id, s.canonical_uri, s.source_sha256);
+    if (s.snapshot_original_utf8 || s.readback_sha256 === s.source_sha256)
+      snapshotBytes(full_read_text(row), key);
     const forget = k => {
       originalBytes -= originals.get(k).bytes;
       originals.delete(k);
@@ -939,26 +1055,45 @@
             !Array.isArray(patch.manifest) || !Array.isArray(before) || before.length > 32)
           throw new Error("expected an exact successful patch and up to 32 before rows");
         const prior = new Map();
-        const sources = Array.from(before);
-        if (arguments.length === 1) {
-          for (const entry of patch.manifest) {
-            if (entry.outcome !== "committed" || entry.before?.state !== "present") continue;
-            const id = revisionKey(patch.environment_id, entry.path, entry.before.sha256);
-            const found = originals.get(id);
-            if (!found || sources.length >= 32)
-              throw new Error("missing original; supply full before rows for " + entry.path);
-            sources.push(found.row);
-          }
-        }
-        for (const row of sources) {
+        for (const row of before) {
           const {initial, pages, file_complete} = row.value;
           const captured = {status:row.status, value:{initial, pages:Array.from(pages), file_complete}};
-          native(initial, "read_file", "source_sha256");
-          for (const page of captured.value.pages) native(page, "read_tool_output", "artifact_id");
+          const content = full_read_text(captured);
+          let admission = "native";
+          try {
+            native(initial, "read_file", "source_sha256");
+            for (const page of captured.value.pages) native(page, "read_tool_output", "artifact_id");
+          } catch (error) {
+            // A detached row can prove only its exact bytes, never native
+            // origin or freshness. The committed manifest below is mandatory.
+            if (!patch.manifest.some(entry => entry.path === initial.canonical_uri &&
+                entry.before?.sha256 === initial.source_sha256 && entry.before.bytes === initial.canonical_bytes &&
+                entry.outcome === "committed")) throw error;
+            admission = "manifest_digest";
+          }
+          if (initial.git_source || typeof content !== "string" || !content.isWellFormed() ||
+              snapshotBytes(content) !== initial.source_sha256)
+            throw new Error("modified before snapshot: " + initial.path);
           const key = publishedPathKey(initial.path);
           if (initial.module_resolution || !key || prior.has(key) || initial.environment_id !== patch.environment_id)
             throw new Error("invalid, duplicate or cross-environment before snapshot");
-          prior.set(key, {initial:{...initial}, content:full_read_text(captured)});
+          prior.set(key, {initial:{...initial}, content, admission});
+        }
+        for (const change of patch.changes) {
+          const key = publishedPathKey(change.path);
+          if (change.kind === "add" || prior.has(key)) continue;
+          const entry = patch.manifest.find(e => e.path === change.canonical_uri);
+          if (!key || entry?.before?.state !== "present") throw new Error("missing source endpoint");
+          const {sha256, bytes} = entry.before;
+          const id = revisionKey(patch.environment_id, entry.path, sha256);
+          const found = originals.get(id);
+          const content = found ? full_read_text(found.row) : snapshotBytes(id, sha256, true);
+          if (typeof content !== "string" || !content.isWellFormed() || snapshotBytes(content) !== sha256)
+            throw new Error("missing or changed original; supply full before rows for " + change.path);
+          prior.set(key, {content, admission:found ? "cell" : "session", initial:{
+            path:change.path, canonical_uri:entry.path, environment_id:patch.environment_id,
+            source_sha256:sha256, canonical_bytes:bytes, readback_sha256:sha256,
+          }});
         }
         const endpoints = new Map();
         for (const entry of patch.manifest) {
@@ -1023,6 +1158,7 @@
               (snapshot.snapshot_original_utf8 === true &&
                 (snapshot.canonical_sha256 ?? snapshot.source_sha256) === identity.sha256));
           if (entry?.operation !== (moving ? "move" : change.kind) ||
+              (source && change.canonical_uri != null && change.canonical_uri !== uri) ||
               (entry.role ?? null) !== (moving ? "source" : null) ||
               !(source ? matches(source.initial, entry.before, change.key) : entry.before?.state === "absent") ||
               ((moving || !row) && entry.after?.state !== "absent") ||
@@ -1039,6 +1175,7 @@
           const file = {path:change.path, kind:moving ? "move" : change.kind,
             ...(moving && {move_path:change.move_path}),
             before_sha256:source?.initial.source_sha256 ?? null,
+            before_admission:source?.admission ?? null,
             readback_sha256:initial?.source_sha256 ?? null, ...reviewSections(change, original, current, budget)};
           const changed = reviewSections(change.kind !== "update" ? change : {
             ...change, unified_diff:change.changed_headers, diff_complete:!!change.changed_headers,
@@ -1054,7 +1191,8 @@
           complete:files.every(file => file.complete),
           changes_complete:files.every(file => file.changed.complete), files}, "readbacks", readbacks);
       } catch (cause) {
-        throw Object.assign(new Error("patch review unverified; do not replay the write: " + (cause?.message ?? String(cause)),
+        throw Object.assign(new Error("patch review unverified; do not replay the write (operation " +
+          (patch?.operation_id ?? "unknown") + "): " + (cause?.message ?? String(cause)),
           {cause}), {evidence});
       }
     },
