@@ -575,7 +575,7 @@ impl CodeModeExecuteHandler {
         exec.session
             .services
             .code_mode_service
-            .record_cell_parent_call_id(&cell_id, &call_id);
+            .record_cell_parent_call_id(&cell_id, &call_id, (!args.deliver).then_some(args.code));
         exec.session
             .services
             .code_mode_service

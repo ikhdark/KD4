@@ -14,6 +14,14 @@
 - Keep the complete private run directory (reports, rollout ZIP, snapshots and replay evidence) under `KD4binarybench/astra-high/results/kd4/`, not scratch, unless the user specifies another destination. Report the saved path.
 - A/B benchmark harness implementations and performance claims on representative real workloads. Use enough comparable runs to distinguish the effect from noise; two runs are not sufficient.
 
+## Architectural rules
+
+- **Existing defect:** Fix it in place at its existing owner, including incorrect calculations.
+- **New responsibility:** Implement each genuinely new responsibility in its own focused module. Examples include draft recovery, structural edit protection, evidence consolidation and output deduplication.
+- **Extension of an existing capability:** Extend its owner for work within its responsibility. When new work has a natural independent boundary, use a focused module instead of continually expanding a large file. Do not reorganize correct code merely to change file sizes.
+- **Integration:** Reuse existing interfaces and shared functionality. Keep integration edits minimal. Leave correct, unrelated logic untouched.
+- **Audit:** Identify deficiencies before proposing changes. Don't rewrite working implementations merely because another arrangement is possible.
+
 ## Resolve competing edits
 - Resolve competing edits, including simultaneous agent edits, against current requirements and the actual path, not edit order or history. Trace callers, inputs, state changes, edge cases and failures.
 - Keep, combine or replace edits according to what they fix, preserve or risk. Prefer the smallest equivalent complete change; do not rewrite correct logic without concrete benefit.

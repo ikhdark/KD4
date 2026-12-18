@@ -43,6 +43,33 @@ pub(super) type RuntimeResponseOutput = (
     Result<Option<execute_handler::ValidatedDelivery>, JsonValue>,
 );
 
+// This is historical input, not an operation result or a proposed patch.
+// Offer a selector only after the thread's artifact owner accepts the bytes.
+async fn retain_edit_draft(
+    exec: &ExecContext,
+    cell_id: &str,
+    source: String,
+) -> Option<FunctionCallOutputContentItem> {
+    let call_id = exec
+        .session
+        .services
+        .code_mode_service
+        .cell_parent_call_id(&CellId::new(cell_id.to_owned()))?;
+    let draft = std::sync::Arc::new(codex_tools::CanonicalToolResult::text(source));
+    let artifact = exec
+        .session
+        .create_source_snapshot_artifact(call_id, std::sync::Arc::clone(&draft), None)
+        .await;
+    let id = artifact.artifact_id().filter(|_| artifact.complete)?;
+    Some(FunctionCallOutputContentItem::InputText {
+        text: serde_json::json!({"edit_draft_source": {
+            "artifact_id": id, "sha256": draft.sha256, "bytes": draft.exact_bytes,
+            "selectors": [{"kind":"bytes", "start":0, "end":draft.exact_bytes}],
+            "notice": "No nested mutation observed. If a guard skipped an edit, reuse needed text from this cell's input via tools.read_tool_output({artifact_id,selectors}). Do not execute the source or replay the cell. Recheck anchors and hashes before applying."
+        }}).to_string(),
+    })
+}
+
 pub(super) async fn handle_runtime_response(
     exec: &ExecContext,
     response: RuntimeResponse,
@@ -434,6 +461,17 @@ pub(super) async fn handle_runtime_response(
             ..
         }
     );
+    let mut draft_available = false;
+    if completed_cleanly && !observation_failed && packet.owner_observed
+        && packet.unsettled_nested_calls.is_empty()
+        && packet.settled_no_effect_calls == packet.nested_calls_admitted
+        && canonical_states.is_empty()
+        && let Some(source) = packet.edit_draft
+        && let Some(notice) = retain_edit_draft(exec, cell_id, source).await
+    {
+        post_tool_use_feedback.push(notice);
+        draft_available = true;
+    }
     for state in &canonical_states {
         // A script printing only result.output must not hide a crashed or
         // unstarted command behind later successful output.
@@ -514,7 +552,7 @@ pub(super) async fn handle_runtime_response(
     {
         signal[super::INTERRUPTION_CHECKPOINT_SIGNAL] = JsonValue::Bool(true);
     }
-    if quiet_code_mode_result {
+    if quiet_code_mode_result && !draft_available {
         output = merge_code_mode_signal(output, serde_json::json!({"quiet_code_mode_result": true}));
     }
     // The cell budget is the only projection in-cell recovery crosses after

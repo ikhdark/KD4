@@ -7,7 +7,6 @@ use std::time::Duration;
 use codex_code_mode::CellId;
 use codex_code_mode::CodeModeToolKind;
 use codex_protocol::tool_failure::ToolFailure;
-use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolName;
 use futures::FutureExt;
 use serde_json::Value as JsonValue;
@@ -155,7 +154,7 @@ pub(super) fn publish_rejection(
     identity: CallIdentity<'_>,
     tool_kind: CodeModeToolKind,
     payload: Option<&ToolPayload>,
-    message: &str,
+    failure: ToolFailure,
     duration: Duration,
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
 ) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
@@ -169,7 +168,7 @@ pub(super) fn publish_rejection(
         payload_json,
     );
     let result = serde_json::json!({
-        "tool_failure": ToolFailure::no_effects(ToolFailureCode::InvalidInput, message),
+        "tool_failure": failure,
         "payload_authority": "requested",
     });
     publish_envelope(

@@ -31,7 +31,9 @@ Review-only requests permit reporting, not edits. For authorized repairs, handle
             $crate::compiled_base_policy!(@$view "### Preserve guidance\n\n", r#"Preserve requirements, precedence, applicability, and defaults. Replace guidance only on explicit request, demonstrated obsolescence, or concrete incompatibility. Inspect the diff and undo only your unrelated changes.
 
 "#, "changes.guidance-preservation"),
-            $crate::compiled_base_policy!(@$view "### Preserve behavior\n\n", r#"Establish a defect or benefit before editing. Trace affected callers, consumers, compatibility, failure paths, and concurrency boundaries. Fix at the owner without prompt workarounds. Update affected integrations, live docs, and locators. Preserve valid behavior, interfaces, defaults, edge cases, and user work; avoid unrelated cleanup.
+            $crate::compiled_base_policy!(@$view "### Preserve behavior\n\n", r#"Establish a defect or benefit before editing. Trace affected callers, consumers, compatibility, failure paths, and concurrency boundaries. Fix existing defects in place at their owner without prompt workarounds. Update affected integrations, live docs, and locators. Preserve valid behavior, interfaces, defaults, edge cases, and user work; avoid unrelated cleanup.
+
+Extend the existing owner for work within its responsibility. Implement each genuinely new responsibility in its own focused module. Reuse existing interfaces and shared functionality. Keep integration edits minimal. When new work has a natural independent boundary, use a focused module instead of continually expanding a large file. Do not reorganize correct code merely to change file sizes.
 
 Extend working fixes unless insufficient. Reuse existing code, templates and tools; generate only missing pieces. Group related changes against the same source revision and edit the affected spans rather than regenerating unchanged content. Explain replacements and retain existing benefits. Fix regressions or revert only your affected edits; keeping a material regression requires explicit user acceptance.
 

@@ -429,7 +429,7 @@ impl TurnExecutionControl {
             return Some((
                 ConvergenceGuardKind::WaitAdvice,
                 format!(
-                    "Wait advice: the last {} continuations only polled a running process and received no new output or state change. Let the host wait instead of polling: use the existing owner wait (in Code Mode, await_command or a wait with a longer timeout; otherwise one poll with a longer yield) so control returns on new output, completion, failure or timeout. Act sooner only if independent work remains.",
+                    "Wait advice: the last {} continuations only polled a running process and received no new output or state change. Keep the same owner. In Code Mode use await_command for terminal collection, not to return on new output. For the next output or exit use manage_process/interact with empty chars and wait_for_output:true when available; otherwise use a longer owner wait. Act sooner only if independent work remains.",
                     self.unproductive_wait_streak
                 ),
             ));

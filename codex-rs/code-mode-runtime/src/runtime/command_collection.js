@@ -1,0 +1,419 @@
+function installCommandCollection({
+  integer, capped, bytes, capability, nativeIsArray, arrayPush, arrayMap, arrayEvery,
+  defineProperty, nativeStringify,
+}, {bigintToString, stableCommandJSON, copyCommandPacket}) {
+  const processInteraction = () => {
+    const manage = capability("manage_process");
+    return (arguments_, options) => manage({ operation: "interact", arguments: arguments_ }, options);
+  };
+
+  // Send once, then EOF on that same pipe. On uncertainty stop with every
+  // observed effect; never replay input, substitute a handle or relaunch.
+  Object.defineProperty(globalThis, "finish_stdin", {
+    value: async function finish_stdin(launch, chars) {
+      const caps = launch?.session_capabilities;
+      if (typeof chars !== "string" || !chars.isWellFormed() ||
+          launch?.execution_state !== "running" || launch.error != null ||
+          launch.tool_failure != null || !Number.isSafeInteger(launch.session_id) ||
+          !caps?.stdin || !caps.close_stdin || typeof caps.incarnation !== "string" || !caps.incarnation)
+        throw new TypeError("expected an owned running stdin pipe and well-formed UTF-8 text");
+      const write = processInteraction();
+      const handle = { session_id: launch.session_id, incarnation: caps.incarnation };
+      const evidence = { launch };
+      try {
+        let sent = null;
+        if (chars.length !== 0) {
+          sent = evidence.sent = await write({ ...handle, chars, acknowledge_only: true, yield_time_ms: 250 });
+          if (sent?.execution_state !== "running" || sent.error != null || sent.tool_failure != null ||
+              sent.session_id !== handle.session_id || sent.session_capabilities?.incarnation !== handle.incarnation ||
+              sent.session_capabilities.close_stdin !== true)
+            throw new Error("input did not return the same running, closable pipe");
+        }
+        const eof = evidence.eof = await write({ ...handle, close_stdin: true, yield_time_ms: 1000 });
+        if (eof?.session_id != null && (eof.session_id !== handle.session_id ||
+            eof.session_capabilities?.incarnation !== handle.incarnation))
+          throw new Error("EOF returned a different owner");
+        // Earlier interactions may already have drained output. Include those
+        // receipts in order without polling them again.
+        const collection = await collectCommand(eof, undefined, sent === null ? [launch] : [launch, sent]);
+        return { sent, eof, collection, terminal: collection.terminal };
+      } catch (cause) {
+        throw Object.assign(new Error("stdin exchange incomplete: " + cause.message, { cause }),
+          { evidence: { ...evidence, failure: cause.evidence ?? cause.tool_failure ?? cause } });
+      }
+    },
+  });
+
+  // Keep native observations short enough to renew before the cell idle
+  // handoff. Only an unattended collector owns the longer wall-clock budget.
+  const commandWindowMs = 300_000;
+  const unattendedCollectionMs = 60 * 60 * 1000;
+  async function collectCommand(
+      initial,
+      { max_observations = 256, max_wait_ms, max_bytes = 4 * 1024 * 1024,
+        on_progress, expected_exit_code, recover_streams = false } = {},
+      prior = [],
+    ) {
+      try {
+        integer(max_observations, 1, 1024, "max_observations");
+        if (max_wait_ms !== undefined)
+          integer(max_wait_ms, 5_000, commandWindowMs, "max_wait_ms");
+        max_bytes = capped(max_bytes, 4 * 1024 * 1024);
+        integer(max_bytes, 1, 4 * 1024 * 1024, "max_bytes");
+        if (typeof recover_streams !== "boolean")
+          throw new TypeError("recover_streams must be a boolean");
+        if (expected_exit_code !== undefined)
+          integer(expected_exit_code, -2147483648, 4294967295, "expected_exit_code");
+        // This is an evidence-collection bound, not a display budget. Keep room
+        // for one native receipt when callers request a smaller positive limit.
+        max_bytes = Math.max(65536, max_bytes);
+        if (on_progress !== undefined && typeof on_progress !== "function")
+          throw new TypeError("on_progress must be a function");
+      } catch (error) {
+        // The producer may already be running. A bad collection option must
+        // not erase the caller's only receipt or invite a second launch.
+        error.evidence = { success: false, terminal: initial, observations: [initial] };
+        throw error;
+      }
+      // Capture the host's steady clock for this observation chain. Wall-clock
+      // corrections must not lengthen the budget or invalidate a live handle.
+      const now = globalThis.__codex_monotonic_now;
+      const started = now();
+      const deadline = started + (max_wait_ms ?? commandWindowMs);
+      const unattendedDeadline = started + unattendedCollectionMs;
+      let unattended = max_wait_ms === undefined;
+      const observations = [];
+      const streamParts = [[], []], streamEnds = [0, 0];
+      let streamsExact = true, streamsObserved = false;
+      // The evidence budget counts the unique observation representation.
+      // Preserve the public terminal alias in JSON/storage; serializing both
+      // fields can be larger than this explicitly scoped retained-byte budget.
+      let observationBytes = 0;
+      const evidenceFramingBytes = bytes('{"observations":[]}');
+      let nextPrior = 0;
+      let current = prior[0] ?? initial;
+      let session;
+      let incarnation;
+      const reject = (message, evidence, code = "failed", cause) => {
+        const error = new Error(message);
+        // Collection failed, not necessarily the process. Keep the handle and
+        // terminal facts but never admit this wrapper as a successful dependency.
+        evidence.success = false;
+        evidence.ok = false;
+        // A collected terminal is this list's last observation; print it once.
+        // This aliases display only: success stays false, the evidence whole.
+        registerCommandEvidence(evidence, true);
+        error.evidence = evidence;
+        const inherited = cause?.tool_failure ?? current?.tool_failure;
+        const handles = [...(inherited?.live_operations ?? [])];
+        if (Number.isInteger(current?.session_id) &&
+            current.session_capabilities?.polling === true &&
+            typeof current.session_capabilities.incarnation === "string") {
+          const arguments_ = { session_id: current.session_id,
+            incarnation: current.session_capabilities.incarnation, chars: "" };
+          if (!handles.some(handle => handle.tool === "manage_process" &&
+              handle.arguments?.operation === "interact" &&
+              handle.arguments.arguments?.session_id === arguments_.session_id &&
+              handle.arguments.arguments?.incarnation === arguments_.incarnation))
+            handles.push({ tool: "manage_process",
+              arguments: { operation: "interact", arguments: arguments_ } });
+        }
+        error.tool_failure = {
+          ...inherited,
+          code: inherited?.code ?? code,
+          message,
+          execution_state: inherited?.execution_state ?? (
+            !cause && current?.execution_state === "exited" && current?.process_exited === true
+              ? "completed" : "unknown"),
+          effects: inherited?.effects ?? "unknown",
+          retry_safe: false,
+          live_operations: handles,
+          safe_next_actions: [...(inherited?.safe_next_actions ?? []),
+            "A wait ending does not establish process termination. Preserve the evidence and resume only an owner-issued live handle; do not relaunch the command."],
+          details: { ...inherited?.details,
+            last_observation: { execution_state: current?.execution_state ?? "unknown",
+              process_exited: current?.process_exited ?? null,
+              exit_code: current?.exit_code ?? null } },
+        };
+        throw error;
+      };
+      // Only launch and previously published packets can have external aliases.
+      let queued;
+      try {
+        queued = arrayMap([...prior, initial], copy => copyCommandPacket(copy));
+        current = queued[nextPrior++];
+      } catch (cause) {
+        // Do not read untrusted fields from a packet that failed the plain-data
+        // check. Retain the caller's exact object without invoking accessors.
+        const error = new Error("could not snapshot the command receipt; inspect the retained receipt before resuming", { cause });
+        error.evidence = { success: false, terminal: current, observations: [current] };
+        throw error;
+      }
+      while (true) {
+        arrayPush(observations, current);
+        const evidence = { terminal: current, observations };
+        // Keep the exact exit-code alias. The command evidence owner attaches
+        // the lazy joined display output when settling or rejecting collection.
+        defineProperty(evidence, "exit_code", {
+          value: current?.exit_code, configurable: true, enumerable: true,
+        });
+        // Concatenate only attributed, contiguous producer bytes. Equal text
+        // at later offsets is new output; gaps/unknown slices never certify a
+        // complete stream. The terminal receipt itself remains a delta.
+        if (current?.stream_chunks_complete === true && Array.isArray(current.stream_ranges) &&
+            current.stream_ranges.length === 2) {
+          for (const [index, field] of ["stdout", "stderr"].entries()) {
+            const range = current.stream_ranges[index], value = current[field];
+            if (typeof value !== "string" || !Number.isSafeInteger(range?.start) ||
+                !Number.isSafeInteger(range?.end) || range.start !== streamEnds[index] ||
+                range.end < range.start || bytes(value) !== range.end - range.start) {
+              streamsExact = false;
+            } else {
+              streamParts[index].push(value);
+              streamEnds[index] = range.end;
+            }
+          }
+          streamsObserved = true;
+        } else if (current?.stream_ranges?.some(range => range.end !== range.start) || current?.output) {
+          streamsExact = false;
+        }
+        if (current?.execution_state === "exited" && current?.process_exited === true && current.session_id == null) {
+          if (current.completion_recovered === true) {
+            // After a handle retires, the command ledger may still own both
+            // whole streams. They replace the earlier observations; they
+            // cannot be appended as a delta or inferred from durable history.
+            if (current.output_drained === true && current.streams_complete === true &&
+                current.stream_chunks_complete === true && Array.isArray(current.stream_ranges) &&
+                current.stream_ranges.length === 2 &&
+                arrayEvery(["stdout", "stderr"], (field, index) =>
+                  typeof current[field] === "string" && current.stream_ranges[index]?.start === 0 &&
+                  current.stream_ranges[index]?.end === bytes(current[field]))) {
+              evidence.stdout = current.stdout;
+              evidence.stderr = current.stderr;
+              evidence.streams_complete = true;
+              evidence.stream_chunks_complete = true;
+              evidence.stream_ranges = current.stream_ranges;
+            }
+          } else if (current.output_drained === true && streamsExact && streamsObserved) {
+            evidence.stdout = streamParts[0].join("");
+            evidence.stderr = streamParts[1].join("");
+            evidence.streams_complete = true;
+            evidence.stream_chunks_complete = true;
+            evidence.stream_ranges = streamEnds.map(end => ({ start: 0, end }));
+          } else if (current.streams_complete === true && typeof current.stdout === "string" && typeof current.stderr === "string") {
+            // Compatibility with hosts whose terminal receipt owns both whole
+            // streams, rather than independent per-receipt ranges.
+            evidence.stdout = current.stdout;
+            evidence.stderr = current.stderr;
+            evidence.streams_complete = true;
+          }
+        }
+        let retainedBytes;
+        try {
+          if (!stableCommandJSON()) throw new TypeError("command serialization intrinsics changed");
+          const serialized = nativeStringify(current, (_key, value) =>
+            typeof value === "bigint" ? bigintToString.call(value) : value);
+          observationBytes += (serialized === undefined ? 4 : bytes(serialized)) +
+            (observations.length > 1 ? 1 : 0);
+          retainedBytes = observationBytes + evidenceFramingBytes;
+        } catch (cause) {
+          reject("could not account for command evidence; retain and resume only the owner handle",
+            evidence, "failed", cause);
+        }
+        if (
+          !current ||
+          current.error != null ||
+          (current.pending_deferred_completions != null &&
+            (!Array.isArray(current.pending_deferred_completions) ||
+              current.pending_deferred_completions.length))
+        ) {
+          reject("command needs a decision", evidence);
+        }
+        // Reuse is settled evidence, not a process observation. Preserve the
+        // native receipt and do not register it as a completed command.
+        if (prior.length === 0 && observations.length === 1 &&
+            current.compilation_evidence_reused === true && current.status === "reused" &&
+            current.dependency_coverage === "complete" && current.did_run === false &&
+            current.execution_state === "not_started" && current.process_exited === false &&
+            current.exit_code === null && current.session_id == null &&
+            current.tool_failure == null && current.success !== false &&
+            current.original_evidence?.exit_code === 0 &&
+            typeof current.original_evidence.call_id === "string" &&
+            current.original_evidence.call_id.length > 0) {
+          if (expected_exit_code !== undefined)
+            reject("reused compilation evidence cannot satisfy an expected exit code; no command ran", evidence);
+          if (recover_streams)
+            reject("reused compilation evidence cannot recover command streams; no command ran", evidence);
+          if (retainedBytes > max_bytes)
+            reject("reused compilation evidence exceeded the byte limit; retain the original receipt", evidence);
+          return current;
+        }
+        if (current.completion_recovered === true && current.success !== true) {
+          reject("retained command outcome is failed or unresolved; reuse its provenance and output reference, not a dead handle", evidence,
+            current.success === false ? "failed" : "uncertain_effects");
+        }
+        const exited =
+          current.process_exited === true ||
+          current.execution_state === "exited";
+        if (exited) {
+          if (
+            current.process_exited !== true ||
+            current.execution_state !== "exited"
+          ) {
+            reject("inconsistent command exit state", evidence);
+          }
+          // An exited process can still own unread output. Drain its authorized
+          // handle before interpreting the final exit code, including failures.
+          if (current.session_id == null) {
+            // An explicit exit contract settles collection, not native success.
+            // Keep observation-only, recovered and cancelled outcomes separate.
+            const shutdownConfirmed = current.session_capabilities?.shutdown === "shutdown_confirmed";
+            const accepted = expected_exit_code === undefined
+              ? current.exit_code === 0 || (current.exit_code === 1 && (current.search_no_match === true ||
+                (current.outcome === "differences_found" && current.success === true && current.output_drained === true))) || shutdownConfirmed
+              : current.exit_code === expected_exit_code && current.output_drained === true &&
+                current.status_only !== true && current.completion_recovered !== true &&
+                current.tool_failure == null && !shutdownConfirmed;
+            if (accepted) {
+              if (recover_streams && (current.status_only === true ||
+                  shutdownConfirmed || current.output_drained !== true || evidence.streams_complete !== true))
+                reject("exact separate command streams are unavailable from the closed owner; retain these observations, do not restart the command", evidence);
+              if (retainedBytes > max_bytes)
+                reject("command settled but its completed evidence exceeded the byte limit; retain these observations, do not restart the command", evidence);
+              evidence.ok = current.exit_code === 0 && current.output_drained === true &&
+                current.success !== false && !shutdownConfirmed && current.status_only !== true &&
+                current.tool_failure == null && current.error == null;
+              evidence.success = current.success ?? evidence.ok;
+              if (current.outcome) evidence.outcome = current.outcome;
+              registerCommandEvidence(evidence, true);
+              return evidence;
+            }
+            reject(
+              (expected_exit_code === undefined ? "command did not succeed" : `command did not settle with expected exit code ${expected_exit_code}`) +
+                ` (exit_code=${current.exit_code ?? "unknown"}, ` +
+                `execution_state=${current.execution_state ?? "unknown"}, ` +
+                `process_exited=${current.process_exited ?? "unknown"})`,
+              evidence,
+            );
+          }
+        }
+        if (
+          (!exited && current.execution_state !== "running") ||
+          !Number.isInteger(current.session_id) ||
+          current.session_id < 0 ||
+          current.session_capabilities?.polling !== true ||
+          typeof current.session_capabilities?.incarnation !== "string" ||
+          !current.session_capabilities.incarnation ||
+          (session !== undefined &&
+            (current.session_id !== session ||
+              current.session_capabilities.incarnation !== incarnation))
+        ) {
+          reject("missing or changed live command handle", evidence);
+        }
+        if (retainedBytes >= max_bytes)
+          reject("command evidence byte limit reached; retain these observations and resume only the retained handle", evidence);
+        // A writable pipe, TTY, ambiguous capability or shutdown is not an
+        // unattended wait. Never extend a short or explicit collection later,
+        // even if a subsequent receipt reports closed input.
+        const caps = current.session_capabilities;
+        if (!exited && (current.tool_failure != null || caps.shutdown === "shutdown_uncertain"))
+          reject("command needs a decision", evidence);
+        // Preserve the original bounded shutdown path. An exited owner may
+        // still have unread bytes, including a nonzero exit's final output.
+        if (!exited)
+          unattended = unattended && caps.stdin === false && caps.close_stdin === true &&
+            caps.shutdown == null && caps.observation?.termination_requested !== true;
+        session = current.session_id;
+        incarnation = current.session_capabilities.incarnation;
+        // Stop with the exact observations and live handle before consuming
+        // another packet. The caller can page/retain these bytes and resume the
+        // same command; a successful process is never restarted or silently
+        // stripped of its earlier output to fit text()/store().
+        // Silence is not failure. The owner's no-output notice stays in this
+        // observation, so keep waiting on the same handle; a process that stays
+        // silent stops at the wait budget with that silence named.
+        const silent =
+          !exited &&
+          current.session_capabilities.observation?.reason ===
+            "no_output_observed";
+        if (observations.length >= max_observations)
+          reject("command observation limit reached", evidence);
+        try {
+          if (nextPrior < queued.length) {
+            current = queued[nextPrior++];
+            continue;
+          }
+          if (on_progress && (await on_progress(copyCommandPacket(current))) !== true)
+            reject("command progress needs review", evidence);
+          // Renew only the observation window. The monotonic deadline, byte
+          // and observation limits, owner, and exact stream cursors span them all.
+          const remaining = Math.min(commandWindowMs,
+            Math.floor((unattended ? unattendedDeadline : deadline) - now()));
+          if (remaining <= 0) {
+            // Record the expired collection budget with the native owner.
+            // This acknowledgement does not poll, drain, or touch the process.
+            try {
+              const acknowledgement = await processInteraction()({
+                session_id: session,
+                incarnation,
+                status_only: true,
+                __codex_record_build_wait_timeout: true,
+              }, { timeout_ms: 2_000 });
+              if (acknowledgement?.build_wait_timeout_recorded === true)
+                evidence.managed_build_wait_timeout_recorded = true;
+            } catch (cause) {
+              // Keep the real timeout and the original observations even if
+              // the owner could not acknowledge the guard.
+              evidence.wait_timeout_acknowledgement_error = cause?.tool_failure ?? String(cause);
+            }
+            reject(
+              silent
+                ? "command wait budget reached with no output observed; inspect and resume the retained handle"
+                : "command wait budget reached; inspect and resume the retained handle",
+              evidence, "timed_out",
+            );
+          }
+          // The nested deadline caps observation even when the native interact operation
+          // floors the requested yield at five seconds. Reserve both the
+          // manager's OUTPUT_FINALIZATION_RESERVE and NESTED_POLL_MARGIN;
+          // otherwise the final 250 ms repeatedly issue zero-duration polls.
+          const returnMarginMs = 250 + 2_000;
+          // Keep the owner attached; a passive wait or a race could lose it.
+          current = await processInteraction()({
+            session_id: session,
+            incarnation,
+            wait_for_output: false,
+            yield_time_ms: remaining,
+            ...(recover_streams ? { recover_streams: true } : {}),
+          }, { timeout_ms: remaining + returnMarginMs });
+        } catch (cause) {
+          if (cause?.evidence === evidence) throw cause;
+          evidence.cause = cause;
+          reject(
+            "command observation failed; resume only the retained handle",
+            evidence, "failed", cause,
+          );
+        }
+      }
+  }
+
+  // Own a single noninteractive launch through terminal collection. Leave
+  // interactive input, readiness-driven work and explicitly split lifecycles
+  // on their existing exec_command or manage_process/interact handles.
+  Object.defineProperty(globalThis, "run_command", {
+    value: async function run_command(args) {
+      if (!args || typeof args !== "object" || nativeIsArray(args))
+        throw new TypeError("run_command requires exec_command arguments");
+      const launch = { ...args };
+      if (launch.pipe_stdin === true || launch.tty === true)
+        throw new TypeError("run_command requires a noninteractive command; use exec_command for stdin or a TTY");
+      return collectCommand(await capability("exec_command")(launch));
+    },
+  });
+
+  Object.defineProperty(globalThis, "await_command", {
+    value: async function await_command(initial, options) {
+      return collectCommand(initial, options);
+    },
+  });
+}

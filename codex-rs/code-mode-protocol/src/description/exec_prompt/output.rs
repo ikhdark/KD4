@@ -9,6 +9,7 @@ pub(super) fn retained_output() -> serde_json::Value {
     serde_json::json!({
         "helpers": ["select_output", "recover_output", "save_selected_text"],
         "native": {"read_tool_output": ["arguments", "structured", "selection_receipt"]},
+        "save_selected_text": "await save_selected_text(selection, path, index) (default index 0) saves one complete UTF-8 lines or bytes result (up to 1 MiB) from an unmodified native read_tool_output receipt with a complete retained artifact. Creates a new file and verifies exact bytes with revision-guarded raw readback. Returns {patch,source,readback} without rereading the artifact. On failure keep error.evidence; never replay an uncertain or committed write.",
         "boundary": "Use the original retained artifact and intended selectors, not a producer replay. Recover exact resumable pages only; preserve source identity and failures."
     })
 }
@@ -17,6 +18,7 @@ pub(super) fn projections() -> serde_json::Value {
     serde_json::json!({
         "helpers": ["extract_result", "emit_file_report", "format_tool_result"],
         "object": "output_projections",
+        "emit_file_report": "await emit_file_report({path,pointer:'',fields:[{name,pointer}],format:'json'}) selects 1–64 named fields. Each field pointer is relative to the optional base JSON pointer (default root). Prints the rendered text and returns provenance. On rendering failure reuse error.evidence with extract_result instead of rereading.",
         "boundary": "Projections do not replace original receipts or grant coverage. In a cell, Object.keys(output_projections) lists available methods."
     })
 }

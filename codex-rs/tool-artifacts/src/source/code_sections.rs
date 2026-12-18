@@ -57,7 +57,7 @@ fn has_extension(path: &str, extension: &str) -> bool {
 }
 
 fn is_javascript(path: &str) -> bool {
-    // Keep search_files' enclosing admission in orchestration.js in sync.
+    // Keep search_files' enclosing admission in search_hydration.js in sync.
     ["js", "mjs", "cjs", "jsx"].iter().any(|extension| has_extension(path, extension))
 }
 
@@ -220,8 +220,9 @@ fn reparse_source(
 
 /// Count recovery nodes, not compiler diagnostics. Do not count nested ERROR
 /// nodes again: parser recovery can otherwise multiply one broken construct.
-fn recovery_error_count(tree: &tree_sitter::Tree, deadline: Instant) -> Option<usize> {
+fn recovery_errors(tree: &tree_sitter::Tree, deadline: Instant) -> Option<(usize, Option<usize>)> {
     let mut count = 0;
+    let mut first_line = None;
     let mut cursor = tree.walk();
     loop {
         if Instant::now() >= deadline {
@@ -230,12 +231,13 @@ fn recovery_error_count(tree: &tree_sitter::Tree, deadline: Instant) -> Option<u
         let node = cursor.node();
         if node.is_error() || node.is_missing() {
             count += 1;
+            first_line.get_or_insert_with(|| node.start_position().row + 1);
         } else if node.has_error() && cursor.goto_first_child() {
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                return Some(count);
+                return Some((count, first_line));
             }
         }
     }
@@ -331,16 +333,16 @@ pub fn syntax_regression(
     }
     let compare = || {
         let old = parse_source(path, before, deadline)?;
-        let old_count = recovery_error_count(&old, deadline)?;
+        let (old_count, _) = recovery_errors(&old, deadline)?;
         // An error-free before tree seeds the after parse. A reparse that
         // meets recovery is discarded, so a nonzero count always comes from
         // a parse from nothing.
         let new = reparse_source(path, before, &old, after, deadline)
             .or_else(|| parse_source(path, after, deadline))?;
-        let new_count = recovery_error_count(&new, deadline)?;
-        Some((old_count, new_count))
+        let (new_count, first_line) = recovery_errors(&new, deadline)?;
+        Some((old_count, new_count, first_line))
     };
-    let Some((before_errors, after_errors)) = compare() else {
+    let Some((before_errors, after_errors, first_line)) = compare() else {
         let mut skip = skipped("parser_unavailable_or_budget_exhausted");
         if Instant::now() >= deadline {
             if std::mem::replace(budget_reported, true) {
@@ -354,6 +356,8 @@ pub fn syntax_regression(
         "kind": "syntax_regression", "path": path, "language": language,
         "parser": "tree-sitter", "advisory": true,
         "before_errors": before_errors, "after_errors": after_errors,
+        // Recovery can be downstream of the actual mistake, or pre-existing.
+        "first_recovery_line": first_line,
         "message": format!("Possible {language} syntax regression: parser recovery errors increased from {before_errors} to {after_errors}. Parsing is not compilation or correctness evidence."),
     }))
 }

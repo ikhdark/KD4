@@ -1,0 +1,538 @@
+function installFileReads({
+  fail, integer, bytes, capability, ownDescriptor, nativeIsArray, arrayPush, isLineWindow,
+}, restoreLineWindows) {
+  Object.defineProperty(globalThis, "read_files", {
+    value: (() => {
+      const implementation = async function read_files(
+      paths,
+      options = {},
+      helper,
+    ) {
+      if (!options || typeof options !== "object" || nativeIsArray(options) ||
+          Reflect.ownKeys(options).some(key => ![
+            "concurrency", "full", "intent", "revision", "source_hashes", "refresh_hashes", "line_ranges", "selectors_by_path",
+            "outline", "symbols",
+          ].includes(key)))
+        throw new TypeError("read_files expects local read options");
+      const { concurrency = 4, full = false, intent, revision, source_hashes, refresh_hashes,
+        line_ranges, selectors_by_path, outline = false, symbols } = options;
+      // Repeated exact paths share one observation within this batch; paths
+      // are not canonicalized across aliases.
+      if (
+        !Array.isArray(paths) ||
+        paths.length > 32 ||
+        paths.some((path) => typeof path !== "string" || !path.trim())
+      ) {
+        throw new TypeError("read_files requires an array of up to 32 nonempty paths");
+      }
+      integer(concurrency, 1, 16, "concurrency");
+      if (intent !== undefined && intent !== "browse" && intent !== "exact")
+        throw new TypeError("read_files intent must be browse or exact");
+      if (typeof outline !== "boolean")
+        throw new TypeError("outline must be boolean");
+      if (outline || symbols !== undefined) {
+        if (full || line_ranges !== undefined || selectors_by_path !== undefined ||
+            (outline && symbols !== undefined))
+          throw new TypeError("choose only one of outline, symbols, full, line_ranges or selectors_by_path");
+        if (!outline && (!symbols || typeof symbols !== "object" || nativeIsArray(symbols)))
+          throw new TypeError("symbols must declare names for every requested path");
+      }
+      if (typeof full !== "boolean")
+        throw new TypeError("full must be boolean");
+      const requested = [...paths];
+      const unique = [...new Set(requested)];
+      const selected = new Map();
+      if (outline) {
+        for (const path of unique)
+          selected.set(path, [{ kind: "section", id: "outline" }]);
+      } else if (symbols !== undefined) {
+        let count = 0;
+        for (const path of unique) {
+          const names = ownDescriptor(symbols, path)?.value;
+          const n = nativeIsArray(names) && ownDescriptor(names, "length")?.value;
+          if (!Number.isSafeInteger(n) || n < 1 || n > 64 - count)
+            throw new TypeError(`symbols requires names for every path and at most 64 total: ${path}`);
+          const selectors = [];
+          for (let i = 0; i < n; ++i) {
+            const name = ownDescriptor(names, i)?.value;
+            if (typeof name !== "string" || !name.trim())
+              throw new TypeError(`symbols requires nonempty symbol names: ${path}`);
+            arrayPush(selectors, { kind: "symbol", name });
+          }
+          count += selectors.length;
+          selected.set(path, selectors);
+        }
+      } else if (selectors_by_path !== undefined) {
+        if (full || line_ranges !== undefined)
+          throw new TypeError("selectors_by_path cannot combine with full or line_ranges");
+        if (!selectors_by_path || typeof selectors_by_path !== "object" || nativeIsArray(selectors_by_path))
+          throw new TypeError("selectors_by_path must declare selectors for every requested path");
+        let count = 0;
+        for (const path of unique) {
+          const selectors = ownDescriptor(selectors_by_path, path)?.value;
+          if (!nativeIsArray(selectors) || !selectors.length || selectors.length > 64 - count)
+            throw new TypeError(`selectors_by_path requires selectors for every path and at most 64 total: ${path}`);
+          count += selectors.length;
+          selected.set(path, selectors);
+        }
+      }
+      if (line_ranges !== undefined) {
+        if (full)
+          throw new TypeError("line_ranges cannot combine with full");
+        if (!line_ranges || typeof line_ranges !== "object" || nativeIsArray(line_ranges))
+          throw new TypeError("line_ranges must declare ranges for every requested path");
+        let count = 0;
+        for (const path of unique) {
+          const ranges = ownDescriptor(line_ranges, path)?.value;
+          if (!nativeIsArray(ranges) || !ranges.length || ranges.length > 64 - count)
+            throw new TypeError(`line_ranges requires ranges for every path and at most 64 total: ${path}`);
+          const selectors = [];
+          for (const range of ranges) {
+            const start = range?.[0], end = range?.[1];
+            if (!nativeIsArray(range) || range.length !== 2 || !isLineWindow("lines", start, end))
+              throw new TypeError(`line_ranges requires [start, end] inclusive line pairs: ${path}`);
+            arrayPush(selectors, { kind: "lines", start, end });
+          }
+          count += selectors.length;
+          selected.set(path, selectors);
+        }
+      }
+      // Accept only an immutable declared commit, never resolve a mutable ref
+      // independently for each file. Native reads retain their normal gates.
+      if (revision !== undefined &&
+          (typeof revision !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(revision)))
+        throw new TypeError("revision must be a full immutable Git commit OID");
+      const expected = new Map();
+      if (source_hashes !== undefined) {
+        if (!source_hashes || typeof source_hashes !== "object" || Array.isArray(source_hashes))
+          throw new TypeError("source_hashes must declare a SHA-256 for every requested path");
+        for (const path of unique) {
+          const hash = ownDescriptor(source_hashes, path)?.value;
+          // Prints give the 12-character form, which the patch grammar accepts too.
+          if (typeof hash !== "string" || !/^[0-9a-f]{12,64}$/i.test(hash))
+            throw new TypeError(`missing or invalid source_hashes identity: ${path}`);
+          expected.set(path, hash.toLowerCase());
+        }
+      }
+      const refresh = new Map();
+      if (refresh_hashes !== undefined) {
+        if (revision !== undefined || source_hashes !== undefined)
+          throw new TypeError("refresh_hashes cannot combine with revision or source_hashes");
+        if (!refresh_hashes || typeof refresh_hashes !== "object" || Array.isArray(refresh_hashes))
+          throw new TypeError("refresh_hashes must map requested paths to prior source hashes");
+        for (const path of unique) {
+          const prior = ownDescriptor(refresh_hashes, path);
+          if (!prior) continue;
+          const hash = prior.value;
+          if (typeof hash !== "string" || !/^[0-9a-f]{64}$/i.test(hash))
+            throw new TypeError(`invalid refresh_hashes identity: ${path}; use the full prior SHA-256`);
+          refresh.set(path, hash.toLowerCase());
+        }
+      }
+      // A filtered or partitioned batch can be empty. Validate options as
+      // usual, but no native capability or dispatch is needed for zero paths.
+      if (unique.length === 0) return [];
+      const read = capability("read_file");
+      // Bound aggregate full-recovery data to 8 MiB, in addition to the normal
+      // per-call payload cap. Oversize results retain their initial receipt.
+      const fullReadBudget = 8 * 1024 * 1024;
+      let remainingBytes = fullReadBudget;
+      // Reserve a worst-case script first page before dispatch. When native
+      // custody reports a smaller source, return its unused content credit
+      // before admitting the next call. Wide batches of small files need not
+      // use a token preview and create an artifact just to get the suffix.
+      const scriptPageBytes = 1024 * 1024;
+      let firstPageCredits = fullReadBudget;
+      let firstPagesPending = 0;
+      let pageSettled;
+      let wakePageWaiters;
+      const reserveScriptPage = async () => {
+        while (firstPageCredits < scriptPageBytes) {
+          // Outstanding reservations can refund unused bytes. Only fall
+          // back to preview once that temporary pressure has cleared.
+          if (firstPagesPending === 0) return false;
+          pageSettled ??= new Promise(resolve => { wakePageWaiters = resolve; });
+          await pageSettled;
+        }
+        firstPageCredits -= scriptPageBytes;
+        ++firstPagesPending;
+        return true;
+      };
+      // A file awaiting several recovery pages must not occupy a worker for
+      // its entire lifetime. FIFO admission bounds individual nested calls,
+      // allowing queued initial reads to overlap the first file's recovery.
+      let activeCalls = 0;
+      const queue = [];
+      const schedule = (action, branch) =>
+        new Promise((resolve, reject) => {
+          const start = async () => {
+            ++activeCalls;
+            try {
+              // Tag only the synchronous native dispatch. Never leave the
+              // caller or a queued sibling in another branch's context.
+              const previous = observeHelper?.("helper_enter", helper, branch);
+              let pending;
+              try { pending = action(); }
+              finally { observeHelper?.("helper_leave", helper, previous); }
+              resolve(await pending);
+            } catch (error) {
+              reject(error);
+            } finally {
+              --activeCalls;
+              queue.shift()?.();
+            }
+          };
+          if (activeCalls < concurrency) void start();
+          else queue.push(start);
+        });
+      const settled = await Promise.allSettled(
+        unique.map(async (path, branch) => {
+          const prior = refresh.get(path);
+          const selectors = selected.get(path);
+          // Wait outside the native scheduler so a waiting branch never
+          // occupies a call slot needed by the reads that can unblock it.
+          const scriptPage = full && readFileFullSnapshot && await reserveScriptPage();
+          let initial;
+          try {
+            initial = await schedule(() => read({
+              path, revision, ...(scriptPage ? { full_snapshot: true } : {}),
+              ...(expected.size || refresh_hashes !== undefined ? { intent: "exact" } :
+                intent === undefined ? {} : { intent }),
+              ...(selectors ? { selectors } : {}),
+              ...(prior === undefined ? {} : { if_source_hash: prior }),
+            }), branch);
+          } finally {
+            if (scriptPage) {
+              const size = initial?.canonical_bytes;
+              if (Number.isSafeInteger(size) && size >= 0 && size < scriptPageBytes)
+                firstPageCredits += scriptPageBytes - size;
+              --firstPagesPending;
+              const wake = wakePageWaiters;
+              pageSettled = wakePageWaiters = undefined;
+              wake?.();
+            }
+          }
+          if (!initial || initial.tool_failure) {
+            const reason = initial?.tool_failure?.message;
+            fail(typeof reason === "string" && reason
+              ? `native file read failed: ${reason.replace(/[\r\n]+/g, " ").slice(0, 300)}`
+              : "native file read returned no usable receipt", { initial });
+          }
+          if (initial.read_mode === "not_found")
+            return {initial, missing:true, file_complete:false};
+          const evidence = {
+            initial,
+            pages: [],
+            file_complete: initial.file_complete === true,
+            consistency: {
+              kind: revision !== undefined ? "git_commit" : expected.size ? "declared_identities" : "independent",
+              status: "unknown",
+              atomic_live_workspace: false,
+              ...(revision === undefined && !expected.size ? {} : {
+                reason: "Independent file observations do not establish an atomic live-workspace snapshot.",
+              }),
+            },
+          };
+          // Nothing was declared, so this says only that nothing was checked. Scripts
+          // can still read it; every printed row would otherwise repeat it.
+          if (revision === undefined && !expected.size)
+            Object.defineProperty(evidence, "consistency", {enumerable: false});
+          const totalLines = Number.isSafeInteger(initial.total_lines) && initial.total_lines >= 0
+            ? initial.total_lines : undefined;
+          if (totalLines !== undefined) evidence.total_lines = totalLines;
+          if (prior !== undefined && initial.unchanged === true) {
+            // This is a freshness observation, not newly acquired content.
+            // Only the caller can establish prior coverage for the same scope.
+            if (initial.source_sha256 !== prior || initial.file_complete !== false ||
+                initial.retained_bytes !== 0 || initial.artifact_id ||
+                !Array.isArray(initial.results) || initial.results.length !== 0)
+              fail("invalid unchanged read receipt", evidence);
+            if (line_ranges !== undefined && (totalLines === undefined ||
+                selectors.some(({ start }) => start > totalLines)))
+              fail("incomplete file selection: no native coverage for a requested line window", evidence);
+            evidence.unchanged = true;
+            return evidence;
+          }
+          if (revision !== undefined) {
+            evidence.consistency.revision = revision.toLowerCase();
+            if (initial.git_source?.commit_oid !== revision.toLowerCase() ||
+                initial.git_source?.path !== path ||
+                typeof initial.git_source?.repository_root !== "string" ||
+                typeof initial.git_source?.blob_oid !== "string" ||
+                typeof initial.environment_id !== "string")
+              fail("read did not establish the declared immutable Git snapshot", evidence);
+            evidence.consistency.status = "verified";
+            evidence.consistency.reason = "Read from the declared immutable commit, not the live workspace.";
+          }
+          if (expected.has(path)) {
+            evidence.consistency.source_sha256 = expected.get(path);
+            if (typeof initial.source_sha256 !== "string")
+              fail("read has no source identity to verify", evidence);
+            if (!initial.source_sha256.toLowerCase().startsWith(expected.get(path))) {
+              evidence.consistency.status = "inconsistent";
+              fail("file differs from its declared source identity", evidence);
+            }
+            evidence.consistency.status = "verified";
+            if (revision === undefined)
+              evidence.consistency.reason = "Per-file source identities match; sequential or concurrent opens are not atomic.";
+          }
+          // For the native default full snapshot there are no user
+          // selectors to check. Its complete delivery receipt already proves
+          // all rows were admitted; a caller using only metadata need not
+          // materialize the selected text just to repeat that check here.
+          const defaultFullyDelivered =
+            full && selectors === undefined && evidence.file_complete &&
+            initial.delivered_selection_complete === true;
+          if (
+            initial.complete !== true ||
+            (!defaultFullyDelivered &&
+              (!Array.isArray(initial.results) ||
+                initial.results.some(r => r.status !== "ok" || r.complete !== true)))
+          ) {
+            fail("incomplete file read", evidence);
+          }
+          if (line_ranges !== undefined) {
+            const reject = message => fail("incomplete file selection: " + message, evidence);
+            if (typeof initial.source_sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(initial.source_sha256))
+              reject("missing source identity");
+            // Match the native EOF contract but never label an overhanging
+            // window as complete at the originally requested coordinates.
+            evidence.line_windows = restoreLineWindows(selectors, initial.results, reject, totalLines);
+            evidence.selection_complete = evidence.line_windows.every(window => window.requested_end === undefined);
+            return evidence;
+          }
+          if (!full) return evidence;
+          const size = initial.canonical_bytes;
+          if (
+            !Number.isSafeInteger(size) ||
+            size > remainingBytes ||
+            size < 0
+          ) {
+            fail("full read exceeds its bounded snapshot scope", evidence);
+          }
+          // Reserve the whole snapshot synchronously before any recovery await.
+          // Duplicate paths share this reservation; uneven files share the budget.
+          remainingBytes -= size;
+          if (evidence.file_complete) return evidence;
+          // Recovery addresses the retained UTF-8 snapshot, not the original
+          // file bytes (which differ for decoded UTF-16 sources).
+          const hash = initial.canonical_sha256 ?? initial.source_sha256;
+          if (
+            typeof hash !== "string" ||
+            !hash ||
+            !initial.artifact_id ||
+            initial.retained_artifact_complete !== true
+          ) {
+            const reason = typeof initial.snapshot_error === "string"
+              ? `: ${initial.snapshot_error.replace(/[\r\n]+/g, " ").slice(0, 260)}` : "";
+            fail(`full read delivered only a prefix without a recoverable whole-file snapshot${reason}`, evidence);
+          }
+          let offset = 0;
+          const consume = (page) => {
+            if (!Array.isArray(page.results) || page.results.length === 0) {
+              fail("missing recovery ranges", evidence);
+            }
+            const before = offset;
+            for (const part of page.results) {
+              // An oversized selector is an envelope, not delivered source.
+              // Native recovery appends its exact fragments as separate results.
+              if (
+                part.status === "selector_too_large" &&
+                part.complete === false &&
+                part.text === undefined &&
+                Array.isArray(part.child_selectors)
+              )
+                continue;
+              const range = part.canonical_range;
+              if (
+                part.status !== "ok" ||
+                part.complete !== true ||
+                typeof part.text !== "string" ||
+                !range ||
+                range.start !== offset ||
+                !Number.isSafeInteger(range.end) ||
+                range.end > size ||
+                range.end <= offset ||
+                bytes(part.text) !== range.end - range.start
+              ) {
+                fail("noncontiguous or incomplete snapshot evidence", evidence);
+              }
+              offset = range.end;
+            }
+            if (offset <= before)
+              fail("snapshot recovery made no progress", evidence);
+          };
+          consume(initial);
+          const tail = initial.continuation;
+          if (
+            tail?.kind !== "bytes" ||
+            tail.start !== offset ||
+            tail.end !== size
+          ) {
+            fail("missing exact file continuation", evidence);
+          }
+          // The full-read scope is already authorized. Recover only the unread
+          // suffix of the original artifact, never reopen a mutable source file.
+          const recovery = () => ({
+            tool: "read_tool_output",
+            arguments: {
+              artifact_id: initial.artifact_id,
+              selectors: [{ kind: "bytes", start: offset, end: size }],
+              max_bytes: 1024 * 1024,
+            },
+          });
+          let recover;
+          for (let call = 0; offset < size && call < 64; call++) {
+            let page;
+            try {
+              recover ??= capability("read_tool_output");
+              page = await schedule(() =>
+                recover({
+                  artifact_id: initial.artifact_id,
+                  selectors: [{ kind: "bytes", start: offset, end: size }],
+                  max_bytes: 1024 * 1024,
+                }),
+                branch,
+              );
+            } catch (cause) {
+              evidence.cause = cause;
+              // Only transport failure exposes the last verified cursor. A
+              // returned page with drift/gaps must not advertise a safe retry.
+              evidence.recovery = recovery();
+              fail("snapshot recovery failed", evidence);
+            }
+            evidence.pages.push(page);
+            if (
+              page.canonical_sha256 !== hash ||
+              page.canonical_bytes !== size ||
+              page.artifact_id !== initial.artifact_id
+            ) {
+              fail("snapshot identity changed", evidence);
+            }
+            consume(page);
+            if (offset < size) {
+              const stop = page.continuation_stop;
+              // Budget and automatic page-limit stops are both bounded,
+              // resumable pages of this same snapshot.
+              if (
+                (stop?.reason !== "budget" && stop?.reason !== "page_limit") ||
+                stop.resumable !== true ||
+                stop.selector?.kind !== "bytes" ||
+                stop.selector.start !== offset ||
+                stop.selector.end !== size
+              )
+                fail("recovery needs a decision", evidence);
+            } else if (page.complete !== true) {
+              fail("recovery did not certify completion", evidence);
+            }
+          }
+          if (offset !== size) {
+            evidence.recovery = recovery();
+            fail("recovery call limit reached", evidence);
+          }
+          evidence.file_complete = true;
+          return evidence;
+        }),
+      );
+      if (revision !== undefined) {
+        const anchor = settled.find(result => result.status === "fulfilled")?.value.initial;
+        for (let i = 0; anchor && i < settled.length; ++i) {
+          const result = settled[i];
+          if (result.status !== "fulfilled") continue;
+          const evidence = result.value;
+          if (evidence.initial.git_source.repository_root !== anchor.git_source.repository_root ||
+              evidence.initial.environment_id !== anchor.environment_id) {
+            evidence.consistency.status = "inconsistent";
+            const reason = new Error("batch crossed repository or environment identities");
+            reason.evidence = evidence;
+            settled[i] = { status: "rejected", reason };
+          }
+        }
+      }
+      // Retain all started work, including failures and successful siblings.
+      const byPath = new Map(unique.map((path, i) => [path, settled[i]]));
+      return requested.map((path) => {
+        const row = byPath.get(path);
+        if (row.value?.missing) {
+          const {initial} = row.value;
+          // Remain rejected for dependency and batch consumers, but carry
+          // only inert data so the entire batch can round-trip through store.
+          return {path, status:"rejected", missing:true, exists:false, file_complete:false,
+            candidates:initial.existing_paths ?? [],
+            reason:{message:initial.delivery_note, evidence:{initial}}};
+        }
+        const file_complete = row.status === "fulfilled" && row.value.file_complete === true;
+        const initial = row.value?.initial;
+        // The same hash, also beside the row's other facts. Scripts look for it
+        // here, and reading undefined costs a repeated acquisition. Enumerable
+        // so it survives store/load; it adds no freshness or coverage.
+        if (typeof initial?.source_sha256 === "string")
+          row.value.source_sha256 = initial.source_sha256;
+        const result = initial?.module_resolution
+          ? { requested_path: path, path: initial.path, resolved_path: initial.path, ...row, file_complete }
+          : { path, ...row, file_complete };
+        if (file_complete) {
+          // Coverage and identity have already been validated. Forward only the
+          // native proof from the receipt that completed the acquisition.
+          const { initial, pages } = row.value;
+          const ref = (pages[pages.length - 1] ?? initial).criterion_evidence;
+          if (ref !== undefined)
+            Object.defineProperty(result, "criterion_evidence", { value: ref, enumerable: false });
+          if (full && revision === undefined) registerCommandEvidence.rememberOriginal(result);
+        }
+        return result;
+      });
+      };
+      return function read_files(paths, options) {
+        const helper = observeHelper?.("helper");
+        const promise = implementation(paths, options, helper);
+        observeHelper?.("helper_bind", helper, promise);
+        return promise;
+      };
+    })(),
+  });
+
+  // Project an existing full read; do not reopen a file or discard its receipt.
+  Object.defineProperty(globalThis, "full_read_text", {
+    value: function full_read_text(row) {
+      if (row?.missing) fail("path not found on disk: " + row.path + " (use inspect_files with operation 'list' if available, or verify the module path)", row);
+      if (row?.status === "rejected") throw row.reason;
+      const value = row?.value, initial = value?.initial;
+      if (row?.status !== "fulfilled" || value?.file_complete !== true ||
+          !initial || !Array.isArray(value.pages) || !Number.isSafeInteger(initial.canonical_bytes))
+        fail("full_read_text requires a complete read_files row", row);
+      const parts = [];
+      let offset = 0;
+      for (const page of [initial, ...value.pages]) {
+        if (page !== initial && (!initial.artifact_id || page.artifact_id !== initial.artifact_id ||
+            page.canonical_sha256 !== (initial.canonical_sha256 ?? initial.source_sha256) ||
+            page.canonical_bytes !== initial.canonical_bytes))
+          fail("full_read_text snapshot changed", row);
+        for (const part of page.results) {
+          if (part.status === "selector_too_large" && part.complete === false &&
+              part.text === undefined && Array.isArray(part.child_selectors)) continue;
+          if (part.status !== "ok" || part.complete !== true || typeof part.text !== "string" ||
+              part.canonical_range?.start !== offset || part.canonical_range.end !== offset + bytes(part.text))
+            fail("full_read_text needs contiguous text", row);
+          parts.push(part.text);
+          offset = part.canonical_range.end;
+        }
+      }
+      if (offset !== initial.canonical_bytes) fail("full_read_text missing bytes", row);
+      return parts.join("");
+    },
+  });
+
+  // Convert a completed original UTF-8 snapshot, never decoded or rendered text.
+  Object.defineProperty(globalThis, "full_read_bytes", {
+    value: function full_read_bytes(row) {
+      const initial = row?.value?.initial;
+      const hash = initial?.source_sha256;
+      if (typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash) ||
+          !(initial.readback_sha256 === hash || (initial.snapshot_original_utf8 === true &&
+            (initial.canonical_sha256 ?? hash) === hash)))
+        fail("full_read_bytes requires a whole original UTF-8 readback", row);
+      return new TextEncoder().encode(full_read_text(row));
+    },
+  });
+}

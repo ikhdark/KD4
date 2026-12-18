@@ -6,13 +6,24 @@ use super::CodeModePacketReceipt;
 use super::CodeModeService;
 
 impl CodeModeService {
-    pub(crate) fn record_cell_parent_call_id(&self, cell_id: &CellId, call_id: &str) {
+    pub(crate) fn record_cell_parent_call_id(&self, cell_id: &CellId, call_id: &str, source: Option<&str>) {
+        // A local guard can skip publication without throwing. The runtime's
+        // error-only draft store never sees that case. Keep large candidates
+        // off the user's store and out of the packet until terminal observation.
+        // Syntax is only a hint, never evidence of what actually ran.
+        let draft = source.filter(|code| {
+            (2048..=128 * 1024).contains(&code.len())
+                && (code.contains("apply_patch_plan") || code.contains("tools.apply_patch"))
+                && (code.contains("load(") || code.contains("read_files(") || code.contains("read_sources("))
+                && code.split("if").skip(1).any(|tail| tail.trim_start().starts_with('('))
+        }).map(str::to_owned);
         self.packet_admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cells
             .entry(cell_id.to_string())
-            .or_default();
+            .or_default()
+            .edit_draft = draft;
         self.cell_parent_call_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -241,6 +252,12 @@ impl CodeModeService {
                 let mut packet = std::mem::take(metrics);
                 metrics.receipt_permit = packet.receipt_permit.take();
                 metrics.terminal_parent_call_id = packet.terminal_parent_call_id.take();
+                // Preserve a candidate through intermediate yields, including
+                // a guard awaiting read-only lookups. Only the terminal packet
+                // can prove that every admitted operation was effect-free.
+                if retain_terminal {
+                    metrics.edit_draft = packet.edit_draft.take();
+                }
                 // A steered observer may leave storage or native callbacks
                 // pending. Keep their reservations until an observed drain;
                 // a slow disk must not let a new packet over-admit effects.
@@ -293,6 +310,7 @@ impl CodeModeService {
         nested_call_transitions.append(&mut metrics.settled_call_transitions);
         CodeModePacketReceipt {
             owner_observed,
+            edit_draft: metrics.edit_draft,
             command_states: metrics.command_states,
             post_tool_use_feedback: metrics.post_tool_use_feedback,
             nested_results: metrics.nested_results,

@@ -376,7 +376,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 ("path".into(), JsonSchema::string(Some("Directory path, relative to the environment cwd or absolute.".into()))),
                 ("path_style".into(), JsonSchema::string_enum(
                     vec![json!("cwd_relative"), json!("root_relative")],
-                    Some("With root_relative, nonabsolute entry, error and cutoff paths use the response's absolute path as their base, not cwd. Join them to that base in the selected environment before passing them to read_file or list_files; '.' denotes the root. Paths that cannot be shortened losslessly are left unchanged. Default cwd_relative.".into()),
+                    Some("With root_relative, nonabsolute entry, error and cutoff paths use the response's absolute path as their base, not cwd. Join them to that base in the selected environment before passing them to read_file or inspect_files (operation: \"list\"); '.' denotes the root. Paths that cannot be shortened losslessly are left unchanged. Default cwd_relative.".into()),
                 )),
                 ("max_depth".into(), depth),
                 ("max_entries".into(), entries),
